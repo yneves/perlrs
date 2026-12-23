@@ -496,8 +496,8 @@ fn diff_list_util_and_scalar_util() {
 #[test]
 fn diff_json_roundtrip() {
     assert_matches_perl("json_rt", r#"
-        use JSON;
-        my $enc = JSON->new->canonical->encode({ b => [1, 2, 3], a => "hi" });
+        use JSON::PP;
+        my $enc = JSON::PP->new->canonical->encode({ b => [1, 2, 3], a => "hi" });
         print "$enc\n";
         my $dec = decode_json($enc);
         print $dec->{a}, "|", $dec->{b}[2], "\n";
