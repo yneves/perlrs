@@ -75,6 +75,17 @@ impl RegexFlags {
 }
 
 pub enum RegexBackend {
+    /// Tier 0: Pure case-sensitive literal substring (`memchr::memmem::Finder`, zero DFA compile).
+    Literal(memchr::memmem::Finder<'static>),
+    /// Tier 0.5: Pure ASCII single-capture `[prefix]?(<class>+)[suffix]?` with SIMD `memmem::Finder`
+    /// anchor and disjoint-boundary greedy proof (`!class[suffix[0]]` when suffix is non-empty).
+    AnchoredClassCapture {
+        prefix: Box<[u8]>,
+        suffix: Box<[u8]>,
+        finder: memchr::memmem::Finder<'static>,
+        anchor_is_prefix: bool,
+        class: Box<[bool; 256]>,
+    },
     /// Tier 1: Linear-time DFA / SIMD engine (immune to catastrophic backtracking).
     Fast(regex::Regex),
     /// Tier 2: Full backtracking engine for backreferences, lookarounds, etc.
@@ -86,6 +97,199 @@ pub struct CompiledRegex {
     pub flags: RegexFlags,
     pub backend: RegexBackend,
     pub capture_names: Vec<Option<String>>,
+    pub literal_needle: Option<Box<[u8]>>,
+    pub capture_locs: std::cell::RefCell<Option<regex::CaptureLocations>>,
+}
+
+fn is_regex_meta(b: u8) -> bool {
+    matches!(
+        b,
+        b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|'
+    )
+}
+
+fn build_ascii_class(inner: &[u8]) -> Option<Box<[bool; 256]>> {
+    if inner.is_empty() {
+        return None;
+    }
+    let mut cls = Box::new([false; 256]);
+    if inner.len() == 2 && inner[0] == b'\\' {
+        match inner[1] {
+            b'd' => {
+                for b in b'0'..=b'9' {
+                    cls[b as usize] = true;
+                }
+            }
+            b'D' => {
+                for b in 0..=255u8 {
+                    cls[b as usize] = !b.is_ascii_digit();
+                }
+            }
+            b'w' => {
+                for b in 0..=255u8 {
+                    cls[b as usize] = b.is_ascii_alphanumeric() || b == b'_';
+                }
+            }
+            b'W' => {
+                for b in 0..=255u8 {
+                    cls[b as usize] = !(b.is_ascii_alphanumeric() || b == b'_');
+                }
+            }
+            b's' => {
+                for &b in b" \t\n\r\x0c" {
+                    cls[b as usize] = true;
+                }
+            }
+            b'S' => {
+                for b in 0..=255u8 {
+                    cls[b as usize] = !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c');
+                }
+            }
+            _ => return None,
+        }
+        return Some(cls);
+    }
+    if inner.len() >= 3 && inner[0] == b'[' && inner[inner.len() - 1] == b']' {
+        let mut body = &inner[1..inner.len() - 1];
+        if body.is_empty() || body.contains(&b'\\') || body.windows(2).any(|w| w == b"[:") {
+            return None;
+        }
+        let neg = body[0] == b'^';
+        if neg {
+            body = &body[1..];
+            if body.is_empty() {
+                return None;
+            }
+        }
+        let mut i = 0usize;
+        while i < body.len() {
+            if i + 2 < body.len() && body[i + 1] == b'-' {
+                let lo = body[i];
+                let hi = body[i + 2];
+                if lo > hi {
+                    return None;
+                }
+                for b in lo..=hi {
+                    cls[b as usize] = true;
+                }
+                i += 3;
+            } else {
+                cls[body[i] as usize] = true;
+                i += 1;
+            }
+        }
+        if neg {
+            for b in 0..=255usize {
+                cls[b] = !cls[b];
+            }
+        }
+        return Some(cls);
+    }
+    None
+}
+
+fn extract_anchored_class_capture(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
+    if flags.case_insensitive
+        || flags.multiline
+        || flags.singleline
+        || flags.extended
+        || flags.global
+        || !pattern.is_ascii()
+    {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    let open = bytes.iter().position(|&b| b == b'(')?;
+    let close = bytes[open + 1..].iter().position(|&b| b == b')')? + open + 1;
+    let prefix = &bytes[..open];
+    let group = &bytes[open + 1..close];
+    let suffix = &bytes[close + 1..];
+    if prefix.is_empty() && suffix.is_empty() {
+        return None;
+    }
+    if prefix.iter().any(|&b| is_regex_meta(b)) || suffix.iter().any(|&b| is_regex_meta(b)) {
+        return None;
+    }
+    if group.len() < 3 || group[0] == b'?' || group[group.len() - 1] != b'+' {
+        return None;
+    }
+    let inner = &group[..group.len() - 1];
+    if inner.contains(&b'(') || inner.contains(&b'|') {
+        return None;
+    }
+    let class = build_ascii_class(inner)?;
+    // Soundness invariant: greedy `class+` can never consume into `suffix[0]`.
+    if !suffix.is_empty() && class[suffix[0] as usize] {
+        return None;
+    }
+    let anchor_is_prefix = !prefix.is_empty();
+    let anchor = if anchor_is_prefix { prefix } else { suffix };
+    let finder = memchr::memmem::Finder::new(anchor).into_owned();
+    Some(RegexBackend::AnchoredClassCapture {
+        prefix: prefix.to_vec().into_boxed_slice(),
+        suffix: suffix.to_vec().into_boxed_slice(),
+        finder,
+        anchor_is_prefix,
+        class,
+    })
+}
+
+/// Fast SIMD-anchored matcher for `RegexBackend::AnchoredClassCapture`.
+/// Returns `(full_span, cap1_span)` matching Perl 5's leftmost-greedy semantics.
+#[inline]
+pub fn match_anchored_class(
+    hay: &[u8],
+    prefix: &[u8],
+    suffix: &[u8],
+    finder: &memchr::memmem::Finder<'static>,
+    anchor_is_prefix: bool,
+    class: &[bool; 256],
+) -> Option<((usize, usize), (usize, usize))> {
+    if anchor_is_prefix {
+        let plen = prefix.len();
+        let slen = suffix.len();
+        for pos in finder.find_iter(hay) {
+            let cap_start = pos + plen;
+            let mut end = cap_start;
+            while end < hay.len() && class[hay[end] as usize] {
+                end += 1;
+            }
+            if end > cap_start && (slen == 0 || hay[end..].starts_with(suffix)) {
+                return Some(((pos, end + slen), (cap_start, end)));
+            }
+        }
+        None
+    } else {
+        let slen = suffix.len();
+        for pos in finder.find_iter(hay) {
+            let mut start = pos;
+            while start > 0 && class[hay[start - 1] as usize] {
+                start -= 1;
+            }
+            if start < pos {
+                return Some(((start, pos + slen), (start, pos)));
+            }
+        }
+        None
+    }
+}
+
+fn extract_literal_needle(pattern: &str, flags: RegexFlags) -> Option<Box<[u8]>> {
+    if flags.case_insensitive || flags.multiline || flags.singleline || flags.extended {
+        return None;
+    }
+    if pattern.is_empty() {
+        return None;
+    }
+    if pattern.bytes().any(|b| {
+        matches!(
+            b,
+            b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|'
+        )
+    }) {
+        return None;
+    }
+    Some(pattern.as_bytes().to_vec().into_boxed_slice())
 }
 
 #[derive(Clone, Debug)]
@@ -100,8 +304,36 @@ impl CompiledRegex {
     pub fn compile(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
         let normalized = normalize_perl_regex(pattern, flags);
 
-        // Tier 1: Try linear-time `regex::Regex` first
-        if let Ok(fast) = regex::Regex::new(&normalized) {
+        let literal_needle = extract_literal_needle(pattern, flags);
+        if let Some(needle) = literal_needle {
+            return Ok(Self {
+                pattern: pattern.to_owned(),
+                flags,
+                backend: RegexBackend::Literal(memchr::memmem::Finder::new(&needle).into_owned()),
+                capture_names: Vec::new(),
+                literal_needle: None,
+                capture_locs: std::cell::RefCell::new(None),
+            });
+        }
+
+        if let Some(backend) = extract_anchored_class_capture(pattern, flags) {
+            return Ok(Self {
+                pattern: pattern.to_owned(),
+                flags,
+                backend,
+                capture_names: vec![None],
+                literal_needle: None,
+                capture_locs: std::cell::RefCell::new(None),
+            });
+        }
+
+        // Tier 1: Try linear-time `regex::Regex` first (bounded lazy DFA size for low RSS)
+        let fast_res = regex::RegexBuilder::new(&normalized)
+            .dfa_size_limit(64 * 1024)
+            .size_limit(256 * 1024)
+            .build()
+            .or_else(|_| regex::Regex::new(&normalized));
+        if let Ok(fast) = fast_res {
             let capture_names = fast
                 .capture_names()
                 .skip(1)
@@ -112,6 +344,8 @@ impl CompiledRegex {
                 flags,
                 backend: RegexBackend::Fast(fast),
                 capture_names,
+                literal_needle,
+                capture_locs: std::cell::RefCell::new(None),
             });
         }
 
@@ -128,6 +362,8 @@ impl CompiledRegex {
                     flags,
                     backend: RegexBackend::Fancy(fancy),
                     capture_names,
+                    literal_needle,
+                    capture_locs: std::cell::RefCell::new(None),
                 })
             }
             Err(e) => Err(format!("Invalid regex /{}/: {}", pattern, e)),
@@ -135,7 +371,12 @@ impl CompiledRegex {
     }
 
     pub fn is_fast(&self) -> bool {
-        matches!(self.backend, RegexBackend::Fast(_))
+        matches!(
+            self.backend,
+            RegexBackend::Literal(_)
+                | RegexBackend::AnchoredClassCapture { .. }
+                | RegexBackend::Fast(_)
+        )
     }
 
     pub fn to_perl_string(&self) -> String {
@@ -155,6 +396,36 @@ impl CompiledRegex {
             return None;
         }
         match &self.backend {
+            RegexBackend::Literal(finder) => {
+                let rel = finder.find(&text.as_bytes()[start_byte..])?;
+                let st = start_byte + rel;
+                Some(MatchResult {
+                    full_span: (st, st + finder.needle().len()),
+                    captures: Vec::new(),
+                    named: Vec::new(),
+                })
+            }
+            RegexBackend::AnchoredClassCapture {
+                prefix,
+                suffix,
+                finder,
+                anchor_is_prefix,
+                class,
+            } => {
+                let ((fs, fe), (cs, ce)) = match_anchored_class(
+                    &text.as_bytes()[start_byte..],
+                    prefix,
+                    suffix,
+                    finder,
+                    *anchor_is_prefix,
+                    class,
+                )?;
+                Some(MatchResult {
+                    full_span: (start_byte + fs, start_byte + fe),
+                    captures: vec![Some((start_byte + cs, start_byte + ce))],
+                    named: Vec::new(),
+                })
+            }
             RegexBackend::Fast(re) => {
                 let caps = re.captures_at(text, start_byte)?;
                 let m0 = caps.get(0)?;

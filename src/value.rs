@@ -17,6 +17,11 @@ const TAG_UNDEF: u64 = 0x7FFC_0000_0000_0000;
 const TAG_FALSE: u64 = 0x7FFC_0000_0000_0001; // classic Perl boolean false: "" / 0 / falsy (zero heap alloc!)
 const TAG_INT: u64 = 0x7FFD_0000_0000_0000;
 const TAG_HEAP: u64 = 0x7FFE_0000_0000_0000;
+/// Inline 0..=6 byte UTF-8 small string in the negative quiet-NaN space:
+/// top 16 bits = `0xFFF8 + len` (`len` in `0..=6`), low 48 bits = up to 6 UTF-8 bytes little-endian.
+/// Zero collision with IEEE-754 floats (`-Inf` is `0xFFF0_...`, NaNs canonicalized to `0x7FF8_...`).
+const TAG_SSTR_BASE: u64 = 0xFFF8_0000_0000_0000;
+pub(crate) const TAG_SSTR_TOP_BASE: u64 = 0xFFF8;
 
 const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -51,6 +56,9 @@ impl fmt::Debug for Value {
             write!(f, "Value::False")
         } else if let Some(i) = self.as_inline_int() {
             write!(f, "Value::Int({i})")
+        } else if let Some((bytes, len)) = self.as_small_str() {
+            let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+            write!(f, "Value::SStr({s:?})")
         } else if let Some(id) = self.as_heap() {
             write!(f, "Value::Heap({})", id.0)
         } else {
@@ -101,6 +109,15 @@ impl Value {
         if (INT48_MIN..=INT48_MAX).contains(&i) {
             Self::from_i48_unchecked(i)
         } else {
+            let id = heap.alloc(HeapObj::BigInt(i as i128));
+            Self::from_heap(id)
+        }
+    }
+
+    pub fn from_i128(i: i128, heap: &mut Heap) -> Self {
+        if i >= INT48_MIN as i128 && i <= INT48_MAX as i128 {
+            Self::from_i48_unchecked(i as i64)
+        } else {
             let id = heap.alloc(HeapObj::BigInt(i));
             Self::from_heap(id)
         }
@@ -121,8 +138,50 @@ impl Value {
     }
 
     #[inline]
+    pub fn from_small_str(s: &str) -> Option<Self> {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        if len > 6 {
+            return None;
+        }
+        Some(unsafe { Self::from_small_bytes_unchecked(bytes) })
+    }
+
+    /// Pack 0..=6 UTF-8 bytes directly into an inline `TAG_SSTR` `Value`.
+    /// Caller must ensure `bytes.len() <= 6` and valid UTF-8.
+    #[inline]
+    pub unsafe fn from_small_bytes_unchecked(bytes: &[u8]) -> Self {
+        let mut raw = [0u8; 8];
+        let len = bytes.len();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw.as_mut_ptr(), len);
+        let tag = (TAG_SSTR_TOP_BASE as u16) + (len as u16);
+        let tb = tag.to_le_bytes();
+        raw[6] = tb[0];
+        raw[7] = tb[1];
+        Value(u64::from_le_bytes(raw))
+    }
+
+    #[inline]
+    pub const fn is_small_str(self) -> bool {
+        self.0 >= TAG_SSTR_BASE
+    }
+
+    #[inline]
+    pub fn as_small_str(self) -> Option<([u8; 6], usize)> {
+        if !self.is_small_str() {
+            return None;
+        }
+        let len = ((self.0 >> 48).wrapping_sub(TAG_SSTR_TOP_BASE)) as usize;
+        if len > 6 {
+            return None;
+        }
+        let le = self.0.to_le_bytes();
+        Some(([le[0], le[1], le[2], le[3], le[4], le[5]], len))
+    }
+
+    #[inline]
     pub const fn is_tagged(self) -> bool {
-        (self.0 & TAG_PREFIX_MASK) == TAG_PREFIX
+        ((self.0 & TAG_PREFIX_MASK) == TAG_PREFIX) || (self.0 >= TAG_SSTR_BASE)
     }
 
     #[inline]
@@ -185,7 +244,7 @@ impl Value {
         if self.is_undef() {
             return false;
         }
-        if self.is_false_singleton() {
+        if self.is_false_singleton() || self.is_small_str() {
             return true;
         }
         if let Some(id) = self.as_heap() {
@@ -203,6 +262,9 @@ impl Value {
     pub fn is_truthy(self, heap: &Heap) -> bool {
         if self.is_undef() || self.is_false_singleton() {
             return false;
+        }
+        if let Some((bytes, len)) = self.as_small_str() {
+            return len > 0 && !(len == 1 && bytes[0] == b'0');
         }
         if let Some(i) = self.as_inline_int() {
             return i != 0;
@@ -242,6 +304,10 @@ impl Value {
         if self.is_undef() || self.is_false_singleton() {
             return 0.0;
         }
+        if let Some((bytes, len)) = self.as_small_str() {
+            let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+            return perl_str_to_f64(s);
+        }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
                 None => 0.0,
@@ -268,6 +334,11 @@ impl Value {
         if self.is_undef() || self.is_false_singleton() {
             return 0;
         }
+        if let Some((bytes, len)) = self.as_small_str() {
+            let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+            let f = perl_str_to_f64(s);
+            return if f.is_finite() { float_to_i64(f) } else { 0 };
+        }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
                 None => 0,
@@ -280,7 +351,7 @@ impl Value {
                     }
                 }
                 Some(HeapObj::DualVar { iv, num, .. }) => iv.unwrap_or_else(|| float_to_i64(*num)),
-                Some(HeapObj::BigInt(i)) => *i,
+                Some(HeapObj::BigInt(i)) => *i as i64,
                 Some(HeapObj::ScalarCell(inner)) => inner.to_i64(heap),
                 Some(_) => id.0 as i64 + 0x1000_0000,
             };
@@ -292,6 +363,10 @@ impl Value {
     pub fn to_perl_string<'a>(self, heap: &'a Heap, interner: &Interner) -> Cow<'a, str> {
         if self.is_undef() || self.is_false_singleton() {
             return Cow::Borrowed("");
+        }
+        if let Some((bytes, len)) = self.as_small_str() {
+            let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+            return Cow::Owned(s.to_owned());
         }
         if let Some(i) = self.as_inline_int() {
             return Cow::Owned(i.to_string());
@@ -334,6 +409,10 @@ impl Value {
         if self.is_undef() || self.is_false_singleton() {
             return false;
         }
+        if let Some((bytes, len)) = self.as_small_str() {
+            let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+            return perl_looks_like_number(s);
+        }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
                 Some(HeapObj::BigInt(_)) | Some(HeapObj::DualVar { .. }) => true,
@@ -375,7 +454,7 @@ impl Value {
             Some(i)
         } else if let Some(id) = self.as_heap() {
             match heap.get(id) {
-                Some(HeapObj::BigInt(i)) => Some(*i),
+                Some(HeapObj::BigInt(i)) => i64::try_from(*i).ok(),
                 Some(HeapObj::ScalarCell(inner)) => inner.as_exact_int(heap),
                 _ => None,
             }
@@ -383,6 +462,113 @@ impl Value {
             None
         }
     }
+
+    /// Parse exact signed 64-bit integer from inline int, BigInt, undef/false (`0`),
+    /// or pure decimal string (up to 18 digits, no decimal point/exponent).
+    #[inline]
+    pub fn as_exact_i64(self, heap: &Heap) -> Option<i64> {
+        if let Some(i) = self.as_inline_int() {
+            return Some(i);
+        }
+        if self.is_undef() || self.is_false_singleton() {
+            return Some(0);
+        }
+        if let Some((bytes, len)) = self.as_small_str() {
+            return parse_exact_i64_bytes(&bytes[..len]);
+        }
+        if let Some(id) = self.as_heap() {
+            return match heap.get(id) {
+                Some(HeapObj::BigInt(i)) => i64::try_from(*i).ok(),
+                Some(HeapObj::Str(s)) => parse_exact_i64_bytes(s.as_bytes()),
+                Some(HeapObj::ScalarCell(inner)) => inner.as_exact_i64(heap),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Parse exact signed 128-bit integer (covers full Perl IV + UV 64-bit range!).
+    #[inline]
+    pub fn as_exact_i128(self, heap: &Heap) -> Option<i128> {
+        if let Some(i) = self.as_inline_int() {
+            return Some(i as i128);
+        }
+        if self.is_undef() || self.is_false_singleton() {
+            return Some(0);
+        }
+        if let Some((bytes, len)) = self.as_small_str() {
+            return parse_exact_i128_bytes(&bytes[..len]);
+        }
+        if let Some(id) = self.as_heap() {
+            return match heap.get(id) {
+                Some(HeapObj::BigInt(i)) => Some(*i),
+                Some(HeapObj::Str(s)) => parse_exact_i128_bytes(s.as_bytes()),
+                Some(HeapObj::ScalarCell(inner)) => inner.as_exact_i128(heap),
+                _ => None,
+            };
+        }
+        None
+    }
+}
+
+#[inline]
+fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
+    let b = bytes.trim_ascii();
+    if b.is_empty() {
+        return Some(0);
+    }
+    let (neg, digs) = if b[0] == b'-' {
+        (true, &b[1..])
+    } else if b[0] == b'+' {
+        (false, &b[1..])
+    } else {
+        (false, b)
+    };
+    if digs.is_empty() || digs.len() > 20 {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    for &c in digs {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((c - b'0') as i128)?;
+    }
+    let v = if neg { -acc } else { acc };
+    if v >= i64::MIN as i128 && v <= u64::MAX as i128 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_exact_i64_bytes(bytes: &[u8]) -> Option<i64> {
+    let b = bytes.trim_ascii();
+    if b.is_empty() {
+        return Some(0);
+    }
+    let (neg, digs) = if b[0] == b'-' {
+        (true, &b[1..])
+    } else if b[0] == b'+' {
+        (false, &b[1..])
+    } else {
+        (false, b)
+    };
+    if digs.is_empty() || digs.len() > 18 {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    for &d in digs {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((d - b'0') as i64)?;
+    }
+    if neg { acc.checked_neg() } else { Some(acc) }
+}
+
+impl Value {
 
     /// True if value is numeric (not just a string that parses as a number).
     #[inline]

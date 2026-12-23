@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustc_hash::FxHashMap;
 
 use crate::bytecode::Context;
-use crate::gc::{HeapObj};
+use crate::gc::{HeapObj, PerlHash};
 use crate::intern::SymId;
 use crate::value::Value;
 use crate::vm::{NativeFn, Vm, VmResult};
@@ -40,7 +40,7 @@ pub fn load_module(
             mod_name,
             "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
                 | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
-                | "mro" | "Config" | "Getopt::Std" | "Getopt::Long"
+                | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
         ) {
             let val = vm.heap.alloc_str(format!("<pragma:{}>", mod_name));
             vm.set_inc(&inc_key, val);
@@ -96,7 +96,8 @@ pub fn load_module(
                 }
                 return Ok(());
             }
-            "vars" | "strict" | "warnings" | "utf8" | "feature" | "integer" | "bytes" => {
+            "vars" | "strict" | "warnings" | "utf8" | "feature" | "integer" | "bytes"
+                | "PerlIO::scalar" => {
                 return Ok(());
             }
             _ => {
@@ -233,6 +234,10 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "import", exporter_import, false);
             true
         }
+        "re" => {
+            register_native(vm, pkg, "is_regexp", re_is_regexp, false);
+            true
+        }
         "Scalar::Util" => {
             register_native(vm, pkg, "blessed", su_blessed, false);
             register_native(vm, pkg, "reftype", su_reftype, false);
@@ -316,6 +321,48 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
         }
         "Data::Dumper" => {
             register_native(vm, pkg, "Dumper", dd_dumper, true);
+            true
+        }
+        "utf8" => {
+            register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
+            register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
+            register_native(vm, pkg, "is_utf8", utf8_true, false);
+            register_native(vm, pkg, "upgrade", utf8_identity, false);
+            register_native(vm, pkg, "downgrade", utf8_identity, false);
+            register_native(vm, pkg, "encode", utf8_identity, false);
+            register_native(vm, pkg, "decode", utf8_identity, false);
+            true
+        }
+        "Config" => {
+            let cfg_hash = vm.get_global_hash(pkg, SymId::MAIN);
+            let _ = cfg_hash;
+            let cfg_sym = vm.interner.intern("Config");
+            let hid = vm.get_global_hash(pkg, cfg_sym);
+            let pairs = [
+                ("osname", std::env::consts::OS),
+                ("archname", std::env::consts::ARCH),
+                ("path_sep", ":"),
+                ("exe_ext", ""),
+                ("useperlio", "define"),
+                ("useithreads", ""),
+                ("d_symlink", "define"),
+                ("d_readlink", "define"),
+                ("d_fork", "define"),
+                ("d_alarm", "define"),
+                ("ivsize", "8"),
+                ("nvsize", "8"),
+                ("ptrsize", "8"),
+                ("version", "5.34.1"),
+                ("extensions", ""),
+                ("sig_name", "ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM"),
+            ];
+            for (k, v) in pairs {
+                let val = vm.heap.alloc_str_slice(v);
+                if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                    m.insert(k.to_owned(), val);
+                }
+            }
+            register_native(vm, pkg, "import", config_import, false);
             true
         }
         "Test::More" => {
@@ -720,7 +767,7 @@ fn posix_ceil(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 fn json_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let pkg_name = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_else(|| "JSON".to_owned());
     let pkg = vm.interner.intern(&pkg_name);
-    let hid = vm.heap.alloc(HeapObj::Hash(FxHashMap::default()));
+    let hid = vm.heap.alloc(HeapObj::Hash(PerlHash::new()));
     vm.heap.set_blessed(hid, Some(pkg));
     let r = vm.heap.alloc_ref(hid);
     vm.heap.release_id(hid);
@@ -792,6 +839,11 @@ fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool
         out.push_str("null");
         return;
     }
+    if let Some((b, l)) = v.as_small_str() {
+        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        write_json_str(s, out);
+        return;
+    }
     if let Some(i) = v.as_inline_int() {
         out.push_str(&i.to_string());
         return;
@@ -833,12 +885,12 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
             out.push(']');
         }
         Some(HeapObj::Hash(map)) => {
-            let mut keys: Vec<&String> = map.keys().collect();
+            let mut entries = map.entries_vec();
             if canonical {
-                keys.sort();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
             }
             out.push('{');
-            for (i, k) in keys.iter().enumerate() {
+            for (i, (k, val)) in entries.iter().enumerate() {
                 if i > 0 { out.push(','); }
                 if pretty {
                     out.push('\n');
@@ -847,9 +899,9 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
                 write_json_str(k, out);
                 out.push(':');
                 if pretty { out.push(' '); }
-                write_json(vm, map[*k], out, canonical, pretty, depth + 1);
+                write_json(vm, *val, out, canonical, pretty, depth + 1);
             }
-            if pretty && !keys.is_empty() {
+            if pretty && !entries.is_empty() {
                 out.push('\n');
                 for _ in 0..depth { out.push_str("   "); }
             }
@@ -939,7 +991,7 @@ impl<'a> JsonParser<'a> {
                         }
                     }
                 }
-                let hid = vm.heap.alloc(HeapObj::Hash(map));
+                let hid = vm.heap.alloc(HeapObj::Hash(PerlHash::from_fx_map(map)));
                 let r = vm.heap.alloc_ref(hid);
                 vm.heap.release_id(hid);
                 Ok(r)
@@ -1156,6 +1208,13 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
         out.push_str("undef");
         return;
     }
+    if let Some((b, l)) = v.as_small_str() {
+        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        out.push('\'');
+        out.push_str(&s.replace('\\', "\\\\").replace('\'', "\\'"));
+        out.push('\'');
+        return;
+    }
     if let Some(i) = v.as_inline_int() {
         out.push_str(&i.to_string());
         return;
@@ -1188,15 +1247,15 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
                         out.push(']');
                     }
                     Some(HeapObj::Hash(m)) => {
-                        let mut keys: Vec<&String> = m.keys().collect();
-                        keys.sort();
+                        let mut entries = m.entries_vec();
+                        entries.sort_by(|a, b| a.0.cmp(&b.0));
                         out.push_str("{\n");
-                        for k in keys {
+                        for (k, val) in entries {
                             out.push_str(&pad);
                             out.push('\'');
-                            out.push_str(k);
+                            out.push_str(&k);
                             out.push_str("' => ");
-                            format_dump(vm, m[k], out, indent + 1);
+                            format_dump(vm, val, out, indent + 1);
                             out.push_str(",\n");
                         }
                         out.push_str(&end_pad);
@@ -1213,6 +1272,35 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
 // =========================================================================
 // Test::More (classic TAP output!)
 // =========================================================================
+
+fn utf8_identity(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    vm.heap.retain(v);
+    Ok(v)
+}
+
+fn utf8_true(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ONE)
+}
+
+fn config_import(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let from_pkg = vm.interner.intern("Config");
+    let to_pkg = vm.caller_package();
+    let cfg_sym = vm.interner.intern("Config");
+    let src_hid = vm.get_global_hash(from_pkg, cfg_sym);
+    let dst_hid = vm.get_global_hash(to_pkg, cfg_sym);
+    let pairs: Vec<(String, Value)> = match vm.heap.get(src_hid) {
+        Some(HeapObj::Hash(m)) => m.entries_vec(),
+        _ => Vec::new(),
+    };
+    for (k, v) in pairs {
+        vm.heap.retain(v);
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(dst_hid) {
+            m.insert(k, v);
+        }
+    }
+    Ok(Value::ONE)
+}
 
 fn tm_emit(vm: &mut Vm, ok: bool, name: &str) -> VmResult<Value> {
     vm.tap_count += 1;
@@ -1336,7 +1424,7 @@ fn deep_eq(vm: &Vm, a: Value, b: Value) -> bool {
             }
             (Some(HeapObj::Hash(ha)), Some(HeapObj::Hash(hb))) => {
                 ha.len() == hb.len()
-                    && ha.iter().all(|(k, &v)| hb.get(k).map(|&bv| deep_eq(vm, v, bv)).unwrap_or(false))
+                    && ha.entries_vec().iter().all(|(k, v)| hb.get_str(k).map(|bv| deep_eq(vm, *v, bv)).unwrap_or(false))
             }
             _ => false,
         },
@@ -1380,4 +1468,19 @@ fn tm_diag(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     m.push('\n');
     let _ = std::io::Write::write_all(&mut std::io::stderr(), m.as_bytes());
     Ok(Value::ONE)
+}
+
+fn re_is_regexp(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(Value::FALSE);
+    };
+    let is_re = if let Some(tid) = v.as_ref_target(&vm.heap) {
+        matches!(vm.heap.get(tid), Some(HeapObj::Regex(_)))
+            || vm.heap.blessed(tid).map(|s| vm.interner.resolve(s) == "Regexp").unwrap_or(false)
+    } else if let Some(id) = v.as_heap() {
+        matches!(vm.heap.get(id), Some(HeapObj::Regex(_)))
+    } else {
+        false
+    };
+    Ok(if is_re { Value::ONE } else { Value::FALSE })
 }

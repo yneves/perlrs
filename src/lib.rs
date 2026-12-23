@@ -5,6 +5,7 @@ pub mod cli;
 pub mod compiler;
 pub mod gc;
 pub mod intern;
+pub mod jit;
 pub mod lexer;
 pub mod parser;
 pub mod regex_engine;

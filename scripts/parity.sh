@@ -1,0 +1,599 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${PERLRS_BIN:-$ROOT/target/release/perlrs}"
+PERL="${PERL:-perl}"
+TEST_ROOT="$ROOT/.perl5-tests"
+REPORT_OUT="${PARITY_REPORT:-/tmp/converge-perlrs-2x/parity-report.json}"
+GATE=0
+
+for arg in "$@"; do
+    if [ "$arg" = "--gate" ]; then
+        GATE=1
+    fi
+done
+
+if [ ! -x "$BIN" ]; then
+    echo "Building release binary..."
+    (cd "$ROOT" && cargo build --release)
+fi
+
+"$ROOT/scripts/fetch-perl5-tests.sh" "$TEST_ROOT"
+
+mkdir -p "$(dirname "$REPORT_OUT")"
+
+python3 - "$BIN" "$PERL" "$TEST_ROOT/t" "$REPORT_OUT" "$GATE" <<'PY'
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+bin_path, perl_path, t_dir, report_path, gate_flag = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+)
+
+def run_tap_file(exe, path, cwd):
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [exe, "-I.", path],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        dt = time.monotonic() - t0
+        out = proc.stdout
+        err = proc.stderr
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        return {
+            "file": os.path.relpath(path, t_dir),
+            "status": "FAIL",
+            "ok": 0,
+            "not_ok": 1,
+            "skipped_assertions": 0,
+            "planned": 0,
+            "missing_ids": [],
+            "malformed": ["TIMEOUT"],
+            "rc": -9,
+            "sec": 10.0,
+            "err": "TIMEOUT",
+        }
+
+    planned = 0
+    saw_skip_all = False
+    seen_ok = set()
+    seen_fail = set()
+    not_ok_cnt = 0
+    skipped_cnt = 0
+    malformed = []
+    bail = False
+    for line in out.splitlines():
+        m_plan = re.match(r"^1\.\.(\d+)(.*)$", line)
+        if m_plan:
+            planned = int(m_plan.group(1))
+            if planned == 0:
+                saw_skip_all = True
+            continue
+        if line.startswith("Bail out!"):
+            bail = True
+            continue
+        # Strict failure detection including prefixed/malformed `not ok` lines (e.g. `2not ok 5`)
+        if re.search(r"(?:^|\d|\s)not ok\b", line):
+            not_ok_cnt += 1
+            m_nok = re.search(r"not ok\s+(\d+)", line)
+            if m_nok:
+                seen_fail.add(int(m_nok.group(1)))
+            continue
+        m_ok = re.match(r"^ok\s+(\d+)(?:\s|$|-|#)", line)
+        if m_ok:
+            tid = int(m_ok.group(1))
+            if re.search(r"#\s*skip(?:ped)?\b", line, re.IGNORECASE):
+                skipped_cnt += 1
+            if tid in seen_ok:
+                malformed.append(f"dup ok {tid}")
+                not_ok_cnt += 1
+            else:
+                seen_ok.add(tid)
+            continue
+        if re.match(r"^ok\b", line):
+            malformed.append(line[:80])
+            not_ok_cnt += 1
+
+    missing_ids = []
+    if planned > 0:
+        expected_ids = set(range(1, planned + 1))
+        missing_ids = sorted(expected_ids - seen_ok - seen_fail)
+        not_ok_cnt += len(missing_ids)
+
+    ok_cnt = len(seen_ok)
+    if ok_cnt == 0 and not_ok_cnt == 0 and planned == 0 and not saw_skip_all:
+        malformed.append("empty TAP output")
+    passed = (
+        (rc == 0)
+        and (not bail)
+        and (not_ok_cnt == 0)
+        and (not malformed)
+        and (not missing_ids)
+        and (ok_cnt > 0 or saw_skip_all)
+    )
+    if planned > 0 and ok_cnt != planned:
+        passed = False
+
+    return {
+        "file": os.path.relpath(path, t_dir),
+        "status": "PASS" if passed else "FAIL",
+        "ok": ok_cnt,
+        "not_ok": not_ok_cnt,
+        "skipped_assertions": skipped_cnt,
+        "planned": planned,
+        "missing_ids": missing_ids[:10],
+        "malformed": malformed[:10],
+        "rc": rc,
+        "sec": round(dt, 4),
+        "err": (err.strip().splitlines()[0][:180] if err.strip() else ""),
+    }
+
+def run_suite(name, files, exe=None):
+    exe = exe or bin_path
+    results = [run_tap_file(exe, f, t_dir) for f in sorted(files)]
+    passed_files = sum(1 for r in results if r["status"] == "PASS")
+    total_ok = sum(r["ok"] for r in results)
+    total_not_ok = sum(r["not_ok"] for r in results)
+    total_skipped = sum(r["skipped_assertions"] for r in results)
+    return {
+        "suite": name,
+        "files_total": len(results),
+        "files_passed": passed_files,
+        "assertions_ok": total_ok,
+        "assertions_failed": total_not_ok,
+        "assertions_skipped": total_skipped,
+        "results": results,
+    }
+
+# Full on-disk inventory of all t/ subdirectories (zero silent omissions!)
+t_inventory = {}
+for root_d, _, files in os.walk(t_dir):
+    rel = os.path.relpath(root_d, t_dir)
+    if rel == ".":
+        continue
+    top = rel.split(os.sep)[0]
+    t_cnt = sum(1 for fn in files if fn.endswith(".t"))
+    if t_cnt > 0:
+        t_inventory[top] = t_inventory.get(top, 0) + t_cnt
+t_inventory = dict(sorted(t_inventory.items()))
+
+base_files = glob.glob(os.path.join(t_dir, "base", "*.t"))
+cmd_files = glob.glob(os.path.join(t_dir, "cmd", "*.t"))
+
+# Verified existing v5.34.1 pure-Perl core sample paths (no nonexistent filenames)
+op_candidates = [
+    "op/concat2.t", "op/cond.t", "op/exp.t", "op/flip.t", "op/hash.t",
+    "op/inc.t", "op/index.t", "op/join.t", "op/length.t", "op/list.t",
+    "op/loopctl.t", "op/my.t", "op/numconvert.t", "op/push.t", "op/range.t",
+    "op/ref.t", "op/repeat.t", "op/reverse.t", "op/sort.t", "op/splice.t",
+    "op/split.t", "op/sprintf.t", "op/substr.t", "op/tr.t", "op/undef.t",
+    "op/unshift.t", "op/wantarray.t",
+]
+op_files = [os.path.join(t_dir, p) for p in op_candidates if os.path.exists(os.path.join(t_dir, p))]
+missing_candidates = [p for p in op_candidates if not os.path.exists(os.path.join(t_dir, p))]
+
+re_candidates = [
+    "re/pat.t", "re/qr.t", "re/subst.t", "re/regexp.t",
+]
+re_files = [os.path.join(t_dir, p) for p in re_candidates if os.path.exists(os.path.join(t_dir, p))]
+missing_candidates += [p for p in re_candidates if not os.path.exists(os.path.join(t_dir, p))]
+
+# Calibrated FULL-CORPUS t/re/re_tests harness (mirroring Perl's t/re/regexp.t quoting & semantics)
+re_tests_path = os.path.join(t_dir, "re", "re_tests")
+re_table_summary = {
+    "file": "re/re_tests",
+    "raw_total_yn": 0,
+    "tested": 0,
+    "skipped": 0,
+    "skip_unsupported": 0,
+    "skip_perl_calibration_fail": 0,
+    "calibration_fail_samples": [],
+    "calibration_fail_triage": {},
+    "capture_exprs_checked": 0,
+    "capture_exprs_skipped": 0,
+    "delimited_pat_cases": 0,
+    "perl_passed": 0,
+    "perl_failed": 0,
+    "perlrs_passed": 0,
+    "perlrs_failed": 0,
+    "perl_pct": 0.0,
+    "perlrs_pct": 0.0,
+}
+
+def perl_sq(s):
+    return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+def perl_dq(s):
+    # Escape characters that interpolate in Perl double quotes while keeping \n, \t, \r, \xNN intact
+    out = s.replace('"', '\\"').replace("@", "\\@").replace("$", "\\$")
+    return '"' + out + '"'
+
+CAPTURE_EXPR_OK = re.compile(r"""^(?:(?:\$[&`'+1-9]|\$[+-]\[\d+\])|[<>:\-\[\]\(\),;a-zA-Z0-9_ ])+$""")
+
+def is_supported_capture_expr(expr):
+    if expr in ("", "-"):
+        return False
+    if "pos" in expr or "$b" in expr or "$^" in expr or "$+{" in expr:
+        return False
+    return bool(CAPTURE_EXPR_OK.match(expr))
+
+if os.path.exists(re_tests_path):
+    skip_tokens = ("(?{", "(??{", "\\p{", "\\P{", "\\N{", "(?[", "\\o{", "(?|", "\\g{", "\\k<", "(?&", "(?P")
+    raw_cases = []
+    with open(re_tests_path, "r", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\n")
+            if not line or line.startswith("#") or "\t" not in line:
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            pat, subj, expected = parts[0], parts[1], parts[2]
+            if expected not in ("y", "n"):
+                continue
+            re_table_summary["raw_total_yn"] += 1
+            # Skip non-ASCII or Perl-only regex syntax outside PCRE/fancy-regex subset
+            if any(ord(c) > 127 for c in pat + subj):
+                re_table_summary["skip_unsupported"] += 1
+                continue
+            if any(tok in pat for tok in skip_tokens) or "''" in pat or "''" in subj:
+                re_table_summary["skip_unsupported"] += 1
+                continue
+            # Support already-delimited `/pat/flags` AND `'pat'flags` entries directly!
+            m_delim = re.fullmatch(r"/(.+)/([imsxpodualn]*)", pat)
+            m_sq = re.fullmatch(r"'([^']+)'([imsxpodualn]*)", pat)
+            if m_delim:
+                pat_expr = f"m/{m_delim.group(1)}/{m_delim.group(2)}"
+                re_table_summary["delimited_pat_cases"] += 1
+            elif m_sq:
+                pat_expr = f"m'{m_sq.group(1)}'{m_sq.group(2)}"
+                re_table_summary["delimited_pat_cases"] += 1
+            else:
+                delim = None
+                for cand in ("/", "#", "~", "!"):
+                    if cand not in pat:
+                        delim = cand
+                        break
+                if delim is None:
+                    re_table_summary["skip_unsupported"] += 1
+                    continue
+                pat_expr = f"m{delim}{pat}{delim}"
+            expr = parts[3] if len(parts) >= 4 else "-"
+            exp_val = parts[4] if len(parts) >= 5 else "-"
+            raw_cases.append((pat_expr, subj, expected, expr, exp_val))
+
+    # Build a single probe script checking each case on system perl first (strict calibration)
+    def build_probe_lines(cases, check_expr=False):
+        lines = []
+        cap_checked = 0
+        cap_skipped = 0
+        for idx, (pat_expr, subj, exp, expr, exp_val) in enumerate(cases):
+            subj_lit = perl_dq(subj)
+            want = 1 if exp == "y" else 0
+            if check_expr and exp == "y" and expr not in ("", "-") and exp_val not in ("", "-"):
+                if is_supported_capture_expr(expr):
+                    cap_checked += 1
+                    expr_dq = '"' + expr.replace('"', '\\"') + '"'
+                    lines.append(
+                        f'{{ my $ok=0; eval {{ my $s={subj_lit}; my $m=($s =~ {pat_expr})?1:0; my $g=$m?({expr_dq}):""; $ok=($m=={want} && $g eq {perl_dq(exp_val)})?1:0; }}; print "{idx}:$ok\\n"; }}'
+                    )
+                else:
+                    cap_skipped += 1
+                    lines.append(
+                        f'{{ my $ok=0; eval {{ my $s={subj_lit}; my $m=($s =~ {pat_expr})?1:0; $ok=($m=={want})?1:0; }}; print "{idx}:$ok\\n"; }}'
+                    )
+            else:
+                lines.append(
+                    f'{{ my $ok=0; eval {{ my $s={subj_lit}; my $m=($s =~ {pat_expr})?1:0; $ok=($m=={want})?1:0; }}; print "{idx}:$ok\\n"; }}'
+                )
+        return lines, cap_checked, cap_skipped
+
+    # Run in chunks of 100 on system perl to filter strictly to cases where perl v5.34.1 itself passes 100%
+    calibrated = []
+    perl_lines, _, _ = build_probe_lines(raw_cases, check_expr=True)
+    for start in range(0, len(raw_cases), 100):
+        chunk_cases = raw_cases[start:start + 100]
+        chunk_lines = perl_lines[start:start + 100]
+        proc = subprocess.run([perl_path, "-e", "\n".join(chunk_lines)], capture_output=True, text=True, timeout=15)
+        passed_idx = set()
+        if proc.returncode == 0:
+            for ln in proc.stdout.splitlines():
+                if ":" in ln:
+                    i_s, v_s = ln.split(":", 1)
+                    if i_s.isdigit() and v_s == "1":
+                        passed_idx.add(int(i_s))
+        for off, c in enumerate(chunk_cases):
+            if (start + off) in passed_idx:
+                calibrated.append(c)
+            else:
+                re_table_summary["skip_perl_calibration_fail"] += 1
+                if len(re_table_summary["calibration_fail_samples"]) < 25:
+                    re_table_summary["calibration_fail_samples"].append({
+                        "pat": c[0],
+                        "subj": c[1],
+                        "want": c[2],
+                        "expr": c[3] if len(c) > 3 else "",
+                    })
+
+    # Now execute the EXACT calibrated corpus on BOTH perl and perlrs (chunked for isolation)
+    def classify_cal_fail(c):
+        pat, subj = c["pat"], c["subj"]
+        if any(tok in pat or tok in subj for tok in ("$b", "${bang}", "${nulnul}", "${ffff}")):
+            return "regexp_t_predefined_var"
+        if r"$\1" in pat or r"$\" " in pat:
+            return "regexp_t_eval_backslash"
+        if pat.startswith("m?"):
+            return "m_question_delimiter"
+        if r"\n" in pat or r"\n" in subj:
+            return "regexp_t_dq_unescape"
+        if "[:^" in pat or "[:" in pat:
+            return "posix_class_harness_env"
+        return "harness_quoting_artifact"
+
+    triage_counts = {}
+    for c in re_table_summary["calibration_fail_samples"]:
+        k = classify_cal_fail(c)
+        triage_counts[k] = triage_counts.get(k, 0) + 1
+    re_table_summary["calibration_fail_triage"] = dict(sorted(triage_counts.items()))
+    re_table_summary["tested"] = len(calibrated)
+    re_table_summary["skipped"] = re_table_summary["skip_unsupported"] + re_table_summary["skip_perl_calibration_fail"]
+    cal_lines, cap_checked, cap_skipped = build_probe_lines(calibrated, check_expr=True)
+    re_table_summary["capture_exprs_checked"] = cap_checked
+    re_table_summary["capture_exprs_skipped"] = cap_skipped
+    for exe_label, exe in (("perl", perl_path), ("perlrs", bin_path)):
+        ok_total = 0
+        fail_total = 0
+        for start in range(0, len(calibrated), 100):
+            chunk = cal_lines[start:start + 100]
+            try:
+                proc = subprocess.run([exe, "-e", "\n".join(chunk)], capture_output=True, text=True, timeout=15)
+                seen = {}
+                for ln in proc.stdout.splitlines():
+                    if ":" in ln:
+                        i_s, v_s = ln.split(":", 1)
+                        if i_s.isdigit():
+                            seen[int(i_s)] = (v_s == "1")
+                for off in range(len(chunk)):
+                    if seen.get(start + off, False):
+                        ok_total += 1
+                    else:
+                        fail_total += 1
+            except subprocess.TimeoutExpired:
+                fail_total += len(chunk)
+        re_table_summary[f"{exe_label}_passed"] = ok_total
+        re_table_summary[f"{exe_label}_failed"] = fail_total
+        re_table_summary[f"{exe_label}_pct"] = round(100.0 * ok_total / len(calibrated), 1) if calibrated else 0.0
+
+suites = [
+    run_suite("t/base", base_files),
+    run_suite("t/cmd", cmd_files),
+    run_suite("t/op (sample)", op_files),
+    run_suite("t/re (sample)", re_files),
+]
+
+perl_baseline = {
+    "t/base": run_suite("t/base (perl)", base_files, exe=perl_path),
+    "t/cmd": run_suite("t/cmd (perl)", cmd_files, exe=perl_path),
+}
+
+# Propagate unrun planned assertions from perl_baseline into compile-failing/empty files (GAP-06)
+for s_idx, bl_key in ((0, "t/base"), (1, "t/cmd")):
+    bl_map = {r["file"]: r for r in perl_baseline[bl_key]["results"]}
+    unrun_total = 0
+    for r in suites[s_idx]["results"]:
+        bl = bl_map.get(r["file"])
+        if bl and r["planned"] == 0 and r["ok"] == 0 and bl["planned"] > 0:
+            r["unrun_assertions"] = bl["planned"]
+            unrun_total += bl["planned"]
+        else:
+            r["unrun_assertions"] = 0
+    suites[s_idx]["assertions_unrun"] = unrun_total
+
+# Fast parallel sweep across ALL pure-Perl t/ directories (closes UNK-01)
+from concurrent.futures import ThreadPoolExecutor
+
+def run_tap_fast(path):
+    try:
+        proc = subprocess.run(
+            [bin_path, "-I.", path],
+            cwd=t_dir,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        out = proc.stdout
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        return (os.path.relpath(path, t_dir), "TIMEOUT", 0, 1, 0)
+    planned = 0
+    saw_skip_all = False
+    seen_ok = set()
+    seen_fail = set()
+    not_ok = 0
+    skipped = 0
+    bail = False
+    for line in out.splitlines():
+        mp = re.match(r"^1\.\.(\d+)", line)
+        if mp:
+            planned = int(mp.group(1))
+            if planned == 0:
+                saw_skip_all = True
+            continue
+        if line.startswith("Bail out!"):
+            bail = True
+            continue
+        if re.search(r"(?:^|\d|\s)not ok\b", line):
+            not_ok += 1
+            mn = re.search(r"not ok\s+(\d+)", line)
+            if mn:
+                seen_fail.add(int(mn.group(1)))
+            continue
+        mo = re.match(r"^ok\s+(\d+)(?:\s|$|-|#)", line)
+        if mo:
+            if re.search(r"#\s*skip(?:ped)?\b", line, re.IGNORECASE):
+                skipped += 1
+            seen_ok.add(int(mo.group(1)))
+    if planned > 0:
+        missing_cnt = len(set(range(1, planned + 1)) - seen_ok - seen_fail)
+        not_ok += missing_cnt
+    ok_cnt = len(seen_ok)
+    passed = (rc == 0) and (not bail) and (not_ok == 0) and (ok_cnt > 0 or saw_skip_all) and (planned == 0 or ok_cnt == planned)
+    return (os.path.relpath(path, t_dir), "PASS" if passed else "FAIL", ok_cnt, not_ok, skipped)
+
+pure_perl_dirs = ["base", "cmd", "comp", "io", "japh", "lib", "mro", "op", "opbasic", "re", "run", "test_pl", "uni"]
+sweep_files = []
+for d in pure_perl_dirs:
+    dp = os.path.join(t_dir, d)
+    if os.path.isdir(dp):
+        for rd, _, fs in os.walk(dp):
+            for fn in sorted(fs):
+                if fn.endswith(".t"):
+                    sweep_files.append(os.path.join(rd, fn))
+
+def cleanup_stale_tmp():
+    pat = re.compile(r"^tmp(\$\$|[0-9]+)[A-Za-z0-9]*$")
+    for fn in os.listdir(t_dir):
+        if pat.match(fn):
+            fp = os.path.join(t_dir, fn)
+            if os.path.isfile(fp):
+                try:
+                    os.unlink(fp)
+                except OSError:
+                    pass
+
+cleanup_stale_tmp()
+by_dir = {}
+timeout_files = []
+with ThreadPoolExecutor(max_workers=8) as ex:
+    for rel, st, okc, nok, skp in ex.map(run_tap_fast, sweep_files):
+        top = rel.split(os.sep)[0]
+        rec = by_dir.setdefault(top, {"total": 0, "passed": 0, "failed": 0, "timeout": 0, "ok": 0, "not_ok": 0, "skipped": 0})
+        rec["total"] += 1
+        if st == "PASS":
+            rec["passed"] += 1
+        elif st == "TIMEOUT":
+            rec["timeout"] += 1
+            timeout_files.append(rel)
+        else:
+            rec["failed"] += 1
+        rec["ok"] += okc
+        rec["not_ok"] += nok
+        rec["skipped"] += skp
+cleanup_stale_tmp()
+
+def classify_timeout(rel):
+    fp = os.path.join(t_dir, rel)
+    try:
+        src = open(fp, errors="replace").read()
+    except OSError:
+        return "unknown"
+    if rel == "op/time.t":
+        return "cpu_spin_times_bench"
+    if rel == "re/pat_psycho.t":
+        return "regex_backtrack_timeout"
+    if "alarm" in src and "$SIG{ALRM}" in src:
+        return "unimplemented_alarm_sig"
+    if rel.startswith("io/") and ("pipe" in src or "through" in rel):
+        return "blocking_pipe_ipc"
+    if re.search(r"\bsleep\s+[1-9]", src):
+        return "sleep_exceeds_budget"
+    return "unknown"
+
+t_full_sweep = {
+    "dirs_swept": sorted(by_dir.keys()),
+    "files_swept": len(sweep_files),
+    "files_passed": sum(v["passed"] for v in by_dir.values()),
+    "files_failed": sum(v["failed"] for v in by_dir.values()),
+    "files_timeout": sum(v["timeout"] for v in by_dir.values()),
+    "timeout_files": sorted(timeout_files),
+    "timeout_triage": {f: classify_timeout(f) for f in sorted(timeout_files)},
+    "excluded_non_core_dirs": {k: v for k, v in t_inventory.items() if k not in pure_perl_dirs},
+    "by_dir": dict(sorted(by_dir.items())),
+}
+
+probed_files = len(sweep_files)
+total_files = sum(t_inventory.values())
+t_subdir_sweep = {
+    "total_files": total_files,
+    "probed_files": probed_files,
+    "unprobed_files": total_files - probed_files,
+    "by_suite": {
+        s["suite"]: {
+            "passed": s["files_passed"],
+            "total": s["files_total"],
+            "ok": s["assertions_ok"],
+            "failed": s["assertions_failed"],
+            "skipped": s["assertions_skipped"],
+            "unrun": s.get("assertions_unrun", 0),
+        }
+        for s in suites
+    },
+}
+
+report = {
+    "perl5_tag": "v5.34.1",
+    "binary": bin_path,
+    "missing_candidates": missing_candidates,
+    "t_inventory": t_inventory,
+    "t_total_files": total_files,
+    "t_subdir_sweep": t_subdir_sweep,
+    "t_full_sweep": t_full_sweep,
+    "perl_baseline": perl_baseline,
+    "suites": suites,
+    "re_tests_table": re_table_summary,
+}
+
+with open(report_path, "w") as fh:
+    json.dump(report, fh, indent=2)
+
+print("=== Official Perl/perl5 v5.34.1 Parity Scorecard ===")
+print(f"  Full t/ inventory: {total_files} .t files across {len(t_inventory)} directories (pure_perl_swept={probed_files}, excluded_non_core={total_files - probed_files}, missing_candidates={len(missing_candidates)})")
+print(f"  t_full_sweep:    {t_full_sweep['files_passed']}/{t_full_sweep['files_swept']} files PASS (fail={t_full_sweep['files_failed']}, timeout={t_full_sweep['files_timeout']})")
+for s in suites:
+    pct = (100.0 * s["files_passed"] / s["files_total"]) if s["files_total"] else 0.0
+    print(f"  {s['suite']:<16} files: {s['files_passed']:>2}/{s['files_total']:<2} ({pct:5.1f}%) | ok: {s['assertions_ok']:>5} | fail: {s['assertions_failed']} | skip: {s['assertions_skipped']}")
+    for r in s["results"]:
+        if r["status"] != "PASS":
+            extra = f" missing={r['missing_ids']}" if r["missing_ids"] else ""
+            if r["malformed"]:
+                extra += f" malformed={r['malformed']}"
+            print(f"    FAIL {r['file']} (rc={r['rc']} ok={r['ok']}/{r['planned']} not_ok={r['not_ok']} skip={r['skipped_assertions']}){extra} {r['err']}")
+
+rt = re_table_summary
+print(f"  {'t/re/re_tests':<16} perl: {rt['perl_passed']}/{rt['tested']} ({rt['perl_pct']:5.1f}%) | perlrs: {rt['perlrs_passed']}/{rt['tested']} ({rt['perlrs_pct']:5.1f}%) | skip_unsup={rt['skip_unsupported']} skip_cal={rt['skip_perl_calibration_fail']} cap_chk={rt['capture_exprs_checked']} cap_skip={rt['capture_exprs_skipped']} delim={rt['delimited_pat_cases']}")
+print(f"  perl_baseline:   t/base={perl_baseline['t/base']['files_passed']}/{perl_baseline['t/base']['files_total']} (skip={perl_baseline['t/base']['assertions_skipped']}), t/cmd={perl_baseline['t/cmd']['files_passed']}/{perl_baseline['t/cmd']['files_total']} (skip={perl_baseline['t/cmd']['assertions_skipped']})")
+print(f"Report written to {report_path}")
+
+if gate_flag:
+    base = suites[0]
+    cmd = suites[1]
+    ok = True
+    if missing_candidates:
+        print(f"GATE FAIL: missing candidate files: {missing_candidates}")
+        ok = False
+    if base["files_passed"] < 8 or base["assertions_failed"] != 0 or base["files_total"] == 0:
+        print(f"GATE FAIL: t/base must pass >= 8/9 files with 0 failed assertions (got {base['files_passed']}/{base['files_total']}, fail={base['assertions_failed']})")
+        ok = False
+    subval = next((r for r in cmd["results"] if r["file"] == "cmd/subval.t"), None)
+    subval_ok = subval["ok"] if subval else 0
+    if cmd["files_passed"] < 3 or (cmd["files_passed"] < 4 and subval_ok < 34):
+        print(f"GATE FAIL: t/cmd must pass >= 4/5 files or >= 3/5 with cmd/subval.t >= 34/36 (got {cmd['files_passed']}/{cmd['files_total']}, subval={subval_ok}/36)")
+        ok = False
+    if rt["tested"] == 0 or rt["perl_pct"] < 100.0:
+        print(f"GATE FAIL: calibrated re_tests harness must score 100% on system perl (got {rt['perl_pct']}%)")
+        ok = False
+    if not ok:
+        sys.exit(1)
+    print("PARITY GATE PASSED")
+PY

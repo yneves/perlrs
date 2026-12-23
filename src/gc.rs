@@ -3,7 +3,7 @@ use std::io::{BufReader, Cursor, Read, Write};
 use std::process::{ChildStdin, ChildStdout};
 use std::rc::Rc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::intern::SymId;
 use crate::regex_engine::CompiledRegex;
@@ -68,6 +68,7 @@ pub struct IoObj {
     pub pushback: String,
     pub raw_buf: Vec<u8>,
     pub raw_pos: usize,
+    pub raw_is_ascii: bool,
     pub is_eof_reached: bool,
 }
 
@@ -84,6 +85,7 @@ impl IoObj {
             pushback: String::new(),
             raw_buf: Vec::new(),
             raw_pos: 0,
+            raw_is_ascii: false,
             is_eof_reached: false,
         }
     }
@@ -100,6 +102,7 @@ impl IoObj {
             pushback: String::new(),
             raw_buf: Vec::new(),
             raw_pos: 0,
+            raw_is_ascii: false,
             is_eof_reached: false,
         }
     }
@@ -116,6 +119,7 @@ impl IoObj {
             pushback: String::new(),
             raw_buf: Vec::new(),
             raw_pos: 0,
+            raw_is_ascii: false,
             is_eof_reached: false,
         }
     }
@@ -132,6 +136,7 @@ impl IoObj {
             pushback: String::new(),
             raw_buf: Vec::new(),
             raw_pos: 0,
+            raw_is_ascii: false,
             is_eof_reached: false,
         }
     }
@@ -148,6 +153,7 @@ impl IoObj {
             pushback: String::new(),
             raw_buf: Vec::new(),
             raw_pos: 0,
+            raw_is_ascii: false,
             is_eof_reached: false,
         }
     }
@@ -164,6 +170,7 @@ impl IoObj {
             pushback: String::new(),
             raw_buf: Vec::new(),
             raw_pos: 0,
+            raw_is_ascii: false,
             is_eof_reached: false,
         }
     }
@@ -255,6 +262,24 @@ impl IoObj {
         let sep_bytes = sep.as_bytes();
         let mut out = Vec::new();
 
+        // Fast path for the 99% case: $/ = "\n"
+        if sep_bytes == b"\n" {
+            if self.raw_pos < self.raw_buf.len() {
+                let avail = &self.raw_buf[self.raw_pos..];
+                if let Some(pos) = memchr::memchr(b'\n', avail) {
+                    let take = pos + 1;
+                    let s = String::from_utf8_lossy(&avail[..take]).into_owned();
+                    self.raw_pos += take;
+                    if self.raw_pos == self.raw_buf.len() {
+                        self.raw_buf.clear();
+                        self.raw_pos = 0;
+                    }
+                    self.lineno += 1;
+                    return Ok(Some(s));
+                }
+            }
+        }
+
         // Paragraph mode ($/ = "")
         if sep_bytes.is_empty() {
             // Skip leading blank lines
@@ -317,60 +342,1846 @@ impl IoObj {
                 };
             }
 
-            // Read next chunk directly without extra buffering on interactive stdin
-            let chunk_size = if matches!(self.inner, IoInner::Stdin) {
-                // Read line-by-line on stdin so interactive/piped IO works smoothly
-                let mut line = Vec::new();
-                let mut byte = [0u8; 1];
-                loop {
-                    let n = std::io::stdin().lock().read(&mut byte)?;
-                    if n == 0 {
-                        self.is_eof_reached = true;
-                        break;
-                    }
-                    line.push(byte[0]);
-                    if line.ends_with(sep) {
-                        break;
-                    }
-                }
-                if line.is_empty() {
-                    self.eof = true;
-                    return if result.is_empty() {
-                        Ok(None)
-                    } else {
-                        self.lineno += 1;
-                        Ok(Some(result))
-                    };
-                }
-                result.extend_from_slice(&line);
-                self.lineno += 1;
-                return Ok(Some(result));
-            } else {
-                16384
+            // Read next 64 KB chunk into raw_buf (works for files, pipes, and stdin)
+            let chunk_size = 131072usize;
+            if self.raw_buf.len() < chunk_size {
+                self.raw_buf.resize(chunk_size, 0);
+            }
+            let n = match &mut self.inner {
+                IoInner::Stdin => std::io::stdin().lock().read(&mut self.raw_buf)?,
+                IoInner::File(f) => f.read(&mut self.raw_buf)?,
+                IoInner::ReadBuf(r) => r.read(&mut self.raw_buf)?,
+                IoInner::PipeRead(p) => p.read(&mut self.raw_buf)?,
+                IoInner::InMemoryRead(c) => c.read(&mut self.raw_buf)?,
+                _ => 0,
             };
-
-            let chunk = self.read_some(chunk_size)?;
-            if chunk.is_empty() {
+            if n == 0 {
+                self.raw_buf.clear();
+                self.raw_pos = 0;
                 self.is_eof_reached = true;
-                if result.is_empty() {
-                    return Ok(None);
+                self.eof = true;
+                return if result.is_empty() {
+                    Ok(None)
                 } else {
                     self.lineno += 1;
-                    return Ok(Some(result));
+                    Ok(Some(result))
+                };
+            }
+            self.raw_buf.truncate(n);
+            self.raw_pos = 0;
+        }
+    }
+
+    /// Refill `raw_buf` with up to 128 KB when empty. Returns bytes read (`0` on EOF).
+    #[inline]
+    pub fn fill_raw_buf(&mut self) -> std::io::Result<usize> {
+        let chunk_size = 131072usize;
+        if self.raw_buf.len() < chunk_size {
+            self.raw_buf.resize(chunk_size, 0);
+        }
+        let n = match &mut self.inner {
+            IoInner::Stdin => std::io::stdin().lock().read(&mut self.raw_buf)?,
+            IoInner::File(f) => f.read(&mut self.raw_buf)?,
+            IoInner::ReadBuf(r) => r.read(&mut self.raw_buf)?,
+            IoInner::PipeRead(p) => p.read(&mut self.raw_buf)?,
+            IoInner::InMemoryRead(c) => c.read(&mut self.raw_buf)?,
+            _ => 0,
+        };
+        if n == 0 {
+            self.raw_buf.clear();
+            self.raw_pos = 0;
+            self.raw_is_ascii = false;
+            self.is_eof_reached = true;
+            self.eof = true;
+        } else {
+            self.raw_buf.truncate(n);
+            self.raw_pos = 0;
+            self.raw_is_ascii = self.raw_buf.is_ascii();
+        }
+        Ok(n)
+    }
+
+    /// Fast line reader for `$/ = "\n"` writing directly into a caller-reused `String`.
+    /// Returns `Ok(true)` if a line was read, `Ok(false)` on EOF.
+    pub fn read_line_into(&mut self, dst: &mut String) -> std::io::Result<bool> {
+        dst.clear();
+        loop {
+            if self.raw_pos < self.raw_buf.len() {
+                let avail = &self.raw_buf[self.raw_pos..];
+                if let Some(pos) = memchr::memchr(b'\n', avail) {
+                    let take = pos + 1;
+                    let slice = &avail[..take];
+                    if self.raw_is_ascii {
+                        unsafe { dst.as_mut_vec().extend_from_slice(slice) };
+                    } else if let Ok(s) = std::str::from_utf8(slice) {
+                        dst.push_str(s);
+                    } else {
+                        dst.push_str(&String::from_utf8_lossy(slice));
+                    }
+                    self.raw_pos += take;
+                    if self.raw_pos == self.raw_buf.len() {
+                        self.raw_buf.clear();
+                        self.raw_pos = 0;
+                        self.raw_is_ascii = false;
+                    }
+                    self.lineno += 1;
+                    return Ok(true);
                 }
+                if self.raw_is_ascii {
+                    unsafe { dst.as_mut_vec().extend_from_slice(avail) };
+                } else if let Ok(s) = std::str::from_utf8(avail) {
+                    dst.push_str(s);
+                } else {
+                    dst.push_str(&String::from_utf8_lossy(avail));
+                }
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+            }
+            if self.is_eof_reached {
+                self.eof = true;
+                if dst.is_empty() {
+                    return Ok(false);
+                }
+                self.lineno += 1;
+                return Ok(true);
+            }
+            if self.fill_raw_buf()? == 0 {
+                if dst.is_empty() {
+                    return Ok(false);
+                }
+                self.lineno += 1;
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Read up to `max_bytes` raw bytes (used for `$/ = \N`).
+    pub fn read_n_bytes(&mut self, max_bytes: usize) -> std::io::Result<Option<String>> {
+        if max_bytes == 0 {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(max_bytes.min(65536));
+        while out.len() < max_bytes {
+            if self.raw_pos < self.raw_buf.len() {
+                let avail = &self.raw_buf[self.raw_pos..];
+                let need = max_bytes - out.len();
+                let take = avail.len().min(need);
+                out.extend_from_slice(&avail[..take]);
+                self.raw_pos += take;
+                if self.raw_pos == self.raw_buf.len() {
+                    self.raw_buf.clear();
+                    self.raw_pos = 0;
+                }
+                continue;
+            }
+            if self.is_eof_reached {
+                break;
+            }
+            let chunk = self.read_some((max_bytes - out.len()).max(4096).min(65536))?;
+            if chunk.is_empty() {
+                self.is_eof_reached = true;
+                break;
             }
             self.raw_buf = chunk;
             self.raw_pos = 0;
         }
+        if out.is_empty() {
+            self.eof = true;
+            return Ok(None);
+        }
+        self.lineno += 1;
+        Ok(Some(String::from_utf8_lossy(&out).into_owned()))
     }
 }
 
 #[inline]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() == 1 {
-        return haystack.iter().position(|&b| b == needle[0]);
+        return memchr::memchr(needle[0], haystack);
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Fast open-addressed power-of-2 hash table keyed by 64-bit `TAG_SSTR` `Value`
+/// (`Value::UNDEF` marks empty slots). 1 multiply + 1 load + 1 compare per lookup!
+pub struct SmallKeyMap {
+    slots: Vec<(Value, Value)>,
+    mask: usize,
+    shift: u32,
+    len: usize,
+}
+
+impl SmallKeyMap {
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        let p = cap.max(8).next_power_of_two();
+        Self {
+            slots: vec![(Value::UNDEF, Value::UNDEF); p],
+            mask: p - 1,
+            shift: 64 - p.trailing_zeros(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn hash_idx(&self, k: Value) -> usize {
+        (k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let new_mask = new_cap - 1;
+        let new_shift = 64 - new_cap.trailing_zeros();
+        let mut next = vec![(Value::UNDEF, Value::UNDEF); new_cap];
+        for &(k, v) in &self.slots {
+            if !k.is_undef() {
+                let mut i = (k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> new_shift) as usize;
+                while !next[i].0.is_undef() {
+                    i = (i + 1) & new_mask;
+                }
+                next[i] = (k, v);
+            }
+        }
+        self.slots = next;
+        self.mask = new_mask;
+        self.shift = new_shift;
+    }
+
+    #[inline]
+    pub fn get(&self, k: &Value) -> Option<&Value> {
+        let mut i = self.hash_idx(*k);
+        loop {
+            let entry = unsafe { self.slots.get_unchecked(i) };
+            if entry.0 == *k {
+                return Some(&entry.1);
+            }
+            if entry.0.is_undef() {
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, k: &Value) -> Option<&mut Value> {
+        let mut i = self.hash_idx(*k);
+        loop {
+            let slot_k = unsafe { self.slots.get_unchecked(i).0 };
+            if slot_k == *k {
+                return Some(unsafe { &mut self.slots.get_unchecked_mut(i).1 });
+            }
+            if slot_k.is_undef() {
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_new(&mut self, i: usize, k: Value, v: Value) {
+        if (self.len + 1) * 12 >= (self.mask + 1) * 7 {
+            self.grow();
+            let mut j = self.hash_idx(k);
+            while !unsafe { self.slots.get_unchecked(j).0.is_undef() } {
+                j = (j + 1) & self.mask;
+            }
+            unsafe { *self.slots.get_unchecked_mut(j) = (k, v); }
+        } else {
+            unsafe { *self.slots.get_unchecked_mut(i) = (k, v); }
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn insert(&mut self, k: Value, v: Value) -> Option<Value> {
+        let mut i = self.hash_idx(k);
+        loop {
+            let entry = unsafe { self.slots.get_unchecked_mut(i) };
+            if entry.0 == k {
+                let old = entry.1;
+                entry.1 = v;
+                return Some(old);
+            }
+            if entry.0.is_undef() {
+                self.insert_new(i, k, v);
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    /// Single-probe increment/insert for `SmallKeyMap` (ZERO redundant re-hash on insert,
+    /// grow check only on new-key insertion!). Returns old inline-int `Value` on success, `Value::UNDEF` on fallback.
+    #[inline]
+    pub fn try_inc_int(&mut self, kv: Value, delta: i64) -> Value {
+        let mut i = self.hash_idx(kv);
+        loop {
+            let entry = unsafe { self.slots.get_unchecked_mut(i) };
+            if entry.0 == kv {
+                let old = entry.1;
+                if let Some(ii) = old.as_inline_int() {
+                    let next = ii + delta;
+                    if (crate::value::INT48_MIN..=crate::value::INT48_MAX).contains(&next) {
+                        let nv = Value::from_i48_unchecked(next);
+                        entry.1 = nv;
+                        return old;
+                    }
+                    return Value::UNDEF;
+                } else if old.is_undef() {
+                    let nv = Value::from_i48_unchecked(delta);
+                    entry.1 = nv;
+                    return Value::ZERO;
+                }
+                return Value::UNDEF;
+            }
+            if entry.0.is_undef() {
+                let nv = Value::from_i48_unchecked(delta);
+                self.insert_new(i, kv, nv);
+                return Value::ZERO;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    pub fn remove(&mut self, k: &Value) -> Option<Value> {
+        let mut i = self.hash_idx(*k);
+        loop {
+            let slot_k = self.slots[i].0;
+            if slot_k == *k {
+                let old = self.slots[i].1;
+                self.slots[i] = (Value::UNDEF, Value::UNDEF);
+                self.len -= 1;
+                let mut j = (i + 1) & self.mask;
+                while !self.slots[j].0.is_undef() {
+                    let entry = self.slots[j];
+                    self.slots[j] = (Value::UNDEF, Value::UNDEF);
+                    let mut p = self.hash_idx(entry.0);
+                    while !self.slots[p].0.is_undef() {
+                        p = (p + 1) & self.mask;
+                    }
+                    self.slots[p] = entry;
+                    j = (j + 1) & self.mask;
+                }
+                return Some(old);
+            }
+            if slot_k.is_undef() {
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
+        self.slots.iter().copied().filter(|e| !e.0.is_undef())
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = Value> + '_ {
+        self.slots.iter().filter(|e| !e.0.is_undef()).map(|e| e.0)
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
+        self.slots.iter().filter(|e| !e.0.is_undef()).map(|e| e.1)
+    }
+
+    pub fn into_values(self) -> Vec<Value> {
+        self.slots.into_iter().filter(|e| !e.0.is_undef()).map(|e| e.1).collect()
+    }
+}
+
+pub type MedKey = [u64; 2];
+
+/// Branchless overlapping fixed-width copy for `len <= 24` (avoids `bl _memcpy` in hot loops).
+#[inline(always)]
+pub(crate) unsafe fn copy_short_bytes_le24(src: *const u8, dst: *mut u8, len: usize) {
+    if len >= 16 {
+        let a = std::ptr::read_unaligned(src as *const u64);
+        let b = std::ptr::read_unaligned(src.add(8) as *const u64);
+        let c = std::ptr::read_unaligned(src.add(len - 8) as *const u64);
+        std::ptr::write_unaligned(dst as *mut u64, a);
+        std::ptr::write_unaligned(dst.add(8) as *mut u64, b);
+        std::ptr::write_unaligned(dst.add(len - 8) as *mut u64, c);
+    } else if len >= 8 {
+        let a = std::ptr::read_unaligned(src as *const u64);
+        let b = std::ptr::read_unaligned(src.add(len - 8) as *const u64);
+        std::ptr::write_unaligned(dst as *mut u64, a);
+        std::ptr::write_unaligned(dst.add(len - 8) as *mut u64, b);
+    } else if len >= 4 {
+        let a = std::ptr::read_unaligned(src as *const u32);
+        let b = std::ptr::read_unaligned(src.add(len - 4) as *const u32);
+        std::ptr::write_unaligned(dst as *mut u32, a);
+        std::ptr::write_unaligned(dst.add(len - 4) as *mut u32, b);
+    } else if len >= 2 {
+        let a = std::ptr::read_unaligned(src as *const u16);
+        let b = std::ptr::read_unaligned(src.add(len - 2) as *const u16);
+        std::ptr::write_unaligned(dst as *mut u16, a);
+        std::ptr::write_unaligned(dst.add(len - 2) as *mut u16, b);
+    } else if len == 1 {
+        *dst = *src;
+    }
+}
+
+#[inline(always)]
+pub fn pack_med_key(s: &str) -> Option<MedKey> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len > 15 {
+        return None;
+    }
+    let mut buf = [0u64; 2];
+    unsafe {
+        let dst = buf.as_mut_ptr() as *mut u8;
+        *dst = (len + 1) as u8;
+        copy_short_bytes_le24(bytes.as_ptr(), dst.add(1), len);
+    }
+    Some(buf)
+}
+
+#[inline(always)]
+fn med_key_as_str(k: &MedKey) -> &str {
+    unsafe {
+        let p = k.as_ptr() as *const u8;
+        let len = (*p).saturating_sub(1) as usize;
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(p.add(1), len))
+    }
+}
+
+#[inline]
+pub fn unpack_med_key(k: MedKey) -> String {
+    med_key_as_str(&k).to_owned()
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MedSlot {
+    key: MedKey,
+    val: Value,
+}
+
+/// Fast open-addressed power-of-2 hash table keyed by inline 16-byte `MedKey` (<= 15 UTF-8 bytes;
+/// `key[0] == 0` = empty). Exact 24-byte slot, zero heap `String` per key!
+pub struct MedKeyMap {
+    slots: Vec<MedSlot>,
+    mask: usize,
+    shift: u32,
+    len: usize,
+    last_idx: std::cell::Cell<usize>,
+}
+
+impl MedKeyMap {
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        let p = cap.max(8).next_power_of_two();
+        Self {
+            slots: vec![MedSlot { key: [0, 0], val: Value::UNDEF }; p],
+            mask: p - 1,
+            shift: 64 - p.trailing_zeros(),
+            len: 0,
+            last_idx: std::cell::Cell::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn hash_idx_key(&self, k: MedKey) -> usize {
+        ((k[0] ^ k[1].wrapping_mul(0x517c_c1b7_2722_0a95)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            >> self.shift) as usize
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let new_mask = new_cap - 1;
+        let new_shift = 64 - new_cap.trailing_zeros();
+        let mut next = vec![MedSlot { key: [0, 0], val: Value::UNDEF }; new_cap];
+        for &e in &self.slots {
+            if e.key[0] != 0 {
+                let mut i = ((e.key[0] ^ e.key[1].wrapping_mul(0x517c_c1b7_2722_0a95))
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    >> new_shift) as usize;
+                while next[i].key[0] != 0 {
+                    i = (i + 1) & new_mask;
+                }
+                next[i] = e;
+            }
+        }
+        self.slots = next;
+        self.mask = new_mask;
+        self.shift = new_shift;
+        self.last_idx.set(0);
+    }
+
+    #[inline]
+    pub fn get(&self, k: MedKey) -> Option<&Value> {
+        let mut i = self.hash_idx_key(k);
+        loop {
+            let entry = unsafe { self.slots.get_unchecked(i) };
+            if entry.key == k {
+                self.last_idx.set(i);
+                return Some(&entry.val);
+            }
+            if entry.key[0] == 0 {
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, k: MedKey) -> Option<&mut Value> {
+        let mru = self.last_idx.get();
+        let mru_hit = unsafe { self.slots.get_unchecked(mru).key == k };
+        if mru_hit {
+            return Some(unsafe { &mut self.slots.get_unchecked_mut(mru).val });
+        }
+        let mut i = self.hash_idx_key(k);
+        loop {
+            let slot_k = unsafe { self.slots.get_unchecked(i).key };
+            if slot_k == k {
+                self.last_idx.set(i);
+                return Some(unsafe { &mut self.slots.get_unchecked_mut(i).val });
+            }
+            if slot_k[0] == 0 {
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_new(&mut self, i: usize, k: MedKey, v: Value, update_mru: bool) {
+        if (self.len + 1) * 10 >= (self.mask + 1) * 7 {
+            self.grow();
+            let mut j = self.hash_idx_key(k);
+            while unsafe { self.slots.get_unchecked(j).key[0] != 0 } {
+                j = (j + 1) & self.mask;
+            }
+            unsafe { *self.slots.get_unchecked_mut(j) = MedSlot { key: k, val: v }; }
+            if update_mru {
+                self.last_idx.set(j);
+            }
+        } else {
+            unsafe { *self.slots.get_unchecked_mut(i) = MedSlot { key: k, val: v }; }
+            if update_mru {
+                self.last_idx.set(i);
+            }
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn insert(&mut self, k: MedKey, v: Value) -> Option<Value> {
+        let mru = self.last_idx.get();
+        {
+            let me = unsafe { self.slots.get_unchecked_mut(mru) };
+            if me.key == k {
+                let old = me.val;
+                me.val = v;
+                return Some(old);
+            }
+        }
+        let mut i = self.hash_idx_key(k);
+        loop {
+            let entry = unsafe { self.slots.get_unchecked_mut(i) };
+            if entry.key == k {
+                let old = entry.val;
+                entry.val = v;
+                self.last_idx.set(i);
+                return Some(old);
+            }
+            if entry.key[0] == 0 {
+                self.insert_new(i, k, v, true);
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    pub fn try_inc_int(&mut self, k: MedKey, delta: i64) -> Value {
+        let mut i = self.hash_idx_key(k);
+        loop {
+            let entry = unsafe { self.slots.get_unchecked_mut(i) };
+            if entry.key == k {
+                let old = entry.val;
+                if let Some(ii) = old.as_inline_int() {
+                    let next = ii + delta;
+                    if (crate::value::INT48_MIN..=crate::value::INT48_MAX).contains(&next) {
+                        let nv = Value::from_i48_unchecked(next);
+                        entry.val = nv;
+                        return old;
+                    }
+                    return Value::UNDEF;
+                } else if old.is_undef() {
+                    let nv = Value::from_i48_unchecked(delta);
+                    entry.val = nv;
+                    return Value::ZERO;
+                }
+                return Value::UNDEF;
+            }
+            if entry.key[0] == 0 {
+                let nv = Value::from_i48_unchecked(delta);
+                self.insert_new(i, k, nv, false);
+                return Value::ZERO;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    pub fn remove(&mut self, k: MedKey) -> Option<Value> {
+        let mut i = self.hash_idx_key(k);
+        loop {
+            let slot_k = self.slots[i].key;
+            if slot_k == k {
+                let old = self.slots[i].val;
+                self.slots[i] = MedSlot { key: [0, 0], val: Value::UNDEF };
+                self.len -= 1;
+                let mut j = (i + 1) & self.mask;
+                while self.slots[j].key[0] != 0 {
+                    let entry = self.slots[j];
+                    self.slots[j] = MedSlot { key: [0, 0], val: Value::UNDEF };
+                    let mut p = self.hash_idx_key(entry.key);
+                    while self.slots[p].key[0] != 0 {
+                        p = (p + 1) & self.mask;
+                    }
+                    self.slots[p] = entry;
+                    j = (j + 1) & self.mask;
+                }
+                self.last_idx.set(0);
+                return Some(old);
+            }
+            if slot_k[0] == 0 {
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (MedKey, Value)> + '_ {
+        self.slots
+            .iter()
+            .filter(|e| e.key[0] != 0)
+            .map(|e| (e.key, e.val))
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = MedKey> + '_ {
+        self.slots
+            .iter()
+            .filter(|e| e.key[0] != 0)
+            .map(|e| e.key)
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
+        self.slots.iter().filter(|e| e.key[0] != 0).map(|e| e.val)
+    }
+
+    pub fn into_values(self) -> Vec<Value> {
+        self.slots.into_iter().filter(|e| e.key[0] != 0).map(|e| e.val).collect()
+    }
+}
+
+/// Fast unaligned word-at-a-time byte equality check (avoids `bl _bcmp` in hot hash loops).
+#[inline(always)]
+unsafe fn bytes_eq_fast(a: *const u8, b: *const u8, len: usize) -> bool {
+    if len <= 24 {
+        if len >= 16 {
+            let d0 = std::ptr::read_unaligned(a as *const u64)
+                ^ std::ptr::read_unaligned(b as *const u64);
+            let d1 = std::ptr::read_unaligned(a.add(8) as *const u64)
+                ^ std::ptr::read_unaligned(b.add(8) as *const u64);
+            let d2 = std::ptr::read_unaligned(a.add(len - 8) as *const u64)
+                ^ std::ptr::read_unaligned(b.add(len - 8) as *const u64);
+            (d0 | d1 | d2) == 0
+        } else if len >= 8 {
+            let d0 = std::ptr::read_unaligned(a as *const u64)
+                ^ std::ptr::read_unaligned(b as *const u64);
+            let d1 = std::ptr::read_unaligned(a.add(len - 8) as *const u64)
+                ^ std::ptr::read_unaligned(b.add(len - 8) as *const u64);
+            (d0 | d1) == 0
+        } else if len >= 4 {
+            std::ptr::read_unaligned(a as *const u32) == std::ptr::read_unaligned(b as *const u32)
+                && std::ptr::read_unaligned(a.add(len - 4) as *const u32)
+                    == std::ptr::read_unaligned(b.add(len - 4) as *const u32)
+        } else if len >= 2 {
+            std::ptr::read_unaligned(a as *const u16) == std::ptr::read_unaligned(b as *const u16)
+                && std::ptr::read_unaligned(a.add(len - 2) as *const u16)
+                    == std::ptr::read_unaligned(b.add(len - 2) as *const u16)
+        } else if len == 1 {
+            *a == *b
+        } else {
+            true
+        }
+    } else {
+        let mut off = 0usize;
+        while off + 8 <= len {
+            if std::ptr::read_unaligned(a.add(off) as *const u64)
+                != std::ptr::read_unaligned(b.add(off) as *const u64)
+            {
+                return false;
+            }
+            off += 8;
+        }
+        std::ptr::read_unaligned(a.add(len - 8) as *const u64)
+            == std::ptr::read_unaligned(b.add(len - 8) as *const u64)
+    }
+}
+
+/// Fast unrolled byte hasher returning a guaranteed non-zero 64-bit hash (`h | 1`).
+#[inline(always)]
+fn hash_bytes_fast(b: &[u8]) -> u64 {
+    let len = b.len();
+    let p = b.as_ptr();
+    unsafe {
+        if len <= 24 {
+            if len >= 16 {
+                let w0 = std::ptr::read_unaligned(p as *const u64);
+                let w1 = std::ptr::read_unaligned(p.add(8) as *const u64);
+                let w2 = std::ptr::read_unaligned(p.add(len - 8) as *const u64);
+                let mut h = (w0 ^ w1.rotate_left(23)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h = (h ^ w2 ^ (len as u64)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+                return (h ^ (h >> 33)) | 1;
+            } else if len >= 8 {
+                let w0 = std::ptr::read_unaligned(p as *const u64);
+                let w1 = std::ptr::read_unaligned(p.add(len - 8) as *const u64);
+                let mut h = (w0 ^ (len as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h = (h ^ w1).wrapping_mul(0xff51_afd7_ed55_8ccd);
+                return (h ^ (h >> 33)) | 1;
+            }
+            let mut h = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517c_c1b7_2722_0a95;
+            if len >= 4 {
+                let w0 = std::ptr::read_unaligned(p as *const u32) as u64;
+                let w1 = std::ptr::read_unaligned(p.add(len - 4) as *const u32) as u64;
+                h = (h ^ w0 ^ (w1 << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            } else {
+                for i in 0..len {
+                    h = (h ^ (*p.add(i) as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                }
+            }
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h ^= h >> 33;
+            h | 1
+        } else {
+            let mut h = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517c_c1b7_2722_0a95;
+            let mut off = 0usize;
+            while off + 8 <= len {
+                let w = std::ptr::read_unaligned(p.add(off) as *const u64);
+                h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                off += 8;
+            }
+            if off < len {
+                let w = std::ptr::read_unaligned(p.add(len - 8) as *const u64);
+                h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h ^= h >> 33;
+            h | 1
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct ArenaSlot {
+    hash: u64,
+    off: u32,
+    len: u32,
+    val: Value,
+}
+
+/// General arena-backed open-addressed hash table for arbitrary-length UTF-8 string keys
+/// (`hash == 0` = empty). Exact 24-byte slot, zero per-key heap `String` allocations.
+pub struct ArenaStrMap {
+    slots: Vec<ArenaSlot>,
+    arena: Vec<u8>,
+    mask: usize,
+    shift: u32,
+    len: usize,
+    dead_bytes: usize,
+}
+
+impl ArenaStrMap {
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        let p = cap.max(8).next_power_of_two();
+        Self {
+            slots: vec![ArenaSlot { hash: 0, off: 0, len: 0, val: Value::UNDEF }; p],
+            arena: Vec::new(),
+            mask: p - 1,
+            shift: 64 - p.trailing_zeros(),
+            len: 0,
+            dead_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn idx(&self, h: u64) -> usize {
+        (h >> self.shift) as usize
+    }
+
+    #[inline(always)]
+    fn slot_eq(&self, e: ArenaSlot, h: u64, kb: &[u8]) -> bool {
+        if e.hash != h || e.len as usize != kb.len() {
+            return false;
+        }
+        let start = e.off as usize;
+        unsafe { bytes_eq_fast(self.arena.as_ptr().add(start), kb.as_ptr(), kb.len()) }
+    }
+
+    #[inline]
+    fn alloc_key_bytes(&mut self, kb: &[u8]) -> (u32, u32) {
+        if self.arena.len().saturating_add(kb.len()) > u32::MAX as usize {
+            self.compact_arena();
+        }
+        assert!(
+            self.arena.len().saturating_add(kb.len()) <= u32::MAX as usize,
+            "ArenaStrMap arena exceeded u32::MAX bytes"
+        );
+        let off = self.arena.len() as u32;
+        self.arena.extend_from_slice(kb);
+        (off, kb.len() as u32)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact_arena(&mut self) {
+        let mut next = Vec::with_capacity(self.arena.len().saturating_sub(self.dead_bytes));
+        for e in &mut self.slots {
+            if e.hash != 0 {
+                let start = e.off as usize;
+                let end = start + e.len as usize;
+                let new_off = next.len() as u32;
+                next.extend_from_slice(&self.arena[start..end]);
+                e.off = new_off;
+            }
+        }
+        self.arena = next;
+        self.dead_bytes = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let new_mask = new_cap - 1;
+        let new_shift = 64 - new_cap.trailing_zeros();
+        let mut next = vec![ArenaSlot { hash: 0, off: 0, len: 0, val: Value::UNDEF }; new_cap];
+        for &e in &self.slots {
+            if e.hash != 0 {
+                let mut i = (e.hash >> new_shift) as usize;
+                while next[i].hash != 0 {
+                    i = (i + 1) & new_mask;
+                }
+                next[i] = e;
+            }
+        }
+        self.slots = next;
+        self.mask = new_mask;
+        self.shift = new_shift;
+        if self.dead_bytes > 0 {
+            self.compact_arena();
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, k: &str) -> Option<&Value> {
+        let kb = k.as_bytes();
+        let h = hash_bytes_fast(kb);
+        let mut i = self.idx(h);
+        loop {
+            let entry = unsafe { *self.slots.get_unchecked(i) };
+            if entry.hash == 0 {
+                return None;
+            }
+            if self.slot_eq(entry, h, kb) {
+                return Some(unsafe { &self.slots.get_unchecked(i).val });
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, k: &str) -> Option<&mut Value> {
+        let kb = k.as_bytes();
+        let h = hash_bytes_fast(kb);
+        let mut i = self.idx(h);
+        loop {
+            let entry = unsafe { *self.slots.get_unchecked(i) };
+            if entry.hash == 0 {
+                return None;
+            }
+            if self.slot_eq(entry, h, kb) {
+                return Some(unsafe { &mut self.slots.get_unchecked_mut(i).val });
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_new(&mut self, i: usize, h: u64, kb: &[u8], v: Value) {
+        if (self.len + 1) * 10 >= (self.mask + 1) * 7 {
+            self.grow();
+            let (off, len) = self.alloc_key_bytes(kb);
+            let mut j = self.idx(h);
+            while unsafe { self.slots.get_unchecked(j).hash != 0 } {
+                j = (j + 1) & self.mask;
+            }
+            unsafe {
+                *self.slots.get_unchecked_mut(j) = ArenaSlot { hash: h, off, len, val: v };
+            }
+        } else {
+            let (off, len) = self.alloc_key_bytes(kb);
+            unsafe {
+                *self.slots.get_unchecked_mut(i) = ArenaSlot { hash: h, off, len, val: v };
+            }
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn insert(&mut self, k: &str, v: Value) -> Option<Value> {
+        let kb = k.as_bytes();
+        let h = hash_bytes_fast(kb);
+        let mut i = self.idx(h);
+        loop {
+            let entry = unsafe { *self.slots.get_unchecked(i) };
+            if entry.hash == 0 {
+                self.insert_new(i, h, kb, v);
+                return None;
+            }
+            if self.slot_eq(entry, h, kb) {
+                let slot = unsafe { self.slots.get_unchecked_mut(i) };
+                let old = slot.val;
+                slot.val = v;
+                return Some(old);
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    pub fn try_inc_int(&mut self, k: &str, delta: i64) -> Value {
+        let kb = k.as_bytes();
+        let h = hash_bytes_fast(kb);
+        let mask = self.mask;
+        let mut i = self.idx(h);
+        let slots_ptr = self.slots.as_mut_ptr();
+        let arena_ptr = self.arena.as_ptr();
+        loop {
+            let slot = unsafe { &mut *slots_ptr.add(i) };
+            let sh = slot.hash;
+            if sh == 0 {
+                let nv = Value::from_i48_unchecked(delta);
+                self.insert_new(i, h, kb, nv);
+                return Value::ZERO;
+            }
+            if sh == h
+                && slot.len as usize == kb.len()
+                && unsafe { bytes_eq_fast(arena_ptr.add(slot.off as usize), kb.as_ptr(), kb.len()) }
+            {
+                let old = slot.val;
+                if let Some(ii) = old.as_inline_int() {
+                    let next = ii + delta;
+                    if (crate::value::INT48_MIN..=crate::value::INT48_MAX).contains(&next) {
+                        let nv = Value::from_i48_unchecked(next);
+                        slot.val = nv;
+                        return old;
+                    }
+                    return Value::UNDEF;
+                } else if old.is_undef() {
+                    let nv = Value::from_i48_unchecked(delta);
+                    slot.val = nv;
+                    return Value::ZERO;
+                }
+                return Value::UNDEF;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    pub fn remove(&mut self, k: &str) -> Option<Value> {
+        let kb = k.as_bytes();
+        let h = hash_bytes_fast(kb);
+        let mut i = self.idx(h);
+        loop {
+            let entry = self.slots[i];
+            if entry.hash == 0 {
+                return None;
+            }
+            if self.slot_eq(entry, h, kb) {
+                let old = entry.val;
+                let removed_len = entry.len as usize;
+                self.slots[i] = ArenaSlot { hash: 0, off: 0, len: 0, val: Value::UNDEF };
+                self.len -= 1;
+                self.dead_bytes += removed_len;
+                let mut j = (i + 1) & self.mask;
+                while self.slots[j].hash != 0 {
+                    let moved = self.slots[j];
+                    self.slots[j] = ArenaSlot { hash: 0, off: 0, len: 0, val: Value::UNDEF };
+                    let mut p = self.idx(moved.hash);
+                    while self.slots[p].hash != 0 {
+                        p = (p + 1) & self.mask;
+                    }
+                    self.slots[p] = moved;
+                    j = (j + 1) & self.mask;
+                }
+                if self.arena.len() > 4096 && self.dead_bytes * 2 >= self.arena.len() {
+                    self.compact_arena();
+                }
+                return Some(old);
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Value)> + '_ {
+        self.slots.iter().filter(|e| e.hash != 0).map(|e| {
+            let start = e.off as usize;
+            let end = start + e.len as usize;
+            let s = unsafe { std::str::from_utf8_unchecked(&self.arena[start..end]) };
+            (s, e.val)
+        })
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
+        self.slots.iter().filter(|e| e.hash != 0).map(|e| {
+            let start = e.off as usize;
+            let end = start + e.len as usize;
+            unsafe { std::str::from_utf8_unchecked(&self.arena[start..end]) }
+        })
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
+        self.slots.iter().filter(|e| e.hash != 0).map(|e| e.val)
+    }
+
+    pub fn into_values(self) -> Vec<Value> {
+        self.slots.into_iter().filter(|e| e.hash != 0).map(|e| e.val).collect()
+    }
+}
+
+/// Fast 4-tier hybrid Perl hash:
+/// 1. `Small`: inline 1..=3 entry flat array (zero `HashMap` alloc for tiny hashes/objects).
+/// 2. `SmallKeys`: open-addressed `SmallKeyMap` keyed directly by 64-bit `TAG_SSTR` (<= 6 bytes).
+/// 3. `MedKeys`: open-addressed `MedKeyMap` keyed directly by inline 16-byte `MedKey` (<= 15 bytes).
+/// 4. `Map`: arena-backed open-addressed `ArenaStrMap` for arbitrary-length UTF-8 string keys.
+pub enum PerlHash {
+    Small {
+        entries: [(Value, Value); 4],
+        len: u8,
+    },
+    SmallKeys(SmallKeyMap),
+    MedKeys(MedKeyMap),
+    Map(ArenaStrMap),
+}
+
+impl Default for PerlHash {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PerlHash {
+    #[inline]
+    pub const fn new() -> Self {
+        PerlHash::Small {
+            entries: [(Value::UNDEF, Value::UNDEF); 4],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        if cap <= 4 {
+            Self::new()
+        } else {
+            PerlHash::Map(ArenaStrMap::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            PerlHash::Small { len, .. } => *len as usize,
+            PerlHash::SmallKeys(m) => m.len(),
+            PerlHash::MedKeys(m) => m.len(),
+            PerlHash::Map(m) => m.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get_str(&self, key: &str) -> Option<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                let sstr = Value::from_small_str(key)?;
+                for i in 0..n {
+                    if entries[i].0 == sstr {
+                        return Some(entries[i].1);
+                    }
+                }
+                None
+            }
+            PerlHash::SmallKeys(m) => {
+                let sstr = Value::from_small_str(key)?;
+                m.get(&sstr).copied()
+            }
+            PerlHash::MedKeys(m) => {
+                let mk = pack_med_key(key)?;
+                m.get(mk).copied()
+            }
+            PerlHash::Map(m) => m.get(key).copied(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                let sstr = Value::from_small_str(key)?;
+                for i in 0..n {
+                    if entries[i].0 == sstr {
+                        return Some(&entries[i].1);
+                    }
+                }
+                None
+            }
+            PerlHash::SmallKeys(m) => {
+                let sstr = Value::from_small_str(key)?;
+                m.get(&sstr)
+            }
+            PerlHash::MedKeys(m) => {
+                let mk = pack_med_key(key)?;
+                m.get(mk)
+            }
+            PerlHash::Map(m) => m.get(key),
+        }
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get_str(key).is_some()
+    }
+
+    /// Fast lookup by `Value` key when caller already has a `TAG_SSTR` or string value.
+    #[inline]
+    pub fn get_by_val(&self, kv: Value, key_fallback: &str) -> Option<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                if kv.is_small_str() {
+                    for i in 0..(*len as usize) {
+                        if entries[i].0 == kv {
+                            return Some(entries[i].1);
+                        }
+                    }
+                    return None;
+                }
+                self.get_str(key_fallback)
+            }
+            PerlHash::SmallKeys(m) => {
+                if kv.is_small_str() {
+                    m.get(&kv).copied()
+                } else {
+                    let sstr = Value::from_small_str(key_fallback)?;
+                    m.get(&sstr).copied()
+                }
+            }
+            PerlHash::MedKeys(m) => {
+                if let Some((b, l)) = kv.as_small_str() {
+                    let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                    let mk = pack_med_key(s)?;
+                    m.get(mk).copied()
+                } else {
+                    let mk = pack_med_key(key_fallback)?;
+                    m.get(mk).copied()
+                }
+            }
+            PerlHash::Map(m) => {
+                if let Some((b, l)) = kv.as_small_str() {
+                    let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                    m.get(s).copied()
+                } else {
+                    m.get(key_fallback).copied()
+                }
+            }
+        }
+    }
+
+    /// Insert using a `String` key, updating existing keys in place without allocating.
+    /// Returns the replaced old value (if any) for the caller to release.
+    pub fn insert(&mut self, key: String, val: Value) -> Option<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                if let Some(sstr) = Value::from_small_str(&key) {
+                    for i in 0..n {
+                        if entries[i].0 == sstr {
+                            let old = entries[i].1;
+                            entries[i].1 = val;
+                            return Some(old);
+                        }
+                    }
+                    if n < 4 {
+                        entries[n] = (sstr, val);
+                        *len = (n + 1) as u8;
+                        return None;
+                    }
+                    // Promote Small -> SmallKeys (zero String key alloc!)
+                    let mut smap = SmallKeyMap::with_capacity(8);
+                    for i in 0..n {
+                        smap.insert(entries[i].0, entries[i].1);
+                    }
+                    let old = smap.insert(sstr, val);
+                    *self = PerlHash::SmallKeys(smap);
+                    return old;
+                }
+                if let Some(mk) = pack_med_key(&key) {
+                    let mut mmap = MedKeyMap::with_capacity(8);
+                    for i in 0..n {
+                        if let Some((b, l)) = entries[i].0.as_small_str() {
+                            let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                            if let Some(emk) = pack_med_key(s) {
+                                mmap.insert(emk, entries[i].1);
+                            }
+                        }
+                    }
+                    let old = mmap.insert(mk, val);
+                    *self = PerlHash::MedKeys(mmap);
+                    return old;
+                }
+                // Promote Small -> Map
+                let mut map = ArenaStrMap::with_capacity(8);
+                for i in 0..n {
+                    if let Some((b, l)) = entries[i].0.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        map.insert(s, entries[i].1);
+                    }
+                }
+                let old = map.insert(&key, val);
+                *self = PerlHash::Map(map);
+                old
+            }
+            PerlHash::SmallKeys(sm) => {
+                if let Some(sstr) = Value::from_small_str(&key) {
+                    return sm.insert(sstr, val);
+                }
+                if let Some(mk) = pack_med_key(&key) {
+                    let mut mmap = MedKeyMap::with_capacity((sm.len() + 4).next_power_of_two());
+                    let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                    for (kv, v) in old_sm.iter() {
+                        if let Some((b, l)) = kv.as_small_str() {
+                            let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                            if let Some(emk) = pack_med_key(s) {
+                                mmap.insert(emk, v);
+                            }
+                        }
+                    }
+                    let old = mmap.insert(mk, val);
+                    *self = PerlHash::MedKeys(mmap);
+                    return old;
+                }
+                // Promote SmallKeys -> Map
+                let mut map = ArenaStrMap::with_capacity(sm.len() + 4);
+                let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                for (kv, v) in old_sm.iter() {
+                    if let Some((b, l)) = kv.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        map.insert(s, v);
+                    }
+                }
+                let old = map.insert(&key, val);
+                *self = PerlHash::Map(map);
+                old
+            }
+            PerlHash::MedKeys(mm) => {
+                if let Some(mk) = pack_med_key(&key) {
+                    return mm.insert(mk, val);
+                }
+                // Promote MedKeys -> Map
+                let mut map = ArenaStrMap::with_capacity(mm.len() + 4);
+                let old_mm = std::mem::replace(mm, MedKeyMap::with_capacity(8));
+                for (mk, v) in old_mm.iter() {
+                    map.insert(med_key_as_str(&mk), v);
+                }
+                let old = map.insert(&key, val);
+                *self = PerlHash::Map(map);
+                old
+            }
+            PerlHash::Map(m) => m.insert(&key, val),
+        }
+    }
+
+    /// Ultra-fast insert when key is already a 6-byte `TAG_SSTR` (zero byte copy, zero re-pack).
+    #[inline]
+    pub fn insert_small_key(&mut self, kv: Value, val: Value) -> Option<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                for i in 0..n {
+                    if entries[i].0 == kv {
+                        let old = entries[i].1;
+                        entries[i].1 = val;
+                        return Some(old);
+                    }
+                }
+                if n < 4 {
+                    entries[n] = (kv, val);
+                    *len = (n + 1) as u8;
+                    return None;
+                }
+                let mut smap = SmallKeyMap::with_capacity(8);
+                for i in 0..n {
+                    smap.insert(entries[i].0, entries[i].1);
+                }
+                let old = smap.insert(kv, val);
+                *self = PerlHash::SmallKeys(smap);
+                old
+            }
+            PerlHash::SmallKeys(sm) => sm.insert(kv, val),
+            PerlHash::MedKeys(mm) => {
+                let (b, l) = kv.as_small_str()?;
+                let k = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                let mk = pack_med_key(k)?;
+                mm.insert(mk, val)
+            }
+            PerlHash::Map(m) => {
+                let (b, l) = kv.as_small_str()?;
+                let k = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                m.insert(k, val)
+            }
+        }
+    }
+
+    /// Fast insert taking borrowed `&str` — ZERO `String` allocation on update or <= 15B key!
+    #[inline]
+    pub fn insert_borrowed(&mut self, key: &str, val: Value) -> Option<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                if let Some(sstr) = Value::from_small_str(key) {
+                    for i in 0..n {
+                        if entries[i].0 == sstr {
+                            let old = entries[i].1;
+                            entries[i].1 = val;
+                            return Some(old);
+                        }
+                    }
+                    if n < 4 {
+                        entries[n] = (sstr, val);
+                        *len = (n + 1) as u8;
+                        return None;
+                    }
+                    let mut smap = SmallKeyMap::with_capacity(8);
+                    for i in 0..n {
+                        smap.insert(entries[i].0, entries[i].1);
+                    }
+                    let old = smap.insert(sstr, val);
+                    *self = PerlHash::SmallKeys(smap);
+                    return old;
+                }
+                if let Some(mk) = pack_med_key(key) {
+                    let mut mmap = MedKeyMap::with_capacity(8);
+                    for i in 0..n {
+                        if let Some((b, l)) = entries[i].0.as_small_str() {
+                            let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                            if let Some(emk) = pack_med_key(s) {
+                                mmap.insert(emk, entries[i].1);
+                            }
+                        }
+                    }
+                    let old = mmap.insert(mk, val);
+                    *self = PerlHash::MedKeys(mmap);
+                    return old;
+                }
+                self.insert(key.to_owned(), val)
+            }
+            PerlHash::SmallKeys(sm) => {
+                if let Some(sstr) = Value::from_small_str(key) {
+                    return sm.insert(sstr, val);
+                }
+                self.insert(key.to_owned(), val)
+            }
+            PerlHash::MedKeys(mm) => {
+                if let Some(mk) = pack_med_key(key) {
+                    return mm.insert(mk, val);
+                }
+                self.insert(key.to_owned(), val)
+            }
+            PerlHash::Map(m) => m.insert(key, val),
+        }
+    }
+
+    /// Fast lookup by already-packed `MedKey` (`<= 15` bytes).
+    #[inline]
+    pub fn get_med_key(&self, mk: MedKey) -> Option<Value> {
+        match self {
+            PerlHash::MedKeys(m) => m.get(mk).copied(),
+            PerlHash::Small { .. } | PerlHash::SmallKeys(_) | PerlHash::Map(_) => {
+                self.get_str(med_key_as_str(&mk))
+            }
+        }
+    }
+
+    /// Fast insert by already-packed `MedKey` (`<= 15` bytes).
+    #[inline(always)]
+    pub fn insert_med_key(&mut self, mk: MedKey, val: Value) -> Option<Value> {
+        match self {
+            PerlHash::MedKeys(mm) => mm.insert(mk, val),
+            _ => self.insert_med_key_slow(mk, val),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_med_key_slow(&mut self, mk: MedKey, val: Value) -> Option<Value> {
+        match self {
+            PerlHash::MedKeys(mm) => mm.insert(mk, val),
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                let mut mmap = MedKeyMap::with_capacity(8);
+                for i in 0..n {
+                    if let Some((b, l)) = entries[i].0.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        if let Some(emk) = pack_med_key(s) {
+                            mmap.insert(emk, entries[i].1);
+                        }
+                    }
+                }
+                let old = mmap.insert(mk, val);
+                *self = PerlHash::MedKeys(mmap);
+                old
+            }
+            PerlHash::SmallKeys(sm) => {
+                let mut mmap = MedKeyMap::with_capacity((sm.len() + 4).next_power_of_two());
+                let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                for (kv, v) in old_sm.iter() {
+                    if let Some((b, l)) = kv.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        if let Some(emk) = pack_med_key(s) {
+                            mmap.insert(emk, v);
+                        }
+                    }
+                }
+                let old = mmap.insert(mk, val);
+                *self = PerlHash::MedKeys(mmap);
+                old
+            }
+            PerlHash::Map(m) => m.insert(med_key_as_str(&mk), val),
+        }
+    }
+
+    /// Ultra-fast single-lookup integer increment for an already-packed `MedKey` (`<= 15` bytes).
+    /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
+    #[inline(always)]
+    pub fn try_inc_med_key(&mut self, mk: MedKey, delta: i64) -> Value {
+        match self {
+            PerlHash::MedKeys(mm) => mm.try_inc_int(mk, delta),
+            _ => self.try_inc_med_key_slow(mk, delta),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_inc_med_key_slow(&mut self, mk: MedKey, delta: i64) -> Value {
+        match self {
+            PerlHash::MedKeys(mm) => mm.try_inc_int(mk, delta),
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                let mut mmap = MedKeyMap::with_capacity(8);
+                for i in 0..n {
+                    if let Some((b, l)) = entries[i].0.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        if let Some(emk) = pack_med_key(s) {
+                            mmap.insert(emk, entries[i].1);
+                        }
+                    }
+                }
+                let res = mmap.try_inc_int(mk, delta);
+                *self = PerlHash::MedKeys(mmap);
+                res
+            }
+            PerlHash::SmallKeys(sm) => {
+                let mut mmap = MedKeyMap::with_capacity((sm.len() + 4).next_power_of_two());
+                let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                for (kv, v) in old_sm.iter() {
+                    if let Some((b, l)) = kv.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        if let Some(emk) = pack_med_key(s) {
+                            mmap.insert(emk, v);
+                        }
+                    }
+                }
+                let res = mmap.try_inc_int(mk, delta);
+                *self = PerlHash::MedKeys(mmap);
+                res
+            }
+            PerlHash::Map(m) => m.try_inc_int(med_key_as_str(&mk), delta),
+        }
+    }
+
+    /// Ultra-fast single-lookup integer increment when key is already a 6-byte `TAG_SSTR`.
+    /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
+    #[inline(always)]
+    pub fn try_inc_small_key(&mut self, kv: Value, delta: i64) -> Value {
+        match self {
+            PerlHash::SmallKeys(sm) => sm.try_inc_int(kv, delta),
+            _ => self.try_inc_small_key_slow(kv, delta),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_inc_small_key_slow(&mut self, kv: Value, delta: i64) -> Value {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                for i in 0..n {
+                    if entries[i].0 == kv {
+                        let old = entries[i].1;
+                        if let Some(ii) = old.as_inline_int() {
+                            let next = ii + delta;
+                            if (crate::value::INT48_MIN..=crate::value::INT48_MAX).contains(&next) {
+                                let nv = Value::from_i48_unchecked(next);
+                                entries[i].1 = nv;
+                                return old;
+                            }
+                            return Value::UNDEF;
+                        } else if old.is_undef() {
+                            let nv = Value::from_i48_unchecked(delta);
+                            entries[i].1 = nv;
+                            return Value::ZERO;
+                        }
+                        return Value::UNDEF;
+                    }
+                }
+                if n < 4 {
+                    let nv = Value::from_i48_unchecked(delta);
+                    entries[n] = (kv, nv);
+                    *len = (n + 1) as u8;
+                    return Value::ZERO;
+                }
+                let mut smap = SmallKeyMap::with_capacity(8);
+                for i in 0..n {
+                    smap.insert(entries[i].0, entries[i].1);
+                }
+                let nv = Value::from_i48_unchecked(delta);
+                smap.insert(kv, nv);
+                *self = PerlHash::SmallKeys(smap);
+                Value::ZERO
+            }
+            PerlHash::SmallKeys(sm) => sm.try_inc_int(kv, delta),
+            PerlHash::MedKeys(mm) => {
+                let Some((b, l)) = kv.as_small_str() else {
+                    return Value::UNDEF;
+                };
+                let k = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                let Some(mk) = pack_med_key(k) else {
+                    return Value::UNDEF;
+                };
+                mm.try_inc_int(mk, delta)
+            }
+            PerlHash::Map(m) => {
+                let Some((b, l)) = kv.as_small_str() else {
+                    return Value::UNDEF;
+                };
+                let k = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                m.try_inc_int(k, delta)
+            }
+        }
+    }
+
+    /// Fast single-lookup integer increment/decrement (`$h{$k}++`, `$_[0]->{n}++`)!
+    /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
+    #[inline]
+    pub fn try_inc_int(&mut self, key_val: Value, key_str: Option<&str>, delta: i64) -> Value {
+        if key_val.is_small_str() {
+            return self.try_inc_small_key(key_val, delta);
+        }
+        let Some(k) = key_str else {
+            return Value::UNDEF;
+        };
+        if let Some(kv) = Value::from_small_str(k) {
+            return self.try_inc_small_key(kv, delta);
+        }
+        if let Some(mk) = pack_med_key(k) {
+            match self {
+                PerlHash::MedKeys(mm) => return mm.try_inc_int(mk, delta),
+                PerlHash::Small { entries, len } => {
+                    let n = *len as usize;
+                    let mut mmap = MedKeyMap::with_capacity(8);
+                    for i in 0..n {
+                        if let Some((b, l)) = entries[i].0.as_small_str() {
+                            let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                            if let Some(emk) = pack_med_key(s) {
+                                mmap.insert(emk, entries[i].1);
+                            }
+                        }
+                    }
+                    let res = mmap.try_inc_int(mk, delta);
+                    *self = PerlHash::MedKeys(mmap);
+                    return res;
+                }
+                PerlHash::SmallKeys(sm) => {
+                    let mut mmap = MedKeyMap::with_capacity((sm.len() + 4).next_power_of_two());
+                    let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                    for (kv, v) in old_sm.iter() {
+                        if let Some((b, l)) = kv.as_small_str() {
+                            let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                            if let Some(emk) = pack_med_key(s) {
+                                mmap.insert(emk, v);
+                            }
+                        }
+                    }
+                    let res = mmap.try_inc_int(mk, delta);
+                    *self = PerlHash::MedKeys(mmap);
+                    return res;
+                }
+                PerlHash::Map(_) => {}
+            }
+        }
+        match self {
+            PerlHash::Map(m) => m.try_inc_int(k, delta),
+            _ => Value::UNDEF,
+        }
+    }
+
+    /// Fast integer increment for >15-byte string keys (skips `pack_med_key` check on `Map`).
+    /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
+    #[inline(always)]
+    pub fn try_inc_long_str(&mut self, k: &str, delta: i64) -> Value {
+        match self {
+            PerlHash::Map(m) => m.try_inc_int(k, delta),
+            _ => self.try_inc_long_str_slow(k, delta),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_inc_long_str_slow(&mut self, k: &str, delta: i64) -> Value {
+        self.try_inc_int(Value::UNDEF, Some(k), delta)
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                let sstr = Value::from_small_str(key)?;
+                for i in 0..n {
+                    if entries[i].0 == sstr {
+                        let old = entries[i].1;
+                        entries[i] = entries[n - 1];
+                        entries[n - 1] = (Value::UNDEF, Value::UNDEF);
+                        *len = (n - 1) as u8;
+                        return Some(old);
+                    }
+                }
+                None
+            }
+            PerlHash::SmallKeys(sm) => {
+                let sstr = Value::from_small_str(key)?;
+                sm.remove(&sstr)
+            }
+            PerlHash::MedKeys(mm) => {
+                let mk = pack_med_key(key)?;
+                mm.remove(mk)
+            }
+            PerlHash::Map(m) => m.remove(key),
+        }
+    }
+
+    pub fn keys_vec(&self) -> Vec<String> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let mut out = Vec::with_capacity(*len as usize);
+                for i in 0..(*len as usize) {
+                    if let Some((b, l)) = entries[i].0.as_small_str() {
+                        out.push(unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned());
+                    }
+                }
+                out
+            }
+            PerlHash::SmallKeys(sm) => {
+                let mut out = Vec::with_capacity(sm.len());
+                for kv in sm.keys() {
+                    if let Some((b, l)) = kv.as_small_str() {
+                        out.push(unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned());
+                    }
+                }
+                out
+            }
+            PerlHash::MedKeys(mm) => {
+                let mut out = Vec::with_capacity(mm.len());
+                for mk in mm.keys() {
+                    out.push(unpack_med_key(mk));
+                }
+                out
+            }
+            PerlHash::Map(m) => m.keys().map(|k| k.to_owned()).collect(),
+        }
+    }
+
+    pub fn values_vec(&self) -> Vec<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                entries[..(*len as usize)].iter().map(|e| e.1).collect()
+            }
+            PerlHash::SmallKeys(sm) => sm.values().collect(),
+            PerlHash::MedKeys(mm) => mm.values().collect(),
+            PerlHash::Map(m) => m.values().collect(),
+        }
+    }
+
+    pub fn entries_vec(&self) -> Vec<(String, Value)> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let mut out = Vec::with_capacity(*len as usize);
+                for i in 0..(*len as usize) {
+                    if let Some((b, l)) = entries[i].0.as_small_str() {
+                        out.push((
+                            unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned(),
+                            entries[i].1,
+                        ));
+                    }
+                }
+                out
+            }
+            PerlHash::SmallKeys(sm) => {
+                let mut out = Vec::with_capacity(sm.len());
+                for (kv, v) in sm.iter() {
+                    if let Some((b, l)) = kv.as_small_str() {
+                        out.push((
+                            unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned(),
+                            v,
+                        ));
+                    }
+                }
+                out
+            }
+            PerlHash::MedKeys(mm) => {
+                let mut out = Vec::with_capacity(mm.len());
+                for (mk, v) in mm.iter() {
+                    out.push((unpack_med_key(mk), v));
+                }
+                out
+            }
+            PerlHash::Map(m) => m.iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        }
+    }
+
+    pub fn into_values_vec(self) -> Vec<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                entries[..len as usize].iter().map(|e| e.1).collect()
+            }
+            PerlHash::SmallKeys(sm) => sm.into_values(),
+            PerlHash::MedKeys(mm) => mm.into_values(),
+            PerlHash::Map(m) => m.into_values(),
+        }
+    }
+
+    #[inline]
+    pub fn for_each_child(&self, mut f: impl FnMut(GcId)) {
+        match self {
+            PerlHash::Small { entries, len } => {
+                for i in 0..(*len as usize) {
+                    if let Some(id) = entries[i].1.as_heap() {
+                        f(id);
+                    }
+                }
+            }
+            PerlHash::SmallKeys(sm) => {
+                for v in sm.values() {
+                    if let Some(id) = v.as_heap() {
+                        f(id);
+                    }
+                }
+            }
+            PerlHash::MedKeys(mm) => {
+                for v in mm.values() {
+                    if let Some(id) = v.as_heap() {
+                        f(id);
+                    }
+                }
+            }
+            PerlHash::Map(m) => {
+                for v in m.values() {
+                    if let Some(id) = v.as_heap() {
+                        f(id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn from_fx_map(map: FxHashMap<String, Value>) -> Self {
+        if map.len() <= 4 && map.keys().all(|k| k.len() <= 6) {
+            let mut entries = [(Value::UNDEF, Value::UNDEF); 4];
+            let mut len = 0u8;
+            for (k, v) in map {
+                entries[len as usize] = (Value::from_small_str(&k).unwrap(), v);
+                len += 1;
+            }
+            PerlHash::Small { entries, len }
+        } else {
+            let mut am = ArenaStrMap::with_capacity(map.len());
+            for (k, v) in map {
+                am.insert(&k, v);
+            }
+            PerlHash::Map(am)
+        }
+    }
 }
 
 pub enum HeapObj {
@@ -380,7 +2191,7 @@ pub enum HeapObj {
         iv: Option<i64>,
         str_val: String,
     },
-    BigInt(i64),
+    BigInt(i128),
     /// Mutable cell for `\$x`, captured closure upvalues, and aliased loop vars.
     ScalarCell(Value),
     /// Strong reference to another heap object (blessing lives on the target's ObjHeader).
@@ -388,14 +2199,14 @@ pub enum HeapObj {
     /// Weak reference with slot generation guard to prevent ABA bugs.
     WeakRef(GcId, u32),
     Array(Vec<Value>),
-    Hash(FxHashMap<String, Value>),
+    Hash(PerlHash),
     Closure {
         func_id: u32,
         upvalues: Vec<GcId>,
         package: SymId,
     },
     Glob(GlobObj),
-    Io(IoObj),
+    Io(Box<IoObj>),
     Regex(Rc<CompiledRegex>),
 }
 
@@ -429,11 +2240,7 @@ impl HeapObj {
                 }
             }
             HeapObj::Hash(map) => {
-                for v in map.values() {
-                    if let Some(id) = v.as_heap() {
-                        f(id);
-                    }
-                }
+                map.for_each_child(f);
             }
             HeapObj::Closure { upvalues, .. } => {
                 for &id in upvalues {
@@ -515,8 +2322,23 @@ pub struct Heap {
     slots: Vec<Option<Slot>>,
     free_list: Vec<u32>,
     generations: Vec<u32>,
+    free_strings: Vec<String>,
+    free_vecs: Vec<Vec<Value>>,
+    free_gcid_vecs: Vec<Vec<GcId>>,
     purple_roots: Vec<GcId>,
+    ring_refs: Vec<(GcId, GcColor)>,
+    ring_containers: Vec<(GcId, GcColor)>,
+    ring_leaves: Vec<GcId>,
+    ring_tmp: Vec<GcId>,
+    gc_live_roots: Vec<GcId>,
+    gc_deferred: Vec<GcId>,
+    gc_stack: Vec<GcId>,
+    gc_kids: Vec<GcId>,
+    gc_black: Vec<GcId>,
+    gc_white: Vec<GcId>,
+    gc_ext: Vec<GcId>,
     cycle_threshold: usize,
+    pub has_any_destroy: bool,
     pub pending_destroys: Vec<PendingDestroy>,
     pub stats: GcStats,
 }
@@ -533,11 +2355,41 @@ impl Heap {
             slots: Vec::with_capacity(256),
             free_list: Vec::new(),
             generations: Vec::with_capacity(256),
-            purple_roots: Vec::with_capacity(256),
-            cycle_threshold: 1024,
+            free_strings: Vec::with_capacity(64),
+            free_vecs: Vec::with_capacity(256),
+            free_gcid_vecs: Vec::new(),
+            purple_roots: Vec::new(),
+            ring_refs: Vec::with_capacity(64),
+            ring_containers: Vec::with_capacity(64),
+            ring_leaves: Vec::with_capacity(128),
+            ring_tmp: Vec::with_capacity(16),
+            gc_live_roots: Vec::new(),
+            gc_deferred: Vec::new(),
+            gc_stack: Vec::new(),
+            gc_kids: Vec::new(),
+            gc_black: Vec::new(),
+            gc_white: Vec::new(),
+            gc_ext: Vec::new(),
+            cycle_threshold: 8_192,
+            has_any_destroy: false,
             pending_destroys: Vec::new(),
             stats: GcStats::default(),
         }
+    }
+
+    #[inline]
+    pub fn take_gcid_vec(&mut self, cap: usize) -> Vec<GcId> {
+        if let Some(mut v) = self.free_gcid_vecs.pop() {
+            v.clear();
+            v
+        } else {
+            Vec::with_capacity(cap)
+        }
+    }
+
+    #[inline]
+    pub fn cycle_threshold(&self) -> usize {
+        self.cycle_threshold
     }
 
     #[inline]
@@ -585,19 +2437,295 @@ impl Heap {
     }
 
     #[inline]
+    pub fn resolve_hash_id(&self, id: GcId) -> Option<GcId> {
+        match self.slots.get(id.0 as usize)?.as_ref()? {
+            Slot { obj: HeapObj::Hash(_), .. } => Some(id),
+            Slot { obj: HeapObj::Ref(tid), .. } => {
+                if matches!(self.slots.get(tid.0 as usize).and_then(|s| s.as_ref()), Some(Slot { obj: HeapObj::Hash(_), .. })) {
+                    Some(*tid)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn resolve_hash_mut(&mut self, id: GcId) -> Option<&mut PerlHash> {
+        let len = self.slots.len();
+        let idx = id.0 as usize;
+        if idx >= len {
+            return None;
+        }
+        let ptr = self.slots.as_mut_ptr();
+        unsafe {
+            match (*ptr.add(idx)).as_mut()?.obj {
+                HeapObj::Hash(ref mut h) => Some(h),
+                HeapObj::Ref(tid) => {
+                    let ti = tid.0 as usize;
+                    if ti >= len {
+                        return None;
+                    }
+                    match (*ptr.add(ti)).as_mut()?.obj {
+                        HeapObj::Hash(ref mut h) => Some(h),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// Single-lookup zero-copy disjoint-slot hash increment for a heap `Str` key.
+    /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
+    #[inline]
+    pub fn hash_inc_by_str_id(&mut self, hash_or_ref_id: GcId, key_str_id: GcId, delta: i64) -> Value {
+        let len = self.slots.len();
+        let hi = hash_or_ref_id.0 as usize;
+        if hi >= len {
+            return Value::UNDEF;
+        }
+        let Some(hs) = self.slots[hi].as_ref() else {
+            return Value::UNDEF;
+        };
+        let tid = match hs.obj {
+            HeapObj::Hash(_) => hi,
+            HeapObj::Ref(t) => t.0 as usize,
+            _ => return Value::UNDEF,
+        };
+        let ki = key_str_id.0 as usize;
+        if tid == ki || tid >= len || ki >= len {
+            return Value::UNDEF;
+        }
+        let ptr = self.slots.as_mut_ptr();
+        let (Some(h_slot), Some(k_slot)) = (unsafe { (*ptr.add(tid)).as_mut() }, unsafe { (*ptr.add(ki)).as_ref() }) else {
+            return Value::UNDEF;
+        };
+        let (HeapObj::Hash(m), HeapObj::Str(s)) = (&mut h_slot.obj, &k_slot.obj) else {
+            return Value::UNDEF;
+        };
+        if s.len() <= 15 {
+            let Some(mk) = pack_med_key(s) else {
+                return Value::UNDEF;
+            };
+            m.try_inc_med_key(mk, delta)
+        } else {
+            m.try_inc_long_str(s.as_str(), delta)
+        }
+    }
+
+    /// Single-lookup zero-copy disjoint-slot hash set for a heap `Str` key.
+    /// Returns `Some(old_val_opt)` on success, `None` if `hash_or_ref_id` isn't a hash or `key_str_id` isn't a string.
+    #[inline]
+    pub fn hash_set_by_str_id(&mut self, hash_or_ref_id: GcId, key_str_id: GcId, val: Value) -> Option<Option<Value>> {
+        let len = self.slots.len();
+        let hi = hash_or_ref_id.0 as usize;
+        if hi >= len {
+            return None;
+        }
+        let tid = match self.slots[hi].as_ref()?.obj {
+            HeapObj::Hash(_) => hi,
+            HeapObj::Ref(t) => t.0 as usize,
+            _ => return None,
+        };
+        let ki = key_str_id.0 as usize;
+        if tid == ki || tid >= len || ki >= len {
+            return None;
+        }
+        let ptr = self.slots.as_mut_ptr();
+        let (h_slot, k_slot) = unsafe {
+            (
+                (*ptr.add(tid)).as_mut()?,
+                (*ptr.add(ki)).as_ref()?,
+            )
+        };
+        let (HeapObj::Hash(m), HeapObj::Str(s)) = (&mut h_slot.obj, &k_slot.obj) else {
+            return None;
+        };
+        if s.len() <= 15 {
+            let mk = pack_med_key(s)?;
+            Some(m.insert_med_key(mk, val))
+        } else {
+            Some(m.insert_borrowed(s.as_str(), val))
+        }
+    }
+
+    /// Single-lookup zero-copy hash lookup for a heap `Str` key.
+    #[inline]
+    pub fn hash_get_by_str_id(&self, hash_or_ref_id: GcId, key_str_id: GcId) -> Option<Value> {
+        let len = self.slots.len();
+        let hi = hash_or_ref_id.0 as usize;
+        if hi >= len {
+            return None;
+        }
+        let tid = match self.slots[hi].as_ref()?.obj {
+            HeapObj::Hash(_) => hi,
+            HeapObj::Ref(t) => t.0 as usize,
+            _ => return None,
+        };
+        let ki = key_str_id.0 as usize;
+        if tid >= len || ki >= len {
+            return None;
+        }
+        let (HeapObj::Hash(m), HeapObj::Str(s)) = (
+            &self.slots[tid].as_ref()?.obj,
+            &self.slots[ki].as_ref()?.obj,
+        ) else {
+            return None;
+        };
+        if s.len() <= 15 {
+            let mk = pack_med_key(s)?;
+            Some(m.get_med_key(mk).unwrap_or(Value::UNDEF))
+        } else {
+            Some(m.get_str(s.as_str()).unwrap_or(Value::UNDEF))
+        }
+    }
+
+    #[inline]
     pub fn alloc_str(&mut self, s: String) -> Value {
+        if let Some(ss) = Value::from_small_str(&s) {
+            return ss;
+        }
         Value::from_heap(self.alloc(HeapObj::Str(s)))
     }
 
     #[inline]
     pub fn alloc_str_slice(&mut self, s: &str) -> Value {
-        self.alloc_str(s.to_owned())
+        if let Some(ss) = Value::from_small_str(s) {
+            return ss;
+        }
+        let owned = if let Some(mut buf) = self.free_strings.pop() {
+            buf.clear();
+            buf.push_str(s);
+            buf
+        } else {
+            s.to_owned()
+        };
+        Value::from_heap(self.alloc(HeapObj::Str(owned)))
+    }
+
+    #[inline]
+    pub fn alloc_str_val(&mut self, s: &str) -> Value {
+        self.alloc_str_slice(s)
     }
 
     #[inline]
     pub fn alloc_ref(&mut self, target: GcId) -> Value {
         self.retain_id(target);
         Value::from_heap(self.alloc(HeapObj::Ref(target)))
+    }
+
+    /// Allocate a `{ ... }` hash owned directly by its `Ref` with `rc = 1` (zero bounce, zero false purple root!).
+    #[inline]
+    pub fn alloc_hash_ref(&mut self, hash: PerlHash) -> Value {
+        if self.free_list.len() >= 2 {
+            let hidx = self.free_list.pop().unwrap();
+            let ridx = self.free_list.pop().unwrap();
+            let hgen = self.generations[hidx as usize].wrapping_add(1);
+            self.generations[hidx as usize] = hgen;
+            self.slots[hidx as usize] = Some(Slot {
+                header: ObjHeader {
+                    rc: 1,
+                    gen: hgen,
+                    color: GcColor::Black,
+                    buffered: false,
+                    destroying: false,
+                    blessed: None,
+                },
+                obj: HeapObj::Hash(hash),
+            });
+            let rgen = self.generations[ridx as usize].wrapping_add(1);
+            self.generations[ridx as usize] = rgen;
+            self.slots[ridx as usize] = Some(Slot {
+                header: ObjHeader {
+                    rc: 1,
+                    gen: rgen,
+                    color: GcColor::Black,
+                    buffered: false,
+                    destroying: false,
+                    blessed: None,
+                },
+                obj: HeapObj::Ref(GcId(hidx)),
+            });
+            self.stats.total_allocs += 2;
+            self.stats.live_objects += 2;
+            if self.stats.live_objects > self.stats.peak_live_objects {
+                self.stats.peak_live_objects = self.stats.live_objects;
+            }
+            return Value::from_heap(GcId(ridx));
+        }
+        let hid = self.alloc(HeapObj::Hash(hash));
+        Value::from_heap(self.alloc(HeapObj::Ref(hid)))
+    }
+
+    #[inline]
+    pub fn alloc_array_ref1(&mut self, v: Value) -> Value {
+        let mut vec = self.take_scratch_vec();
+        vec.push(v);
+        self.alloc_array_ref(vec)
+    }
+
+    #[inline]
+    pub fn alloc_array_ref(&mut self, arr: Vec<Value>) -> Value {
+        if self.free_list.len() >= 2 {
+            let aidx = self.free_list.pop().unwrap();
+            let ridx = self.free_list.pop().unwrap();
+            let agen = self.generations[aidx as usize].wrapping_add(1);
+            self.generations[aidx as usize] = agen;
+            self.slots[aidx as usize] = Some(Slot {
+                header: ObjHeader {
+                    rc: 1,
+                    gen: agen,
+                    color: GcColor::Black,
+                    buffered: false,
+                    destroying: false,
+                    blessed: None,
+                },
+                obj: HeapObj::Array(arr),
+            });
+            let rgen = self.generations[ridx as usize].wrapping_add(1);
+            self.generations[ridx as usize] = rgen;
+            self.slots[ridx as usize] = Some(Slot {
+                header: ObjHeader {
+                    rc: 1,
+                    gen: rgen,
+                    color: GcColor::Black,
+                    buffered: false,
+                    destroying: false,
+                    blessed: None,
+                },
+                obj: HeapObj::Ref(GcId(aidx)),
+            });
+            self.stats.total_allocs += 2;
+            self.stats.live_objects += 2;
+            if self.stats.live_objects > self.stats.peak_live_objects {
+                self.stats.peak_live_objects = self.stats.live_objects;
+            }
+            return Value::from_heap(GcId(ridx));
+        }
+        let aid = self.alloc(HeapObj::Array(arr));
+        Value::from_heap(self.alloc(HeapObj::Ref(aid)))
+    }
+
+    #[inline]
+    pub fn take_scratch_str(&mut self) -> String {
+        if let Some(mut s) = self.free_strings.pop() {
+            s.clear();
+            s
+        } else {
+            String::with_capacity(64)
+        }
+    }
+
+    #[inline]
+    pub fn take_scratch_vec(&mut self) -> Vec<Value> {
+        if let Some(mut v) = self.free_vecs.pop() {
+            v.clear();
+            v
+        } else {
+            Vec::with_capacity(4)
+        }
     }
 
     #[inline]
@@ -734,11 +2862,82 @@ impl Heap {
     }
 
     /// Release a strong reference to `id`.
-    /// Immediately frees acyclic objects when `rc == 0` (scheduling `DESTROY` for blessed objects).
-    /// Marks surviving container objects `Purple` for Bacon-Rajan cycle collection.
+    /// Fast path handles `rc > 1` and unblessed `Str` `rc == 1` inline with zero cold-call overhead.
+    #[inline]
     pub fn release_id(&mut self, id: GcId) {
-        let mut stack = vec![id];
-        while let Some(cur) = stack.pop() {
+        if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+            if slot.header.rc > 1 {
+                slot.header.rc -= 1;
+                if slot.obj.is_cycle_candidate() && slot.header.color != GcColor::Purple {
+                    slot.header.color = GcColor::Purple;
+                    if !slot.header.buffered {
+                        slot.header.buffered = true;
+                        self.purple_roots.push(id);
+                    }
+                }
+                return;
+            }
+            if slot.header.blessed.is_none() && matches!(slot.obj, HeapObj::Str(_)) {
+                if let Some(taken) = self.slots[id.0 as usize].take() {
+                    if let HeapObj::Str(s) = taken.obj {
+                        let cap = s.capacity();
+                        self.stats.live_string_bytes = self
+                            .stats
+                            .live_string_bytes
+                            .saturating_sub(cap as u64);
+                        if cap <= 256 && self.free_strings.len() < 64 {
+                            self.free_strings.push(s);
+                        }
+                    }
+                    self.generations[id.0 as usize] =
+                        self.generations[id.0 as usize].wrapping_add(1);
+                    self.free_list.push(id.0);
+                    self.stats.total_frees += 1;
+                    self.stats.live_objects = self.stats.live_objects.saturating_sub(1);
+                    return;
+                }
+            }
+        }
+        self.release_id_slow(id);
+    }
+
+    #[inline]
+    pub fn release_unless_small_str(&mut self, id: GcId) -> bool {
+        if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+            if slot.header.rc > 1 {
+                slot.header.rc -= 1;
+                if slot.obj.is_cycle_candidate() && slot.header.color != GcColor::Purple {
+                    slot.header.color = GcColor::Purple;
+                    if !slot.header.buffered {
+                        slot.header.buffered = true;
+                        self.purple_roots.push(id);
+                    }
+                }
+                return true;
+            }
+            if slot.header.blessed.is_none()
+                && matches!(&slot.obj, HeapObj::Str(st) if st.capacity() <= 256)
+            {
+                return false;
+            }
+        }
+        self.release_id(id);
+        true
+    }
+
+    #[cold]
+    fn release_id_slow(&mut self, id: GcId) {
+        let mut stack_buf = [GcId(0); 64];
+        let mut sp = 1usize;
+        stack_buf[0] = id;
+        let mut overflow: Vec<GcId> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let cur = if let Some(x) = overflow.pop() {
+                x
+            } else {
+                sp -= 1;
+                stack_buf[sp]
+            };
             let action = match self.slots.get_mut(cur.0 as usize) {
                 Some(Some(slot)) => {
                     if slot.header.rc == 0 {
@@ -755,17 +2954,16 @@ impl Heap {
                         } else {
                             1 // free now
                         }
-                    } else {
-                        if slot.obj.is_cycle_candidate()
-                            && slot.header.color != GcColor::Purple
-                            && !slot.header.buffered
-                        {
-                            slot.header.color = GcColor::Purple;
+                    } else if slot.obj.is_cycle_candidate() && slot.header.color != GcColor::Purple {
+                        slot.header.color = GcColor::Purple;
+                        if !slot.header.buffered {
                             slot.header.buffered = true;
                             3 // push purple
                         } else {
                             0
                         }
+                    } else {
+                        0
                     }
                 }
                 _ => 0,
@@ -774,13 +2972,48 @@ impl Heap {
             match action {
                 1 => {
                     if let Some(slot) = self.slots[cur.0 as usize].take() {
-                        if let HeapObj::Str(ref s) = slot.obj {
-                            self.stats.live_string_bytes = self
-                                .stats
-                                .live_string_bytes
-                                .saturating_sub(s.capacity() as u64);
+                        match slot.obj {
+                            HeapObj::Str(s) => {
+                                let cap = s.capacity();
+                                self.stats.live_string_bytes = self
+                                    .stats
+                                    .live_string_bytes
+                                    .saturating_sub(cap as u64);
+                                if cap <= 256 && self.free_strings.len() < 64 {
+                                    self.free_strings.push(s);
+                                }
+                            }
+                            HeapObj::Array(mut arr) => {
+                                for v in &arr {
+                                    if let Some(child) = v.as_heap() {
+                                        if sp < 64 {
+                                            stack_buf[sp] = child;
+                                            sp += 1;
+                                        } else {
+                                            overflow.push(child);
+                                        }
+                                    }
+                                }
+                                let cap = arr.capacity();
+                                if cap > 0
+                                    && ((cap <= 8 && self.free_vecs.len() < 10_000)
+                                        || (cap <= 64 && self.free_vecs.len() < 16))
+                                {
+                                    arr.clear();
+                                    self.free_vecs.push(arr);
+                                }
+                            }
+                            other => {
+                                other.for_each_child(|child| {
+                                    if sp < 64 {
+                                        stack_buf[sp] = child;
+                                        sp += 1;
+                                    } else {
+                                        overflow.push(child);
+                                    }
+                                });
+                            }
                         }
-                        slot.obj.for_each_child(|child| stack.push(child));
                         self.generations[cur.0 as usize] =
                             self.generations[cur.0 as usize].wrapping_add(1);
                         self.free_list.push(cur.0);
@@ -835,11 +3068,11 @@ impl Heap {
     pub fn maybe_collect_cycles(&mut self) -> usize {
         if self.purple_roots.len() >= self.cycle_threshold {
             let collected = self.collect_cycles();
-            // Dynamically adapt threshold to avoid thrashing on live cyclic graphs
+            // Dynamically adapt threshold to avoid thrashing while staying L2-hot.
             if self.purple_roots.is_empty() && collected == 0 {
-                self.cycle_threshold = (self.cycle_threshold * 2).min(65_536);
+                self.cycle_threshold = (self.cycle_threshold * 2).min(16_384);
             } else if collected > 0 {
-                self.cycle_threshold = (self.cycle_threshold / 2).max(1024);
+                self.cycle_threshold = (self.cycle_threshold / 2).max(8_192);
             }
             collected
         } else {
@@ -848,75 +3081,237 @@ impl Heap {
     }
 
     /// Run a full Bacon-Rajan 3-phase cycle collection pass.
+    /// Includes a sound 1-pass fast path for pure N-node `Ref -> (Hash|Array) -> ... -> Ref` rings.
     /// Returns the number of cyclic objects reclaimed (or scheduled for `DESTROY`).
+    #[cold]
+    #[inline(never)]
     pub fn collect_cycles(&mut self) -> usize {
         if self.purple_roots.is_empty() {
             return 0;
         }
         self.stats.cycle_runs += 1;
 
-        // Take current purple roots
+        // Take current purple roots + reusable scratch buffers (zero per-run Vec alloc!)
         let roots = std::mem::take(&mut self.purple_roots);
-        let mut live_roots = Vec::with_capacity(roots.len());
+        let mut live_roots = std::mem::take(&mut self.gc_live_roots);
+        let mut deferred_purple = std::mem::take(&mut self.gc_deferred);
+        let mut stack = std::mem::take(&mut self.gc_stack);
+        let mut kids = std::mem::take(&mut self.gc_kids);
+        let mut black_stack = std::mem::take(&mut self.gc_black);
+        let mut white_set = std::mem::take(&mut self.gc_white);
+        let mut external_releases = std::mem::take(&mut self.gc_ext);
+        live_roots.clear();
+        deferred_purple.clear();
+        stack.clear();
+        kids.clear();
+        black_stack.clear();
+        white_set.clear();
+        external_releases.clear();
+        let mut fast_collected = 0usize;
+
+        // Fast 1-pass path: pure Ref -> (Hash|Array) -> ... -> Ref rings of any length
+        // where every ring node has rc == 1 and any extra heap child is an unblessed Str/BigInt leaf.
+        for id in roots {
+            let is_purple = match self.slots.get(id.0 as usize) {
+                Some(Some(s)) => s.header.color == GcColor::Purple,
+                _ => false,
+            };
+            if !is_purple {
+                if let Some(Some(s)) = self.slots.get_mut(id.0 as usize) {
+                    s.header.buffered = false;
+                }
+                continue;
+            }
+            if let Some(freed) = self.try_collect_ring(id) {
+                fast_collected += freed;
+                continue;
+            }
+            if let Some(freed) = self.try_collect_closed_scc(id, &mut stack, &mut kids) {
+                fast_collected += freed;
+                continue;
+            }
+            deferred_purple.push(id);
+        }
+
+        if deferred_purple.is_empty() {
+            self.gc_live_roots = live_roots;
+            self.gc_deferred = deferred_purple;
+            self.gc_stack = stack;
+            self.gc_kids = kids;
+            self.gc_black = black_stack;
+            self.gc_white = white_set;
+            self.gc_ext = external_releases;
+            return fast_collected;
+        }
 
         // Phase 1: Mark Gray — tentatively subtract internal references in purple subgraphs.
-        for id in roots {
-            let is_purple = match self.slot(id) {
-                Some(s) => s.header.color == GcColor::Purple,
-                None => false,
+        for &id in &deferred_purple {
+            let is_purple = match self.slots.get(id.0 as usize) {
+                Some(Some(s)) => s.header.color == GcColor::Purple,
+                _ => false,
             };
             if is_purple {
-                self.mark_gray(id);
+                self.mark_gray(id, &mut stack, &mut kids);
                 live_roots.push(id);
-            } else if let Some(s) = self.slot_mut(id) {
+            } else if let Some(Some(s)) = self.slots.get_mut(id.0 as usize) {
                 s.header.buffered = false;
             }
         }
 
         // Phase 2: Scan — anything with rc > 0 after subtracting internal edges is externally live.
         for &id in &live_roots {
-            self.scan(id);
+            self.scan(id, &mut stack, &mut kids, &mut black_stack);
         }
 
-        // Phase 3: Collect White set.
-        let mut white_set = Vec::new();
-        let mut white_lookup = FxHashSet::default();
+        // Phase 3: Collect White set (mark gathered white slots as Gray temporarily — O(1), zero hashing!).
         for &id in &live_roots {
             if let Some(s) = self.slot_mut(id) {
                 s.header.buffered = false;
             }
-            self.gather_white(id, &mut white_set, &mut white_lookup);
+            self.gather_white(id, &mut white_set, &mut stack);
         }
 
         if white_set.is_empty() {
-            return 0;
+            self.gc_live_roots = live_roots;
+            self.gc_deferred = deferred_purple;
+            self.gc_stack = stack;
+            self.gc_kids = kids;
+            self.gc_black = black_stack;
+            self.gc_white = white_set;
+            self.gc_ext = external_releases;
+            return fast_collected;
         }
 
-        let has_undestroyed_blessed = white_set.iter().any(|&id| {
-            self.slot(id)
-                .map(|s| s.header.blessed.is_some() && !s.header.destroying)
-                .unwrap_or(false)
-        });
+        let has_undestroyed_blessed = self.has_any_destroy
+            && white_set.iter().any(|&id| {
+                self.slot(id)
+                    .map(|s| s.header.blessed.is_some() && !s.header.destroying)
+                    .unwrap_or(false)
+            });
 
         let collected_count = white_set.len();
 
         if !has_undestroyed_blessed {
             // Fast path: no blessed objects need DESTROY.
-            // Release all edges from white_set to non-white objects, then free all white slots.
-            let mut external_releases = Vec::new();
+            // Any non-white (color != Gray) surviving child gets an external release.
             for &id in &white_set {
                 if let Some(slot) = self.slots[id.0 as usize].take() {
-                    if let HeapObj::Str(ref s) = slot.obj {
-                        self.stats.live_string_bytes = self
-                            .stats
-                            .live_string_bytes
-                            .saturating_sub(s.capacity() as u64);
-                    }
-                    slot.obj.for_each_child(|child| {
-                        if !white_lookup.contains(&child.0) {
-                            external_releases.push(child);
+                    match slot.obj {
+                        HeapObj::Str(s) => {
+                            let cap = s.capacity();
+                            self.stats.live_string_bytes = self
+                                .stats
+                                .live_string_bytes
+                                .saturating_sub(cap as u64);
+                            if cap <= 256 && self.free_strings.len() < 64 {
+                                self.free_strings.push(s);
+                            }
                         }
-                    });
+                        HeapObj::Array(mut arr) => {
+                            for v in &arr {
+                                if let Some(child) = v.as_heap() {
+                                    let is_external = self
+                                        .slots
+                                        .get(child.0 as usize)
+                                        .and_then(|s| s.as_ref())
+                                        .map(|s| s.header.color != GcColor::Gray)
+                                        .unwrap_or(false);
+                                    if is_external {
+                                        external_releases.push(child);
+                                    }
+                                }
+                            }
+                            let cap = arr.capacity();
+                            if cap > 0
+                                && ((cap <= 8 && self.free_vecs.len() < 10_000)
+                                    || (cap <= 64 && self.free_vecs.len() < 16))
+                            {
+                                arr.clear();
+                                self.free_vecs.push(arr);
+                            }
+                        }
+                        HeapObj::Ref(child) => {
+                            let is_external = self
+                                .slots
+                                .get(child.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .map(|s| s.header.color != GcColor::Gray)
+                                .unwrap_or(false);
+                            if is_external {
+                                external_releases.push(child);
+                            }
+                        }
+                        HeapObj::ScalarCell(v) => {
+                            if let Some(child) = v.as_heap() {
+                                let is_external = self
+                                    .slots
+                                    .get(child.0 as usize)
+                                    .and_then(|s| s.as_ref())
+                                    .map(|s| s.header.color != GcColor::Gray)
+                                    .unwrap_or(false);
+                                if is_external {
+                                    external_releases.push(child);
+                                }
+                            }
+                        }
+                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
+                            for i in 0..(len as usize) {
+                                if let Some(child) = entries[i].1.as_heap() {
+                                    let is_external = self
+                                        .slots
+                                        .get(child.0 as usize)
+                                        .and_then(|s| s.as_ref())
+                                        .map(|s| s.header.color != GcColor::Gray)
+                                        .unwrap_or(false);
+                                    if is_external {
+                                        external_releases.push(child);
+                                    }
+                                }
+                            }
+                        }
+                        HeapObj::Closure { mut upvalues, .. } => {
+                            for &child in &upvalues {
+                                let is_external = self
+                                    .slots
+                                    .get(child.0 as usize)
+                                    .and_then(|s| s.as_ref())
+                                    .map(|s| s.header.color != GcColor::Gray)
+                                    .unwrap_or(false);
+                                if is_external {
+                                    external_releases.push(child);
+                                }
+                            }
+                            let cap = upvalues.capacity();
+                            if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
+                                upvalues.clear();
+                                self.free_gcid_vecs.push(upvalues);
+                            }
+                        }
+                        other => {
+                            let mut ext_buf = std::mem::take(&mut self.ring_tmp);
+                            ext_buf.clear();
+                            other.for_each_child(|child| {
+                                let is_external = self
+                                    .slots
+                                    .get(child.0 as usize)
+                                    .and_then(|s| s.as_ref())
+                                    .map(|s| s.header.color != GcColor::Gray)
+                                    .unwrap_or(false);
+                                if is_external {
+                                    ext_buf.push(child);
+                                }
+                            });
+                            external_releases.extend_from_slice(&ext_buf);
+                            self.ring_tmp = ext_buf;
+                            if let HeapObj::Closure { mut upvalues, .. } = other {
+                                let cap = upvalues.capacity();
+                                if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
+                                    upvalues.clear();
+                                    self.free_gcid_vecs.push(upvalues);
+                                }
+                            }
+                        }
+                    }
                     self.generations[id.0 as usize] =
                         self.generations[id.0 as usize].wrapping_add(1);
                     self.free_list.push(id.0);
@@ -925,21 +3320,31 @@ impl Heap {
                     self.stats.cycles_collected += 1;
                 }
             }
-            for ext in external_releases {
+            for &ext in &external_releases {
                 self.release_id(ext);
             }
         } else {
             // Blessed objects exist in this unreachable cycle.
-            // Restore internal refcounts so objects stay intact while DESTROY executes.
+            // Restore internal refcounts (children currently marked Gray) so objects stay intact during DESTROY.
             let mut restore_edges = Vec::new();
             for &id in &white_set {
-                if let Some(slot) = self.slot_mut(id) {
-                    slot.header.color = GcColor::Black;
+                if let Some(Some(slot)) = self.slots.get(id.0 as usize) {
                     slot.obj.for_each_child(|child| {
-                        if white_lookup.contains(&child.0) {
+                        let in_white = self
+                            .slots
+                            .get(child.0 as usize)
+                            .and_then(|s| s.as_ref())
+                            .map(|s| s.header.color == GcColor::Gray)
+                            .unwrap_or(false);
+                        if in_white {
                             restore_edges.push(child);
                         }
                     });
+                }
+            }
+            for &id in &white_set {
+                if let Some(slot) = self.slot_mut(id) {
+                    slot.header.color = GcColor::Black;
                 }
             }
             for child in restore_edges {
@@ -948,97 +3353,756 @@ impl Heap {
                 }
             }
             // Schedule each undestroyed blessed object in the cycle for deterministic DESTROY.
+            // Re-buffer non-blessed cycle candidates as Purple so separate unblessed cycles in the
+            // same batch (e.g., self-referencing closures) are collected on the next pass.
             for &id in &white_set {
-                let schedule = if let Some(slot) = self.slot_mut(id) {
+                let mut action = 0u8;
+                if let Some(slot) = self.slot_mut(id) {
                     if slot.header.blessed.is_some() && !slot.header.destroying {
                         slot.header.destroying = true;
                         slot.header.rc = slot.header.rc.saturating_add(1);
-                        true
-                    } else {
-                        false
+                        action = 1;
+                    } else if slot.header.blessed.is_none()
+                        && slot.obj.is_cycle_candidate()
+                        && !slot.header.buffered
+                    {
+                        slot.header.color = GcColor::Purple;
+                        slot.header.buffered = true;
+                        action = 2;
                     }
-                } else {
-                    false
-                };
-                if schedule {
+                }
+                if action == 1 {
                     self.pending_destroys.push(PendingDestroy {
                         id,
                         cyclic: true,
                     });
+                } else if action == 2 {
+                    self.purple_roots.push(id);
                 }
             }
         }
 
-        collected_count
+        self.gc_live_roots = live_roots;
+        self.gc_deferred = deferred_purple;
+        self.gc_stack = stack;
+        self.gc_kids = kids;
+        self.gc_black = black_stack;
+        self.gc_white = white_set;
+        self.gc_ext = external_releases;
+        fast_collected + collected_count
     }
 
-    fn mark_gray(&mut self, root: GcId) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let children = match self.slot_mut(id) {
-                Some(slot) if slot.header.color != GcColor::Gray => {
-                    slot.header.color = GcColor::Gray;
-                    let mut kids = Vec::new();
-                    slot.obj.for_each_child(|c| kids.push(c));
-                    kids
+    #[inline]
+    fn free_ref_slot_fast(&mut self, id: GcId) {
+        self.slots[id.0 as usize] = None;
+        self.generations[id.0 as usize] = self.generations[id.0 as usize].wrapping_add(1);
+        self.free_list.push(id.0);
+        self.stats.total_frees += 1;
+        self.stats.live_objects = self.stats.live_objects.saturating_sub(1);
+        self.stats.cycles_collected += 1;
+    }
+
+    #[inline]
+    fn free_slot_fast(&mut self, id: GcId, is_cyclic: bool) {
+        if let Some(slot) = self.slots[id.0 as usize].take() {
+            match slot.obj {
+                HeapObj::Str(s) => {
+                    let cap = s.capacity();
+                    self.stats.live_string_bytes = self
+                        .stats
+                        .live_string_bytes
+                        .saturating_sub(cap as u64);
+                    if cap <= 256 && self.free_strings.len() < 64 {
+                        self.free_strings.push(s);
+                    }
                 }
-                _ => continue,
+                HeapObj::Array(mut arr) => {
+                    let cap = arr.capacity();
+                    if cap > 0
+                        && ((cap <= 8 && self.free_vecs.len() < 10_000)
+                            || (cap <= 64 && self.free_vecs.len() < 16))
+                    {
+                        arr.clear();
+                        self.free_vecs.push(arr);
+                    }
+                }
+                HeapObj::Closure { mut upvalues, .. } => {
+                    let cap = upvalues.capacity();
+                    if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
+                        upvalues.clear();
+                        self.free_gcid_vecs.push(upvalues);
+                    }
+                }
+                _ => {}
+            }
+            self.generations[id.0 as usize] =
+                self.generations[id.0 as usize].wrapping_add(1);
+            self.free_list.push(id.0);
+            self.stats.total_frees += 1;
+            self.stats.live_objects = self.stats.live_objects.saturating_sub(1);
+            if is_cyclic {
+                self.stats.cycles_collected += 1;
+            }
+        }
+    }
+
+    /// General 1-pass L1-hot collector for arbitrary closed unreachable cyclic components
+    /// (any topology, any size — e.g. doubly-linked lists, arbitrary graphs, mixed Hash/Array/Ref/Closure).
+    /// Precondition: zero slots in the heap are currently `GcColor::Gray`.
+    /// Returns `Some(freed)` iff the entire reachable subgraph from `r0` is unblessed (or `!has_any_destroy`)
+    /// and has zero external incoming edges (`rc == 0` for every node after subtracting internal edges).
+    #[inline]
+    fn try_collect_closed_scc(
+        &mut self,
+        r0: GcId,
+        stack: &mut Vec<GcId>,
+        kids: &mut Vec<GcId>,
+    ) -> Option<usize> {
+        let mut comp = std::mem::take(&mut self.ring_refs);
+        comp.clear();
+        stack.clear();
+        stack.push(r0);
+        let mut aborted = false;
+
+        while let Some(u) = stack.pop() {
+            let fast_child: Option<GcId>;
+            let mut has_kids_vec = false;
+            let visit = match self.slots.get_mut(u.0 as usize) {
+                Some(Some(slot)) if slot.header.color != GcColor::Gray => {
+                    if self.has_any_destroy && slot.header.blessed.is_some() {
+                        aborted = true;
+                        break;
+                    }
+                    let old_c = slot.header.color;
+                    slot.header.color = GcColor::Gray;
+                    comp.push((u, old_c));
+                    match &slot.obj {
+                        HeapObj::Ref(t) => {
+                            fast_child = Some(*t);
+                        }
+                        HeapObj::ScalarCell(v) => {
+                            fast_child = v.as_heap();
+                        }
+                        HeapObj::Closure { upvalues, .. } if upvalues.len() == 1 => {
+                            fast_child = Some(upvalues[0]);
+                        }
+                        HeapObj::Closure { upvalues, .. } if upvalues.is_empty() => {
+                            fast_child = None;
+                        }
+                        HeapObj::Closure { upvalues, .. } => {
+                            kids.clear();
+                            kids.extend_from_slice(upvalues);
+                            fast_child = None;
+                            has_kids_vec = true;
+                        }
+                        HeapObj::Array(arr) => {
+                            kids.clear();
+                            for v in arr {
+                                if let Some(c) = v.as_heap() {
+                                    kids.push(c);
+                                }
+                            }
+                            fast_child = None;
+                            has_kids_vec = true;
+                        }
+                        HeapObj::Hash(PerlHash::Small { entries, len }) if *len == 1 => {
+                            fast_child = entries[0].1.as_heap();
+                        }
+                        HeapObj::Hash(PerlHash::Small { len, .. }) if *len == 0 => {
+                            fast_child = None;
+                        }
+                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
+                            kids.clear();
+                            for i in 0..(*len as usize) {
+                                if let Some(c) = entries[i].1.as_heap() {
+                                    kids.push(c);
+                                }
+                            }
+                            fast_child = None;
+                            has_kids_vec = true;
+                        }
+                        _ => {
+                            kids.clear();
+                            slot.obj.for_each_child(|c| kids.push(c));
+                            fast_child = None;
+                            has_kids_vec = true;
+                        }
+                    }
+                    true
+                }
+                _ => {
+                    fast_child = None;
+                    false
+                }
             };
-            for child in children {
-                if let Some(cslot) = self.slot_mut(child) {
+            if !visit {
+                continue;
+            }
+            if let Some(child) = fast_child {
+                if let Some(Some(cslot)) = self.slots.get_mut(child.0 as usize) {
                     cslot.header.rc = cslot.header.rc.saturating_sub(1);
                     if cslot.header.color != GcColor::Gray {
                         stack.push(child);
                     }
                 }
+            } else if has_kids_vec {
+                for &child in kids.iter() {
+                    if let Some(Some(cslot)) = self.slots.get_mut(child.0 as usize) {
+                        cslot.header.rc = cslot.header.rc.saturating_sub(1);
+                        if cslot.header.color != GcColor::Gray {
+                            stack.push(child);
+                        }
+                    }
+                }
             }
         }
+
+        let is_closed = !aborted
+            && !comp.is_empty()
+            && comp.iter().all(|&(u, _)| {
+                matches!(
+                    self.slots.get(u.0 as usize).and_then(|s| s.as_ref()),
+                    Some(s) if s.header.rc == 0
+                )
+            });
+
+        let result = if is_closed {
+            let freed = comp.len();
+            for &(u, _) in &comp {
+                self.free_slot_fast(u, true);
+            }
+            Some(freed)
+        } else {
+            // Exact 1-for-1 restore of decremented child refcounts and saved colors.
+            for &(u, _) in &comp {
+                kids.clear();
+                if let Some(Some(slot)) = self.slots.get(u.0 as usize) {
+                    match &slot.obj {
+                        HeapObj::Ref(t) => kids.push(*t),
+                        HeapObj::ScalarCell(v) => {
+                            if let Some(c) = v.as_heap() {
+                                kids.push(c);
+                            }
+                        }
+                        HeapObj::Closure { upvalues, .. } => kids.extend_from_slice(upvalues),
+                        HeapObj::Array(arr) => {
+                            for v in arr {
+                                if let Some(c) = v.as_heap() {
+                                    kids.push(c);
+                                }
+                            }
+                        }
+                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
+                            for i in 0..(*len as usize) {
+                                if let Some(c) = entries[i].1.as_heap() {
+                                    kids.push(c);
+                                }
+                            }
+                        }
+                        _ => slot.obj.for_each_child(|c| kids.push(c)),
+                    }
+                }
+                for &child in kids.iter() {
+                    if let Some(Some(cslot)) = self.slots.get_mut(child.0 as usize) {
+                        cslot.header.rc = cslot.header.rc.saturating_add(1);
+                    }
+                }
+            }
+            for &(u, old_c) in &comp {
+                if let Some(Some(slot)) = self.slots.get_mut(u.0 as usize) {
+                    slot.header.color = old_c;
+                }
+            }
+            None
+        };
+
+        comp.clear();
+        self.ring_refs = comp;
+        result
     }
 
-    fn scan(&mut self, root: GcId) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let (rc, is_gray, children) = match self.slot(id) {
-                Some(slot) => {
-                    if slot.header.color != GcColor::Gray {
-                        continue;
+    /// Uncapped O(n) 1-pass collector for pure unblessed `Ref -> (Hash|Array) -> ... -> Ref` rings.
+    /// Uses `GcColor::Gray` for O(1) cycle-duplicate detection and tentative `rc -= 1` for O(1) leaf
+    /// refcount checks; restores all saved colors and leaf refcounts on any early bailout.
+    #[inline]
+    fn try_collect_ring(&mut self, r0: GcId) -> Option<usize> {
+        // Fast O(1) 1-pass collector for pure 2-node `ScalarCell <-> Closure` self-cycles.
+        if let Some(Some(s0)) = self.slots.get(r0.0 as usize) {
+            if s0.header.rc == 1 && (!self.has_any_destroy || s0.header.blessed.is_none()) {
+                let pair: Option<(GcId, GcId)> = match &s0.obj {
+                    HeapObj::ScalarCell(v) => {
+                        if let Some(clo_id) = v.as_heap() {
+                            if clo_id != r0 {
+                                if let Some(Some(cs)) = self.slots.get(clo_id.0 as usize) {
+                                    if cs.header.rc == 1
+                                        && (!self.has_any_destroy || cs.header.blessed.is_none())
+                                        && matches!(&cs.obj, HeapObj::Closure { upvalues, .. } if upvalues.len() == 1 && upvalues[0] == r0)
+                                    {
+                                        Some((clo_id, r0))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     }
-                    let mut kids = Vec::new();
-                    slot.obj.for_each_child(|c| kids.push(c));
-                    (slot.header.rc, true, kids)
+                    HeapObj::Closure { upvalues, .. } if upvalues.len() == 1 => {
+                        let cell_id = upvalues[0];
+                        if cell_id != r0 {
+                            if let Some(Some(cs)) = self.slots.get(cell_id.0 as usize) {
+                                if cs.header.rc == 1
+                                    && (!self.has_any_destroy || cs.header.blessed.is_none())
+                                    && matches!(cs.obj, HeapObj::ScalarCell(v) if v.as_heap() == Some(r0))
+                                {
+                                    Some((r0, cell_id))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((clo_id, cell_id)) = pair {
+                    if let Some(slot) = self.slots[clo_id.0 as usize].take() {
+                        if let HeapObj::Closure { mut upvalues, .. } = slot.obj {
+                            let cap = upvalues.capacity();
+                            if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
+                                upvalues.clear();
+                                self.free_gcid_vecs.push(upvalues);
+                            }
+                        }
+                    }
+                    self.slots[cell_id.0 as usize] = None;
+                    self.generations[clo_id.0 as usize] = self.generations[clo_id.0 as usize].wrapping_add(1);
+                    self.generations[cell_id.0 as usize] = self.generations[cell_id.0 as usize].wrapping_add(1);
+                    self.free_list.push(clo_id.0);
+                    self.free_list.push(cell_id.0);
+                    self.stats.total_frees += 2;
+                    self.stats.live_objects = self.stats.live_objects.saturating_sub(2);
+                    self.stats.cycles_collected += 2;
+                    return Some(2);
                 }
-                None => continue,
+            }
+        }
+
+        // Early bailout BEFORE taking scratch Vecs: skip color save/restore if the first container
+        // already has >= 2 Ref children (e.g. doubly-linked).
+        if let Some(Some(s0)) = self.slots.get(r0.0 as usize) {
+            if let HeapObj::Ref(h0) = s0.obj {
+                if let Some(Some(hs)) = self.slots.get(h0.0 as usize) {
+                    if let HeapObj::Hash(PerlHash::Small { entries, len }) = &hs.obj {
+                        let mut ref_cnt = 0usize;
+                        for i in 0..(*len as usize) {
+                            if let Some(cid) = entries[i].1.as_heap() {
+                                if matches!(self.slots.get(cid.0 as usize).and_then(|o| o.as_ref()), Some(cs) if matches!(cs.obj, HeapObj::Ref(_))) {
+                                    ref_cnt += 1;
+                                    if ref_cnt >= 2 {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ring_refs = std::mem::take(&mut self.ring_refs);
+        let mut ring_containers = std::mem::take(&mut self.ring_containers);
+        let mut ring_leaves = std::mem::take(&mut self.ring_leaves);
+        let mut ring_tmp = std::mem::take(&mut self.ring_tmp);
+        ring_refs.clear();
+        ring_containers.clear();
+        ring_leaves.clear();
+        ring_tmp.clear();
+
+        let restore = |slots: &mut [Option<Slot>],
+                       refs: &[(GcId, GcColor)],
+                       containers: &[(GcId, GcColor)],
+                       leaves: &[GcId]| {
+            for &(id, old_c) in refs {
+                if let Some(Some(s)) = slots.get_mut(id.0 as usize) {
+                    s.header.color = old_c;
+                }
+            }
+            for &(id, old_c) in containers {
+                if let Some(Some(s)) = slots.get_mut(id.0 as usize) {
+                    s.header.color = old_c;
+                }
+            }
+            for &cid in leaves {
+                if let Some(Some(s)) = slots.get_mut(cid.0 as usize) {
+                    s.header.rc += 1;
+                }
+            }
+        };
+
+        let mut cur_r = r0;
+        let mut committed = false;
+
+        loop {
+            let (h, old_rc) = match self.slots.get_mut(cur_r.0 as usize).and_then(|o| o.as_mut()) {
+                Some(s)
+                    if s.header.rc == 1
+                        && (!self.has_any_destroy || s.header.blessed.is_none())
+                        && s.header.color != GcColor::Gray =>
+                {
+                    match s.obj {
+                        HeapObj::Ref(t) => {
+                            let oc = s.header.color;
+                            s.header.color = GcColor::Gray;
+                            (t, oc)
+                        }
+                        _ => break,
+                    }
+                }
+                _ => break,
             };
-            if !is_gray {
+            ring_refs.push((cur_r, old_rc));
+
+            let old_hc = match self.slots.get_mut(h.0 as usize).and_then(|o| o.as_mut()) {
+                Some(s)
+                    if s.header.rc == 1
+                        && (!self.has_any_destroy || s.header.blessed.is_none())
+                        && s.header.color != GcColor::Gray =>
+                {
+                    let oc = s.header.color;
+                    s.header.color = GcColor::Gray;
+                    oc
+                }
+                _ => break,
+            };
+            ring_containers.push((h, old_hc));
+
+            ring_tmp.clear();
+            let next_r = {
+                let Some(Some(s)) = self.slots.get(h.0 as usize) else {
+                    break;
+                };
+                let mut ref_child: Option<GcId> = None;
+                let mut ok = true;
+                let mut visit_val = |v: Value| {
+                    if !ok {
+                        return;
+                    }
+                    if let Some(cid) = v.as_heap() {
+                        let Some(Some(cs)) = self.slots.get(cid.0 as usize) else {
+                            ok = false;
+                            return;
+                        };
+                        if self.has_any_destroy && cs.header.blessed.is_some() {
+                            ok = false;
+                            return;
+                        }
+                        match cs.obj {
+                            HeapObj::Ref(_)
+                                if ref_child.is_none()
+                                    && cs.header.rc == 1
+                                    && (cid == r0 || cs.header.color != GcColor::Gray) =>
+                            {
+                                ref_child = Some(cid);
+                            }
+                            HeapObj::Str(_) | HeapObj::BigInt(_) if cs.header.rc >= 1 => {
+                                ring_tmp.push(cid);
+                            }
+                            _ => ok = false,
+                        }
+                    }
+                };
+                match &s.obj {
+                    HeapObj::Hash(PerlHash::Small { entries, len }) => {
+                        let n = *len as usize;
+                        for i in 0..n {
+                            visit_val(entries[i].1);
+                        }
+                    }
+                    HeapObj::Hash(PerlHash::SmallKeys(sm)) => {
+                        for (_, v) in sm.iter() {
+                            visit_val(v);
+                        }
+                    }
+                    HeapObj::Hash(PerlHash::MedKeys(mm)) => {
+                        for (_, v) in mm.iter() {
+                            visit_val(v);
+                        }
+                    }
+                    HeapObj::Hash(PerlHash::Map(m)) => {
+                        for v in m.values() {
+                            visit_val(v);
+                        }
+                    }
+                    HeapObj::Array(arr) => {
+                        for &v in arr {
+                            visit_val(v);
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                let Some(nr) = ref_child else {
+                    break;
+                };
+                nr
+            };
+
+            if !ring_tmp.is_empty() {
+                let mut leaf_ok = true;
+                for &cid in &ring_tmp {
+                    if let Some(Some(cs)) = self.slots.get_mut(cid.0 as usize) {
+                        if cs.header.rc >= 1 {
+                            cs.header.rc -= 1;
+                            ring_leaves.push(cid);
+                        } else {
+                            leaf_ok = false;
+                            break;
+                        }
+                    } else {
+                        leaf_ok = false;
+                        break;
+                    }
+                }
+                if !leaf_ok {
+                    break;
+                }
+            }
+
+            if next_r == r0 {
+                committed = true;
+                break;
+            }
+            cur_r = next_r;
+        }
+
+        let result = if committed {
+            let n_nodes = ring_refs.len();
+            for &(r, _) in &ring_refs {
+                self.free_ref_slot_fast(r);
+            }
+            for &(h, _) in &ring_containers {
+                self.free_slot_fast(h, true);
+            }
+            let mut freed = n_nodes * 2;
+            for &cid in &ring_leaves {
+                let should_free = match self.slots.get(cid.0 as usize).and_then(|o| o.as_ref()) {
+                    Some(cs) => cs.header.rc == 0,
+                    None => false,
+                };
+                if should_free {
+                    self.free_slot_fast(cid, false);
+                    freed += 1;
+                }
+            }
+            Some(freed)
+        } else {
+            restore(&mut self.slots, &ring_refs, &ring_containers, &ring_leaves);
+            None
+        };
+
+        ring_refs.clear();
+        ring_containers.clear();
+        ring_leaves.clear();
+        ring_tmp.clear();
+        self.ring_refs = ring_refs;
+        self.ring_containers = ring_containers;
+        self.ring_leaves = ring_leaves;
+        self.ring_tmp = ring_tmp;
+        result
+    }
+
+    fn mark_gray(&mut self, root: GcId, stack: &mut Vec<GcId>, kids: &mut Vec<GcId>) {
+        stack.clear();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            let fast_child: Option<GcId>;
+            let mut has_kids_vec = false;
+            let marked = match self.slots.get_mut(id.0 as usize) {
+                Some(Some(slot)) if slot.header.color != GcColor::Gray => {
+                    slot.header.color = GcColor::Gray;
+                    match &slot.obj {
+                        HeapObj::Ref(t) => {
+                            fast_child = Some(*t);
+                        }
+                        HeapObj::ScalarCell(v) => {
+                            fast_child = v.as_heap();
+                        }
+                        HeapObj::Closure { upvalues, .. } if upvalues.len() == 1 => {
+                            fast_child = Some(upvalues[0]);
+                        }
+                        HeapObj::Closure { upvalues, .. } if upvalues.is_empty() => {
+                            fast_child = None;
+                        }
+                        HeapObj::Closure { upvalues, .. } => {
+                            kids.clear();
+                            kids.extend_from_slice(upvalues);
+                            fast_child = None;
+                            has_kids_vec = true;
+                        }
+                        HeapObj::Array(arr) => {
+                            kids.clear();
+                            for v in arr {
+                                if let Some(c) = v.as_heap() {
+                                    kids.push(c);
+                                }
+                            }
+                            fast_child = None;
+                            has_kids_vec = true;
+                        }
+                        HeapObj::Hash(PerlHash::Small { entries, len }) if *len == 1 => {
+                            fast_child = entries[0].1.as_heap();
+                        }
+                        HeapObj::Hash(PerlHash::Small { len, .. }) if *len == 0 => {
+                            fast_child = None;
+                        }
+                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
+                            kids.clear();
+                            for i in 0..(*len as usize) {
+                                if let Some(c) = entries[i].1.as_heap() {
+                                    kids.push(c);
+                                }
+                            }
+                            fast_child = None;
+                            has_kids_vec = true;
+                        }
+                        _ => {
+                            kids.clear();
+                            slot.obj.for_each_child(|c| kids.push(c));
+                            fast_child = None;
+                            has_kids_vec = true;
+                        }
+                    }
+                    true
+                }
+                _ => {
+                    fast_child = None;
+                    false
+                }
+            };
+            if !marked {
                 continue;
             }
-            if rc > 0 {
-                self.scan_black(id);
-            } else {
-                if let Some(slot) = self.slot_mut(id) {
-                    slot.header.color = GcColor::White;
+            if let Some(child) = fast_child {
+                if let Some(Some(cslot)) = self.slots.get_mut(child.0 as usize) {
+                    cslot.header.rc = cslot.header.rc.saturating_sub(1);
+                    if cslot.header.color != GcColor::Gray {
+                        stack.push(child);
+                    }
                 }
-                for child in children {
-                    stack.push(child);
+            } else if has_kids_vec {
+                for &child in kids.iter() {
+                    if let Some(Some(cslot)) = self.slots.get_mut(child.0 as usize) {
+                        cslot.header.rc = cslot.header.rc.saturating_sub(1);
+                        if cslot.header.color != GcColor::Gray {
+                            stack.push(child);
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn scan_black(&mut self, root: GcId) {
-        let mut stack = vec![root];
+    fn scan(&mut self, root: GcId, stack: &mut Vec<GcId>, kids: &mut Vec<GcId>, black_stack: &mut Vec<GcId>) {
+        stack.clear();
+        stack.push(root);
         while let Some(id) = stack.pop() {
-            let children = match self.slot_mut(id) {
-                Some(slot) => {
-                    slot.header.color = GcColor::Black;
-                    let mut kids = Vec::new();
-                    slot.obj.for_each_child(|c| kids.push(c));
-                    kids
+            let need_scan_black = match self.slots.get_mut(id.0 as usize) {
+                Some(Some(slot)) if slot.header.color == GcColor::Gray => {
+                    if slot.header.rc > 0 {
+                        true
+                    } else {
+                        slot.header.color = GcColor::White;
+                        match &slot.obj {
+                            HeapObj::Ref(t) => stack.push(*t),
+                            HeapObj::ScalarCell(v) => {
+                                if let Some(c) = v.as_heap() {
+                                    stack.push(c);
+                                }
+                            }
+                            HeapObj::Closure { upvalues, .. } => stack.extend_from_slice(upvalues),
+                            HeapObj::Array(arr) => {
+                                for v in arr {
+                                    if let Some(c) = v.as_heap() {
+                                        stack.push(c);
+                                    }
+                                }
+                            }
+                            HeapObj::Hash(PerlHash::Small { entries, len }) => {
+                                for i in 0..(*len as usize) {
+                                    if let Some(c) = entries[i].1.as_heap() {
+                                        stack.push(c);
+                                    }
+                                }
+                            }
+                            _ => {
+                                slot.obj.for_each_child(|c| stack.push(c));
+                            }
+                        }
+                        false
+                    }
                 }
-                None => continue,
+                _ => false,
             };
-            for child in children {
-                if let Some(cslot) = self.slot_mut(child) {
+            if need_scan_black {
+                self.scan_black(id, kids, black_stack);
+            }
+        }
+    }
+
+    fn scan_black(&mut self, root: GcId, kids: &mut Vec<GcId>, stack: &mut Vec<GcId>) {
+        stack.clear();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            kids.clear();
+            let ok = match self.slots.get_mut(id.0 as usize) {
+                Some(Some(slot)) => {
+                    slot.header.color = GcColor::Black;
+                    match &slot.obj {
+                        HeapObj::Ref(t) => kids.push(*t),
+                        HeapObj::ScalarCell(v) => {
+                            if let Some(c) = v.as_heap() {
+                                kids.push(c);
+                            }
+                        }
+                        HeapObj::Closure { upvalues, .. } => kids.extend_from_slice(upvalues),
+                        HeapObj::Array(arr) => {
+                            for v in arr {
+                                if let Some(c) = v.as_heap() {
+                                    kids.push(c);
+                                }
+                            }
+                        }
+                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
+                            for i in 0..(*len as usize) {
+                                if let Some(c) = entries[i].1.as_heap() {
+                                    kids.push(c);
+                                }
+                            }
+                        }
+                        _ => slot.obj.for_each_child(|c| kids.push(c)),
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if !ok {
+                continue;
+            }
+            for &child in kids.iter() {
+                if let Some(Some(cslot)) = self.slots.get_mut(child.0 as usize) {
                     cslot.header.rc = cslot.header.rc.saturating_add(1);
                     if cslot.header.color != GcColor::Black {
                         stack.push(child);
@@ -1048,28 +4112,39 @@ impl Heap {
         }
     }
 
-    fn gather_white(
-        &mut self,
-        root: GcId,
-        white_set: &mut Vec<GcId>,
-        white_lookup: &mut FxHashSet<u32>,
-    ) {
-        let mut stack = vec![root];
+    fn gather_white(&mut self, root: GcId, white_set: &mut Vec<GcId>, stack: &mut Vec<GcId>) {
+        stack.clear();
+        stack.push(root);
         while let Some(id) = stack.pop() {
-            let children = match self.slot_mut(id) {
-                Some(slot) if slot.header.color == GcColor::White => {
-                    slot.header.color = GcColor::Black;
-                    if white_lookup.insert(id.0) {
-                        white_set.push(id);
+            if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                if slot.header.color == GcColor::White {
+                    slot.header.color = GcColor::Gray;
+                    white_set.push(id);
+                    match &slot.obj {
+                        HeapObj::Ref(t) => stack.push(*t),
+                        HeapObj::ScalarCell(v) => {
+                            if let Some(c) = v.as_heap() {
+                                stack.push(c);
+                            }
+                        }
+                        HeapObj::Closure { upvalues, .. } => stack.extend_from_slice(upvalues),
+                        HeapObj::Array(arr) => {
+                            for v in arr {
+                                if let Some(c) = v.as_heap() {
+                                    stack.push(c);
+                                }
+                            }
+                        }
+                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
+                            for i in 0..(*len as usize) {
+                                if let Some(c) = entries[i].1.as_heap() {
+                                    stack.push(c);
+                                }
+                            }
+                        }
+                        _ => slot.obj.for_each_child(|c| stack.push(c)),
                     }
-                    let mut kids = Vec::new();
-                    slot.obj.for_each_child(|c| kids.push(c));
-                    kids
                 }
-                _ => continue,
-            };
-            for child in children {
-                stack.push(child);
             }
         }
     }

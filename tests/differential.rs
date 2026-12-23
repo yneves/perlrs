@@ -580,3 +580,463 @@ fn diff_cli_check_only_and_eval_args() {
     assert_eq!(code, 0);
     assert_cli_matches_perl("argv", &["-e", r#"print join(",", @ARGV), "\n";"#, "x", "y", "z"], None);
 }
+
+#[test]
+fn diff_split_vtab_and_coderef_and_legacy_pkg_interp() {
+    assert_matches_perl(
+        "split_vtab",
+        r#"my $s = "a\x0bb c\td\fe\nf\rg"; print join("|", split(' ', $s)), "\n";"#,
+    );
+    assert_matches_perl(
+        "amp_coderef_call",
+        r#"sub add { return $_[0] + $_[1]; } sub wrap { my ($c, @rest) = @_; return &$c(@rest); } my $f = \&add; print(&$f(3, 4), ",", wrap($f, 5, 6), "\n");"#,
+    );
+    assert_matches_perl(
+        "legacy_pkg_quote_interp",
+        r#"$main'val = 42; print "v=$main'val\n";"#,
+    );
+}
+
+#[test]
+fn diff_na_eof_undef_and_autoviv_and_exact_i64_and_nonlocal_last() {
+    // GAP-02: -n -a EOF leaves $_ undef
+    assert_cli_matches_perl(
+        "na_eof_undef",
+        &[
+            "-n",
+            "-a",
+            "-e",
+            r#"$s += $F[1]; END { print "$s|", (defined $_ ? $_ : "UNDEF"), "\n"; }"#,
+        ],
+        Some("u1 10 ok\nu2 20 ok\n"),
+    );
+
+    // GAP-03: hashref increment autovivification for lexical and package scalars
+    assert_matches_perl(
+        "hashref_inc_autoviv",
+        r#"
+            my $h;
+            $h->{k1}++;
+            print scalar(keys %$h), ":", $h->{k1}, "\n";
+            our $g;
+            $g->{"k" . ($_ % 3)}++ for 0..5;
+            print scalar(keys %$g), ":", $g->{k0}, "\n";
+        "#,
+    );
+
+    // GAP-04: exact 64-bit integer arithmetic without float rounding/scientific notation
+    assert_matches_perl(
+        "exact_i64_arith",
+        r#"
+            print 999999999999999 + 1, "\n";
+            print 9007199254740993 + 2, "\n";
+        "#,
+    );
+
+    // GAP-07: dynamic non-local `last LABEL` from helper sub across call frame
+    assert_matches_perl(
+        "nonlocal_last_label",
+        r#"
+            my $out = "";
+            sub bail { last SKIP; }
+            SKIP: {
+                $out .= "a";
+                bail();
+                $out .= "b";
+            }
+            $out .= "c";
+            sub stop_outer { last OUTER; }
+            OUTER: while (1) {
+                $out .= "d";
+                stop_outer();
+                $out .= "e";
+            }
+            print "$out\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_round3_reg_rewind_nested_autoviv_unlabeled_last_uv_lineno_unparen() {
+    // GAP-12: compound assignment between two uncaptured locals must NOT free RHS local reg
+    assert_matches_perl(
+        "compound_assign_local_reg_safety",
+        r#"
+            my $s = "";
+            for my $i (1..4) {
+                $s .= $i;
+                print "i=$i\n";
+            }
+            print "s=$s\n";
+            my $t = 0;
+            for my $j (1..4) {
+                $t += $j;
+                print "j=$j\n";
+            }
+            print "t=$t\n";
+        "#,
+    );
+
+    // GAP-03: nested hashref/arrayref autovivification on ++
+    assert_matches_perl(
+        "nested_autoviv",
+        r#"
+            my $h;
+            $h->{a}{b}++;
+            print ref($h), ":", ref($h->{a}), ":", $h->{a}{b}, "\n";
+            $h->{c}[0]++;
+            print ref($h->{c}), ":", $h->{c}[0], "\n";
+        "#,
+    );
+
+    // GAP-07: unlabeled non-local last across sub frame
+    assert_matches_perl(
+        "unlabeled_nonlocal_last",
+        r#"
+            sub stop { last }
+            my $s = "";
+            for my $i (1..4) {
+                stop() if $i == 3;
+                $s .= $i;
+            }
+            print "$s\n";
+        "#,
+    );
+
+    // GAP-13: unparenthesized call to declared user sub
+    assert_matches_perl(
+        "unparen_user_sub_call",
+        r#"
+            sub _say { print "S:@_\n"; }
+            _say "hello", 42;
+        "#,
+    );
+
+    // GAP-14: empty-stdin $. == 0 and exact i64::MAX + 1 UV promotion
+    assert_cli_matches_perl(
+        "na_empty_stdin_lineno",
+        &[
+            "-n",
+            "-a",
+            "-e",
+            r#"$s += $F[1]; END { print "$s|", (defined $_ ? $_ : "UNDEF"), "|$.|", join(",", @F), "\n" }"#,
+        ],
+        Some(""),
+    );
+    assert_matches_perl(
+        "uv_i64_max_plus_1",
+        r#"
+            my $x = 9223372036854775807;
+            print $x + 1, "\n";
+        "#,
+    );
+
+    // Single-quoted quote-like delimiters (m'...', q'...', qq'...', s'...')
+    assert_matches_perl(
+        "single_quoted_quotelike_delims",
+        r#"
+            my $s = "ABC";
+            print(($s =~ m'abc'i) ? "1" : "0");
+            my $lit = 'a$b';
+            print(($lit =~ m'a$b') ? "1" : "0");
+            print "|", q'hello', "|", qq'world', "|";
+            my $t = "foo";
+            $t =~ s'foo'bar';
+            print "$t\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_round4_nested_last_push_autoviv_mod_nan_print_block_xeq_return_map_nonutf8() {
+    // GAP-07: nested unlabeled non-local last must target innermost loop
+    assert_matches_perl(
+        "nested_unlabeled_nonlocal_last",
+        r#"
+            sub stop { last }
+            my $out = "";
+            for my $i (1..3) {
+                for my $j (1..3) {
+                    stop() if $j == 2;
+                    $out .= "$i:$j,";
+                }
+                $out .= "|";
+            }
+            print "$out\n";
+        "#,
+    );
+
+    // GAP-16: push @{$h->{a}{b}}, "@{$h->{a}{b}}", and read-side autovivification
+    assert_matches_perl(
+        "nested_push_interp_autoviv",
+        r#"
+            my $h;
+            push @{$h->{a}{b}}, 1, 2, 3;
+            print ref($h), "|", ref($h->{a}), "|@{$h->{a}{b}}\n";
+            my $r;
+            my $v = $r->{x}{y};
+            print ref($r), "|", ref($r->{x}), "|", (defined $v ? $v : "UNDEF"), "\n";
+            my $s;
+            my $w = $s->{k};
+            print ref($s), "|", (defined $w ? $w : "UNDEF"), "\n";
+        "#,
+    );
+
+    // GAP-17: floored modulo (negative divisor + float truncation) and NaN <=>
+    assert_matches_perl(
+        "floored_mod_and_nan_spaceship",
+        r#"
+            print join("|", 1 % -4, -1 % -4, -5 % 3, 13.333333 % 5, -13.9 % 5, 13.9 % -5), "\n";
+            my $inf = 9**9**9;
+            my $nan = $inf - $inf;
+            print((defined($nan <=> 1) ? ($nan <=> 1) : "undef"), "\n");
+            print((defined(1 <=> $nan) ? (1 <=> $nan) : "undef"), "\n");
+        "#,
+    );
+
+    // GAP-18: x= assignment and indirect block filehandle print { ... }
+    assert_matches_perl(
+        "xeq_and_print_block_fh",
+        r#"
+            my $a = "ab";
+            $a x= 3;
+            print "$a\n";
+            sub emit { print { $_[0] } "ok\n"; }
+            emit(*STDOUT);
+            print { STDOUT } "direct\n";
+        "#,
+    );
+
+    // UNK-01: return map { ... } in scalar context
+    assert_matches_perl(
+        "return_map_scalar_ctx",
+        r#"
+            sub m { return map { $_ * 2 } @_ }
+            my $cnt = m(10, 20, 30);
+            my @arr = m(10, 20, 30);
+            print "$cnt|", join(",", @arr), "\n";
+        "#,
+    );
+
+    // UNK-03: invalid UTF-8 bytes in -n -a input
+    let out_rs = std::process::Command::new(env!("CARGO_BIN_EXE_perlrs"))
+        .args(["-n", "-a", "-e", r#"$s += $F[1]; END { print "$s\n" }"#])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.as_mut().unwrap().write_all(b"a\xff 10\nb\xfe 20\nc 30\n")?;
+            c.wait_with_output()
+        })
+        .expect("perlrs nonutf8");
+    let out_pl = std::process::Command::new("perl")
+        .args(["-n", "-a", "-e", r#"$s += $F[1]; END { print "$s\n" }"#])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.as_mut().unwrap().write_all(b"a\xff 10\nb\xfe 20\nc 30\n")?;
+            c.wait_with_output()
+        })
+        .expect("perl nonutf8");
+    assert_eq!(out_rs.status.code(), out_pl.status.code());
+    assert_eq!(out_rs.stdout, out_pl.stdout);
+
+    // Package L: magic_str only on ++ (not +=), plus fused pure hash RMW assignments
+    assert_matches_perl(
+        "hash_magic_str_and_rmw_fusion",
+        r#"
+            my %h;
+            $h{a} = "x";
+            $h{a} += 1;
+            $h{b} = "x";
+            $h{b}++;
+            $h{c} = "x";
+            $h{c} = ($h{c} || 0) + 1;
+            my $k = "k1";
+            $h{$k} = ($h{$k} || 0) + 1;
+            $h{$k} = ($h{$k} || 0) + 1;
+            $h{$k} = ($h{$k} // 0) + 3;
+            $h{$k} = $h{$k} - 2;
+            $h{flt} = 1.5;
+            $h{flt} = ($h{flt} || 0) + 2;
+            my $r = {};
+            $r->{$k} = ($r->{$k} || 0) + 4;
+            print "$h{a}|$h{b}|$h{c}|$h{$k}|$h{flt}|$r->{$k}\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_round5_leaf_overflow_inmem_fh_and_exists_autoviv() {
+    // GAP-21: warm-IC multi-op LeafMethod INT48 overflow must not double-increment
+    assert_matches_perl(
+        "leaf_method_multi_op_int48_overflow",
+        r#"
+            package C1;
+            sub new { bless { n => $_[1] }, $_[0] }
+            sub inc2 { $_[0]->{n}++; $_[0]->{n}++ }
+            sub add_both { $_[0]->{n} += 2; $_[0]->{n} += $_[1] }
+            package main;
+            my $a = C1->new(0);
+            for (my $i = 0; $i < 10; $i++) { $a->inc2() }
+            $a->{n} = 140737488355326;
+            my $r1 = $a->inc2();
+            print "$r1:$a->{n}\n";
+
+            my $b = C1->new(0);
+            for (my $i = 0; $i < 10; $i++) { $b->add_both(1) }
+            $b->{n} = 140737488355325;
+            my $r2 = $b->add_both(2);
+            print "$r2:$b->{n}\n";
+        "#,
+    );
+
+    // GAP-22: PerlIO::scalar immediate visibility on write + inline `\my $buf`
+    assert_matches_perl(
+        "in_memory_write_immediate_and_my_ref",
+        r#"
+            my $buf = '';
+            open my $fh, '>', \$buf or die $!;
+            print $fh 'hi ', 'there';
+            print "[$buf]\n";
+            close $fh;
+            print "[$buf]\n";
+
+            open my $fh2, '>', \my $buf2 or die $!;
+            print { $fh2 } 'alpha', '-', 'beta';
+            print "[$buf2]\n";
+            close $fh2;
+            print "[$buf2]\n";
+        "#,
+    );
+
+    // GAP-16: exists/delete chained deref intermediate autovivification
+    assert_matches_perl(
+        "exists_delete_chained_autoviv",
+        r#"
+            { my $h; exists $h->{a}; print "1e:", defined($h)?"H":"u", "\n"; }
+            { my $h; exists $h->{a}{b}; print "2e:", defined($h)?"H":"u", defined($h->{a})?"A":"u", "\n"; }
+            { my $h; exists $h->{a}{b}{c}; print "3e:", defined($h)?"H":"u", defined($h->{a})?"A":"u", defined($h->{a}{b})?"B":"u", "\n"; }
+            { my $h; delete $h->{a}; print "1d:", defined($h)?"H":"u", "\n"; }
+            { my $h; delete $h->{a}{b}; print "2d:", defined($h)?"H":"u", defined($h->{a})?"A":"u", "\n"; }
+        "#,
+    );
+}
+
+#[test]
+fn diff_round6_inmem_refcount_and_foreach() {
+    // GAP-22 & UNK-01: InMemoryWrite must retain target ScalarCell on open and release on Close
+    // so implicit drop on scope exit or undef $fh never frees a live outer scalar cell.
+    assert_matches_perl(
+        "in_memory_write_implicit_drop_and_undef",
+        r#"
+            my $b = "old";
+            { open my $fh, ">", \$b or die $!; print $fh "new"; }
+            print "def=", defined($b)?1:0, " b=[$b]\n";
+
+            my $b2 = "pre-";
+            { open my $fh2, ">>", \$b2 or die $!; print $fh2 "post"; }
+            print "def2=", defined($b2)?1:0, " b2=[$b2]\n";
+
+            my $b3 = "keep";
+            open my $fh3, ">", \$b3 or die $!;
+            print $fh3 "live";
+            undef $fh3;
+            print "def3=", defined($b3)?1:0, " b3=[$b3]\n";
+
+            for (1..10) {
+                my $bx = "old";
+                { open my $fhx, ">", \$bx or die $!; print $fhx "new"; }
+                die "bad:$bx" if $bx ne "new";
+            }
+            for (1..10) {
+                my $by = "old";
+                { open my $fhy, ">", \$by or die $!; print $fhy "new"; }
+                my $z = 1;
+                die "bad:$by" if $by ne "new";
+            }
+            print "loop-ok\n";
+        "#,
+    );
+
+    // AnchoredClassCapture edge cases (prefix/suffix greedy disjointness vs fallback)
+    assert_matches_perl(
+        "anchored_class_capture_parity",
+        r#"
+            my $a = "foo ok 42 ok";
+            print(($a =~ /(\d+) ok/) ? "1:$1\n" : "1:no\n");
+            my $b = "12311";
+            print(($b =~ /(\d+)1/) ? "2:$1\n" : "2:no\n");
+            my $c = "x id=abc_9!";
+            print(($c =~ /id=(\w+)/) ? "3:$1\n" : "3:no\n");
+            my $d = "id=7 no id=99 ok";
+            print(($d =~ /id=(\d+) ok/) ? "4:$1\n" : "4:no\n");
+        "#,
+    );
+}
+
+#[test]
+fn diff_round6_post_audit_regex_and_open_fixes() {
+    // GAP-23: cross-sub $&, $`, $' after AnchoredClassCapture, Literal, and Fast matches
+    // when the calling sub does not mention match vars.
+    assert_matches_perl(
+        "gap23_cross_sub_match_globals",
+        r#"
+            sub f { print "amp=[$&] pre=[$`] post=[$']\n" }
+            sub g_anchored {
+                my $s = shift;
+                if ($s =~ /(\d+) ok/) { f() }
+            }
+            sub g_literal {
+                my $s = shift;
+                if ($s =~ /ok/) { f() }
+            }
+            sub g_fast {
+                my $s = shift;
+                if ($s =~ /([a-z]+):(\d+)/) { f() }
+            }
+            g_anchored("a 11 ok b");
+            g_anchored("c 22 ok d");
+            g_literal("p ok q");
+            g_literal("r ok s");
+            g_fast("x foo:3 y");
+            g_fast("z bar:4 w");
+        "#,
+    );
+
+    // UNK-02: string eval reading $& inside a loop match.
+    assert_matches_perl(
+        "unk02_eval_match_global",
+        r#"
+            for my $s ("a 11 ok", "b 22 ok") {
+                if ($s =~ /(\d+) ok/) {
+                    print eval('$&'), "\n";
+                }
+            }
+        "#,
+    );
+
+    // GAP-24: RegexBackend::Literal must clear $1 on successful match.
+    assert_matches_perl(
+        "gap24_literal_clears_captures",
+        r#"
+            for my $s ("ab", "c") {
+                if ($s =~ /(b)/) { print "1:$1\n" }
+                if ($s =~ /c/) { print "2:", (defined $1 ? $1 : "undef"), "\n" }
+            }
+        "#,
+    );
+
+    // UNK-01: open() in read mode on an array reference must not treat it as an in-memory ScalarCell.
+    assert_matches_perl(
+        "unk01_open_arrayref_not_scalar_cell",
+        r#"
+            my $a = [];
+            my $ok = open(my $fh, "<", $a) ? 1 : 0;
+            print "$ok:", scalar(@$a), "\n";
+        "#,
+    );
+}

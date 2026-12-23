@@ -1,2 +1,3 @@
 /target
+/.perl5-tests
 .DS_Store

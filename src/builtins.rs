@@ -83,6 +83,7 @@ pub fn call_builtin(
                     let sv = vm.heap.alloc_str(data);
                     vm.heap.cell_set(cell_id, sv);
                     vm.heap.release(sv);
+                    vm.heap.release_id(cell_id);
                 }
                 Ok(Value::ONE)
             } else {
@@ -238,10 +239,12 @@ pub fn call_builtin(
                             vm.heap.release(nv);
                         }
                     } else if let Some(s_id) = a.as_heap() {
-                        if let Some(HeapObj::Str(ref mut s)) = vm.heap.get_mut(s_id) {
-                            if !irs.is_empty() && s.ends_with(&irs) {
-                                s.truncate(s.len() - irs.len());
-                                total += irs.len() as i64;
+                        if vm.heap.rc_of(s_id) == 1 {
+                            if let Some(HeapObj::Str(ref mut s)) = vm.heap.get_mut(s_id) {
+                                if !irs.is_empty() && s.ends_with(&irs) {
+                                    s.truncate(s.len() - irs.len());
+                                    total += irs.len() as i64;
+                                }
                             }
                         }
                     }
@@ -482,6 +485,50 @@ pub fn call_builtin(
                 .copied()
                 .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let limit = args.get(2).map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+
+            // Zero-intermediate-Vec fast path for `split(' ', $_)` (used by `-n -a`)!
+            if let Some(pv) = pat_val {
+                let is_space = pv
+                    .as_small_str()
+                    .map(|(b, l)| l == 1 && b[0] == b' ')
+                    .unwrap_or_else(|| pv.to_perl_string(&vm.heap, &vm.interner) == " ");
+                if is_space && limit == 0 {
+                    vm.list_buf.clear();
+                    let mut stack_buf = [0u8; 512];
+                    let stack_len: Option<usize> = str_val.as_heap().and_then(|id| {
+                        if let Some(HeapObj::Str(s)) = vm.heap.get(id) {
+                            if s.len() <= 512 {
+                                stack_buf[..s.len()].copy_from_slice(s.as_bytes());
+                                return Some(s.len());
+                            }
+                        }
+                        None
+                    });
+                    if let Some(sl) = stack_len {
+                        let text = unsafe { std::str::from_utf8_unchecked(&stack_buf[..sl]) };
+                        let mut count = 0i64;
+                        for tok in text.split_whitespace() {
+                            count += 1;
+                            if ctx == Context::List {
+                                let sv = vm.heap.alloc_str_val(tok);
+                                vm.list_buf.push(sv);
+                            }
+                        }
+                        return Ok(Value::from_i48_unchecked(count));
+                    }
+                    let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let mut count = 0i64;
+                    for tok in text.split_whitespace() {
+                        count += 1;
+                        if ctx == Context::List {
+                            let sv = vm.heap.alloc_str_val(tok);
+                            vm.list_buf.push(sv);
+                        }
+                    }
+                    return Ok(Value::from_i48_unchecked(count));
+                }
+            }
+
             let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
 
             let parts: Vec<String> = match pat_val {
@@ -489,7 +536,6 @@ pub fn call_builtin(
                 Some(pv) => {
                     let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
                     if ps == " " {
-                        // Perl special case: split(' ', $s) behaves like awk whitespace split!
                         if limit > 0 {
                             let trimmed = text.trim_start();
                             let mut res = Vec::new();
@@ -528,7 +574,7 @@ pub fn call_builtin(
             let count = parts.len() as i64;
             if ctx == Context::List {
                 for p in parts {
-                    let sv = vm.heap.alloc_str(p);
+                    let sv = vm.heap.alloc_str_val(&p);
                     vm.list_buf.push(sv);
                 }
             }
@@ -708,11 +754,14 @@ pub fn call_builtin(
         }
         BuiltinId::Scalar => {
             if let Some(&v) = args.first() {
-                if let Some(id) = v.as_heap() {
+                if let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
                     match vm.heap.get(id) {
                         Some(HeapObj::Array(a)) => Ok(Value::from_i48_unchecked(a.len() as i64)),
                         Some(HeapObj::Hash(h)) => Ok(Value::from_i48_unchecked(h.len() as i64)),
-                        _ => Ok(v),
+                        _ => {
+                            vm.heap.retain(v);
+                            Ok(v)
+                        }
                     }
                 } else {
                     Ok(v)
@@ -729,7 +778,7 @@ pub fn call_builtin(
                 return Ok(Value::ZERO);
             };
             let keys: Vec<String> = match vm.heap.get(id) {
-                Some(HeapObj::Hash(map)) => map.keys().cloned().collect(),
+                Some(HeapObj::Hash(map)) => map.keys_vec(),
                 Some(HeapObj::Array(arr)) => (0..arr.len()).map(|i| i.to_string()).collect(),
                 _ => Vec::new(),
             };
@@ -751,7 +800,7 @@ pub fn call_builtin(
                 return Ok(Value::ZERO);
             };
             let vals: Vec<Value> = match vm.heap.get(id) {
-                Some(HeapObj::Hash(map)) => map.values().copied().collect(),
+                Some(HeapObj::Hash(map)) => map.values_vec(),
                 Some(HeapObj::Array(arr)) => arr.clone(),
                 _ => Vec::new(),
             };
@@ -774,7 +823,7 @@ pub fn call_builtin(
                 return Ok(Value::UNDEF);
             };
             let pairs: Vec<(String, Value)> = match vm.heap.get(id) {
-                Some(HeapObj::Hash(map)) => map.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                Some(HeapObj::Hash(map)) => map.entries_vec(),
                 _ => Vec::new(),
             };
             let idx = vm.each_iters.get(&id.0).copied().unwrap_or(0);
@@ -889,6 +938,7 @@ pub fn call_builtin(
                     vm.list_buf.push(ps);
                     vm.list_buf.push(fs);
                     vm.list_buf.push(Value::from_i48_unchecked(line as i64));
+                    vm.list_written = true;
                     Ok(Value::from_i48_unchecked(3))
                 } else {
                     Ok(ps)
@@ -1111,7 +1161,7 @@ pub fn call_builtin(
             }
             let mut io = IoObj::from_in_memory_read(Vec::new());
             io.inner = IoInner::DirRead(entries, 0);
-            let io_id = vm.heap.alloc(HeapObj::Io(io));
+            let io_id = vm.heap.alloc(HeapObj::Io(Box::new(io)));
             let io_val = Value::from_heap(io_id);
             if let Some(cell_id) = args[0].as_ref_target(&vm.heap).or_else(|| args[0].as_heap()) {
                 if matches!(vm.heap.get(cell_id), Some(HeapObj::ScalarCell(_))) {
@@ -1223,7 +1273,10 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     };
 
-    let io_obj = if let Some(cell_id) = target_val.as_ref_target(&vm.heap) {
+    let io_obj = if let Some(cell_id) = target_val
+        .as_ref_target(&vm.heap)
+        .filter(|&id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))))
+    {
         // In-memory scalar reference: `open my $fh, '<', \$str` or `'>', \$str`
         if mode.starts_with('>') {
             if mode == ">" {
@@ -1231,6 +1284,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 vm.heap.cell_set(cell_id, empty);
                 vm.heap.release(empty);
             }
+            vm.heap.retain_id(cell_id);
             let mut io = IoObj::from_in_memory_write(Some(cell_id));
             if mode == ">>" {
                 let existing = vm.heap.cell_get(cell_id).to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -1302,11 +1356,16 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     };
 
-    let io_id = vm.heap.alloc(HeapObj::Io(io_obj));
+    let io_id = vm.heap.alloc(HeapObj::Io(Box::new(io_obj)));
     let io_val = Value::from_heap(io_id);
     // Assign to scalar cell or bareword glob
     let fh_arg = args[0];
-    if let Some(id) = fh_arg.as_heap() {
+    if let Some((b, l)) = fh_arg.as_small_str() {
+        let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        let sym = vm.interner.intern(name);
+        let pkg = vm.current_package();
+        vm.set_glob_io(pkg, sym, io_id);
+    } else if let Some(id) = fh_arg.as_heap() {
         match vm.heap.get(id) {
             Some(HeapObj::ScalarCell(_)) => {
                 vm.heap.cell_set(id, io_val);

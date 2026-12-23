@@ -165,6 +165,10 @@ pub enum StmtKind {
     Empty,
     Expr(Expr),
     Block(Vec<Stmt>),
+    BlockContinue {
+        body: Vec<Stmt>,
+        continue_block: Vec<Stmt>,
+    },
     Labeled {
         label: String,
         stmt: Box<Stmt>,

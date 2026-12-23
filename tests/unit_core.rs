@@ -1,8 +1,7 @@
-use perlrs::gc::{Heap, HeapObj};
+use perlrs::gc::{Heap, HeapObj, PerlHash};
 use perlrs::intern::Interner;
 use perlrs::regex_engine::{apply_tr, CompiledRegex, RegexCache, RegexFlags};
 use perlrs::value::{perl_looks_like_number, perl_str_inc, Value, CANON_NAN, INT48_MAX, INT48_MIN};
-use rustc_hash::FxHashMap;
 
 #[test]
 fn nan_boxing_ints_floats_undef_heap() {
@@ -110,8 +109,8 @@ fn bacon_rajan_cycle_collection_and_weak_ref_aba() {
     let mut heap = Heap::new();
 
     // Build A -> B -> A hash cycle
-    let a = heap.alloc(HeapObj::Hash(FxHashMap::default()));
-    let b = heap.alloc(HeapObj::Hash(FxHashMap::default()));
+    let a = heap.alloc(HeapObj::Hash(PerlHash::new()));
+    let b = heap.alloc(HeapObj::Hash(PerlHash::new()));
     let ra = heap.alloc_ref(a);
     let rb = heap.alloc_ref(b);
     let wa = heap.alloc_weak_ref(a);
@@ -185,4 +184,137 @@ fn two_tier_regex_and_translit() {
 
     let (sq, _) = apply_tr("aaabbbccc", "a-z", "a-z", RegexFlags::from_str("s"));
     assert_eq!(sq, "abc");
+}
+
+#[test]
+fn leaf_method_detection_sanity() {
+    let mut interner = Interner::new();
+    let src = "package C; sub new { bless { n => $_[1] }, $_[0] } sub inc { $_[0]->{n}++ } sub inc2 { $_[0]->{n} += 2 } sub add { $_[0]->{n} += $_[1] } sub get { $_[0]->{n} }";
+    let prog = perlrs::parser::Parser::parse_source(src).unwrap();
+    let compiler = perlrs::compiler::Compiler::new(&mut interner, "test");
+    let mut compiled = compiler.compile_program(&prog, perlrs::intern::SymId::MAIN).unwrap();
+    let mut found_inc = false;
+    let mut found_inc2 = false;
+    let mut found_add = false;
+    let mut found_get = false;
+    for sub in &mut compiled.subs {
+        sub.detect_leaf_method();
+        let name = interner.resolve(sub.name);
+        if name == "inc" {
+            assert!(sub.leaf_method.is_some(), "inc not detected as leaf! ops={:?}", sub.ops);
+            found_inc = true;
+        }
+        if name == "inc2" {
+            assert!(sub.leaf_method.is_some(), "inc2 not detected as leaf! ops={:?}", sub.ops);
+            found_inc2 = true;
+        }
+        if name == "add" {
+            assert!(sub.leaf_method.is_some(), "add not detected as leaf! ops={:?}", sub.ops);
+            found_add = true;
+        }
+        if name == "get" {
+            assert!(sub.leaf_method.is_some(), "get not detected as leaf! ops={:?}", sub.ops);
+            found_get = true;
+        }
+    }
+    assert!(found_inc && found_inc2 && found_add && found_get);
+}
+
+#[test]
+fn jit_bounds_and_i16_min_add_imm() {
+    use perlrs::bytecode::Op;
+    use perlrs::jit::try_compile_for_loop;
+
+    // GAP-08: reject reg >= 4096
+    let ops_bad_reg = vec![
+        Op::AddImm { dst: 4096, src: 4096, imm: 1 },
+        Op::ForIntStep { idx: 1, limit: 2, step: 1, inclusive: true, loop_target: 0 },
+    ];
+    assert!(try_compile_for_loop(&ops_bad_reg, 0, 1).is_none());
+
+    // GAP-08: reject const idx >= 4096
+    let ops_bad_const = vec![
+        Op::LoadConst { dst: 3, idx: 4096 },
+        Op::Add { dst: 0, a: 0, b: 3 },
+        Op::ForIntStep { idx: 1, limit: 2, step: 1, inclusive: true, loop_target: 0 },
+    ];
+    assert!(try_compile_for_loop(&ops_bad_const, 0, 2).is_none());
+
+    // GAP-08: AddImm with i16::MIN must not overflow on negation
+    let ops_min = vec![
+        Op::AddImm { dst: 0, src: 0, imm: i16::MIN },
+        Op::ForIntStep { idx: 1, limit: 2, step: 1, inclusive: true, loop_target: 0 },
+    ];
+    if let Some(jit) = try_compile_for_loop(&ops_min, 0, 1) {
+        let mut regs = [
+            Value::from_i48_unchecked(0),
+            Value::from_i48_unchecked(1),
+            Value::from_i48_unchecked(3),
+        ];
+        let mut heap = Heap::new();
+        assert!(jit.run(&mut regs, &[], &mut heap));
+        assert_eq!(regs[0].as_inline_int(), Some(3 * (i16::MIN as i64)));
+    }
+}
+
+#[test]
+fn arena_str_map_insert_inc_delete_compact() {
+    use perlrs::gc::ArenaStrMap;
+
+    let mut m = ArenaStrMap::with_capacity(8);
+    // Empty key & short keys
+    assert_eq!(m.insert("", Value::from_i48_unchecked(7)), None);
+    assert_eq!(m.get("").copied(), Some(Value::from_i48_unchecked(7)));
+    assert_eq!(m.try_inc_int("", 3), Value::from_i48_unchecked(7));
+    assert_eq!(m.get("").copied(), Some(Value::from_i48_unchecked(10)));
+
+    // Long 1KB key
+    let big_k = "k".repeat(1024);
+    assert_eq!(m.insert(&big_k, Value::from_i48_unchecked(42)), None);
+    assert_eq!(m.get(&big_k).copied(), Some(Value::from_i48_unchecked(42)));
+    assert_eq!(m.remove(&big_k), Some(Value::from_i48_unchecked(42)));
+    assert_eq!(m.get(&big_k), None);
+
+    // >15B keys: insert, increment, delete (backward-shift + arena compaction)
+    for round in 0..4 {
+        for i in 0..200 {
+            let k = format!("arena_test_long_key_{round}_{i}");
+            assert_eq!(m.insert(&k, Value::from_i48_unchecked(i)), None);
+            assert_eq!(
+                m.try_inc_int(&k, 5),
+                Value::from_i48_unchecked(i)
+            );
+        }
+        for i in (0..200).step_by(2) {
+            let k = format!("arena_test_long_key_{round}_{i}");
+            assert_eq!(m.remove(&k), Some(Value::from_i48_unchecked(i + 5)));
+        }
+        // Remaining odd keys must still be intact after backward-shift & compaction
+        for i in (1..200).step_by(2) {
+            let k = format!("arena_test_long_key_{round}_{i}");
+            assert_eq!(m.get(&k).copied(), Some(Value::from_i48_unchecked(i + 5)));
+        }
+        for i in (1..200).step_by(2) {
+            let k = format!("arena_test_long_key_{round}_{i}");
+            assert_eq!(m.remove(&k), Some(Value::from_i48_unchecked(i + 5)));
+        }
+    }
+    assert_eq!(m.len(), 1); // only "" remains
+    assert_eq!(m.get("").copied(), Some(Value::from_i48_unchecked(10)));
+
+    // Also verify PerlHash promotion Small -> MedKeys -> Map via >15B key
+    let mut h = PerlHash::new();
+    h.insert("short".to_owned(), Value::from_i48_unchecked(1));
+    h.insert("medium_key_1234".to_owned(), Value::from_i48_unchecked(2));
+    h.insert("very_long_arena_key_12345".to_owned(), Value::from_i48_unchecked(3));
+    assert_eq!(h.get_str("short"), Some(Value::from_i48_unchecked(1)));
+    assert_eq!(h.get_str("medium_key_1234"), Some(Value::from_i48_unchecked(2)));
+    assert_eq!(h.get_str("very_long_arena_key_12345"), Some(Value::from_i48_unchecked(3)));
+    assert_eq!(
+        h.try_inc_long_str("very_long_arena_key_12345", 7),
+        Value::from_i48_unchecked(3)
+    );
+    assert_eq!(h.get_str("very_long_arena_key_12345"), Some(Value::from_i48_unchecked(10)));
+    assert_eq!(h.remove("medium_key_1234"), Some(Value::from_i48_unchecked(2)));
+    assert_eq!(h.len(), 2);
 }
