@@ -3,6 +3,14 @@ name = "perlrs"
 version = "0.1.0"
 edition = "2021"
 description = "A fast, leak-free Classic Perl 5 runtime and CLI written in pure Rust"
+license = "MIT"
+authors = ["Yuri Neves Silveira"]
+repository = "https://github.com/yneves/perlrs"
+homepage = "https://yneves.com/perlrs"
+readme = "README.md"
+keywords = ["perl", "perl5", "interpreter", "vm", "wasm"]
+categories = ["compilers", "command-line-utilities", "wasm"]
+exclude = [".perl5-tests/", "web/pkg/"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

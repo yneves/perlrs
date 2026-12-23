@@ -14,6 +14,7 @@ cargo build --target wasm32-unknown-unknown --release --lib
 
 mkdir -p web/pkg
 cp target/wasm32-unknown-unknown/release/perlrs.wasm web/pkg/perlrs.wasm
+chmod 644 web/pkg/perlrs.wasm
 
 if command -v wasm-opt >/dev/null 2>&1; then
   echo "Optimizing with wasm-opt -Oz..."

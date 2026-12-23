@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (defaults to ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: perlrs
+            kind: native
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: perlrs
+            kind: native
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: perlrs
+            kind: native
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin: perlrs
+            kind: native
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: perlrs.exe
+            kind: native
+          - target: wasm32-unknown-unknown
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: perlrs.wasm
+            kind: wasm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Setup Node.js (WASM verification)
+        if: matrix.kind == 'wasm'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build native binary
+        if: matrix.kind == 'native'
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin perlrs
+
+      - name: Build and verify WASM bundle
+        if: matrix.kind == 'wasm'
+        shell: bash
+        run: |
+          ./scripts/build-wasm.sh
+          node scripts/verify-wasm.mjs
+
+      - name: Package archive (Unix / WASM)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          NAME="perlrs-${TAG}-${{ matrix.target }}"
+          mkdir -p "stage/${NAME}"
+          if [ "${{ matrix.kind }}" = "wasm" ]; then
+            cp -R web/. "stage/${NAME}/"
+          else
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${NAME}/"
+          fi
+          cp LICENSE README.md "stage/${NAME}/"
+          mkdir -p dist
+          tar -C stage -czf "dist/${NAME}.tar.gz" "${NAME}"
+          ls -lh "dist/${NAME}.tar.gz"
+
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $name = "perlrs-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "stage\$name" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "stage\$name\"
+          Copy-Item "LICENSE", "README.md" "stage\$name\"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path "stage\$name" -DestinationPath "dist\$name.zip" -Force
+          Get-Item "dist\$name.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          LC_ALL=C sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<EOF
+          **\`perlrs\` ${TAG}** — A fast, leak-free Classic Perl 5 runtime in pure Rust (native + WebAssembly).
+
+          - **Live WASM Playground:** https://yneves.com/perlrs
+          - **Benchmarks vs \`perl v5.34.1\`:** 42/42 workloads \`2.12x–33.31x\` faster (JIT) / \`2.13x–5.02x\` (pure bytecode) and \`1.07x–27.37x\` lighter peak RSS
+          - **Tests:** 60/60 Rust tests + 25/25 verified WASM one-liners
+
+          ### Archives
+          - \`perlrs-${TAG}-aarch64-apple-darwin.tar.gz\` — macOS Apple Silicon (includes optional ARM64 loop JIT)
+          - \`perlrs-${TAG}-x86_64-apple-darwin.tar.gz\` — macOS Intel
+          - \`perlrs-${TAG}-x86_64-unknown-linux-gnu.tar.gz\` — Linux x86_64
+          - \`perlrs-${TAG}-aarch64-unknown-linux-gnu.tar.gz\` — Linux ARM64
+          - \`perlrs-${TAG}-x86_64-pc-windows-msvc.zip\` — Windows x86_64
+          - \`perlrs-${TAG}-wasm32-unknown-unknown.tar.gz\` — WebAssembly binary + classic \`perldoc\` playground
+          - \`SHA256SUMS.txt\` — SHA-256 checksums for all archives
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "perlrs ${TAG}" \
+              --notes "${NOTES}" \
+              --generate-notes
+          fi
