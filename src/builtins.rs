@@ -1,8 +1,8 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 
@@ -873,9 +873,7 @@ pub fn call_builtin(
             Ok(Value::from_f64(vm.next_rand() * max))
         }
         BuiltinId::Srand => {
-            let seed = args.first().map(|v| v.to_i64(&vm.heap) as u64).unwrap_or_else(|| {
-                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
-            });
+            let seed = args.first().map(|v| v.to_i64(&vm.heap) as u64).unwrap_or_else(crate::platform::unix_time_nanos);
             vm.rng_state = seed.max(1);
             Ok(Value::from_i64(seed as i64, &mut vm.heap))
         }
@@ -977,7 +975,7 @@ pub fn call_builtin(
             if !m.ends_with('\n') {
                 m.push_str(&format!(" at {} line {}.\n", vm.current_file(), vm.current_line()));
             }
-            let _ = std::io::stderr().write_all(m.as_bytes());
+            vm.write_stderr(m.as_bytes())?;
             Ok(Value::ONE)
         }
         BuiltinId::Exit => {
@@ -987,28 +985,18 @@ pub fn call_builtin(
         }
         BuiltinId::Sleep => {
             let secs = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
-            if secs > 0.0 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
-            }
-            Ok(Value::from_i64(secs as i64, &mut vm.heap))
+            crate::platform::sleep_secs(secs);
+            Ok(Value::from_i64(secs.max(0.0) as i64, &mut vm.heap))
         }
         BuiltinId::Time => {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let secs = crate::platform::unix_time_secs();
             Ok(Value::from_i64(secs, &mut vm.heap))
         }
         BuiltinId::Localtime | BuiltinId::Gmtime => {
             let ts = args
                 .first()
                 .map(|v| v.to_i64(&vm.heap))
-                .unwrap_or_else(|| {
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64
-                });
+                .unwrap_or_else(crate::platform::unix_time_secs);
             let (sec, min, hour, mday, mon, year, wday, yday) = epoch_to_tm(ts);
             if ctx == Context::List {
                 vm.list_buf.clear();
@@ -1066,6 +1054,7 @@ pub fn call_builtin(
             };
             match meta {
                 Ok(m) => {
+                    #[cfg(unix)]
                     let fields = [
                         m.dev() as i64,
                         m.ino() as i64,
@@ -1081,6 +1070,22 @@ pub fn call_builtin(
                         m.blksize() as i64,
                         m.blocks() as i64,
                     ];
+                    #[cfg(not(unix))]
+                    let fields = [
+                        0i64,
+                        0,
+                        if m.is_dir() { 0o040755 } else { 0o100644 },
+                        1,
+                        0,
+                        0,
+                        0,
+                        m.len() as i64,
+                        0,
+                        0,
+                        0,
+                        4096,
+                        (m.len() as i64 + 511) / 512,
+                    ];
                     vm.list_buf.clear();
                     for f in fields {
                         vm.list_buf.push(Value::from_i64(f, &mut vm.heap));
@@ -1094,6 +1099,7 @@ pub fn call_builtin(
             }
         }
         BuiltinId::Unlink => {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut n = 0i64;
             for a in args {
                 let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -1137,11 +1143,13 @@ pub fn call_builtin(
             if args.len() < 2 {
                 return Ok(Value::ZERO);
             }
-            let mode = args[0].to_i64(&vm.heap) as u32;
+            let _mode = args[0].to_i64(&vm.heap) as u32;
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut n = 0i64;
+            #[cfg(unix)]
             for a in &args[1..] {
                 let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                if fs::set_permissions(&p, fs::Permissions::from_mode(mode)).is_ok() {
+                if fs::set_permissions(&p, fs::Permissions::from_mode(_mode)).is_ok() {
                     n += 1;
                 }
             }
@@ -1402,20 +1410,68 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
         'l' => if m.file_type().is_symlink() { Value::ONE } else { vm.heap.alloc_str(String::new()) },
         'z' => if m.len() == 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
         's' => Value::from_i64(m.len() as i64, &mut vm.heap),
-        'r' => if m.permissions().mode() & 0o444 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
-        'w' => if m.permissions().mode() & 0o222 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
-        'x' => if m.permissions().mode() & 0o111 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
+        'r' => {
+            #[cfg(unix)]
+            {
+                if m.permissions().mode() & 0o444 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+            }
+            #[cfg(not(unix))]
+            {
+                Value::ONE
+            }
+        }
+        'w' => {
+            #[cfg(unix)]
+            {
+                if m.permissions().mode() & 0o222 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+            }
+            #[cfg(not(unix))]
+            {
+                if !m.permissions().readonly() { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+            }
+        }
+        'x' => {
+            #[cfg(unix)]
+            {
+                if m.permissions().mode() & 0o111 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+            }
+            #[cfg(not(unix))]
+            {
+                vm.heap.alloc_str(String::new())
+            }
+        }
         'M' => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-            Value::from_f64((now - m.mtime() as f64) / 86400.0)
+            #[cfg(unix)]
+            {
+                let now = crate::platform::unix_time_secs_f64();
+                Value::from_f64((now - m.mtime() as f64) / 86400.0)
+            }
+            #[cfg(not(unix))]
+            {
+                Value::ZERO
+            }
         }
         'A' => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-            Value::from_f64((now - m.atime() as f64) / 86400.0)
+            #[cfg(unix)]
+            {
+                let now = crate::platform::unix_time_secs_f64();
+                Value::from_f64((now - m.atime() as f64) / 86400.0)
+            }
+            #[cfg(not(unix))]
+            {
+                Value::ZERO
+            }
         }
         'C' => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-            Value::from_f64((now - m.ctime() as f64) / 86400.0)
+            #[cfg(unix)]
+            {
+                let now = crate::platform::unix_time_secs_f64();
+                Value::from_f64((now - m.ctime() as f64) / 86400.0)
+            }
+            #[cfg(not(unix))]
+            {
+                Value::ZERO
+            }
         }
         _ => Value::ONE,
     }

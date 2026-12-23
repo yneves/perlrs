@@ -519,6 +519,8 @@ pub struct Vm {
     data_io: Option<GcId>,
     pub selected_fh: Option<GcId>,
     pub capture_stdout: Option<Vec<u8>>,
+    pub capture_stderr: Option<Vec<u8>>,
+    pub max_output_bytes: Option<usize>,
     pub rng_state: u64,
     pub requested_exit: Option<i32>,
     pub tap_count: usize,
@@ -581,6 +583,8 @@ impl Vm {
             data_io: None,
             selected_fh: None,
             capture_stdout: None,
+            capture_stderr: None,
+            max_output_bytes: None,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             requested_exit: None,
             tap_count: 0,
@@ -624,7 +628,7 @@ impl Vm {
             self.heap.release(exe_s);
         }
 
-        let pid = Value::from_i48_unchecked(std::process::id() as i64);
+        let pid = Value::from_i48_unchecked(crate::platform::process_id());
         self.set_global_scalar(SymId::MAIN, SymId::PID, pid);
 
         let empty_err = self.heap.alloc_str(String::new());
@@ -1200,14 +1204,52 @@ impl Vm {
         ))
     }
 
+    pub fn set_stdin_bytes(&mut self, bytes: Vec<u8>) {
+        let stdin_id = self
+            .heap
+            .alloc(HeapObj::Io(Box::new(IoObj::from_in_memory_read(bytes))));
+        self.set_glob_io(SymId::MAIN, SymId::STDIN, stdin_id);
+        self.heap.release_id(stdin_id);
+        if let Some(old_io) = self.argv_io.take() {
+            self.heap.release_id(old_io);
+        }
+        self.argv_idx = 0;
+    }
+
+    pub fn write_stderr(&mut self, data: &[u8]) -> VmResult<()> {
+        if let Some(ref mut buf) = self.capture_stderr {
+            if let Some(limit) = self.max_output_bytes {
+                if buf.len().saturating_add(data.len()) > limit {
+                    return Err("Output limit exceeded (2 MB)\n".to_owned());
+                }
+            }
+            buf.extend_from_slice(data);
+            return Ok(());
+        }
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(data);
+        Ok(())
+    }
+
     pub fn write_to_handle(&mut self, fh: Option<Value>, data: &[u8]) -> VmResult<()> {
         if let Some(fh_v) = fh {
             if let Some(io_id) = self.resolve_io_id(fh_v) {
                 let is_stdout = self.get_std_io(SymId::STDOUT) == Some(io_id);
                 if is_stdout {
                     if let Some(ref mut buf) = self.capture_stdout {
+                        if let Some(limit) = self.max_output_bytes {
+                            if buf.len().saturating_add(data.len()) > limit {
+                                return Err("Output limit exceeded (2 MB)\n".to_owned());
+                            }
+                        }
                         buf.extend_from_slice(data);
                         return Ok(());
+                    }
+                }
+                let is_stderr = self.get_std_io(SymId::STDERR) == Some(io_id);
+                if is_stderr {
+                    if self.capture_stderr.is_some() {
+                        return self.write_stderr(data);
                     }
                 }
                 let sync = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
@@ -1229,6 +1271,9 @@ impl Vm {
             }
         }
         if let Some(sel) = self.selected_fh {
+            if self.get_std_io(SymId::STDERR) == Some(sel) && self.capture_stderr.is_some() {
+                return self.write_stderr(data);
+            }
             if self.get_std_io(SymId::STDOUT) != Some(sel) {
                 let sync = if let Some(HeapObj::Io(io)) = self.heap.get_mut(sel) {
                     let _ = io.write_bytes(data);
@@ -1249,6 +1294,11 @@ impl Vm {
             }
         }
         if let Some(ref mut buf) = self.capture_stdout {
+            if let Some(limit) = self.max_output_bytes {
+                if buf.len().saturating_add(data.len()) > limit {
+                    return Err("Output limit exceeded (2 MB)\n".to_owned());
+                }
+            }
             buf.extend_from_slice(data);
             return Ok(());
         }
@@ -8129,7 +8179,8 @@ impl Vm {
                     self.argv_io = Some(io_id);
                 }
                 Err(e) => {
-                    eprintln!("Can't open {}: {}", path, e);
+                    let msg = format!("Can't open {}: {}\n", path, e);
+                    let _ = self.write_stderr(msg.as_bytes());
                 }
             }
         }

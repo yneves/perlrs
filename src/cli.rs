@@ -2,6 +2,7 @@ use std::fs;
 
 use crate::bytecode::disassemble;
 use crate::compiler::Compiler;
+use crate::gc::GcStats;
 use crate::intern::{Interner, SymId};
 use crate::parser::Parser;
 use crate::stdlib;
@@ -222,6 +223,233 @@ impl RunConfig {
         }
 
         Ok((body, name))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CapturedRun {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub disasm: Option<String>,
+    pub stats: GcStats,
+    pub regex_cache_len: usize,
+}
+
+/// Executes `perlrs` fully in-memory (no process exit, no host stdin/stdout/stderr),
+/// suitable for embedding and WebAssembly.
+pub fn execute_captured(
+    args: &[String],
+    stdin: &[u8],
+    max_output_bytes: Option<usize>,
+) -> CapturedRun {
+    let cfg = match RunConfig::parse(args) {
+        Ok(c) => c,
+        Err(e) => {
+            return CapturedRun {
+                stderr: format!("{}\n", e),
+                exit_code: 2,
+                ..Default::default()
+            };
+        }
+    };
+
+    if cfg.show_version {
+        return CapturedRun {
+            stdout: "\nThis is perlrs 0.1.0, a Classic Perl 5 runtime written in pure Rust\n\
+                     (compatible with Perl 5 core semantics, Bacon-Rajan cycle collector, two-tier regex engine)\n\n"
+                .to_owned(),
+            exit_code: 0,
+            ..Default::default()
+        };
+    }
+    if cfg.show_version_long {
+        return CapturedRun {
+            stdout: format!(
+                "Summary of perlrs 0.1.0 (os={}, arch={})\n",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+            exit_code: 0,
+            ..Default::default()
+        };
+    }
+
+    let (source, file_name) = if !cfg.eval_exprs.is_empty() {
+        let mut s = cfg.eval_exprs.join(";\n");
+        if s.starts_with("#!") {
+            if let Some(nl) = s.find('\n') {
+                s = s[nl..].to_owned();
+            }
+        }
+        if cfg.loop_n || cfg.loop_p {
+            let mut preamble = String::new();
+            if cfg.line_end {
+                preamble.push_str("chomp;\n");
+            }
+            if cfg.autosplit {
+                if let Some(ref sep) = cfg.field_sep {
+                    let escaped = sep.replace('\'', "\\'");
+                    preamble.push_str(&format!("@F = split('{}', $_);\n", escaped));
+                } else {
+                    preamble.push_str("@F = split(' ', $_);\n");
+                }
+            }
+            let cont = if cfg.loop_p {
+                " continue { print; }"
+            } else {
+                ""
+            };
+            s = format!("while (<>) {{\n{}{}\n}}{}\n", preamble, s, cont);
+        }
+        (s, "-e".to_owned())
+    } else if cfg.script_path.as_deref() == Some("-") || cfg.script_path.is_none() {
+        (String::new(), "-".to_owned())
+    } else {
+        match cfg.build_source() {
+            Ok(pair) => pair,
+            Err(e) => {
+                return CapturedRun {
+                    stderr: format!("{}\n", e),
+                    exit_code: 2,
+                    ..Default::default()
+                };
+            }
+        }
+    };
+
+    if cfg.disasm {
+        let prog = match Parser::parse_source(&source) {
+            Ok(p) => p,
+            Err(e) => {
+                return CapturedRun {
+                    stderr: format!("{}\n", e),
+                    exit_code: 2,
+                    ..Default::default()
+                };
+            }
+        };
+        let mut interner = Interner::new();
+        let compiler = Compiler::new(&mut interner, &file_name);
+        return match compiler.compile_program(&prog, SymId::MAIN) {
+            Ok(compiled) => {
+                let mut out = String::new();
+                for sub in &compiled.subs {
+                    out.push_str(&disassemble(sub, &interner));
+                }
+                CapturedRun {
+                    disasm: Some(out),
+                    exit_code: 0,
+                    ..Default::default()
+                }
+            }
+            Err(e) => CapturedRun {
+                stderr: format!("{}\n", e),
+                exit_code: 2,
+                ..Default::default()
+            },
+        };
+    }
+
+    if cfg.check_only {
+        return match Parser::parse_source(&source) {
+            Ok(_) => CapturedRun {
+                stderr: format!("{} syntax OK\n", file_name),
+                exit_code: 0,
+                ..Default::default()
+            },
+            Err(e) => CapturedRun {
+                stderr: format!("{}\n", e),
+                exit_code: 2,
+                ..Default::default()
+            },
+        };
+    }
+
+    let mut vm = Vm::new();
+    vm.set_program_name(&file_name);
+    vm.set_argv(&cfg.script_args);
+    vm.set_stdin_bytes(stdin.to_vec());
+    vm.capture_stdout = Some(Vec::new());
+    vm.capture_stderr = Some(Vec::new());
+    vm.max_output_bytes = max_output_bytes;
+
+    for dir in cfg.inc_dirs.iter().rev() {
+        vm.prepend_inc(dir);
+    }
+    if cfg.line_end {
+        let nl = vm.heap.alloc_str_slice("\n");
+        vm.set_global_scalar(SymId::MAIN, SymId::ORS, nl);
+        vm.heap.release(nl);
+    }
+    if let Some(ref irs) = cfg.irs_override {
+        match irs {
+            None => vm.set_global_scalar(SymId::MAIN, SymId::IRS, crate::value::Value::UNDEF),
+            Some(s) => {
+                let sv = vm.heap.alloc_str(s.clone());
+                vm.set_global_scalar(SymId::MAIN, SymId::IRS, sv);
+                vm.heap.release(sv);
+            }
+        }
+    }
+    for (mod_name, imp) in &cfg.preload_mods {
+        let imp_args = imp.as_ref().map(|s| {
+            s.split(',')
+                .filter(|x| !x.is_empty())
+                .map(|x| vm.heap.alloc_str(x.to_owned()))
+                .collect::<Vec<_>>()
+        });
+        if let Err(e) = stdlib::load_module(&mut vm, mod_name, false, imp_args, SymId::MAIN) {
+            return CapturedRun {
+                stderr: format!("{}\n", e),
+                exit_code: 2,
+                ..Default::default()
+            };
+        }
+    }
+
+    let res = vm.run_source(&source, &file_name);
+    let stdout = String::from_utf8_lossy(&vm.capture_stdout.take().unwrap_or_default()).into_owned();
+    let mut stderr =
+        String::from_utf8_lossy(&vm.capture_stderr.take().unwrap_or_default()).into_owned();
+    let stats = vm.heap.stats;
+    let regex_cache_len = vm.regex_cache.len();
+    if cfg.gc_stats {
+        stderr.push_str(&format!(
+            "[perlrs gc] allocs={} frees={} live={} peak_live={} cycles_collected={} cycle_runs={} destroys={} live_str_bytes={} regex_cache={}\n",
+            stats.total_allocs,
+            stats.total_frees,
+            stats.live_objects,
+            stats.peak_live_objects,
+            stats.cycles_collected,
+            stats.cycle_runs,
+            stats.destroys_run,
+            stats.live_string_bytes,
+            regex_cache_len
+        ));
+    }
+    let exit_code = match res {
+        Ok(_) => vm.requested_exit.unwrap_or(0),
+        Err(e) => {
+            if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
+                code_str.parse().unwrap_or(0)
+            } else {
+                stderr.push_str(&if e.ends_with('\n') {
+                    e
+                } else {
+                    format!("{}\n", e)
+                });
+                vm.requested_exit.unwrap_or(255)
+            }
+        }
+    };
+    CapturedRun {
+        stdout,
+        stderr,
+        exit_code,
+        disasm: None,
+        stats,
+        regex_cache_len,
     }
 }
 

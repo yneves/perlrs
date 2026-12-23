@@ -8,12 +8,15 @@ pub mod intern;
 pub mod jit;
 pub mod lexer;
 pub mod parser;
+pub mod platform;
 pub mod regex_engine;
 pub mod stdlib;
 pub mod value;
 pub mod vm;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 
-pub use cli::{execute_cli, RunConfig};
+pub use cli::{execute_captured, execute_cli, CapturedRun, RunConfig};
 pub use gc::{GcId, GcStats, Heap, HeapObj};
 pub use intern::{Interner, SymId};
 pub use value::Value;

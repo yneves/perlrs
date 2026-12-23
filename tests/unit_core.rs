@@ -318,3 +318,46 @@ fn arena_str_map_insert_inc_delete_compact() {
     assert_eq!(h.remove("medium_key_1234"), Some(Value::from_i48_unchecked(2)));
     assert_eq!(h.len(), 2);
 }
+
+#[test]
+fn execute_captured_stdin_stderr_disasm_and_limit() {
+    use perlrs::execute_captured;
+
+    // -lane with in-memory stdin
+    let args: Vec<String> = vec!["-lane", "print \"$F[0]=$F[1]\""]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let run = execute_captured(&args, b"alpha 10\nbeta 20\n", Some(1024 * 1024));
+    assert_eq!(run.exit_code, 0);
+    assert_eq!(run.stdout, "alpha=10\nbeta=20\n");
+    assert!(run.stderr.is_empty());
+
+    // warn captured to stderr without touching host stderr
+    let wargs: Vec<String> = vec!["-e", "warn \"heads up\\n\"; print \"ok\\n\""]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let wrun = execute_captured(&wargs, b"", Some(1024));
+    assert_eq!(wrun.exit_code, 0);
+    assert_eq!(wrun.stdout, "ok\n");
+    assert_eq!(wrun.stderr, "heads up\n");
+
+    // --disasm returns bytecode text
+    let dargs: Vec<String> = vec!["--disasm", "-e", "my $x = 1 + 2; print $x"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let drun = execute_captured(&dargs, b"", None);
+    assert_eq!(drun.exit_code, 0);
+    assert!(drun.disasm.as_deref().unwrap_or("").contains("LoadConst"));
+
+    // max_output_bytes stops runaway stdout
+    let oargs: Vec<String> = vec!["-e", "print \"x\" x 2048"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let orun = execute_captured(&oargs, b"", Some(256));
+    assert_ne!(orun.exit_code, 0);
+    assert!(orun.stderr.contains("Output limit exceeded"));
+}

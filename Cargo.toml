@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "A fast, leak-free Classic Perl 5 runtime and CLI written in pure Rust"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "perlrs"
 path = "src/main.rs"

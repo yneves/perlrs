@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 
@@ -700,19 +699,19 @@ fn lu_reduce(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 // =========================================================================
 
 fn hr_time(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let t = crate::platform::unix_time_secs_f64();
     Ok(Value::from_f64(t))
 }
 
 fn hr_gettimeofday(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (secs, micros) = crate::platform::unix_time_secs_micros();
     if ctx == Context::List {
         vm.list_buf.clear();
-        vm.list_buf.push(Value::from_i64(d.as_secs() as i64, &mut vm.heap));
-        vm.list_buf.push(Value::from_i64(d.subsec_micros() as i64, &mut vm.heap));
+        vm.list_buf.push(Value::from_i64(secs, &mut vm.heap));
+        vm.list_buf.push(Value::from_i64(micros, &mut vm.heap));
         Ok(Value::from_i48_unchecked(2))
     } else {
-        Ok(Value::from_f64(d.as_secs_f64()))
+        Ok(Value::from_f64(secs as f64 + micros as f64 / 1_000_000.0))
     }
 }
 
@@ -728,24 +727,20 @@ fn hr_tv_interval(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
         0.0
     };
     let t0 = args.first().map(|&v| to_sec(vm, v)).unwrap_or(0.0);
-    let t1 = args.get(1).map(|&v| to_sec(vm, v)).unwrap_or_else(|| {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
-    });
+    let t1 = args.get(1).map(|&v| to_sec(vm, v)).unwrap_or_else(crate::platform::unix_time_secs_f64);
     Ok(Value::from_f64(t1 - t0))
 }
 
 fn hr_sleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let secs = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
-    if secs > 0.0 {
-        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
-    }
+    crate::platform::sleep_secs(secs);
     Ok(Value::from_f64(secs))
 }
 
 fn hr_usleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let us = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
     if us > 0.0 {
-        std::thread::sleep(std::time::Duration::from_micros(us as u64));
+        crate::platform::sleep_secs(us / 1_000_000.0);
     }
     Ok(Value::from_f64(us))
 }
@@ -1107,7 +1102,8 @@ fn carp_warn(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     for a in args {
         m.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
     }
-    eprintln!("{} at {} line {}.", m, vm.current_file(), vm.current_line());
+    let msg = format!("{} at {} line {}.\n", m, vm.current_file(), vm.current_line());
+    vm.write_stderr(msg.as_bytes())?;
     Ok(Value::ONE)
 }
 
