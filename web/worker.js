@@ -17,27 +17,31 @@ async function ensureReady() {
         perlrs_now_ms: () => Date.now(),
       },
     };
-    const resp = await fetch('./pkg/perlrs.wasm', { cache: 'no-cache' });
+    const wasmUrl = new URL('./pkg/perlrs.wasm', self.location.href);
+    const resp = await fetch(wasmUrl, { cache: 'no-cache' });
     if (!resp.ok) {
-      throw new Error(`Failed to fetch ./pkg/perlrs.wasm (${resp.status} ${resp.statusText})`);
+      throw new Error(`Failed to fetch ${wasmUrl.pathname} (${resp.status} ${resp.statusText})`);
     }
+    let wasmFileBytes = Number(resp.headers.get('content-length')) || 0;
     let result;
     if (WebAssembly.instantiateStreaming) {
       try {
         result = await WebAssembly.instantiateStreaming(resp, imports);
       } catch (_err) {
-        const fallback = await fetch('./pkg/perlrs.wasm', { cache: 'no-cache' });
+        const fallback = await fetch(wasmUrl, { cache: 'no-cache' });
         const bytes = await fallback.arrayBuffer();
+        wasmFileBytes = bytes.byteLength;
         result = await WebAssembly.instantiate(bytes, imports);
       }
     } else {
       const bytes = await resp.arrayBuffer();
+      wasmFileBytes = bytes.byteLength;
       result = await WebAssembly.instantiate(bytes, imports);
     }
     instance = result.instance;
     const loadMs = Math.round((performance.now() - t0) * 10) / 10;
     const wasmBytes = instance.exports.memory ? instance.exports.memory.buffer.byteLength : 0;
-    self.postMessage({ type: 'ready', loadMs, initialMemBytes: wasmBytes });
+    self.postMessage({ type: 'ready', loadMs, initialMemBytes: wasmBytes, wasmFileBytes });
     return instance;
   })();
   return readyPromise;

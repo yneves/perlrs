@@ -57,13 +57,16 @@ function spawnWorker() {
   }
   workerReady = false;
   setStatus('loading', 'wasm: loading...');
-  worker = new Worker('./worker.js');
+  worker = new Worker(new URL('./worker.js', import.meta.url));
   worker.onmessage = (ev) => {
     const msg = ev.data;
     if (!msg) return;
     if (msg.type === 'ready') {
       workerReady = true;
       setStatus('ready', `wasm: ready (${msg.loadMs}ms)`);
+      if (wasmSizeEl && msg.wasmFileBytes > 0) {
+        wasmSizeEl.textContent = `${Math.round(msg.wasmFileBytes / 1024)} KB`;
+      }
       runBtn.disabled = false;
       return;
     }
@@ -450,17 +453,6 @@ document.querySelectorAll('[data-jump-cat]').forEach((a) => {
 });
 
 olSearchEl.addEventListener('input', renderOneliners);
-
-// Measure actual WASM file size via HEAD
-fetch('./pkg/perlrs.wasm', { method: 'HEAD' })
-  .then((r) => {
-    const len = r.headers.get('content-length');
-    if (len && wasmSizeEl) {
-      const kb = (Number(len) / 1024).toFixed(0);
-      wasmSizeEl.textContent = `${kb} KB`;
-    }
-  })
-  .catch(() => {});
 
 // ── Boot ───────────────────────────────────────────────────────────────────
 renderCategoryTabs();
