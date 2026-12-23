@@ -1,0 +1,19 @@
+[package]
+name = "perlrs"
+version = "0.1.0"
+edition = "2021"
+description = "A fast, leak-free Classic Perl 5 runtime and CLI written in pure Rust"
+
+[[bin]]
+name = "perlrs"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1"
+fancy-regex = "0.14"
+rustc-hash = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

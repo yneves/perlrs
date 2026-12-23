@@ -1,0 +1,386 @@
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub line: u32,
+}
+
+impl Span {
+    pub const fn new(line: u32) -> Self {
+        Self { line }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VarSigil {
+    Scalar, // $
+    Array,  // @
+    Hash,   // %
+    Code,   // &
+    Glob,   // *
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DeclKind {
+    My,
+    Our,
+    State,
+    Local,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    // Arithmetic
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    // String
+    Concat,
+    Repeat,
+    // Numeric comparisons
+    NumEq,
+    NumNe,
+    NumLt,
+    NumLe,
+    NumGt,
+    NumGe,
+    NumCmp, // <=>
+    // String comparisons
+    StrEq,
+    StrNe,
+    StrLt,
+    StrLe,
+    StrGt,
+    StrGe,
+    StrCmp, // cmp
+    // Bitwise
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    // Logical
+    And,    // && / and
+    Or,     // || / or
+    DefOr,  // //
+    LogXor, // xor
+    // Regex match binding
+    Match,    // =~
+    NotMatch, // !~
+    // Range
+    Range,    // ..
+    Range3,   // ...
+    // Assignment
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+    PowAssign,
+    ConcatAssign,
+    RepeatAssign,
+    AndAssign,
+    OrAssign,
+    DefOrAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+    // Comma
+    Comma,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Pos,
+    Not,    // ! / not
+    BitNot, // ~
+    PreInc,
+    PreDec,
+    PostInc,
+    PostDec,
+    Ref,      // \
+    FileTest(char),
+}
+
+#[derive(Clone, Debug)]
+pub enum InterpPart {
+    Lit(String),
+    Expr(Expr),
+    CaseMode(CaseMode),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CaseMode {
+    UpperNext, // \u
+    LowerNext, // \l
+    UpperAll,  // \U
+    LowerAll,  // \L
+    QuoteMeta, // \Q
+    End,       // \E
+}
+
+#[derive(Clone, Debug)]
+pub struct RegexLit {
+    pub pattern: String,
+    pub interp_parts: Option<Vec<InterpPart>>,
+    pub flags: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubstLit {
+    pub pattern: String,
+    pub pattern_interp: Option<Vec<InterpPart>>,
+    pub replace: String,
+    pub replace_interp: Option<Vec<InterpPart>>,
+    pub replace_eval: Option<Expr>, // for /e
+    pub flags: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TranslitLit {
+    pub search: String,
+    pub replace: String,
+    pub flags: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub stmts: Vec<Stmt>,
+    pub data_section: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Empty,
+    Expr(Expr),
+    Block(Vec<Stmt>),
+    Labeled {
+        label: String,
+        stmt: Box<Stmt>,
+    },
+    If {
+        cond: Expr,
+        then_block: Vec<Stmt>,
+        elsifs: Vec<(Expr, Vec<Stmt>)>,
+        else_block: Option<Vec<Stmt>>,
+    },
+    Unless {
+        cond: Expr,
+        then_block: Vec<Stmt>,
+        elsifs: Vec<(Expr, Vec<Stmt>)>,
+        else_block: Option<Vec<Stmt>>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        continue_block: Option<Vec<Stmt>>,
+        negated: bool, // until
+        label: Option<String>,
+    },
+    CFor {
+        init: Option<Expr>,
+        cond: Option<Expr>,
+        step: Option<Expr>,
+        body: Vec<Stmt>,
+        continue_block: Option<Vec<Stmt>>,
+        label: Option<String>,
+    },
+    Foreach {
+        var: Option<Expr>, // None => $_
+        decl: Option<DeclKind>,
+        list: Expr,
+        body: Vec<Stmt>,
+        continue_block: Option<Vec<Stmt>>,
+        label: Option<String>,
+    },
+    SubDef {
+        name: String,
+        proto: Option<String>,
+        body: Vec<Stmt>,
+    },
+    PhaseBlock {
+        phase: String, // BEGIN, END, INIT, CHECK
+        body: Vec<Stmt>,
+    },
+    Package {
+        name: String,
+        version: Option<String>,
+        block: Option<Vec<Stmt>>,
+    },
+    Use {
+        negated: bool, // no vs use
+        module: String,
+        version: Option<String>,
+        args: Option<Expr>,
+    },
+    /// Statement modifier: `stmt if cond`, `stmt while cond`, `stmt for @list`, etc.
+    Modifier {
+        stmt: Box<Stmt>,
+        kind: ModifierKind,
+        expr: Expr,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ModifierKind {
+    If,
+    Unless,
+    While,
+    Until,
+    For,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Undef,
+    Int(i64),
+    Float(f64),
+    Str(String),
+    InterpStr(Vec<InterpPart>),
+    Qw(Vec<String>),
+    Qx(Box<Expr>), // backticks / qx//
+    Var {
+        sigil: VarSigil,
+        name: String,
+    },
+    ArrayLastIdx(String), // $#arr
+    RefLastIdx(Box<Expr>), // $#$ref
+    Bareword(String),
+    Decl {
+        kind: DeclKind,
+        target: Box<Expr>,
+    },
+    List(Vec<Expr>),
+    ArrayRef(Vec<Expr>),
+    HashRef(Vec<Expr>),
+    AnonSub {
+        proto: Option<String>,
+        body: Vec<Stmt>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Unary {
+        op: UnOp,
+        operand: Box<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+        is_hash: bool,
+        is_arrow: bool,
+    },
+    Slice {
+        target: Box<Expr>,
+        indices: Box<Expr>,
+        is_hash: bool,
+    },
+    Deref {
+        sigil: VarSigil,
+        operand: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+        filehandle: Option<Box<Expr>>, // for `print $fh @args` / `say $fh @args`
+    },
+    MethodCall {
+        invocant: Box<Expr>,
+        method: MethodName,
+        args: Vec<Expr>,
+        super_call: bool,
+    },
+    DoBlock(Vec<Stmt>),
+    DoFile(Box<Expr>),
+    EvalBlock(Vec<Stmt>),
+    EvalStr(Box<Expr>),
+    Match {
+        target: Option<Box<Expr>>, // None => $_
+        regex: Box<RegexLit>,
+        negated: bool,
+    },
+    Subst {
+        target: Option<Box<Expr>>,
+        subst: Box<SubstLit>,
+        negated: bool,
+    },
+    Translit {
+        target: Option<Box<Expr>>,
+        translit: Box<TranslitLit>,
+        negated: bool,
+    },
+    Qr(Box<RegexLit>),
+    Readline(Option<Box<Expr>>), // <>, <FH>, <$fh>
+    GlobLit(String),             // <*.pl>
+    Map {
+        block_or_expr: BlockOrExpr,
+        list: Vec<Expr>,
+    },
+    Grep {
+        block_or_expr: BlockOrExpr,
+        list: Vec<Expr>,
+    },
+    Sort {
+        cmp: Option<SortCmp>,
+        list: Vec<Expr>,
+    },
+    Return(Option<Box<Expr>>),
+    Last(Option<String>),
+    Next(Option<String>),
+    Redo(Option<String>),
+    SpecialConst(SpecialConst),
+    /// Standalone regex bound or default bare match `m//`
+    Require(Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum MethodName {
+    Static(String),
+    Dynamic(Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum BlockOrExpr {
+    Block(Vec<Stmt>),
+    Expr(Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum SortCmp {
+    Block(Vec<Stmt>),
+    Name(String),
+    Var(String),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SpecialConst {
+    Line,
+    File,
+    Package,
+    Sub,
+    Class,
+}
