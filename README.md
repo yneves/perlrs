@@ -32,21 +32,21 @@ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'
 
 Measured on macOS ARM64 (`benchmarks/bench.sh --assert-2x`, 1 warmup + 5 interleaved A/B median trials, separate peak RSS measurement, identical stdout asserted on all 50 benchmarks):
 
-- **JIT enabled:** **`2.17x–32.80x` faster** and **strictly lighter RSS** (`50/50` passing)
-- **No-JIT (`PERLRS_NO_JIT=1`, pure bytecode VM):** **`2.13x–5.18x` faster** and **strictly lighter RSS** (`50/50` passing)
+- **JIT enabled:** **`2.06x–33.93x` faster** and **strictly lighter RSS** (`50/50` passing)
+- **No-JIT (`PERLRS_NO_JIT=1`, pure bytecode VM):** **`2.12x–5.24x` faster** and **strictly lighter RSS** (`50/50` passing)
 - **Hairy stress suite (`benchmarks/stress/run.sh`, 25 workloads incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`, UTF-8, CLI):** **`25/25` PASS (JIT) & `25/25` PASS (`--no-jit`)**
-- **Iconic classic Perl benchmarks (`benchmarks/classics/run.sh`, 25 workloads: Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, Wolfenstein DDA, Sudoku, Connect-4, Aho-Corasick, Perl-to-C, Life, Brainfuck, BioPerl DNA, Apache logs, Markov, Markdown, JSON, SQL, LZW, Huffman, RSA/Sieve, Dijkstra, N-body, Lisp):** **`25/25` EXACT PARITY & `25/25` FASTER** (`1.73x` geomean speedup, `1.16x` lighter RSS; Mandelbrot **6.64x**, Spectral-Norm/MatMul **11.69x**)
-- **Boundary gauntlet (`benchmarks/boundaries/run.sh`, 25 escalating stages under 8 s / 1 GB RSS guardrails):** **`perlrs` 25/25 survived** vs **`perl v5.34.1` 4/25** (`21/25` classic Perl 5 cliffs broken: up to `> 370.6x` on ReDoS, up to `> 193.1x` less RAM on cyclic leaks, up to `> 25.9x` on Int/FP/Collatz/Nilakantha compute). Full tables in [`benchmarks/README.md`](benchmarks/README.md).
+- **Iconic classic Perl benchmarks (`benchmarks/classics/run.sh`, 25 workloads: Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, Wolfenstein DDA, Sudoku, Connect-4, Aho-Corasick, Perl-to-C, Life, Brainfuck, BioPerl DNA, Apache logs, Markov, Markdown, JSON, SQL, LZW, Huffman, RSA/Sieve, Dijkstra, N-body, Lisp):** **`25/25` `stdout`+rc EXACT & `25/25` FASTER** (`1.74x` JIT / `1.60x` `--no-jit` geomean speedup, `1.18x` lighter geomean RSS; Mandelbrot **6.99x**, Spectral-Norm/MatMul **9.27x**)
+- **Boundary gauntlet (`benchmarks/boundaries/run.sh`, 25 escalating stages under 8 s / 1 GB RSS guardrails):** **`perlrs` 25/25 survived** vs **`perl v5.34.1` 4/25** (`21/25` classic Perl 5 cliffs broken: up to `> 421.5x` on ReDoS, up to `> 203.0x` less RAM on cyclic leaks, up to `> 31.1x` on Int/FP/Collatz/Nilakantha compute). Full tables in [`benchmarks/README.md`](benchmarks/README.md).
 
 | Workload | `perlrs` | `perl v5.34.1` | Speedup | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| Numeric loop (`1..20M`, ARM64 JIT) | `0.0087s` | `0.2843s` | **32.80x** | `3.53 MB` vs `3.72 MB` (`1.05x`) |
-| Cyclic graph (400k cycles) | `0.0251s` | `0.0926s` | **3.69x** | `7.47 MB` vs `195.73 MB` (**26.21x**) |
-| 3-key 3-node ring (250k cycles) | `0.0236s` | `0.1255s` | **5.32x** | `7.52 MB` vs `219.39 MB` (**29.19x**) |
-| Tightest of 50 (`B3_subst_capture`) | `0.0032s` | `0.0070s` | **2.17x** | `3.86 MB` vs `6.88 MB` (**1.78x**) |
-| CSV one-liner (`-n -a -F,`, 200k lines) | `0.0126s` | `0.0307s` | **2.45x** | `3.69 MB` vs `3.91 MB` (`1.06x`) |
-| Log `split / /` (`-n`, 200k lines) | `0.0143s` | `0.0334s` | **2.33x** | `3.69 MB` vs `3.91 MB` (`1.06x`) |
-| Capture `s/([a-z]+)(\d+)/$2:$1/g` | `0.0032s` | `0.0070s` | **2.17x** | `3.86 MB` vs `6.88 MB` (**1.78x**) |
+| Numeric loop (`1..20M`, ARM64 JIT) | `0.0085s` | `0.2882s` | **33.93x** | `3.39 MB` vs `3.73 MB` (`1.10x`) |
+| Cyclic graph (400k cycles) | `0.0239s` | `0.0898s` | **3.76x** | `7.44 MB` vs `195.67 MB` (**26.31x**) |
+| 3-key 3-node ring (250k cycles) | `0.0223s` | `0.1170s` | **5.24x** | `7.44 MB` vs `219.38 MB` (**29.50x**) |
+| Tightest of 50 (`B2_dyn_prefix_var`) | `0.0087s` | `0.0179s` | **2.06x** | `4.00 MB` vs `4.44 MB` (`1.11x`) |
+| CSV one-liner (`-n -a -F,`, 200k lines) | `0.0127s` | `0.0297s` | **2.34x** | `3.73 MB` vs `3.89 MB` (`1.04x`) |
+| Log `split / /` (`-n`, 200k lines) | `0.0139s` | `0.0326s` | **2.35x** | `3.75 MB` vs `3.91 MB` (`1.04x`) |
+| Capture `s/([a-z]+)(\d+)/$2:$1/g` | `0.0031s` | `0.0065s` | **2.07x** | `3.88 MB` vs `6.81 MB` (**1.76x**) |
 
 *Non-ARM64 / Linux x86_64 benchmarks have not been measured yet.*
 
@@ -66,7 +66,7 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 | `perlfunc.pod` builtin coverage (`Perl/perl5 v5.34.1`) | **249/249 (100.0%)** | 186 callable `BuiltinId`s + 63 syntax/operator/dedicated-op entries incl. `__SUB__` (`0` missing) |
 | Zero-dep Y2K apps (`examples/01..06`, `examples/bench/run.sh --smoke`) | **14/14 PARITY OK** | 12/12 `--self-test` PASS (`perlrs` + `perl`); **166/166 (100%)** emittable VM ops & **187/187 (100%)** `BuiltinId`s |
 | Hairy stress suite (`benchmarks/stress/run.sh`, JIT & `--no-jit`) | **25/25 PASS** | 24 `.pl` scripts (incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`) + 14 CLI flag checks |
-| Iconic classic Perl benchmarks (`benchmarks/classics/run.sh`) | **25/25 EXACT** | Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, Wolf3D, Sudoku, Connect-4, Aho-Corasick, Perl-to-C, JSON, SQL, DNA, Lisp |
+| Iconic classic Perl benchmarks (`benchmarks/classics/run.sh`) | **25/25 `stdout`+rc EXACT** | Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, Wolf3D, Sudoku, Connect-4, Aho-Corasick, Perl-to-C, JSON, SQL, DNA, Lisp |
 | Boundary gauntlet (`benchmarks/boundaries/run.sh`) | **25/25 SURVIVED** | Classic `perl v5.34.1` survives 4/25 under identical 8 s / 1 GB RSS limits (21/25 cliffs broken) |
 | WASM one-liner verification (`scripts/verify-wasm.mjs`) | **26/26 PASS** | Clock import, `--with-disasm`, prime regex, and cycle GC verified |
 | Official `t/base` (`Perl/perl5 v5.34.1`) | **9/9 PASS** | `493 ok, 0 fail, 4 skip` (`base/lex.t` 120/120, `base/translate.t` 257/257) |

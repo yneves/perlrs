@@ -456,6 +456,37 @@ pub fn call_builtin(
             vm.write_to_handle(fwd_fh, &bytes)?;
             Ok(Value::ONE)
         }
+        BuiltinId::Bless => {
+            let Some(&r) = args.first() else {
+                return Err("Not enough arguments for bless".to_owned());
+            };
+            let Some(target) = r.as_blessable_or_target(&vm.heap) else {
+                return Err("Can't bless non-reference value".to_owned());
+            };
+            let pkg_sym = if let Some(&p) = args.get(1) {
+                let ps = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                vm.interner.intern(&ps)
+            } else {
+                vm.current_package()
+            };
+            vm.heap.set_blessed(target, Some(pkg_sym));
+            vm.heap.retain(r);
+            Ok(r)
+        }
+        _ => call_builtin_rest(vm, id, args, fh_val, ctx),
+    }
+}
+
+#[inline(never)]
+fn call_builtin_rest(
+    vm: &mut Vm,
+    id: BuiltinId,
+    args: Vec<Value>,
+    fh_val: Option<Value>,
+    ctx: Context,
+) -> VmResult<Value> {
+    match id {
+        BuiltinId::Print | BuiltinId::Say | BuiltinId::Bless => unreachable!(),
         BuiltinId::Printf => {
             if args.is_empty() {
                 return Ok(Value::ZERO);
@@ -2127,23 +2158,6 @@ pub fn call_builtin(
             } else {
                 Ok(vm.heap.alloc_str_val(vm.heap.reftype_str(target)))
             }
-        }
-        BuiltinId::Bless => {
-            let Some(&r) = args.first() else {
-                return Err("Not enough arguments for bless".to_owned());
-            };
-            let Some(target) = r.as_blessable_or_target(&vm.heap) else {
-                return Err("Can't bless non-reference value".to_owned());
-            };
-            let pkg_sym = if let Some(&p) = args.get(1) {
-                let ps = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                vm.interner.intern(&ps)
-            } else {
-                vm.current_package()
-            };
-            vm.heap.set_blessed(target, Some(pkg_sym));
-            vm.heap.retain(r);
-            Ok(r)
         }
         BuiltinId::Wantarray => {
             match vm.caller_context() {

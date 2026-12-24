@@ -11,7 +11,8 @@ use crate::compiler::{BuiltinId, Compiler};
 use crate::gc::{GcId, GlobObj, Heap, HeapObj, IoInner, IoObj, PerlHash};
 use crate::intern::{Interner, SymId};
 use crate::jit::{
-    try_compile_float_for_loop, try_compile_float_while_loop, try_compile_for_loop, CompiledLoop,
+    try_compile_float_for_loop, try_compile_float_while_loop, try_compile_for_loop_with_consts,
+    CompiledLoop,
 };
 use crate::lexer::apply_case_modes;
 use crate::parser::Parser;
@@ -785,7 +786,7 @@ fn compile_and_cache_jit_loop<'a>(
         _ => false,
     });
     let compiled = if can_jit {
-        try_compile_for_loop(ops, loop_target, back_ip)
+        try_compile_for_loop_with_consts(ops, loop_target, back_ip, Some(const_vals))
             .or_else(|| try_compile_float_for_loop(ops, loop_target, back_ip, const_vals))
     } else {
         None
@@ -1074,33 +1075,10 @@ impl Vm {
         self.eval_err_cell = self.ensure_global_scalar_cell(SymId::MAIN, SymId::EVAL_ERR);
         let empty_err = Value::from_small_str("").unwrap();
         self.heap.cell_set(self.eval_err_cell, empty_err);
-        let acc_sym = self.interner.intern("^A");
-        self.set_global_scalar(SymId::MAIN, acc_sym, empty_err);
-        self.next_method_sym = self.interner.intern("next::method");
-        self.maybe_next_method_sym = self.interner.intern("maybe::next::method");
-        self.utf8_sym = self.interner.intern("utf8");
-        self.re_sym = self.interner.intern("re");
-
-        // Core Internals::SvREADONLY
-        let int_pkg = self.interner.intern("Internals");
-        let sv_ro = self.interner.intern("SvREADONLY");
-        self.register_native_sub(int_pkg, sv_ro, |vm, args, _ctx| {
-            let Some(&target) = args.first() else {
-                return Ok(Value::FALSE);
-            };
-            let id_opt = target.as_ref_target(&vm.heap).or_else(|| target.as_heap());
-            if let Some(id) = id_opt {
-                if let Some(&flag) = args.get(1) {
-                    if flag.is_truthy(&vm.heap) {
-                        vm.readonly_ids.insert(id);
-                    } else {
-                        vm.readonly_ids.remove(&id);
-                    }
-                }
-                return Ok(if vm.readonly_ids.contains(&id) { Value::ONE } else { Value::FALSE });
-            }
-            Ok(Value::FALSE)
-        });
+        self.next_method_sym = SymId::NEXT_METHOD_FULL;
+        self.maybe_next_method_sym = SymId::MAYBE_NEXT_METHOD_FULL;
+        self.utf8_sym = SymId::UTF8;
+        self.re_sym = SymId::RE;
 
         let ls = Value::from_small_str(" ").unwrap();
         self.set_global_scalar(SymId::MAIN, SymId::LIST_SEP, ls);
@@ -3164,24 +3142,26 @@ impl Vm {
                         } else {
                             code_val.as_heap().unwrap_or(GcId(0))
                         };
-                        if self.method_ic16_epoch != self.isa_epoch {
-                            self.method_ic16 = [(SymId::EMPTY, SymId::EMPTY, u32::MAX, SymId::EMPTY, GcId(0)); 16];
-                            self.method_ic16_epoch = self.isa_epoch;
-                        }
-                        let slot = ((pkg.0.wrapping_mul(31) ^ method.0) & 15) as usize;
-                        let existing = self.method_ic16[slot];
-                        self.method_ic16[slot] = (pkg, method, fid_c, cls, cid);
-                        if !(existing.2 == u32::MAX || (existing.0 == pkg && existing.1 == method)) {
-                            self.method_ic.insert(
-                                (pkg, method),
-                                CachedMethod {
-                                    epoch: self.isa_epoch,
-                                    entry: entry.clone(),
-                                    is_autoload: false,
-                                    owner_pkg: cls,
-                                    code_cid: cid,
-                                },
-                            );
+                        if method != self.next_method_sym && method != self.maybe_next_method_sym {
+                            if self.method_ic16_epoch != self.isa_epoch {
+                                self.method_ic16 = [(SymId::EMPTY, SymId::EMPTY, u32::MAX, SymId::EMPTY, GcId(0)); 16];
+                                self.method_ic16_epoch = self.isa_epoch;
+                            }
+                            let slot = ((pkg.0.wrapping_mul(31) ^ method.0) & 15) as usize;
+                            let existing = self.method_ic16[slot];
+                            self.method_ic16[slot] = (pkg, method, fid_c, cls, cid);
+                            if !(existing.2 == u32::MAX || (existing.0 == pkg && existing.1 == method)) {
+                                self.method_ic.insert(
+                                    (pkg, method),
+                                    CachedMethod {
+                                        epoch: self.isa_epoch,
+                                        entry: entry.clone(),
+                                        is_autoload: false,
+                                        owner_pkg: cls,
+                                        code_cid: cid,
+                                    },
+                                );
+                            }
                         }
                     } else if matches!(entry, SubEntry::Native(_) | SubEntry::Constant(_) | SubEntry::ConstantList(_)) {
                         self.method_ic.insert(
@@ -3239,7 +3219,35 @@ impl Vm {
             let _ = crate::stdlib::load_module(self, "re", false, None, SymId::MAIN);
         } else if pkg == SymId::UNIVERSAL && !self.universal_loaded {
             self.ensure_universal_loaded();
+        } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "Internals" {
+            self.ensure_internals_loaded(pkg);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_internals_loaded(&mut self, int_pkg: SymId) {
+        let sv_ro = self.interner.intern("SvREADONLY");
+        if self.find_sub_in_pkg(int_pkg, sv_ro).is_some() {
+            return;
+        }
+        self.register_native_sub(int_pkg, sv_ro, |vm, args, _ctx| {
+            let Some(&target) = args.first() else {
+                return Ok(Value::FALSE);
+            };
+            let id_opt = target.as_ref_target(&vm.heap).or_else(|| target.as_heap());
+            if let Some(id) = id_opt {
+                if let Some(&flag) = args.get(1) {
+                    if flag.is_truthy(&vm.heap) {
+                        vm.readonly_ids.insert(id);
+                    } else {
+                        vm.readonly_ids.remove(&id);
+                    }
+                }
+                return Ok(if vm.readonly_ids.contains(&id) { Value::ONE } else { Value::FALSE });
+            }
+            Ok(Value::FALSE)
+        });
     }
 
     pub fn call_named_sub(&mut self, pkg: SymId, name: SymId, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
@@ -3604,6 +3612,9 @@ impl Vm {
 
     #[inline]
     fn record_method_ic16(&mut self, pkg: SymId, method: SymId, fid: u32, owner_pkg: SymId, code_cid: GcId) {
+        if method == self.next_method_sym || method == self.maybe_next_method_sym {
+            return;
+        }
         if self.method_ic16_epoch != self.isa_epoch {
             self.method_ic16 = [(SymId::EMPTY, SymId::EMPTY, u32::MAX, SymId::EMPTY, GcId(0)); 16];
             self.method_ic16_epoch = self.isa_epoch;
@@ -4706,8 +4717,6 @@ impl Vm {
                 let has_stash_hashes = !self.stash_hashes.is_empty();
                 let has_sig_handlers = self.has_sig_handlers;
                 let try_stack = &self.try_stack;
-                let next_method_sym = self.next_method_sym;
-                let maybe_next_method_sym = self.maybe_next_method_sym;
                 let sig_hash_id = self.sig_hash_id;
                 let isa_array_mask = self.isa_array_mask;
                 let mut ops_len = ops.len();
@@ -5372,11 +5381,7 @@ impl Vm {
                             break Some(cur_op);
                         }
                         Op::CallMethod { dst, invocant, method, super_call: false, ctx } => {
-                            if ctx != Context::List
-                                && method_ic16_epoch == isa_epoch
-                                && method != next_method_sym
-                                && method != maybe_next_method_sym
-                            {
+                            if ctx != Context::List && method_ic16_epoch == isa_epoch {
                                 let inv = regs[invocant as usize];
                                 if let Some(tid) = inv.as_blessable_or_target(heap) {
                                     if let Some(pkg) = heap.blessed(tid) {
@@ -5401,283 +5406,39 @@ impl Vm {
                                                 } else {
                                                     None
                                                 };
-                                                let leaf_len = leaf.len as usize;
-                                                let executed = match heap.get_mut(tid) {
-                                                    Some(HeapObj::Hash(m)) => {
-                                                        let mut all_ok = true;
-                                                        if leaf_len > 1 {
-                                                            let mut running: [(Value, i64); 4] = [(Value::UNDEF, 0); 4];
-                                                            let mut rlen = 0usize;
-                                                            for li in 0..leaf_len {
-                                                                let (key, d) = match leaf.ops[li] {
-                                                                    LeafOp::GuardArgGtZero => {
-                                                                        let Some(arg_d) = arg0_int else {
-                                                                            all_ok = false;
-                                                                            break;
-                                                                        };
-                                                                        if arg_d <= 0 {
-                                                                            break;
-                                                                        }
-                                                                        continue;
-                                                                    }
-                                                                    LeafOp::HashInc { key, delta, .. } => (key, delta as i64),
-                                                                    LeafOp::HashAddArg { key } => {
-                                                                        let Some(arg_d) = arg0_int else {
-                                                                            all_ok = false;
-                                                                            break;
-                                                                        };
-                                                                        (key, arg_d)
-                                                                    }
-                                                                    LeafOp::HashAddArgOffset { key, offset } => {
-                                                                        let Some(arg_d) = arg0_int else {
-                                                                            all_ok = false;
-                                                                            break;
-                                                                        };
-                                                                        let Some(d) = arg_d.checked_add(offset as i64) else {
-                                                                            all_ok = false;
-                                                                            break;
-                                                                        };
-                                                                        (key, d)
-                                                                    }
-                                                                    LeafOp::HashGet { .. } | LeafOp::HashGetSum { .. } => continue,
-                                                                    LeafOp::ArrayInc { .. } | LeafOp::ArrayAddArg { .. } | LeafOp::ArrayGet { .. } => {
-                                                                        all_ok = false;
-                                                                        break;
-                                                                    }
-                                                                };
-                                                                let (ri, cur_i) = if let Some(pos) = running[..rlen].iter().position(|&(k, _)| k == key) {
-                                                                    (pos, running[pos].1)
+                                                let executed = if leaf.len == 1 {
+                                                    match (leaf.ops[0], heap.get_mut(tid)) {
+                                                        (LeafOp::HashInc { key, delta, is_post }, Some(HeapObj::Hash(m))) => {
+                                                            let old_v = m.try_inc_int(key, None, delta as i64);
+                                                            if !old_v.is_undef() {
+                                                                Some(if is_post {
+                                                                    old_v
                                                                 } else {
-                                                                    let init_i = match m.get_by_val(key, "") {
-                                                                        Some(cur) => {
-                                                                            if let Some(ii) = cur.as_inline_int() {
-                                                                                ii
-                                                                            } else if cur.is_undef() {
-                                                                                0
-                                                                            } else {
-                                                                                all_ok = false;
-                                                                                break;
-                                                                            }
-                                                                        }
-                                                                        None => 0,
-                                                                    };
-                                                                    let pos = rlen;
-                                                                    running[pos] = (key, init_i);
-                                                                    rlen += 1;
-                                                                    (pos, init_i)
-                                                                };
-                                                                let nxt = (cur_i as i128) + (d as i128);
-                                                                if nxt < INT48_MIN as i128 || nxt > INT48_MAX as i128 {
-                                                                    all_ok = false;
-                                                                    break;
-                                                                }
-                                                                running[ri].1 = nxt as i64;
+                                                                    Value::from_i48_unchecked(old_v.as_inline_int().unwrap() + delta as i64)
+                                                                })
+                                                            } else {
+                                                                None
                                                             }
                                                         }
-                                                        if !all_ok {
-                                                            None
-                                                        } else {
-                                                            let mut out_v = Value::UNDEF;
-                                                            let mut ok = true;
-                                                            for li in 0..leaf_len {
-                                                                match leaf.ops[li] {
-                                                                    LeafOp::GuardArgGtZero => {
-                                                                        let Some(arg_d) = arg0_int else {
-                                                                            ok = false;
-                                                                            break;
-                                                                        };
-                                                                        if arg_d <= 0 {
-                                                                            out_v = Value::FALSE;
-                                                                            break;
-                                                                        }
-                                                                    }
-                                                                    LeafOp::HashInc { key, delta, is_post } => {
-                                                                        let old_v = m.try_inc_int(key, None, delta as i64);
-                                                                        if !old_v.is_undef() {
-                                                                            out_v = if is_post {
-                                                                                old_v
-                                                                            } else {
-                                                                                Value::from_i48_unchecked(old_v.as_inline_int().unwrap() + delta as i64)
-                                                                            };
-                                                                        } else {
-                                                                            ok = false;
-                                                                            break;
-                                                                        }
-                                                                    }
-                                                                    LeafOp::HashAddArg { key } => {
-                                                                        if let Some(delta) = arg0_int {
-                                                                            let old_v = m.try_inc_int(key, None, delta);
-                                                                            if !old_v.is_undef() {
-                                                                                out_v = Value::from_i48_unchecked(old_v.as_inline_int().unwrap() + delta);
-                                                                            } else {
-                                                                                ok = false;
-                                                                                break;
-                                                                            }
-                                                                        } else {
-                                                                            ok = false;
-                                                                            break;
-                                                                        }
-                                                                    }
-                                                                    LeafOp::HashAddArgOffset { key, offset } => {
-                                                                        if let Some(delta) = arg0_int.and_then(|a| a.checked_add(offset as i64)) {
-                                                                            let old_v = m.try_inc_int(key, None, delta);
-                                                                            if !old_v.is_undef() {
-                                                                                out_v = Value::from_i48_unchecked(old_v.as_inline_int().unwrap() + delta);
-                                                                            } else {
-                                                                                ok = false;
-                                                                                break;
-                                                                            }
-                                                                        } else {
-                                                                            ok = false;
-                                                                            break;
-                                                                        }
-                                                                    }
-                                                                    LeafOp::HashGet { key } => {
-                                                                        out_v = m.get_by_val(key, "").unwrap_or(Value::UNDEF);
-                                                                    }
-                                                                    LeafOp::HashGetSum { k1, k2 } => {
-                                                                        let v1 = m.get_by_val(k1, "").and_then(|v| v.as_inline_int());
-                                                                        let v2 = m.get_by_val(k2, "").and_then(|v| v.as_inline_int());
-                                                                        if let (Some(i1), Some(i2)) = (v1, v2) {
-                                                                            let s = (i1 as i128) + (i2 as i128);
-                                                                            if (INT48_MIN as i128..=INT48_MAX as i128).contains(&s) {
-                                                                                out_v = Value::from_i48_unchecked(s as i64);
-                                                                            } else {
-                                                                                ok = false;
-                                                                                break;
-                                                                            }
-                                                                        } else {
-                                                                            ok = false;
-                                                                            break;
-                                                                        }
-                                                                    }
-                                                                    LeafOp::ArrayInc { .. } | LeafOp::ArrayAddArg { .. } | LeafOp::ArrayGet { .. } => {
-                                                                        ok = false;
-                                                                        break;
-                                                                    }
+                                                        (LeafOp::HashAddArg { key }, Some(HeapObj::Hash(m))) => {
+                                                            if let Some(delta) = arg0_int {
+                                                                let old_v = m.try_inc_int(key, None, delta);
+                                                                if !old_v.is_undef() {
+                                                                    Some(Value::from_i48_unchecked(old_v.as_inline_int().unwrap() + delta))
+                                                                } else {
+                                                                    None
                                                                 }
+                                                            } else {
+                                                                None
                                                             }
-                                                            if ok { Some(out_v) } else { None }
                                                         }
+                                                        (LeafOp::HashGet { key }, Some(HeapObj::Hash(m))) => {
+                                                            Some(m.get_by_val(key, "").unwrap_or(Value::UNDEF))
+                                                        }
+                                                        _ => exec_leaf_method_general(heap, tid, leaf, arg0_int),
                                                     }
-                                                    Some(HeapObj::Array(arr)) => {
-                                                        let mut all_ok = true;
-                                                        let mut running: [(u16, i64); 4] = [(0, 0); 4];
-                                                        let mut rlen = 0usize;
-                                                        for li in 0..leaf_len {
-                                                            match leaf.ops[li] {
-                                                                LeafOp::ArrayInc { idx, delta, .. } => {
-                                                                    let (ri, cur_i) = if let Some(pos) = running[..rlen].iter().position(|&(k, _)| k == idx) {
-                                                                        (pos, running[pos].1)
-                                                                    } else {
-                                                                        let init_i = match arr.get(idx as usize).copied() {
-                                                                            Some(cur) => {
-                                                                                if let Some(ii) = cur.as_inline_int() {
-                                                                                    ii
-                                                                                } else if cur.is_undef() {
-                                                                                    0
-                                                                                } else {
-                                                                                    all_ok = false;
-                                                                                    break;
-                                                                                }
-                                                                            }
-                                                                            None => 0,
-                                                                        };
-                                                                        let pos = rlen;
-                                                                        running[pos] = (idx, init_i);
-                                                                        rlen += 1;
-                                                                        (pos, init_i)
-                                                                    };
-                                                                    let nxt = (cur_i as i128) + (delta as i128);
-                                                                    if nxt < INT48_MIN as i128 || nxt > INT48_MAX as i128 {
-                                                                        all_ok = false;
-                                                                        break;
-                                                                    }
-                                                                    running[ri].1 = nxt as i64;
-                                                                }
-                                                                LeafOp::ArrayAddArg { idx } => {
-                                                                    let Some(arg_d) = arg0_int else {
-                                                                        all_ok = false;
-                                                                        break;
-                                                                    };
-                                                                    let (ri, cur_i) = if let Some(pos) = running[..rlen].iter().position(|&(k, _)| k == idx) {
-                                                                        (pos, running[pos].1)
-                                                                    } else {
-                                                                        let init_i = match arr.get(idx as usize).copied() {
-                                                                            Some(cur) => {
-                                                                                if let Some(ii) = cur.as_inline_int() {
-                                                                                    ii
-                                                                                } else if cur.is_undef() {
-                                                                                    0
-                                                                                } else {
-                                                                                    all_ok = false;
-                                                                                    break;
-                                                                                }
-                                                                            }
-                                                                            None => 0,
-                                                                        };
-                                                                        let pos = rlen;
-                                                                        running[pos] = (idx, init_i);
-                                                                        rlen += 1;
-                                                                        (pos, init_i)
-                                                                    };
-                                                                    let nxt = (cur_i as i128) + (arg_d as i128);
-                                                                    if nxt < INT48_MIN as i128 || nxt > INT48_MAX as i128 {
-                                                                        all_ok = false;
-                                                                        break;
-                                                                    }
-                                                                    running[ri].1 = nxt as i64;
-                                                                }
-                                                                LeafOp::ArrayGet { .. } => {}
-                                                                _ => {
-                                                                    all_ok = false;
-                                                                    break;
-                                                                }
-                                                            }
-                                                        }
-                                                        if !all_ok {
-                                                            None
-                                                        } else {
-                                                            let mut out_v = Value::UNDEF;
-                                                            for li in 0..leaf_len {
-                                                                match leaf.ops[li] {
-                                                                    LeafOp::ArrayInc { idx, delta, is_post } => {
-                                                                        let ui = idx as usize;
-                                                                        if ui >= arr.len() {
-                                                                            arr.resize(ui + 1, Value::UNDEF);
-                                                                        }
-                                                                        let old = arr[ui];
-                                                                        let old_i = old.as_inline_int().unwrap_or(0);
-                                                                        let nxt = Value::from_i48_unchecked(old_i + delta as i64);
-                                                                        arr[ui] = nxt;
-                                                                        out_v = if is_post {
-                                                                            if old.is_undef() { Value::ZERO } else { old }
-                                                                        } else {
-                                                                            nxt
-                                                                        };
-                                                                    }
-                                                                    LeafOp::ArrayAddArg { idx } => {
-                                                                        let arg_d = arg0_int.unwrap();
-                                                                        let ui = idx as usize;
-                                                                        if ui >= arr.len() {
-                                                                            arr.resize(ui + 1, Value::UNDEF);
-                                                                        }
-                                                                        let old = arr[ui];
-                                                                        let old_i = old.as_inline_int().unwrap_or(0);
-                                                                        let nxt = Value::from_i48_unchecked(old_i + arg_d);
-                                                                        arr[ui] = nxt;
-                                                                        out_v = nxt;
-                                                                    }
-                                                                    LeafOp::ArrayGet { idx } => {
-                                                                        out_v = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
-                                                                    }
-                                                                    _ => unreachable!(),
-                                                                }
-                                                            }
-                                                            Some(out_v)
-                                                        }
-                                                    }
-                                                    _ => None,
+                                                } else {
+                                                    exec_leaf_method_general(heap, tid, leaf, arg0_int)
                                                 };
                                                 if let Some(rv) = executed {
                                                     if rv.is_heap() {
@@ -8934,17 +8695,7 @@ impl Vm {
                         Op::Return { src, has_val, from_list: false } if !has_sig_handlers => {
                             let f = &frames[fidx];
                             let undo_ok = local_undo.len() == f.local_undo_mark
-                                || (!has_tied_scalars
-                                    && local_undo[f.local_undo_mark..].iter().all(|u| {
-                                        matches!(
-                                            u,
-                                            LocalUndo::GlobalScalar {
-                                                pkg: SymId::MAIN,
-                                                name: SymId::UNDERSCORE,
-                                                ..
-                                            }
-                                        )
-                                    }));
+                                || (!has_tied_scalars && undo_is_underscore_only(local_undo, f.local_undo_mark));
                             if !f.return_to_host
                                 && undo_ok
                                 && local_marks.len() == f.local_marks_len
@@ -8958,35 +8709,18 @@ impl Vm {
                                         heap.retain(v);
                                     }
                                     if call_ctx == Context::List && !list_written_out {
-                                        for old in list_buf.drain(..) {
-                                            if old.is_heap() {
-                                                heap.release(old);
-                                            }
-                                        }
-                                        if v.is_heap() {
-                                            heap.retain(v);
-                                        }
-                                        list_buf.push(v);
+                                        return_set_list_buf_val(heap, list_buf, v);
                                     }
                                     v
                                 } else {
                                     if call_ctx == Context::List {
-                                        for old in list_buf.drain(..) {
-                                            if old.is_heap() {
-                                                heap.release(old);
-                                            }
-                                        }
+                                        return_clear_list_buf(heap, list_buf);
                                     }
                                     Value::UNDEF
                                 };
                                 let mut popped = frames.pop().unwrap();
-                                while local_undo.len() > popped.local_undo_mark {
-                                    if let Some(LocalUndo::GlobalScalar { old, .. }) = local_undo.pop() {
-                                        heap.cell_set(underscore_cell, old);
-                                        if old.is_heap() {
-                                            heap.release(old);
-                                        }
-                                    }
+                                if local_undo.len() > popped.local_undo_mark {
+                                    restore_underscore_undo(heap, local_undo, popped.local_undo_mark, underscore_cell);
                                 }
                                 list_written_out = if call_ctx == Context::List {
                                     true
@@ -10828,11 +10562,6 @@ impl Vm {
                                 return Ok(());
                             }
                         }
-                        let sa = if !self.overloads.is_empty() && self.is_overloaded(va) {
-                            self.overload_to_perl_string(va)?
-                        } else {
-                            va.to_perl_string(&self.heap, &self.interner).into_owned()
-                        };
                         let raw_n = vb.to_i64(&self.heap);
                         if raw_n < 0 {
                             let fidx = self.frames.len() - 1;
@@ -10848,7 +10577,14 @@ impl Vm {
                             }
                         }
                         let n = raw_n.max(0) as usize;
-                        let nv = self.heap.alloc_str(sa.repeat(n));
+                        let repeated = if !self.overloads.is_empty() && self.is_overloaded(va) {
+                            let sa = self.overload_to_perl_string(va)?;
+                            sa.repeat(n)
+                        } else {
+                            let sa = va.to_perl_string(&self.heap, &self.interner);
+                            sa.repeat(n)
+                        };
+                        let nv = self.heap.alloc_str(repeated);
                         self.set_reg_owned(base, dst, nv);
                     }
 
@@ -17781,96 +17517,194 @@ fn exec_subst_two_class(
     let Some(first) = first else {
         return (None, 0, None);
     };
-    let parsed = parse_subst_repl(repl);
-    let parts = parsed.as_slice();
+    let rb = repl.as_bytes();
+    let fast_swap_5b = if sep_empty
+        && rb.len() == 5
+        && rb[0] == b'$'
+        && rb[1] == b'2'
+        && rb[3] == b'$'
+        && rb[4] == b'1'
+        && rb[2].is_ascii()
+        && rb[2] != b'$'
+        && rb[2] != b'\\'
+        && rb[2] != b'{'
+    {
+        Some(rb[2])
+    } else {
+        None
+    };
     let mut pos = 0usize;
     let mut count = 0usize;
     let mut cur = first;
-    if let [ReplPart::Group(g1 @ 1..=2), ReplPart::Lit(lit), ReplPart::Group(g2 @ 1..=2)] = *parts {
-        let lit_b = lit.as_bytes();
-        let lit_len = lit_b.len();
-        if sep_empty && lit_len == 1 && g1 != g2 {
-            let mut out = Vec::<u8>::with_capacity(text.len() + (text.len() >> 1));
-            let sep_ch = lit_b[0];
-            if g1 == 2 {
-                loop {
-                    let ((s, e), c1, c2) = cur;
-                    let s1 = &bytes[c2.0..c2.1];
-                    let s2 = &bytes[c1.0..c1.1];
-                    let p_len = s - pos;
-                    let need = p_len + s1.len() + 1 + s2.len();
-                    let cur_len = out.len();
-                    unsafe {
-                        let mut dst = out.as_mut_ptr().add(cur_len);
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos), dst, p_len);
-                        dst = dst.add(p_len);
-                        std::ptr::copy_nonoverlapping(s1.as_ptr(), dst, s1.len());
-                        dst = dst.add(s1.len());
-                        *dst = sep_ch;
-                        dst = dst.add(1);
-                        std::ptr::copy_nonoverlapping(s2.as_ptr(), dst, s2.len());
-                        out.set_len(cur_len + need);
+    if let Some(sep_ch) = fast_swap_5b {
+        #[inline]
+        fn class_contiguous_range(cls: &[bool; 256]) -> Option<(u8, u8)> {
+            let mut lo = 256usize;
+            let mut hi = 0usize;
+            let mut count = 0usize;
+            for (i, &b) in cls.iter().enumerate() {
+                if b {
+                    if lo == 256 {
+                        lo = i;
                     }
+                    hi = i;
                     count += 1;
-                    pos = e;
-                    if !global {
-                        break;
-                    }
-                    let Some(nxt) = match_two_class_adjacent(bytes, pos, class1, class2) else {
-                        break;
-                    };
-                    cur = nxt;
-                }
-            } else {
-                loop {
-                    let ((s, e), c1, c2) = cur;
-                    let s1 = &bytes[c1.0..c1.1];
-                    let s2 = &bytes[c2.0..c2.1];
-                    let p_len = s - pos;
-                    let need = p_len + s1.len() + 1 + s2.len();
-                    let cur_len = out.len();
-                    unsafe {
-                        let mut dst = out.as_mut_ptr().add(cur_len);
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos), dst, p_len);
-                        dst = dst.add(p_len);
-                        std::ptr::copy_nonoverlapping(s1.as_ptr(), dst, s1.len());
-                        dst = dst.add(s1.len());
-                        *dst = sep_ch;
-                        dst = dst.add(1);
-                        std::ptr::copy_nonoverlapping(s2.as_ptr(), dst, s2.len());
-                        out.set_len(cur_len + need);
-                    }
-                    count += 1;
-                    pos = e;
-                    if !global {
-                        break;
-                    }
-                    let Some(nxt) = match_two_class_adjacent(bytes, pos, class1, class2) else {
-                        break;
-                    };
-                    cur = nxt;
                 }
             }
-            if pos < text.len() {
-                out.extend_from_slice(&bytes[pos..]);
-            }
-            let buf = unsafe { String::from_utf8_unchecked(out) };
-            let ((s, e), c1, c2) = cur;
-            last_captures.set_len(2);
-            set_capture_in_place(last_captures, 0, Some(&text[c1.0..c1.1]));
-            set_capture_in_place(last_captures, 1, Some(&text[c2.0..c2.1]));
-            let info = if need_match_vars {
-                Some(MatchInfo {
-                    amp_vars: Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned())),
-                    named: Vec::new(),
-                    offsets: Some(spans_to_char_offsets(text, (s, e), &[Some(c1), Some(c2)])),
-                })
+            if count > 0 && hi - lo + 1 == count {
+                Some((lo as u8, (hi - lo) as u8))
             } else {
                 None
-            };
-            return (Some(buf), count, info);
+            }
         }
+        let len = bytes.len();
+        let src_ptr = bytes.as_ptr();
+        let mut out = Vec::<u8>::with_capacity(len + (len >> 1));
+        let base_ptr = out.as_mut_ptr();
+        let mut dst = base_ptr;
+        let ((mut last_s, mut last_e), mut last_c1, mut last_c2) = cur;
+        unsafe {
+            if last_s > 0 {
+                std::ptr::copy_nonoverlapping(src_ptr, dst, last_s);
+                dst = dst.add(last_s);
+            }
+            let n2 = last_c2.1 - last_c2.0;
+            std::ptr::copy_nonoverlapping(src_ptr.add(last_c2.0), dst, n2);
+            dst = dst.add(n2);
+            *dst = sep_ch;
+            dst = dst.add(1);
+            let n1 = last_c1.1 - last_c1.0;
+            std::ptr::copy_nonoverlapping(src_ptr.add(last_c1.0), dst, n1);
+            dst = dst.add(n1);
+        }
+        count = 1;
+        let mut i = last_e;
+        if global {
+            if let (Some((lo1, sp1)), Some((lo2, sp2))) = (
+                class_contiguous_range(class1),
+                class_contiguous_range(class2),
+            ) {
+                unsafe {
+                    while i < len {
+                        let b = *src_ptr.add(i);
+                        if b.wrapping_sub(lo1) > sp1 {
+                            *dst = b;
+                            dst = dst.add(1);
+                            i += 1;
+                            continue;
+                        }
+                        let c1_start = i;
+                        i += 1;
+                        while i < len && (*src_ptr.add(i)).wrapping_sub(lo1) <= sp1 {
+                            i += 1;
+                        }
+                        let c1_end = i;
+                        if c1_end >= len || (*src_ptr.add(c1_end)).wrapping_sub(lo2) > sp2 {
+                            let flen = c1_end - c1_start;
+                            std::ptr::copy_nonoverlapping(src_ptr.add(c1_start), dst, flen);
+                            dst = dst.add(flen);
+                            if c1_end < len {
+                                *dst = *src_ptr.add(c1_end);
+                                dst = dst.add(1);
+                                i = c1_end + 1;
+                            }
+                            continue;
+                        }
+                        let mut c2_end = c1_end + 1;
+                        while c2_end < len && (*src_ptr.add(c2_end)).wrapping_sub(lo2) <= sp2 {
+                            c2_end += 1;
+                        }
+                        let n2 = c2_end - c1_end;
+                        std::ptr::copy_nonoverlapping(src_ptr.add(c1_end), dst, n2);
+                        dst = dst.add(n2);
+                        *dst = sep_ch;
+                        dst = dst.add(1);
+                        let n1 = c1_end - c1_start;
+                        std::ptr::copy_nonoverlapping(src_ptr.add(c1_start), dst, n1);
+                        dst = dst.add(n1);
+                        count += 1;
+                        last_s = c1_start;
+                        last_e = c2_end;
+                        last_c1 = (c1_start, c1_end);
+                        last_c2 = (c1_end, c2_end);
+                        i = c2_end;
+                    }
+                }
+            } else {
+                unsafe {
+                    while i < len {
+                        let b = *src_ptr.add(i);
+                        if !*class1.get_unchecked(b as usize) {
+                            *dst = b;
+                            dst = dst.add(1);
+                            i += 1;
+                            continue;
+                        }
+                        let c1_start = i;
+                        i += 1;
+                        while i < len && *class1.get_unchecked(*src_ptr.add(i) as usize) {
+                            i += 1;
+                        }
+                        let c1_end = i;
+                        if c1_end >= len || !*class2.get_unchecked(*src_ptr.add(c1_end) as usize) {
+                            let flen = c1_end - c1_start;
+                            std::ptr::copy_nonoverlapping(src_ptr.add(c1_start), dst, flen);
+                            dst = dst.add(flen);
+                            if c1_end < len {
+                                *dst = *src_ptr.add(c1_end);
+                                dst = dst.add(1);
+                                i = c1_end + 1;
+                            }
+                            continue;
+                        }
+                        let mut c2_end = c1_end + 1;
+                        while c2_end < len && *class2.get_unchecked(*src_ptr.add(c2_end) as usize) {
+                            c2_end += 1;
+                        }
+                        let n2 = c2_end - c1_end;
+                        std::ptr::copy_nonoverlapping(src_ptr.add(c1_end), dst, n2);
+                        dst = dst.add(n2);
+                        *dst = sep_ch;
+                        dst = dst.add(1);
+                        let n1 = c1_end - c1_start;
+                        std::ptr::copy_nonoverlapping(src_ptr.add(c1_start), dst, n1);
+                        dst = dst.add(n1);
+                        count += 1;
+                        last_s = c1_start;
+                        last_e = c2_end;
+                        last_c1 = (c1_start, c1_end);
+                        last_c2 = (c1_end, c2_end);
+                        i = c2_end;
+                    }
+                }
+            }
+        } else if i < len {
+            let rem = len - i;
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_ptr.add(i), dst, rem);
+                dst = dst.add(rem);
+            }
+        }
+        unsafe {
+            out.set_len(dst.offset_from(base_ptr) as usize);
+        }
+        let buf = unsafe { String::from_utf8_unchecked(out) };
+        last_captures.set_len(2);
+        set_capture_in_place(last_captures, 0, Some(&text[last_c1.0..last_c1.1]));
+        set_capture_in_place(last_captures, 1, Some(&text[last_c2.0..last_c2.1]));
+        let info = if need_match_vars {
+            Some(MatchInfo {
+                amp_vars: Some((text[..last_s].to_owned(), text[last_s..last_e].to_owned(), text[last_e..].to_owned())),
+                named: Vec::new(),
+                offsets: Some(spans_to_char_offsets(text, (last_s, last_e), &[Some(last_c1), Some(last_c2)])),
+            })
+        } else {
+            None
+        };
+        return (Some(buf), count, info);
     }
+    let parsed = parse_subst_repl(repl);
+    let parts = parsed.as_slice();
     let mut out = Vec::<u8>::with_capacity(text.len() + (text.len() >> 2));
     if let [ReplPart::Group(g1 @ 1..=2), ReplPart::Lit(lit), ReplPart::Group(g2 @ 1..=2)] = *parts {
         let lit_b = lit.as_bytes();
@@ -19816,6 +19650,59 @@ fn resolve_effective_call_ctx(
 }
 
 #[inline(never)]
+fn undo_is_underscore_only(local_undo: &[LocalUndo], mark: usize) -> bool {
+    local_undo[mark..].iter().all(|u| {
+        matches!(
+            u,
+            LocalUndo::GlobalScalar {
+                pkg: SymId::MAIN,
+                name: SymId::UNDERSCORE,
+                ..
+            }
+        )
+    })
+}
+
+#[inline(never)]
+fn restore_underscore_undo(
+    heap: &mut Heap,
+    local_undo: &mut Vec<LocalUndo>,
+    mark: usize,
+    underscore_cell: GcId,
+) {
+    while local_undo.len() > mark {
+        if let Some(LocalUndo::GlobalScalar { old, .. }) = local_undo.pop() {
+            heap.cell_set(underscore_cell, old);
+            if old.is_heap() {
+                heap.release(old);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn return_set_list_buf_val(heap: &mut Heap, list_buf: &mut Vec<Value>, v: Value) {
+    for old in list_buf.drain(..) {
+        if old.is_heap() {
+            heap.release(old);
+        }
+    }
+    if v.is_heap() {
+        heap.retain(v);
+    }
+    list_buf.push(v);
+}
+
+#[inline(never)]
+fn return_clear_list_buf(heap: &mut Heap, list_buf: &mut Vec<Value>) {
+    for old in list_buf.drain(..) {
+        if old.is_heap() {
+            heap.release(old);
+        }
+    }
+}
+
+#[inline(never)]
 fn fast_deref_lvalue_elem(heap: &Heap, id: GcId) -> Option<Value> {
     let Some(HeapObj::LvalueElem { container, key, is_hash }) = heap.get(id) else {
         return None;
@@ -20460,4 +20347,267 @@ fn fast_subst_regex_op(
         }
     }
     true
+}
+
+#[inline(never)]
+fn exec_leaf_method_general(
+    heap: &mut Heap,
+    tid: GcId,
+    leaf: crate::bytecode::LeafMethod,
+    arg0_int: Option<i64>,
+) -> Option<Value> {
+    let leaf_len = leaf.len as usize;
+    match heap.get_mut(tid) {
+        Some(HeapObj::Hash(m)) => {
+            let mut all_ok = true;
+            if leaf_len > 1 {
+                let mut running: [(Value, i64); 4] = [(Value::UNDEF, 0); 4];
+                let mut rlen = 0usize;
+                for li in 0..leaf_len {
+                    let (key, d) = match leaf.ops[li] {
+                        LeafOp::GuardArgGtZero => {
+                            let Some(arg_d) = arg0_int else {
+                                all_ok = false;
+                                break;
+                            };
+                            if arg_d <= 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        LeafOp::HashInc { key, delta, .. } => (key, delta as i64),
+                        LeafOp::HashAddArg { key } => {
+                            let Some(arg_d) = arg0_int else {
+                                all_ok = false;
+                                break;
+                            };
+                            (key, arg_d)
+                        }
+                        LeafOp::HashAddArgOffset { key, offset } => {
+                            let Some(arg_d) = arg0_int else {
+                                all_ok = false;
+                                break;
+                            };
+                            let Some(d) = arg_d.checked_add(offset as i64) else {
+                                all_ok = false;
+                                break;
+                            };
+                            (key, d)
+                        }
+                        LeafOp::HashGet { .. } | LeafOp::HashGetSum { .. } => continue,
+                        LeafOp::ArrayInc { .. } | LeafOp::ArrayAddArg { .. } | LeafOp::ArrayGet { .. } => {
+                            all_ok = false;
+                            break;
+                        }
+                    };
+                    let (ri, cur_i) = if let Some(pos) = running[..rlen].iter().position(|&(k, _)| k == key) {
+                        (pos, running[pos].1)
+                    } else {
+                        let init_i = match m.get_by_val(key, "") {
+                            Some(cur) => {
+                                if let Some(ii) = cur.as_inline_int() {
+                                    ii
+                                } else if cur.is_undef() {
+                                    0
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            None => 0,
+                        };
+                        let pos = rlen;
+                        running[pos] = (key, init_i);
+                        rlen += 1;
+                        (pos, init_i)
+                    };
+                    let nxt = (cur_i as i128) + (d as i128);
+                    if nxt < INT48_MIN as i128 || nxt > INT48_MAX as i128 {
+                        all_ok = false;
+                        break;
+                    }
+                    running[ri].1 = nxt as i64;
+                }
+            }
+            if !all_ok {
+                return None;
+            }
+            let mut out_v = Value::UNDEF;
+            for li in 0..leaf_len {
+                match leaf.ops[li] {
+                    LeafOp::GuardArgGtZero => {
+                        let arg_d = arg0_int?;
+                        if arg_d <= 0 {
+                            out_v = Value::FALSE;
+                            break;
+                        }
+                    }
+                    LeafOp::HashInc { key, delta, is_post } => {
+                        let old_v = m.try_inc_int(key, None, delta as i64);
+                        if !old_v.is_undef() {
+                            out_v = if is_post {
+                                old_v
+                            } else {
+                                Value::from_i48_unchecked(old_v.as_inline_int().unwrap() + delta as i64)
+                            };
+                        } else {
+                            return None;
+                        }
+                    }
+                    LeafOp::HashAddArg { key } => {
+                        let delta = arg0_int?;
+                        let old_v = m.try_inc_int(key, None, delta);
+                        if !old_v.is_undef() {
+                            out_v = Value::from_i48_unchecked(old_v.as_inline_int().unwrap() + delta);
+                        } else {
+                            return None;
+                        }
+                    }
+                    LeafOp::HashAddArgOffset { key, offset } => {
+                        let delta = arg0_int.and_then(|a| a.checked_add(offset as i64))?;
+                        let old_v = m.try_inc_int(key, None, delta);
+                        if !old_v.is_undef() {
+                            out_v = Value::from_i48_unchecked(old_v.as_inline_int().unwrap() + delta);
+                        } else {
+                            return None;
+                        }
+                    }
+                    LeafOp::HashGet { key } => {
+                        out_v = m.get_by_val(key, "").unwrap_or(Value::UNDEF);
+                    }
+                    LeafOp::HashGetSum { k1, k2 } => {
+                        let i1 = m.get_by_val(k1, "").and_then(|v| v.as_inline_int())?;
+                        let i2 = m.get_by_val(k2, "").and_then(|v| v.as_inline_int())?;
+                        let s = (i1 as i128) + (i2 as i128);
+                        if (INT48_MIN as i128..=INT48_MAX as i128).contains(&s) {
+                            out_v = Value::from_i48_unchecked(s as i64);
+                        } else {
+                            return None;
+                        }
+                    }
+                    LeafOp::ArrayInc { .. } | LeafOp::ArrayAddArg { .. } | LeafOp::ArrayGet { .. } => {
+                        return None;
+                    }
+                }
+            }
+            Some(out_v)
+        }
+        Some(HeapObj::Array(arr)) => {
+            let mut all_ok = true;
+            let mut running: [(u16, i64); 4] = [(0, 0); 4];
+            let mut rlen = 0usize;
+            for li in 0..leaf_len {
+                match leaf.ops[li] {
+                    LeafOp::ArrayInc { idx, delta, .. } => {
+                        let (ri, cur_i) = if let Some(pos) = running[..rlen].iter().position(|&(k, _)| k == idx) {
+                            (pos, running[pos].1)
+                        } else {
+                            let init_i = match arr.get(idx as usize).copied() {
+                                Some(cur) => {
+                                    if let Some(ii) = cur.as_inline_int() {
+                                        ii
+                                    } else if cur.is_undef() {
+                                        0
+                                    } else {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                None => 0,
+                            };
+                            let pos = rlen;
+                            running[pos] = (idx, init_i);
+                            rlen += 1;
+                            (pos, init_i)
+                        };
+                        let nxt = (cur_i as i128) + (delta as i128);
+                        if nxt < INT48_MIN as i128 || nxt > INT48_MAX as i128 {
+                            all_ok = false;
+                            break;
+                        }
+                        running[ri].1 = nxt as i64;
+                    }
+                    LeafOp::ArrayAddArg { idx } => {
+                        let Some(arg_d) = arg0_int else {
+                            all_ok = false;
+                            break;
+                        };
+                        let (ri, cur_i) = if let Some(pos) = running[..rlen].iter().position(|&(k, _)| k == idx) {
+                            (pos, running[pos].1)
+                        } else {
+                            let init_i = match arr.get(idx as usize).copied() {
+                                Some(cur) => {
+                                    if let Some(ii) = cur.as_inline_int() {
+                                        ii
+                                    } else if cur.is_undef() {
+                                        0
+                                    } else {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                None => 0,
+                            };
+                            let pos = rlen;
+                            running[pos] = (idx, init_i);
+                            rlen += 1;
+                            (pos, init_i)
+                        };
+                        let nxt = (cur_i as i128) + (arg_d as i128);
+                        if nxt < INT48_MIN as i128 || nxt > INT48_MAX as i128 {
+                            all_ok = false;
+                            break;
+                        }
+                        running[ri].1 = nxt as i64;
+                    }
+                    LeafOp::ArrayGet { .. } => {}
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !all_ok {
+                return None;
+            }
+            let mut out_v = Value::UNDEF;
+            for li in 0..leaf_len {
+                match leaf.ops[li] {
+                    LeafOp::ArrayInc { idx, delta, is_post } => {
+                        let ui = idx as usize;
+                        if ui >= arr.len() {
+                            arr.resize(ui + 1, Value::UNDEF);
+                        }
+                        let old = arr[ui];
+                        let old_i = old.as_inline_int().unwrap_or(0);
+                        let nxt = Value::from_i48_unchecked(old_i + delta as i64);
+                        arr[ui] = nxt;
+                        out_v = if is_post {
+                            if old.is_undef() { Value::ZERO } else { old }
+                        } else {
+                            nxt
+                        };
+                    }
+                    LeafOp::ArrayAddArg { idx } => {
+                        let arg_d = arg0_int.unwrap();
+                        let ui = idx as usize;
+                        if ui >= arr.len() {
+                            arr.resize(ui + 1, Value::UNDEF);
+                        }
+                        let old = arr[ui];
+                        let old_i = old.as_inline_int().unwrap_or(0);
+                        let nxt = Value::from_i48_unchecked(old_i + arg_d);
+                        arr[ui] = nxt;
+                        out_v = nxt;
+                    }
+                    LeafOp::ArrayGet { idx } => {
+                        out_v = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Some(out_v)
+        }
+        _ => None,
+    }
 }

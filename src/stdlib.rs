@@ -93,6 +93,61 @@ pub fn load_module(
     args: Option<Vec<Value>>,
     caller_pkg: SymId,
 ) -> VmResult<()> {
+    let inc_is_default = vm
+        .get_global_array_opt(SymId::MAIN, SymId::INC)
+        .and_then(|id| match vm.heap.get(id) {
+            Some(HeapObj::Array(a)) => Some(a.len() <= 1),
+            _ => None,
+        })
+        .unwrap_or(true);
+    if !negated
+        && inc_is_default
+        && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
+    {
+        let (inc_key, tag) = match mod_name {
+            "strict" => ("strict.pm", "<pragma:strict>"),
+            "warnings" => ("warnings.pm", "<native:warnings>"),
+            "utf8" => ("utf8.pm", "<native:utf8>"),
+            "integer" => ("integer.pm", "<pragma:integer>"),
+            "feature" => ("feature.pm", "<pragma:feature>"),
+            _ => unreachable!(),
+        };
+        if !vm.has_inc(inc_key) {
+            if mod_name == "warnings" {
+                let pkg = SymId::WARNINGS;
+                register_native(vm, pkg, "import", warnings_noop, false);
+                register_native(vm, pkg, "unimport", warnings_noop, false);
+                register_native(vm, pkg, "enabled", warnings_enabled, false);
+                register_native(vm, pkg, "warn", warnings_warn, false);
+                register_native(vm, pkg, "warnif", warnings_warnif, false);
+            } else if mod_name == "utf8" {
+                let pkg = SymId::UTF8;
+                register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
+                register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
+                register_native(vm, pkg, "is_utf8", utf8_true, false);
+                register_native(vm, pkg, "upgrade", utf8_upgrade, false);
+                register_native(vm, pkg, "downgrade", utf8_downgrade, false);
+                register_native(vm, pkg, "encode", utf8_encode, false);
+                register_native(vm, pkg, "decode", utf8_decode, false);
+            }
+            let val = vm.heap.alloc_str(tag.to_owned());
+            vm.set_inc(inc_key, val);
+            vm.heap.release(val);
+        }
+        return Ok(());
+    }
+    load_module_slow(vm, mod_name, negated, args, caller_pkg)
+}
+
+#[cold]
+#[inline(never)]
+fn load_module_slow(
+    vm: &mut Vm,
+    mod_name: &str,
+    negated: bool,
+    args: Option<Vec<Value>>,
+    caller_pkg: SymId,
+) -> VmResult<()> {
     if negated {
         if mod_name == "mro" {
             vm.mro_c3_pkgs.remove(&caller_pkg);
@@ -506,6 +561,8 @@ fn register_export_tag(vm: &mut Vm, pkg: SymId, tag: &str, names: &[&str]) {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn register_native_module(vm: &mut Vm, name: &str) -> bool {
     let pkg = vm.interner.intern(name);
     match name {

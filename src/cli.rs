@@ -657,14 +657,21 @@ pub fn execute_cli(args: &[String]) -> i32 {
             vm.regex_cache.len()
         );
     }
-    match res {
+    let code = match res {
         Ok(_) => vm.requested_exit.unwrap_or(0),
         Err(e) => {
             if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
-                return code_str.parse().unwrap_or(0);
+                code_str.parse().unwrap_or(0)
+            } else {
+                eprint!("{}", if e.ends_with('\n') { e } else { format!("{}\n", e) });
+                vm.requested_exit.unwrap_or(255)
             }
-            eprint!("{}", if e.ends_with('\n') { e } else { format!("{}\n", e) });
-            vm.requested_exit.unwrap_or(255)
         }
-    }
+    };
+    vm.heap.flush_all_io();
+    crate::platform::os_flush_stdio();
+    // Process is about to exit immediately via `std::process::exit(code)` in `main.rs`;
+    // skip tearing down heap/interner allocations after END + DESTROY + IO flush completed.
+    std::mem::forget(vm);
+    code
 }

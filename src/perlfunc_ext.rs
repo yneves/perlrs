@@ -126,6 +126,8 @@ fn des_key_schedule(key64: u64) -> [u64; 16] {
     subkeys
 }
 
+#[cold]
+#[inline(never)]
 pub fn perl_crypt(plaintext: &str, salt: &str) -> String {
     let sb = salt.as_bytes();
     let s0 = sb.first().copied().unwrap_or(b'.');
@@ -1204,6 +1206,8 @@ pub use unix_sys::{
 /// Formats a single Perl `formline` picture line with `values` (mutating `values` in-place
 /// for `^<<<` / `^>>>` / `^|||` chop-and-fill fields), returning the formatted text to append
 /// to `$^A`.
+#[cold]
+#[inline(never)]
 pub fn format_picture(picture: &str, values: &mut [String]) -> String {
     let mut out = String::new();
     let mut val_idx = 0usize;

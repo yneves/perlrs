@@ -656,6 +656,17 @@ mod imp {
     #[cold]
     #[inline(never)]
     pub fn try_compile_for_loop(ops: &[Op], body_start: usize, back_edge_ip: usize) -> Option<CompiledLoop> {
+        try_compile_for_loop_with_consts(ops, body_start, back_edge_ip, None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn try_compile_for_loop_with_consts(
+        ops: &[Op],
+        body_start: usize,
+        back_edge_ip: usize,
+        consts: Option<&[Value]>,
+    ) -> Option<CompiledLoop> {
         let Op::ForIntStep { idx, limit, step, inclusive, loop_target } = ops[back_edge_ip] else {
             return None;
         };
@@ -674,6 +685,7 @@ mod imp {
         let mut min_regs_len: usize = 0;
         let mut min_consts_len: usize = 0;
         let mut has_clears = false;
+        let mut cleared_mask: u32 = 0;
 
         let n_ops = body.len();
         let mut op_use = vec![0u32; n_ops];
@@ -759,12 +771,14 @@ mod imp {
                         let pr = add_reg(reg)?;
                         op_def[bi] |= 1u32 << pr;
                         has_clears = true;
+                        cleared_mask |= 1u32 << pr;
                         op_succs.push((Some(bi + 1), None));
                     }
                     Op::ClearRegsKeepStr { start, count } => {
                         for r in start..start.saturating_add(count) {
                             let pr = add_reg(r)?;
                             op_def[bi] |= 1u32 << pr;
+                            cleared_mask |= 1u32 << pr;
                         }
                         has_clears = true;
                         op_succs.push((Some(bi + 1), None));
@@ -804,10 +818,76 @@ mod imp {
                 break;
             }
         }
+        // Propagate `cleared_mask` through `Op::Move` so undef tracking stays exact for any register
+        // that could ever receive an undef value from a cleared register.
+        if cleared_mask != 0 {
+            loop {
+                let prev = cleared_mask;
+                for &op in body {
+                    if let Op::Move { dst, src } = op {
+                        let ps = regs_used.iter().position(|&x| x == src).unwrap();
+                        if (cleared_mask & (1u32 << ps)) != 0 {
+                            let pd = regs_used.iter().position(|&x| x == dst).unwrap();
+                            cleared_mask |= 1u32 << pd;
+                        }
+                    }
+                }
+                if cleared_mask == prev {
+                    break;
+                }
+            }
+        }
         let live_in_mask = live_in[0] | (1u32 << 0) | (1u32 << 1);
-        let has_branch = body
-            .iter()
-            .any(|op| matches!(op, Op::Jump { .. } | Op::JumpUnlessNumCmp { .. }));
+
+        // Identify single-op conditional Inc/Dec diamonds (`JumpUnlessNumCmp` -> `Inc|Dec` [-> no-op `Jump`])
+        // that can be lowered branchlessly via `cmp + cset + adds/subs` to avoid PRNG/data branch mispredicts.
+        let mut jump_target_counts = vec![0u32; n_ops + 1];
+        for &op in body {
+            match op {
+                Op::Jump { target } | Op::JumpUnlessNumCmp { target, .. } => {
+                    jump_target_counts[target as usize - body_start] += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut skip_op = vec![false; n_ops];
+        let mut fused_cond_step: Vec<Option<(u8, u16, u16, u16, bool)>> = vec![None; n_ops];
+        for bi in 0..n_ops {
+            if let Op::JumpUnlessNumCmp { cmp, a, b, target } = body[bi] {
+                let rel_t = target as usize - body_start;
+                if bi + 1 < n_ops && jump_target_counts[bi + 1] == 0 {
+                    let step_info = match body[bi + 1] {
+                        Op::Inc { reg } => Some((reg, true)),
+                        Op::Dec { reg } => Some((reg, false)),
+                        _ => None,
+                    };
+                    if let Some((reg, is_inc)) = step_info {
+                        let rpos = regs_used.iter().position(|&x| x == reg).unwrap();
+                        let safe_reg = (cleared_mask & (1u32 << rpos)) == 0
+                            && (live_in_mask & (1u32 << rpos)) != 0;
+                        if safe_reg {
+                            if rel_t == bi + 2 {
+                                fused_cond_step[bi] = Some((cmp, a, b, reg, is_inc));
+                                skip_op[bi + 1] = true;
+                            } else if rel_t == bi + 3
+                                && bi + 2 < n_ops
+                                && jump_target_counts[bi + 2] == 0
+                                && matches!(body[bi + 2], Op::Jump { target: jt } if jt == target)
+                            {
+                                fused_cond_step[bi] = Some((cmp, a, b, reg, is_inc));
+                                skip_op[bi + 1] = true;
+                                skip_op[bi + 2] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let has_branch = body.iter().enumerate().any(|(bi, op)| {
+            !skip_op[bi]
+                && fused_cond_step[bi].is_none()
+                && matches!(op, Op::Jump { .. } | Op::JumpUnlessNumCmp { .. })
+        });
         let static_written_mask: u32 =
             (1u32 << 0) | op_def.iter().copied().fold(0u32, |a, b| a | b);
 
@@ -854,10 +934,9 @@ mod imp {
         let mut op_pcs: Vec<usize> = vec![0; body.len() + 1];
         let mut branch_patches: Vec<(usize, Option<u32>, usize)> = Vec::new();
 
-        let emit_mark_def = |code: &mut Vec<u32>, pos: usize, track_undef: bool, track_wr: bool| {
-            if track_undef {
-                emit_mov_imm64(code, 3, 1u64 << pos);
-                code.push(bic_x(6, 6, 3));
+        let emit_mark_def = |code: &mut Vec<u32>, pos: usize, cleared_m: u32, track_wr: bool| {
+            if (cleared_m & (1u32 << pos)) != 0 {
+                code.push(and_x_not_bit(6, 6, pos as u32));
             }
             if track_wr {
                 code.push(orr_x_bit(7, 7, pos as u32));
@@ -866,18 +945,43 @@ mod imp {
 
         for (bi, &op) in body.iter().enumerate() {
             op_pcs[bi] = code.len();
+            if skip_op[bi] {
+                continue;
+            }
+            if let Some((cmp, a, b, reg, is_inc)) = fused_cond_step[bi] {
+                code.push(cmp_x(phys_of(a), phys_of(b)));
+                let cond = match cmp {
+                    0 => COND_LT,
+                    1 => COND_LE,
+                    2 => COND_GT,
+                    3 => COND_GE,
+                    4 => COND_EQ,
+                    _ => COND_NE,
+                };
+                code.push(cset_x(3, cond));
+                let pr = phys_of(reg);
+                if is_inc {
+                    code.push(adds_x(pr, pr, 3));
+                } else {
+                    code.push(subs_x(pr, pr, 3));
+                }
+                deopt_vs_jumps.push(code.len());
+                code.push(0);
+                emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch);
+                continue;
+            }
             match op {
                 Op::Add { dst, a, b } => {
                     code.push(adds_x(phys_of(dst), phys_of(a), phys_of(b)));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::Sub { dst, a, b } => {
                     code.push(subs_x(phys_of(dst), phys_of(a), phys_of(b)));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::Mul { dst, a, b } => {
                     let pd = phys_of(dst);
@@ -889,27 +993,27 @@ mod imp {
                     code.push(cmp_x(3, 4));
                     deopt_ne_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::BitAnd { dst, a, b } => {
                     code.push(and_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::BitOr { dst, a, b } => {
                     code.push(orr_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::BitXor { dst, a, b } => {
                     code.push(eor_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::Shr { dst, a, b } => {
                     code.push(asrv_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::Shl { dst, a, b } => {
                     code.push(lslv_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::AddImm { dst, src, imm } => {
                     let pd = phys_of(dst);
@@ -925,7 +1029,7 @@ mod imp {
                     }
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::Move { dst, src } => {
                     let pd_pos = pos_of(dst);
@@ -935,10 +1039,12 @@ mod imp {
                     if pd != ps {
                         code.push(orr_x(pd, 31, ps));
                     }
-                    if has_clears && pd_pos != ps_pos {
+                    if pd_pos != ps_pos && (cleared_mask & ((1u32 << pd_pos) | (1u32 << ps_pos))) != 0 {
                         code.push(and_x_not_bit(6, 6, pd_pos as u32));
-                        code.push(ubfx_x(3, 6, ps_pos as u32, 1));
-                        code.push(orr_x_lsl(6, 6, 3, pd_pos as u32));
+                        if (cleared_mask & (1u32 << ps_pos)) != 0 {
+                            code.push(ubfx_x(3, 6, ps_pos as u32, 1));
+                            code.push(orr_x_lsl(6, 6, 3, pd_pos as u32));
+                        }
                     }
                     if has_branch {
                         code.push(orr_x_bit(7, 7, pd_pos as u32));
@@ -949,24 +1055,31 @@ mod imp {
                     code.push(adds_x_imm(pr, pr, 1));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(reg), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch);
                 }
                 Op::Dec { reg } => {
                     let pr = phys_of(reg);
                     code.push(subs_x_imm(pr, pr, 1));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(reg), has_clears, has_branch);
+                    emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch);
                 }
                 Op::LoadConst { dst, idx: cidx } => {
                     let pd = phys_of(dst);
-                    code.push(ldr_x_imm(pd, 1, (cidx as u32) * 8));
-                    code.push(lsr_x(3, pd, 48));
-                    code.push(cmp_x(3, 5));
-                    deopt_ne_jumps.push(code.len());
-                    code.push(0);
-                    code.push(sbfx_48(pd, pd));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_branch);
+                    if let Some(imm_val) = consts
+                        .and_then(|cs| cs.get(cidx as usize))
+                        .and_then(|v| v.as_inline_int())
+                    {
+                        emit_mov_imm64(&mut code, pd, imm_val as u64);
+                    } else {
+                        code.push(ldr_x_imm(pd, 1, (cidx as u32) * 8));
+                        code.push(lsr_x(3, pd, 48));
+                        code.push(cmp_x(3, 5));
+                        deopt_ne_jumps.push(code.len());
+                        code.push(0);
+                        code.push(sbfx_48(pd, pd));
+                    }
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
                 }
                 Op::Jump { target } => {
                     branch_patches.push((code.len(), None, target as usize - body_start));
@@ -2414,6 +2527,14 @@ mod imp {
     pub fn try_compile_for_loop(_ops: &[Op], _body_start: usize, _back_edge_ip: usize) -> Option<CompiledLoop> {
         None
     }
+    pub fn try_compile_for_loop_with_consts(
+        _ops: &[Op],
+        _body_start: usize,
+        _back_edge_ip: usize,
+        _consts: Option<&[Value]>,
+    ) -> Option<CompiledLoop> {
+        None
+    }
     pub fn try_compile_float_while_loop(
         _ops: &[Op],
         _loop_start: usize,
@@ -2433,5 +2554,6 @@ mod imp {
 }
 
 pub use imp::{
-    try_compile_float_for_loop, try_compile_float_while_loop, try_compile_for_loop, CompiledLoop,
+    try_compile_float_for_loop, try_compile_float_while_loop, try_compile_for_loop,
+    try_compile_for_loop_with_consts, CompiledLoop,
 };

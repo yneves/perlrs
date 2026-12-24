@@ -1554,6 +1554,77 @@ impl Lexer {
         String::new()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn lex_format_decl(&mut self) -> Option<TokenKind> {
+        let saved_pos = self.pos;
+        let saved_line = self.line;
+        while matches!(self.peek(), Some(' ') | Some('\t')) {
+            self.bump();
+        }
+        let fmt_name = if self
+            .peek()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+        {
+            self.read_qualified_ident()
+        } else {
+            "STDOUT".to_owned()
+        };
+        while matches!(self.peek(), Some(' ') | Some('\t')) {
+            self.bump();
+        }
+        if self.peek() == Some('=') && self.peek_at(1) != Some('>') && self.peek_at(1) != Some('=') {
+            self.bump(); // '='
+            while matches!(self.peek(), Some(' ') | Some('\t')) {
+                self.bump();
+            }
+            if self.peek() == Some('#') {
+                while let Some(c) = self.peek() {
+                    if c == '\n' {
+                        break;
+                    }
+                    self.bump();
+                }
+            }
+            if self.peek() == Some('\r') {
+                self.bump();
+            }
+            if self.peek() == Some('\n') {
+                self.bump();
+                let mut body = String::new();
+                loop {
+                    if self.pos >= self.chars.len() {
+                        break;
+                    }
+                    let mut line_s = String::new();
+                    while let Some(c) = self.bump() {
+                        if c == '\n' {
+                            break;
+                        }
+                        if c != '\r' {
+                            line_s.push(c);
+                        }
+                    }
+                    if line_s == "." {
+                        break;
+                    }
+                    body.push_str(&line_s);
+                    body.push('\n');
+                }
+                self.expect_term = true;
+                self.prev_word = None;
+                return Some(TokenKind::FormatDecl {
+                    name: fmt_name,
+                    body,
+                });
+            }
+        }
+        self.pos = saved_pos;
+        self.line = saved_line;
+        None
+    }
+
     fn lex_word_or_quotelike(&mut self, expect: bool) -> Result<TokenKind, String> {
         let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
         let after_sub = matches!(self.prev_word.as_deref(), Some("sub"));
@@ -1584,71 +1655,9 @@ impl Lexer {
 
         // Classic Perl `format [NAME] = \n ... \n .`
         if word == "format" && !after_arrow && !after_sub {
-            let saved_pos = self.pos;
-            let saved_line = self.line;
-            while matches!(self.peek(), Some(' ') | Some('\t')) {
-                self.bump();
+            if let Some(tok) = self.lex_format_decl() {
+                return Ok(tok);
             }
-            let fmt_name = if self
-                .peek()
-                .map(|c| c.is_ascii_alphabetic() || c == '_')
-                .unwrap_or(false)
-            {
-                self.read_qualified_ident()
-            } else {
-                "STDOUT".to_owned()
-            };
-            while matches!(self.peek(), Some(' ') | Some('\t')) {
-                self.bump();
-            }
-            if self.peek() == Some('=') && self.peek_at(1) != Some('>') && self.peek_at(1) != Some('=') {
-                self.bump(); // '='
-                while matches!(self.peek(), Some(' ') | Some('\t')) {
-                    self.bump();
-                }
-                if self.peek() == Some('#') {
-                    while let Some(c) = self.peek() {
-                        if c == '\n' {
-                            break;
-                        }
-                        self.bump();
-                    }
-                }
-                if self.peek() == Some('\r') {
-                    self.bump();
-                }
-                if self.peek() == Some('\n') {
-                    self.bump();
-                    let mut body = String::new();
-                    loop {
-                        if self.pos >= self.chars.len() {
-                            break;
-                        }
-                        let mut line_s = String::new();
-                        while let Some(c) = self.bump() {
-                            if c == '\n' {
-                                break;
-                            }
-                            if c != '\r' {
-                                line_s.push(c);
-                            }
-                        }
-                        if line_s == "." {
-                            break;
-                        }
-                        body.push_str(&line_s);
-                        body.push('\n');
-                    }
-                    self.expect_term = true;
-                    self.prev_word = None;
-                    return Ok(TokenKind::FormatDecl {
-                        name: fmt_name,
-                        body,
-                    });
-                }
-            }
-            self.pos = saved_pos;
-            self.line = saved_line;
         }
 
         // Capture __DATA__ / __END__

@@ -3820,12 +3820,23 @@ impl CompiledRegex {
             && !pattern.contains(r"\D")
             && !pattern.contains(r"\s")
             && !pattern.contains(r"\S");
+        let is_short_lazy = pattern.len() <= 24
+            && (pattern.contains("*?") || pattern.contains("+?"));
+        let is_simple_unicode_prop = pattern.len() <= 32
+            && !pattern.contains('*')
+            && !pattern.contains('|')
+            && (pattern.contains(r"\p{Lu}")
+                || pattern.contains(r"\p{Ll}")
+                || pattern.contains(r"\p{Nd}")
+                || pattern.contains(r"\p{Alphabetic}"));
         if (needs_perl_vm && normalized.len() <= 8192)
             || (pattern.len() <= 256
                 && !prefer_fancy_ascii_backref
                 && !pattern.starts_with(r"\G")
                 && (needs_fancy
                     || is_short_loop_free
+                    || is_short_lazy
+                    || is_simple_unicode_prop
                     || pattern.contains("(?")
                     || pattern.contains("??")
                     || pattern.contains("}?")))

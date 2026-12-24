@@ -34,6 +34,7 @@ import math
 import os
 import re
 import signal
+import statistics
 import subprocess
 import sys
 import time
@@ -155,6 +156,39 @@ for sp in scripts:
     name = os.path.basename(sp)
     p = run_guarded(perl_path, sp)
     r = run_guarded(bin_path, sp, env=env_perlrs)
+    warm_trials = 1
+
+    # When both engines finish cleanly well under timeout (warm stages 01-04),
+    # run 5 interleaved A/B trials and take medians to eliminate single-shot jitter.
+    if (
+        p["status"] == "OK"
+        and r["status"] == "OK"
+        and p["stdout"] == r["stdout"]
+        and p["time_s"] < timeout_s * 0.5
+        and r["time_s"] < timeout_s * 0.5
+    ):
+        warm_trials = 5
+        p_times, r_times = [], []
+        p_rss_list, r_rss_list = [], []
+        for k in range(warm_trials):
+            if k % 2 == 0:
+                pk = run_guarded(perl_path, sp)
+                rk = run_guarded(bin_path, sp, env=env_perlrs)
+            else:
+                rk = run_guarded(bin_path, sp, env=env_perlrs)
+                pk = run_guarded(perl_path, sp)
+            if pk["status"] != "OK" or rk["status"] != "OK" or pk["stdout"] != rk["stdout"]:
+                p, r = pk, rk
+                break
+            p_times.append(pk["time_s"])
+            r_times.append(rk["time_s"])
+            p_rss_list.append(pk["rss_mb"])
+            r_rss_list.append(rk["rss_mb"])
+        else:
+            p["time_s"] = round(statistics.median(p_times), 4)
+            r["time_s"] = round(statistics.median(r_times), 4)
+            p["rss_mb"] = round(statistics.median(p_rss_list), 2)
+            r["rss_mb"] = round(statistics.median(r_rss_list), 2)
 
     if p["status"] == "OK" and r["status"] == "OK":
         verdict = "BOTH OK (EXACT)" if p["stdout"] == r["stdout"] else "STDOUT DIFF"

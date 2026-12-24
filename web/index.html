@@ -9,7 +9,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://yneves.com/perlrs" />
   <meta property="og:title" content="perlrs(1) — Classic Perl 5 Runtime in Rust & WebAssembly" />
-  <meta property="og:description" content="Zero-leak Classic Perl 5 runtime in pure Rust (2.17x–36.83x faster than perl v5.34.1), running natively and in the browser via WebAssembly. Interactive playground + 25 verified one-liners." />
+  <meta property="og:description" content="Zero-leak Classic Perl 5 runtime in pure Rust (2.06x–33.93x faster than perl v5.34.1), running natively and in the browser via WebAssembly. Interactive playground + 25 verified one-liners." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%232b4c7e'/%3E%3Crect x='2' y='2' width='28' height='28' rx='2' fill='%23ffffff'/%3E%3Ctext x='16' y='20' font-family='monospace' font-size='11' font-weight='700' text-anchor='middle' fill='%231f3961'%3E%25%24%3A%3A%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./style.css">
 </head>
@@ -20,7 +20,7 @@
         <div class="brand-sigil" aria-hidden="true">%$::</div>
         <div>
           <h1 class="brand-title">perlrs <span class="man-sec">(1)</span></h1>
-          <p class="brand-sub">Classic Perl 5 runtime written in pure Rust — zero leaks, 2.17&times;–36.83&times; faster than perl v5.34.1, runs in WASM</p>
+          <p class="brand-sub">Classic Perl 5 runtime written in pure Rust — zero leaks, 2.06&times;–33.93&times; faster than perl v5.34.1, runs in WASM</p>
         </div>
       </div>
       <div class="topbar-right">
@@ -73,7 +73,7 @@
         <div><strong>Impl:</strong> Pure Rust (no libperl)</div>
         <div><strong>WASM:</strong> wasm32-unknown-unknown</div>
         <div><strong>Baseline:</strong> perl v5.34.1</div>
-        <div><strong>Tests:</strong> 86/86 Rust + 26/26 WASM</div>
+        <div><strong>Tests:</strong> 93/93 Rust + 26/26 WASM</div>
       </div>
     </aside>
 
@@ -85,11 +85,11 @@
 
       <div class="hero-stats">
         <div class="stat-box">
-          <div class="stat-val">2.17&times;–36.83&times;</div>
+          <div class="stat-val">2.06&times;–33.93&times;</div>
           <div class="stat-lbl">Speedup (50/50 benches)</div>
         </div>
         <div class="stat-box">
-          <div class="stat-val">1.05&times;–29.24&times;</div>
+          <div class="stat-val">1.01&times;–29.50&times;</div>
           <div class="stat-lbl">Lighter Peak RSS</div>
         </div>
         <div class="stat-box">
@@ -206,57 +206,57 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
         <tbody>
           <tr>
             <td>1. Numeric loop (sum 1..20M, ARM64 JIT)</td>
-            <td class="num">0.0078s</td>
-            <td class="num">0.2886s</td>
-            <td class="num"><strong>36.83&times;</strong></td>
-            <td class="num">3.47 MB vs 3.72 MB (1.07&times;)</td>
+            <td class="num">0.0085s</td>
+            <td class="num">0.2882s</td>
+            <td class="num"><strong>33.93&times;</strong></td>
+            <td class="num">3.39 MB vs 3.73 MB (1.10&times;)</td>
           </tr>
           <tr>
             <td>6. Cyclic graph (400k cycles)</td>
-            <td class="num">0.0236s</td>
-            <td class="num">0.0872s</td>
-            <td class="num"><strong>3.70&times;</strong></td>
-            <td class="num">7.48 MB vs 195.67 MB (<strong>26.14&times;</strong>)</td>
+            <td class="num">0.0239s</td>
+            <td class="num">0.0898s</td>
+            <td class="num"><strong>3.76&times;</strong></td>
+            <td class="num">7.44 MB vs 195.67 MB (<strong>26.31&times;</strong>)</td>
           </tr>
           <tr>
             <td>10. 3-key 3-node ring (250k cycles)</td>
-            <td class="num">0.0221s</td>
-            <td class="num">0.1159s</td>
-            <td class="num"><strong>5.25&times;</strong></td>
-            <td class="num">7.50 MB vs 219.33 MB (<strong>29.24&times;</strong>)</td>
+            <td class="num">0.0223s</td>
+            <td class="num">0.1170s</td>
+            <td class="num"><strong>5.24&times;</strong></td>
+            <td class="num">7.44 MB vs 219.38 MB (<strong>29.50&times;</strong>)</td>
           </tr>
           <tr>
-            <td>21. 33-node ring (5k cycles, tightest of 50)</td>
-            <td class="num">0.0107s</td>
-            <td class="num">0.0232s</td>
-            <td class="num"><strong>2.17&times;</strong></td>
-            <td class="num">7.55 MB vs 38.09 MB (<strong>5.05&times;</strong>)</td>
+            <td>Tightest of 50 (<code class="inline-code">B2_dyn_prefix_var</code>)</td>
+            <td class="num">0.0087s</td>
+            <td class="num">0.0179s</td>
+            <td class="num"><strong>2.06&times;</strong></td>
+            <td class="num">4.00 MB vs 4.44 MB (1.11&times;)</td>
           </tr>
           <tr>
             <td>26. CSV one-liner (<code class="inline-code">-n -a -F,</code>, 200k lines)</td>
-            <td class="num">0.0116s</td>
-            <td class="num">0.0287s</td>
-            <td class="num"><strong>2.47&times;</strong></td>
-            <td class="num">3.70 MB vs 3.91 MB (1.05&times;)</td>
+            <td class="num">0.0127s</td>
+            <td class="num">0.0297s</td>
+            <td class="num"><strong>2.34&times;</strong></td>
+            <td class="num">3.73 MB vs 3.89 MB (1.04&times;)</td>
           </tr>
           <tr>
             <td>44. Log <code class="inline-code">split / /</code> (<code class="inline-code">-n</code>, 200k lines)</td>
-            <td class="num">0.0131s</td>
-            <td class="num">0.0328s</td>
-            <td class="num"><strong>2.50&times;</strong></td>
-            <td class="num">3.69 MB vs 3.89 MB (1.05&times;)</td>
+            <td class="num">0.0139s</td>
+            <td class="num">0.0326s</td>
+            <td class="num"><strong>2.35&times;</strong></td>
+            <td class="num">3.75 MB vs 3.91 MB (1.04&times;)</td>
           </tr>
           <tr>
             <td>50. Capture <code class="inline-code">s/([a-z]+)(\d+)/$2:$1/g</code></td>
-            <td class="num">0.0027s</td>
-            <td class="num">0.0062s</td>
-            <td class="num"><strong>2.32&times;</strong></td>
-            <td class="num">3.81 MB vs 6.84 MB (<strong>1.79&times;</strong>)</td>
+            <td class="num">0.0031s</td>
+            <td class="num">0.0065s</td>
+            <td class="num"><strong>2.07&times;</strong></td>
+            <td class="num">3.88 MB vs 6.81 MB (<strong>1.76&times;</strong>)</td>
           </tr>
         </tbody>
       </table>
       <p>
-        With <code class="inline-code">PERLRS_NO_JIT=1</code> (pure bytecode interpreter, same engine as WASM), all 50/50 benchmarks still pass <code class="inline-code">&ge; 2&times;</code> faster (<strong>2.18&times;–5.17&times;</strong>) and strictly lighter RSS. Across the full <strong>125-workload</strong> benchmark suite: <strong>25/25</strong> iconic classic Perl 5 programs match exact stdout (<strong>1.54&times; geomean</strong>, Spectral-Norm/MatMul <strong>10.06&times;</strong>, Mandelbrot <strong>6.94&times;</strong>), <strong>25/25</strong> boundary gauntlet scripts survive under 8 s / 1 GB limits vs <strong>4/25</strong> for classic Perl 5 (<strong>21/25</strong> cliffs broken: up to <strong>&gt; 397.0&times;</strong> ReDoS, <strong>&gt; 181.5&times;</strong> less RAM on cyclic leaks), and <strong>25/25</strong> differential stress workloads pass on both JIT and <code class="inline-code">--no-jit</code> (<strong>1.47&times; geomean</strong>).
+        With <code class="inline-code">PERLRS_NO_JIT=1</code> (pure bytecode interpreter, same engine as WASM), all 50/50 benchmarks still pass <code class="inline-code">&ge; 2&times;</code> faster (<strong>2.12&times;–5.24&times;</strong>) and strictly lighter RSS. Across the full <strong>125-workload</strong> benchmark suite: <strong>25/25</strong> iconic classic Perl 5 programs match exact stdout and beat Perl 5 on wall-time speed in both JIT and <code class="inline-code">--no-jit</code> (<strong>1.74&times; JIT / 1.60&times; no-JIT geomean</strong>, Spectral-Norm/MatMul <strong>9.27&times;</strong>, Mandelbrot <strong>6.99&times;</strong>), <strong>25/25</strong> boundary gauntlet scripts survive under 8 s / 1 GB limits vs <strong>4/25</strong> for classic Perl 5 (<strong>21/25</strong> cliffs broken: up to <strong>&gt; 421.5&times;</strong> ReDoS, <strong>&gt; 203.0&times;</strong> less RAM on cyclic leaks), and <strong>25/25</strong> differential stress workloads pass on both JIT and <code class="inline-code">--no-jit</code> (<strong>1.43&times; geomean</strong>).
       </p>
 
       <h2 class="pod-head" id="cycle-gc">CYCLE COLLECTION</h2>
@@ -291,13 +291,13 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
         <tbody>
           <tr>
             <td>Rust unit, leak, security &amp; differential tests</td>
-            <td><span class="badge-pass">86/86 PASS</span></td>
-            <td>56 differential vs <code class="inline-code">perl v5.34.1</code>, 8 cycle/leak, 11 security (incl. fuzzer), 9 unit, 2 lib.</td>
+            <td><span class="badge-pass">93/93 PASS</span></td>
+            <td>60 differential vs <code class="inline-code">perl v5.34.1</code>, 8 cycle/leak, 12 security (incl. fuzzer), 9 unit, 4 lib.</td>
           </tr>
           <tr>
             <td>Iconic classics &amp; boundary gauntlet (<code class="inline-code">benchmarks/</code>)</td>
             <td><span class="badge-pass">50/50 PASS</span></td>
-            <td>25/25 classic Perl 5 programs exact parity (1.54&times; geomean) + 25/25 boundary cliffs survived (Perl 5: 4/25).</td>
+            <td>25/25 classic Perl 5 programs stdout+rc exact &amp; faster (1.74&times; JIT / 1.60&times; no-JIT geomean) + 25/25 boundary cliffs survived (Perl 5: 4/25).</td>
           </tr>
           <tr>
             <td>Differential stress suite (<code class="inline-code">benchmarks/stress/run.sh</code>)</td>

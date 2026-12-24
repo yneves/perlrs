@@ -290,6 +290,68 @@ impl Parser {
         res
     }
 
+    #[cold]
+    #[inline(never)]
+    fn parse_given_when_stmt(&mut self, line: u32) -> Result<Option<Stmt>, String> {
+        if self.is_word("given") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
+            self.bump();
+            self.expect(&TokenKind::LParen, "'('")?;
+            let topic = self.parse_expr(0)?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            let body = self.parse_block()?;
+            return Ok(Some(Stmt {
+                kind: StmtKind::Given { topic, body },
+                line,
+            }));
+        }
+        if self.is_word("when") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
+            self.bump();
+            self.expect(&TokenKind::LParen, "'('")?;
+            let cond = self.parse_expr(0)?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            let body = self.parse_block()?;
+            return Ok(Some(Stmt {
+                kind: StmtKind::When { cond, body },
+                line,
+            }));
+        }
+        if self.is_word("default") && matches!(self.peek_at(1).kind, TokenKind::LBrace) {
+            self.bump();
+            let body = self.parse_block()?;
+            return Ok(Some(Stmt {
+                kind: StmtKind::Default { body },
+                line,
+            }));
+        }
+        if self.is_word("break")
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+            )
+        {
+            self.bump();
+            self.eat(&TokenKind::Semi);
+            return Ok(Some(Stmt {
+                kind: StmtKind::Break,
+                line,
+            }));
+        }
+        if self.is_word("continue")
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+            )
+        {
+            self.bump();
+            self.eat(&TokenKind::Semi);
+            return Ok(Some(Stmt {
+                kind: StmtKind::ContinueWhen,
+                line,
+            }));
+        }
+        Ok(None)
+    }
+
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         if let TokenKind::LineFile(fname) = self.peek().kind.clone() {
@@ -427,61 +489,15 @@ impl Parser {
         if self.is_word("for") || self.is_word("foreach") {
             return self.parse_for();
         }
-        if self.is_word("given") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
-            self.bump();
-            self.expect(&TokenKind::LParen, "'('")?;
-            let topic = self.parse_expr(0)?;
-            self.expect(&TokenKind::RParen, "')'")?;
-            let body = self.parse_block()?;
-            return Ok(Stmt {
-                kind: StmtKind::Given { topic, body },
-                line,
-            });
-        }
-        if self.is_word("when") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
-            self.bump();
-            self.expect(&TokenKind::LParen, "'('")?;
-            let cond = self.parse_expr(0)?;
-            self.expect(&TokenKind::RParen, "')'")?;
-            let body = self.parse_block()?;
-            return Ok(Stmt {
-                kind: StmtKind::When { cond, body },
-                line,
-            });
-        }
-        if self.is_word("default") && matches!(self.peek_at(1).kind, TokenKind::LBrace) {
-            self.bump();
-            let body = self.parse_block()?;
-            return Ok(Stmt {
-                kind: StmtKind::Default { body },
-                line,
-            });
-        }
-        if self.is_word("break")
-            && matches!(
-                self.peek_at(1).kind,
-                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-            )
+        if self.is_word("given")
+            || self.is_word("when")
+            || self.is_word("default")
+            || self.is_word("break")
+            || self.is_word("continue")
         {
-            self.bump();
-            self.eat(&TokenKind::Semi);
-            return Ok(Stmt {
-                kind: StmtKind::Break,
-                line,
-            });
-        }
-        if self.is_word("continue")
-            && matches!(
-                self.peek_at(1).kind,
-                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-            )
-        {
-            self.bump();
-            self.eat(&TokenKind::Semi);
-            return Ok(Stmt {
-                kind: StmtKind::ContinueWhen,
-                line,
-            });
+            if let Some(stmt) = self.parse_given_when_stmt(line)? {
+                return Ok(stmt);
+            }
         }
         if self.is_word("sub") {
             // Distinguish `sub name { ... }` from anonymous `sub { ... }` expression
