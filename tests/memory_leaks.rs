@@ -215,3 +215,52 @@ fn non_cyclic_str_churn_does_not_inflate_cycles_collected() {
         "GAP-09: non-cyclic string churn must not increment cycles_collected, stats={stats:?}"
     );
 }
+
+#[test]
+fn zero_uaf_on_cycles_sharing_external_leaves() {
+    // Regression test: Bacon-Rajan cycle collection must NOT double-release surviving external
+    // leaves (such as constant folded strings) pointed to by unreachable cyclic subgraphs.
+    let code = r#"
+        package EventBus;
+        sub new {
+            my ($c, $id) = @_;
+            bless {
+                id       => $id,
+                handlers => {},
+                payload  => ("event-bus-metadata-block-" x 10),
+                fired    => 0,
+            }, $c;
+        }
+        sub on {
+            my ($s, $t, $cb) = @_;
+            push @{ $s->{handlers}{$t} }, $cb;
+        }
+        sub emit {
+            my ($s, $t, $v) = @_;
+            my $l = $s->{handlers}{$t} or return 0;
+            my $sum = 0;
+            for my $cb (@$l) { $sum += $cb->($v); }
+            return $sum;
+        }
+        package main;
+        my $events = 0;
+        my $sum = 0;
+        for (my $i = 0; $i < 25000; $i++) {
+            my $bus = EventBus->new($i);
+            my $ctx = { req_id => $i, bus => $bus, scratch => ("x" x 192) };
+            $bus->{ctx} = $ctx;
+            $bus->on("tick", sub {
+                my ($v) = @_;
+                $bus->{fired}++;
+                return $v + ($ctx->{req_id} % 5);
+            });
+            $sum += $bus->emit("tick", 1);
+            $events += $bus->{fired};
+        }
+        print "$events:$sum\n";
+    "#;
+    let (out, exit, stats) = eval_capture(code).expect("script failed");
+    assert_eq!(exit, 0);
+    assert_eq!(out, "25000:75000\n", "all 25000 cyclic EventBus handlers must fire without UAF");
+    assert!(stats.cycles_collected > 0, "expected cycle collection on EventBus cycles");
+}

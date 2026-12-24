@@ -10,7 +10,7 @@ use crate::bytecode::{warn_flags, CompiledSub, Context, GlobalSigil, LeafOp, Op,
 use crate::compiler::{BuiltinId, Compiler};
 use crate::gc::{GcId, GlobObj, Heap, HeapObj, IoInner, IoObj, PerlHash};
 use crate::intern::{Interner, SymId};
-use crate::jit::{try_compile_for_loop, CompiledLoop};
+use crate::jit::{try_compile_float_while_loop, try_compile_for_loop, CompiledLoop};
 use crate::lexer::apply_case_modes;
 use crate::parser::Parser;
 use crate::regex_engine::{apply_tr, CompiledRegex, RegexBackend, RegexCache, RegexFlags};
@@ -656,6 +656,61 @@ fn compile_and_cache_jit_loop<'a>(
     loop_target: usize,
 ) -> Option<&'a CompiledLoop> {
     let compiled = try_compile_for_loop(ops, loop_target, back_ip);
+    if compiled.is_none() && jit_loops.is_empty() {
+        return None;
+    }
+    jit_loops
+        .entry((fid, back_ip))
+        .insert_entry(compiled)
+        .into_mut()
+        .as_ref()
+}
+
+#[cold]
+#[inline(never)]
+fn compile_and_cache_float_jit_loop<'a>(
+    jit_loops: &'a mut FxHashMap<(usize, usize), Option<CompiledLoop>>,
+    fid: usize,
+    back_ip: usize,
+    ops: &[Op],
+    loop_target: usize,
+    const_vals: &[Value],
+) -> Option<&'a CompiledLoop> {
+    let can_fp_jit = ops[loop_target..=back_ip].iter().all(|o| {
+        matches!(
+            o,
+            Op::Add { .. }
+                | Op::Sub { .. }
+                | Op::Mul { .. }
+                | Op::Div { .. }
+                | Op::Neg { .. }
+                | Op::AddImm { .. }
+                | Op::Move { .. }
+                | Op::Inc { .. }
+                | Op::Dec { .. }
+                | Op::LoadConst { .. }
+                | Op::NumEq { .. }
+                | Op::NumNe { .. }
+                | Op::NumLt { .. }
+                | Op::NumLe { .. }
+                | Op::NumGt { .. }
+                | Op::NumGe { .. }
+                | Op::Jump { .. }
+                | Op::JumpUnlessNumCmp { .. }
+                | Op::JumpIfFalse { .. }
+                | Op::JumpIfTrue { .. }
+                | Op::ClearReg { .. }
+                | Op::ClearRegs { .. }
+                | Op::ClearRegsKeepStr { .. }
+                | Op::DrainDestroys
+                | Op::Nop
+        )
+    });
+    let compiled = if can_fp_jit {
+        try_compile_float_while_loop(ops, loop_target, back_ip, const_vals)
+    } else {
+        None
+    };
     if compiled.is_none() && jit_loops.is_empty() {
         return None;
     }
@@ -4754,7 +4809,7 @@ impl Vm {
                                 if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0 {
                                     break Some(cur_op);
                                 }
-                                if idx >= 0 && (idx as usize) < 4096 {
+                                if idx >= 0 && (idx as usize) < 1_048_576 {
                                     let u = idx as usize;
                                     let is_lv = match heap.get(tid) {
                                         Some(HeapObj::Array(arr)) => arr.get(u).and_then(|v| v.as_heap()).map(|eid| matches!(heap.get(eid), Some(HeapObj::LvalueElem { .. }))).unwrap_or(false),
@@ -5353,6 +5408,14 @@ impl Vm {
                                         continue;
                                     }
                                 }
+                            } else if (va.is_float() || vb.is_float()) && fast_as_f64(va).is_some() && fast_as_f64(vb).is_some() {
+                                let fa = fast_as_f64(va).unwrap();
+                                let fb = fast_as_f64(vb).unwrap();
+                                let slot = &mut regs[dst as usize];
+                                let old = *slot;
+                                *slot = fast_num_to_val(fa * fb);
+                                if old.is_heap() { heap.release(old); }
+                                continue;
                             } else if let (Some(ia), Some(ib)) = (fast_val_as_i48(va, heap), fast_val_as_i48(vb, heap)) {
                                 if let Some(p) = ia.checked_mul(ib) {
                                     if (INT48_MIN..=INT48_MAX).contains(&p) {
@@ -5380,6 +5443,14 @@ impl Vm {
                                     }
                                     continue;
                                 }
+                            } else if (va.is_float() || vb.is_float()) && fast_as_f64(va).is_some() && fast_as_f64(vb).is_some() {
+                                let fa = fast_as_f64(va).unwrap();
+                                let fb = fast_as_f64(vb).unwrap();
+                                let slot = &mut regs[dst as usize];
+                                let old = *slot;
+                                *slot = fast_num_to_val(fa + fb);
+                                if old.is_heap() { heap.release(old); }
+                                continue;
                             } else if let (Some(ia), Some(ib)) = (
                                 fast_val_as_i48(va, heap),
                                 fast_val_as_i48(vb, heap),
@@ -5410,6 +5481,12 @@ impl Vm {
                                     }
                                     continue;
                                 }
+                            } else if let Some(fa) = va.as_float() {
+                                let slot = &mut regs[dst as usize];
+                                let old = *slot;
+                                *slot = fast_num_to_val(fa + imm as f64);
+                                if old.is_heap() { heap.release(old); }
+                                continue;
                             }
                             break Some(cur_op);
                         }
@@ -5425,6 +5502,123 @@ impl Vm {
                                     if old.is_heap() {
                                         heap.release(old);
                                     }
+                                    continue;
+                                }
+                            } else if (va.is_float() || vb.is_float()) && fast_as_f64(va).is_some() && fast_as_f64(vb).is_some() {
+                                let fa = fast_as_f64(va).unwrap();
+                                let fb = fast_as_f64(vb).unwrap();
+                                let slot = &mut regs[dst as usize];
+                                let old = *slot;
+                                *slot = fast_num_to_val(fa - fb);
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::Div { dst, a, b } => {
+                            let va = regs[a as usize];
+                            let vb = regs[b as usize];
+                            if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
+                                if fb != 0.0 {
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = fast_num_to_val(fa / fb);
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::Neg { dst, src } => {
+                            let va = regs[src as usize];
+                            if let Some(ia) = va.as_inline_int() {
+                                let n = -ia;
+                                if (INT48_MIN..=INT48_MAX).contains(&n) {
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = Value::from_i48_unchecked(n);
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            } else if let Some(fa) = va.as_float() {
+                                let slot = &mut regs[dst as usize];
+                                let old = *slot;
+                                *slot = Value::from_f64(-fa);
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::BitAnd { dst, a, b } => {
+                            let va = regs[a as usize];
+                            let vb = regs[b as usize];
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let r = ia & ib;
+                                if (INT48_MIN..=INT48_MAX).contains(&r) {
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = Value::from_i48_unchecked(r);
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::BitOr { dst, a, b } => {
+                            let va = regs[a as usize];
+                            let vb = regs[b as usize];
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let r = ia | ib;
+                                if (INT48_MIN..=INT48_MAX).contains(&r) {
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = Value::from_i48_unchecked(r);
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::BitXor { dst, a, b } => {
+                            let va = regs[a as usize];
+                            let vb = regs[b as usize];
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let r = ia ^ ib;
+                                if (INT48_MIN..=INT48_MAX).contains(&r) {
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = Value::from_i48_unchecked(r);
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::Shr { dst, a, b } => {
+                            let va = regs[a as usize];
+                            let vb = regs[b as usize];
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let r = ia.wrapping_shr(ib as u32);
+                                if (INT48_MIN..=INT48_MAX).contains(&r) {
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = Value::from_i48_unchecked(r);
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::Shl { dst, a, b } => {
+                            let va = regs[a as usize];
+                            let vb = regs[b as usize];
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let r = ia.wrapping_shl(ib as u32);
+                                if (INT48_MIN..=INT48_MAX).contains(&r) {
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = Value::from_i48_unchecked(r);
+                                    if old.is_heap() { heap.release(old); }
                                     continue;
                                 }
                             }
@@ -5478,11 +5672,20 @@ impl Vm {
                                                                 Op::Add { .. }
                                                                     | Op::Sub { .. }
                                                                     | Op::Mul { .. }
+                                                                    | Op::BitAnd { .. }
+                                                                    | Op::BitOr { .. }
+                                                                    | Op::BitXor { .. }
+                                                                    | Op::Shr { .. }
+                                                                    | Op::Shl { .. }
                                                                     | Op::AddImm { .. }
                                                                     | Op::Move { .. }
                                                                     | Op::Inc { .. }
                                                                     | Op::Dec { .. }
                                                                     | Op::LoadConst { .. }
+                                                                    | Op::Jump { .. }
+                                                                    | Op::JumpUnlessNumCmp { .. }
+                                                                    | Op::ClearReg { .. }
+                                                                    | Op::ClearRegsKeepStr { .. }
                                                                     | Op::Nop
                                                             )
                                                         });
@@ -5611,11 +5814,48 @@ impl Vm {
                         }
                         Op::Jump { target } => {
                             let tgt = target as usize;
-                            if tgt < ip && has_sig_handlers && crate::platform::has_pending_signals() {
-                                ip = tgt;
-                                break Some(Op::Nop);
+                            if tgt < ip {
+                                if has_sig_handlers && crate::platform::has_pending_signals() {
+                                    ip = tgt;
+                                    break Some(Op::Nop);
+                                }
+                                let back_ip = ip - 1;
+                                if !disable_jit && back_ip != last_non_jit_back_ip && tgt < back_ip {
+                                    let jit_fid = sub.id as usize;
+                                    let compiled_opt = match jit_loops.get(&(jit_fid, back_ip)) {
+                                        Some(cached) => cached.as_ref(),
+                                        None => {
+                                            let c = compile_and_cache_float_jit_loop(
+                                                jit_loops,
+                                                jit_fid,
+                                                back_ip,
+                                                ops,
+                                                tgt,
+                                                &sub.const_vals,
+                                            );
+                                            if c.is_none() {
+                                                last_non_jit_back_ip = back_ip;
+                                            }
+                                            c
+                                        }
+                                    };
+                                    if let Some(jit) = compiled_opt {
+                                        if jit.run(regs, &sub.const_vals, heap) {
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                             ip = tgt;
+                        }
+                        Op::Not { dst, src } if !has_overloads => {
+                            let sv = regs[src as usize];
+                            let truthy = sv.is_truthy(heap);
+                            let slot = &mut regs[dst as usize];
+                            let old = *slot;
+                            *slot = if !truthy { Value::ONE } else { Value::FALSE };
+                            if old.is_heap() { heap.release(old); }
+                            continue;
                         }
                         Op::IsDefined { dst, src } => {
                             let sv = regs[src as usize];
@@ -5788,14 +6028,33 @@ impl Vm {
                         Op::JumpUnlessNumCmp { cmp, a, b, target } => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
-                            let pair = if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
-                                Some((ia, ib))
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let ok = match cmp {
+                                    0 => ia < ib,
+                                    1 => ia <= ib,
+                                    2 => ia > ib,
+                                    3 => ia >= ib,
+                                    4 => ia == ib,
+                                    _ => ia != ib,
+                                };
+                                if !ok {
+                                    ip = target as usize;
+                                }
+                                continue;
+                            } else if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
+                                let ok = match cmp {
+                                    0 => fa < fb,
+                                    1 => fa <= fb,
+                                    2 => fa > fb,
+                                    3 => fa >= fb,
+                                    4 => fa == fb,
+                                    _ => fa != fb,
+                                };
+                                if !ok {
+                                    ip = target as usize;
+                                }
+                                continue;
                             } else if let (Some(ia), Some(ib)) = (fast_val_as_i48(va, heap), fast_val_as_i48(vb, heap)) {
-                                Some((ia, ib))
-                            } else {
-                                None
-                            };
-                            if let Some((ia, ib)) = pair {
                                 let ok = match cmp {
                                     0 => ia < ib,
                                     1 => ia <= ib,
@@ -6778,6 +7037,129 @@ impl Vm {
                             break Some(cur_op);
                         }
                         Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Ref as u16
+                                && ctx != Context::List
+                                && list_buf.len() == 1 =>
+                        {
+                            let a0 = list_buf[0];
+                            let res_opt = if let Some(target) = a0.as_blessable_or_target(heap) {
+                                if heap.blessed(target).is_none() {
+                                    Value::from_small_str(heap.reftype_str(target))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Value::from_small_str("")
+                            };
+                            if let Some(rv) = res_opt {
+                                list_buf.clear();
+                                if a0.is_heap() { heap.release(a0); }
+                                let slot = &mut regs[dst as usize];
+                                let old = *slot;
+                                *slot = rv;
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Sqrt as u16
+                                && ctx != Context::List
+                                && list_buf.len() == 1
+                                && !has_overloads =>
+                        {
+                            if let Some(f) = fast_as_f64(list_buf[0]) {
+                                list_buf.clear();
+                                let slot = &mut regs[dst as usize];
+                                let old = *slot;
+                                *slot = Value::from_f64(f.sqrt());
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Int as u16
+                                && ctx != Context::List
+                                && list_buf.len() == 1
+                                && !has_overloads =>
+                        {
+                            if let Some(f) = fast_as_f64(list_buf[0]) {
+                                let t = f.trunc();
+                                if t.is_finite() && t >= INT48_MIN as f64 && t <= INT48_MAX as f64 {
+                                    list_buf.clear();
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = Value::from_i48_unchecked(t as i64);
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Push as u16
+                                && ctx != Context::List
+                                && list_buf.len() >= 2
+                                && !has_tied_containers
+                                && !has_overloads =>
+                        {
+                            if let Some(aid) = list_buf[0].as_ref_target(heap).or_else(|| list_buf[0].as_heap()) {
+                                if (isa_array_mask & (1u64 << (aid.0 & 63))) == 0
+                                    && matches!(heap.get(aid), Some(HeapObj::Array(_)))
+                                {
+                                    let a0 = list_buf[0];
+                                    // Items in list_buf[1..] are ALREADY retained by PushList; move ownership directly!
+                                    let new_len = if let Some(HeapObj::Array(arr)) = heap.get_mut(aid) {
+                                        arr.extend_from_slice(&list_buf[1..]);
+                                        arr.len()
+                                    } else {
+                                        0
+                                    };
+                                    list_buf.clear();
+                                    if a0.is_heap() {
+                                        heap.release(a0);
+                                    }
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = Value::from_i48_unchecked(new_len as i64);
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Pop as u16
+                                && ctx != Context::List
+                                && list_buf.len() == 1
+                                && !has_tied_containers
+                                && !has_overloads =>
+                        {
+                            if let Some(aid) = list_buf[0].as_ref_target(heap).or_else(|| list_buf[0].as_heap()) {
+                                if (isa_array_mask & (1u64 << (aid.0 & 63))) == 0
+                                    && matches!(heap.get(aid), Some(HeapObj::Array(_)))
+                                {
+                                    let a0 = list_buf[0];
+                                    let popped = if let Some(HeapObj::Array(arr)) = heap.get_mut(aid) {
+                                        arr.pop().unwrap_or(Value::UNDEF)
+                                    } else {
+                                        Value::UNDEF
+                                    };
+                                    list_buf.clear();
+                                    if a0.is_heap() {
+                                        heap.release(a0);
+                                    }
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = popped;
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
                             if id == BuiltinId::Ord as u16
                                 && ctx != Context::List
                                 && list_buf.len() == 1
@@ -7111,8 +7493,17 @@ impl Vm {
                             if has_overloads && (va.as_heap().is_some() || vb.as_heap().is_some()) {
                                 break Some(cur_op);
                             }
-                            let pair = if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) { Some((ia, ib)) } else { fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) };
-                            if let Some((ia, ib)) = pair {
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if ia == ib { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if fa == fb { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
                                 let slot = &mut regs[dst as usize]; let old = *slot;
                                 *slot = if ia == ib { Value::ONE } else { Value::FALSE };
                                 if old.is_heap() { heap.release(old); }
@@ -7126,8 +7517,17 @@ impl Vm {
                             if has_overloads && (va.as_heap().is_some() || vb.as_heap().is_some()) {
                                 break Some(cur_op);
                             }
-                            let pair = if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) { Some((ia, ib)) } else { fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) };
-                            if let Some((ia, ib)) = pair {
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if ia != ib { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if fa != fb { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
                                 let slot = &mut regs[dst as usize]; let old = *slot;
                                 *slot = if ia != ib { Value::ONE } else { Value::FALSE };
                                 if old.is_heap() { heap.release(old); }
@@ -7141,8 +7541,17 @@ impl Vm {
                             if has_overloads && (va.as_heap().is_some() || vb.as_heap().is_some()) {
                                 break Some(cur_op);
                             }
-                            let pair = if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) { Some((ia, ib)) } else { fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) };
-                            if let Some((ia, ib)) = pair {
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if ia < ib { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if fa < fb { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
                                 let slot = &mut regs[dst as usize]; let old = *slot;
                                 *slot = if ia < ib { Value::ONE } else { Value::FALSE };
                                 if old.is_heap() { heap.release(old); }
@@ -7156,8 +7565,17 @@ impl Vm {
                             if has_overloads && (va.as_heap().is_some() || vb.as_heap().is_some()) {
                                 break Some(cur_op);
                             }
-                            let pair = if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) { Some((ia, ib)) } else { fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) };
-                            if let Some((ia, ib)) = pair {
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if ia <= ib { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if fa <= fb { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
                                 let slot = &mut regs[dst as usize]; let old = *slot;
                                 *slot = if ia <= ib { Value::ONE } else { Value::FALSE };
                                 if old.is_heap() { heap.release(old); }
@@ -7171,8 +7589,17 @@ impl Vm {
                             if has_overloads && (va.as_heap().is_some() || vb.as_heap().is_some()) {
                                 break Some(cur_op);
                             }
-                            let pair = if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) { Some((ia, ib)) } else { fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) };
-                            if let Some((ia, ib)) = pair {
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if ia > ib { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if fa > fb { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
                                 let slot = &mut regs[dst as usize]; let old = *slot;
                                 *slot = if ia > ib { Value::ONE } else { Value::FALSE };
                                 if old.is_heap() { heap.release(old); }
@@ -7186,8 +7613,17 @@ impl Vm {
                             if has_overloads && (va.as_heap().is_some() || vb.as_heap().is_some()) {
                                 break Some(cur_op);
                             }
-                            let pair = if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) { Some((ia, ib)) } else { fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) };
-                            if let Some((ia, ib)) = pair {
+                            if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if ia >= ib { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
+                                let slot = &mut regs[dst as usize]; let old = *slot;
+                                *slot = if fa >= fb { Value::ONE } else { Value::FALSE };
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
                                 let slot = &mut regs[dst as usize]; let old = *slot;
                                 *slot = if ia >= ib { Value::ONE } else { Value::FALSE };
                                 if old.is_heap() { heap.release(old); }
@@ -7293,6 +7729,97 @@ impl Vm {
                                     break Some(Op::DrainDestroys);
                                 }
                                 continue;
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallValue { dst, callee, ctx }
+                            if !has_sig_handlers
+                                && !has_overloads
+                                && frames.len() < MAX_CALL_DEPTH =>
+                        {
+                            let eff_ctx = if ctx != Context::List {
+                                Some(ctx)
+                            } else if frames[fidx].call_ctx != Context::List
+                                && matches!(ops.get(ip), Some(Op::Return { src, has_val: true, .. }) if *src == dst)
+                            {
+                                Some(frames[fidx].call_ctx)
+                            } else {
+                                None
+                            };
+                            if let Some(call_ctx) = eff_ctx {
+                                if let Some(cid) = regs[callee as usize].as_heap() {
+                                    if let Some(HeapObj::Closure { func_id: fid_c, upvalues, .. }) = heap.get(cid) {
+                                        let fid_c = *fid_c;
+                                        if (fid_c & 0x8000_0000) == 0 {
+                                            let uptr = upvalues.as_ptr();
+                                            let ulen = upvalues.len();
+                                            let upvals = if ulen == 0 {
+                                                Vec::new()
+                                            } else {
+                                                let slice = unsafe { std::slice::from_raw_parts(uptr, ulen) };
+                                                for &u in slice {
+                                                    heap.retain_id(u);
+                                                }
+                                                if let Some(mut v) = upval_vec_pool.pop() {
+                                                    v.clear();
+                                                    v.extend_from_slice(slice);
+                                                    v
+                                                } else {
+                                                    slice.to_vec()
+                                                }
+                                            };
+                                            let caller = &mut frames[fidx];
+                                            caller.ip = ip;
+                                            caller.arg_base = *arg_base;
+                                            caller.arg_len = *arg_len;
+                                            let new_arg_base = arg_stack.len();
+                                            let new_arg_len = list_buf.len();
+                                            if new_arg_len > 0 {
+                                                arg_stack.extend(list_buf.drain(..));
+                                            }
+                                            let new_base = regs_all.len();
+                                            let new_sub = &subs[fid_c as usize];
+                                            let new_nregs = (new_sub.num_regs as usize).max(1);
+                                            regs_all.resize(new_base + new_nregs, Value::UNDEF);
+                                            let new_warn = if new_sub.uses_warnings {
+                                                new_sub.warnings_mask
+                                            } else {
+                                                warn_flags::NONE
+                                            };
+                                            let prev_lw = list_written_out;
+                                            list_written_out = false;
+                                            frames.push(CallFrame {
+                                                func_id: fid_c,
+                                                ip: 0,
+                                                base_reg: new_base,
+                                                dst_reg: Some(dst),
+                                                call_ctx,
+                                                arg_base: new_arg_base,
+                                                arg_orig_base: new_arg_base,
+                                                arg_len: new_arg_len,
+                                                args_id: None,
+                                                upvalues: upvals,
+                                                local_undo_mark: local_undo.len(),
+                                                local_marks_len: local_marks.len(),
+                                                package: new_sub.package,
+                                                warnings_mask: new_warn,
+                                                return_to_host: false,
+                                                eval_text: None,
+                                                method_ctx: None,
+                                                prev_list_written: prev_lw,
+                                            });
+                                            *arg_base = new_arg_base;
+                                            *arg_len = new_arg_len;
+                                            fidx = frames.len() - 1;
+                                            sub = new_sub;
+                                            ops = &sub.ops;
+                                            ops_len = ops.len();
+                                            ip = 0;
+                                            regs = &mut regs_all[new_base..];
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                             break Some(cur_op);
                         }
@@ -16088,6 +16615,25 @@ fn exec_subst_pure(
 }
 
 #[inline(always)]
+fn fast_as_f64(v: Value) -> Option<f64> {
+    if let Some(f) = v.as_float() {
+        Some(f)
+    } else if let Some(i) = v.as_inline_int() {
+        Some(i as f64)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn fast_num_to_val(n: f64) -> Value {
+    if n.is_finite() && n.fract() == 0.0 && n >= INT48_MIN as f64 && n <= INT48_MAX as f64 {
+        Value::from_i48_unchecked(n as i64)
+    } else {
+        Value::from_f64(n)
+    }
+}
+
 fn fast_val_as_i48(v: Value, heap: &Heap) -> Option<i64> {
     if let Some(i) = v.as_inline_int() {
         return Some(i);

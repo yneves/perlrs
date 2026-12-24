@@ -2285,28 +2285,29 @@ pub fn call_builtin(
                 return Ok(Value::ZERO);
             }
             let off = off_i as usize;
+            if args.len() < 4 {
+                let sv = read_scalar_arg(vm, args[0]);
+                let s = sv.to_perl_string(&vm.heap, &vm.interner);
+                let res = perl_vec_get(&s, off, bits);
+                return Ok(Value::from_i128(res as i128, &mut vm.heap));
+            }
             let mut s = read_scalar_arg(vm, args[0])
                 .to_perl_string(&vm.heap, &vm.interner)
                 .into_owned();
-            if args.len() >= 4 {
-                let val = args[3]
-                    .as_exact_i128(&vm.heap)
-                    .map(|v| v as u64)
-                    .unwrap_or_else(|| args[3].to_i64(&vm.heap) as u64);
-                perl_vec_set(&mut s, off, bits, val);
-                let nv = vm.heap.alloc_str(s);
-                store_scalar_arg(vm, args[0], nv);
-                vm.heap.release(nv);
-                let masked = if bits == 64 {
-                    val
-                } else {
-                    val & ((1u64 << bits) - 1)
-                };
-                Ok(Value::from_i128(masked as i128, &mut vm.heap))
+            let val = args[3]
+                .as_exact_i128(&vm.heap)
+                .map(|v| v as u64)
+                .unwrap_or_else(|| args[3].to_i64(&vm.heap) as u64);
+            perl_vec_set(&mut s, off, bits, val);
+            let nv = vm.heap.alloc_str(s);
+            store_scalar_arg(vm, args[0], nv);
+            vm.heap.release(nv);
+            let masked = if bits == 64 {
+                val
             } else {
-                let res = perl_vec_get(&s, off, bits);
-                Ok(Value::from_i128(res as i128, &mut vm.heap))
-            }
+                val & ((1u64 << bits) - 1)
+            };
+            Ok(Value::from_i128(masked as i128, &mut vm.heap))
         }
         BuiltinId::Tie => builtin_tie(vm, &args),
         BuiltinId::Untie => builtin_untie(vm, &args),

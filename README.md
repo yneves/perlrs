@@ -34,7 +34,9 @@ Measured on macOS ARM64 (`benchmarks/bench.sh --assert-2x`, 1 warmup + 5 interle
 
 - **JIT enabled:** **`2.07x–30.85x` faster** and **strictly lighter RSS** (`50/50` passing)
 - **No-JIT (`PERLRS_NO_JIT=1`, pure bytecode VM):** **`2.05x+` faster** and **strictly lighter RSS** (`50/50` passing)
-- **Hairy stress suite (`scripts/stress-compare.sh`, 25 workloads incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`, UTF-8, CLI):** **`25/25` PASS** on both JIT (`geomean=1.42x`) and `--no-jit` (`geomean=1.43x`), all `>= 1.04x` faster & `>= 1.00x` RSS
+- **Hairy stress suite (`benchmarks/stress/run.sh`, 25 workloads incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`, UTF-8, CLI):** **`25/25` PASS**
+- **Iconic classic Perl benchmarks (`benchmarks/classics/run.sh`, 20 workloads: Mandelbrot, FFT, Raytracer, Sudoku, Life, Brainfuck, BioPerl DNA, Apache logs, Markov, Markdown, JSON, SQL, LZW, Huffman, RSA/Sieve, Dijkstra, N-body, Lisp):** **`20/20` EXACT PARITY** (`1.32x` geomean speedup, `1.10x` lighter RSS; Mandelbrot **12.03x**)
+- **Boundary gauntlet (`benchmarks/boundaries/run.sh`, 20 escalating stages under 8 s / 1 GB RSS guardrails):** **`perlrs` 20/20 survived** vs **`perl v5.34.1` 4/20** (`16/20` classic Perl 5 cliffs broken: `> 355x–412x` on ReDoS, `> 131x–193x` less RAM on cyclic leaks, `> 10.6x–31.9x` on Int/FP/Collatz compute). Full tables in [`benchmarks/README.md`](benchmarks/README.md).
 
 | Workload | `perlrs` | `perl v5.34.1` | Speedup | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
@@ -60,8 +62,10 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 
 | Suite | Status | Notes |
 | --- | --- | --- |
-| Rust test suite (`unit`, `memory_leaks`, `security`, `differential`, `lib`) | **77/77 PASS** | 48 differential vs `perl v5.34.1`, 7 leak, 11 security (incl. seeded fuzzer), 9 unit, 2 lib |
-| Hairy stress suite (`scripts/stress-compare.sh`, JIT & `--no-jit`) | **25/25 PASS** | 24 `.pl` scripts (incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`) + 14 CLI flag checks |
+| Rust test suite (`unit`, `memory_leaks`, `security`, `differential`, `lib`) | **79/79 PASS** | 49 differential vs `perl v5.34.1`, 8 leak, 11 security (incl. seeded fuzzer), 9 unit, 2 lib |
+| Hairy stress suite (`benchmarks/stress/run.sh`, JIT & `--no-jit`) | **25/25 PASS** | 24 `.pl` scripts (incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`) + 14 CLI flag checks |
+| Iconic classic Perl benchmarks (`benchmarks/classics/run.sh`) | **20/20 EXACT** | Mandelbrot, FFT, Raytracer, Sudoku, Life, Brainfuck, DNA, Logs, Markdown, JSON, SQL, LZW, Huffman, RSA, N-body, Lisp |
+| Boundary gauntlet (`benchmarks/boundaries/run.sh`) | **20/20 SURVIVED** | Classic `perl v5.34.1` survives 4/20 under identical 8 s / 1 GB RSS limits |
 | WASM one-liner verification (`scripts/verify-wasm.mjs`) | **26/26 PASS** | Clock import, `--with-disasm`, prime regex, and cycle GC verified |
 | Official `t/base` (`Perl/perl5 v5.34.1`) | **9/9 PASS** | `493 ok, 0 fail, 4 skip` (`base/lex.t` 120/120, `base/translate.t` 257/257) |
 | Official `t/cmd` (`Perl/perl5 v5.34.1`) | **5/5 PASS** | `87 ok, 0 fail` |
@@ -80,10 +84,13 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 ```bash
 cargo test -- --test-threads=4
 cargo build --release
+bash benchmarks/run-all.sh
 bash benchmarks/bench.sh --assert-2x
 PERLRS_NO_JIT=1 bash benchmarks/bench.sh --assert-2x
-bash scripts/stress-compare.sh
-PERLRS_NO_JIT=1 bash scripts/stress-compare.sh --no-jit
+bash benchmarks/classics/run.sh
+bash benchmarks/boundaries/run.sh
+bash benchmarks/stress/run.sh
+PERLRS_NO_JIT=1 bash benchmarks/stress/run.sh --no-jit
 bash scripts/parity.sh --gate
 
 # WebAssembly build, verification, and local preview

@@ -4065,7 +4065,9 @@ impl Heap {
 
         if !has_undestroyed_blessed {
             // Fast path: no blessed objects need DESTROY.
-            // Any non-white (color != Gray) surviving child gets an external release.
+            // Every edge `w -> ext` from `white_set` was ALREADY decremented during `mark_gray(w)`
+            // and never restored by `scan_black` (since `w` is White). Therefore surviving external
+            // targets already have their exact post-collection refcount — do NOT release them again.
             for &id in &white_set {
                 if let Some(slot) = self.slots[id.0 as usize].take() {
                     match slot.obj {
@@ -4080,19 +4082,6 @@ impl Heap {
                             }
                         }
                         HeapObj::Array(mut arr) => {
-                            for v in &arr {
-                                if let Some(child) = v.as_heap() {
-                                    let is_external = self
-                                        .slots
-                                        .get(child.0 as usize)
-                                        .and_then(|s| s.as_ref())
-                                        .map(|s| s.header.color != GcColor::Gray)
-                                        .unwrap_or(false);
-                                    if is_external {
-                                        external_releases.push(child);
-                                    }
-                                }
-                            }
                             let cap = arr.capacity();
                             if cap > 0
                                 && ((cap <= 8 && self.free_vecs.len() < 10_000)
@@ -4102,87 +4091,14 @@ impl Heap {
                                 self.free_vecs.push(arr);
                             }
                         }
-                        HeapObj::Ref(child) => {
-                            let is_external = self
-                                .slots
-                                .get(child.0 as usize)
-                                .and_then(|s| s.as_ref())
-                                .map(|s| s.header.color != GcColor::Gray)
-                                .unwrap_or(false);
-                            if is_external {
-                                external_releases.push(child);
-                            }
-                        }
-                        HeapObj::ScalarCell(v) => {
-                            if let Some(child) = v.as_heap() {
-                                let is_external = self
-                                    .slots
-                                    .get(child.0 as usize)
-                                    .and_then(|s| s.as_ref())
-                                    .map(|s| s.header.color != GcColor::Gray)
-                                    .unwrap_or(false);
-                                if is_external {
-                                    external_releases.push(child);
-                                }
-                            }
-                        }
-                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
-                            for i in 0..(len as usize) {
-                                if let Some(child) = entries[i].1.as_heap() {
-                                    let is_external = self
-                                        .slots
-                                        .get(child.0 as usize)
-                                        .and_then(|s| s.as_ref())
-                                        .map(|s| s.header.color != GcColor::Gray)
-                                        .unwrap_or(false);
-                                    if is_external {
-                                        external_releases.push(child);
-                                    }
-                                }
-                            }
-                        }
                         HeapObj::Closure { mut upvalues, .. } => {
-                            for &child in &upvalues {
-                                let is_external = self
-                                    .slots
-                                    .get(child.0 as usize)
-                                    .and_then(|s| s.as_ref())
-                                    .map(|s| s.header.color != GcColor::Gray)
-                                    .unwrap_or(false);
-                                if is_external {
-                                    external_releases.push(child);
-                                }
-                            }
                             let cap = upvalues.capacity();
                             if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
                                 upvalues.clear();
                                 self.free_gcid_vecs.push(upvalues);
                             }
                         }
-                        other => {
-                            let mut ext_buf = std::mem::take(&mut self.ring_tmp);
-                            ext_buf.clear();
-                            other.for_each_child(|child| {
-                                let is_external = self
-                                    .slots
-                                    .get(child.0 as usize)
-                                    .and_then(|s| s.as_ref())
-                                    .map(|s| s.header.color != GcColor::Gray)
-                                    .unwrap_or(false);
-                                if is_external {
-                                    ext_buf.push(child);
-                                }
-                            });
-                            external_releases.extend_from_slice(&ext_buf);
-                            self.ring_tmp = ext_buf;
-                            if let HeapObj::Closure { mut upvalues, .. } = other {
-                                let cap = upvalues.capacity();
-                                if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
-                                    upvalues.clear();
-                                    self.free_gcid_vecs.push(upvalues);
-                                }
-                            }
-                        }
+                        _ => {}
                     }
                     self.generations[id.0 as usize] =
                         self.generations[id.0 as usize].wrapping_add(1);
@@ -4192,25 +4108,15 @@ impl Heap {
                     self.stats.cycles_collected += 1;
                 }
             }
-            for &ext in &external_releases {
-                self.release_id(ext);
-            }
         } else {
             // Blessed objects exist in this unreachable cycle.
-            // Restore internal refcounts (children currently marked Gray) so objects stay intact during DESTROY.
+            // Restore ALL outgoing refcounts (both internal white and external surviving children)
+            // because `white_set` objects remain alive until `DESTROY` completes and releases them.
             let mut restore_edges = Vec::new();
             for &id in &white_set {
                 if let Some(Some(slot)) = self.slots.get(id.0 as usize) {
                     slot.obj.for_each_child(|child| {
-                        let in_white = self
-                            .slots
-                            .get(child.0 as usize)
-                            .and_then(|s| s.as_ref())
-                            .map(|s| s.header.color == GcColor::Gray)
-                            .unwrap_or(false);
-                        if in_white {
-                            restore_edges.push(child);
-                        }
+                        restore_edges.push(child);
                     });
                 }
             }
@@ -4940,7 +4846,7 @@ impl Heap {
         while let Some(id) = stack.pop() {
             kids.clear();
             let ok = match self.slots.get_mut(id.0 as usize) {
-                Some(Some(slot)) => {
+                Some(Some(slot)) if slot.header.color != GcColor::Black => {
                     slot.header.color = GcColor::Black;
                     match &slot.obj {
                         HeapObj::Ref(t) => kids.push(*t),

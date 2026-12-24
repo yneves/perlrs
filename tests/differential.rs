@@ -1237,3 +1237,82 @@ fn diff_warnings_our_redeclared_and_neg_repeat() {
         r#"use warnings; my $s = "x" x -1; my $t = (1) x -2; my @a = (1, 2) x -2; print "[$s][$t]", scalar(@a), "\n";"#,
     );
 }
+
+#[test]
+fn diff_paren_list_repeat_slice_and_jit_bitwise_branches() {
+    assert_matches_perl(
+        "paren_single_list_repeat_and_sort_slice",
+        r#"
+            my $inf = 999;
+            my @dist = ($inf) x 5;
+            my $str = ("ab") x 3;
+            my @arr = ("ab") x 3;
+            print scalar(@dist), ":", join(",", @dist), "|$str|", join(",", @arr), "\n";
+
+            my %h = (alpha => 3, beta => 1, gamma => 5, delta => 2);
+            my @top2 = (sort { $h{$b} <=> $h{$a} || $a cmp $b } keys %h)[0..1];
+            my $top1 = (sort { $h{$b} <=> $h{$a} || $a cmp $b } keys %h)[0];
+            my @pick = (10, 20, 30, 40)[1, 3];
+            print join(",", @top2), "|$top1|", join(",", @pick), "\n";
+        "#,
+    );
+
+    assert_matches_perl(
+        "jit_collatz_and_lcg_bitwise_branches",
+        r#"
+            my ($tot, $max_s, $max_n) = (0, 0, 1);
+            for (my $start = 1; $start <= 5000; $start++) {
+                my $n = $start;
+                my $steps = 0;
+                while ($n != 1) {
+                    if (($n & 1) == 0) { $n = $n >> 1 }
+                    else               { $n = 3 * $n + 1 }
+                    $steps++;
+                }
+                $tot += $steps;
+                if ($steps > $max_s) { $max_s = $steps; $max_n = $start; }
+            }
+            my ($st, $hits, $acc) = (123456789, 0, 0);
+            for (my $i = 0; $i < 200000; $i++) {
+                $st = ($st * 1103515245 + 12345) & 0x7fffffff;
+                $hits++ if (($st & 3) == 0);
+                $acc = ($acc + ($st & 0xff)) & 0x3fffffff;
+            }
+            print "collatz=$tot:$max_s:$max_n lcg=$hits:$acc:$st\n";
+        "#,
+    );
+
+    assert_matches_perl(
+        "jit_float_while_loop_mandelbrot_and_div",
+        r#"
+            my ($tot, $in, $h) = (0, 0, 0);
+            for (my $py = 0; $py < 30; $py++) {
+                my $ci = -1.2 + (2.4 * $py) / 29.0;
+                for (my $px = 0; $px < 40; $px++) {
+                    my $cr = -2.0 + (2.7 * $px) / 39.0;
+                    my ($zr, $zi) = (0.0, 0.0);
+                    my $it = 0;
+                    while ($it < 80) {
+                        my $zr2 = $zr * $zr;
+                        my $zi2 = $zi * $zi;
+                        last if $zr2 + $zi2 > 4.0;
+                        $zi = 2.0 * $zr * $zi + $ci;
+                        $zr = $zr2 - $zi2 + $cr;
+                        $it++;
+                    }
+                    $tot += $it;
+                    $in++ if $it == 80;
+                    $h = ($h * 31 + $it) % 1000000007;
+                }
+            }
+            # Newton-Raphson sqrt(2) with float div in while loop
+            my $x = 1.5;
+            my $k = 0;
+            while ($k < 12) {
+                $x = 0.5 * ($x + 2.0 / $x);
+                $k++;
+            }
+            printf "mandel=%d:%d:%d sqrt2=%.12f\n", $in, $tot, $h, $x;
+        "#,
+    );
+}

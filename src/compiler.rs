@@ -2902,6 +2902,18 @@ impl<'a> Compiler<'a> {
                     self.compile_expr(operand, Context::Scalar, tr)
                 }
             }
+            ExprKind::List(_)
+            | ExprKind::Qw(_)
+            | ExprKind::Map { .. }
+            | ExprKind::Grep { .. }
+            | ExprKind::Sort { .. }
+                if !for_lvalue =>
+            {
+                self.cur().sub.emit(Op::ClearList, line);
+                self.compile_list_expr(target)?;
+                self.cur().sub.emit(Op::NewArrayFromList { dst: tr }, line);
+                Ok(())
+            }
             _ => {
                 if for_lvalue {
                     self.compile_lvalue_container(target, is_hash, tr, line)
@@ -5963,9 +5975,17 @@ impl<'a> Compiler<'a> {
             _ => {}
         }
 
-        // Constant-fold string repetition: `"data" x 20` -> single `LoadStr`!
+        // Constant-fold string repetition: `"data" x 20` or `("data") x 20` (in scalar ctx) -> single `LoadStr`!
         if op == BinOp::Repeat && !(ctx == Context::List && is_list_repeat_lhs(lhs)) {
-            if let (ExprKind::Str(s), ExprKind::Int(n)) = (&lhs.kind, &rhs.kind) {
+            let lhs_str = match &lhs.kind {
+                ExprKind::Str(s) => Some(s),
+                ExprKind::List(items) if items.len() == 1 => match &items[0].kind {
+                    ExprKind::Str(s) => Some(s),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(s), ExprKind::Int(n)) = (lhs_str, &rhs.kind) {
                 if *n >= 0 && s.len().saturating_mul(*n as usize) <= 4096 {
                     let folded = s.repeat(*n as usize);
                     let idx = self.cur().sub.add_const_str(folded);

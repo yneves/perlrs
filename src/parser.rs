@@ -1007,6 +1007,7 @@ impl Parser {
                         | ExprKind::Qw(_)
                         | ExprKind::Map { .. }
                         | ExprKind::Grep { .. }
+                        | ExprKind::Sort { .. }
                         | ExprKind::Call { .. }
                 )
             {
@@ -1077,6 +1078,19 @@ impl Parser {
                             index: Box::new(idx),
                             is_hash: false,
                             is_arrow: true,
+                        },
+                        line,
+                    },
+                    ExprKind::List(_)
+                    | ExprKind::Qw(_)
+                    | ExprKind::Map { .. }
+                    | ExprKind::Grep { .. }
+                    | ExprKind::Sort { .. } => Expr {
+                        kind: ExprKind::Slice {
+                            target: Box::new(lhs),
+                            indices: Box::new(idx),
+                            is_hash: false,
+                            is_kv: false,
                         },
                         line,
                     },
@@ -2391,7 +2405,9 @@ impl Parser {
                 let inner = self.parse_expr(0)?;
                 self.expect(&TokenKind::RParen, "')'")?;
                 let items = flatten_comma(inner);
-                if items.len() == 1 {
+                let force_list = matches!(self.peek().kind, TokenKind::Ident(ref w) if w == "x")
+                    || self.at(&TokenKind::LBracket);
+                if items.len() == 1 && !force_list {
                     Ok(items.into_iter().next().unwrap())
                 } else {
                     Ok(Expr {
