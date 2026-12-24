@@ -5819,6 +5819,85 @@ impl<'a> Compiler<'a> {
                 // Fast path: `$sum += expr` where `$sum` is an uncaptured local scalar!
                 if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &lhs.kind {
                     if let VarResolution::Local(lr, false) = self.resolve_var_target(VarSigil::Scalar, name) {
+                        // Fused `$out .= "...$a...$b..."` -> Op::AppendConcatRange (zero temp string,
+                        // emitted strictly when RHS is a freshly built concat/interpolation expression).
+                        if op == BinOp::ConcatAssign
+                            && !self.cur().bytes_mode
+                            && !self.has_tie
+                            && !self.has_concat_overload
+                        {
+                            let mut parts: Vec<InterpPartRef<'_>> = Vec::new();
+                            if collect_concat_parts(rhs, &mut parts) {
+                                let mut merged: Vec<InterpPartRef<'_>> = Vec::with_capacity(parts.len());
+                                for p in parts {
+                                    match p {
+                                        InterpPartRef::Lit(s) => {
+                                            if s.is_empty() {
+                                                continue;
+                                            }
+                                            if let Some(InterpPartRef::Lit(prev)) = merged.last_mut() {
+                                                prev.push_str(&s);
+                                            } else {
+                                                merged.push(InterpPartRef::Lit(s));
+                                            }
+                                        }
+                                        other => merged.push(other),
+                                    }
+                                }
+                                let has_case_mode = merged.iter().any(|p| matches!(p, InterpPartRef::CaseMode(_)));
+                                if !has_case_mode && merged.len() >= 2 && merged.len() <= 64 {
+                                    let start = self.cur().next_reg;
+                                    for _ in 0..merged.len() {
+                                        let _ = self.cur().alloc_reg();
+                                    }
+                                    for (i, p) in merged.iter().enumerate() {
+                                        let slot = start + i as u16;
+                                        match p {
+                                            InterpPartRef::Lit(s) => {
+                                                let sidx = self.add_str_const(s.clone());
+                                                self.cur().sub.emit(Op::LoadStr { dst: slot, idx: sidx }, line);
+                                            }
+                                            InterpPartRef::Expr(e) => {
+                                                if matches!(
+                                                    &e.kind,
+                                                    ExprKind::Var { sigil: VarSigil::Array, .. }
+                                                        | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                                                ) {
+                                                    let arr_r = self.cur().alloc_reg();
+                                                    match &e.kind {
+                                                        ExprKind::Var { name: aname, .. } => {
+                                                            self.emit_load_container_at(*e as *const Expr as usize, VarSigil::Array, aname, arr_r, line);
+                                                        }
+                                                        ExprKind::Deref { operand, .. } => {
+                                                            self.compile_expr(operand, Context::Scalar, arr_r)?;
+                                                        }
+                                                        _ => unreachable!(),
+                                                    }
+                                                    self.cur().sub.emit(Op::JoinArrayWithListSep { dst: slot, arr: arr_r }, line);
+                                                    self.cur().free_to(arr_r);
+                                                } else {
+                                                    self.compile_expr(e, Context::Scalar, slot)?;
+                                                }
+                                            }
+                                            InterpPartRef::CaseMode(_) => {}
+                                        }
+                                    }
+                                    self.cur().sub.emit(
+                                        Op::AppendConcatRange {
+                                            dst: lr,
+                                            start,
+                                            count: merged.len() as u16,
+                                        },
+                                        line,
+                                    );
+                                    self.cur().free_to(start);
+                                    if ctx != Context::Void {
+                                        self.cur().sub.emit(Op::Move { dst, src: lr }, line);
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
                         // Direct uncaptured local operand (no intermediate Move!)
                         // GAP-12: NEVER call free_to(b) when b is a live RHS local register!
                         let (b, b_is_temp) = if let ExprKind::Var { sigil: VarSigil::Scalar, name: rname } = &rhs.kind {
@@ -6650,9 +6729,10 @@ impl<'a> Compiler<'a> {
                             }
                             return Ok(());
                         }
-                        // Zero-alloc fast path: `my ($a, $b, ...) = @arr;` in Void context (any array `@F`, `@arr`, etc.)
+                        // Zero-alloc fast path: `my ($a, $b, ...) = @arr;` or `my ($a, $b, ...) = @$ref;` in Void context
                         if matches!(kind, DeclKind::My)
                             && !has_phase_lex
+                            && !self.has_tie
                             && ctx == Context::Void
                             && items.iter().all(|it| matches!(it.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }))
                         {
@@ -6675,6 +6755,24 @@ impl<'a> Compiler<'a> {
                                     self.cur().free_to(arr_r);
                                     return Ok(());
                                 }
+                            } else if let ExprKind::Deref { sigil: VarSigil::Array, operand } = &rhs.kind {
+                                let arr_r = self.cur().alloc_reg();
+                                self.compile_expr(operand, Context::Scalar, arr_r)?;
+                                for (k, it) in items.iter().enumerate() {
+                                    let ExprKind::Var { name, .. } = &it.kind else { unreachable!() };
+                                    let (lr, is_cell) = self.cur().declare_local_scalar_uninit(name, line);
+                                    if !is_cell {
+                                        self.cur().sub.emit(Op::ArrayGetImm { dst: lr, target: arr_r, idx: k as u16 }, line);
+                                    } else {
+                                        let tmp = self.cur().alloc_reg();
+                                        self.cur().sub.emit(Op::ArrayGetImm { dst: tmp, target: arr_r, idx: k as u16 }, line);
+                                        self.cur().sub.emit(Op::StoreCell { cell: lr, src: tmp }, line);
+                                        self.cur().free_to(tmp);
+                                    }
+                                }
+                                self.cur().sub.emit(Op::ClearReg { reg: arr_r }, line);
+                                self.cur().free_to(arr_r);
+                                return Ok(());
                             }
                         }
                         // R3 fast path: scalar-list destructuring `my ($r, $s, $code, $ms) = ($1, $2, $3, $4)`
@@ -6776,11 +6874,23 @@ impl<'a> Compiler<'a> {
                         if matches!(kind, DeclKind::My) {
                             if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &target.kind {
                                 if !self.is_top_phase_lexical(VarSigil::Scalar, name) {
-                                    let (lr, is_cell) = if !expr_mentions_scalar(rhs, name) {
-                                        self.cur().declare_local_scalar_uninit(name, line)
-                                    } else {
-                                        self.cur().declare_local(VarSigil::Scalar, name, line)
-                                    };
+                                    if expr_mentions_scalar(rhs, name) {
+                                        // Evaluate RHS in the OUTER lexical scope BEFORE declaring inner `my $x`!
+                                        let val_r = self.cur().alloc_reg();
+                                        self.compile_expr(rhs, Context::Scalar, val_r)?;
+                                        let (lr, is_cell) = self.cur().declare_local_scalar_uninit(name, line);
+                                        if !is_cell {
+                                            self.cur().sub.emit(Op::Move { dst: lr, src: val_r }, line);
+                                        } else {
+                                            self.cur().sub.emit(Op::StoreCell { cell: lr, src: val_r }, line);
+                                        }
+                                        if ctx != Context::Void {
+                                            self.cur().sub.emit(Op::Move { dst, src: val_r }, line);
+                                        }
+                                        self.cur().sub.emit(Op::ClearReg { reg: val_r }, line);
+                                        return Ok(());
+                                    }
+                                    let (lr, is_cell) = self.cur().declare_local_scalar_uninit(name, line);
                                     if !is_cell {
                                         self.compile_expr(rhs, Context::Scalar, lr)?;
                                         if ctx != Context::Void {
@@ -7648,6 +7758,26 @@ impl<'a> Compiler<'a> {
                         dst,
                         name: sym,
                         pkg: bytes_pkg,
+                        ctx,
+                    },
+                    line,
+                );
+                return Ok(());
+            }
+
+            // Imported overrides for core builtins (e.g. `use Time::HiRes qw(time sleep)`)
+            if filehandle.is_none()
+                && matches!(name.as_str(), "time" | "sleep")
+                && self.is_bareword_sub(name)
+            {
+                let cur_pkg = self.cur().package;
+                let sym = self.interner.intern(name);
+                self.compile_list_args(args, line)?;
+                self.cur().sub.emit(
+                    Op::CallNamed {
+                        dst,
+                        name: sym,
+                        pkg: cur_pkg,
                         ctx,
                     },
                     line,
@@ -9053,20 +9183,42 @@ fn expr_assigns_array(e: &Expr, target: &str) -> bool {
     }
 }
 
+fn push_decl_target_bound(e: &Expr, bound: &mut Vec<(VarSigil, String)>) {
+    match &e.kind {
+        ExprKind::Var { sigil, name } => bound.push((*sigil, name.clone())),
+        ExprKind::List(xs) => {
+            for x in xs {
+                push_decl_target_bound(x, bound);
+            }
+        }
+        ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
+            push_decl_target_bound(lhs, bound);
+            push_decl_target_bound(rhs, bound);
+        }
+        _ => {}
+    }
+}
+
 fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>) {
     match &s.kind {
         StmtKind::Empty => {}
-        StmtKind::Expr(e) => scan_expr_for_closures(e, false, captured),
+        StmtKind::Expr(e) => {
+            let mut bound = Vec::new();
+            scan_expr_for_closures(e, false, false, &mut bound, captured);
+        }
         StmtKind::BlockContinue { body, continue_block } => {
             for st in body { scan_stmt_for_closures(st, captured); }
             for st in continue_block { scan_stmt_for_closures(st, captured); }
         }
         StmtKind::Block(bs) | StmtKind::SubDef { body: bs, .. } | StmtKind::PhaseBlock { body: bs, .. } => {
-            let in_sub = matches!(s.kind, StmtKind::SubDef { .. });
-            for st in bs {
-                if in_sub {
-                    scan_stmt_refs(st, captured);
-                } else {
+            if matches!(s.kind, StmtKind::SubDef { .. }) {
+                let use_bound = !bs.iter().any(stmt_has_eval_str);
+                let mut bound = Vec::new();
+                for st in bs {
+                    scan_stmt_refs(st, use_bound, &mut bound, captured);
+                }
+            } else {
+                for st in bs {
                     scan_stmt_for_closures(st, captured);
                 }
             }
@@ -9074,12 +9226,13 @@ fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>
         StmtKind::Labeled { stmt, .. } => scan_stmt_for_closures(stmt, captured),
         StmtKind::If { cond, then_block, elsifs, else_block }
         | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
-            scan_expr_for_closures(cond, false, captured);
+            let mut bound = Vec::new();
+            scan_expr_for_closures(cond, false, false, &mut bound, captured);
             for st in then_block {
                 scan_stmt_for_closures(st, captured);
             }
             for (ec, eb) in elsifs {
-                scan_expr_for_closures(ec, false, captured);
+                scan_expr_for_closures(ec, false, false, &mut bound, captured);
                 for st in eb {
                     scan_stmt_for_closures(st, captured);
                 }
@@ -9091,7 +9244,8 @@ fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>
             }
         }
         StmtKind::While { cond, body, continue_block, .. } => {
-            scan_expr_for_closures(cond, false, captured);
+            let mut bound = Vec::new();
+            scan_expr_for_closures(cond, false, false, &mut bound, captured);
             for st in body {
                 scan_stmt_for_closures(st, captured);
             }
@@ -9102,14 +9256,16 @@ fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>
             }
         }
         StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
-            if let Some(e) = init { scan_expr_for_closures(e, false, captured); }
-            if let Some(e) = cond { scan_expr_for_closures(e, false, captured); }
-            if let Some(e) = step { scan_expr_for_closures(e, false, captured); }
+            let mut bound = Vec::new();
+            if let Some(e) = init { scan_expr_for_closures(e, false, false, &mut bound, captured); }
+            if let Some(e) = cond { scan_expr_for_closures(e, false, false, &mut bound, captured); }
+            if let Some(e) = step { scan_expr_for_closures(e, false, false, &mut bound, captured); }
             for st in body { scan_stmt_for_closures(st, captured); }
             if let Some(cb) = continue_block { for st in cb { scan_stmt_for_closures(st, captured); } }
         }
         StmtKind::Foreach { list, body, continue_block, .. } => {
-            scan_expr_for_closures(list, false, captured);
+            let mut bound = Vec::new();
+            scan_expr_for_closures(list, false, false, &mut bound, captured);
             for st in body { scan_stmt_for_closures(st, captured); }
             if let Some(cb) = continue_block { for st in cb { scan_stmt_for_closures(st, captured); } }
         }
@@ -9117,155 +9273,215 @@ fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>
             for st in bs { scan_stmt_for_closures(st, captured); }
         }
         StmtKind::Modifier { stmt, expr, .. } => {
+            let mut bound = Vec::new();
             scan_stmt_for_closures(stmt, captured);
-            scan_expr_for_closures(expr, false, captured);
+            scan_expr_for_closures(expr, false, false, &mut bound, captured);
         }
         _ => {}
     }
 }
-fn scan_stmt_refs(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>) {
+fn scan_stmt_refs(
+    s: &Stmt,
+    use_bound: bool,
+    bound: &mut Vec<(VarSigil, String)>,
+    captured: &mut FxHashSet<(VarSigil, String)>,
+) {
     match &s.kind {
-        StmtKind::Expr(e) => scan_expr_for_closures(e, true, captured),
+        StmtKind::Expr(e) => scan_expr_for_closures(e, true, use_bound, bound, captured),
         StmtKind::BlockContinue { body, continue_block } => {
-            for st in body { scan_stmt_refs(st, captured); }
-            for st in continue_block { scan_stmt_refs(st, captured); }
+            let mark = bound.len();
+            for st in body { scan_stmt_refs(st, use_bound, bound, captured); }
+            for st in continue_block { scan_stmt_refs(st, use_bound, bound, captured); }
+            bound.truncate(mark);
         }
         StmtKind::Block(bs) | StmtKind::SubDef { body: bs, .. } | StmtKind::PhaseBlock { body: bs, .. } => {
-            for st in bs { scan_stmt_refs(st, captured); }
+            let mark = bound.len();
+            let sub_bound = use_bound && !(matches!(s.kind, StmtKind::SubDef { .. }) && bs.iter().any(stmt_has_eval_str));
+            for st in bs { scan_stmt_refs(st, sub_bound, bound, captured); }
+            bound.truncate(mark);
         }
-        StmtKind::Labeled { stmt, .. } => scan_stmt_refs(stmt, captured),
+        StmtKind::Labeled { stmt, .. } => scan_stmt_refs(stmt, use_bound, bound, captured),
         StmtKind::If { cond, then_block, elsifs, else_block }
         | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
-            scan_expr_for_closures(cond, true, captured);
-            for st in then_block { scan_stmt_refs(st, captured); }
+            let mark = bound.len();
+            scan_expr_for_closures(cond, true, use_bound, bound, captured);
+            let m_then = bound.len();
+            for st in then_block { scan_stmt_refs(st, use_bound, bound, captured); }
+            bound.truncate(m_then);
             for (ec, eb) in elsifs {
-                scan_expr_for_closures(ec, true, captured);
-                for st in eb { scan_stmt_refs(st, captured); }
+                let m_el = bound.len();
+                scan_expr_for_closures(ec, true, use_bound, bound, captured);
+                for st in eb { scan_stmt_refs(st, use_bound, bound, captured); }
+                bound.truncate(m_el);
             }
-            if let Some(eb) = else_block { for st in eb { scan_stmt_refs(st, captured); } }
+            if let Some(eb) = else_block {
+                let m_else = bound.len();
+                for st in eb { scan_stmt_refs(st, use_bound, bound, captured); }
+                bound.truncate(m_else);
+            }
+            bound.truncate(mark);
         }
         StmtKind::While { cond, body, continue_block, .. } => {
-            scan_expr_for_closures(cond, true, captured);
-            for st in body { scan_stmt_refs(st, captured); }
-            if let Some(cb) = continue_block { for st in cb { scan_stmt_refs(st, captured); } }
+            let mark = bound.len();
+            scan_expr_for_closures(cond, true, use_bound, bound, captured);
+            for st in body { scan_stmt_refs(st, use_bound, bound, captured); }
+            if let Some(cb) = continue_block { for st in cb { scan_stmt_refs(st, use_bound, bound, captured); } }
+            bound.truncate(mark);
         }
         StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
-            if let Some(e) = init { scan_expr_for_closures(e, true, captured); }
-            if let Some(e) = cond { scan_expr_for_closures(e, true, captured); }
-            if let Some(e) = step { scan_expr_for_closures(e, true, captured); }
-            for st in body { scan_stmt_refs(st, captured); }
-            if let Some(cb) = continue_block { for st in cb { scan_stmt_refs(st, captured); } }
+            let mark = bound.len();
+            if let Some(e) = init { scan_expr_for_closures(e, true, use_bound, bound, captured); }
+            if let Some(e) = cond { scan_expr_for_closures(e, true, use_bound, bound, captured); }
+            if let Some(e) = step { scan_expr_for_closures(e, true, use_bound, bound, captured); }
+            for st in body { scan_stmt_refs(st, use_bound, bound, captured); }
+            if let Some(cb) = continue_block { for st in cb { scan_stmt_refs(st, use_bound, bound, captured); } }
+            bound.truncate(mark);
         }
-        StmtKind::Foreach { list, body, continue_block, .. } => {
-            scan_expr_for_closures(list, true, captured);
-            for st in body { scan_stmt_refs(st, captured); }
-            if let Some(cb) = continue_block { for st in cb { scan_stmt_refs(st, captured); } }
+        StmtKind::Foreach { var, list, body, continue_block, .. } => {
+            scan_expr_for_closures(list, true, use_bound, bound, captured);
+            let mark = bound.len();
+            if let Some(v) = var {
+                if let ExprKind::Decl { kind: DeclKind::My | DeclKind::State, target } = &v.kind {
+                    if use_bound {
+                        push_decl_target_bound(target, bound);
+                    }
+                } else {
+                    scan_expr_for_closures(v, true, use_bound, bound, captured);
+                }
+            }
+            for st in body { scan_stmt_refs(st, use_bound, bound, captured); }
+            if let Some(cb) = continue_block { for st in cb { scan_stmt_refs(st, use_bound, bound, captured); } }
+            bound.truncate(mark);
         }
         StmtKind::Modifier { stmt, expr, .. } => {
-            scan_stmt_refs(stmt, captured);
-            scan_expr_for_closures(expr, true, captured);
+            scan_expr_for_closures(expr, true, use_bound, bound, captured);
+            scan_stmt_refs(stmt, use_bound, bound, captured);
+        }
+        StmtKind::Package { block: Some(bs), .. } => {
+            let mark = bound.len();
+            for st in bs { scan_stmt_refs(st, use_bound, bound, captured); }
+            bound.truncate(mark);
         }
         _ => {}
     }
 }
-fn scan_expr_for_closures(e: &Expr, inside: bool, captured: &mut FxHashSet<(VarSigil, String)>) {
+fn scan_expr_for_closures(
+    e: &Expr,
+    inside: bool,
+    use_bound: bool,
+    bound: &mut Vec<(VarSigil, String)>,
+    captured: &mut FxHashSet<(VarSigil, String)>,
+) {
     match &e.kind {
         ExprKind::AnonSub { body, .. } => {
+            let sub_bound = if inside {
+                use_bound && !body.iter().any(stmt_has_eval_str)
+            } else {
+                !body.iter().any(stmt_has_eval_str)
+            };
+            let mark = bound.len();
             for st in body {
-                scan_stmt_refs(st, captured);
+                scan_stmt_refs(st, sub_bound, bound, captured);
             }
+            bound.truncate(mark);
         }
         ExprKind::Var { sigil, name } if inside => {
-            captured.insert((*sigil, name.clone()));
+            if !use_bound || !bound.iter().any(|(sg, nm)| sg == sigil && nm == name) {
+                captured.insert((*sigil, name.clone()));
+            }
         }
         // `\$x` or `\my $x` takes a reference to a scalar variable, so box `$x` in a cell too!
         ExprKind::Unary { op: UnOp::Ref, operand } => {
-            mark_scalar_cell_lvalue(operand, captured);
-            scan_expr_for_closures(operand, inside, captured);
+            if !inside {
+                mark_scalar_cell_lvalue(operand, captured);
+            }
+            scan_expr_for_closures(operand, inside, use_bound, bound, captured);
         }
         // `open my $fh, ...`, `opendir my $dh, ...`, `read $fh, my $buf, ...` mutate arg by cell!
         ExprKind::Call { callee, args, .. } => {
-            if let ExprKind::Bareword(bname) = &callee.kind {
-                if matches!(
-                    bname.as_str(),
-                    "open" | "opendir" | "tie" | "untie" | "tied" | "sysopen" | "socket" | "accept"
-                ) {
-                    if let Some(a0) = args.first() {
-                        mark_scalar_cell_lvalue(a0, captured);
-                    }
-                } else if matches!(bname.as_str(), "pipe" | "socketpair") {
-                    if let Some(a0) = args.first() {
-                        mark_scalar_cell_lvalue(a0, captured);
-                    }
-                    if let Some(a1) = args.get(1) {
-                        mark_scalar_cell_lvalue(a1, captured);
-                    }
-                } else if matches!(bname.as_str(), "read" | "sysread" | "recv") {
-                    if let Some(a1) = args.get(1) {
-                        mark_scalar_cell_lvalue(a1, captured);
-                    }
-                } else if bname == "select" && args.len() == 4 {
-                    for a in &args[0..3] {
-                        mark_scalar_cell_lvalue(a, captured);
-                    }
-                } else if (bname == "vec" && args.len() == 3) || (bname == "substr" && args.len() >= 4) {
-                    if let Some(a0) = args.first() {
-                        mark_scalar_cell_lvalue(a0, captured);
-                    }
-                } else if matches!(bname.as_str(), "chomp" | "chop") {
-                    for a in args {
-                        mark_scalar_cell_lvalue(a, captured);
-                    }
-                } else if matches!(
-                    bname.as_str(),
-                    "utf8::upgrade"
-                        | "utf8::downgrade"
-                        | "utf8::encode"
-                        | "utf8::decode"
-                        | "weaken"
-                        | "Scalar::Util::weaken"
-                        | "unweaken"
-                        | "Scalar::Util::unweaken"
-                ) {
-                    if let Some(a0) = args.first() {
-                        mark_scalar_cell_lvalue(a0, captured);
+            if !inside {
+                if let ExprKind::Bareword(bname) = &callee.kind {
+                    if matches!(
+                        bname.as_str(),
+                        "open" | "opendir" | "tie" | "untie" | "tied" | "sysopen" | "socket" | "accept"
+                    ) {
+                        if let Some(a0) = args.first() {
+                            mark_scalar_cell_lvalue(a0, captured);
+                        }
+                    } else if matches!(bname.as_str(), "pipe" | "socketpair") {
+                        if let Some(a0) = args.first() {
+                            mark_scalar_cell_lvalue(a0, captured);
+                        }
+                        if let Some(a1) = args.get(1) {
+                            mark_scalar_cell_lvalue(a1, captured);
+                        }
+                    } else if matches!(bname.as_str(), "read" | "sysread" | "recv") {
+                        if let Some(a1) = args.get(1) {
+                            mark_scalar_cell_lvalue(a1, captured);
+                        }
+                    } else if bname == "select" && args.len() == 4 {
+                        for a in &args[0..3] {
+                            mark_scalar_cell_lvalue(a, captured);
+                        }
+                    } else if (bname == "vec" && args.len() == 3) || (bname == "substr" && args.len() >= 4) {
+                        if let Some(a0) = args.first() {
+                            mark_scalar_cell_lvalue(a0, captured);
+                        }
+                    } else if matches!(bname.as_str(), "chomp" | "chop") {
+                        for a in args {
+                            mark_scalar_cell_lvalue(a, captured);
+                        }
+                    } else if matches!(
+                        bname.as_str(),
+                        "utf8::upgrade"
+                            | "utf8::downgrade"
+                            | "utf8::encode"
+                            | "utf8::decode"
+                            | "weaken"
+                            | "Scalar::Util::weaken"
+                            | "unweaken"
+                            | "Scalar::Util::unweaken"
+                    ) {
+                        if let Some(a0) = args.first() {
+                            mark_scalar_cell_lvalue(a0, captured);
+                        }
                     }
                 }
             }
-            scan_expr_for_closures(callee, inside, captured);
-            for a in args { scan_expr_for_closures(a, inside, captured); }
+            scan_expr_for_closures(callee, inside, use_bound, bound, captured);
+            for a in args { scan_expr_for_closures(a, inside, use_bound, bound, captured); }
         }
         ExprKind::Subst { target, subst, .. } => {
             if let Some(t) = target {
-                scan_expr_for_closures(t, inside, captured);
+                scan_expr_for_closures(t, inside, use_bound, bound, captured);
             }
             if let Some(ps) = &subst.pattern_interp {
                 for p in ps {
                     if let InterpPart::Expr(ex) = p {
-                        scan_expr_for_closures(ex, inside, captured);
+                        scan_expr_for_closures(ex, inside, use_bound, bound, captured);
                     }
                 }
             }
             if let Some(ps) = &subst.replace_interp {
                 for p in ps {
                     if let InterpPart::Expr(ex) = p {
-                        scan_expr_for_closures(ex, inside, captured);
+                        scan_expr_for_closures(ex, inside, use_bound, bound, captured);
                     }
                 }
             }
             if let Some(eval_expr) = &subst.replace_eval {
                 // `s///e` replacement expression is compiled as a helper closure!
-                scan_expr_for_closures(eval_expr, true, captured);
+                scan_expr_for_closures(eval_expr, true, use_bound, bound, captured);
             }
         }
         ExprKind::Match { target, regex, .. } => {
             if let Some(t) = target {
-                scan_expr_for_closures(t, inside, captured);
+                scan_expr_for_closures(t, inside, use_bound, bound, captured);
             }
             if let Some(ps) = &regex.interp_parts {
                 for p in ps {
                     if let InterpPart::Expr(ex) = p {
-                        scan_expr_for_closures(ex, inside, captured);
+                        scan_expr_for_closures(ex, inside, use_bound, bound, captured);
                     }
                 }
             }
@@ -9274,48 +9490,62 @@ fn scan_expr_for_closures(e: &Expr, inside: bool, captured: &mut FxHashSet<(VarS
             if let Some(ps) = &regex.interp_parts {
                 for p in ps {
                     if let InterpPart::Expr(ex) = p {
-                        scan_expr_for_closures(ex, inside, captured);
+                        scan_expr_for_closures(ex, inside, use_bound, bound, captured);
                     }
                 }
             }
         }
         ExprKind::Translit { target: Some(t), .. } => {
-            scan_expr_for_closures(t, inside, captured);
+            scan_expr_for_closures(t, inside, use_bound, bound, captured);
+        }
+        ExprKind::Binary { op: BinOp::Assign, lhs, rhs } if inside && use_bound => {
+            if let ExprKind::Decl { kind: DeclKind::My | DeclKind::State, target } = &lhs.kind {
+                // In Perl, RHS of `my $x = expr` is evaluated in the OUTER lexical scope before `$x` is visible!
+                scan_expr_for_closures(rhs, inside, use_bound, bound, captured);
+                push_decl_target_bound(target, bound);
+            } else {
+                scan_expr_for_closures(lhs, inside, use_bound, bound, captured);
+                scan_expr_for_closures(rhs, inside, use_bound, bound, captured);
+            }
         }
         ExprKind::Binary { lhs, rhs, .. } => {
-            scan_expr_for_closures(lhs, inside, captured);
-            scan_expr_for_closures(rhs, inside, captured);
+            scan_expr_for_closures(lhs, inside, use_bound, bound, captured);
+            scan_expr_for_closures(rhs, inside, use_bound, bound, captured);
         }
         ExprKind::Unary { operand, .. } | ExprKind::Deref { operand, .. } => {
-            scan_expr_for_closures(operand, inside, captured);
+            scan_expr_for_closures(operand, inside, use_bound, bound, captured);
         }
         ExprKind::Ternary { cond, then_expr, else_expr } => {
-            scan_expr_for_closures(cond, inside, captured);
-            scan_expr_for_closures(then_expr, inside, captured);
-            scan_expr_for_closures(else_expr, inside, captured);
+            scan_expr_for_closures(cond, inside, use_bound, bound, captured);
+            scan_expr_for_closures(then_expr, inside, use_bound, bound, captured);
+            scan_expr_for_closures(else_expr, inside, use_bound, bound, captured);
         }
         ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
-            for x in xs { scan_expr_for_closures(x, inside, captured); }
+            for x in xs { scan_expr_for_closures(x, inside, use_bound, bound, captured); }
         }
         ExprKind::MethodCall { invocant, args, .. } => {
-            scan_expr_for_closures(invocant, inside, captured);
-            for a in args { scan_expr_for_closures(a, inside, captured); }
+            scan_expr_for_closures(invocant, inside, use_bound, bound, captured);
+            for a in args { scan_expr_for_closures(a, inside, use_bound, bound, captured); }
         }
         ExprKind::Index { target, index, .. } => {
-            scan_expr_for_closures(target, inside, captured);
-            scan_expr_for_closures(index, inside, captured);
+            scan_expr_for_closures(target, inside, use_bound, bound, captured);
+            scan_expr_for_closures(index, inside, use_bound, bound, captured);
         }
         ExprKind::Slice { target, indices, .. } => {
-            scan_expr_for_closures(target, inside, captured);
-            scan_expr_for_closures(indices, inside, captured);
+            scan_expr_for_closures(target, inside, use_bound, bound, captured);
+            scan_expr_for_closures(indices, inside, use_bound, bound, captured);
         }
         ExprKind::InterpStr(parts) => {
             for p in parts {
-                if let InterpPart::Expr(ex) = p { scan_expr_for_closures(ex, inside, captured); }
+                if let InterpPart::Expr(ex) = p { scan_expr_for_closures(ex, inside, use_bound, bound, captured); }
             }
         }
-        ExprKind::Decl { target, .. } => {
-            scan_expr_for_closures(target, inside, captured);
+        ExprKind::Decl { kind, target } => {
+            if inside && use_bound && matches!(kind, DeclKind::My | DeclKind::State) {
+                push_decl_target_bound(target, bound);
+            } else {
+                scan_expr_for_closures(target, inside, use_bound, bound, captured);
+            }
         }
         ExprKind::Return(Some(ex))
         | ExprKind::EvalStr(ex)
@@ -9326,29 +9556,35 @@ fn scan_expr_for_closures(e: &Expr, inside: bool, captured: &mut FxHashSet<(VarS
         | ExprKind::UndefTarget(ex)
         | ExprKind::RefLastIdx(ex)
         | ExprKind::Readline(Some(ex)) => {
-            scan_expr_for_closures(ex, inside, captured);
+            scan_expr_for_closures(ex, inside, use_bound, bound, captured);
         }
         ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => {
+            let mark = bound.len();
             for st in bs {
-                if inside { scan_stmt_refs(st, captured); } else { scan_stmt_for_closures(st, captured); }
+                if inside { scan_stmt_refs(st, use_bound, bound, captured); } else { scan_stmt_for_closures(st, captured); }
             }
+            bound.truncate(mark);
         }
         ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+            let mark = bound.len();
             match block_or_expr {
                 BlockOrExpr::Block(bs) => for st in bs {
-                    if inside { scan_stmt_refs(st, captured); } else { scan_stmt_for_closures(st, captured); }
+                    if inside { scan_stmt_refs(st, use_bound, bound, captured); } else { scan_stmt_for_closures(st, captured); }
                 },
-                BlockOrExpr::Expr(ex) => scan_expr_for_closures(ex, inside, captured),
+                BlockOrExpr::Expr(ex) => scan_expr_for_closures(ex, inside, use_bound, bound, captured),
             }
-            for x in list { scan_expr_for_closures(x, inside, captured); }
+            bound.truncate(mark);
+            for x in list { scan_expr_for_closures(x, inside, use_bound, bound, captured); }
         }
         ExprKind::Sort { cmp, list } => {
+            let mark = bound.len();
             if let Some(SortCmp::Block(bs)) = cmp {
                 for st in bs {
-                    if inside { scan_stmt_refs(st, captured); } else { scan_stmt_for_closures(st, captured); }
+                    if inside { scan_stmt_refs(st, use_bound, bound, captured); } else { scan_stmt_for_closures(st, captured); }
                 }
             }
-            for x in list { scan_expr_for_closures(x, inside, captured); }
+            bound.truncate(mark);
+            for x in list { scan_expr_for_closures(x, inside, use_bound, bound, captured); }
         }
         _ => {}
     }
@@ -9859,6 +10095,47 @@ fn is_pure_scalar_expr(e: &Expr) -> bool {
         | ExprKind::SpecialConst(_) => true,
         ExprKind::Bareword(w) => BuiltinId::from_name(w).is_none(),
         ExprKind::Var { sigil: VarSigil::Scalar, .. } => true,
+        ExprKind::Deref { sigil: VarSigil::Scalar, .. } => true,
+        ExprKind::Call { callee, filehandle: None, .. } => {
+            matches!(
+                &callee.kind,
+                ExprKind::Bareword(w)
+                    if matches!(
+                        w.as_str(),
+                        "scalar"
+                            | "length"
+                            | "int"
+                            | "sqrt"
+                            | "abs"
+                            | "cos"
+                            | "sin"
+                            | "exp"
+                            | "log"
+                            | "atan2"
+                            | "ord"
+                            | "chr"
+                            | "substr"
+                            | "index"
+                            | "rindex"
+                            | "defined"
+                            | "ref"
+                            | "exists"
+                            | "join"
+                            | "uc"
+                            | "lc"
+                            | "ucfirst"
+                            | "lcfirst"
+                            | "pack"
+                            | "sprintf"
+                            | "hex"
+                            | "oct"
+                            | "pop"
+                            | "shift"
+                            | "vec"
+                            | "rand"
+                    )
+            )
+        }
         ExprKind::Unary { operand, .. } => is_pure_scalar_expr(operand),
         ExprKind::Binary { op, lhs, rhs } => {
             !matches!(op, BinOp::Comma | BinOp::Range | BinOp::Range3)
@@ -10736,6 +11013,7 @@ fn ops_may_leave_heap_in_reg(ops: &[Op], reg: Reg) -> bool {
             | Op::ConcatBytes { dst, .. }
             | Op::ConcatConst { dst, .. }
             | Op::ConcatRange { dst, .. }
+            | Op::AppendConcatRange { dst, .. }
             | Op::Repeat { dst, .. }
             | Op::RepeatList { dst, .. }
             | Op::SliceAssign { dst, .. }

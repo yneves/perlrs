@@ -273,7 +273,7 @@ impl Value {
             return i != 0;
         }
         if let Some(f) = self.as_float() {
-            return f != 0.0 && !f.is_nan();
+            return f != 0.0;
         }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {

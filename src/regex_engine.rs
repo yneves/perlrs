@@ -88,16 +88,25 @@ pub struct AnchoredTokenSpec {
 }
 
 pub enum AnchoredTokenKind {
+    /// `\G\s*` — pure whitespace skip (used heavily by recursive-descent parsers like JSON/C/SQL)
+    SkipWs,
     /// `\G(?:\s*)#.*$` (multiline or singleline)
     CommentLine { multiline: bool },
     /// `\G(?:\s*)([a-zA-Z_]\w*)`
     Ident { capture: bool },
-    /// `\G(?:\s*)(\d+(?:\.\d+)?)`
-    NumberDec { capture: bool },
+    /// `\G(?:\s*)(-?\d+(?:\.\d+)?)`
+    NumberDec { capture: bool, signed: bool },
     /// `\G(?:\s*)("(?:\\.|[^"\\])*")`
     QuotedString { capture: bool },
-    /// `\G(?:\s*)<lit>`
-    Literal { lit: Box<[u8]>, capture: bool },
+    /// `\G(?:\s*)<lit>(?:\s*|\b)`
+    Literal {
+        lit: Box<[u8]>,
+        capture: bool,
+        trailing_ws: bool,
+        trailing_wb: bool,
+    },
+    /// `\G(?:([^"\\]+)|\\(["\\\/bfnrt]))`
+    JsonStrChunk,
     /// `\G(?:\s*)<class>+?`
     SingleClass {
         class: Box<[bool; 256]>,
@@ -442,13 +451,13 @@ fn build_ascii_class_meta(inner: &[u8]) -> Option<(Box<[bool; 256]>, Option<u8>,
                 }
             }
             b's' => {
-                for &b in b" \t\n\r\x0c" {
+                for &b in b" \t\n\r\x0b\x0c" {
                     cls[b as usize] = true;
                 }
             }
             b'S' => {
                 for b in 0..=255u8 {
-                    cls[b as usize] = !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c');
+                    cls[b as usize] = !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c');
                 }
             }
             _ => return None,
@@ -509,6 +518,10 @@ fn build_ascii_class_meta(inner: &[u8]) -> Option<(Box<[bool; 256]>, Option<u8>,
                 };
                 tokens.push(BracketTok::Char(true, ch));
                 i += 2;
+            } else if body[i] == b']' && i > 0 {
+                // An unescaped `]` after position 0 closes the bracket expression early,
+                // meaning `inner` contains multiple atoms (e.g. `[A-Z][a-z]`), not one class.
+                return None;
             } else {
                 tokens.push(BracketTok::Char(false, body[i]));
                 i += 1;
@@ -1341,7 +1354,13 @@ fn extract_anchored_token(
 
     let (skip_ws, rest) = if let Some(r) = after_g.strip_prefix(r"\s*") {
         if r.is_empty() {
-            return None;
+            return Some((
+                RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                    skip_ws: true,
+                    kind: AnchoredTokenKind::SkipWs,
+                }),
+                Vec::new(),
+            ));
         }
         (true, r)
     } else {
@@ -1385,7 +1404,10 @@ fn extract_anchored_token(
             return Some((
                 RegexBackend::AnchoredToken(AnchoredTokenSpec {
                     skip_ws,
-                    kind: AnchoredTokenKind::NumberDec { capture: true },
+                    kind: AnchoredTokenKind::NumberDec {
+                        capture: true,
+                        signed: false,
+                    },
                 }),
                 vec![None],
             ));
@@ -1394,7 +1416,34 @@ fn extract_anchored_token(
             return Some((
                 RegexBackend::AnchoredToken(AnchoredTokenSpec {
                     skip_ws,
-                    kind: AnchoredTokenKind::NumberDec { capture: false },
+                    kind: AnchoredTokenKind::NumberDec {
+                        capture: false,
+                        signed: false,
+                    },
+                }),
+                Vec::new(),
+            ));
+        }
+        r"(-?\d+(?:\.\d+)?)" => {
+            return Some((
+                RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                    skip_ws,
+                    kind: AnchoredTokenKind::NumberDec {
+                        capture: true,
+                        signed: true,
+                    },
+                }),
+                vec![None],
+            ));
+        }
+        r"-?\d+(?:\.\d+)?" => {
+            return Some((
+                RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                    skip_ws,
+                    kind: AnchoredTokenKind::NumberDec {
+                        capture: false,
+                        signed: true,
+                    },
                 }),
                 Vec::new(),
             ));
@@ -1417,10 +1466,57 @@ fn extract_anchored_token(
                 Vec::new(),
             ));
         }
+        r#"(?:([^"\\]+)|\\(["\\\/bfnrt]))"# => {
+            return Some((
+                RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                    skip_ws,
+                    kind: AnchoredTokenKind::JsonStrChunk,
+                }),
+                vec![None, None],
+            ));
+        }
         _ => {}
     }
 
-    // `\G(?:\s*)lit`
+    // `\G(?:\s*)lit(?:\s*|\b)`
+    if let Some(lit_part) = rest.strip_suffix(r"\s*") {
+        if !lit_part.is_empty() {
+            if let Some(lit) = unescape_literal_bytes(lit_part) {
+                return Some((
+                    RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                        skip_ws,
+                        kind: AnchoredTokenKind::Literal {
+                            lit,
+                            capture: false,
+                            trailing_ws: true,
+                            trailing_wb: false,
+                        },
+                    }),
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+    if let Some(lit_part) = rest.strip_suffix(r"\b") {
+        if !lit_part.is_empty() {
+            if let Some(lit) = unescape_literal_bytes(lit_part) {
+                if lit.last().map(|&b| b.is_ascii_alphanumeric() || b == b'_').unwrap_or(false) {
+                    return Some((
+                        RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                            skip_ws,
+                            kind: AnchoredTokenKind::Literal {
+                                lit,
+                                capture: false,
+                                trailing_ws: false,
+                                trailing_wb: true,
+                            },
+                        }),
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+    }
     if let Some(lit) = unescape_literal_bytes(rest) {
         return Some((
             RegexBackend::AnchoredToken(AnchoredTokenSpec {
@@ -1428,6 +1524,8 @@ fn extract_anchored_token(
                 kind: AnchoredTokenKind::Literal {
                     lit,
                     capture: false,
+                    trailing_ws: false,
+                    trailing_wb: false,
                 },
             }),
             Vec::new(),
@@ -1442,7 +1540,12 @@ fn extract_anchored_token(
                 return Some((
                     RegexBackend::AnchoredToken(AnchoredTokenSpec {
                         skip_ws,
-                        kind: AnchoredTokenKind::Literal { lit, capture: true },
+                        kind: AnchoredTokenKind::Literal {
+                            lit,
+                            capture: true,
+                            trailing_ws: false,
+                            trailing_wb: false,
+                        },
                     }),
                     vec![None],
                 ));
@@ -2390,9 +2493,16 @@ impl CompiledRegex {
         let (normalized, perl_capture_names, needs_fancy) = normalize_perl_regex(pattern, flags);
 
         // Tier 0.5/1.5: Pure-Rust compact bytecode VM for backtracking/lookaround/backref/atomic
-        // patterns and short `(?...)`/non-greedy patterns, avoiding `regex`/`fancy_regex` heap & table bloat.
+        // patterns, short `(?...)`/non-greedy patterns, and loop-free/alternation-free short
+        // patterns (e.g. `\r?\n$`), avoiding `regex`/`fancy_regex` heap & table bloat.
+        let is_short_loop_free = pattern.len() <= 32
+            && !pattern.contains('*')
+            && !pattern.contains('+')
+            && !pattern.contains('{')
+            && !pattern.contains('|');
         if pattern.len() <= 256
             && (needs_fancy
+                || is_short_loop_free
                 || pattern.contains("(?")
                 || pattern.contains("??")
                 || pattern.contains("}?"))
@@ -2845,7 +2955,7 @@ impl CompiledRegex {
                     while p < hay.len() {
                         let b = hay[p];
                         if b < 0x80 {
-                            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
                                 p += 1;
                             } else {
                                 break;
@@ -2928,15 +3038,25 @@ impl CompiledRegex {
                             named: Vec::new(),
                         })
                     }
-                    AnchoredTokenKind::NumberDec { capture } => {
-                        if pos >= hay.len() {
+                    AnchoredTokenKind::SkipWs => Some(MatchResult {
+                        full_span: (start_byte, pos),
+                        captures: Vec::new(),
+                        named: Vec::new(),
+                    }),
+                    AnchoredTokenKind::NumberDec { capture, signed } => {
+                        let num_start = pos;
+                        let mut p = pos;
+                        if *signed && p < hay.len() && hay[p] == b'-' {
+                            p += 1;
+                        }
+                        if p >= hay.len() {
                             return None;
                         }
-                        if hay[pos] < 0x80 {
-                            if !hay[pos].is_ascii_digit() {
+                        if hay[p] < 0x80 {
+                            if !hay[p].is_ascii_digit() {
                                 return None;
                             }
-                            let mut end = pos + 1;
+                            let mut end = p + 1;
                             while end < hay.len() && hay[end].is_ascii_digit() {
                                 end += 1;
                             }
@@ -2983,19 +3103,19 @@ impl CompiledRegex {
                             Some(MatchResult {
                                 full_span: (start_byte, end),
                                 captures: if *capture {
-                                    vec![Some((pos, end))]
+                                    vec![Some((num_start, end))]
                                 } else {
                                     Vec::new()
                                 },
                                 named: Vec::new(),
                             })
                         } else {
-                            let mut end = pos;
+                            let mut end = p;
                             let mut got = false;
-                            for (off, ch) in text[pos..].char_indices() {
+                            for (off, ch) in text[p..].char_indices() {
                                 if is_unicode_nd(ch) {
                                     got = true;
-                                    end = pos + off + ch.len_utf8();
+                                    end = p + off + ch.len_utf8();
                                 } else {
                                     break;
                                 }
@@ -3021,7 +3141,7 @@ impl CompiledRegex {
                             Some(MatchResult {
                                 full_span: (start_byte, end),
                                 captures: if *capture {
-                                    vec![Some((pos, end))]
+                                    vec![Some((num_start, end))]
                                 } else {
                                     Vec::new()
                                 },
@@ -3067,18 +3187,87 @@ impl CompiledRegex {
                         }
                         None
                     }
-                    AnchoredTokenKind::Literal { lit, capture } => {
+                    AnchoredTokenKind::Literal {
+                        lit,
+                        capture,
+                        trailing_ws,
+                        trailing_wb,
+                    } => {
                         if !hay[pos..].starts_with(lit) {
                             return None;
                         }
-                        let end = pos + lit.len();
+                        let mut end = pos + lit.len();
+                        if *trailing_wb && end < hay.len() {
+                            let nb = hay[end];
+                            if nb < 0x80 {
+                                if nb.is_ascii_alphanumeric() || nb == b'_' {
+                                    return None;
+                                }
+                            } else if let Some(ch) = text[end..].chars().next() {
+                                if is_perl_word_char(ch) {
+                                    return None;
+                                }
+                            }
+                        }
+                        if *trailing_ws {
+                            while end < hay.len() {
+                                let b = hay[end];
+                                if b < 0x80 {
+                                    if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
+                                        end += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else if let Some(ch) = text[end..].chars().next() {
+                                    if is_perl_space_char(ch) {
+                                        end += ch.len_utf8();
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
                         Some(MatchResult {
                             full_span: (start_byte, end),
                             captures: if *capture {
-                                vec![Some((pos, end))]
+                                vec![Some((pos, pos + lit.len()))]
                             } else {
                                 Vec::new()
                             },
+                            named: Vec::new(),
+                        })
+                    }
+                    AnchoredTokenKind::JsonStrChunk => {
+                        if pos >= hay.len() {
+                            return None;
+                        }
+                        let b = hay[pos];
+                        if b == b'"' {
+                            return None;
+                        }
+                        if b == b'\\' {
+                            if pos + 1 >= hay.len() {
+                                return None;
+                            }
+                            let esc = hay[pos + 1];
+                            if matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                                return Some(MatchResult {
+                                    full_span: (start_byte, pos + 2),
+                                    captures: vec![None, Some((pos + 1, pos + 2))],
+                                    named: Vec::new(),
+                                });
+                            }
+                            return None;
+                        }
+                        let end = match memchr::memchr2(b'"', b'\\', &hay[pos..]) {
+                            Some(off) => pos + off,
+                            None => hay.len(),
+                        };
+                        Some(MatchResult {
+                            full_span: (start_byte, end),
+                            captures: vec![Some((pos, end)), None],
                             named: Vec::new(),
                         })
                     }
@@ -3147,12 +3336,12 @@ impl CompiledRegex {
                         }
                         let b0 = hay[pos];
                         if b0 < 0x80 {
-                            if matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                            if matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
                                 let mut end = pos + 1;
                                 while end < hay.len() {
                                     let b = hay[end];
                                     if b < 0x80 {
-                                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
                                             end += 1;
                                         } else {
                                             break;
@@ -3198,7 +3387,7 @@ impl CompiledRegex {
                                 while end < hay.len() {
                                     let b = hay[end];
                                     if b < 0x80 {
-                                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
                                             end += 1;
                                         } else {
                                             break;
@@ -5318,32 +5507,46 @@ impl RegexCache {
     }
 }
 
-/// Expand a classic Perl transliteration spec (`a-z`, `\n`, `\-`, etc.) into a `Vec<char>`.
+/// Decode one escaped unit in a `tr///` spec (`\n`, `\xHH`, `\\`, etc.).
+fn decode_tr_escape_chars(chars: &[char], i: &mut usize) -> char {
+    *i += 1;
+    match chars[*i] {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'f' => '\x0c',
+        'b' => '\x08',
+        'a' => '\x07',
+        'e' => '\x1b',
+        'x' => {
+            if *i + 2 < chars.len() {
+                if let (Some(h1), Some(h2)) = (chars[*i + 1].to_digit(16), chars[*i + 2].to_digit(16)) {
+                    *i += 2;
+                    return char::from_u32((h1 << 4) | h2).unwrap_or('\0');
+                }
+            }
+            '\0'
+        }
+        other => other,
+    }
+}
+
+/// Expand a classic Perl transliteration spec (`a-z`, `\n`, `\x00-\x1f`, `\-`, etc.) into a `Vec<char>`.
 pub fn expand_tr_spec(spec: &str) -> Vec<char> {
     let mut out = Vec::new();
     let chars: Vec<char> = spec.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let c = if chars[i] == '\\' && i + 1 < chars.len() {
-            i += 1;
-            match chars[i] {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                'f' => '\x0c',
-                'b' => '\x08',
-                'a' => '\x07',
-                'e' => '\x1b',
-                other => other,
-            }
+            decode_tr_escape_chars(&chars, &mut i)
         } else {
             chars[i]
         };
 
         if i + 2 < chars.len() && chars[i + 1] == '-' {
             let end_c = if chars[i + 2] == '\\' && i + 3 < chars.len() {
-                i += 3;
-                chars[i]
+                i += 2;
+                decode_tr_escape_chars(&chars, &mut i)
             } else {
                 i += 2;
                 chars[i]
@@ -5365,8 +5568,175 @@ pub fn expand_tr_spec(spec: &str) -> Vec<char> {
     out
 }
 
-/// Execute classic Perl `tr/SEARCH/REPLACE/cds`. Returns `(new_string, count)`.
+#[inline]
+fn decode_tr_escape_ascii(bytes: &[u8], i: &mut usize) -> Option<u8> {
+    *i += 1;
+    let b = match bytes[*i] {
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        b'f' => 0x0c,
+        b'b' => 0x08,
+        b'a' => 0x07,
+        b'e' => 0x1b,
+        b'x' => {
+            if *i + 2 < bytes.len() {
+                let h1 = (bytes[*i + 1] as char).to_digit(16);
+                let h2 = (bytes[*i + 2] as char).to_digit(16);
+                if let (Some(d1), Some(d2)) = (h1, h2) {
+                    let v = ((d1 << 4) | d2) as u8;
+                    if v >= 128 {
+                        return None;
+                    }
+                    *i += 2;
+                    v
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        other => other,
+    };
+    Some(b)
+}
+
+#[inline]
+fn expand_tr_ascii_stack(spec: &str, out: &mut [u8; 256]) -> Option<usize> {
+    let bytes = spec.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut len = 0usize;
+    while i < n {
+        let c = if bytes[i] == b'\\' && i + 1 < n {
+            decode_tr_escape_ascii(bytes, &mut i)?
+        } else {
+            bytes[i]
+        };
+        if i + 2 < n && bytes[i + 1] == b'-' {
+            let end_c = if bytes[i + 2] == b'\\' && i + 3 < n {
+                i += 2;
+                decode_tr_escape_ascii(bytes, &mut i)?
+            } else {
+                i += 2;
+                bytes[i]
+            };
+            if c <= end_c {
+                for code in c..=end_c {
+                    if len >= 256 {
+                        return None;
+                    }
+                    out[len] = code;
+                    len += 1;
+                }
+            }
+        } else {
+            if len >= 256 {
+                return None;
+            }
+            out[len] = c;
+            len += 1;
+        }
+        i += 1;
+    }
+    Some(len)
+}
+
+/// Fast zero-allocation count-only `tr/SEARCH//` (no replacement, no `/d`, no `/s`).
+pub fn count_tr_only(input: &str, search: &str, flags: RegexFlags) -> usize {
+    if input.is_ascii() && search.is_ascii() {
+        let mut s_buf = [0u8; 256];
+        if let Some(s_len) = expand_tr_ascii_stack(search, &mut s_buf) {
+            let mut table = [false; 128];
+            for &c in &s_buf[..s_len] {
+                table[c as usize] = true;
+            }
+            let mut count = 0usize;
+            if flags.translit_comp {
+                for &b in input.as_bytes() {
+                    if !table[b as usize] {
+                        count += 1;
+                    }
+                }
+            } else {
+                for &b in input.as_bytes() {
+                    if table[b as usize] {
+                        count += 1;
+                    }
+                }
+            }
+            return count;
+        }
+    }
+    let (_, count) = apply_tr(input, search, "", flags);
+    count
+}
+
 pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
+    // Fast ASCII stack-table path: zero FxHashMap / Vec<char> allocation.
+    if input.is_ascii() && search.is_ascii() && replace.is_ascii() {
+        let mut s_buf = [0u8; 256];
+        let mut r_buf = [0u8; 256];
+        if let (Some(s_len), Some(r_len)) = (
+            expand_tr_ascii_stack(search, &mut s_buf),
+            expand_tr_ascii_stack(replace, &mut r_buf),
+        ) {
+            // 0xFF = not in search, 0xFE = delete (/d), 0..127 = mapped byte
+            let mut map = [0xFFu8; 128];
+            let last_r = if r_len > 0 { Some(r_buf[r_len - 1]) } else { None };
+            for idx in 0..s_len {
+                let sc = s_buf[idx] as usize;
+                if map[sc] == 0xFF {
+                    map[sc] = if idx < r_len {
+                        r_buf[idx]
+                    } else if flags.translit_del {
+                        0xFE
+                    } else {
+                        last_r.unwrap_or(s_buf[idx])
+                    };
+                }
+            }
+            let mut out = Vec::with_capacity(input.len());
+            let mut count = 0usize;
+            let mut last_emitted: u8 = 0xFF;
+            for &b in input.as_bytes() {
+                let m = map[b as usize];
+                if flags.translit_comp {
+                    if m == 0xFF {
+                        count += 1;
+                        if flags.translit_del {
+                            continue;
+                        }
+                        let rep = last_r.unwrap_or(b);
+                        if flags.translit_squash && last_emitted == rep {
+                            continue;
+                        }
+                        out.push(rep);
+                        last_emitted = rep;
+                    } else {
+                        out.push(b);
+                        last_emitted = b;
+                    }
+                } else if m != 0xFF {
+                    count += 1;
+                    if m == 0xFE {
+                        continue;
+                    }
+                    if flags.translit_squash && last_emitted == m {
+                        continue;
+                    }
+                    out.push(m);
+                    last_emitted = m;
+                } else {
+                    out.push(b);
+                    last_emitted = b;
+                }
+            }
+            return (unsafe { String::from_utf8_unchecked(out) }, count);
+        }
+    }
+
     let s_chars = expand_tr_spec(search);
     let r_chars = expand_tr_spec(replace);
     let mut map: FxHashMap<char, Option<char>> = FxHashMap::default();
@@ -6407,8 +6777,8 @@ impl MiniProg {
                             b'D' => !b0.is_ascii_digit(),
                             b'w' => b0.is_ascii_alphanumeric() || b0 == b'_',
                             b'W' => !(b0.is_ascii_alphanumeric() || b0 == b'_'),
-                            b's' => matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'),
-                            b'S' => !matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'),
+                            b's' => matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'),
+                            b'S' => !matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'),
                             _ => false,
                         };
                         if !ok {

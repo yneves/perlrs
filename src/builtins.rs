@@ -26,9 +26,21 @@ struct PendingSocket {
     opts: Vec<(i32, i32, i32)>,
 }
 
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+struct Latin1CacheSlot {
+    vm_addr: usize,
+    sid: u32,
+    gen: u32,
+    bytes: Vec<u8>,
+}
+
 thread_local! {
     static FORKED_PIPE_PIDS: RefCell<FxHashMap<u32, i32>> = RefCell::new(FxHashMap::default());
     static PENDING_SOCKETS: RefCell<FxHashMap<u32, PendingSocket>> = RefCell::new(FxHashMap::default());
+    static SYSREAD_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 16384]);
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    static LATIN1_SYSWRITE_CACHE: RefCell<([Option<Latin1CacheSlot>; 4], usize)> =
+        const { RefCell::new(([None, None, None, None], 0)) };
 }
 
 #[inline]
@@ -46,15 +58,74 @@ pub(crate) fn set_os_errno(vm: &mut Vm, errno: i32) {
 
 #[inline]
 pub(crate) fn raw_bytes_to_perl_str(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+    if bytes.is_ascii() {
+        // SAFETY: All bytes are valid 7-bit ASCII (hence valid UTF-8).
+        return unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
+    }
+    let mut out = String::with_capacity(bytes.len() + (bytes.len() >> 2));
+    for &b in bytes {
+        out.push(b as char);
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn latin1_utf8_into_raw(bytes: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(bytes.len());
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        let start = i;
+        // SWAR 8-byte ASCII run scanner: skips 8 ASCII bytes per cycle (~20x faster than scalar).
+        while i + 8 <= len {
+            let word = u64::from_ne_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            if (word & 0x8080_8080_8080_8080) != 0 {
+                break;
+            }
+            i += 8;
+        }
+        while i < len && bytes[i] < 0x80 {
+            i += 1;
+        }
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        if i + 1 < len {
+            // Caller verified no UTF-8 leading byte >= 0xC4, so non-ASCII sequences are
+            // 2-byte U+0080..U+00FF (0xC2/0xC3 followed by 0x80..0xBF).
+            let b0 = bytes[i];
+            let b1 = bytes[i + 1];
+            out.push(((b0 & 0x03) << 6) | (b1 & 0x3F));
+            i += 2;
+        } else if i < len {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
 }
 
 #[inline]
 pub(crate) fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
-    if !is_utf8 && s.chars().all(|c| (c as u32) <= 0xFF) {
-        s.chars().map(|c| c as u8).collect()
+    if is_utf8 || s.is_ascii() {
+        return s.as_bytes().to_vec();
+    }
+    let bytes = s.as_bytes();
+    if bytes.iter().any(|&b| b >= 0xC4) {
+        bytes.to_vec()
     } else {
-        s.as_bytes().to_vec()
+        let mut out = Vec::with_capacity(bytes.len());
+        latin1_utf8_into_raw(bytes, &mut out);
+        out
     }
 }
 
@@ -894,6 +965,18 @@ pub fn call_builtin(
             if !v.is_defined(&vm.heap) {
                 return Ok(Value::UNDEF);
             }
+            if let Some(sid) = v.as_heap() {
+                if let Some(is_asc) = vm.heap.str_is_ascii(sid) {
+                    if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
+                        let len = if is_asc {
+                            s.len() as i64
+                        } else {
+                            s.chars().count() as i64
+                        };
+                        return Ok(Value::from_i48_unchecked(len));
+                    }
+                }
+            }
             let s = v.to_perl_string(&vm.heap, &vm.interner);
             let len = if s.is_ascii() {
                 s.len() as i64
@@ -913,9 +996,12 @@ pub fn call_builtin(
                 None
             };
             if args.len() < 4 {
+                let arg0_ascii = args[0]
+                    .as_heap()
+                    .and_then(|sid| vm.heap.str_is_ascii(sid));
                 let owned_slice = {
                     let s = args[0].to_perl_string(&vm.heap, &vm.interner);
-                    if s.is_ascii() {
+                    if arg0_ascii.unwrap_or_else(|| s.is_ascii()) {
                         let total = s.len() as i64;
                         let start = if offset_arg < 0 {
                             (total + offset_arg).max(0) as usize
@@ -1115,10 +1201,13 @@ pub fn call_builtin(
             if args.len() < 2 {
                 return Ok(Value::from_i48_unchecked(-1));
             }
+            let hay_ascii = args[0]
+                .as_heap()
+                .and_then(|sid| vm.heap.str_is_ascii(sid));
             let hay = args[0].to_perl_string(&vm.heap, &vm.interner);
             let needle = args[1].to_perl_string(&vm.heap, &vm.interner);
             let pos = args.get(2).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
-            if hay.is_ascii() {
+            if hay_ascii.unwrap_or_else(|| hay.is_ascii()) {
                 let byte_pos = pos.min(hay.len());
                 return match hay[byte_pos..].find(&*needle) {
                     Some(rel) => Ok(Value::from_i48_unchecked((byte_pos + rel) as i64)),
@@ -1263,12 +1352,28 @@ pub fn call_builtin(
                 }
                 Ok(Value::from_i48_unchecked(vm.list_buf.len() as i64))
             } else {
+                if args.len() == 1 {
+                    let s = args[0].to_perl_string(&vm.heap, &vm.interner);
+                    if s.is_ascii() {
+                        let mut bytes = s.as_bytes().to_vec();
+                        bytes.reverse();
+                        let rev = unsafe { String::from_utf8_unchecked(bytes) };
+                        return Ok(vm.heap.alloc_str(rev));
+                    }
+                    let rev: String = s.chars().rev().collect();
+                    return Ok(vm.heap.alloc_str(rev));
+                }
                 let mut joined = String::new();
                 for a in args {
                     joined.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
                 }
-                let rev: String = joined.chars().rev().collect();
-                Ok(vm.heap.alloc_str(rev))
+                if joined.is_ascii() {
+                    unsafe { joined.as_bytes_mut().reverse(); }
+                    Ok(vm.heap.alloc_str(joined))
+                } else {
+                    let rev: String = joined.chars().rev().collect();
+                    Ok(vm.heap.alloc_str(rev))
+                }
             }
         }
         BuiltinId::Join => {
@@ -1276,12 +1381,45 @@ pub fn call_builtin(
                 return Ok(vm.heap.alloc_str(String::new()));
             }
             let sep = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let mut out = String::new();
-            for (i, v) in args[1..].iter().enumerate() {
-                if i > 0 {
+            let elems = &args[1..];
+            if elems.is_empty() {
+                return Ok(vm.heap.alloc_str(String::new()));
+            }
+            let mut est = elems.len().saturating_sub(1).saturating_mul(sep.len());
+            for &v in elems {
+                if let Some((_, l)) = v.as_small_str() {
+                    est += l;
+                } else if v.is_inline_int() {
+                    est += 4;
+                } else if let Some(id) = v.as_heap() {
+                    if let Some(HeapObj::Str(s)) = vm.heap.get(id) {
+                        est += s.len();
+                    }
+                }
+            }
+            let mut out = String::with_capacity(est);
+            for (i, &v) in elems.iter().enumerate() {
+                if i > 0 && !sep.is_empty() {
                     out.push_str(&sep);
                 }
-                out.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+                if let Some((b, l)) = v.as_small_str() {
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(&b[..l]) });
+                } else if let Some(n) = v.as_inline_int() {
+                    if (0..10).contains(&n) {
+                        out.push((b'0' + n as u8) as char);
+                    } else {
+                        use std::fmt::Write;
+                        let _ = write!(&mut out, "{}", n);
+                    }
+                } else if let Some(id) = v.as_heap() {
+                    if let Some(HeapObj::Str(s)) = vm.heap.get(id) {
+                        out.push_str(s);
+                    } else {
+                        out.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+                    }
+                } else {
+                    out.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+                }
             }
             Ok(vm.heap.alloc_str(out))
         }
@@ -2350,6 +2488,32 @@ pub fn call_builtin(
                 None => Ok(Value::UNDEF),
             }
         }
+        BuiltinId::Flock => {
+            let Some(&fh) = args.first() else {
+                set_os_errno(vm, 9);
+                return Ok(Value::FALSE);
+            };
+            let Some(io_id) = resolve_io_id_ext(vm, fh) else {
+                set_os_errno(vm, 9);
+                return Ok(Value::FALSE);
+            };
+            let op = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let fd_opt = match vm.heap.get(io_id) {
+                Some(HeapObj::Io(io)) => io.fileno(),
+                _ => None,
+            };
+            let Some(fd) = fd_opt else {
+                set_os_errno(vm, 9);
+                return Ok(Value::FALSE);
+            };
+            match crate::platform::os_flock(fd, op) {
+                Ok(()) => Ok(Value::ONE),
+                Err(errno) => {
+                    set_os_errno(vm, errno);
+                    Ok(Value::FALSE)
+                }
+            }
+        }
         BuiltinId::Sysopen => builtin_sysopen(vm, &args),
         BuiltinId::Sysread => builtin_sysread(vm, &args),
         BuiltinId::Syswrite => builtin_syswrite(vm, &args),
@@ -2721,42 +2885,52 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
     };
-    let bytes = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-        match io.sysread(len) {
-            Ok(b) => b,
-            Err(e) => {
-                let errno = e.raw_os_error().unwrap_or_else(crate::platform::os_last_errno);
-                set_os_errno(vm, errno);
-                return Ok(Value::UNDEF);
+    SYSREAD_BUF.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.len() < len {
+            scratch.resize(len, 0);
+        }
+        let n = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+            match io.sysread_into_buf(&mut scratch[..len]) {
+                Ok(n) => n,
+                Err(e) => {
+                    let errno = e.raw_os_error().unwrap_or_else(crate::platform::os_last_errno);
+                    set_os_errno(vm, errno);
+                    return Ok(Value::UNDEF);
+                }
             }
-        }
-    } else {
-        return Ok(Value::UNDEF);
-    };
-    let n = bytes.len();
-    let s = if args.len() >= 4 {
-        let off = args[3].to_i64(&vm.heap);
-        let cur = read_scalar_arg(vm, args[1])
-            .to_perl_string(&vm.heap, &vm.interner)
-            .into_owned();
-        let mut cur_bytes = perl_str_to_raw_bytes(&cur, false);
-        let start = if off < 0 {
-            (cur_bytes.len() as i64 + off).max(0) as usize
         } else {
-            off as usize
+            return Ok(Value::UNDEF);
         };
-        if start > cur_bytes.len() {
-            cur_bytes.resize(start, 0);
-        }
-        cur_bytes.truncate(start);
-        cur_bytes.extend_from_slice(&bytes);
-        vm.heap.alloc_str(raw_bytes_to_perl_str(&cur_bytes))
-    } else {
-        vm.heap.alloc_str(raw_bytes_to_perl_str(&bytes))
-    };
-    store_scalar_arg(vm, args[1], s);
-    vm.heap.release(s);
-    Ok(Value::from_i64(n as i64, &mut vm.heap))
+        let bytes = &scratch[..n];
+        let s = if args.len() >= 4 {
+            let off = args[3].to_i64(&vm.heap);
+            let cur = read_scalar_arg(vm, args[1])
+                .to_perl_string(&vm.heap, &vm.interner)
+                .into_owned();
+            let mut cur_bytes = perl_str_to_raw_bytes(&cur, false);
+            let start = if off < 0 {
+                (cur_bytes.len() as i64 + off).max(0) as usize
+            } else {
+                off as usize
+            };
+            if start > cur_bytes.len() {
+                cur_bytes.resize(start, 0);
+            }
+            cur_bytes.truncate(start);
+            cur_bytes.extend_from_slice(bytes);
+            vm.heap.alloc_str(raw_bytes_to_perl_str(&cur_bytes))
+        } else if bytes.is_ascii() {
+            // SAFETY: All `n` bytes are ASCII (valid UTF-8); allocate exact `n` bytes directly.
+            let st = unsafe { std::str::from_utf8_unchecked(bytes) };
+            vm.heap.alloc_str_val(st)
+        } else {
+            vm.heap.alloc_str(raw_bytes_to_perl_str(bytes))
+        };
+        store_scalar_arg(vm, args[1], s);
+        vm.heap.release(s);
+        Ok(Value::from_i64(n as i64, &mut vm.heap))
+    })
 }
 
 fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
@@ -2768,25 +2942,139 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         return Ok(Value::UNDEF);
     };
     let sv = read_scalar_arg(vm, args[1]);
+    let req_off = args.get(3).map(|ov| ov.to_i64(&vm.heap));
+    let req_len = args
+        .get(2)
+        .filter(|v| v.is_defined(&vm.heap))
+        .map(|lv| lv.to_i64(&vm.heap).max(0) as usize);
+
+    // Zero-copy, zero-allocation fast path for Unix FD-backed I/O (TcpStream, UnixStream, File, RawFd):
+    // check `is_ascii()` FIRST (skipping expensive TLS + char-by-char `is_utf8_flagged` scan!).
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        let fd_writable = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => match &io.inner {
+                crate::gc::IoInner::TcpStream(_)
+                | crate::gc::IoInner::UnixStream(_)
+                | crate::gc::IoInner::File(_)
+                | crate::gc::IoInner::RawFd { writable: true, .. } => io.fileno(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(fd) = fd_writable {
+            if let Some(sid) = sv.as_heap() {
+                if let Some(enc_state) = vm.heap.str_encoding_state(sid) {
+                    // State 1 (pure ASCII), State 2 (wide UTF-8), or explicit UTF-8 flag:
+                    // raw wire bytes ARE `s.as_bytes()` — zero copy, zero allocation!
+                    let direct = enc_state == 1
+                        || enc_state == 2
+                        || crate::stdlib::is_utf8_flagged(vm, sv);
+                    if direct {
+                        if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
+                            let raw = s.as_bytes();
+                            let offset = match req_off {
+                                Some(o) if o < 0 => (raw.len() as i64 + o).max(0) as usize,
+                                Some(o) => (o as usize).min(raw.len()),
+                                None => 0,
+                            };
+                            let avail = &raw[offset..];
+                            let slice = match req_len {
+                                Some(len) => &avail[..avail.len().min(len)],
+                                None => avail,
+                            };
+                            return match crate::platform::os_write_fd(fd, slice) {
+                                Ok(n) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
+                                Err(errno) => {
+                                    set_os_errno(vm, errno);
+                                    Ok(Value::UNDEF)
+                                }
+                            };
+                        }
+                    } else if enc_state == 3 || enc_state == 4 {
+                        // State 3/4 (Latin-1 high bytes): 4-slot TLS cache keyed by (vm_addr, sid, gen).
+                        // Soundness: Heap::get_mut/slot_mut always reset ascii_state to 0 on any mutation,
+                        // and slot reuse increments `gen`, so state == 4 guarantees exact immutability.
+                        let vm_addr = vm as *const Vm as usize;
+                        let gen = vm.heap.slot_gen(sid);
+                        let mut mark_cached = false;
+                        let res = if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
+                            let src_bytes = s.as_bytes();
+                            LATIN1_SYSWRITE_CACHE.with(|cell| {
+                                let mut guard = cell.borrow_mut();
+                                let (ref mut slots, ref mut next_idx) = *guard;
+                                let hit_idx = if enc_state == 4 {
+                                    slots.iter().position(|opt| {
+                                        matches!(opt, Some(c) if c.vm_addr == vm_addr && c.sid == sid.0 && c.gen == gen)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let idx = if let Some(hi) = hit_idx {
+                                    hi
+                                } else {
+                                    let slot_idx = *next_idx & 3;
+                                    *next_idx = next_idx.wrapping_add(1);
+                                    let mut vec = match slots[slot_idx].take() {
+                                        Some(old) => old.bytes,
+                                        None => Vec::new(),
+                                    };
+                                    latin1_utf8_into_raw(src_bytes, &mut vec);
+                                    slots[slot_idx] = Some(Latin1CacheSlot {
+                                        vm_addr,
+                                        sid: sid.0,
+                                        gen,
+                                        bytes: vec,
+                                    });
+                                    mark_cached = true;
+                                    slot_idx
+                                };
+                                let raw = slots[idx].as_ref().unwrap().bytes.as_slice();
+                                let offset = match req_off {
+                                    Some(o) if o < 0 => (raw.len() as i64 + o).max(0) as usize,
+                                    Some(o) => (o as usize).min(raw.len()),
+                                    None => 0,
+                                };
+                                let avail = &raw[offset..];
+                                let slice = match req_len {
+                                    Some(len) => &avail[..avail.len().min(len)],
+                                    None => avail,
+                                };
+                                Some(crate::platform::os_write_fd(fd, slice))
+                            })
+                        } else {
+                            None
+                        };
+                        if mark_cached {
+                            vm.heap.mark_str_latin1_cached(sid);
+                        }
+                        if let Some(wr) = res {
+                            return match wr {
+                                Ok(n) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
+                                Err(errno) => {
+                                    set_os_errno(vm, errno);
+                                    Ok(Value::UNDEF)
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let is_u = crate::stdlib::is_utf8_flagged(vm, sv);
     let s = sv.to_perl_string(&vm.heap, &vm.interner).into_owned();
     let raw = perl_str_to_raw_bytes(&s, is_u);
-    let offset = if let Some(ov) = args.get(3) {
-        let o = ov.to_i64(&vm.heap);
-        if o < 0 {
-            (raw.len() as i64 + o).max(0) as usize
-        } else {
-            (o as usize).min(raw.len())
-        }
-    } else {
-        0
+    let offset = match req_off {
+        Some(o) if o < 0 => (raw.len() as i64 + o).max(0) as usize,
+        Some(o) => (o as usize).min(raw.len()),
+        None => 0,
     };
     let avail = &raw[offset..];
-    let slice = if let Some(lv) = args.get(2).filter(|v| v.is_defined(&vm.heap)) {
-        let len = lv.to_i64(&vm.heap).max(0) as usize;
-        &avail[..avail.len().min(len)]
-    } else {
-        avail
+    let slice = match req_len {
+        Some(len) => &avail[..avail.len().min(len)],
+        None => avail,
     };
     if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
         match io.syswrite(slice) {
@@ -2834,35 +3122,101 @@ fn builtin_sysseek(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 }
 
+enum SelectBuf {
+    Stack([u8; 128], usize),
+    Heap(Vec<u8>),
+}
+
+impl SelectBuf {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            SelectBuf::Stack(arr, len) => &arr[..*len],
+            SelectBuf::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            SelectBuf::Stack(arr, len) => &mut arr[..*len],
+            SelectBuf::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+#[inline]
+fn extract_select_buf(vm: &Vm, arg: Value) -> SelectBuf {
+    let v = read_scalar_arg(vm, arg);
+    if let Some((b, l)) = v.as_small_str() {
+        let mut arr = [0u8; 128];
+        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        if s.is_ascii() {
+            arr[..l].copy_from_slice(&b[..l]);
+            return SelectBuf::Stack(arr, l);
+        }
+        if s.chars().all(|c| (c as u32) <= 0xFF) {
+            let mut n = 0usize;
+            for c in s.chars() {
+                if n < arr.len() {
+                    arr[n] = c as u8;
+                    n += 1;
+                }
+            }
+            return SelectBuf::Stack(arr, n);
+        }
+        arr[..l].copy_from_slice(&b[..l]);
+        return SelectBuf::Stack(arr, l);
+    }
+    if let Some(sid) = v.as_heap() {
+        if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
+            if s.is_ascii() && s.len() <= 128 {
+                let mut arr = [0u8; 128];
+                arr[..s.len()].copy_from_slice(s.as_bytes());
+                return SelectBuf::Stack(arr, s.len());
+            }
+            if !s.is_ascii() && s.len() <= 256 && s.chars().all(|c| (c as u32) <= 0xFF) {
+                let mut arr = [0u8; 128];
+                let mut n = 0usize;
+                let mut fits = true;
+                for c in s.chars() {
+                    if n >= arr.len() {
+                        fits = false;
+                        break;
+                    }
+                    arr[n] = c as u8;
+                    n += 1;
+                }
+                if fits {
+                    return SelectBuf::Stack(arr, n);
+                }
+            }
+        }
+    }
+    let s = v.to_perl_string(&vm.heap, &vm.interner);
+    SelectBuf::Heap(perl_str_to_raw_bytes(&s, false))
+}
+
 fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
     let mut r_vec = if args.first().map(|v| v.is_defined(&vm.heap)).unwrap_or(false) {
-        let s = read_scalar_arg(vm, args[0])
-            .to_perl_string(&vm.heap, &vm.interner)
-            .into_owned();
-        Some(perl_str_to_raw_bytes(&s, false))
+        Some(extract_select_buf(vm, args[0]))
     } else {
         None
     };
     let mut w_vec = if args.get(1).map(|v| v.is_defined(&vm.heap)).unwrap_or(false) {
-        let s = read_scalar_arg(vm, args[1])
-            .to_perl_string(&vm.heap, &vm.interner)
-            .into_owned();
-        Some(perl_str_to_raw_bytes(&s, false))
+        Some(extract_select_buf(vm, args[1]))
     } else {
         None
     };
     let mut e_vec = if args.get(2).map(|v| v.is_defined(&vm.heap)).unwrap_or(false) {
-        let s = read_scalar_arg(vm, args[2])
-            .to_perl_string(&vm.heap, &vm.interner)
-            .into_owned();
-        Some(perl_str_to_raw_bytes(&s, false))
+        Some(extract_select_buf(vm, args[2]))
     } else {
         None
     };
-    let max_fd = |v: &Option<Vec<u8>>| -> i32 {
-        let Some(bytes) = v else { return 0; };
+    let max_fd = |v: &Option<SelectBuf>| -> i32 {
+        let Some(buf) = v else { return 0; };
         let mut nfds = 0i32;
-        for (idx, &b) in bytes.iter().enumerate() {
+        for (idx, &b) in buf.as_slice().iter().enumerate() {
             if b != 0 {
                 let highest = 7 - b.leading_zeros() as usize;
                 nfds = nfds.max((idx * 8 + highest + 1) as i32);
@@ -2882,24 +3236,48 @@ fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
 
     match crate::platform::os_select(
         nfds,
-        r_vec.as_deref_mut(),
-        w_vec.as_deref_mut(),
-        e_vec.as_deref_mut(),
+        r_vec.as_mut().map(|b| b.as_mut_slice()),
+        w_vec.as_mut().map(|b| b.as_mut_slice()),
+        e_vec.as_mut().map(|b| b.as_mut_slice()),
         timeout_us,
     ) {
         Ok(nready) => {
-            if let Some(bytes) = r_vec {
-                let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&bytes));
+            let encode_select_val = |heap: &mut crate::gc::Heap, bytes: &[u8]| -> Value {
+                if bytes.is_ascii() {
+                    return heap.alloc_str_val(unsafe { std::str::from_utf8_unchecked(bytes) });
+                }
+                if bytes.len() <= 3 {
+                    // Up to 3 Latin-1 bytes encode to at most 6 UTF-8 bytes -> fits in NaN-boxed SmallStr!
+                    let mut tmp = [0u8; 6];
+                    let mut n = 0usize;
+                    for &b in bytes {
+                        if b < 0x80 {
+                            tmp[n] = b;
+                            n += 1;
+                        } else {
+                            tmp[n] = 0xC0 | (b >> 6);
+                            tmp[n + 1] = 0x80 | (b & 0x3F);
+                            n += 2;
+                        }
+                    }
+                    if let Some(ss) = Value::from_small_str(unsafe { std::str::from_utf8_unchecked(&tmp[..n]) }) {
+                        return ss;
+                    }
+                }
+                heap.alloc_str(raw_bytes_to_perl_str(bytes))
+            };
+            if let Some(buf) = r_vec {
+                let nv = encode_select_val(&mut vm.heap, buf.as_slice());
                 store_scalar_arg(vm, args[0], nv);
                 vm.heap.release(nv);
             }
-            if let Some(bytes) = w_vec {
-                let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&bytes));
+            if let Some(buf) = w_vec {
+                let nv = encode_select_val(&mut vm.heap, buf.as_slice());
                 store_scalar_arg(vm, args[1], nv);
                 vm.heap.release(nv);
             }
-            if let Some(bytes) = e_vec {
-                let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&bytes));
+            if let Some(buf) = e_vec {
+                let nv = encode_select_val(&mut vm.heap, buf.as_slice());
                 store_scalar_arg(vm, args[2], nv);
                 vm.heap.release(nv);
             }
@@ -3572,20 +3950,52 @@ fn builtin_socketpair(vm: &mut Vm, _args: &[Value]) -> VmResult<Value> {
 }
 
 #[inline]
+fn perl_raw_byte_at(s: &str, byte_idx: usize) -> Option<u8> {
+    let raw = s.as_bytes();
+    if s.is_ascii() || raw.iter().any(|&b| b >= 0xC4) {
+        return raw.get(byte_idx).copied();
+    }
+    // Latin-1 string (every codepoint is <= 0xFF: 1-byte ASCII or 2-byte 0xC2/0xC3):
+    // walk directly with zero heap allocations.
+    let mut i = 0usize;
+    let mut cur = 0usize;
+    let len = raw.len();
+    while i < len {
+        let b0 = raw[i];
+        let val = if b0 < 0x80 {
+            i += 1;
+            b0
+        } else if i + 1 < len {
+            let b1 = raw[i + 1];
+            i += 2;
+            ((b0 & 0x03) << 6) | (b1 & 0x3F)
+        } else {
+            i += 1;
+            b0
+        };
+        if cur == byte_idx {
+            return Some(val);
+        }
+        cur += 1;
+    }
+    None
+}
+
 pub fn perl_vec_get(s: &str, off: usize, bits: usize) -> u64 {
-    let bytes = perl_str_to_raw_bytes(s, false);
     match bits {
         1 | 2 | 4 => {
             let bit_pos = off.saturating_mul(bits);
             let byte_idx = bit_pos / 8;
             let shift = bit_pos % 8;
-            if byte_idx >= bytes.len() {
+            let Some(b) = perl_raw_byte_at(s, byte_idx) else {
                 return 0;
-            }
+            };
             let mask = (1u8 << bits) - 1;
-            ((bytes[byte_idx] >> shift) & mask) as u64
+            ((b >> shift) & mask) as u64
         }
-        8 | 16 | 32 | 64 => {
+        8 => perl_raw_byte_at(s, off).unwrap_or(0) as u64,
+        16 | 32 | 64 => {
+            let bytes = perl_str_to_raw_bytes(s, false);
             let nbytes = bits / 8;
             let byte_idx = off.saturating_mul(nbytes);
             if byte_idx >= bytes.len() {

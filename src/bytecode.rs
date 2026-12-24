@@ -191,6 +191,7 @@ pub enum BuiltinId {
     Socketpair,
     Prototype,
     Getppid,
+    Flock,
 }
 
 impl BuiltinId {
@@ -308,12 +309,13 @@ impl BuiltinId {
             "socketpair" => Self::Socketpair,
             "prototype" => Self::Prototype,
             "getppid" => Self::Getppid,
+            "flock" => Self::Flock,
             _ => return None,
         })
     }
 
     pub fn from_u16(v: u16) -> Option<Self> {
-        if v <= Self::Getppid as u16 {
+        if v <= Self::Flock as u16 {
             Some(unsafe { std::mem::transmute(v) })
         } else {
             None
@@ -655,6 +657,9 @@ pub enum Op {
     HashGetConst { dst: Reg, target: Reg, key_idx: u16 },
     /// Fused multi-part string interpolation concatenating `regs[start..start+count]`.
     ConcatRange { dst: Reg, start: Reg, count: u16, is_bytes: bool },
+    /// Fused `$dst .= "<expr>..."`: appends `regs[start..start+count]` directly onto `regs[dst]`
+    /// without allocating a temporary string (emitted solely for `AssignOp::Concat`).
+    AppendConcatRange { dst: Reg, start: Reg, count: u16 },
     /// Update active lexical warning bitmask for the current frame.
     SetWarnings { mask: u32 },
 }
@@ -1846,10 +1851,11 @@ mod tests {
     fn builtin_id_roundtrip() {
         assert_eq!(BuiltinId::from_u16(0), Some(BuiltinId::Print));
         assert_eq!(
-            BuiltinId::from_u16(BuiltinId::Getppid as u16),
-            Some(BuiltinId::Getppid)
+            BuiltinId::from_u16(BuiltinId::Flock as u16),
+            Some(BuiltinId::Flock)
         );
-        assert_eq!(BuiltinId::from_u16(BuiltinId::Getppid as u16 + 1), None);
+        assert_eq!(BuiltinId::from_u16(BuiltinId::Flock as u16 + 1), None);
+        assert_eq!(BuiltinId::from_name("flock"), Some(BuiltinId::Flock));
         assert_eq!(BuiltinId::from_name("fork"), Some(BuiltinId::Fork));
         assert_eq!(BuiltinId::from_name("prototype"), Some(BuiltinId::Prototype));
         assert_eq!(BuiltinId::from_name("socketpair"), Some(BuiltinId::Socketpair));

@@ -37,6 +37,12 @@ pub struct ObjHeader {
     pub color: GcColor,
     pub buffered: bool,
     pub destroying: bool,
+    /// Cached encoding state for `HeapObj::Str`:
+    /// `0` = unknown, `1` = pure ASCII, `2` = UTF-8 wide (has char > 0xFF),
+    /// `3` = Latin-1 high (0x80..=0xFF only), `4` = Latin-1 high cached in TLS syswrite table.
+    /// Automatically reset to `0` by `Heap::get_mut`/`slot_mut` on any mutation.
+    /// Fits in the 1-byte trailing struct padding (zero memory overhead).
+    pub ascii_state: u8,
 }
 
 impl ObjHeader {
@@ -49,6 +55,7 @@ impl ObjHeader {
             color: GcColor::Black,
             buffered: false,
             destroying: false,
+            ascii_state: 0,
         }
     }
 
@@ -689,6 +696,30 @@ impl IoObj {
                 "filehandle not open for writing",
             )),
         }
+    }
+
+    pub fn sysread_into_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.raw_pos < self.raw_buf.len() {
+            let avail = &self.raw_buf[self.raw_pos..];
+            let take = avail.len().min(buf.len());
+            buf[..take].copy_from_slice(&avail[..take]);
+            self.raw_pos += take;
+            if self.raw_pos == self.raw_buf.len() {
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+            }
+            return Ok(take);
+        }
+        let n = Self::read_inner_once(&mut self.inner, buf)?;
+        if n == 0 {
+            self.eof = true;
+            self.is_eof_reached = true;
+        }
+        Ok(n)
     }
 
     pub fn sysread(&mut self, len: usize) -> std::io::Result<Vec<u8>> {
@@ -3007,6 +3038,36 @@ impl PerlHash {
         }
     }
 
+    #[inline]
+    pub fn for_each_str_entry(&self, mut f: impl FnMut(&str, Value)) {
+        match self {
+            PerlHash::Small { entries, len } => {
+                for i in 0..(*len as usize) {
+                    if let Some((b, l)) = entries[i].0.as_small_str() {
+                        f(unsafe { std::str::from_utf8_unchecked(&b[..l]) }, entries[i].1);
+                    }
+                }
+            }
+            PerlHash::SmallKeys(sm) => {
+                for (kv, v) in sm.iter() {
+                    if let Some((b, l)) = kv.as_small_str() {
+                        f(unsafe { std::str::from_utf8_unchecked(&b[..l]) }, v);
+                    }
+                }
+            }
+            PerlHash::MedKeys(mm) => {
+                for (mk, v) in mm.iter() {
+                    f(med_key_as_str(&mk), v);
+                }
+            }
+            PerlHash::Map(m) => {
+                for (k, v) in m.iter() {
+                    f(k, v);
+                }
+            }
+        }
+    }
+
     pub fn into_values_vec(self) -> Vec<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3238,6 +3299,7 @@ pub struct Heap {
     gc_white: Vec<GcId>,
     gc_ext: Vec<GcId>,
     cycle_threshold: usize,
+    dead_purple_hint: u32,
     pub has_any_destroy: bool,
     pub pending_destroys: Vec<PendingDestroy>,
     pub stats: GcStats,
@@ -3271,6 +3333,7 @@ impl Heap {
             gc_white: Vec::new(),
             gc_ext: Vec::new(),
             cycle_threshold: 8_192,
+            dead_purple_hint: 0,
             has_any_destroy: false,
             pending_destroys: Vec::new(),
             stats: GcStats::default(),
@@ -3635,9 +3698,12 @@ impl Heap {
 
     #[inline]
     pub fn get_mut(&mut self, id: GcId) -> Option<&mut HeapObj> {
-        self.slots
-            .get_mut(id.0 as usize)
-            .and_then(|s| s.as_mut().map(|slot| &mut slot.obj))
+        self.slots.get_mut(id.0 as usize).and_then(|s| {
+            s.as_mut().map(|slot| {
+                slot.header.ascii_state = 0;
+                &mut slot.obj
+            })
+        })
     }
 
     #[inline]
@@ -3647,7 +3713,59 @@ impl Heap {
 
     #[inline]
     pub fn slot_mut(&mut self, id: GcId) -> Option<&mut Slot> {
-        self.slots.get_mut(id.0 as usize).and_then(|s| s.as_mut())
+        self.slots.get_mut(id.0 as usize).and_then(|s| {
+            s.as_mut().map(|slot| {
+                slot.header.ascii_state = 0;
+                slot
+            })
+        })
+    }
+
+    /// O(1) cached encoding state for a `HeapObj::Str` slot:
+    /// `1` = pure ASCII (`s.as_bytes()` is exact raw bytes & `length == s.len()`),
+    /// `2` = UTF-8 wide (contains a char `> 0xFF`, so raw wire bytes are also `s.as_bytes()`),
+    /// `3` = Latin-1 high (contains `0x80..=0xFF` and no char `> 0xFF`).
+    #[inline]
+    pub fn str_encoding_state(&mut self, id: GcId) -> Option<u8> {
+        let slot = self.slots.get_mut(id.0 as usize)?.as_mut()?;
+        let st = slot.header.ascii_state;
+        if st != 0 {
+            return Some(st);
+        }
+        match &slot.obj {
+            HeapObj::Str(s) => {
+                let computed = if s.is_ascii() {
+                    1
+                } else {
+                    // Single byte-level scan: UTF-8 codepoints <= 0xFF only use leading bytes
+                    // < 0x80 (1-byte ASCII) or 0xC2..=0xC3 (2-byte U+0080..U+00FF).
+                    // Any leading byte >= 0xC4 means a codepoint > 0xFF (UTF-8 wide).
+                    let has_wide = s.as_bytes().iter().any(|&b| b >= 0xC4);
+                    if has_wide { 2 } else { 3 }
+                };
+                slot.header.ascii_state = computed;
+                Some(computed)
+            }
+            _ => None,
+        }
+    }
+
+    /// Mark a verified Latin-1 high-byte `HeapObj::Str` slot (`state == 3`) as cached in the TLS
+    /// raw-byte syswrite cache (`state = 4`). Any subsequent mutation via `get_mut`/`slot_mut`
+    /// resets `ascii_state` back to `0`, invalidating the cache soundly.
+    #[inline]
+    pub fn mark_str_latin1_cached(&mut self, id: GcId) {
+        if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+            if slot.header.ascii_state == 3 {
+                slot.header.ascii_state = 4;
+            }
+        }
+    }
+
+    /// O(1) cached ASCII check for a `HeapObj::Str` slot (computes & caches on first access).
+    #[inline]
+    pub fn str_is_ascii(&mut self, id: GcId) -> Option<bool> {
+        self.str_encoding_state(id).map(|st| st == 1)
     }
 
     #[inline]
@@ -3744,7 +3862,7 @@ impl Heap {
                     slot.header.color = GcColor::Purple;
                     if !slot.header.buffered {
                         slot.header.buffered = true;
-                        self.purple_roots.push(id);
+                        self.push_purple_root(id);
                     }
                 }
                 return;
@@ -3782,7 +3900,7 @@ impl Heap {
                     slot.header.color = GcColor::Purple;
                     if !slot.header.buffered {
                         slot.header.buffered = true;
-                        self.purple_roots.push(id);
+                        self.push_purple_root(id);
                     }
                 }
                 return true;
@@ -3844,6 +3962,9 @@ impl Heap {
             match action {
                 1 => {
                     if let Some(slot) = self.slots[cur.0 as usize].take() {
+                        if slot.header.buffered {
+                            self.dead_purple_hint = self.dead_purple_hint.saturating_add(1);
+                        }
                         match slot.obj {
                             HeapObj::Str(s) => {
                                 let cap = s.capacity();
@@ -3868,7 +3989,7 @@ impl Heap {
                                 }
                                 let cap = arr.capacity();
                                 if cap > 0
-                                    && ((cap <= 8 && self.free_vecs.len() < 10_000)
+                                    && ((cap <= 8 && self.free_vecs.len() < 256)
                                         || (cap <= 64 && self.free_vecs.len() < 16))
                                 {
                                     arr.clear();
@@ -3900,7 +4021,7 @@ impl Heap {
                     });
                 }
                 3 => {
-                    self.purple_roots.push(cur);
+                    self.push_purple_root(cur);
                 }
                 _ => {}
             }
@@ -3935,10 +4056,52 @@ impl Heap {
         }
     }
 
-    /// Automatically run cycle collection when purple roots exceed threshold.
+    #[inline]
+    fn push_purple_root(&mut self, id: GcId) {
+        if self.purple_roots.len() >= 256
+            && self.purple_roots.len() > (self.stats.live_objects as usize).saturating_mul(2)
+        {
+            self.prune_dead_purple_roots();
+        }
+        self.purple_roots.push(id);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prune_dead_purple_roots(&mut self) {
+        self.dead_purple_hint = 0;
+        let slots = &mut self.slots;
+        for &id in &self.purple_roots {
+            if let Some(Some(slot)) = slots.get_mut(id.0 as usize) {
+                slot.header.buffered = false;
+            }
+        }
+        self.purple_roots.retain(|&id| {
+            if let Some(Some(slot)) = slots.get_mut(id.0 as usize) {
+                if slot.header.color == GcColor::Purple && !slot.header.buffered {
+                    slot.header.buffered = true;
+                    return true;
+                }
+            }
+            false
+        });
+    }
+
+    /// Automatically run cycle collection when live purple roots exceed threshold.
     #[inline]
     pub fn maybe_collect_cycles(&mut self) -> usize {
         if self.purple_roots.len() >= self.cycle_threshold {
+            // Prune freed/blackened/duplicate roots only when a meaningful fraction (>= 25%)
+            // of buffered roots were freed or `purple_roots > live_objects`, so long-lived server
+            // heaps avoid spurious full cycle scans while genuine cyclic graphs never thrash.
+            if (self.dead_purple_hint as usize) >= (self.cycle_threshold >> 2)
+                || self.purple_roots.len() > (self.stats.live_objects as usize)
+            {
+                self.prune_dead_purple_roots();
+                if self.purple_roots.len() < self.cycle_threshold {
+                    return 0;
+                }
+            }
             let collected = self.collect_cycles();
             // Dynamically adapt threshold to avoid thrashing while staying L2-hot.
             if self.purple_roots.is_empty() && collected == 0 {
@@ -3958,13 +4121,14 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub fn collect_cycles(&mut self) -> usize {
+        self.dead_purple_hint = 0;
         if self.purple_roots.is_empty() {
             return 0;
         }
         self.stats.cycle_runs += 1;
 
         // Take current purple roots + reusable scratch buffers (zero per-run Vec alloc!)
-        let roots = std::mem::take(&mut self.purple_roots);
+        let mut roots = std::mem::take(&mut self.purple_roots);
         let mut live_roots = std::mem::take(&mut self.gc_live_roots);
         let mut deferred_purple = std::mem::take(&mut self.gc_deferred);
         let mut stack = std::mem::take(&mut self.gc_stack);
@@ -3983,7 +4147,7 @@ impl Heap {
 
         // Fast 1-pass path: pure Ref -> (Hash|Array) -> ... -> Ref rings of any length
         // where every ring node has rc == 1 and any extra heap child is an unblessed Str/BigInt leaf.
-        for id in roots {
+        for &id in &roots {
             let is_purple = match self.slots.get(id.0 as usize) {
                 Some(Some(s)) => s.header.color == GcColor::Purple,
                 _ => false,
@@ -4006,7 +4170,11 @@ impl Heap {
         }
 
         if deferred_purple.is_empty() {
-            self.gc_live_roots = live_roots;
+            roots.clear();
+        if self.purple_roots.is_empty() {
+            self.purple_roots = roots;
+        }
+        self.gc_live_roots = live_roots;
             self.gc_deferred = deferred_purple;
             self.gc_stack = stack;
             self.gc_kids = kids;
@@ -4044,7 +4212,11 @@ impl Heap {
         }
 
         if white_set.is_empty() {
-            self.gc_live_roots = live_roots;
+            roots.clear();
+        if self.purple_roots.is_empty() {
+            self.purple_roots = roots;
+        }
+        self.gc_live_roots = live_roots;
             self.gc_deferred = deferred_purple;
             self.gc_stack = stack;
             self.gc_kids = kids;
@@ -4160,6 +4332,10 @@ impl Heap {
             }
         }
 
+        roots.clear();
+        if self.purple_roots.is_empty() {
+            self.purple_roots = roots;
+        }
         self.gc_live_roots = live_roots;
         self.gc_deferred = deferred_purple;
         self.gc_stack = stack;

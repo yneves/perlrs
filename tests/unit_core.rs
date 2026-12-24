@@ -66,6 +66,7 @@ fn perl_truthiness_rules() {
     assert!(arr_ref.is_truthy(&heap));
     assert!(Value::ONE.is_truthy(&heap));
     assert!(Value::from_i48_unchecked(-1).is_truthy(&heap));
+    assert!(Value::from_f64(f64::NAN).is_truthy(&heap));
 
     for v in [empty, zero_s, dbl_zero, zero_dot, space, false_s, arr_ref] {
         heap.release(v);
@@ -252,12 +253,12 @@ fn jit_bounds_and_i16_min_add_imm() {
             Value::from_i48_unchecked(3),
         ];
         let mut heap = Heap::new();
-        assert!(jit.run(&mut regs, &[], &mut heap));
+        assert!(jit.run(&mut regs, &[], &mut heap, true));
         assert_eq!(regs[0].as_inline_int(), Some(3 * (i16::MIN as i64)));
 
         // Short regs slice must safely return false instead of reading out of bounds.
         let mut short_regs = [Value::from_i48_unchecked(0)];
-        assert!(!jit.run(&mut short_regs, &[], &mut heap));
+        assert!(!jit.run(&mut short_regs, &[], &mut heap, true));
     }
 
     // Short consts slice must safely return false instead of reading out of bounds.
@@ -272,7 +273,7 @@ fn jit_bounds_and_i16_min_add_imm() {
             Value::from_i48_unchecked(2),
         ];
         let mut heap = Heap::new();
-        assert!(!jit.run(&mut regs, &[Value::ONE], &mut heap));
+        assert!(!jit.run(&mut regs, &[Value::ONE], &mut heap, true));
     }
 }
 

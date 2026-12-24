@@ -10,7 +10,9 @@ use crate::bytecode::{warn_flags, CompiledSub, Context, GlobalSigil, LeafOp, Op,
 use crate::compiler::{BuiltinId, Compiler};
 use crate::gc::{GcId, GlobObj, Heap, HeapObj, IoInner, IoObj, PerlHash};
 use crate::intern::{Interner, SymId};
-use crate::jit::{try_compile_float_while_loop, try_compile_for_loop, CompiledLoop};
+use crate::jit::{
+    try_compile_float_for_loop, try_compile_float_while_loop, try_compile_for_loop, CompiledLoop,
+};
 use crate::lexer::apply_case_modes;
 use crate::parser::Parser;
 use crate::regex_engine::{apply_tr, CompiledRegex, RegexBackend, RegexCache, RegexFlags};
@@ -648,14 +650,146 @@ fn fmt_prefix_num_sstr(prefix: &[u8], n: usize) -> Option<Value> {
 
 #[cold]
 #[inline(never)]
+fn exec_mul_bigint_inplace(regs: &mut [Value], dst: Reg, p: i64, heap: &mut Heap) {
+    let old = regs[dst as usize];
+    if let Some(did) = old.as_heap() {
+        if heap.rc_of(did) == 1 {
+            if let Some(HeapObj::BigInt(ref mut bi)) = heap.get_mut(did) {
+                *bi = p as i128;
+                return;
+            }
+        }
+    }
+    let nv = Value::from_i128(p as i128, heap);
+    regs[dst as usize] = nv;
+    if old.is_heap() {
+        heap.release(old);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exec_add_imm_bigint_inplace(regs: &mut [Value], dst: Reg, va: Value, imm: i16, heap: &mut Heap) -> bool {
+    if let Some(aid) = va.as_heap() {
+        if let Some(HeapObj::BigInt(bi)) = heap.get(aid) {
+            if let Some(s) = bi.checked_add(imm as i128) {
+                if s >= i64::MIN as i128 && s <= u64::MAX as i128 {
+                    if s >= INT48_MIN as i128 && s <= INT48_MAX as i128 {
+                        let slot = &mut regs[dst as usize];
+                        let old = *slot;
+                        *slot = Value::from_i48_unchecked(s as i64);
+                        if old.is_heap() {
+                            heap.release(old);
+                        }
+                        return true;
+                    }
+                    let old = regs[dst as usize];
+                    if let Some(did) = old.as_heap() {
+                        if heap.rc_of(did) == 1 {
+                            if let Some(HeapObj::BigInt(ref mut dbi)) = heap.get_mut(did) {
+                                *dbi = s;
+                                return true;
+                            }
+                        }
+                    }
+                    let nv = Value::from_i128(s, heap);
+                    regs[dst as usize] = nv;
+                    if old.is_heap() {
+                        heap.release(old);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn exec_bitand_bigint(regs: &mut [Value], dst: Reg, va: Value, vb: Value, heap: &mut Heap) -> bool {
+    let ia = va.as_inline_int().or_else(|| match va.as_heap().and_then(|id| heap.get(id)) {
+        Some(HeapObj::BigInt(bi)) => Some(*bi as i64),
+        _ => None,
+    });
+    let ib = vb.as_inline_int().or_else(|| match vb.as_heap().and_then(|id| heap.get(id)) {
+        Some(HeapObj::BigInt(bi)) => Some(*bi as i64),
+        _ => None,
+    });
+    if let (Some(ia), Some(ib)) = (ia, ib) {
+        let r = ia & ib;
+        if (INT48_MIN..=INT48_MAX).contains(&r) {
+            let slot = &mut regs[dst as usize];
+            let old = *slot;
+            *slot = Value::from_i48_unchecked(r);
+            if old.is_heap() {
+                heap.release(old);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
 fn compile_and_cache_jit_loop<'a>(
     jit_loops: &'a mut FxHashMap<(usize, usize), Option<CompiledLoop>>,
     fid: usize,
     back_ip: usize,
     ops: &[Op],
     loop_target: usize,
+    const_vals: &[Value],
 ) -> Option<&'a CompiledLoop> {
-    let compiled = try_compile_for_loop(ops, loop_target, back_ip);
+    let can_jit = ops[loop_target..back_ip].iter().all(|o| match o {
+        Op::Add { .. }
+        | Op::Sub { .. }
+        | Op::Mul { .. }
+        | Op::Div { .. }
+        | Op::Neg { .. }
+        | Op::BitAnd { .. }
+        | Op::BitOr { .. }
+        | Op::BitXor { .. }
+        | Op::Shr { .. }
+        | Op::Shl { .. }
+        | Op::AddImm { .. }
+        | Op::Move { .. }
+        | Op::Inc { .. }
+        | Op::Dec { .. }
+        | Op::LoadConst { .. }
+        | Op::IndexGet { is_hash: false, .. }
+        | Op::IndexSet { is_hash: false, .. }
+        | Op::NumEq { .. }
+        | Op::NumNe { .. }
+        | Op::NumLt { .. }
+        | Op::NumLe { .. }
+        | Op::NumGt { .. }
+        | Op::NumGe { .. }
+        | Op::Jump { .. }
+        | Op::JumpUnlessNumCmp { .. }
+        | Op::JumpIfFalse { .. }
+        | Op::JumpIfTrue { .. }
+        | Op::ClearList
+        | Op::PushList { .. }
+        | Op::ClearReg { .. }
+        | Op::ClearRegs { .. }
+        | Op::ClearRegsKeepStr { .. }
+        | Op::DrainDestroys
+        | Op::Nop => true,
+        Op::CallBuiltin {
+            id,
+            fh_reg: u16::MAX,
+            ctx: Context::Scalar,
+            ..
+        } => *id == BuiltinId::Sqrt as u16,
+        _ => false,
+    });
+    let compiled = if can_jit {
+        try_compile_for_loop(ops, loop_target, back_ip)
+            .or_else(|| try_compile_float_for_loop(ops, loop_target, back_ip, const_vals))
+    } else {
+        None
+    };
     if compiled.is_none() && jit_loops.is_empty() {
         return None;
     }
@@ -762,6 +896,7 @@ pub struct Vm {
     pub regs: Vec<Value>,
     arg_stack: Vec<Value>,
     jit_loops: FxHashMap<(usize, usize), Option<CompiledLoop>>,
+    jit_rejected: Vec<Vec<u64>>,
     uses_match_vars: bool,
     env_loaded: bool,
     frames: Vec<CallFrame>,
@@ -863,6 +998,7 @@ impl Vm {
             regs: Vec::with_capacity(16),
             arg_stack: Vec::with_capacity(8),
             jit_loops: FxHashMap::default(),
+            jit_rejected: Vec::new(),
             uses_match_vars: false,
             env_loaded: false,
             frames: Vec::with_capacity(8),
@@ -1905,7 +2041,7 @@ impl Vm {
                     return self.exec_func(func_id, args, upvalues, Context::Scalar);
                 }
                 SubEntry::Native(f) => {
-                    let r = f(self, args.clone(), Context::Scalar);
+                    let r = self.invoke_native_sub(f, &args, Context::Scalar);
                     for a in args {
                         self.heap.release(a);
                     }
@@ -2278,6 +2414,23 @@ impl Vm {
             }
         }
         v
+    }
+
+    #[inline]
+    fn invoke_native_sub(&mut self, f: NativeFn, args: &[Value], ctx: Context) -> VmResult<Value> {
+        if crate::stdlib::native_wants_lvalue(f) {
+            return f(self, args.to_vec(), ctx);
+        }
+        let has_lv = args.iter().any(|v| {
+            v.as_heap()
+                .and_then(|id| self.heap.get(id))
+                .is_some_and(|o| matches!(o, HeapObj::LvalueElem { .. }))
+        });
+        if !has_lv {
+            return f(self, args.to_vec(), ctx);
+        }
+        let resolved: Vec<Value> = args.iter().map(|&v| self.deref_lvalue_elem(v)).collect();
+        f(self, resolved, ctx)
     }
 
     fn write_lvalue_elem(&mut self, lv_id: GcId, val: Value) -> bool {
@@ -2947,7 +3100,7 @@ impl Vm {
             let idx = (func_id & 0x7FFF_FFFF) as usize;
             self.list_written = false;
             let res = match self.native_entries.get(idx).cloned() {
-                Some(SubEntry::Native(f)) => f(self, args.clone(), ctx),
+                Some(SubEntry::Native(f)) => self.invoke_native_sub(f, &args, ctx),
                 Some(SubEntry::Constant(v)) => {
                     self.heap.retain(v);
                     Ok(v)
@@ -3685,7 +3838,10 @@ impl Vm {
             | Op::Deref { dst, .. }
             | Op::MakeRef { dst, .. }
             | Op::IndexGet { dst, .. }
+            | Op::IndexExists { dst, .. }
+            | Op::IndexDelete { dst, .. }
             | Op::HashGetConst { dst, .. }
+            | Op::HashInc { dst, .. }
             | Op::ArrayGetImm { dst, .. }
             | Op::CallBuiltin { dst, .. }
             | Op::CallNamed { dst, .. }
@@ -3696,8 +3852,65 @@ impl Vm {
             | Op::SetPos { dst, .. }
             | Op::MakeClosure { dst, .. }
             | Op::MakeQr { dst, .. }
-            | Op::MakeQrDyn { dst, .. } => dst == reg,
-            Op::ClearReg { reg: r } => r == reg,
+            | Op::MakeQrDyn { dst, .. }
+            | Op::Repeat { dst, .. }
+            | Op::RepeatList { dst, .. }
+            | Op::Concat { dst, .. }
+            | Op::ConcatBytes { dst, .. }
+            | Op::ConcatConst { dst, .. }
+            | Op::ConcatRange { dst, .. }
+            | Op::AppendConcatRange { dst, .. }
+            | Op::AppendStr { dst, .. }
+            | Op::Add { dst, .. }
+            | Op::AddImm { dst, .. }
+            | Op::Sub { dst, .. }
+            | Op::Mul { dst, .. }
+            | Op::Div { dst, .. }
+            | Op::Mod { dst, .. }
+            | Op::ModImm { dst, .. }
+            | Op::Pow { dst, .. }
+            | Op::Neg { dst, .. }
+            | Op::BitAnd { dst, .. }
+            | Op::BitOr { dst, .. }
+            | Op::BitXor { dst, .. }
+            | Op::BitNot { dst, .. }
+            | Op::Shl { dst, .. }
+            | Op::Shr { dst, .. }
+            | Op::Not { dst, .. }
+            | Op::IsDefined { dst, .. }
+            | Op::NumEq { dst, .. }
+            | Op::NumNe { dst, .. }
+            | Op::NumLt { dst, .. }
+            | Op::NumLe { dst, .. }
+            | Op::NumGt { dst, .. }
+            | Op::NumGe { dst, .. }
+            | Op::NumCmp { dst, .. }
+            | Op::StrEq { dst, .. }
+            | Op::StrNe { dst, .. }
+            | Op::StrLt { dst, .. }
+            | Op::StrLe { dst, .. }
+            | Op::StrGt { dst, .. }
+            | Op::StrGe { dst, .. }
+            | Op::StrCmp { dst, .. }
+            | Op::MatchRegex { dst, .. }
+            | Op::MatchRegexDyn { dst, .. }
+            | Op::SubstRegex { dst, .. }
+            | Op::SubstRegexDyn { dst, .. }
+            | Op::Translit { dst, .. }
+            | Op::NewArray { dst }
+            | Op::NewHash { dst }
+            | Op::NewArrayFromList { dst }
+            | Op::NewArrayRefFromList { dst }
+            | Op::NewHashRefFromList { dst }
+            | Op::ArrayLen { dst, .. }
+            | Op::ArrayLastIdx { dst, .. }
+            | Op::ListLen { dst }
+            | Op::ListBufGet { dst, .. }
+            | Op::SliceAssign { dst, .. }
+            | Op::Readline { dst, .. }
+            | Op::Qx { dst, .. }
+            | Op::DoFile { dst, .. } => dst == reg,
+            Op::ClearReg { reg: r } | Op::Inc { reg: r } | Op::Dec { reg: r } => r == reg,
             Op::ClearRegs { start, count } | Op::ClearRegsKeepStr { start, count } => {
                 reg >= start && reg < start + count
             }
@@ -4314,6 +4527,7 @@ impl Vm {
                 let mut regs = &mut regs_all[frames[fidx].base_reg..];
                 let heap = &mut self.heap;
                 let jit_loops = &mut self.jit_loops;
+                let jit_rejected = &mut self.jit_rejected;
                 let arg_stack = &mut self.arg_stack;
                 let arg_base = &mut arg_base_out;
                 let arg_len = &mut arg_len_out;
@@ -5406,6 +5620,9 @@ impl Vm {
                                         *slot = Value::from_i48_unchecked(p);
                                         if old.is_heap() { heap.release(old); }
                                         continue;
+                                    } else {
+                                        exec_mul_bigint_inplace(regs, dst, p, heap);
+                                        continue;
                                     }
                                 }
                             } else if (va.is_float() || vb.is_float()) && fast_as_f64(va).is_some() && fast_as_f64(vb).is_some() {
@@ -5487,6 +5704,8 @@ impl Vm {
                                 *slot = fast_num_to_val(fa + imm as f64);
                                 if old.is_heap() { heap.release(old); }
                                 continue;
+                            } else if va.is_heap() && exec_add_imm_bigint_inplace(regs, dst, va, imm, heap) {
+                                continue;
                             }
                             break Some(cur_op);
                         }
@@ -5561,6 +5780,8 @@ impl Vm {
                                     if old.is_heap() { heap.release(old); }
                                     continue;
                                 }
+                            } else if (va.is_heap() || vb.is_heap()) && exec_bitand_bigint(regs, dst, va, vb, heap) {
+                                continue;
                             }
                             break Some(cur_op);
                         }
@@ -5663,50 +5884,71 @@ impl Vm {
                                         if back_ip != last_non_jit_back_ip {
                                             let jit_ran = if !disable_jit {
                                                 let jit_fid = sub.id as usize;
-                                                let compiled_opt = match jit_loops.get(&(jit_fid, back_ip)) {
-                                                    Some(cached) => cached.as_ref(),
-                                                    None => {
-                                                        let can_jit = ops[loop_target as usize..back_ip].iter().all(|o| {
-                                                            matches!(
-                                                                o,
-                                                                Op::Add { .. }
-                                                                    | Op::Sub { .. }
-                                                                    | Op::Mul { .. }
-                                                                    | Op::BitAnd { .. }
-                                                                    | Op::BitOr { .. }
-                                                                    | Op::BitXor { .. }
-                                                                    | Op::Shr { .. }
-                                                                    | Op::Shl { .. }
-                                                                    | Op::AddImm { .. }
-                                                                    | Op::Move { .. }
-                                                                    | Op::Inc { .. }
-                                                                    | Op::Dec { .. }
-                                                                    | Op::LoadConst { .. }
-                                                                    | Op::Jump { .. }
-                                                                    | Op::JumpUnlessNumCmp { .. }
-                                                                    | Op::ClearReg { .. }
-                                                                    | Op::ClearRegsKeepStr { .. }
-                                                                    | Op::Nop
-                                                            )
-                                                        });
-                                                        if can_jit {
-                                                            compile_and_cache_jit_loop(
-                                                                jit_loops,
-                                                                jit_fid,
-                                                                back_ip,
-                                                                ops,
-                                                                loop_target as usize,
-                                                            )
-                                                        } else {
-                                                            last_non_jit_back_ip = back_ip;
-                                                            None
-                                                        }
-                                                    }
-                                                };
-                                                if let Some(jit) = compiled_opt {
-                                                    jit.run(regs, &sub.const_vals, heap)
-                                                } else {
+                                                let is_rej = jit_rejected
+                                                    .get(jit_fid)
+                                                    .and_then(|bits| bits.get(back_ip >> 6))
+                                                    .is_some_and(|w| (w & (1u64 << (back_ip & 63))) != 0);
+                                                if is_rej {
                                                     false
+                                                } else {
+                                                    let compiled_opt = match jit_loops.get(&(jit_fid, back_ip)) {
+                                                        Some(cached) => cached.as_ref(),
+                                                        None => {
+                                                            // Fast inline rejection of obvious non-JIT loops (OO/hash/call/regex)
+                                                            // avoids faulting cold `jit.rs` code pages into RSS on non-numeric scripts.
+                                                            let maybe_jit = ops[loop_target as usize..back_ip].iter().all(|o| {
+                                                                !matches!(
+                                                                    o,
+                                                                    Op::CallMethod { .. }
+                                                                        | Op::CallMethodDyn { .. }
+                                                                        | Op::CallNamed { .. }
+                                                                        | Op::CallValue { .. }
+                                                                        | Op::HashGetConst { .. }
+                                                                        | Op::HashSetConst { .. }
+                                                                        | Op::HashInc { .. }
+                                                                        | Op::IndexGet { is_hash: true, .. }
+                                                                        | Op::IndexSet { is_hash: true, .. }
+                                                                        | Op::MatchRegex { .. }
+                                                                        | Op::SubstRegex { .. }
+                                                                )
+                                                            });
+                                                            let c = if maybe_jit {
+                                                                compile_and_cache_jit_loop(
+                                                                    jit_loops,
+                                                                    jit_fid,
+                                                                    back_ip,
+                                                                    ops,
+                                                                    loop_target as usize,
+                                                                    &sub.const_vals,
+                                                                )
+                                                            } else {
+                                                                None
+                                                            };
+                                                            if c.is_none() {
+                                                                if jit_fid >= jit_rejected.len() {
+                                                                    jit_rejected.resize_with(jit_fid + 1, Vec::new);
+                                                                }
+                                                                let bits = &mut jit_rejected[jit_fid];
+                                                                let w = back_ip >> 6;
+                                                                if w >= bits.len() {
+                                                                    bits.resize(w + 1, 0);
+                                                                }
+                                                                bits[w] |= 1u64 << (back_ip & 63);
+                                                                last_non_jit_back_ip = back_ip;
+                                                            }
+                                                            c
+                                                        }
+                                                    };
+                                                    if let Some(jit) = compiled_opt {
+                                                        jit.run(
+                                                            regs,
+                                                            &sub.const_vals,
+                                                            heap,
+                                                            !has_tied_containers && !has_overloads,
+                                                        )
+                                                    } else {
+                                                        false
+                                                    }
                                                 }
                                             } else {
                                                 false
@@ -5730,7 +5972,9 @@ impl Vm {
                                                             if add_idx || const_add.is_some() {
                                                                 let k_add = const_add.unwrap_or(0);
                                                                 let mut cur = next;
-                                                                let mut overflow = false;
+                                                                let mut acc_overflow = false;
+                                                                let mut idx_overflow = false;
+                                                                let mut still_running = false;
                                                                 if step_i == 1 && inclusive && add_idx && cur >= 0 && il >= cur && il < INT48_MAX {
                                                                     let end = il;
                                                                     let mut acc_i = acc;
@@ -5748,13 +5992,13 @@ impl Vm {
                                                                             while c <= chunk_end {
                                                                                 let na = acc_i + c;
                                                                                 if !(INT48_MIN..=INT48_MAX).contains(&na) {
-                                                                                    overflow = true;
+                                                                                    acc_overflow = true;
                                                                                     break;
                                                                                 }
                                                                                 acc_i = na;
                                                                                 c += 1;
                                                                             }
-                                                                            if overflow {
+                                                                            if acc_overflow {
                                                                                 break;
                                                                             }
                                                                         }
@@ -5766,32 +6010,37 @@ impl Vm {
                                                                         let d = if add_idx { cur } else { k_add };
                                                                         let na = acc + d;
                                                                         if !(INT48_MIN..=INT48_MAX).contains(&na) {
-                                                                            overflow = true;
+                                                                            acc_overflow = true;
                                                                             break;
                                                                         }
                                                                         acc = na;
                                                                         let nc = cur + step_i;
+                                                                        let still = if step_i >= 0 {
+                                                                            if inclusive { nc <= il } else { nc < il }
+                                                                        } else if inclusive {
+                                                                            nc >= il
+                                                                        } else {
+                                                                            nc > il
+                                                                        };
                                                                         if !(INT48_MIN..=INT48_MAX).contains(&nc) {
                                                                             cur = nc;
-                                                                            overflow = true;
+                                                                            idx_overflow = true;
+                                                                            still_running = still;
                                                                             break;
                                                                         }
                                                                         cur = nc;
-                                                                        let still = if step_i >= 0 {
-                                                                            if inclusive { cur <= il } else { cur < il }
-                                                                        } else if inclusive {
-                                                                            cur >= il
-                                                                        } else {
-                                                                            cur > il
-                                                                        };
                                                                         if !still {
                                                                             break;
                                                                         }
                                                                     }
                                                                 }
                                                                 regs[ad as usize] = Value::from_i48_unchecked(acc);
-                                                                regs[idx as usize] = Value::from_i48_unchecked(cur);
-                                                                if overflow {
+                                                                regs[idx as usize] = if idx_overflow {
+                                                                    Value::from_i64(cur, heap)
+                                                                } else {
+                                                                    Value::from_i48_unchecked(cur)
+                                                                };
+                                                                if acc_overflow || still_running {
                                                                     ip = loop_target as usize;
                                                                 }
                                                                 continue;
@@ -5820,11 +6069,14 @@ impl Vm {
                                     break Some(Op::Nop);
                                 }
                                 let back_ip = ip - 1;
-                                if !disable_jit && back_ip != last_non_jit_back_ip && tgt < back_ip {
+                                if !disable_jit && tgt < back_ip {
                                     let jit_fid = sub.id as usize;
-                                    let compiled_opt = match jit_loops.get(&(jit_fid, back_ip)) {
-                                        Some(cached) => cached.as_ref(),
-                                        None => {
+                                    let is_rej = jit_rejected
+                                        .get(jit_fid)
+                                        .and_then(|bits| bits.get(back_ip >> 6))
+                                        .is_some_and(|w| (w & (1u64 << (back_ip & 63))) != 0);
+                                    if !is_rej {
+                                        let compiled_opt = if jit_loops.is_empty() {
                                             let c = compile_and_cache_float_jit_loop(
                                                 jit_loops,
                                                 jit_fid,
@@ -5834,14 +6086,48 @@ impl Vm {
                                                 &sub.const_vals,
                                             );
                                             if c.is_none() {
-                                                last_non_jit_back_ip = back_ip;
+                                                if jit_fid >= jit_rejected.len() {
+                                                    jit_rejected.resize_with(jit_fid + 1, Vec::new);
+                                                }
+                                                let bits = &mut jit_rejected[jit_fid];
+                                                let w = back_ip >> 6;
+                                                if w >= bits.len() {
+                                                    bits.resize(w + 1, 0);
+                                                }
+                                                bits[w] |= 1u64 << (back_ip & 63);
                                             }
                                             c
-                                        }
-                                    };
-                                    if let Some(jit) = compiled_opt {
-                                        if jit.run(regs, &sub.const_vals, heap) {
-                                            continue;
+                                        } else {
+                                            match jit_loops.get(&(jit_fid, back_ip)) {
+                                                Some(cached) => cached.as_ref(),
+                                                None => {
+                                                    let c = compile_and_cache_float_jit_loop(
+                                                        jit_loops,
+                                                        jit_fid,
+                                                        back_ip,
+                                                        ops,
+                                                        tgt,
+                                                        &sub.const_vals,
+                                                    );
+                                                    if c.is_none() {
+                                                        if jit_fid >= jit_rejected.len() {
+                                                            jit_rejected.resize_with(jit_fid + 1, Vec::new);
+                                                        }
+                                                        let bits = &mut jit_rejected[jit_fid];
+                                                        let w = back_ip >> 6;
+                                                        if w >= bits.len() {
+                                                            bits.resize(w + 1, 0);
+                                                        }
+                                                        bits[w] |= 1u64 << (back_ip & 63);
+                                                    }
+                                                    c
+                                                }
+                                            }
+                                        };
+                                        if let Some(jit) = compiled_opt {
+                                            if jit.run(regs, &sub.const_vals, heap, true) {
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -6834,6 +7120,25 @@ impl Vm {
                             }
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
+                            // Zero-copy in-place append: `$s .= $short` when `dst == a` and `rc == 1`!
+                            if dst == a {
+                                if let Some((bb, bl)) = vb.as_small_str() {
+                                    if let Some(aid) = va.as_heap() {
+                                        if heap.rc_of(aid) == 1 {
+                                            if let Some(HeapObj::Str(ref mut s)) = heap.get_mut(aid) {
+                                                *ascii_str_cache = None;
+                                                let old_cap = s.capacity();
+                                                s.push_str(unsafe { std::str::from_utf8_unchecked(&bb[..bl]) });
+                                                let new_cap = s.capacity();
+                                                if new_cap != old_cap {
+                                                    heap.update_str_bytes(old_cap, new_cap);
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             // Ultra-fast path: (0..=5-byte TAG_SSTR) . (non-negative inline int) -> packed <= 6-byte TAG_SSTR using D2!
                             if let Some(ib) = vb.as_inline_int() {
                                 if ib >= 0 {
@@ -6961,6 +7266,48 @@ impl Vm {
                             }
                             break Some(cur_op);
                         }
+                        Op::AppendConcatRange { dst, start, count } if !has_overloads => {
+                            let s = start as usize;
+                            let c = count as usize;
+                            let dst_v = regs[dst as usize];
+                            if (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on {
+                                if dst_v.is_undef() || regs[s..s + c].iter().any(|v| v.is_undef()) {
+                                    break Some(cur_op);
+                                }
+                            }
+                            if let Some(did) = dst_v.as_heap() {
+                                if heap.rc_of(did) == 1 {
+                                    let mut stack = [0u8; 1024];
+                                    let mut total = 0usize;
+                                    let mut ok = true;
+                                    for i in 0..c {
+                                        let v = regs[s + i];
+                                        if let Some(n) = write_val_fast(v, heap, &mut stack[total..]) {
+                                            total += n;
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if ok {
+                                        let out_str = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
+                                        let cap_change = if let Some(HeapObj::Str(ref mut ds)) = heap.get_mut(did) {
+                                            *ascii_str_cache = None;
+                                            let old_cap = ds.capacity();
+                                            ds.push_str(out_str);
+                                            Some((old_cap, ds.capacity()))
+                                        } else {
+                                            None
+                                        };
+                                        if let Some((old_cap, new_cap)) = cap_change {
+                                            heap.update_str_bytes(old_cap, new_cap);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            break Some(cur_op);
+                        }
                         Op::ConcatRange { dst, start, count, is_bytes: false } if !has_overloads => {
                             let s = start as usize;
                             let c = count as usize;
@@ -6969,7 +7316,7 @@ impl Vm {
                                     break Some(cur_op);
                                 }
                             }
-                            let mut stack = [0u8; 256];
+                            let mut stack = [0u8; 1024];
                             let mut total = 0usize;
                             let mut ok = true;
                             for i in 0..c {
@@ -6986,10 +7333,17 @@ impl Vm {
                                 if total > 6 && !(dst as usize >= s && (dst as usize) < s + c) {
                                     if let Some(did) = regs[dst as usize].as_heap() {
                                         if heap.rc_of(did) == 1 {
-                                            if let Some(HeapObj::Str(ref mut ds)) = heap.get_mut(did) {
+                                            let cap_change = if let Some(HeapObj::Str(ref mut ds)) = heap.get_mut(did) {
                                                 *ascii_str_cache = None;
+                                                let old_cap = ds.capacity();
                                                 ds.clear();
                                                 ds.push_str(out_str);
+                                                Some((old_cap, ds.capacity()))
+                                            } else {
+                                                None
+                                            };
+                                            if let Some((old_cap, new_cap)) = cap_change {
+                                                heap.update_str_bytes(old_cap, new_cap);
                                                 continue;
                                             }
                                         }
@@ -7033,6 +7387,312 @@ impl Vm {
                                     heap.release(old);
                                 }
                                 continue;
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Vec as u16
+                                && ctx != Context::List
+                                && list_buf.len() == 3
+                                && !has_overloads
+                                && !has_tied_scalars =>
+                        {
+                            let a0 = list_buf[0];
+                            let off_opt = list_buf[1].as_inline_int();
+                            let bits_opt = list_buf[2].as_inline_int();
+                            if let (Some(off_i), Some(bits_i)) = (off_opt, bits_opt) {
+                                if off_i >= 0 && matches!(bits_i, 1 | 2 | 4 | 8) {
+                                    let res_opt = if let Some((b, l)) = a0.as_small_str() {
+                                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                                        Some(crate::builtins::perl_vec_get(s, off_i as usize, bits_i as usize))
+                                    } else if let Some(sid) = a0.as_heap() {
+                                        match heap.get(sid) {
+                                            Some(HeapObj::Str(s)) => {
+                                                Some(crate::builtins::perl_vec_get(s, off_i as usize, bits_i as usize))
+                                            }
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(res) = res_opt {
+                                        list_buf.clear();
+                                        if a0.is_heap() { heap.release(a0); }
+                                        let slot = &mut regs[dst as usize];
+                                        let old = *slot;
+                                        *slot = Value::from_i48_unchecked(res as i64);
+                                        if old.is_heap() { heap.release(old); }
+                                        continue;
+                                    }
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Length as u16
+                                && ctx != Context::List
+                                && list_buf.len() == 1
+                                && !has_overloads
+                                && !has_tied_scalars =>
+                        {
+                            let a0 = list_buf[0];
+                            let len_opt = if let Some((b, l)) = a0.as_small_str() {
+                                let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                                if s.is_ascii() { Some(l) } else { Some(s.chars().count()) }
+                            } else if let Some(sid) = a0.as_heap() {
+                                if heap.str_is_ascii(sid) == Some(true) {
+                                    match heap.get(sid) {
+                                        Some(HeapObj::Str(s)) => Some(s.len()),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(len) = len_opt {
+                                list_buf.clear();
+                                if a0.is_heap() { heap.release(a0); }
+                                let slot = &mut regs[dst as usize];
+                                let old = *slot;
+                                *slot = Value::from_i48_unchecked(len as i64);
+                                if old.is_heap() { heap.release(old); }
+                                continue;
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Index as u16
+                                && ctx != Context::List
+                                && (list_buf.len() == 2 || list_buf.len() == 3)
+                                && !has_overloads
+                                && !has_tied_scalars =>
+                        {
+                            let a0 = list_buf[0];
+                            let a1 = list_buf[1];
+                            let pos_opt = if list_buf.len() == 3 {
+                                list_buf[2].as_inline_int()
+                            } else {
+                                Some(0)
+                            };
+                            if let Some(pos_i) = pos_opt {
+                                let pos = pos_i.max(0) as usize;
+                                let hay_ascii_ok = if let Some((b, l)) = a0.as_small_str() {
+                                    b[..l].is_ascii()
+                                } else if let Some(sid) = a0.as_heap() {
+                                    heap.str_is_ascii(sid) == Some(true)
+                                } else {
+                                    false
+                                };
+                                if hay_ascii_ok {
+                                    let found_opt: Option<i64> = (|| {
+                                        let hay_sb;
+                                        let hay: &str = if let Some((b, l)) = a0.as_small_str() {
+                                            hay_sb = b;
+                                            unsafe { std::str::from_utf8_unchecked(&hay_sb[..l]) }
+                                        } else if let Some(sid) = a0.as_heap() {
+                                            match heap.get(sid) {
+                                                Some(HeapObj::Str(s)) => s.as_str(),
+                                                _ => return None,
+                                            }
+                                        } else {
+                                            return None;
+                                        };
+                                        let ndl_sb;
+                                        let needle: &str = if let Some((b, l)) = a1.as_small_str() {
+                                            ndl_sb = b;
+                                            unsafe { std::str::from_utf8_unchecked(&ndl_sb[..l]) }
+                                        } else if let Some(sid) = a1.as_heap() {
+                                            match heap.get(sid) {
+                                                Some(HeapObj::Str(s)) => s.as_str(),
+                                                _ => return None,
+                                            }
+                                        } else {
+                                            return None;
+                                        };
+                                        let bp = pos.min(hay.len());
+                                        Some(match hay[bp..].find(needle) {
+                                            Some(rel) => (bp + rel) as i64,
+                                            None => -1,
+                                        })
+                                    })();
+                                    if let Some(res) = found_opt {
+                                        list_buf.clear();
+                                        if a0.is_heap() { heap.release(a0); }
+                                        if a1.is_heap() { heap.release(a1); }
+                                        let slot = &mut regs[dst as usize];
+                                        let old = *slot;
+                                        *slot = Value::from_i48_unchecked(res);
+                                        if old.is_heap() { heap.release(old); }
+                                        continue;
+                                    }
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Substr as u16
+                                && ctx != Context::List
+                                && (list_buf.len() == 2 || list_buf.len() == 3)
+                                && !has_overloads
+                                && !has_tied_scalars =>
+                        {
+                            let a0 = list_buf[0];
+                            let off_opt = list_buf[1].as_inline_int();
+                            let len_opt = if list_buf.len() == 3 {
+                                list_buf[2].as_inline_int()
+                            } else {
+                                Some(i64::MAX)
+                            };
+                            if let (Some(off_i), Some(len_i)) = (off_opt, len_opt) {
+                                if off_i >= 0 && len_i >= 0 {
+                                    let off = off_i as usize;
+                                    let req_len = len_i as usize;
+                                    let res_val_opt: Option<Value> = if let Some((b, l)) = a0.as_small_str() {
+                                        if b[..l].is_ascii() && off <= l {
+                                            let end = off.saturating_add(req_len).min(l);
+                                            let sub_s = unsafe { std::str::from_utf8_unchecked(&b[off..end]) };
+                                            Value::from_small_str(sub_s)
+                                        } else {
+                                            None
+                                        }
+                                    } else if let Some(sid) = a0.as_heap() {
+                                        if heap.str_is_ascii(sid) == Some(true) {
+                                            let slice_bounds = match heap.get(sid) {
+                                                Some(HeapObj::Str(s)) if off <= s.len() => {
+                                                    let end = off.saturating_add(req_len).min(s.len());
+                                                    let n = end - off;
+                                                    if n <= 6 {
+                                                        let sub_s = unsafe { std::str::from_utf8_unchecked(&s.as_bytes()[off..end]) };
+                                                        Some((Value::from_small_str(sub_s), 0, 0))
+                                                    } else {
+                                                        Some((None, off, end))
+                                                    }
+                                                }
+                                                _ => None,
+                                            };
+                                            match slice_bounds {
+                                                Some((Some(sv), _, _)) => Some(sv),
+                                                Some((None, start, end)) => {
+                                                    let owned = match heap.get(sid) {
+                                                        Some(HeapObj::Str(s)) => s[start..end].to_string(),
+                                                        _ => unreachable!(),
+                                                    };
+                                                    Some(heap.alloc_str(owned))
+                                                }
+                                                None => None,
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(nv) = res_val_opt {
+                                        list_buf.clear();
+                                        if a0.is_heap() { heap.release(a0); }
+                                        let slot = &mut regs[dst as usize];
+                                        let old = *slot;
+                                        *slot = nv;
+                                        if old.is_heap() { heap.release(old); }
+                                        continue;
+                                    }
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Lc as u16
+                                && ctx != Context::List
+                                && list_buf.len() == 1
+                                && !has_overloads
+                                && !has_tied_scalars =>
+                        {
+                            let a0 = list_buf[0];
+                            let ascii_opt = if let Some((b, l)) = a0.as_small_str() {
+                                if b[..l].is_ascii() { Some(l) } else { None }
+                            } else if let Some(sid) = a0.as_heap() {
+                                if heap.str_is_ascii(sid) == Some(true) {
+                                    match heap.get(sid) {
+                                        Some(HeapObj::Str(s)) => Some(s.len()),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(slen) = ascii_opt {
+                                if slen <= 256 {
+                                    let mut buf = [0u8; 256];
+                                    if let Some((b, l)) = a0.as_small_str() {
+                                        for i in 0..l {
+                                            buf[i] = b[i].to_ascii_lowercase();
+                                        }
+                                    } else if let Some(sid) = a0.as_heap() {
+                                        if let Some(HeapObj::Str(s)) = heap.get(sid) {
+                                            for (i, &ch) in s.as_bytes().iter().enumerate() {
+                                                buf[i] = ch.to_ascii_lowercase();
+                                            }
+                                        }
+                                    }
+                                    let out_s = unsafe { std::str::from_utf8_unchecked(&buf[..slen]) };
+                                    let nv = heap.alloc_str_val(out_s);
+                                    list_buf.clear();
+                                    if a0.is_heap() { heap.release(a0); }
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = nv;
+                                    if old.is_heap() { heap.release(old); }
+                                    continue;
+                                }
+                            }
+                            break Some(cur_op);
+                        }
+                        #[cfg(all(unix, not(target_arch = "wasm32")))]
+                        Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
+                            if id == BuiltinId::Syswrite as u16
+                                && ctx != Context::List
+                                && list_buf.len() == 2
+                                && !has_overloads
+                                && !has_tied_scalars =>
+                        {
+                            let fh_arg = list_buf[0];
+                            let sv = list_buf[1];
+                            let fd_opt = fh_arg
+                                .as_ref_target(heap)
+                                .or_else(|| fh_arg.as_heap())
+                                .and_then(|gid| match heap.get(gid)? {
+                                    HeapObj::Io(io) => match &io.inner {
+                                        crate::gc::IoInner::TcpStream(_)
+                                        | crate::gc::IoInner::UnixStream(_)
+                                        | crate::gc::IoInner::File(_)
+                                        | crate::gc::IoInner::RawFd { writable: true, .. } => io.fileno(),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                });
+                            if let (Some(fd), Some(sid)) = (fd_opt, sv.as_heap()) {
+                                if let Some(enc) = heap.str_encoding_state(sid) {
+                                    if enc == 1 || enc == 2 {
+                                        let write_res = match heap.get(sid) {
+                                            Some(HeapObj::Str(s)) => Some(crate::platform::os_write_fd(fd, s.as_bytes())),
+                                            _ => None,
+                                        };
+                                        if let Some(Ok(n)) = write_res {
+                                            list_buf.clear();
+                                            if fh_arg.is_heap() { heap.release(fh_arg); }
+                                            if sv.is_heap() { heap.release(sv); }
+                                            let slot = &mut regs[dst as usize];
+                                            let old = *slot;
+                                            *slot = Value::from_i48_unchecked(n as i64);
+                                            if old.is_heap() { heap.release(old); }
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                             break Some(cur_op);
                         }
@@ -9605,6 +10265,66 @@ impl Vm {
                         let nv = self.heap.alloc_str(out);
                         self.set_reg_owned(base, dst, nv);
                     }
+                    Op::AppendConcatRange { dst, start, count } => {
+                        let s = start as usize;
+                        let c = count as usize;
+                        let dst_v = self.regs[base + dst as usize];
+                        if dst_v.is_undef() || (0..c).any(|i| self.regs[base + s + i].is_undef()) {
+                            let fidx = self.frames.len() - 1;
+                            self.emit_uninit_concat_warning(fidx)?;
+                        }
+                        if !self.overloads.is_empty()
+                            && (self.is_overloaded(dst_v)
+                                || (0..c).any(|i| self.is_overloaded(self.regs[base + s + i])))
+                        {
+                            let mut acc = dst_v;
+                            self.heap.retain(acc);
+                            for i in 0..c {
+                                let rhs = self.regs[base + s + i];
+                                let next = if let Some(res) = self.try_concat_overload(acc, rhs) {
+                                    match res {
+                                        Ok(nv) => nv,
+                                        Err(e) => {
+                                            self.heap.release(acc);
+                                            return Err(e);
+                                        }
+                                    }
+                                } else {
+                                    let sa = acc.to_perl_string(&self.heap, &self.interner);
+                                    let sb = rhs.to_perl_string(&self.heap, &self.interner);
+                                    let mut tmp = String::with_capacity(sa.len() + sb.len());
+                                    tmp.push_str(&sa);
+                                    tmp.push_str(&sb);
+                                    self.heap.alloc_str(tmp)
+                                };
+                                self.heap.release(acc);
+                                acc = next;
+                            }
+                            self.set_reg_owned(base, dst, acc);
+                            return Ok(());
+                        }
+                        let mut suffix = String::new();
+                        for i in 0..c {
+                            let v = self.regs[base + s + i];
+                            suffix.push_str(&v.to_perl_string(&self.heap, &self.interner));
+                        }
+                        if let Some(did) = dst_v.as_heap() {
+                            if self.heap.rc_of(did) == 1 {
+                                if let Some(HeapObj::Str(ref mut ds)) = self.heap.get_mut(did) {
+                                    let old_cap = ds.capacity();
+                                    ds.push_str(&suffix);
+                                    let new_cap = ds.capacity();
+                                    self.heap.update_str_bytes(old_cap, new_cap);
+                                    self.ascii_str_cache = None;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        let mut out = dst_v.to_perl_string(&self.heap, &self.interner).into_owned();
+                        out.push_str(&suffix);
+                        let nv = self.heap.alloc_str(out);
+                        self.set_reg_owned(base, dst, nv);
+                    }
                     Op::ConcatRange { dst, start, count, is_bytes } => {
                         let s = start as usize;
                         let c = count as usize;
@@ -10459,6 +11179,7 @@ impl Vm {
                                 &mut self.last_match_pos,
                                 &mut self.pos_map,
                                 &mut self.bytes_capture_locs,
+                                None,
                             );
                             if let Some(info) = info_opt {
                                 self.apply_match_info(info);
@@ -12177,7 +12898,7 @@ impl Vm {
                             let mut args = std::mem::take(&mut self.list_buf);
                             self.heap.retain(inv);
                             args.insert(0, inv);
-                            let r = f(self, args.clone(), eff_ctx);
+                            let r = self.invoke_native_sub(f, &args, eff_ctx);
                             for a in args { self.heap.release(a); }
                             let v = r?;
                             if eff_ctx == Context::List && !self.list_written {
@@ -12304,7 +13025,7 @@ impl Vm {
                 let mut args = std::mem::take(&mut self.list_buf);
                 self.heap.retain(inv);
                 args.insert(0, inv);
-                let r = f(self, args.clone(), eff_ctx);
+                let r = self.invoke_native_sub(f, &args, eff_ctx);
                 for a in args { self.heap.release(a); }
                 let v = r?;
                 if eff_ctx == Context::List && !self.list_written {
@@ -12402,7 +13123,7 @@ impl Vm {
                 self.set_reg_owned(base, dst, res);
             }
             SubEntry::Native(f) => {
-                let r = f(self, args.clone(), eff_ctx);
+                let r = self.invoke_native_sub(f, &args, eff_ctx);
                 for a in args { self.heap.release(a); }
                 let v = r?;
                 if eff_ctx == Context::List && !self.list_written {
@@ -12541,7 +13262,7 @@ impl Vm {
                 };
                 let call_ctx = self.frames[fidx].call_ctx;
                 self.list_written = false;
-                let r = f(self, args.clone(), call_ctx);
+                let r = self.invoke_native_sub(f, &args, call_ctx);
                 for a in args {
                     self.heap.release(a);
                 }
@@ -12674,6 +13395,7 @@ impl Vm {
                 &mut self.last_match_pos,
                 &mut self.pos_map,
                 &mut self.bytes_capture_locs,
+                None,
             );
             if let Some(info) = info_opt {
                 self.apply_match_info(info);
@@ -13602,10 +14324,35 @@ impl Vm {
         non_destructive: bool,
     ) {
         let tv_in = self.regs[base + target as usize];
+        let f = RegexFlags::from_str(&self.subs[fid].const_strs[flags_str as usize]);
+        let replace_empty = self.subs[fid].const_strs[replace_str as usize].is_empty();
+        // Fast zero-allocation count-only path (`$s =~ tr/a-z//` or `$s =~ tr/0-9//c`):
+        // target string is unchanged, so avoid cloning or allocating a new HeapObj::Str.
+        if !non_destructive && replace_empty && !f.translit_del && !f.translit_squash {
+            let count = {
+                let text = tv_in.to_perl_string(&self.heap, &self.interner);
+                let s = &self.subs[fid].const_strs[search_str as usize];
+                crate::regex_engine::count_tr_only(&text, s, f)
+            };
+            if count > 0 && !self.pos_map.is_empty() {
+                let cur_ip = ip.saturating_sub(1);
+                let pkey = self.resolve_pos_key(fidx, cur_ip, target, tv_in);
+                self.pos_map.remove(&pkey);
+            }
+            if target_out != target {
+                self.set_reg(base, target_out, tv_in);
+            }
+            let rv = if negated {
+                if count == 0 { Value::ONE } else { self.heap.alloc_str_val("") }
+            } else {
+                Value::from_i48_unchecked(count as i64)
+            };
+            self.set_reg_owned(base, dst, rv);
+            return;
+        }
         let text = tv_in.to_perl_string(&self.heap, &self.interner).into_owned();
         let s = self.subs[fid].const_strs[search_str as usize].clone();
         let r = self.subs[fid].const_strs[replace_str as usize].clone();
-        let f = RegexFlags::from_str(&self.subs[fid].const_strs[flags_str as usize]);
         let (new_text, count) = apply_tr(&text, &s, &r, f);
         if !non_destructive && count > 0 && !self.pos_map.is_empty() {
             let cur_ip = ip.saturating_sub(1);
@@ -13617,8 +14364,11 @@ impl Vm {
         if non_destructive {
             self.set_reg(base, dst, tv);
         } else {
-            let hit = if negated { count == 0 } else { count > 0 };
-            let rv = if !hit { self.heap.alloc_str_val("") } else { Value::from_i48_unchecked(count as i64) };
+            let rv = if negated {
+                if count == 0 { Value::ONE } else { self.heap.alloc_str_val("") }
+            } else {
+                Value::from_i48_unchecked(count as i64)
+            };
             self.set_reg_owned(base, dst, rv);
         }
     }
@@ -15790,6 +16540,7 @@ fn exec_match_scalar_borrowed(
     last_match_pos: &mut usize,
     pos_map: &mut PosTable,
     bytes_capture_locs: &mut Option<(usize, regex::bytes::CaptureLocations)>,
+    known_ascii: Option<bool>,
 ) -> (bool, Option<MatchInfo>) {
     let start = if rx.flags.global {
         if let Some((k, sig)) = pos_info {
@@ -15809,7 +16560,155 @@ fn exec_match_scalar_borrowed(
     let mut handled = false;
 
     match &rx.backend {
-        crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => {
+        crate::regex_engine::RegexBackend::AnchoredToken(spec)
+            if matches!(
+                spec.kind,
+                crate::regex_engine::AnchoredTokenKind::SkipWs
+                    | crate::regex_engine::AnchoredTokenKind::Literal { capture: false, .. }
+                    | crate::regex_engine::AnchoredTokenKind::JsonStrChunk
+                    | crate::regex_engine::AnchoredTokenKind::NumberDec { .. }
+            ) =>
+        {
+            handled = true;
+            let hay = text.as_bytes();
+            let mut pos = start;
+            if spec.skip_ws {
+                while pos < hay.len() {
+                    let b = hay[pos];
+                    if b < 0x80 {
+                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        handled = false;
+                        break;
+                    }
+                }
+            }
+            if handled {
+                match &spec.kind {
+                    crate::regex_engine::AnchoredTokenKind::SkipWs => {
+                        last_captures.clear();
+                        matched_span = Some((start, pos));
+                    }
+                    crate::regex_engine::AnchoredTokenKind::Literal {
+                        lit,
+                        trailing_ws,
+                        trailing_wb,
+                        ..
+                    } => {
+                        if hay[pos..].starts_with(lit) {
+                            let mut end = pos + lit.len();
+                            let mut ok = true;
+                            if *trailing_wb && end < hay.len() {
+                                let nb = hay[end];
+                                if nb < 0x80 {
+                                    if nb.is_ascii_alphanumeric() || nb == b'_' {
+                                        ok = false;
+                                    }
+                                } else {
+                                    handled = false;
+                                    ok = false;
+                                }
+                            }
+                            if ok && *trailing_ws {
+                                while end < hay.len() {
+                                    let b = hay[end];
+                                    if b < 0x80 {
+                                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
+                                            end += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    } else {
+                                        handled = false;
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                last_captures.clear();
+                                matched_span = Some((start, end));
+                            }
+                        }
+                    }
+                    crate::regex_engine::AnchoredTokenKind::JsonStrChunk => {
+                        if pos < hay.len() {
+                            let b = hay[pos];
+                            if b == b'\\' {
+                                if pos + 1 < hay.len()
+                                    && matches!(hay[pos + 1], b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')
+                                {
+                                    last_captures.set_len(2);
+                                    set_capture_in_place(last_captures, 0, None);
+                                    set_capture_in_place(last_captures, 1, Some(&text[pos + 1..pos + 2]));
+                                    matched_span = Some((start, pos + 2));
+                                }
+                            } else if b != b'"' {
+                                let end = match memchr::memchr2(b'"', b'\\', &hay[pos..]) {
+                                    Some(off) => pos + off,
+                                    None => hay.len(),
+                                };
+                                last_captures.set_len(2);
+                                set_capture_in_place(last_captures, 0, Some(&text[pos..end]));
+                                set_capture_in_place(last_captures, 1, None);
+                                matched_span = Some((start, end));
+                            }
+                        }
+                    }
+                    crate::regex_engine::AnchoredTokenKind::NumberDec { capture, signed } => {
+                        let num_start = pos;
+                        let mut p = pos;
+                        if *signed && p < hay.len() && hay[p] == b'-' {
+                            p += 1;
+                        }
+                        if p < hay.len() {
+                            if hay[p] >= 0x80 {
+                                handled = false;
+                            } else if hay[p].is_ascii_digit() {
+                                let mut end = p + 1;
+                                while end < hay.len() && hay[end].is_ascii_digit() {
+                                    end += 1;
+                                }
+                                if end < hay.len() && hay[end] >= 0x80 {
+                                    handled = false;
+                                } else {
+                                    if end + 1 < hay.len() && hay[end] == b'.' {
+                                        if hay[end + 1] >= 0x80 {
+                                            handled = false;
+                                        } else if hay[end + 1].is_ascii_digit() {
+                                            end += 2;
+                                            while end < hay.len() && hay[end].is_ascii_digit() {
+                                                end += 1;
+                                            }
+                                            if end < hay.len() && hay[end] >= 0x80 {
+                                                handled = false;
+                                            }
+                                        }
+                                    }
+                                    if handled {
+                                        if *capture {
+                                            last_captures.set_len(1);
+                                            set_capture_in_place(last_captures, 0, Some(&text[num_start..end]));
+                                        } else {
+                                            last_captures.clear();
+                                        }
+                                        matched_span = Some((start, end));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        crate::regex_engine::RegexBackend::BytesFast { re, .. }
+            if known_ascii.unwrap_or_else(|| text.is_ascii()) =>
+        {
             handled = true;
             let bytes = text.as_bytes();
             let ncaps = re.captures_len();
@@ -18067,6 +18966,22 @@ fn fast_match_regex_op(
             None
         };
         if let Some(text_ref) = text_opt {
+            let known_ascii = if tv.is_small_str() {
+                Some(text_ref.is_ascii())
+            } else if let Some(sid) = tv.as_heap() {
+                let sgen = heap.slot_gen(sid);
+                let slen = text_ref.len();
+                if *ascii_str_cache == Some((sid, sgen, slen)) {
+                    Some(true)
+                } else if text_ref.is_ascii() {
+                    *ascii_str_cache = Some((sid, sgen, slen));
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            } else {
+                None
+            };
             if let Some(pos_info) = resolve_fast_pos_key(
                 prev_op,
                 regs,
@@ -18087,6 +19002,7 @@ fn fast_match_regex_op(
                     last_match_pos,
                     pos_map,
                     bytes_capture_locs,
+                    known_ascii,
                 );
                 return Some(Value::from_bool(matched ^ negated));
             }

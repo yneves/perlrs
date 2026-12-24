@@ -61,12 +61,25 @@ pub fn is_utf8_flagged(vm: &Vm, v: Value) -> bool {
     if let Some(id) = inner.as_heap() {
         let vm_addr = vm as *const Vm as usize;
         let gen = vm.heap.slot_gen(id);
-        let flagged = UTF8_FLAGGED.with(|set| set.borrow().contains(&(vm_addr, id.0, gen)));
+        let flagged = UTF8_FLAGGED.with(|set| {
+            let s = set.borrow();
+            !s.is_empty() && s.contains(&(vm_addr, id.0, gen))
+        });
         if flagged {
             return true;
         }
-        if let Some(HeapObj::Str(s)) = vm.heap.get(id) {
-            return s.chars().any(|c| (c as u32) > 0xFF);
+        if let Some(slot) = vm.heap.slot(id) {
+            match slot.header.ascii_state {
+                1 | 3 | 4 => return false,
+                2 => return true,
+                _ => {}
+            }
+            if let HeapObj::Str(ref s) = slot.obj {
+                if s.is_ascii() {
+                    return false;
+                }
+                return s.as_bytes().iter().any(|&b| b >= 0xC4);
+            }
         }
     }
     false
@@ -475,6 +488,8 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             for (cname, cval) in consts {
                 register_const(vm, pkg, cname, Value::from_i48_unchecked(cval as i64), true);
             }
+            register_export_tag(vm, pkg, "flock", &["LOCK_SH", "LOCK_EX", "LOCK_NB", "LOCK_UN"]);
+            register_export_tag(vm, pkg, "seek", &["SEEK_SET", "SEEK_CUR", "SEEK_END"]);
             true
         }
         "Socket" => {
@@ -897,6 +912,13 @@ fn su_write_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
     }
 }
 
+pub fn native_wants_lvalue(f: NativeFn) -> bool {
+    let p = f as usize;
+    p == (su_weaken as NativeFn) as usize
+        || p == (su_isweak as NativeFn) as usize
+        || p == (su_unweaken as NativeFn) as usize
+}
+
 fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
@@ -1272,7 +1294,7 @@ fn json_chain_pretty(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
 
 fn json_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     write_json(vm, v, &mut out, false, false, 0);
     Ok(vm.heap.alloc_str(out))
 }
@@ -1292,12 +1314,34 @@ fn json_obj_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     } else {
         (false, false)
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     write_json(vm, val, &mut out, canonical, pretty, 0);
     if pretty {
         out.push('\n');
     }
     Ok(vm.heap.alloc_str(out))
+}
+
+#[inline]
+fn push_i64_dec(n: i64, out: &mut String) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let neg = n < 0;
+    let mut u: u64 = if neg { n.wrapping_neg() as u64 } else { n as u64 };
+    let mut buf = [0u8; 20];
+    let mut pos = 20;
+    while u > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (u % 10) as u8;
+        u /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[pos..20]) });
 }
 
 fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool, depth: usize) {
@@ -1311,7 +1355,7 @@ fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool
         return;
     }
     if let Some(i) = v.as_inline_int() {
-        out.push_str(&i.to_string());
+        push_i64_dec(i, out);
         return;
     }
     if let Some(f) = v.as_float() {
@@ -1320,7 +1364,10 @@ fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool
     }
     if let Some(id) = v.as_heap() {
         match vm.heap.get(id) {
-            Some(HeapObj::BigInt(i)) => out.push_str(&i.to_string()),
+            Some(HeapObj::BigInt(i)) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{}", i);
+            }
             Some(HeapObj::ScalarCell(inner)) => write_json(vm, *inner, out, canonical, pretty, depth),
             Some(HeapObj::Str(s)) | Some(HeapObj::DualVar { str_val: s, .. }) => write_json_str(s, out),
             Some(HeapObj::Ref(t)) => write_json_container(vm, *t, out, canonical, pretty, depth),
@@ -1351,25 +1398,43 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
             out.push(']');
         }
         Some(HeapObj::Hash(map)) => {
-            let mut entries = map.entries_vec();
-            if canonical {
-                entries.sort_by(|a, b| a.0.cmp(&b.0));
-            }
             out.push('{');
-            for (i, (k, val)) in entries.iter().enumerate() {
-                if i > 0 { out.push(','); }
-                if pretty {
-                    out.push('\n');
-                    for _ in 0..depth + 1 { out.push_str("   "); }
+            if canonical {
+                let mut entries = map.entries_vec();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (i, (k, val)) in entries.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    if pretty {
+                        out.push('\n');
+                        for _ in 0..depth + 1 { out.push_str("   "); }
+                    }
+                    write_json_str(k, out);
+                    out.push(':');
+                    if pretty { out.push(' '); }
+                    write_json(vm, *val, out, canonical, pretty, depth + 1);
                 }
-                write_json_str(k, out);
-                out.push(':');
-                if pretty { out.push(' '); }
-                write_json(vm, *val, out, canonical, pretty, depth + 1);
-            }
-            if pretty && !entries.is_empty() {
-                out.push('\n');
-                for _ in 0..depth { out.push_str("   "); }
+                if pretty && !entries.is_empty() {
+                    out.push('\n');
+                    for _ in 0..depth { out.push_str("   "); }
+                }
+            } else {
+                let mut count = 0usize;
+                map.for_each_str_entry(|k, val| {
+                    if count > 0 { out.push(','); }
+                    count += 1;
+                    if pretty {
+                        out.push('\n');
+                        for _ in 0..depth + 1 { out.push_str("   "); }
+                    }
+                    write_json_str(k, out);
+                    out.push(':');
+                    if pretty { out.push(' '); }
+                    write_json(vm, val, out, false, pretty, depth + 1);
+                });
+                if pretty && count > 0 {
+                    out.push('\n');
+                    for _ in 0..depth { out.push_str("   "); }
+                }
             }
             out.push('}');
         }
@@ -1377,20 +1442,42 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
     }
 }
 
+#[inline]
 fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            other => out.push(other),
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if i > last {
+                out.push_str(&s[last..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
+                other => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(other >> 4) as usize],
+                        HEX[(other & 0x0f) as usize],
+                    ];
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(&esc) });
+                }
+            }
+            last = i + 1;
         }
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
     }
     out.push('"');
 }
@@ -2660,7 +2747,9 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                 TcpStream::connect((host.as_str(), port))
             };
             match connect_res {
-                Ok(stream) => Ok(wrap_blessed_io(vm, &cls, IoObj::from_tcp_stream(stream))),
+                Ok(stream) => {
+                    Ok(wrap_blessed_io(vm, &cls, IoObj::from_tcp_stream(stream)))
+                }
                 Err(e) => {
                     set_os_errno(vm, e.raw_os_error().unwrap_or(111));
                     Ok(Value::UNDEF)

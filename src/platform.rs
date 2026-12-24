@@ -208,6 +208,7 @@ mod posix_imp {
             }
 
             #[inline]
+            #[allow(dead_code)]
             pub fn set(&mut self, fd: usize) {
                 if fd < 1024 {
                     self.fds_bits[fd / 32] |= 1i32 << (fd % 32);
@@ -215,6 +216,7 @@ mod posix_imp {
             }
 
             #[inline]
+            #[allow(dead_code)]
             pub fn is_set(&self, fd: usize) -> bool {
                 if fd < 1024 {
                     (self.fds_bits[fd / 32] & (1i32 << (fd % 32))) != 0
@@ -334,6 +336,7 @@ mod posix_imp {
             }
 
             #[inline]
+            #[allow(dead_code)]
             pub fn set(&mut self, fd: usize) {
                 if fd < 1024 {
                     let bits = std::mem::size_of::<usize>() * 8;
@@ -342,6 +345,7 @@ mod posix_imp {
             }
 
             #[inline]
+            #[allow(dead_code)]
             pub fn is_set(&self, fd: usize) -> bool {
                 if fd < 1024 {
                     let bits = std::mem::size_of::<usize>() * 8;
@@ -400,6 +404,7 @@ mod posix_imp {
         ) -> i32;
         fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn flock(fd: i32, operation: i32) -> i32;
         fn open(path: *const c_char, oflag: i32, ...) -> i32;
         fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
@@ -498,6 +503,14 @@ mod posix_imp {
             Err(os_last_errno())
         } else {
             Ok(ret)
+        }
+    }
+
+    pub fn os_flock(fd: i32, op: i32) -> Result<(), i32> {
+        if unsafe { flock(fd, op) } < 0 {
+            Err(os_last_errno())
+        } else {
+            Ok(())
         }
     }
 
@@ -624,23 +637,74 @@ mod posix_imp {
         })
     }
 
+    #[inline]
     fn encode_fd_set(slice: &[u8], max_fd: usize) -> abi::FdSet {
         let mut set = abi::FdSet::zeroed();
-        let limit = max_fd.min(1024).min(slice.len().saturating_mul(8));
-        for fd in 0..limit {
-            if (slice[fd / 8] & (1u8 << (fd % 8))) != 0 {
-                set.set(fd);
+        let nbytes = max_fd.min(1024).div_ceil(8).min(slice.len());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: FdSet is a plain POD array of 128 bytes of little-endian bitmask matching Perl vec(..., 1).
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    set.fds_bits.as_mut_ptr() as *mut u8,
+                    std::mem::size_of_val(&set.fds_bits),
+                )
+            };
+            let copy_len = nbytes.min(dst.len());
+            dst[..copy_len].copy_from_slice(&slice[..copy_len]);
+            let rem = max_fd.min(1024) % 8;
+            if rem != 0 && copy_len > 0 && copy_len == max_fd.min(1024).div_ceil(8) {
+                dst[copy_len - 1] &= (1u8 << rem) - 1;
             }
+            set
         }
-        set
+        #[cfg(not(target_endian = "little"))]
+        {
+            let limit = max_fd.min(1024);
+            for (bi, &b) in slice[..nbytes].iter().enumerate() {
+                if b == 0 {
+                    continue;
+                }
+                let mut m = b;
+                let base = bi * 8;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let fd = base + tz;
+                    if fd < limit {
+                        set.set(fd);
+                    }
+                    m &= m - 1;
+                }
+            }
+            set
+        }
     }
 
+    #[inline]
     fn decode_fd_set(set: &abi::FdSet, slice: &mut [u8], max_fd: usize) {
-        slice.fill(0);
-        let limit = max_fd.min(1024).min(slice.len().saturating_mul(8));
-        for fd in 0..limit {
-            if set.is_set(fd) {
-                slice[fd / 8] |= 1u8 << (fd % 8);
+        #[cfg(target_endian = "little")]
+        {
+            let nbytes = max_fd.min(1024).div_ceil(8).min(slice.len());
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    set.fds_bits.as_ptr() as *const u8,
+                    std::mem::size_of_val(&set.fds_bits),
+                )
+            };
+            let copy_len = nbytes.min(src.len());
+            slice[..copy_len].copy_from_slice(&src[..copy_len]);
+            if copy_len < slice.len() {
+                slice[copy_len..].fill(0);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            slice.fill(0);
+            let limit = max_fd.min(1024).min(slice.len().saturating_mul(8));
+            for fd in 0..limit {
+                if set.is_set(fd) {
+                    slice[fd / 8] |= 1u8 << (fd % 8);
+                }
             }
         }
     }
@@ -919,6 +983,10 @@ mod posix_imp {
         Err(ENOSYS_ERR)
     }
 
+    pub fn os_flock(_fd: i32, _op: i32) -> Result<(), i32> {
+        Err(ENOSYS_ERR)
+    }
+
     pub fn os_kill(_pid: i32, _sig: i32) -> Result<(), i32> {
         Err(ENOSYS_ERR)
     }
@@ -1017,7 +1085,8 @@ mod posix_imp {
 }
 
 pub use posix_imp::{
-    has_pending_signals, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flush_stdio,
+    has_pending_signals, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock,
+    os_flush_stdio,
     os_fork, os_getsockopt_int, os_install_sig_handler, os_kill, os_last_errno, os_lseek_fd,
     os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_nonblock,
     os_setsockopt_int, os_shutdown_fd, os_sleep_interruptible, os_socketpair, os_strerror,

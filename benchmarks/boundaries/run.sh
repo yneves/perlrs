@@ -201,4 +201,7 @@ for x in rows:
 with open(json_out, "w") as f:
     json.dump({"mode": mode, "perl_version": perl_ver, "timeout_s": timeout_s, "max_rss_mb": max_rss_mb, "stages": rows}, f, indent=2)
 print(f"\nWrote {json_out}")
+has_diff = any(x["verdict"] == "STDOUT DIFF" for x in rows)
+if rs_survived < len(rows) or has_diff:
+    sys.exit(1)
 PY

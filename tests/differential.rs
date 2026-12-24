@@ -1316,3 +1316,476 @@ fn diff_paren_list_repeat_slice_and_jit_bitwise_branches() {
         "#,
     );
 }
+
+#[test]
+fn diff_examples_regex_lvalue_and_hires_parity() {
+    // Adjacent character classes inside a capture group must not be merged by build_ascii_class_meta.
+    assert_matches_perl(
+        "adjacent_bracket_classes_capture",
+        r#"
+            my $s = "Select Event Loop HTTPServer XMLParser";
+            $s =~ s/([A-Z]+)([A-Z][a-z])/$1 $2/g;
+            print "split=[$s]\n";
+            my $w = "SelectEventLoop";
+            $w =~ s/([a-z0-9])([A-Z])/$1 $2/g;
+            $w =~ s/([A-Z]+)([A-Z][a-z])/$1 $2/g;
+            print "camel=[$w]\n";
+        "#,
+    );
+
+    // Passing hash/array elements directly into native stdlib subs (JSON::PP::decode_json, etc.).
+    assert_matches_perl(
+        "native_sub_lvalue_elem_args",
+        r#"
+            use JSON::PP qw(decode_json encode_json);
+            my $h = { body => '{"k":"v","n":42}', arr => [1, 2, 3] };
+            my $d = decode_json($h->{body});
+            print "k=$d->{k} n=$d->{n}\n";
+            my @xs = ('{"ok":1}');
+            my $d2 = decode_json($xs[0]);
+            print "ok=$d2->{ok}\n";
+            print "arr=", encode_json($h->{arr}), "\n";
+        "#,
+    );
+
+    // Imported Time::HiRes::time overrides core integer time(), and Fcntl :flock/:seek tags + flock() work.
+    assert_matches_perl(
+        "hires_time_override_and_fcntl_flock",
+        r#"
+            use Fcntl qw(:flock :seek);
+            print "fcntl=", (LOCK_EX > 0 ? 1 : 0), ",", SEEK_SET, ",", SEEK_END, "\n";
+            my $tmp = "/tmp/perlrs_diff_flock_$$.tmp";
+            open my $fh, "+>", $tmp or die $!;
+            print "ex=", (flock($fh, LOCK_EX | LOCK_NB) ? 1 : 0), "\n";
+            print "sh=", (flock($fh, LOCK_SH | LOCK_NB) ? 1 : 0), "\n";
+            print "un=", (flock($fh, LOCK_UN) ? 1 : 0), "\n";
+            close $fh;
+            unlink $tmp;
+            use Time::HiRes qw(time);
+            my $t = time();
+            print "hires_gt=", ($t > 1_000_000_000 ? 1 : 0), "\n";
+        "#,
+    );
+
+    // GAP-01 regression guard: Scalar::Util::weaken/unweaken MUST still mutate hash/array elements in place!
+    assert_matches_perl(
+        "weaken_unweaken_hash_and_array_elems",
+        r#"
+            use Scalar::Util qw(weaken isweak unweaken);
+            my $a = { v => 7 };
+            my $b = { p => $a };
+            print "h0=", (isweak($b->{p}) ? 1 : 0), "\n";
+            weaken($b->{p});
+            print "h1=", (isweak($b->{p}) ? 1 : 0), " v=", $b->{p}{v}, "\n";
+            unweaken($b->{p});
+            print "h2=", (isweak($b->{p}) ? 1 : 0), "\n";
+            my @arr = ($a);
+            weaken($arr[0]);
+            print "a1=", (isweak($arr[0]) ? 1 : 0), " v=", $arr[0]{v}, "\n";
+            unweaken($arr[0]);
+            print "a2=", (isweak($arr[0]) ? 1 : 0), "\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_float_array_jit_and_scoped_capture_parity() {
+    // 1) ARM64 FloatFor JIT: array reads, array writes, sqrt, and safe deopt on OOB / string element / negative sqrt.
+    assert_matches_perl(
+        "float_array_for_jit_and_deopt",
+        r#"
+            my @a = (1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5);
+            my @b = (2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
+            my $sum = 0.0;
+            for (my $i = 0; $i < 8; $i++) {
+                $sum += $a[$i] * $b[$i] + sqrt($a[$i] + $b[$i]);
+            }
+            for (my $i = 0; $i < 8; $i++) {
+                my $t = $a[$i] + $b[$i];
+                $a[$i] = $t * 0.5;
+                $b[$i] = $b[$i] - $a[$i];
+            }
+            # Mixed numeric + string element forces clean deopt mid-loop
+            my @mix = (1.0, 2.0, "3.5", 4.0);
+            my $msum = 0.0;
+            for (my $i = 0; $i < 4; $i++) {
+                $msum += $mix[$i] * 2.0;
+            }
+            printf "sum=%.6f a3=%.4f b3=%.4f mix=%.4f\n", $sum, $a[3], $b[3], $msum;
+        "#,
+    );
+
+    // 2) Scoped closure capture analysis: inner `my $x = $x + 1` must still capture outer `$x`,
+    //    while unrelated inner `my $i` / `my $j` must not break outer loop vars or closures.
+    assert_matches_perl(
+        "scoped_capture_shadowing_and_outer_loops",
+        r#"
+            my $x = 10;
+            sub bump_shadow {
+                my $x = $x + 5;
+                my $i = 99;
+                return "$x:$i";
+            }
+            my $acc = 0;
+            for (my $i = 0; $i < 6; $i++) {
+                $acc += $i * 2;
+            }
+            $x = 20;
+            print "bump=", bump_shadow(), " x=$x acc=$acc\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_anchored_json_tokens_reverse_join_and_bigint_lcg() {
+    assert_matches_perl(
+        "anchored_json_reverse_join_bigint_lcg",
+        r#"
+            my $src = qq{ { "k" : "a\\"b\\nc" , "ok" : true , "no" : false , "z" : null , "n" : -42.5 } };
+            pos($src) = 0;
+            my @toks;
+            $src =~ /\G\s*\{\s*/gc and push @toks, "{";
+            $src =~ /\G"/gc;
+            my $k = "";
+            while ($src =~ /\G(?:([^"\\]+)|\\(["\\\/bfnrt]))/gc) { $k .= defined($1) ? $1 : $2; }
+            $src =~ /\G"/gc;
+            $src =~ /\G\s*:\s*/gc and push @toks, "key=$k";
+            $src =~ /\G"/gc;
+            my $v = "";
+            while ($src =~ /\G(?:([^"\\]+)|\\(["\\\/bfnrt]))/gc) { $v .= defined($1) ? $1 : ($2 eq 'n' ? '<NL>' : $2); }
+            $src =~ /\G"/gc;
+            push @toks, "val=$v";
+            $src =~ /\G\s*,\s*"ok"\s*:\s*/gc;
+            push @toks, ($src =~ /\Gtrue\b/gc ? "T" : "?");
+            $src =~ /\G\s*,\s*"no"\s*:\s*/gc;
+            push @toks, ($src =~ /\Gfalse\b/gc ? "F" : "?");
+            $src =~ /\G\s*,\s*"z"\s*:\s*/gc;
+            push @toks, ($src =~ /\Gnull\b/gc ? "N" : "?");
+            $src =~ /\G\s*,\s*"n"\s*:\s*/gc;
+            push @toks, ($src =~ /\G(-?\d+(?:\.\d+)?)/gc ? "num=$1" : "?");
+
+            # 64-bit LCG crossing 48-bit inline int boundary + ASCII/Unicode reverse + join
+            my $seed = 42;
+            my @out;
+            for (my $i = 0; $i < 16; $i++) {
+                $seed = ($seed * 1103515245 + 12345) & 0x7fffffff;
+                push @out, ($seed >> 16) & 7;
+            }
+            my $joined = join("-", @out);
+            my $rev_ascii = reverse("ACGTACGT");
+            # Repeat-assigned register reused after earlier Move must resolve its own pos() key
+            my $big_ab = ("ab" x 500) . "c";
+            my $ab_m = ($big_ab =~ /^(?:a|b)+c$/) ? 1 : 0;
+            my $corp = ("alpha12 beta34 ") x 40;
+            my $hits = 0;
+            while ($corp =~ /\b(?:alpha|beta)\d+\b/g) { $hits++; }
+            print join("|", @toks), " lcg=$joined rev=$rev_ascii rep=$ab_m:$hits\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_jit_untaken_branch_partial_deopt_and_vtab_anchored_ws() {
+    assert_matches_perl(
+        "jit_untaken_branch_partial_deopt_vtab_ws",
+        r#"
+            use strict;
+            use warnings;
+            # Run enough iterations/reps so ARM64 IntLoop, FloatWhileLoop, and FloatForLoop JITs trigger!
+            my ($sum, $last_num, $last_str) = (0.0, 99.0, "ok");
+            my @a = (1.0, 2.0, 3.0, 4.0);
+            for (my $rep = 0; $rep < 80; $rep++) {
+                $sum = 0.0;
+                $last_num = 99.0;
+                $last_str = "ok";
+                for (my $i = 0; $i < 4; $i++) {
+                    $sum += $a[$i];
+                    if ($i > 10) {
+                        $last_num = $a[$i];
+                        $last_str = $a[$i];
+                    }
+                }
+            }
+            # 2. IntLoop untaken branch must preserve numeric and SmallStr outer vars
+            my ($isum, $ilast, $istr) = (0, 77, "hi");
+            for (my $rep = 0; $rep < 80; $rep++) {
+                $isum = 0;
+                $ilast = 77;
+                $istr = "hi";
+                for (my $i = 0; $i < 200; $i++) {
+                    $isum += $i;
+                    if ($i > 1000) {
+                        $ilast = $i;
+                        $istr = $i;
+                    }
+                }
+            }
+            # 3. FloatWhileLoop untaken branch + 0-iteration loop must preserve outer vars
+            my ($wsum, $wlast, $wstr, $zlast) = (0.0, 55.5, "yo", "zero");
+            for (my $rep = 0; $rep < 80; $rep++) {
+                $wsum = 0.0;
+                $wlast = 55.5;
+                $wstr = "yo";
+                my $wi = 0.0;
+                while ($wi < 200.0) {
+                    $wsum += $wi;
+                    if ($wi > 1000.0) {
+                        $wlast = $wi;
+                        $wstr = $wi;
+                    }
+                    $wi = $wi + 1.0;
+                }
+                $zlast = "zero";
+                my $zi = 10.0;
+                while ($zi < 5.0) {
+                    $zlast = $zi;
+                    $zi = $zi + 1.0;
+                }
+            }
+            # 4. FloatForLoop rc==2 partial-progress deopt must preserve non-live-in updates
+            my @b = (1.0, 2.0, 3.0, 4.0);
+            my ($plast, $untouched, $err) = (99.0, "keep", 0);
+            for (my $rep = 0; $rep < 80; $rep++) {
+                @b = (1.0, 2.0, 3.0, 4.0);
+                $plast = 99.0;
+                $untouched = "keep";
+                eval {
+                    for (my $i = 0; $i < 4; $i++) {
+                        my $x = 1.0 / ($i - 2);
+                        $b[$i] = $x;
+                        $plast = $x;
+                        if ($i > 10) {
+                            $untouched = $x;
+                        }
+                    }
+                };
+                $err = $@ ? 1 : 0;
+            }
+            # 5. Anchored \G\s* and \G<lit>\s* must match vertical tab \x0b like Perl 5.34
+            my $s = " \x0bfoo \x0bbar";
+            pos($s) = 0;
+            $s =~ /\G\s*/gc;
+            my $p1 = pos($s);
+            $s =~ /\Gfoo\s*/gc;
+            my $p2 = pos($s);
+            my $m3 = ($s =~ /\Gbar/gc) ? 1 : 0;
+            print "ff=$sum:$last_num:$last_str int=$isum:$ilast:$istr fw=$wsum:$wlast:$wstr:$zlast deopt=$err:$plast:$untouched:", join(",", @b), " vtab=$p1:$p2:$m3\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_jit_inner_while_deopt_and_false_numcmp_parity() {
+    assert_matches_perl(
+        "jit_inner_while_deopt_and_false_numcmp",
+        r#"
+            use strict;
+            use warnings;
+            # 1. FloatForLoop + inner while with IndexSet followed by Div-by-0 deopt
+            my @a1;
+            for (my $rep = 0; $rep < 80; $rep++) {
+                @a1 = (10.0, 20.0);
+                eval {
+                    for (my $i = 0; $i < 2; $i++) {
+                        my $k = 0;
+                        while ($k < 2) {
+                            my $v = 1.0 / ($k - 1);
+                            $a1[0] = $a1[0] + $v;
+                            $k = $k + 1;
+                        }
+                    }
+                };
+            }
+            # 2. FloatForLoop + inner while with IndexSet followed by OOB IndexGet
+            my @a2;
+            for (my $rep = 0; $rep < 80; $rep++) {
+                @a2 = (10.0, 20.0, 30.0);
+                for (my $i = 0; $i < 2; $i++) {
+                    my $k = 0;
+                    while ($k < 4) {
+                        my $v = $a2[$k];
+                        if ($k < 2) {
+                            $a2[$k] = $v + 1.0;
+                        }
+                        $k = $k + 1;
+                    }
+                }
+            }
+            # 3. FloatForLoop + inner while with OOB IndexSet ($a[$k] = $a[$k] + 1.0)
+            my @a3;
+            for (my $rep = 0; $rep < 80; $rep++) {
+                @a3 = (10.0, 20.0);
+                for (my $i = 0; $i < 2; $i++) {
+                    my $k = 0;
+                    while ($k < 3) {
+                        $a3[$k] = ($a3[$k] // 0.0) + 1.0;
+                        $k = $k + 1;
+                    }
+                }
+            }
+            # 4. Escaping false numeric comparison in FloatWhileLoop & FloatForLoop must be "" (not "0")
+            my ($cw_f, $cw_m, $cw_t) = ("x", "x", "x");
+            for (my $rep = 0; $rep < 80; $rep++) {
+                my $i = 0.0;
+                while ($i < 4.0) {
+                    $cw_f = ($i < 0.0);
+                    $cw_m = $cw_f;
+                    $cw_t = ($i >= 0.0);
+                    $i = $i + 1.0;
+                }
+            }
+            my @arr = (1.0, 2.0, 3.0, 4.0);
+            my ($cf_f, $cf_m, $cf_t) = ("x", "x", "x");
+            my @out = (0.0, 0.0, 0.0, 0.0);
+            for (my $rep = 0; $rep < 80; $rep++) {
+                for (my $i = 0; $i < 4; $i++) {
+                    $cf_f = ($arr[$i] == 99.0);
+                    $cf_m = $cf_f;
+                    $cf_t = ($arr[$i] > 0.0);
+                    $out[$i] = ($arr[$i] == 99.0);
+                }
+            }
+            # 5. FloatForLoop ForIntStep must clear false_mask/undef_mask on idx register
+            my @fa = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
+            my ($fi, $fy, $fz) = (0, 0, 0);
+            for (my $rep = 0; $rep < 80; $rep++) {
+                for ($fi = 5; $fi >= -2; $fi -= 2) {
+                    my $x = $fa[$fz];
+                    if ($fi == 3) {
+                        $fi = ($x == 99.0);
+                    } else {
+                        $fy = $fi;
+                    }
+                }
+            }
+            print "a1=", join(",", @a1),
+                  " a2=", join(",", @a2),
+                  " a3=", join(",", @a3),
+                  " cw=[$cw_f][$cw_m][$cw_t]",
+                  " cf=[$cf_f][$cf_m][$cf_t]",
+                  " out=[", join("|", @out), "]",
+                  " fi=[$fi] fy=[$fy]\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_tr_count_only_vec_and_latin1_syswrite_parity() {
+    assert_matches_perl(
+        "tr_count_only_vec_latin1_syswrite",
+        r#"
+            use strict;
+            use warnings;
+            # 1. Count-only tr/// must preserve target scalar intact
+            my $slug = "rs42";
+            my $bad  = ($slug =~ tr/0-9a-zA-Z//c);
+            my $good = ($slug =~ tr/0-9a-zA-Z//);
+            my $neg  = ($slug !~ tr/0-9a-zA-Z//c);
+            print "tr:slug=$slug bad=[$bad] good=$good neg=$neg\n";
+            my $esc = "a\\b\"c\nd";
+            my $ec  = ($esc =~ tr/\x00-\x1f\\"//);
+            print "esc:[$ec] len=", length($esc), "\n";
+            # 2. vec() across ASCII and high-bit (>= 7) offsets
+            my $bits = '';
+            for my $fd (0, 3, 7, 8, 15, 23) {
+                vec($bits, $fd, 1) = 1;
+            }
+            my @got = map { vec($bits, $_, 1) } (0..24);
+            print "vec:", join('', @got), "\n";
+            # 3. Latin-1 high bytes syswrite roundtrip via temp file
+            my $tmp = "/tmp/perlrs_latin1_test_$$.bin";
+            my $payload = ("A" x 64) . chr(0xE2) . chr(0x80) . chr(0x94) . ("B" x 64);
+            open my $wfh, '>:raw', $tmp or die $!;
+            my $nw = syswrite($wfh, $payload);
+            close $wfh;
+            open my $rfh, '<:raw', $tmp or die $!;
+            my $rd = '';
+            my $nr = sysread($rfh, $rd, 1024);
+            close $rfh;
+            unlink $tmp;
+            print "io:nw=$nw nr=$nr eq=", ($rd eq $payload ? 1 : 0),
+                  " mid=", ord(substr($rd, 64, 1)), ",", ord(substr($rd, 65, 1)), ",", ord(substr($rd, 66, 1)), "\n";
+            # 4. ConcatRange followed by AppendStr must NOT clobber a live local variable
+            my $out = "0123456789";
+            $out .= "!";
+            my $x = "hello";
+            my $tmp = "[$x]";
+            $out .= $tmp;
+            my @seen;
+            for my $i (1..3) {
+                my $row = "<$i:$x>";
+                $out .= $row;
+                push @seen, $row;
+            }
+            print "cr:out=$out tmp=", (defined $tmp ? $tmp : "UNDEF"), " seen=", join(",", @seen), "\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_nan_truthiness_and_int48_for_boundary_jit_and_nojit() {
+    let code = r#"
+        use strict;
+        use warnings;
+        # 1. NaN truthiness in VM, FloatWhileLoop, and FloatForLoop (Perl 5: NaN is truthy)
+        my $nan = "NaN" + 0;
+        my $vm_t = $nan ? 1 : 0;
+        my $vm_neg = (!$nan) ? 1 : 0;
+        my $w_res = 0.0;
+        for (my $rep = 0; $rep < 80; $rep++) {
+            my $i = 0.0;
+            my $s = 0.0;
+            while ($i < 25.0) {
+                if ($nan) { $s = $s + 1.0; }
+                $i = $i + 1.0;
+            }
+            $w_res = $s;
+        }
+        my @a = (1.0, 2.0, 3.0, 4.0);
+        my $f_cnt = 0.0;
+        for (my $rep = 0; $rep < 80; $rep++) {
+            my $c = 0.0;
+            for (my $i = 0; $i < 4; $i++) {
+                my $x = $a[$i];
+                if ($nan) { $c = $c + $x; }
+            }
+            $f_cnt = $c;
+        }
+        # 2. INT48_MAX / INT48_MIN inclusive & exclusive ForIntStep boundaries (JIT & --no-jit)
+        my $s1 = 0;
+        my $k = 1;
+        my $i1;
+        for ($i1 = 140737488355326; $i1 <= 140737488355327; $i1++) {
+            $s1 += $k;
+        }
+        my $s2 = 0;
+        my $i2;
+        for ($i2 = 140737488355325; $i2 < 140737488355327; $i2++) {
+            $s2 += $k;
+        }
+        my $s3 = 0;
+        my $i3;
+        for ($i3 = -140737488355327; $i3 >= -140737488355328; $i3--) {
+            $s3 += $k;
+        }
+        my $s4 = 0;
+        my $i4;
+        for ($i4 = 140737488355326; $i4 <= 140737488355327; $i4++) {
+            $s4 += $i4;
+        }
+        print "nan=$vm_t:$vm_neg w=$w_res f=$f_cnt s1=$s1:$i1 s2=$s2:$i2 s3=$s3:$i3 s4=$s4:$i4\n";
+    "#;
+    // Verify with default JIT enabled
+    assert_matches_perl("nan_truthiness_int48_jit", code);
+    // Verify with PERLRS_NO_JIT=1 (exercises portable fast loop + pure VM)
+    let (exp, exp_code) = run_bin("perl", &["-e", code], None);
+    let out = Command::new(PERLRS_BIN)
+        .env("PERLRS_NO_JIT", "1")
+        .args(["-e", code])
+        .output()
+        .expect("failed to run perlrs --no-jit");
+    let got = String::from_utf8_lossy(&out.stdout).into_owned();
+    let got_code = out.status.code().unwrap_or(-1);
+    assert_eq!(got_code, exp_code, "[nan_truthiness_int48_nojit] exit code mismatch");
+    assert_eq!(got, exp, "[nan_truthiness_int48_nojit] stdout mismatch!\nperlrs: {:?}\nperl:   {:?}", got, exp);
+}
