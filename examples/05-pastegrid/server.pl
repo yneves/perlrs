@@ -189,6 +189,8 @@ sub run_self_test {
 
         my $db = PasteGrid::DB->new(data_dir => $tmp_dir);
         _assert($db->active_count() == 20, '20 seeded pastes');
+        my $ep0 = $db->epoch();
+        _assert($ep0 >= 1, 'db epoch initialized');
 
         my $now = int(time());
         my $p_live = $db->create_paste(
@@ -199,6 +201,7 @@ sub run_self_test {
             code   => "fn main() { println!(\"ok\"); }\n",
             now    => $now,
         );
+        _assert($db->epoch() == $ep0 + 1, 'create_paste increments epoch');
         my $p_exp = $db->create_paste(
             title  => 'Short TTL Paste',
             lang   => 'c',
@@ -225,8 +228,10 @@ sub run_self_test {
         _assert($st_live eq 'ok' && $reloaded_live->{code} eq $p_live->{code}, 'reloaded paste content matches');
 
         # Consume burn-after-read paste
+        my $ep_pre_burn = $db2->epoch();
         my ($b1, $bst1) = $db2->get_by_slug($p_burn->{slug}, now => $now);
         _assert($bst1 eq 'burned_now' && $b1->{code} eq "top-secret-token\n", 'burn-after-read first read');
+        _assert($db2->epoch() == $ep_pre_burn + 1, 'burn-after-read increments epoch');
         my ($b2, $bst2) = $db2->get_by_slug($p_burn->{slug}, now => $now);
         _assert($bst2 eq 'gone' && !defined($b2), 'burn-after-read second read is gone');
 
@@ -235,8 +240,10 @@ sub run_self_test {
         my ($ex_check, $ex_st) = $db2->get_by_slug($p_exp->{slug}, now => $future);
         _assert($ex_st eq 'gone' && !defined($ex_check), 'TTL paste expired at future timestamp');
 
+        my $ep_pre_comp = $db2->epoch();
         my $comp = $db2->compact($future);
         _assert($comp->{ok} == 1, 'compaction ok');
+        _assert($db2->epoch() == $ep_pre_comp + 1, 'compact increments epoch');
         _assert($comp->{live_records} == 21, 'compaction kept 21 live pastes');
         _assert($comp->{expired_purged} >= 2, 'compaction purged expired + burned');
         _assert($comp->{after_bytes} < $comp->{before_bytes}, 'slab shrank after compaction');
@@ -257,7 +264,7 @@ sub run_self_test {
         my $srv_db  = PasteGrid::DB->new(data_dir => $http_dir);
         my $srv_hl  = PasteGrid::Highlight->new();
         my $srv_app = PasteGrid::App->new(db => $srv_db, hl => $srv_hl);
-        my $total_test_reqs = 16;
+        my $total_test_reqs = 17;
 
         my $server = PasteGrid::HTTP->new(
             host             => '127.0.0.1',
@@ -315,7 +322,7 @@ sub run_self_test {
         my $j_ap = _json_body($r_ap);
         _assert($j_ap->{count} == 20, 'GET /api/pastes count == 20');
 
-        # Req 5: POST /paste (JSON)
+        # Req 5: POST /paste (JSON) -> invalidates epoch cache immediately
         my $json_body = encode_json({
             title  => 'KeepAlive JSON Paste',
             lang   => 'perl',
@@ -329,6 +336,10 @@ sub run_self_test {
         my $j_pj = _json_body($r_pj);
         my $slug_j = $j_pj->{slug};
         _assert(defined $slug_j && $slug_j =~ /^[0-9a-z]+$/, 'POST /paste JSON slug');
+
+        # Req 5b: Verify 0ms staleness on previously cached GET /health
+        my $r_health2 = _http_request($cli, 'GET', '/health');
+        _assert($r_health2->{status} == 200 && _json_body($r_health2)->{pastes} == 21, 'epoch cache invalidated after POST /paste');
 
         # Req 6: POST /paste (form-urlencoded) -> 303 redirect
         my $form_body = 'title=Form+Rust+Snippet&lang=rust&author=bot&ttl=0&code=pub+fn+hi()+%7B+%7D';
@@ -433,6 +444,7 @@ my $host         = '127.0.0.1';
 my $port         = 8085;
 my $data_dir     = "$SCRIPT_DIR/data";
 my $max_requests = 0;
+my $no_cache     = 0;
 my $self_test    = 0;
 
 while (@ARGV) {
@@ -445,10 +457,12 @@ while (@ARGV) {
         $data_dir = shift @ARGV;
     } elsif ($arg eq '--max-requests') {
         $max_requests = int(shift @ARGV);
+    } elsif ($arg eq '--no-cache') {
+        $no_cache = 1;
     } elsif ($arg eq '--self-test') {
         $self_test = 1;
     } elsif ($arg eq '--help' || $arg eq '-h') {
-        print "Usage: perl server.pl [--host 127.0.0.1] [--port 8085] [--data-dir PATH] [--max-requests N] [--self-test]\n";
+        print "Usage: perl server.pl [--host 127.0.0.1] [--port 8085] [--data-dir PATH] [--max-requests N] [--no-cache] [--self-test]\n";
         exit 0;
     } else {
         die "Unknown argument: $arg\n";
@@ -462,7 +476,7 @@ if ($self_test) {
 
 my $db   = PasteGrid::DB->new(data_dir => $data_dir);
 my $hl   = PasteGrid::Highlight->new();
-my $app  = PasteGrid::App->new(db => $db, hl => $hl);
+my $app  = PasteGrid::App->new(db => $db, hl => $hl, no_cache => $no_cache);
 my $http = PasteGrid::HTTP->new(
     host             => $host,
     port             => $port,

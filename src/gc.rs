@@ -465,6 +465,12 @@ impl IoObj {
         self.eof = true;
         self.is_eof_reached = true;
         let old = std::mem::replace(&mut self.inner, IoInner::Closed);
+        if !matches!(
+            old,
+            IoInner::Closed | IoInner::InMemoryRead(_) | IoInner::InMemoryWrite(_, _)
+        ) {
+            crate::platform::notify_fd_changed();
+        }
         match old {
             IoInner::InMemoryWrite(buf, Some(cell_id)) => Some((cell_id, buf)),
             IoInner::PipeRead(pipe, Some(mut child)) => {

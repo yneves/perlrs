@@ -8,6 +8,7 @@ use PlanetWire::XML;
 sub escape_html {
     my ($s) = @_;
     return '' unless defined $s;
+    return $s unless $s =~ /[&<>"']/;
     $s =~ s/&/&amp;/g;
     $s =~ s/</&lt;/g;
     $s =~ s/>/&gt;/g;
@@ -21,35 +22,48 @@ sub render_safe_body {
     my ($raw) = @_;
     return '' unless defined $raw && $raw ne '';
     my $s = $raw;
-    # Temporarily mark <code>...</code> spans
-    $s =~ s{<code>(.*?)</code>}{__PW_CODE_S__$1__PW_CODE_E__}gsi;
-    # Strip any other HTML tags
-    $s =~ s/<[^>]+>//g;
+    my $has_tag = (index($s, '<') >= 0) ? 1 : 0;
+    if ($has_tag) {
+        # Temporarily mark <code>...</code> spans
+        $s =~ s{<code>(.*?)</code>}{__PW_CODE_S__$1__PW_CODE_E__}gsi;
+        # Strip any other HTML tags
+        $s =~ s/<[^>]+>//g;
+    }
     $s = escape_html($s);
-    $s =~ s/__PW_CODE_S__/<code>/g;
-    $s =~ s/__PW_CODE_E__/<\/code>/g;
-    $s =~ s/\r?\n\r?\n/<\/p><p>/g;
+    if ($has_tag) {
+        $s =~ s/__PW_CODE_S__/<code>/g;
+        $s =~ s/__PW_CODE_E__/<\/code>/g;
+    }
+    $s =~ s/\r?\n\r?\n/<\/p><p>/g if index($s, "\n") >= 0;
     return "<p>$s</p>";
 }
 
 sub url_encode {
     my ($s) = @_;
     return '' unless defined $s;
+    return $s unless $s =~ /[^A-Za-z0-9\-_.~]/;
     $s =~ s/([^A-Za-z0-9\-_.~])/sprintf('%%%02X', ord($1))/ge;
     return $s;
 }
 
 sub _build_url {
     my ($feed, $filter, $item_id) = @_;
-    my @parts;
-    push @parts, 'feed='   . url_encode($feed)   if defined $feed   && $feed ne ''   && $feed ne 'all';
-    push @parts, 'filter=' . url_encode($filter) if defined $filter && $filter ne '' && $filter ne 'all';
-    push @parts, 'item='   . int($item_id)       if defined $item_id && $item_id > 0;
-    return @parts ? ('/?' . join('&', @parts)) : '/';
+    my $qs = '';
+    if (defined $feed && $feed ne '' && $feed ne 'all') {
+        $qs .= 'feed=' . url_encode($feed);
+    }
+    if (defined $filter && $filter ne '' && $filter ne 'all') {
+        $qs .= '&' if $qs ne '';
+        $qs .= 'filter=' . url_encode($filter);
+    }
+    if (defined $item_id && $item_id > 0) {
+        $qs .= '&' if $qs ne '';
+        $qs .= 'item=' . int($item_id);
+    }
+    return $qs ne '' ? ('/?' . $qs) : '/';
 }
 
-sub _common_css {
-    return <<'CSS';
+my $COMMON_CSS = <<'CSS';
 <style type="text/css">
 body {
   margin: 0;
@@ -327,6 +341,9 @@ code {
 }
 </style>
 CSS
+
+sub _common_css {
+    return $COMMON_CSS;
 }
 
 sub _render_topbar {
@@ -351,11 +368,6 @@ sub _render_sidebar {
     $active_feed   = defined $active_feed   ? $active_feed   : '';
     $active_filter = defined $active_filter ? $active_filter : 'all';
 
-    my @html;
-    push @html, qq{<td class="sidebar">\n};
-    push @html, qq{  <h3>Views</h3>\n};
-    push @html, qq{  <ul class="nav-list">\n};
-
     my $all_cls    = ($active_feed eq '' && $active_filter eq 'all')     ? ' class="active"' : '';
     my $unread_cls = ($active_feed eq '' && $active_filter eq 'unread')  ? ' class="active"' : '';
     my $star_cls   = ($active_feed eq '' && $active_filter eq 'starred') ? ' class="active"' : '';
@@ -364,13 +376,16 @@ sub _render_sidebar {
         ? qq{<span class="unread-cnt">($stats->{unread})</span>}
         : qq{<span class="zero-cnt">(0)</span>};
 
-    push @html, qq{    <li$all_cls><a href="/"><b>All Subscriptions</b></a> $u_span</li>\n};
-    push @html, qq{    <li$unread_cls><a href="/?filter=unread">Unread Only</a> $u_span</li>\n};
-    push @html, qq{    <li$star_cls><a href="/?filter=starred">&#9733; Starred</a> <span class="zero-cnt">($stats->{starred})</span></li>\n};
-    push @html, qq{  </ul>\n};
+    my $html = qq{<td class="sidebar">\n}
+             . qq{  <h3>Views</h3>\n}
+             . qq{  <ul class="nav-list">\n}
+             . qq{    <li$all_cls><a href="/"><b>All Subscriptions</b></a> $u_span</li>\n}
+             . qq{    <li$unread_cls><a href="/?filter=unread">Unread Only</a> $u_span</li>\n}
+             . qq{    <li$star_cls><a href="/?filter=starred">&#9733; Starred</a> <span class="zero-cnt">($stats->{starred})</span></li>\n}
+             . qq{  </ul>\n}
+             . qq{  <h3>Subscriptions ($stats->{feeds})</h3>\n}
+             . qq{  <ul class="nav-list">\n};
 
-    push @html, qq{  <h3>Subscriptions ($stats->{feeds})</h3>\n};
-    push @html, qq{  <ul class="nav-list">\n};
     for my $f (@$feeds) {
         my $is_active = ($active_feed ne '' && ($active_feed eq $f->{slug} || $active_feed eq "$f->{id}"));
         my $cls   = $is_active ? ' class="active"' : '';
@@ -383,28 +398,27 @@ sub _render_sidebar {
             ? qq{<span class="unread-cnt">($f->{unread_count})</span>}
             : qq{<span class="zero-cnt">(0)</span>};
         my $link_html = ($f->{unread_count} > 0) ? "<b>$title</b>" : $title;
-        push @html, qq{    <li$cls>$badge <a href="$href">$link_html</a> $cnt</li>\n};
+        $html .= qq{    <li$cls>$badge <a href="$href">$link_html</a> $cnt</li>\n};
     }
-    push @html, qq{  </ul>\n};
 
-    push @html, qq{  <h3>Syndication &amp; API</h3>\n};
-    push @html, qq{  <div style="line-height:1.9;">\n};
-    push @html, qq{    <a class="rss-badge" href="/planet.xml">RSS 2.0</a> <a href="/planet.xml">/planet.xml</a><br/>\n};
-    push @html, qq{    <a class="rss-badge" href="/subscriptions.opml">OPML</a> <a href="/subscriptions.opml">/subscriptions.opml</a><br/>\n};
-    push @html, qq{    <a href="/api/feeds">/api/feeds</a> &middot; <a href="/api/items">/api/items</a> &middot; <a href="/health">/health</a>\n};
-    push @html, qq{  </div>\n};
+    $html .= qq{  </ul>\n}
+           . qq{  <h3>Syndication &amp; API</h3>\n}
+           . qq{  <div style="line-height:1.9;">\n}
+           . qq{    <a class="rss-badge" href="/planet.xml">RSS 2.0</a> <a href="/planet.xml">/planet.xml</a><br/>\n}
+           . qq{    <a class="rss-badge" href="/subscriptions.opml">OPML</a> <a href="/subscriptions.opml">/subscriptions.opml</a><br/>\n}
+           . qq{    <a href="/api/feeds">/api/feeds</a> &middot; <a href="/api/items">/api/items</a> &middot; <a href="/health">/health</a>\n}
+           . qq{  </div>\n}
+           . qq{  <div class="ingest-box">\n}
+           . qq{    <div style="font-weight:bold;font-size:11px;margin-bottom:4px;">Ingest RSS / Atom XML</div>\n}
+           . qq{    <form method="POST" action="/ingest">\n}
+           . qq{      <input type="hidden" name="redirect" value="1"/>\n}
+           . qq{      <textarea name="xml" placeholder="&lt;rss version=&quot;2.0&quot;&gt;...&lt;/rss&gt;"></textarea><br/>\n}
+           . qq{      <button type="submit" class="btn btn-primary" style="margin-top:4px;">Ingest Feed</button>\n}
+           . qq{    </form>\n}
+           . qq{  </div>\n}
+           . qq{</td>\n};
 
-    push @html, qq{  <div class="ingest-box">\n};
-    push @html, qq{    <div style="font-weight:bold;font-size:11px;margin-bottom:4px;">Ingest RSS / Atom XML</div>\n};
-    push @html, qq{    <form method="POST" action="/ingest">\n};
-    push @html, qq{      <input type="hidden" name="redirect" value="1"/>\n};
-    push @html, qq{      <textarea name="xml" placeholder="&lt;rss version=&quot;2.0&quot;&gt;...&lt;/rss&gt;"></textarea><br/>\n};
-    push @html, qq{      <button type="submit" class="btn btn-primary" style="margin-top:4px;">Ingest Feed</button>\n};
-    push @html, qq{    </form>\n};
-    push @html, qq{  </div>\n};
-    push @html, qq{</td>\n};
-
-    return join('', @html);
+    return $html;
 }
 
 sub render_home {
@@ -425,29 +439,29 @@ sub render_home {
     my $chan_desc  = $active_feed ? $active_feed->{description} : 'Unified chronological wire across all RSS 2.0 & Atom subscriptions';
     my $chan_site  = $active_feed ? $active_feed->{site_url} : '';
 
-    my $self_url = _build_url($feed_slug, $active_filter, $selected_item ? $selected_item->{id} : undef);
+    my $self_url   = _build_url($feed_slug, $active_filter, $selected_item ? $selected_item->{id} : undef);
+    my $redir_esc  = escape_html($self_url);
+    my $ctitle_esc = escape_html($chan_title);
 
-    my @out;
-    push @out, qq{<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">\n};
-    push @out, qq{<html>\n<head>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\n};
-    push @out, '<title>PlanetWire &mdash; ' . escape_html($chan_title) . "</title>\n";
-    push @out, qq{<link rel="alternate" type="application/rss+xml" title="PlanetWire RSS 2.0" href="/planet.xml">\n};
-    push @out, _common_css();
-    push @out, qq{</head>\n<body>\n};
-    push @out, _render_topbar($stats);
+    my $out = qq{<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">\n}
+            . qq{<html>\n<head>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\n}
+            . '<title>PlanetWire &mdash; ' . $ctitle_esc . "</title>\n"
+            . qq{<link rel="alternate" type="application/rss+xml" title="PlanetWire RSS 2.0" href="/planet.xml">\n}
+            . $COMMON_CSS
+            . qq{</head>\n<body>\n}
+            . _render_topbar($stats)
+            . qq{<table class="pw-frame" cellspacing="0" cellpadding="0"><tr>\n}
+            . _render_sidebar($feeds, $stats, $feed_slug, $active_filter)
+            # Pane 2: Stream / Article Index
+            . qq{<td class="stream-pane">\n}
+            . qq{  <div class="channel-hdr">\n}
+            . '    <div class="channel-title">' . $ctitle_esc;
 
-    push @out, qq{<table class="pw-frame" cellspacing="0" cellpadding="0"><tr>\n};
-    push @out, _render_sidebar($feeds, $stats, $feed_slug, $active_filter);
-
-    # Pane 2: Stream / Article Index
-    push @out, qq{<td class="stream-pane">\n};
-    push @out, qq{  <div class="channel-hdr">\n};
-    push @out, '    <div class="channel-title">' . escape_html($chan_title);
     if (defined($chan_site) && $chan_site =~ m{\Ahttps?://[^\s<>"']+\z}i) {
-        push @out, ' <span style="font-size:11px;font-weight:normal;">[<a href="' . escape_html($chan_site) . '" target="_blank" rel="noopener noreferrer">site</a>]</span>';
+        $out .= ' <span style="font-size:11px;font-weight:normal;">[<a href="' . escape_html($chan_site) . '" target="_blank" rel="noopener noreferrer">site</a>]</span>';
     }
-    push @out, "</div>\n";
-    push @out, '    <div class="channel-desc">' . escape_html($chan_desc) . "</div>\n";
+    $out .= "</div>\n"
+          . '    <div class="channel-desc">' . escape_html($chan_desc) . "</div>\n";
 
     my $tab_all    = _build_url($feed_slug, 'all',     undef);
     my $tab_unread = _build_url($feed_slug, 'unread',  undef);
@@ -457,22 +471,24 @@ sub render_home {
     my $c_star     = ($active_filter eq 'starred') ? 'tab tab-active' : 'tab';
     my $shown_cnt  = scalar(@$items);
 
-    push @out, qq{    <div class="tabs">\n};
-    push @out, qq{      <a class="$c_all" href="$tab_all">All</a>\n};
-    push @out, qq{      <a class="$c_unread" href="$tab_unread">Unread</a>\n};
-    push @out, qq{      <a class="$c_star" href="$tab_star">&#9733; Starred</a>\n};
-    push @out, qq{      <span style="margin-left:8px;font-size:11px;color:#66665e;">Showing <b>$shown_cnt</b> items</span>\n};
-    push @out, qq{    </div>\n};
-    push @out, qq{  </div>\n};
+    $out .= qq{    <div class="tabs">\n}
+          . qq{      <a class="$c_all" href="$tab_all">All</a>\n}
+          . qq{      <a class="$c_unread" href="$tab_unread">Unread</a>\n}
+          . qq{      <a class="$c_star" href="$tab_star">&#9733; Starred</a>\n}
+          . qq{      <span style="margin-left:8px;font-size:11px;color:#66665e;">Showing <b>$shown_cnt</b> items</span>\n}
+          . qq{    </div>\n}
+          . qq{  </div>\n};
 
     if (!@$items) {
-        push @out, qq{  <div style="padding:24px 16px;color:#66665e;">No articles match this filter. Try switching to <a href="$tab_all">All</a>.</div>\n};
+        $out .= qq{  <div style="padding:24px 16px;color:#66665e;">No articles match this filter. Try switching to <a href="$tab_all">All</a>.</div>\n};
     } else {
+        my $sel_prefix = _build_url($feed_slug, $active_filter, undef);
+        $sel_prefix .= ($sel_prefix eq '/') ? '?item=' : '&item=';
         for my $it (@$items) {
             my $is_sel   = ($selected_item && $selected_item->{id} == $it->{id}) ? 1 : 0;
             my $row_cls  = 'item-row' . ($it->{read} ? ' is-read' : '') . ($is_sel ? ' selected' : '');
             my $ttl_cls  = $it->{read} ? 'item-read-title' : 'item-unread-title';
-            my $sel_href = _build_url($feed_slug, $active_filter, $it->{id});
+            my $sel_href = $sel_prefix . $it->{id};
             my $pub_utc  = PlanetWire::XML::format_utc($it->{published_at});
             my $title    = escape_html($it->{title});
             my $fname    = escape_html($it->{feed_title});
@@ -481,30 +497,29 @@ sub render_home {
             my $read_lbl = $it->{read} ? 'Mark Unread' : 'Mark Read';
             my $star_lbl = $it->{starred} ? '&#9733; Starred' : '&#9734; Star';
             my $star_cls = $it->{starred} ? 'btn btn-star-on' : 'btn';
-            my $redir    = escape_html($self_url);
 
-            push @out, qq{  <div class="$row_cls">\n};
-            push @out, qq{    <div class="item-title"><a class="$ttl_cls" href="$sel_href">$title</a> &nbsp;<span style="font-size:10px;">[<a href="/item/$it->{id}">permalink</a>]</span></div>\n};
-            push @out, qq{    <div class="item-meta"><b>$fname</b> &middot; by $author &middot; $pub_utc};
+            $out .= qq{  <div class="$row_cls">\n}
+                  . qq{    <div class="item-title"><a class="$ttl_cls" href="$sel_href">$title</a> &nbsp;<span style="font-size:10px;">[<a href="/item/$it->{id}">permalink</a>]</span></div>\n}
+                  . qq{    <div class="item-meta"><b>$fname</b> &middot; by $author &middot; $pub_utc};
             if ($it->{categories} && @{ $it->{categories} }) {
-                push @out, ' &middot; ';
+                $out .= ' &middot; ';
                 for my $cat (@{ $it->{categories} }) {
-                    push @out, '<span class="cat-tag">' . escape_html($cat) . '</span>';
+                    $out .= '<span class="cat-tag">' . escape_html($cat) . '</span>';
                 }
             }
-            push @out, "</div>\n";
-            push @out, qq{    <div class="item-excerpt">$excerpt</div>\n};
-            push @out, qq{    <div>\n};
-            push @out, qq{      <form class="inline-form" method="POST" action="/item/$it->{id}/read"><input type="hidden" name="redirect" value="$redir"/><button type="submit" class="btn">$read_lbl</button></form>\n};
-            push @out, qq{      <form class="inline-form" method="POST" action="/item/$it->{id}/star"><input type="hidden" name="redirect" value="$redir"/><button type="submit" class="$star_cls">$star_lbl</button></form>\n};
-            push @out, qq{    </div>\n};
-            push @out, qq{  </div>\n};
+            $out .= "</div>\n"
+                  . qq{    <div class="item-excerpt">$excerpt</div>\n}
+                  . qq{    <div>\n}
+                  . qq{      <form class="inline-form" method="POST" action="/item/$it->{id}/read"><input type="hidden" name="redirect" value="$redir_esc"/><button type="submit" class="btn">$read_lbl</button></form>\n}
+                  . qq{      <form class="inline-form" method="POST" action="/item/$it->{id}/star"><input type="hidden" name="redirect" value="$redir_esc"/><button type="submit" class="$star_cls">$star_lbl</button></form>\n}
+                  . qq{    </div>\n}
+                  . qq{  </div>\n};
         }
     }
-    push @out, qq{</td>\n};
+    $out .= qq{</td>\n}
+          # Pane 3: Selected Article Reader
+          . qq{<td class="reader-pane">\n};
 
-    # Pane 3: Selected Article Reader
-    push @out, qq{<td class="reader-pane">\n};
     if ($selected_item) {
         my $it       = $selected_item;
         my $title    = escape_html($it->{title});
@@ -516,35 +531,33 @@ sub render_home {
         my $read_lbl = $it->{read} ? 'Mark Unread' : 'Mark Read';
         my $star_lbl = $it->{starred} ? '&#9733; Starred' : '&#9734; Star';
         my $star_cls = $it->{starred} ? 'btn btn-star-on' : 'btn';
-        my $redir    = escape_html($self_url);
         my $fhref    = _build_url($it->{feed_slug}, 'all', undef);
 
-        push @out, qq{  <div style="font-size:10px;text-transform:uppercase;color:#66665e;letter-spacing:0.6px;margin-bottom:4px;">Reading Pane &middot; Item #$it->{id}</div>\n};
-        push @out, qq{  <h2 style="font-family:Georgia,serif;font-size:18px;margin:0 0 6px 0;color:#1c2b39;">$title</h2>\n};
-        push @out, qq{  <div class="reader-meta">\n};
-        push @out, qq{    <b>Channel:</b> <a href="$fhref">$fname</a><br/>\n};
-        push @out, qq{    <b>Author:</b> $author &middot; <b>Published:</b> $pub_utc<br/>\n};
-        push @out, qq{    <b>Hash64:</b> <code>$it->{hash}</code> &middot; <b>Bits:</b> <code>read=$it->{read} star=$it->{starred}</code>\n};
-        push @out, qq{  </div>\n};
-        push @out, qq{  <div style="margin-bottom:10px;">\n};
-        push @out, qq{    <form class="inline-form" method="POST" action="/item/$it->{id}/read"><input type="hidden" name="redirect" value="$redir"/><button type="submit" class="btn">$read_lbl</button></form>\n};
-        push @out, qq{    <form class="inline-form" method="POST" action="/item/$it->{id}/star"><input type="hidden" name="redirect" value="$redir"/><button type="submit" class="$star_cls">$star_lbl</button></form>\n};
-        push @out, qq{    <a class="btn" href="/item/$it->{id}">Standalone View</a>\n};
+        $out .= qq{  <div style="font-size:10px;text-transform:uppercase;color:#66665e;letter-spacing:0.6px;margin-bottom:4px;">Reading Pane &middot; Item #$it->{id}</div>\n}
+              . qq{  <h2 style="font-family:Georgia,serif;font-size:18px;margin:0 0 6px 0;color:#1c2b39;">$title</h2>\n}
+              . qq{  <div class="reader-meta">\n}
+              . qq{    <b>Channel:</b> <a href="$fhref">$fname</a><br/>\n}
+              . qq{    <b>Author:</b> $author &middot; <b>Published:</b> $pub_utc<br/>\n}
+              . qq{    <b>Hash64:</b> <code>$it->{hash}</code> &middot; <b>Bits:</b> <code>read=$it->{read} star=$it->{starred}</code>\n}
+              . qq{  </div>\n}
+              . qq{  <div style="margin-bottom:10px;">\n}
+              . qq{    <form class="inline-form" method="POST" action="/item/$it->{id}/read"><input type="hidden" name="redirect" value="$redir_esc"/><button type="submit" class="btn">$read_lbl</button></form>\n}
+              . qq{    <form class="inline-form" method="POST" action="/item/$it->{id}/star"><input type="hidden" name="redirect" value="$redir_esc"/><button type="submit" class="$star_cls">$star_lbl</button></form>\n}
+              . qq{    <a class="btn" href="/item/$it->{id}">Standalone View</a>\n};
         if (defined($it->{link}) && $it->{link} =~ m{\Ahttps?://[^\s<>"']+\z}i) {
-            push @out, qq{    <a class="btn" href="$link" target="_blank" rel="noopener noreferrer">Original Source &raquo;</a>\n};
+            $out .= qq{    <a class="btn" href="$link" target="_blank" rel="noopener noreferrer">Original Source &raquo;</a>\n};
         }
-        push @out, qq{  </div>\n};
-        push @out, qq{  <div class="reader-body">$body</div>\n};
+        $out .= qq{  </div>\n}
+              . qq{  <div class="reader-body">$body</div>\n};
     } else {
-        push @out, qq{  <div style="color:#66665e;padding:20px 0;">Select an article from the stream to read it here.</div>\n};
+        $out .= qq{  <div style="color:#66665e;padding:20px 0;">Select an article from the stream to read it here.</div>\n};
     }
-    push @out, qq{</td>\n};
-    push @out, qq{</tr></table>\n};
+    $out .= qq{</td>\n}
+          . qq{</tr></table>\n}
+          . qq{<div class="footer">PlanetWire &middot; Zero-Dependency Classic Perl 5 Aggregator &middot; Binary Store (wire.bin) + vec() Bitsets (state.bit: $stats->{read_bytes}B read / $stats->{star_bytes}B star) &middot; HTTP/1.1 Keep-Alive + ETag/304</div>\n}
+          . qq{</body>\n</html>\n};
 
-    push @out, qq{<div class="footer">PlanetWire &middot; Zero-Dependency Classic Perl 5 Aggregator &middot; Binary Store (wire.bin) + vec() Bitsets (state.bit: $stats->{read_bytes}B read / $stats->{star_bytes}B star) &middot; HTTP/1.1 Keep-Alive + ETag/304</div>\n};
-    push @out, qq{</body>\n</html>\n};
-
-    return join('', @out);
+    return $out;
 }
 
 sub render_item_page {
@@ -567,37 +580,35 @@ sub render_item_page {
     my $redir    = "/item/$it->{id}";
     my $fhref    = _build_url($it->{feed_slug}, 'all', undef);
 
-    my @out;
-    push @out, qq{<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">\n};
-    push @out, qq{<html>\n<head>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\n};
-    push @out, qq{<title>$title &mdash; PlanetWire</title>\n};
-    push @out, _common_css();
-    push @out, qq{</head>\n<body>\n};
-    push @out, _render_topbar($stats);
-
-    push @out, qq{<table class="pw-frame" cellspacing="0" cellpadding="0"><tr>\n};
-    push @out, _render_sidebar($feeds, $stats, $it->{feed_slug}, 'all');
-    push @out, qq{<td style="vertical-align:top;padding:16px 22px;background:#ffffff;">\n};
-    push @out, qq{  <div style="margin-bottom:10px;font-size:11px;"><a href="/">&laquo; Back to All Feeds</a> &middot; <a href="$fhref">More from $fname</a></div>\n};
-    push @out, qq{  <h1 style="font-family:Georgia,serif;font-size:22px;margin:0 0 8px 0;color:#1c2b39;">$title</h1>\n};
-    push @out, qq{  <div class="reader-meta">\n};
-    push @out, qq{    <b>Channel:</b> <a href="$fhref">$fname</a> &middot; <b>Author:</b> $author<br/>\n};
-    push @out, qq{    <b>Published:</b> $pub_utc &middot; <b>Ingested:</b> $ing_utc<br/>\n};
-    push @out, qq{    <b>GUID:</b> <code>$guid</code> &middot; <b>Content Hash64:</b> <code>$it->{hash}</code> &middot; <b>vec() state:</b> <code>read=$it->{read} star=$it->{starred}</code>\n};
-    push @out, qq{  </div>\n};
-    push @out, qq{  <div style="margin-bottom:14px;">\n};
-    push @out, qq{    <form class="inline-form" method="POST" action="/item/$it->{id}/read"><input type="hidden" name="redirect" value="$redir"/><button type="submit" class="btn">$read_lbl</button></form>\n};
-    push @out, qq{    <form class="inline-form" method="POST" action="/item/$it->{id}/star"><input type="hidden" name="redirect" value="$redir"/><button type="submit" class="$star_cls">$star_lbl</button></form>\n};
+    my $out = qq{<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">\n}
+            . qq{<html>\n<head>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\n}
+            . qq{<title>$title &mdash; PlanetWire</title>\n}
+            . $COMMON_CSS
+            . qq{</head>\n<body>\n}
+            . _render_topbar($stats)
+            . qq{<table class="pw-frame" cellspacing="0" cellpadding="0"><tr>\n}
+            . _render_sidebar($feeds, $stats, $it->{feed_slug}, 'all')
+            . qq{<td style="vertical-align:top;padding:16px 22px;background:#ffffff;">\n}
+            . qq{  <div style="margin-bottom:10px;font-size:11px;"><a href="/">&laquo; Back to All Feeds</a> &middot; <a href="$fhref">More from $fname</a></div>\n}
+            . qq{  <h1 style="font-family:Georgia,serif;font-size:22px;margin:0 0 8px 0;color:#1c2b39;">$title</h1>\n}
+            . qq{  <div class="reader-meta">\n}
+            . qq{    <b>Channel:</b> <a href="$fhref">$fname</a> &middot; <b>Author:</b> $author<br/>\n}
+            . qq{    <b>Published:</b> $pub_utc &middot; <b>Ingested:</b> $ing_utc<br/>\n}
+            . qq{    <b>GUID:</b> <code>$guid</code> &middot; <b>Content Hash64:</b> <code>$it->{hash}</code> &middot; <b>vec() state:</b> <code>read=$it->{read} star=$it->{starred}</code>\n}
+            . qq{  </div>\n}
+            . qq{  <div style="margin-bottom:14px;">\n}
+            . qq{    <form class="inline-form" method="POST" action="/item/$it->{id}/read"><input type="hidden" name="redirect" value="$redir"/><button type="submit" class="btn">$read_lbl</button></form>\n}
+            . qq{    <form class="inline-form" method="POST" action="/item/$it->{id}/star"><input type="hidden" name="redirect" value="$redir"/><button type="submit" class="$star_cls">$star_lbl</button></form>\n};
     if (defined($it->{link}) && $it->{link} =~ m{\Ahttps?://[^\s<>"']+\z}i) {
-        push @out, qq{    <a class="btn" href="$link" target="_blank" rel="noopener noreferrer">Open Original Article &raquo;</a>\n};
+        $out .= qq{    <a class="btn" href="$link" target="_blank" rel="noopener noreferrer">Open Original Article &raquo;</a>\n};
     }
-    push @out, qq{  </div>\n};
-    push @out, qq{  <div class="reader-body">$body</div>\n};
-    push @out, qq{</td>\n</tr></table>\n};
-    push @out, qq{<div class="footer">PlanetWire &middot; Item #$it->{id} &middot; Content-Addressed Store</div>\n};
-    push @out, qq{</body>\n</html>\n};
+    $out .= qq{  </div>\n}
+          . qq{  <div class="reader-body">$body</div>\n}
+          . qq{</td>\n</tr></table>\n}
+          . qq{<div class="footer">PlanetWire &middot; Item #$it->{id} &middot; Content-Addressed Store</div>\n}
+          . qq{</body>\n</html>\n};
 
-    return join('', @out);
+    return $out;
 }
 
 1;

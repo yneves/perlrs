@@ -75,6 +75,56 @@ sub format_slashdate {
         $h12, $min, $ampm);
 }
 
+sub _esc_html {
+    my ($s) = @_;
+    return '' unless defined $s && length($s);
+    return $s if $s !~ /[&<>"']/;
+    $s =~ s/&/&amp;/g;
+    $s =~ s/</&lt;/g;
+    $s =~ s/>/&gt;/g;
+    $s =~ s/"/&quot;/g;
+    $s =~ s/'/&#39;/g;
+    return $s;
+}
+
+sub public_story {
+    my ($s) = @_;
+    return undef unless $s;
+    my $out = {
+        id         => $s->{id},
+        title      => $s->{title},
+        author     => $s->{author},
+        topic      => $s->{topic},
+        dept       => $s->{dept},
+        url        => $s->{url},
+        body       => $s->{body},
+        score      => $s->{score},
+        created_at => $s->{created_at},
+    };
+    $out->{comment_count} = $s->{comment_count} if exists $s->{comment_count};
+    $out->{hot_score}     = $s->{hot_score}     if exists $s->{hot_score};
+    return $out;
+}
+
+sub public_comment {
+    my ($c) = @_;
+    return undef unless $c;
+    my $out = {
+        id         => $c->{id},
+        story_id   => $c->{story_id},
+        parent_id  => $c->{parent_id},
+        author     => $c->{author},
+        subject    => $c->{subject},
+        body       => $c->{body},
+        score      => $c->{score},
+        mod_tag    => $c->{mod_tag},
+        created_at => $c->{created_at},
+    };
+    $out->{depth}    = $c->{depth}    if exists $c->{depth};
+    $out->{children} = $c->{children} if exists $c->{children};
+    return $out;
+}
+
 sub new {
     my ($class, %args) = @_;
     my $data_dir = $args{data_dir} || './data';
@@ -88,6 +138,7 @@ sub new {
         wal_bytes           => 0,
         wal_frames          => 0,
         recovered_tail      => 0,
+        epoch               => 1,
         stories_by_id       => {},
         stories_by_topic    => { map { $_ => [] } @TOPICS },
         comments_by_id      => {},
@@ -103,6 +154,8 @@ sub new {
     $self->_load_or_init($args{no_seed});
     return $self;
 }
+
+sub epoch { $_[0]->{epoch} }
 
 sub close {
     my ($self) = @_;
@@ -154,18 +207,30 @@ sub _append_frame {
 
 sub _apply_story {
     my ($self, $rec) = @_;
-    my $id = int($rec->{id});
-    my $topic = $VALID_TOPICS{$rec->{topic} || ''} ? $rec->{topic} : 'AskSlashBBS';
+    my $id         = int($rec->{id});
+    my $topic      = $VALID_TOPICS{$rec->{topic} || ''} ? $rec->{topic} : 'AskSlashBBS';
+    my $title      = defined($rec->{title})  ? $rec->{title}  : 'Untitled';
+    my $author     = defined($rec->{author}) && length($rec->{author}) ? $rec->{author} : 'Anonymous Coward';
+    my $dept       = defined($rec->{dept}) && length($rec->{dept}) ? $rec->{dept} : 'from-the-late-night-hackers-dept';
+    my $url        = defined($rec->{url})    ? $rec->{url}    : '';
+    my $body       = defined($rec->{body})   ? $rec->{body}   : '';
+    my $created_at = defined($rec->{created_at}) ? int($rec->{created_at}) : $self->{base_epoch};
+
     my $story = {
-        id         => $id,
-        title      => defined($rec->{title})  ? $rec->{title}  : 'Untitled',
-        author     => defined($rec->{author}) && length($rec->{author}) ? $rec->{author} : 'Anonymous Coward',
-        topic      => $topic,
-        dept       => defined($rec->{dept}) && length($rec->{dept}) ? $rec->{dept} : 'from-the-late-night-hackers-dept',
-        url        => defined($rec->{url})    ? $rec->{url}    : '',
-        body       => defined($rec->{body})   ? $rec->{body}   : '',
-        score      => defined($rec->{score})  ? int($rec->{score}) : 1,
-        created_at => defined($rec->{created_at}) ? int($rec->{created_at}) : $self->{base_epoch},
+        id          => $id,
+        title       => $title,
+        author      => $author,
+        topic       => $topic,
+        dept        => $dept,
+        url         => $url,
+        body        => $body,
+        score       => defined($rec->{score}) ? int($rec->{score}) : 1,
+        created_at  => $created_at,
+        title_html  => _esc_html($title),
+        author_html => _esc_html($author),
+        dept_html   => _esc_html($dept),
+        body_html   => _esc_html($body),
+        date_str    => format_slashdate($created_at),
     };
 
     my $existed = exists $self->{stories_by_id}{$id};
@@ -176,6 +241,7 @@ sub _apply_story {
         $self->{story_comment_count}{$id} = 0  unless exists $self->{story_comment_count}{$id};
     }
     $self->{next_story_id} = $id + 1 if $id >= $self->{next_story_id};
+    $self->{epoch}++;
     return $story;
 }
 
@@ -189,16 +255,25 @@ sub _apply_comment {
     my $score = defined($rec->{score}) ? int($rec->{score}) : 1;
     $score = max(-1, min(5, $score));
 
+    my $author     = defined($rec->{author}) && length($rec->{author}) ? $rec->{author} : 'Anonymous Coward';
+    my $subject    = defined($rec->{subject}) && length($rec->{subject}) ? $rec->{subject} : 'Re: Untitled';
+    my $body       = defined($rec->{body}) ? $rec->{body} : '';
+    my $created_at = defined($rec->{created_at}) ? int($rec->{created_at}) : $self->{base_epoch};
+
     my $comment = {
-        id         => $id,
-        story_id   => $story_id,
-        parent_id  => $parent_id,
-        author     => defined($rec->{author}) && length($rec->{author}) ? $rec->{author} : 'Anonymous Coward',
-        subject    => defined($rec->{subject}) && length($rec->{subject}) ? $rec->{subject} : 'Re: Untitled',
-        body       => defined($rec->{body}) ? $rec->{body} : '',
-        score      => $score,
-        mod_tag    => defined($rec->{mod_tag}) ? $rec->{mod_tag} : '',
-        created_at => defined($rec->{created_at}) ? int($rec->{created_at}) : $self->{base_epoch},
+        id           => $id,
+        story_id     => $story_id,
+        parent_id    => $parent_id,
+        author       => $author,
+        subject      => $subject,
+        body         => $body,
+        score        => $score,
+        mod_tag      => defined($rec->{mod_tag}) ? $rec->{mod_tag} : '',
+        created_at   => $created_at,
+        subject_html => _esc_html($subject),
+        author_html  => _esc_html($author),
+        body_html    => _esc_html($body),
+        date_str     => format_utc($created_at),
     };
 
     my $existed = exists $self->{comments_by_id}{$id};
@@ -211,6 +286,7 @@ sub _apply_comment {
         $self->{story_comment_count}{$story_id} = ($self->{story_comment_count}{$story_id} || 0) + 1;
     }
     $self->{next_comment_id} = $id + 1 if $id >= $self->{next_comment_id};
+    $self->{epoch}++;
     return $comment;
 }
 
@@ -227,6 +303,7 @@ sub _apply_moderate {
         my $s = $self->{stories_by_id}{$target_id};
         return undef unless $s;
         $s->{score} = max(0, $s->{score} + $delta);
+        $self->{epoch}++;
         return $s;
     }
 
@@ -235,6 +312,7 @@ sub _apply_moderate {
     my $new_score = max(-1, min(5, $c->{score} + $delta));
     $c->{score}   = $new_score;
     $c->{mod_tag} = $tag if length($tag) && exists $MOD_TAGS{$tag};
+    $self->{epoch}++;
     return $c;
 }
 
@@ -482,11 +560,11 @@ sub compact {
 
     for my $sid (sort { $a <=> $b } keys %{ $self->{stories_by_id} }) {
         my $s = $self->{stories_by_id}{$sid};
-        $write_all->(_encode_frame($OP_STORY, $s->{created_at}, $s));
+        $write_all->(_encode_frame($OP_STORY, $s->{created_at}, public_story($s)));
     }
     for my $cid (sort { $a <=> $b } keys %{ $self->{comments_by_id} }) {
         my $c = $self->{comments_by_id}{$cid};
-        $write_all->(_encode_frame($OP_COMMENT, $c->{created_at}, $c));
+        $write_all->(_encode_frame($OP_COMMENT, $c->{created_at}, public_comment($c)));
     }
 
     flock($tfh, LOCK_UN);
@@ -496,6 +574,7 @@ sub compact {
 
     $self->{wal_frames} = $frames;
     $self->_open_wal_append();
+    $self->{epoch}++;
     return { frames => $frames, bytes => $self->{wal_bytes} };
 }
 
@@ -546,8 +625,9 @@ sub hot_score {
 
 sub list_stories {
     my ($self, %opts) = @_;
-    my $topic = $opts{topic} || '';
-    my $sort  = $opts{sort}  || 'hot';
+    my $topic  = $opts{topic}  || '';
+    my $sort   = $opts{sort}   || 'hot';
+    my $public = $opts{public} ? 1 : 0;
 
     my @ids;
     if (length($topic) && $VALID_TOPICS{$topic}) {
@@ -556,21 +636,43 @@ sub list_stories {
         @ids = keys %{ $self->{stories_by_id} };
     }
 
+    my $sby    = $self->{stories_by_id};
+    my $cc_map = $self->{story_comment_count};
     my $max_ts = $self->{base_epoch};
     for my $id (@ids) {
-        my $ts = $self->{stories_by_id}{$id}{created_at};
+        my $ts = $sby->{$id}{created_at};
         $max_ts = $ts if $ts > $max_ts;
     }
 
     my @items;
     for my $id (@ids) {
-        my $s  = $self->{stories_by_id}{$id};
-        my $hs = $self->hot_score($s, $max_ts);
-        push @items, {
-            %$s,
-            comment_count => $self->{story_comment_count}{$id} || 0,
-            hot_score     => sprintf('%.2f', $hs) + 0,
-        };
+        my $s   = $sby->{$id};
+        my $cc  = $cc_map->{$id} || 0;
+        my $age = ($max_ts - $s->{created_at}) / 3600.0;
+        $age = 0 if $age < 0;
+        my $hs  = ($s->{score} * 3.0 + $cc * 1.75 + 2.0) / (1.0 + ($age / 18.0));
+        my $hs2 = sprintf('%.2f', $hs) + 0;
+        if ($public) {
+            push @items, {
+                id            => $s->{id},
+                title         => $s->{title},
+                author        => $s->{author},
+                topic         => $s->{topic},
+                dept          => $s->{dept},
+                url           => $s->{url},
+                body          => $s->{body},
+                score         => $s->{score},
+                created_at    => $s->{created_at},
+                comment_count => $cc,
+                hot_score     => $hs2,
+            };
+        } else {
+            push @items, {
+                %$s,
+                comment_count => $cc,
+                hot_score     => $hs2,
+            };
+        }
     }
 
     if ($sort eq 'new') {
@@ -583,7 +685,7 @@ sub list_stories {
 }
 
 sub _build_comment_subtree {
-    my ($self, $story_id, $parent_id, $depth, $has_thresh, $threshold, $total_ref, $hidden_ref) = @_;
+    my ($self, $story_id, $parent_id, $depth, $has_thresh, $threshold, $total_ref, $hidden_ref, $public) = @_;
     my $key  = "$story_id:$parent_id";
     my $kids = $self->{children_by_parent}{$key};
     return [] unless $kids && @$kids;
@@ -600,31 +702,47 @@ sub _build_comment_subtree {
         my $c = $cby->{$cid};
         $$total_ref++;
         my $child_nodes = $self->_build_comment_subtree(
-            $story_id, $cid, $depth + 1, $has_thresh, $threshold, $total_ref, $hidden_ref
+            $story_id, $cid, $depth + 1, $has_thresh, $threshold, $total_ref, $hidden_ref, $public
         );
         if ($has_thresh && $c->{score} < $threshold) {
             $$hidden_ref++;
             push @nodes, @$child_nodes if @$child_nodes;
             next;
         }
-        push @nodes, {
-            %$c,
-            depth    => $depth,
-            children => $child_nodes,
-        };
+        if ($public) {
+            push @nodes, {
+                id         => $c->{id},
+                story_id   => $c->{story_id},
+                parent_id  => $c->{parent_id},
+                author     => $c->{author},
+                subject    => $c->{subject},
+                body       => $c->{body},
+                score      => $c->{score},
+                mod_tag    => $c->{mod_tag},
+                created_at => $c->{created_at},
+                depth      => $depth,
+                children   => $child_nodes,
+            };
+        } else {
+            push @nodes, {
+                %$c,
+                depth    => $depth,
+                children => $child_nodes,
+            };
+        }
     }
     return \@nodes;
 }
 
 sub get_comment_tree {
-    my ($self, $story_id, $threshold) = @_;
+    my ($self, $story_id, $threshold, $public) = @_;
     $story_id = int($story_id || 0);
     return ([], 0, 0) unless exists $self->{stories_by_id}{$story_id};
 
     my $has_thresh = defined $threshold;
     my $total      = 0;
     my $hidden     = 0;
-    my $tree = $self->_build_comment_subtree($story_id, 0, 0, $has_thresh, $threshold, \$total, \$hidden);
+    my $tree = $self->_build_comment_subtree($story_id, 0, 0, $has_thresh, $threshold, \$total, \$hidden, $public ? 1 : 0);
     return ($tree, $total, $hidden);
 }
 

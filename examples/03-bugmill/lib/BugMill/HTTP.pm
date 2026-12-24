@@ -20,12 +20,15 @@ my %STATUS_TEXT = (
     409 => 'Conflict',
     413 => 'Payload Too Large',
     500 => 'Internal Server Error',
+    501 => 'Not Implemented',
 );
 
 my $MAX_HEADER_BYTES = 32768;
 my $MAX_BODY_BYTES   = 1048576;
 my $IDLE_TIMEOUT_SEC = 30;
 my $MAX_CONNS        = 256;
+
+my $EMPTY_HASH = {};
 
 sub new {
     my ($class, %args) = @_;
@@ -35,14 +38,31 @@ sub new {
         handler      => $args{handler} || die("BugMill::HTTP requires handler"),
         max_requests => defined $args{max_requests} ? int($args{max_requests}) : 0,
         idle_timeout => defined $args{idle_timeout} ? $args{idle_timeout} : $IDLE_TIMEOUT_SEC,
+        lazy_query   => $args{lazy_query} ? 1 : 0,
         listen_sock  => undef,
         listen_fd    => undef,
         conns        => {},
+        fd_list      => [],
+        fds_dirty    => 0,
         rin          => '',
         win          => '',
+        win_cnt      => 0,
         total_reqs   => 0,
         stop         => 0,
         last_sweep   => time(),
+        _get_req     => {
+            method     => 'GET',
+            target     => '/',
+            path       => '/',
+            query_str  => '',
+            query      => $EMPTY_HASH,
+            http_ver   => '1.1',
+            headers    => $EMPTY_HASH,
+            body       => '',
+            form       => $EMPTY_HASH,
+            json       => undef,
+            json_error => undef,
+        },
     };
     return bless $self, $class;
 }
@@ -55,8 +75,8 @@ sub status_reason {
 sub url_decode {
     my ($s) = @_;
     return '' unless defined $s;
-    $s =~ tr/+/ /;
-    $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
+    $s =~ tr/+/ / if index($s, '+') >= 0;
+    $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg if index($s, '%') >= 0;
     return $s;
 }
 
@@ -64,11 +84,34 @@ sub parse_query {
     my ($qs) = @_;
     my %out;
     return \%out unless defined $qs && length($qs);
+    if (index($qs, '&') < 0) {
+        my $eq = index($qs, '=');
+        my ($k, $v);
+        if ($eq >= 0) {
+            $k = substr($qs, 0, $eq);
+            $v = substr($qs, $eq + 1);
+        } else {
+            $k = $qs;
+            $v = '';
+        }
+        $k = url_decode($k) if index($k, '+') >= 0 || index($k, '%') >= 0;
+        $v = url_decode($v) if index($v, '+') >= 0 || index($v, '%') >= 0;
+        $out{$k} = $v if length($k);
+        return \%out;
+    }
     for my $pair (split /&/, $qs) {
         next unless length($pair);
-        my ($k, $v) = split /=/, $pair, 2;
-        $k = url_decode($k);
-        $v = defined $v ? url_decode($v) : '';
+        my $eq = index($pair, '=');
+        my ($k, $v);
+        if ($eq >= 0) {
+            $k = substr($pair, 0, $eq);
+            $v = substr($pair, $eq + 1);
+        } else {
+            $k = $pair;
+            $v = '';
+        }
+        $k = url_decode($k) if index($k, '+') >= 0 || index($k, '%') >= 0;
+        $v = url_decode($v) if index($v, '+') >= 0 || index($v, '%') >= 0;
         next unless length($k);
         if (exists $out{$k}) {
             $out{$k} = $out{$k} . ',' . $v;
@@ -110,6 +153,9 @@ sub start {
     $self->{port}        = $sock->sockport;
     $self->{rin}         = '';
     $self->{win}         = '';
+    $self->{win_cnt}     = 0;
+    $self->{fd_list}     = [];
+    $self->{fds_dirty}   = 0;
     vec($self->{rin}, $fd, 1) = 1;
     return $self->{port};
 }
@@ -134,8 +180,11 @@ sub close_all {
         $self->{listen_sock} = undef;
         $self->{listen_fd}   = undef;
     }
-    $self->{rin} = '';
-    $self->{win} = '';
+    $self->{rin}       = '';
+    $self->{win}       = '';
+    $self->{win_cnt}   = 0;
+    $self->{fd_list}   = [];
+    $self->{fds_dirty} = 0;
 }
 
 sub _close_conn {
@@ -143,12 +192,17 @@ sub _close_conn {
     my $c = delete $self->{conns}{$fd};
     return unless $c;
     vec($self->{rin}, $fd, 1) = 0;
-    vec($self->{win}, $fd, 1) = 0;
+    if ($c->{in_win}) {
+        $c->{in_win} = 0;
+        vec($self->{win}, $fd, 1) = 0;
+        $self->{win_cnt}-- if $self->{win_cnt} > 0;
+    }
+    $self->{fds_dirty} = 1;
     eval { close($c->{sock}); };
 }
 
 sub _accept_pending {
-    my ($self) = @_;
+    my ($self, $now) = @_;
     return if $self->{stop};
     my $listen = $self->{listen_sock};
     return unless $listen;
@@ -174,18 +228,20 @@ sub _accept_pending {
             rbuf        => '',
             wbuf        => '',
             woff        => 0,
+            in_win      => 0,
             close_after => 0,
-            last_active => time(),
+            last_active => defined $now ? $now : $self->{last_sweep},
             reqs        => 0,
         };
         vec($self->{rin}, $cfd, 1) = 1;
+        $self->{fds_dirty} = 1;
     }
 }
 
-sub _queue_response {
-    my ($self, $c, $resp, $keep_alive) = @_;
+sub _build_wire {
+    my ($resp, $keep_alive) = @_;
     my $status = $resp->{status} || 200;
-    my $reason = status_reason($status);
+    my $reason = $STATUS_TEXT{$status} || 'Unknown';
     my $body   = defined $resp->{body} ? $resp->{body} : '';
     my $ctype  = $resp->{content_type} || 'text/plain; charset=utf-8';
     my $conn_h = $keep_alive ? 'keep-alive' : 'close';
@@ -197,33 +253,90 @@ sub _queue_response {
             . "Content-Length: $blen\r\n"
             . "Connection: $conn_h\r\n";
 
-    if ($resp->{headers} && ref($resp->{headers}) eq 'HASH') {
-        for my $k (sort keys %{ $resp->{headers} }) {
-            my $v = $resp->{headers}{$k};
+    my $extra = $resp->{headers};
+    if ($extra && ref($extra) eq 'HASH' && scalar(keys %$extra)) {
+        for my $k (sort keys %$extra) {
+            my $v = $extra->{$k};
             next unless defined $v;
-            $v =~ s/[\r\n]+/ /g;
+            $v =~ s/[\r\n]+/ /g if index($v, "\r") >= 0 || index($v, "\n") >= 0;
             $hdr .= "$k: $v\r\n";
         }
     }
-    $hdr .= "\r\n";
+    return $hdr . "\r\n" . $body;
+}
 
-    # Coalesce header + body into a single write buffer for one-syscall flush
+sub _queue_response {
+    my ($self, $c, $resp, $keep_alive, $now) = @_;
+    my $wire;
+    if ($keep_alive) {
+        $wire = $resp->{_wire_ka};
+        if (!defined $wire) {
+            $wire = _build_wire($resp, 1);
+            $resp->{_wire_ka} = $wire if $resp->{_cacheable};
+        }
+    } else {
+        $wire = $resp->{_wire_close};
+        if (!defined $wire) {
+            $wire = _build_wire($resp, 0);
+            $resp->{_wire_close} = $wire if $resp->{_cacheable};
+        }
+    }
+
+    # Fast-path single-buffer coalesced syswrite inline when no backlog exists
+    if ($c->{wbuf} eq '') {
+        my $wlen = length($wire);
+        my $n = syswrite($c->{sock}, $wire, $wlen, 0);
+        if (defined $n && $n == $wlen) {
+            $c->{last_active} = $now if defined $now;
+            if (!$keep_alive) {
+                $self->_close_conn($c->{fd});
+            }
+            return;
+        }
+        my $fd = $c->{fd};
+        if (defined $n && $n > 0) {
+            $c->{wbuf} = $wire;
+            $c->{woff} = $n;
+            $c->{last_active} = $now if defined $now;
+            $c->{close_after} = 1 if !$keep_alive;
+            if (!$c->{in_win}) {
+                $c->{in_win} = 1;
+                vec($self->{win}, $fd, 1) = 1;
+                $self->{win_cnt}++;
+            }
+            return;
+        }
+        if (!defined $n && ($! == EAGAIN || $! == EINTR)) {
+            $c->{wbuf} = $wire;
+            $c->{woff} = 0;
+            $c->{close_after} = 1 if !$keep_alive;
+            if (!$c->{in_win}) {
+                $c->{in_win} = 1;
+                vec($self->{win}, $fd, 1) = 1;
+                $self->{win_cnt}++;
+            }
+            return;
+        }
+        $self->_close_conn($fd);
+        return;
+    }
+
     if ($c->{woff} > 0 && $c->{woff} >= length($c->{wbuf})) {
-        $c->{wbuf} = $hdr . $body;
+        $c->{wbuf} = $wire;
         $c->{woff} = 0;
     } else {
-        $c->{wbuf} .= $hdr . $body;
+        $c->{wbuf} .= $wire;
     }
 
     if (!$keep_alive) {
         $c->{close_after} = 1;
     }
 
-    $self->_flush_conn($c);
+    $self->_flush_conn($c, $now);
 }
 
 sub _flush_conn {
-    my ($self, $c) = @_;
+    my ($self, $c, $now) = @_;
     my $fd = $c->{fd};
     my $total = length($c->{wbuf});
     while ($c->{woff} < $total) {
@@ -231,10 +344,14 @@ sub _flush_conn {
         my $n = syswrite($c->{sock}, $c->{wbuf}, $rem, $c->{woff});
         if (defined $n && $n > 0) {
             $c->{woff} += $n;
-            $c->{last_active} = time();
+            $c->{last_active} = $now if defined $now;
         } elsif (!defined $n) {
             if ($! == EAGAIN || $! == EINTR) {
-                vec($self->{win}, $fd, 1) = 1;
+                if (!$c->{in_win}) {
+                    $c->{in_win} = 1;
+                    vec($self->{win}, $fd, 1) = 1;
+                    $self->{win_cnt}++;
+                }
                 return 0;
             }
             $self->_close_conn($fd);
@@ -247,7 +364,11 @@ sub _flush_conn {
     # Write buffer completely drained
     $c->{wbuf} = '';
     $c->{woff} = 0;
-    vec($self->{win}, $fd, 1) = 0;
+    if ($c->{in_win}) {
+        $c->{in_win} = 0;
+        vec($self->{win}, $fd, 1) = 0;
+        $self->{win_cnt}-- if $self->{win_cnt} > 0;
+    }
     if ($c->{close_after}) {
         $self->_close_conn($fd);
         return 1;
@@ -256,59 +377,190 @@ sub _flush_conn {
 }
 
 sub _process_buffer {
-    my ($self, $c) = @_;
-    my $fd = $c->{fd};
+    my ($self, $c, $now) = @_;
+    my $fd         = $c->{fd};
+    my $conns      = $self->{conns};
+    my $handler    = $self->{handler};
+    my $lazy_query = $self->{lazy_query};
+    my $max_reqs   = $self->{max_requests};
+    my $get_req    = $self->{_get_req};
 
-    while (1) {
-        last unless exists $self->{conns}{$fd};
-        my $hdr_end = index($c->{rbuf}, "\r\n\r\n");
+    while (exists $conns->{$fd}) {
+        my $rbuf     = $c->{rbuf};
+        my $rbuf_len = length($rbuf);
+        return if $rbuf_len == 0;
+
+        my $hdr_end = index($rbuf, "\r\n\r\n");
         if ($hdr_end < 0) {
-            if (length($c->{rbuf}) > $MAX_HEADER_BYTES) {
-                $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Header too large\n"), 0);
+            if ($rbuf_len > $MAX_HEADER_BYTES) {
+                $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Header too large\n"), 0, $now);
             }
             return;
         }
-
-        my $hdr_block = substr($c->{rbuf}, 0, $hdr_end);
-        my @lines = split /\r\n/, $hdr_block;
-        my $req_line = shift @lines;
-        if (!defined $req_line || $req_line !~ m{^([A-Z]+)\s+(\S+)\s+HTTP/(1\.[01])$}) {
-            $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Malformed request line\n"), 0);
+        if ($hdr_end > $MAX_HEADER_BYTES) {
+            $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Header too large\n"), 0, $now);
             return;
         }
-        my ($method, $target, $http_ver) = ($1, $2, $3);
 
+        my $rl_end = index($rbuf, "\r\n");
+        my $sp1    = index($rbuf, ' ');
+        if ($sp1 <= 0 || $sp1 >= $rl_end) {
+            $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Malformed request line\n"), 0, $now);
+            return;
+        }
+        my $method = substr($rbuf, 0, $sp1);
+        my $sp2    = index($rbuf, ' ', $sp1 + 1);
+        if ($sp2 <= $sp1 + 1 || $sp2 >= $rl_end) {
+            $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Malformed request line\n"), 0, $now);
+            return;
+        }
+        my $target  = substr($rbuf, $sp1 + 1, $sp2 - $sp1 - 1);
+        my $ver_str = substr($rbuf, $sp2 + 1, $rl_end - $sp2 - 1);
+        my $http_ver;
+        if ($ver_str eq 'HTTP/1.1') {
+            $http_ver = '1.1';
+        } elsif ($ver_str eq 'HTTP/1.0') {
+            $http_ver = '1.0';
+        } else {
+            $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Malformed request line\n"), 0, $now);
+            return;
+        }
+
+        # Ultra-fast zero-regex, zero-header-split path for simple GET requests
+        if ($method eq 'GET') {
+            my $is_simple_get = 1;
+            my $keep_alive;
+            if ($rl_end < $hdr_end) {
+                # Case-insensitive check for Content-Length or Transfer-Encoding on GET fast path
+                my $hdr_lc = lc(substr($rbuf, $rl_end, $hdr_end - $rl_end));
+                if (index($hdr_lc, "\r\ncontent-length:") >= 0
+                    || index($hdr_lc, "\r\ntransfer-encoding:") >= 0)
+                {
+                    $is_simple_get = 0;
+                } else {
+                    my $ka_pos = ($http_ver eq '1.1') ? index($rbuf, "\r\nConnection: keep-alive\r\n", $rl_end) : -1;
+                    if ($ka_pos >= 0 && $ka_pos < $hdr_end) {
+                        $keep_alive = 1;
+                    } else {
+                        my $cpos = index($hdr_lc, "\r\nconnection:");
+                        if ($cpos >= 0) {
+                            my $vstart = $cpos + 13;
+                            my $vend   = index($hdr_lc, "\r\n", $vstart);
+                            my $cval   = ($vend >= 0)
+                                ? substr($hdr_lc, $vstart, $vend - $vstart)
+                                : substr($hdr_lc, $vstart);
+                            $keep_alive = ($http_ver eq '1.1')
+                                ? (index($cval, 'close') >= 0 ? 0 : 1)
+                                : (index($cval, 'keep-alive') >= 0 ? 1 : 0);
+                        } else {
+                            $keep_alive = ($http_ver eq '1.1') ? 1 : 0;
+                        }
+                    }
+                }
+            } else {
+                $keep_alive = ($http_ver eq '1.1') ? 1 : 0;
+            }
+
+            if ($is_simple_get) {
+                my $need = $hdr_end + 4;
+                if ($rbuf_len == $need) {
+                    $c->{rbuf} = '';
+                } else {
+                    $c->{rbuf} = substr($rbuf, $need);
+                }
+
+                my $qpos = index($target, '?');
+                my ($path, $qs);
+                if ($qpos >= 0) {
+                    $path = substr($target, 0, $qpos);
+                    $qs   = substr($target, $qpos + 1);
+                } else {
+                    $path = $target;
+                    $qs   = '';
+                }
+                $path = '/' unless length($path);
+
+                $self->{total_reqs}++;
+                $c->{reqs}++;
+                if ($max_reqs > 0 && $self->{total_reqs} >= $max_reqs) {
+                    $keep_alive = 0;
+                    $self->{stop} = 1;
+                }
+
+                $get_req->{target}    = $target;
+                $get_req->{path}      = $path;
+                $get_req->{query_str} = $qs;
+                $get_req->{query}     = ($qs eq '') ? $EMPTY_HASH : ($lazy_query ? undef : parse_query($qs));
+                $get_req->{http_ver}  = $http_ver;
+
+                my $resp = eval { $handler->($get_req) };
+                if ($@ || !ref($resp)) {
+                    my $err = $@ || 'Handler returned empty response';
+                    $resp = http_response(500, 'text/plain; charset=utf-8', "Internal Server Error: $err\n");
+                }
+
+                $self->_queue_response($c, $resp, $keep_alive, $now);
+                last if !$keep_alive;
+                next;
+            }
+        }
+
+        # Full header + Content-Length + JSON/form body parser for POST / non-simple requests
         my %headers;
-        for my $line (@lines) {
-            my ($hk, $hv) = split /:\s*/, $line, 2;
-            next unless defined $hk && defined $hv;
-            $headers{lc($hk)} = $hv;
+        if ($rl_end < $hdr_end) {
+            my $hdr_rest = substr($rbuf, $rl_end + 2, $hdr_end - $rl_end - 2);
+            for my $line (split /\r\n/, $hdr_rest) {
+                my $colon = index($line, ':');
+                next if $colon <= 0;
+                my $hk = lc(substr($line, 0, $colon));
+                my $hv = substr($line, $colon + 1);
+                $hv =~ s/^\s+//;
+                $hv =~ s/\s+$//;
+                $headers{$hk} = $hv;
+            }
+        }
+
+        if (exists $headers{'transfer-encoding'}) {
+            $c->{rbuf} = '';
+            $self->_queue_response($c, http_response(501, 'text/plain; charset=utf-8', "Transfer-Encoding Not Implemented\n"), 0, $now);
+            return;
         }
 
         my $clen = 0;
         if (defined $headers{'content-length'}) {
             if ($headers{'content-length'} !~ /^\d+$/) {
-                $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Invalid Content-Length\n"), 0);
+                $self->_queue_response($c, http_response(400, 'text/plain; charset=utf-8', "Invalid Content-Length\n"), 0, $now);
                 return;
             }
             $clen = int($headers{'content-length'});
             if ($clen > $MAX_BODY_BYTES) {
-                $self->_queue_response($c, http_response(413, 'text/plain; charset=utf-8', "Payload Too Large\n"), 0);
+                $self->_queue_response($c, http_response(413, 'text/plain; charset=utf-8', "Payload Too Large\n"), 0, $now);
                 return;
             }
         }
 
         my $need = $hdr_end + 4 + $clen;
-        return if length($c->{rbuf}) < $need;
+        return if $rbuf_len < $need;
 
-        my $body = $clen > 0 ? substr($c->{rbuf}, $hdr_end + 4, $clen) : '';
-        substr($c->{rbuf}, 0, $need, '');
+        my $body = $clen > 0 ? substr($rbuf, $hdr_end + 4, $clen) : '';
+        if ($rbuf_len == $need) {
+            $c->{rbuf} = '';
+        } else {
+            $c->{rbuf} = substr($rbuf, $need);
+        }
 
-        my ($path, $qs) = split /\?/, $target, 2;
-        $path = '/' unless defined $path && length($path);
-        $qs   = ''  unless defined $qs;
+        my $qpos = index($target, '?');
+        my ($path, $qs);
+        if ($qpos >= 0) {
+            $path = substr($target, 0, $qpos);
+            $qs   = substr($target, $qpos + 1);
+        } else {
+            $path = $target;
+            $qs   = '';
+        }
+        $path = '/' unless length($path);
 
-        my $query = parse_query($qs);
+        my $query = ($qs eq '') ? {} : parse_query($qs);
         my $ctype = lc($headers{'content-type'} || '');
         my $form  = {};
         my $json  = undef;
@@ -335,7 +587,7 @@ sub _process_buffer {
 
         $self->{total_reqs}++;
         $c->{reqs}++;
-        if ($self->{max_requests} > 0 && $self->{total_reqs} >= $self->{max_requests}) {
+        if ($max_reqs > 0 && $self->{total_reqs} >= $max_reqs) {
             $keep_alive = 0;
             $self->{stop} = 1;
         }
@@ -354,13 +606,13 @@ sub _process_buffer {
             json_error => $json_err,
         };
 
-        my $resp = eval { $self->{handler}->($req) };
+        my $resp = eval { $handler->($req) };
         if ($@ || !ref($resp)) {
             my $err = $@ || 'Handler returned empty response';
             $resp = http_response(500, 'text/plain; charset=utf-8', "Internal Server Error: $err\n");
         }
 
-        $self->_queue_response($c, $resp, $keep_alive);
+        $self->_queue_response($c, $resp, $keep_alive, $now);
         last if !$keep_alive;
     }
 }
@@ -369,56 +621,86 @@ sub tick {
     my ($self, $timeout) = @_;
     $timeout = 0.05 unless defined $timeout;
 
-    my $rout = $self->{rin};
-    my $wout = $self->{win};
-    my $n = select($rout, $wout, undef, $timeout);
+    my $rout    = $self->{rin};
+    my $has_win = $self->{win_cnt} > 0 ? 1 : 0;
+    my $wout;
+    my $n;
+    if ($has_win) {
+        $wout = $self->{win};
+        $n = select($rout, $wout, undef, $timeout);
+    } else {
+        $n = select($rout, undef, undef, $timeout);
+    }
     if (!defined $n || $n < 0) {
         return 0 if $! == EINTR;
         return 0;
     }
 
+    # Call Time::HiRes::time() at most once per select() tick
+    my $now = time();
+
     if ($n > 0) {
+        my $rem = $n;
         my $lfd = $self->{listen_fd};
         if (defined $lfd && vec($rout, $lfd, 1)) {
-            $self->_accept_pending();
+            $self->_accept_pending($now);
+            $rem--;
         }
 
-        my @fds = keys %{ $self->{conns} };
-        for my $fd (@fds) {
-            my $c = $self->{conns}{$fd};
-            next unless $c;
-            if (vec($rout, $fd, 1)) {
-                my $chunk = '';
-                my $r = sysread($c->{sock}, $chunk, 16384);
-                if (defined $r && $r > 0) {
-                    $c->{rbuf} .= $chunk;
-                    $c->{last_active} = time();
-                    $self->_process_buffer($c);
-                } elsif (defined $r && $r == 0) {
-                    if ($c->{woff} < length($c->{wbuf})) {
-                        $c->{close_after} = 1;
-                        vec($self->{rin}, $fd, 1) = 0;
-                    } else {
-                        $self->_close_conn($fd);
-                    }
-                    next;
-                } else {
-                    if ($! != EAGAIN && $! != EINTR) {
-                        $self->_close_conn($fd);
+        if ($rem > 0) {
+            my $conns = $self->{conns};
+            if ($self->{fds_dirty}) {
+                $self->{fd_list}   = [ keys %$conns ];
+                $self->{fds_dirty} = 0;
+            }
+            my $fds = $self->{fd_list};
+            for my $fd (@$fds) {
+                my $c = $conns->{$fd};
+                next unless $c;
+                if (vec($rout, $fd, 1)) {
+                    $rem--;
+                    my $chunk = '';
+                    my $r = sysread($c->{sock}, $chunk, 16384);
+                    if (defined $r && $r > 0) {
+                        if ($c->{rbuf} eq '') {
+                            $c->{rbuf} = $chunk;
+                        } else {
+                            $c->{rbuf} .= $chunk;
+                        }
+                        $c->{last_active} = $now;
+                        $self->_process_buffer($c, $now);
+                    } elsif (defined $r && $r == 0) {
+                        if ($c->{woff} < length($c->{wbuf})) {
+                            $c->{close_after} = 1;
+                            vec($self->{rin}, $fd, 1) = 0;
+                        } else {
+                            $self->_close_conn($fd);
+                        }
+                        last if $rem <= 0 && !$has_win;
                         next;
+                    } else {
+                        if ($! != EAGAIN && $! != EINTR) {
+                            $self->_close_conn($fd);
+                            last if $rem <= 0 && !$has_win;
+                            next;
+                        }
+                    }
+                    last if $rem <= 0 && !$has_win;
+                }
+                if ($has_win) {
+                    $c = $conns->{$fd};
+                    next unless $c;
+                    if (vec($wout, $fd, 1)) {
+                        $rem--;
+                        $self->_flush_conn($c, $now);
+                        last if $rem <= 0;
                     }
                 }
-            }
-            $c = $self->{conns}{$fd};
-            next unless $c;
-            if (vec($wout, $fd, 1)) {
-                $self->_flush_conn($c);
             }
         }
     }
 
     # Periodic idle connection sweep
-    my $now = time();
     if ($now - $self->{last_sweep} >= 5) {
         $self->{last_sweep} = $now;
         for my $fd (keys %{ $self->{conns} }) {

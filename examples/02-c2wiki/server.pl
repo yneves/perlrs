@@ -30,6 +30,7 @@ my $host         = '127.0.0.1';
 my $port         = 8082;
 my $data_dir     = "$SCRIPT_DIR/data";
 my $max_requests = 0;
+my $no_cache     = 0;
 my $self_test    = 0;
 
 my @args = @ARGV;
@@ -47,6 +48,8 @@ while (@args) {
     } elsif ($arg eq '--max-requests') {
         $max_requests = shift @args;
         die "Missing value for --max-requests\n" unless defined $max_requests && $max_requests =~ /^\d+$/;
+    } elsif ($arg eq '--no-cache') {
+        $no_cache = 1;
     } elsif ($arg eq '--self-test') {
         $self_test = 1;
     } elsif ($arg eq '--help' || $arg eq '-h') {
@@ -63,7 +66,7 @@ if ($self_test) {
 }
 
 my $db  = C2Wiki::DB->new(data_dir => $data_dir);
-my $app = C2Wiki::App->new(db => $db);
+my $app = C2Wiki::App->new(db => $db, no_cache => $no_cache);
 my $srv = C2Wiki::HTTP->new(
     host         => $host,
     port         => $port,
@@ -91,6 +94,7 @@ Options:
   --port <port>          TCP port, 0 for ephemeral (default: 8082)
   --data-dir <dir>       Directory for wiki.revlog (default: ./data)
   --max-requests <n>     Exit after handling N HTTP requests (default: 0 = unlimited)
+  --no-cache             Disable epoch-validated GET response cache
   --self-test            Run end-to-end verification suite and exit
   --help, -h             Show this help message
 USAGE
@@ -337,7 +341,16 @@ sub run_self_test {
         $r = _http_exchange($srv, $cli, "GET /recent HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
         _assert($r->{status} == 200 && index($r->{body}, 'RecentChanges') >= 0 && index($r->{body}, 'PersistenceCheck') >= 0, "GET /recent renders RecentChanges table");
 
-        # Request 9 (same socket): POST /wiki/LiveCreatedPage (JSON)
+        # Request 9 (same socket): Pre-warm cache for missing page & search before POST
+        $r = _http_exchange($srv, $cli, "GET /wiki/LiveCreatedPage HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
+        _assert($r->{status} == 404, "GET /wiki/LiveCreatedPage before creation -> 404 (cached)");
+
+        # Request 10 (same socket): Pre-warm search cache before POST
+        $r = _http_exchange($srv, $cli, "GET /api/search?q=zxqtoken9942 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
+        _assert($r->{status} == 200 && _decode_body($r)->{total} == 0, "GET /api/search before creation -> 0 hits (cached)");
+
+        # Request 11 (same socket): POST /wiki/LiveCreatedPage (JSON)
+        my $epoch_before = $db2->epoch();
         my $jbody = encode_json({
             author  => 'ApiBot',
             summary => 'Created via JSON API',
@@ -349,48 +362,68 @@ sub run_self_test {
             . length($jbody) . "\r\n\r\n" . $jbody
         );
         _assert($r->{status} == 201, "POST /wiki/LiveCreatedPage (JSON) -> 201");
+        _assert($db2->epoch() == $epoch_before + 1, "POST bumped DB epoch monotonically");
         my $pj = _decode_body($r);
         _assert($pj->{version} == 1 && $pj->{title} eq 'LiveCreatedPage', "POST JSON response valid");
 
-        # Request 10 (same socket): POST /wiki/LiveCreatedPage (URL-encoded form -> rev 2)
+        # Request 12 (same socket): Verify GET /wiki/LiveCreatedPage immediately reflects v1 (0ms staleness)
+        $r = _http_exchange($srv, $cli, "GET /wiki/LiveCreatedPage HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
+        _assert($r->{status} == 200 && index($r->{body}, 'zxqtoken9942') >= 0, "GET /wiki/LiveCreatedPage immediately updated after POST v1");
+
+        # Request 13 (same socket): Verify GET /api/search immediately reflects v1 (0ms staleness)
+        $r = _http_exchange($srv, $cli, "GET /api/search?q=zxqtoken9942 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
+        _assert($r->{status} == 200, "GET /api/search -> 200");
+        my $sj = _decode_body($r);
+        _assert($sj->{total} == 1 && $sj->{hits}[0]{title} eq 'LiveCreatedPage', "real-time BM25 finds newly posted page immediately (cache invalidated)");
+
+        # Request 14 (same socket): POST /wiki/LiveCreatedPage (URL-encoded form -> rev 2)
         my $fbody = 'author=FormUser&summary=Form+edit+v2&body='
-            . C2Wiki::HTTP::url_encode("== Overview ==\nTesting live creation with zxqtoken9942 linking PerlFive and MissingTargetWord.\n* Added second bullet line for diff test.\n");
+            . C2Wiki::HTTP::url_encode("== Overview ==\nTesting live creation with zxqtoken9942 linking PerlFive and MissingTargetWord.\n* Added second bullet line with cachebust7788 for diff test.\n");
         $r = _http_exchange(
             $srv, $cli,
             "POST /wiki/LiveCreatedPage HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: "
             . length($fbody) . "\r\n\r\n" . $fbody
         );
         _assert($r->{status} == 303 && ($r->{headers}{location} || '') eq '/wiki/LiveCreatedPage', "POST form -> 303 redirect");
+        _assert($db2->epoch() == $epoch_before + 2, "second POST bumped DB epoch again");
 
-        # Request 11 (same socket): GET /api/page/LiveCreatedPage
+        # Request 15 (same socket): Verify GET /wiki/LiveCreatedPage immediately reflects v2 (0ms staleness)
+        $r = _http_exchange($srv, $cli, "GET /wiki/LiveCreatedPage HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
+        _assert($r->{status} == 200 && index($r->{body}, 'cachebust7788') >= 0, "GET /wiki/LiveCreatedPage immediately updated after POST v2");
+
+        # Request 16 (same socket): Verify GET /api/search immediately finds v2 token
+        $r = _http_exchange($srv, $cli, "GET /api/search?q=cachebust7788 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
+        my $sj2 = _decode_body($r);
+        _assert($r->{status} == 200 && $sj2->{total} == 1 && $sj2->{hits}[0]{title} eq 'LiveCreatedPage', "GET /api/search immediately updated after POST v2");
+
+        # Request 17 (same socket): GET /api/page/LiveCreatedPage
         $r = _http_exchange($srv, $cli, "GET /api/page/LiveCreatedPage HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
         _assert($r->{status} == 200, "GET /api/page/LiveCreatedPage -> 200");
         my $page_json = _decode_body($r);
         _assert($page_json->{version} == 2 && index($page_json->{html}, 'wiki-create') >= 0, "rendered HTML contains ? create link for MissingTargetWord");
 
-        # Request 12 (same socket): GET /api/search?q=zxqtoken9942
-        $r = _http_exchange($srv, $cli, "GET /api/search?q=zxqtoken9942 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
-        _assert($r->{status} == 200, "GET /api/search -> 200");
-        my $sj = _decode_body($r);
-        _assert($sj->{total} == 1 && $sj->{hits}[0]{title} eq 'LiveCreatedPage', "real-time BM25 finds newly posted page");
-
-        # Request 13 (same socket): GET /api/diff/LiveCreatedPage?from=1&to=2
+        # Request 18 (same socket): GET /api/diff/LiveCreatedPage?from=1&to=2
         $r = _http_exchange($srv, $cli, "GET /api/diff/LiveCreatedPage?from=1&to=2 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
         _assert($r->{status} == 200, "GET /api/diff/LiveCreatedPage -> 200");
         my $dj = _decode_body($r);
         _assert($dj->{stats}{added} == 1 && scalar(@{ $dj->{hunks} }) == 1, "JSON diff reports exact added line");
 
-        # Request 14 (same socket): Verify backlink updated on PerlFive
+        # Request 19 (same socket): Verify backlink updated on PerlFive (invalidated from earlier GET /wiki/PerlFive)
         $r = _http_exchange($srv, $cli, "GET /api/page/PerlFive HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n");
         my $pfj = _decode_body($r);
         my %pf_bl_live = map { $_ => 1 } @{ $pfj->{backlinks} };
         _assert($pf_bl_live{LiveCreatedPage}, "LiveCreatedPage added to PerlFive backlinks in real time");
 
-        # Request 15 (same socket with Connection: close): 404 check
+        # Request 20 (same socket with Connection: close): 404 check
         $r = _http_exchange($srv, $cli, "GET /api/page/NoSuchWikiPage HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n");
         _assert($r->{status} == 404 && lc($r->{headers}{connection} || '') eq 'close', "404 JSON + Connection: close honored");
 
-        _assert($srv->handled() == 15, "reactor handled all 15 keep-alive requests on one connection (got " . $srv->handled() . ")");
+        _assert($srv->handled() == 20, "reactor handled all 20 keep-alive requests on one connection (got " . $srv->handled() . ")");
+
+        # Verify --no-cache mode works directly
+        my $app_nc = C2Wiki::App->new(db => $db2, no_cache => 1);
+        my $nc_res = $app_nc->handle({ method => 'GET', target => '/health', path => '/health', query => {} });
+        _assert($nc_res->{status} == 200 && index($nc_res->{body}, '"c2wiki"') >= 0, "no_cache mode serves valid responses");
 
         close($cli);
         $srv->close();

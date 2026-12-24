@@ -8,9 +8,19 @@ use C2Wiki::HTTP;
 # Warm cream paper (#fffff8 / #ffffff), cobalt (#0000cc) & visited (#660099) links,
 # dotted ? create-page links for missing WikiWords, crisp diff tables, BM25 cards.
 
+my %MARKUP_CACHE;
+my $MARKUP_CACHE_EPOCH = -1;
+my $MARKUP_CACHE_MAX   = 256;
+
+sub clear_markup_cache {
+    %MARKUP_CACHE = ();
+    $MARKUP_CACHE_EPOCH = -1;
+}
+
 sub esc_html {
     my ($s) = @_;
     return '' unless defined $s;
+    return $s if $s !~ /[&<>"']/;
     $s =~ s/&/&amp;/g;
     $s =~ s/</&lt;/g;
     $s =~ s/>/&gt;/g;
@@ -19,8 +29,7 @@ sub esc_html {
     return $s;
 }
 
-sub _stylesheet {
-    return <<'CSS';
+my $STYLESHEET = <<'CSS';
 <style>
   body {
     margin: 0;
@@ -331,7 +340,12 @@ sub _stylesheet {
   }
 </style>
 CSS
-}
+
+my $LAYOUT_HEAD_1 = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>";
+my $LAYOUT_HEAD_2 = " &mdash; C2Wiki</title>\n" . $STYLESHEET . "\n</head>\n<body>\n  <div class=\"sheet\">\n    <div class=\"topbar\">\n      <div class=\"brand\">\n        <a href=\"/wiki/FrontPage\">C2Wiki</a> &middot; Classic Perl 5 Hypertext\n      </div>\n      <div class=\"nav\">\n        <a href=\"/wiki/FrontPage\">FrontPage</a>\n        <a href=\"/recent\">RecentChanges</a>\n        <a href=\"/wiki/SandBox\">SandBox</a>\n        <a href=\"/search\">Search</a>\n        <form class=\"search-inline\" method=\"GET\" action=\"/search\">\n          <input type=\"text\" name=\"q\" value=\"";
+my $LAYOUT_HEAD_3 = "\" placeholder=\"BM25 search...\">\n          <button type=\"submit\">Find</button>\n        </form>\n      </div>\n    </div>\n";
+my $LAYOUT_FOOT_1 = "\n    <div class=\"footer\">\n      <div>C2Wiki &middot; Zero-Dependency Perl 5 &middot; Okapi BM25 + Binary Revlog + LCS Diff</div>\n      <div>";
+my $LAYOUT_FOOT_2 = " indexed terms</div>\n    </div>\n  </div>\n</body>\n</html>\n";
 
 sub _layout {
     my (%opts) = @_;
@@ -344,42 +358,27 @@ sub _layout {
     my $revs_n  = $stats->{revisions} || 0;
     my $terms_n = $stats->{terms}     || 0;
 
-    my $css = _stylesheet();
-    return <<"HTML";
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>$title &mdash; C2Wiki</title>
-$css
-</head>
-<body>
-  <div class="sheet">
-    <div class="topbar">
-      <div class="brand">
-        <a href="/wiki/FrontPage">C2Wiki</a> &middot; Classic Perl 5 Hypertext
-      </div>
-      <div class="nav">
-        <a href="/wiki/FrontPage">FrontPage</a>
-        <a href="/recent">RecentChanges</a>
-        <a href="/wiki/SandBox">SandBox</a>
-        <a href="/search">Search</a>
-        <form class="search-inline" method="GET" action="/search">
-          <input type="text" name="q" value="$q_val" placeholder="BM25 search...">
-          <button type="submit">Find</button>
-        </form>
-      </div>
-    </div>
-$content
-    <div class="footer">
-      <div>C2Wiki &middot; Zero-Dependency Perl 5 &middot; Okapi BM25 + Binary Revlog + LCS Diff</div>
-      <div>$pages_n pages &middot; $revs_n revisions &middot; $terms_n indexed terms</div>
-    </div>
-  </div>
-</body>
-</html>
-HTML
+    return $LAYOUT_HEAD_1 . $title . $LAYOUT_HEAD_2 . $q_val . $LAYOUT_HEAD_3
+         . $content
+         . $LAYOUT_FOOT_1 . $pages_n . ' pages &middot; ' . $revs_n . ' revisions &middot; ' . $terms_n . $LAYOUT_FOOT_2;
+}
+
+sub render_markup_cached {
+    my ($title, $rev_id, $epoch, $text, $exists_cb) = @_;
+    if (defined $epoch && $epoch != $MARKUP_CACHE_EPOCH) {
+        %MARKUP_CACHE = ();
+        $MARKUP_CACHE_EPOCH = $epoch;
+    }
+    my $key = $title . "\x00" . $rev_id . "\x00" . $epoch;
+    my $cached = $MARKUP_CACHE{$key};
+    return $cached if defined $cached;
+
+    my $html = render_markup($text, $exists_cb);
+    if (scalar(keys %MARKUP_CACHE) >= $MARKUP_CACHE_MAX) {
+        %MARKUP_CACHE = ();
+    }
+    $MARKUP_CACHE{$key} = $html;
+    return $html;
 }
 
 sub render_markup {
@@ -388,35 +387,40 @@ sub render_markup {
     $exists_cb ||= sub { 0 };
 
     my $norm = $text;
-    $norm =~ s/\r\n/\n/g;
+    $norm =~ s/\r\n/\n/g if index($norm, "\r") >= 0;
     my @lines = split /\n/, $norm;
 
-    my @html;
-    my $in_code = 0;
-    my $in_ul   = 0;
-    my $in_ol   = 0;
-    my @code_buf;
-    my @para_buf;
+    my $out      = '';
+    my $in_code  = 0;
+    my $in_ul    = 0;
+    my $in_ol    = 0;
+    my $code_buf = '';
+    my $has_code = 0;
+    my $para_buf = '';
+    my $has_para = 0;
 
     my $flush_para = sub {
-        return unless @para_buf;
-        my $joined = join("\n", @para_buf);
-        @para_buf = ();
-        my $rendered = _render_inline($joined, $exists_cb);
-        $rendered =~ s/\n/<br>\n/g;
-        push @html, "<p>$rendered</p>";
+        return unless $has_para;
+        chop($para_buf);
+        my $rendered = _render_inline($para_buf, $exists_cb);
+        $para_buf = '';
+        $has_para = 0;
+        $rendered =~ s/\n/<br>\n/g if index($rendered, "\n") >= 0;
+        $out .= "<p>$rendered</p>\n";
     };
 
     my $close_lists = sub {
-        if ($in_ul) { push @html, "</ul>"; $in_ul = 0; }
-        if ($in_ol) { push @html, "</ol>"; $in_ol = 0; }
+        if ($in_ul) { $out .= "</ul>\n"; $in_ul = 0; }
+        if ($in_ol) { $out .= "</ol>\n"; $in_ol = 0; }
     };
 
     my $flush_code = sub {
-        return unless @code_buf;
-        my $raw = esc_html(join("\n", @code_buf));
-        @code_buf = ();
-        push @html, "<pre class=\"code\">$raw</pre>";
+        return unless $has_code;
+        chop($code_buf);
+        my $raw = esc_html($code_buf);
+        $code_buf = '';
+        $has_code = 0;
+        $out .= "<pre class=\"code\">$raw</pre>\n";
     };
 
     for my $line (@lines) {
@@ -425,7 +429,8 @@ sub render_markup {
                 $in_code = 0;
                 $flush_code->();
             } else {
-                push @code_buf, $line;
+                $code_buf .= $line . "\n";
+                $has_code = 1;
             }
             next;
         }
@@ -440,9 +445,11 @@ sub render_markup {
 
         # Indented code block (2+ spaces)
         if ($line =~ /^  (.*)$/) {
+            my $code_line = $1;
             $flush_para->();
             $close_lists->();
-            push @code_buf, $1;
+            $code_buf .= $code_line . "\n";
+            $has_code = 1;
             next;
         } else {
             $flush_code->();
@@ -457,52 +464,58 @@ sub render_markup {
         if ($line =~ /^----+\s*$/) {
             $flush_para->();
             $close_lists->();
-            push @html, "<hr>";
+            $out .= "<hr>\n";
             next;
         }
 
         if ($line =~ /^(={1,3})\s*(.+?)\s*=*\s*$/) {
+            my ($eqs, $htext) = ($1, $2);
             $flush_para->();
             $close_lists->();
-            my $lvl = length($1);
-            my $h = _render_inline($2, $exists_cb);
-            push @html, "<h$lvl>$h</h$lvl>";
+            my $lvl = length($eqs);
+            my $h = _render_inline($htext, $exists_cb);
+            $out .= "<h$lvl>$h</h$lvl>\n";
             next;
         }
 
         if ($line =~ /^>\s?(.*)$/) {
+            my $qtext = $1;
             $flush_para->();
             $close_lists->();
-            my $q = _render_inline($1, $exists_cb);
-            push @html, "<blockquote>$q</blockquote>";
+            my $q = _render_inline($qtext, $exists_cb);
+            $out .= "<blockquote>$q</blockquote>\n";
             next;
         }
 
         if ($line =~ /^\*\s+(.*)$/) {
+            my $item = $1;
             $flush_para->();
-            if ($in_ol) { push @html, "</ol>"; $in_ol = 0; }
-            if (!$in_ul) { push @html, "<ul>"; $in_ul = 1; }
-            push @html, "<li>" . _render_inline($1, $exists_cb) . "</li>";
+            if ($in_ol) { $out .= "</ol>\n"; $in_ol = 0; }
+            if (!$in_ul) { $out .= "<ul>\n"; $in_ul = 1; }
+            $out .= "<li>" . _render_inline($item, $exists_cb) . "</li>\n";
             next;
         }
 
         if ($line =~ /^(?:#|\d+\.)\s+(.*)$/) {
+            my $item = $1;
             $flush_para->();
-            if ($in_ul) { push @html, "</ul>"; $in_ul = 0; }
-            if (!$in_ol) { push @html, "<ol>"; $in_ol = 1; }
-            push @html, "<li>" . _render_inline($1, $exists_cb) . "</li>";
+            if ($in_ul) { $out .= "</ul>\n"; $in_ul = 0; }
+            if (!$in_ol) { $out .= "<ol>\n"; $in_ol = 1; }
+            $out .= "<li>" . _render_inline($item, $exists_cb) . "</li>\n";
             next;
         }
 
         $close_lists->();
-        push @para_buf, $line;
+        $para_buf .= $line . "\n";
+        $has_para = 1;
     }
 
     $flush_code->();
     $flush_para->();
     $close_lists->();
 
-    return join("\n", @html);
+    chop($out) if length($out);
+    return $out;
 }
 
 sub _render_inline {
@@ -511,42 +524,54 @@ sub _render_inline {
 
     # Extract inline `code` spans into placeholders so WikiWords/markup inside code stay literal
     my @tokens;
-    $s =~ s/`([^`]+)`/do {
-        my $idx = scalar(@tokens);
-        push @tokens, "<code>$1<\/code>";
-        "\x00TOK${idx}\x00";
-    }/eg;
+    if (index($s, '`') >= 0) {
+        $s =~ s/`([^`]+)`/do {
+            my $idx = scalar(@tokens);
+            push @tokens, "<code>$1<\/code>";
+            "\x00TOK${idx}\x00";
+        }/eg;
+    }
 
-    # External bracketed links [https://example.com Label]
-    $s =~ s/\[(https?:\/\/[^\s\]]+)\s+([^\]]+)\]/do {
-        my $idx = scalar(@tokens);
-        push @tokens, "<a href=\"$1\" rel=\"nofollow\">$2<\/a>";
-        "\x00TOK${idx}\x00";
-    }/eg;
+    if (index($s, 'http') >= 0) {
+        # External bracketed links [https://example.com Label]
+        $s =~ s/\[(https?:\/\/[^\s\]]+)\s+([^\]]+)\]/do {
+            my $idx = scalar(@tokens);
+            push @tokens, "<a href=\"$1\" rel=\"nofollow\">$2<\/a>";
+            "\x00TOK${idx}\x00";
+        }/eg;
 
-    # Bare external URLs (stop before whitespace or escaped HTML entity delimiters)
-    $s =~ s/(https?:\/\/(?:(?!&lt;|&gt;|&quot;|&#39;)\S)+)/do {
-        my $idx = scalar(@tokens);
-        push @tokens, "<a href=\"$1\" rel=\"nofollow\">$1<\/a>";
-        "\x00TOK${idx}\x00";
-    }/eg;
+        # Bare external URLs (stop before whitespace or escaped HTML entity delimiters)
+        $s =~ s/(https?:\/\/(?:(?!&lt;|&gt;|&quot;|&#39;)\S)+)/do {
+            my $idx = scalar(@tokens);
+            push @tokens, "<a href=\"$1\" rel=\"nofollow\">$1<\/a>";
+            "\x00TOK${idx}\x00";
+        }/eg;
+    }
 
     # Bold '''...''' and italic ''...'' (note apostrophes were escaped to &#39;)
-    $s =~ s/&#39;&#39;&#39;(.+?)&#39;&#39;&#39;/<strong>$1<\/strong>/g;
-    $s =~ s/&#39;&#39;(.+?)&#39;&#39;/<em>$1<\/em>/g;
+    if (index($s, '&#39;&#39;') >= 0) {
+        $s =~ s/&#39;&#39;&#39;(.+?)&#39;&#39;&#39;/<strong>$1<\/strong>/g;
+        $s =~ s/&#39;&#39;(.+?)&#39;&#39;/<em>$1<\/em>/g;
+    }
 
     # CamelCase WikiWords (avoid matching inside HTML tags via tag-splitting)
-    my @parts = split /(<[^>]+>|\x00TOK\d+\x00)/, $s;
-    for my $part (@parts) {
-        next if $part =~ /^</ || $part =~ /^\x00TOK\d+\x00$/;
-        $part =~ s/(?<![A-Za-z0-9_\/])([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_])/
-            _format_wikiword($1, $exists_cb)
-        /eg;
+    if ($s =~ /[A-Z][a-z0-9]+[A-Z]/) {
+        my $out = '';
+        for my $part (split /(<[^>]+>|\x00TOK\d+\x00)/, $s) {
+            if (length($part) > 0 && substr($part, 0, 1) ne '<' && substr($part, 0, 4) ne "\x00TOK") {
+                $part =~ s/(?<![A-Za-z0-9_\/])([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_])/
+                    _format_wikiword($1, $exists_cb)
+                /eg;
+            }
+            $out .= $part;
+        }
+        $s = $out;
     }
-    $s = join('', @parts);
 
     # Restore placeholders
-    $s =~ s/\x00TOK(\d+)\x00/$tokens[$1]/eg;
+    if (@tokens) {
+        $s =~ s/\x00TOK(\d+)\x00/$tokens[$1]/eg;
+    }
     return $s;
 }
 
@@ -575,14 +600,16 @@ sub render_page {
         $diff_link = " &middot; <a href=\"/diff/$t_enc?from=$prev&amp;to=$ver\">Last Diff (v$prev&rarr;v$ver)</a>";
     }
 
-    my $bl_html;
+    my $bl_html = '';
     if ($backlinks && @$backlinks) {
-        my @links = map {
-            my $b_enc = C2Wiki::HTTP::url_encode($_);
-            my $b_esc = esc_html($_);
-            "<a href=\"/wiki/$b_enc\">$b_esc</a>";
-        } @$backlinks;
-        $bl_html = join(' &middot; ', @links);
+        my $first = 1;
+        for my $b (@$backlinks) {
+            $bl_html .= ' &middot; ' unless $first;
+            $first = 0;
+            my $b_enc = C2Wiki::HTTP::url_encode($b);
+            my $b_esc = esc_html($b);
+            $bl_html .= "<a href=\"/wiki/$b_enc\">$b_esc</a>";
+        }
     } else {
         $bl_html = '<em>No pages link here yet.</em>';
     }
@@ -616,12 +643,16 @@ sub render_missing_page {
 
     my $bl_html = '';
     if ($backlinks && @$backlinks) {
-        my @links = map {
-            my $b_enc = C2Wiki::HTTP::url_encode($_);
-            my $b_esc = esc_html($_);
-            "<a href=\"/wiki/$b_enc\">$b_esc</a>";
-        } @$backlinks;
-        $bl_html = '<div class="backlinks-box"><strong>Referenced by:</strong> ' . join(' &middot; ', @links) . '</div>';
+        $bl_html = '<div class="backlinks-box"><strong>Referenced by:</strong> ';
+        my $first = 1;
+        for my $b (@$backlinks) {
+            $bl_html .= ' &middot; ' unless $first;
+            $first = 0;
+            my $b_enc = C2Wiki::HTTP::url_encode($b);
+            my $b_esc = esc_html($b);
+            $bl_html .= "<a href=\"/wiki/$b_enc\">$b_esc</a>";
+        }
+        $bl_html .= '</div>';
     }
 
     my $content = <<"HTML";
@@ -688,7 +719,7 @@ sub render_history {
     my $t_enc = C2Wiki::HTTP::url_encode($title);
     my $revs  = $page->{revisions} || [];
 
-    my @rows;
+    my $rows_html = '';
     for (my $i = $#$revs; $i >= 0; $i--) {
         my $r   = $revs->[$i];
         my $ver = $r->{version};
@@ -709,7 +740,8 @@ sub render_history {
             $diff_cell .= " &middot; <a href=\"/diff/$t_enc?from=$ver&amp;to=$latest\">to latest</a>";
         }
 
-        push @rows, <<"ROW";
+        $rows_html .= "\n" if length($rows_html);
+        $rows_html .= <<"ROW";
         <tr>
           <td><strong>v$ver</strong> <span class="badge">#$r->{rev_id}</span></td>
           <td>$utc</td>
@@ -720,8 +752,6 @@ sub render_history {
         </tr>
 ROW
     }
-
-    my $rows_html = join("\n", @rows);
     my $content = <<"HTML";
     <h1 class="page-title">Revision History: <a href="/wiki/$t_enc">$t_esc</a></h1>
     <div class="page-actions">
@@ -761,26 +791,25 @@ sub render_diff {
     my $f_utc = esc_html($from_rev->{updated_utc});
     my $t_utc = esc_html($to_rev->{updated_utc});
 
-    my @tr;
+    my $tbody = '';
     if (!@$rows) {
-        push @tr, '<tr><td colspan="4" style="text-align:center; padding: 14px;"><em>No line differences between these revisions.</em></td></tr>';
+        $tbody = '<tr><td colspan="4" style="text-align:center; padding: 14px;"><em>No line differences between these revisions.</em></td></tr>';
     } else {
         for my $row (@$rows) {
+            $tbody .= "\n" if length($tbody);
             my $kind = $row->{kind};
             if ($kind eq 'skip') {
                 my $hdr = esc_html($row->{old_text});
-                push @tr, "<tr class=\"diff-skip\"><td colspan=\"4\">$hdr</td></tr>";
+                $tbody .= "<tr class=\"diff-skip\"><td colspan=\"4\">$hdr</td></tr>";
             } else {
                 my $ono = defined $row->{old_no} ? $row->{old_no} : '';
                 my $nno = defined $row->{new_no} ? $row->{new_no} : '';
                 my $ot  = esc_html($row->{old_text});
                 my $nt  = esc_html($row->{new_text});
-                push @tr, "<tr class=\"diff-$kind\"><td class=\"ln\">$ono</td><td class=\"old-cell\">$ot</td><td class=\"ln\">$nno</td><td class=\"new-cell\">$nt</td></tr>";
+                $tbody .= "<tr class=\"diff-$kind\"><td class=\"ln\">$ono</td><td class=\"old-cell\">$ot</td><td class=\"ln\">$nno</td><td class=\"new-cell\">$nt</td></tr>";
             }
         }
     }
-
-    my $tbody = join("\n", @tr);
     my $content = <<"HTML";
     <h1 class="page-title">Diff: <a href="/wiki/$t_enc">$t_esc</a> (v$f_ver &rarr; v$t_ver)</h1>
     <div class="page-actions">
@@ -842,7 +871,8 @@ sub render_search {
     } elsif ($count == 0) {
         $cards_html = "<div class=\"notice\">No pages matched <strong>$q_esc</strong>. Try another term or create a new page!</div>";
     } else {
-        my @cards;
+        $cards_html = "<p style=\"font-family:Verdana,sans-serif;font-size:12px;color:#5c584c;\">Found <strong>$count</strong> matching pages in <strong>${ms_str} ms</strong>.</p>\n";
+        my $first = 1;
         for my $hit (@$results) {
             my $t_esc = esc_html($hit->{title});
             my $t_enc = C2Wiki::HTTP::url_encode($hit->{title});
@@ -850,7 +880,9 @@ sub render_search {
             my $snip  = highlight_snippet($hit->{snippet}, $query);
             my $terms = esc_html(join(', ', @{ $hit->{matched_terms} || [] }));
             my $bl_n  = $hit->{backlinks} || 0;
-            push @cards, <<"CARD";
+            $cards_html .= "\n" unless $first;
+            $first = 0;
+            $cards_html .= <<"CARD";
       <div class="search-card">
         <div class="search-card-hdr">
           <div class="search-card-title"><a href="/wiki/$t_enc">$t_esc</a></div>
@@ -861,8 +893,6 @@ sub render_search {
       </div>
 CARD
         }
-        $cards_html = "<p style=\"font-family:Verdana,sans-serif;font-size:12px;color:#5c584c;\">Found <strong>$count</strong> matching pages in <strong>${ms_str} ms</strong>.</p>\n"
-                    . join("\n", @cards);
     }
 
     my $content = <<"HTML";
@@ -879,7 +909,7 @@ HTML
 
 sub render_recent {
     my ($changes, $stats) = @_;
-    my @rows;
+    my $rows_html = '';
     for my $ch (@$changes) {
         my $t_esc = esc_html($ch->{title});
         my $t_enc = C2Wiki::HTTP::url_encode($ch->{title});
@@ -891,7 +921,8 @@ sub render_recent {
             ? "<a href=\"/diff/$t_enc?from=$ch->{prev_ver}&amp;to=$ver\">diff</a>"
             : '<span class="badge">new</span>';
 
-        push @rows, <<"ROW";
+        $rows_html .= "\n" if length($rows_html);
+        $rows_html .= <<"ROW";
         <tr>
           <td>$utc</td>
           <td><a href="/wiki/$t_enc"><strong>$t_esc</strong></a> <span class="badge">v$ver</span></td>
@@ -901,8 +932,6 @@ sub render_recent {
         </tr>
 ROW
     }
-
-    my $rows_html = join("\n", @rows);
     my $content = <<"HTML";
     <h1 class="page-title">RecentChanges</h1>
     <div class="page-actions">

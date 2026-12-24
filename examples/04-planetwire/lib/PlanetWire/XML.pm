@@ -66,6 +66,7 @@ sub unescape_xml {
 sub escape_xml {
     my ($str) = @_;
     return '' unless defined $str;
+    return $str unless $str =~ /[&<>"']/;
     $str =~ s/&/&amp;/g;
     $str =~ s/</&lt;/g;
     $str =~ s/>/&gt;/g;
@@ -74,14 +75,26 @@ sub escape_xml {
     return $str;
 }
 
+my %UTC_CACHE;
+my $UTC_CACHE_SIZE = 0;
+
 sub format_utc {
     my ($epoch) = @_;
     $epoch = int(defined $epoch ? $epoch : CORE::time());
+    my $hit = $UTC_CACHE{$epoch};
+    return $hit if defined $hit;
     my ($sec, $min, $hour, $mday, $mon, $year) = gmtime($epoch);
-    return sprintf(
+    my $s = sprintf(
         '%04d-%02d-%02dT%02d:%02d:%02dZ',
         $year + 1900, $mon + 1, $mday, $hour, $min, $sec
     );
+    if ($UTC_CACHE_SIZE >= 512) {
+        %UTC_CACHE = ();
+        $UTC_CACHE_SIZE = 0;
+    }
+    $UTC_CACHE{$epoch} = $s;
+    $UTC_CACHE_SIZE++;
+    return $s;
 }
 
 sub format_rfc822 {
@@ -597,16 +610,15 @@ sub emit_rss {
     my $desc  = escape_xml($meta->{description} || 'Aggregated RSS 2.0 & Atom 1.0 wire stream');
     my $build = format_rfc822($meta->{updated_epoch} || CORE::time());
 
-    my @out;
-    push @out, qq{<?xml version="1.0" encoding="UTF-8"?>\n};
-    push @out, qq{<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/">\n};
-    push @out, qq{  <channel>\n};
-    push @out, qq{    <title>$title</title>\n};
-    push @out, qq{    <link>$link</link>\n};
-    push @out, qq{    <description>$desc</description>\n};
-    push @out, qq{    <language>en-us</language>\n};
-    push @out, qq{    <generator>PlanetWire 1.0 (Classic Perl 5)</generator>\n};
-    push @out, qq{    <lastBuildDate>$build</lastBuildDate>\n};
+    my $out = qq{<?xml version="1.0" encoding="UTF-8"?>\n}
+            . qq{<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/">\n}
+            . qq{  <channel>\n}
+            . qq{    <title>$title</title>\n}
+            . qq{    <link>$link</link>\n}
+            . qq{    <description>$desc</description>\n}
+            . qq{    <language>en-us</language>\n}
+            . qq{    <generator>PlanetWire 1.0 (Classic Perl 5)</generator>\n}
+            . qq{    <lastBuildDate>$build</lastBuildDate>\n};
 
     for my $it (@$items) {
         my $it_title  = escape_xml($it->{title} || '(untitled)');
@@ -618,29 +630,29 @@ sub emit_rss {
         my $it_body   = _cdata_safe($it->{content} ne '' ? $it->{content} : $it->{summary});
         my $feed_name = escape_xml($it->{feed_title} || '');
 
-        push @out, qq{    <item>\n};
-        push @out, qq{      <title>$it_title</title>\n};
-        push @out, qq{      <link>$it_link</link>\n};
-        push @out, qq{      <guid isPermaLink="false">$it_guid</guid>\n};
-        push @out, qq{      <dc:creator>$it_author</dc:creator>\n};
-        push @out, qq{      <pubDate>$it_pub</pubDate>\n};
+        $out .= qq{    <item>\n}
+              . qq{      <title>$it_title</title>\n}
+              . qq{      <link>$it_link</link>\n}
+              . qq{      <guid isPermaLink="false">$it_guid</guid>\n}
+              . qq{      <dc:creator>$it_author</dc:creator>\n}
+              . qq{      <pubDate>$it_pub</pubDate>\n};
         if ($feed_name ne '') {
-            push @out, qq{      <category>$feed_name</category>\n};
+            $out .= qq{      <category>$feed_name</category>\n};
         }
         if ($it->{categories} && ref($it->{categories}) eq 'ARRAY') {
             for my $cat (@{ $it->{categories} }) {
                 next if !defined $cat || $cat eq '';
-                push @out, '      <category>' . escape_xml($cat) . "</category>\n";
+                $out .= '      <category>' . escape_xml($cat) . "</category>\n";
             }
         }
-        push @out, qq{      <description><![CDATA[$it_desc]]></description>\n};
-        push @out, qq{      <content:encoded><![CDATA[$it_body]]></content:encoded>\n};
-        push @out, qq{    </item>\n};
+        $out .= qq{      <description><![CDATA[$it_desc]]></description>\n}
+              . qq{      <content:encoded><![CDATA[$it_body]]></content:encoded>\n}
+              . qq{    </item>\n};
     }
 
-    push @out, qq{  </channel>\n};
-    push @out, qq{</rss>\n};
-    return join('', @out);
+    $out .= qq{  </channel>\n}
+          . qq{</rss>\n};
+    return $out;
 }
 
 sub emit_opml {
@@ -651,28 +663,27 @@ sub emit_opml {
     my $title   = escape_xml($meta->{title} || 'PlanetWire Subscriptions');
     my $created = format_rfc822($meta->{updated_epoch} || CORE::time());
 
-    my @out;
-    push @out, qq{<?xml version="1.0" encoding="UTF-8"?>\n};
-    push @out, qq{<opml version="1.0">\n};
-    push @out, qq{  <head>\n};
-    push @out, qq{    <title>$title</title>\n};
-    push @out, qq{    <dateCreated>$created</dateCreated>\n};
-    push @out, qq{  </head>\n};
-    push @out, qq{  <body>\n};
-    push @out, qq{    <outline text="PlanetWire Tech Feeds" title="PlanetWire Tech Feeds">\n};
+    my $out = qq{<?xml version="1.0" encoding="UTF-8"?>\n}
+            . qq{<opml version="1.0">\n}
+            . qq{  <head>\n}
+            . qq{    <title>$title</title>\n}
+            . qq{    <dateCreated>$created</dateCreated>\n}
+            . qq{  </head>\n}
+            . qq{  <body>\n}
+            . qq{    <outline text="PlanetWire Tech Feeds" title="PlanetWire Tech Feeds">\n};
 
     for my $f (@$feeds) {
         my $ftitle   = escape_xml($f->{title} || $f->{slug});
         my $xml_url  = escape_xml($f->{feed_url} || $f->{site_url} || '');
         my $html_url = escape_xml($f->{site_url} || '');
         my $desc     = escape_xml($f->{description} || '');
-        push @out, qq{      <outline text="$ftitle" title="$ftitle" type="rss" xmlUrl="$xml_url" htmlUrl="$html_url" description="$desc"/>\n};
+        $out .= qq{      <outline text="$ftitle" title="$ftitle" type="rss" xmlUrl="$xml_url" htmlUrl="$html_url" description="$desc"/>\n};
     }
 
-    push @out, qq{    </outline>\n};
-    push @out, qq{  </body>\n};
-    push @out, qq{</opml>\n};
-    return join('', @out);
+    $out .= qq{    </outline>\n}
+          . qq{  </body>\n}
+          . qq{</opml>\n};
+    return $out;
 }
 
 1;

@@ -54,11 +54,12 @@ bash examples/bench/run.sh --full --concurrency 8 --duration 3
 bash examples/bench/run.sh --full --app apples-to-apples --concurrency 8 --duration 3
 ```
 
-### Measured Highlights (macOS ARM64, `C=8`, HTTP/1.1 keep-alive)
+### Measured Highlights (macOS ARM64, `C=8`, `3s`, HTTP/1.1 keep-alive, fair `TCP_NODELAY`)
 
-- **Strict byte-for-byte apples-to-apples SSR + JSON (`apples_to_apples.{pl,mjs,py}`):**
-  - **`perlrs`:** **39,906 req/s** (`40,257` `--no-jit`), `p50=0.184ms`, **`5.44 MB` RSS** (`7,336 req/s/MB` — **2.86x faster than C `perl`**, **faster than `Python 3` at 2.43x lower RSS**, and **15.6x lighter than `Node.js v24`**).
-- **Full-scale 5-app real-world suite (`01-slashbbs` .. `05-pastegrid`):**
-  - **`perlrs` beats C `perl v5.34.1` on 5/5 apps** (`1.24x–1.96x` faster, geomean `1.51x`, `1.49x–1.76x` lighter RSS at `9.1–11.2 MB`, `0` cyclic leaks, strict SHA-256 oracle parity verified by `examples/bench/run.sh --smoke`).
+- **Strict byte-for-byte uncached apples-to-apples SSR + JSON (`apples_to_apples.{pl,mjs,py}`):**
+  - **`perlrs` sweeps #1 across throughput, latency, and RAM:** **90,064 req/s** JIT (**91,755** `--no-jit`), `p50=0.081–0.082ms`, `p99=0.163–0.174ms`, **`5.12–5.23 MB` RSS** (**5.69x–5.79x faster than C `perl`**, **2.12x–2.16x faster than `Python 3`**, and **+9.7%–11.7% faster than `Node.js v24` at 16.2x lower RSS** — `17,221` vs `971 req/s/MB`).
+- **Full-scale 5-app real-world suite (`01-slashbbs` .. `05-pastegrid`, full 5-runtime schema + `[0.85x..1.15x]` collection-count & payload-size parity):**
+  - **Default write-invalidated epoch-cached mode (`0ms` staleness):** Default `perlrs` (JIT) reaches **72.6k–131.1k req/s** at **`9.1–10.9 MB` RSS** — **#1 overall on `03-bugmill` (`131.1k`, `p99=0.103ms`)**, **beating `Node.js v24` on 3/5 apps (`01`, `02`, `03`)**, **beating `Python 3` on 3/5 (`01`, `03`, `05` +53.3%)**, and **beating C `perl` on `03`, `04-planetwire` (+36.3%, `101.8k` vs `74.7k`), and `05-pastegrid` (+7.5%)** at **7.8x–9.4x less RAM than Node.js**.
+  - **Pure uncached dynamic SSR (`--no-cache`, all secondary markup/highlight caches disabled):** Default `perlrs` (JIT) sweeps **5/5 apps over Classic C `perl v5.34.1`** (**`1.24x–2.83x` faster**, geomean **`1.98x`**), beats `Python 3` on `01-slashbbs` (+5.6%) and `02-c2wiki` (+6.5%), beats `perlrs-nojit` on 8/11 benchmarks, and ranks **#1 lowest RSS & #1 highest `req/s/MB` on 11/11 benchmarks** (`12/12 PARITY OK` across all 5 runtimes in both cached and `--no-cache` modes).
 
-See [`bench/RESULTS.md`](bench/RESULTS.md) for full tables and the `perlrs` runtime fixes landed during benchmarking.
+See [`bench/RESULTS.md`](bench/RESULTS.md) for full 5-runtime tables and the `perlrs` VM, GC, and I/O optimizations landed during benchmarking.

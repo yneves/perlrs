@@ -23,6 +23,7 @@ my $host         = '127.0.0.1';
 my $port         = 8081;
 my $data_dir     = "$SCRIPT_DIR/data";
 my $max_requests = 0;
+my $no_cache     = 0;
 my $self_test    = 0;
 
 while (@ARGV) {
@@ -39,10 +40,12 @@ while (@ARGV) {
     } elsif ($arg eq '--max-requests') {
         $max_requests = shift @ARGV;
         die "--max-requests requires a numeric value\n" unless defined $max_requests && $max_requests =~ /^\d+$/;
+    } elsif ($arg eq '--no-cache') {
+        $no_cache = 1;
     } elsif ($arg eq '--self-test') {
         $self_test = 1;
     } elsif ($arg eq '--help' || $arg eq '-h') {
-        print "Usage: $0 [--host 127.0.0.1] [--port 8081] [--data-dir ./data] [--max-requests N] [--self-test]\n";
+        print "Usage: $0 [--host 127.0.0.1] [--port 8081] [--data-dir ./data] [--max-requests N] [--no-cache] [--self-test]\n";
         exit 0;
     } else {
         die "Unknown argument: $arg\n";
@@ -55,7 +58,7 @@ if ($self_test) {
 }
 
 my $db  = SlashBBS::DB->new(data_dir => $data_dir);
-my $app = SlashBBS::App->new(db => $db);
+my $app = SlashBBS::App->new(db => $db, no_cache => $no_cache);
 my $srv = SlashBBS::HTTP->new(
     host         => $host,
     port         => $port,
@@ -249,7 +252,7 @@ sub run_self_test {
         $listen_sock->blocking(0);
         my $ephemeral_port = $listen_sock->sockport;
 
-        my $expected_requests = 10;
+        my $expected_requests = 13;
         my $pid = fork();
         die "self-test fork failed: $!\n" unless defined $pid;
 
@@ -322,6 +325,13 @@ sub run_self_test {
         _assert($s_det->{story}{id} == 1 && ref($s_det->{comments}) eq 'ARRAY' && scalar(@{$s_det->{comments}}) > 0,
             'invalid /api/story/1 JSON');
 
+        # Req 6b: GET /nonexistent with Accept: application/json returns JSON 404 (not HTML)
+        my $r6b = _http_roundtrip($cli,
+            "GET /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n");
+        _assert($r6b->{status} == 404, "GET /nonexistent JSON status $r6b->{status}");
+        _assert(index(lc($r6b->{headers}{'content-type'} || ''), 'application/json') >= 0,
+            'GET /nonexistent with Accept: application/json must return JSON');
+
         # Req 7: POST /story (JSON)
         my $post_story_json = encode_json({
             title  => 'HTTP SelfTest Story',
@@ -337,7 +347,24 @@ sub run_self_test {
         my $ps_res = _decode_json_str($r7->{body});
         _assert($ps_res->{story}{id} == 26, 'POST /story did not assign id 26');
 
-        # Req 8: POST /story/1/comment (application/x-www-form-urlencoded -> 303 redirect)
+        # Req 8: Cache-invalidation check on GET / immediately after POST /story
+        my $r7b = _http_roundtrip($cli,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+        _assert($r7b->{status} == 200, "post-write GET / status $r7b->{status}");
+        _assert(index($r7b->{body}, 'HTTP SelfTest Story') >= 0,
+            'POST /story did not invalidate cached GET /');
+        _assert(index($r7b->{body}, 'Stories:26') >= 0,
+            'POST /story did not refresh story count in cached GET /');
+
+        # Req 9: Cache-invalidation check on GET /api/stories immediately after POST /story
+        my $r7c = _http_roundtrip($cli,
+            "GET /api/stories HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+        _assert($r7c->{status} == 200, "post-write GET /api/stories status $r7c->{status}");
+        my $s_list2 = _decode_json_str($r7c->{body});
+        _assert($s_list2->{count} == 26,
+            'POST /story did not invalidate cached GET /api/stories');
+
+        # Req 10: POST /story/1/comment (application/x-www-form-urlencoded -> 303 redirect)
         my $form_body = 'parent_id=1&author=keepalive_user&subject=Nested+Reply&body=Testing+form+POST+reply';
         my $r8 = _http_roundtrip($cli,
             "POST /story/1/comment HTTP/1.1\r\nHost: 127.0.0.1\r\n"

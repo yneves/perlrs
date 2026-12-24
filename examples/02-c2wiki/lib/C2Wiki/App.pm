@@ -7,10 +7,20 @@ use C2Wiki::HTTP;
 use C2Wiki::Diff;
 use C2Wiki::Render;
 
+my $CACHE_MAX_ENTRIES = 256;
+
 sub new {
     my ($class, %opts) = @_;
     my $db = $opts{db} or die "C2Wiki::App requires db\n";
-    return bless { db => $db }, $class;
+    C2Wiki::Render::clear_markup_cache();
+    return bless {
+        db          => $db,
+        no_cache    => $opts{no_cache} ? 1 : 0,
+        cache       => {},
+        cache_epoch => $db->epoch(),
+        cache_count => 0,
+        cache_max   => $CACHE_MAX_ENTRIES,
+    }, $class;
 }
 
 sub _valid_title {
@@ -21,12 +31,63 @@ sub _valid_title {
 sub handle {
     my ($self, $req) = @_;
     my $method = $req->{method};
-    my $path   = $req->{path};
     my $db     = $self->{db};
-    my $stats  = $db->stats();
+
+    if ($method eq 'GET') {
+        if (!$self->{no_cache}) {
+            my $epoch = $db->epoch();
+            if ($epoch != $self->{cache_epoch}) {
+                $self->{cache}       = {};
+                $self->{cache_count} = 0;
+                $self->{cache_epoch} = $epoch;
+            }
+            my $key    = $req->{target};
+            my $cached = $self->{cache}{$key};
+            return $cached if defined $cached;
+
+            my $res = $self->_handle_get($req, $db);
+            if (defined $res && ref($res) eq 'HASH' && ($res->{status} || 0) == 200) {
+                $res->{_cacheable} = 1;
+                if ($self->{cache_count} >= $self->{cache_max}) {
+                    $self->{cache}       = {};
+                    $self->{cache_count} = 0;
+                }
+                $self->{cache}{$key} = $res;
+                $self->{cache_count}++;
+            }
+            return $res;
+        }
+        return $self->_handle_get($req, $db);
+    }
+
+    my $path = $req->{path};
+
+    # POST /wiki/:title
+    if ($method eq 'POST' && substr($path, 0, 6) eq '/wiki/') {
+        my $title = substr($path, 6);
+        if (length($title) > 0 && index($title, '/') < 0) {
+            my $res = $self->_save_wiki_page($title, $req);
+            my $epoch = $db->epoch();
+            if ($epoch != $self->{cache_epoch}) {
+                $self->{cache}       = {};
+                $self->{cache_count} = 0;
+                $self->{cache_epoch} = $epoch;
+            }
+            return $res;
+        }
+    }
+
+    my $html = C2Wiki::Render::render_not_found($path, $db->stats());
+    return C2Wiki::HTTP::response(404, 'text/html; charset=utf-8', $html);
+}
+
+sub _handle_get {
+    my ($self, $req, $db) = @_;
+    my $path  = $req->{path};
+    my $stats = $db->stats();
 
     # GET /health
-    if ($method eq 'GET' && $path eq '/health') {
+    if ($path eq '/health') {
         return C2Wiki::HTTP::json_response(200, {
             status    => 'ok',
             app       => 'c2wiki',
@@ -37,20 +98,22 @@ sub handle {
     }
 
     # GET / -> FrontPage
-    if ($method eq 'GET' && ($path eq '/' || $path eq '')) {
+    if ($path eq '/' || $path eq '') {
         return $self->_serve_wiki_page('FrontPage');
     }
 
     # GET /recent
-    if ($method eq 'GET' && $path eq '/recent') {
+    if ($path eq '/recent') {
         my $changes = $db->recent_changes(60);
         my $html = C2Wiki::Render::render_recent($changes, $stats);
         return C2Wiki::HTTP::response(200, 'text/html; charset=utf-8', $html);
     }
 
     # GET /search
-    if ($method eq 'GET' && $path eq '/search') {
-        my $q = defined $req->{query}{q} ? $req->{query}{q} : '';
+    if ($path eq '/search') {
+        my $query = defined $req->{query} ? $req->{query}
+                  : ($req->{query} = length($req->{raw_query} || '') ? C2Wiki::HTTP::parse_query($req->{raw_query}) : {});
+        my $q = defined $query->{q} ? $query->{q} : '';
         my $t0 = time();
         my $hits = length($q) ? $db->index()->search($q, 30) : [];
         my $elapsed_ms = (time() - $t0) * 1000.0;
@@ -59,8 +122,10 @@ sub handle {
     }
 
     # GET /api/search?q=...
-    if ($method eq 'GET' && $path eq '/api/search') {
-        my $q = defined $req->{query}{q} ? $req->{query}{q} : '';
+    if ($path eq '/api/search') {
+        my $query = defined $req->{query} ? $req->{query}
+                  : ($req->{query} = length($req->{raw_query} || '') ? C2Wiki::HTTP::parse_query($req->{raw_query}) : {});
+        my $q = defined $query->{q} ? $query->{q} : '';
         my $t0 = time();
         my $hits = length($q) ? $db->index()->search($q, 30) : [];
         my $elapsed_ms = sprintf('%.3f', (time() - $t0) * 1000.0) + 0.0;
@@ -76,102 +141,118 @@ sub handle {
         });
     }
 
+    # GET /wiki/:title
+    if (substr($path, 0, 6) eq '/wiki/') {
+        my $title = substr($path, 6);
+        if (length($title) > 0 && index($title, '/') < 0) {
+            return $self->_serve_wiki_page($title);
+        }
+    }
+
     # GET /api/page/:title
-    if ($method eq 'GET' && $path =~ m{^/api/page/([^/]+)$}) {
-        my $title = $1;
-        my $page = $db->get_page($title);
-        if (!$page) {
-            return C2Wiki::HTTP::json_response(404, {
-                error => 'Page not found',
-                title => $title,
+    if (substr($path, 0, 10) eq '/api/page/') {
+        my $title = substr($path, 10);
+        if (length($title) > 0 && index($title, '/') < 0) {
+            my $page = $db->get_page($title);
+            if (!$page) {
+                return C2Wiki::HTTP::json_response(404, {
+                    error => 'Page not found',
+                    title => $title,
+                });
+            }
+            my $exists_cb = sub { $db->page_exists($_[0]) };
+            my $html = $self->{no_cache}
+                ? C2Wiki::Render::render_markup($page->{body}, $exists_cb)
+                : C2Wiki::Render::render_markup_cached(
+                    $title, $page->{rev_id}, $db->epoch(), $page->{body}, $exists_cb
+                );
+            return C2Wiki::HTTP::json_response(200, {
+                title          => $page->{title},
+                version        => $page->{version},
+                rev_id         => $page->{rev_id},
+                updated_at     => $page->{ts},
+                updated_utc    => $page->{updated_utc},
+                author         => $page->{author},
+                summary        => $page->{summary},
+                revision_count => $page->{revision_count},
+                body           => $page->{body},
+                html           => $html,
+                backlinks      => $db->index()->backlinks($title),
+                outlinks       => $db->index()->outlinks($title),
             });
         }
-        my $exists_cb = sub { $db->page_exists($_[0]) };
-        my $html = C2Wiki::Render::render_markup($page->{body}, $exists_cb);
-        return C2Wiki::HTTP::json_response(200, {
-            title          => $page->{title},
-            version        => $page->{version},
-            rev_id         => $page->{rev_id},
-            updated_at     => $page->{ts},
-            updated_utc    => $page->{updated_utc},
-            author         => $page->{author},
-            summary        => $page->{summary},
-            revision_count => $page->{revision_count},
-            body           => $page->{body},
-            html           => $html,
-            backlinks      => $db->index()->backlinks($title),
-            outlinks       => $db->index()->outlinks($title),
-        });
     }
 
     # GET /api/diff/:title?from=1&to=2
-    if ($method eq 'GET' && $path =~ m{^/api/diff/([^/]+)$}) {
-        my $title = $1;
-        my ($err, $from_rev, $to_rev) = $self->_resolve_diff_revisions($title, $req->{query});
-        if ($err) {
-            return C2Wiki::HTTP::json_response($err->{status}, { error => $err->{msg}, title => $title });
+    if (substr($path, 0, 10) eq '/api/diff/') {
+        my $title = substr($path, 10);
+        if (length($title) > 0 && index($title, '/') < 0) {
+            my $query = defined $req->{query} ? $req->{query}
+                      : ($req->{query} = length($req->{raw_query} || '') ? C2Wiki::HTTP::parse_query($req->{raw_query}) : {});
+            my ($err, $from_rev, $to_rev) = $self->_resolve_diff_revisions($title, $query);
+            if ($err) {
+                return C2Wiki::HTTP::json_response($err->{status}, { error => $err->{msg}, title => $title });
+            }
+            my $ops    = C2Wiki::Diff::diff_ops($from_rev->{body}, $to_rev->{body});
+            my $hunks  = C2Wiki::Diff::unified_hunks($ops, undef, 3);
+            my $rows   = C2Wiki::Diff::side_by_side($from_rev->{body}, $to_rev->{body}, 3);
+            my $dstats = C2Wiki::Diff::diff_stats($ops);
+            return C2Wiki::HTTP::json_response(200, {
+                title        => $title,
+                from         => $from_rev->{version},
+                to           => $to_rev->{version},
+                stats        => $dstats,
+                hunks        => $hunks,
+                side_by_side => $rows,
+            });
         }
-        my $ops    = C2Wiki::Diff::diff_ops($from_rev->{body}, $to_rev->{body});
-        my $hunks  = C2Wiki::Diff::unified_hunks($ops, undef, 3);
-        my $rows   = C2Wiki::Diff::side_by_side($from_rev->{body}, $to_rev->{body}, 3);
-        my $dstats = C2Wiki::Diff::diff_stats($ops);
-        return C2Wiki::HTTP::json_response(200, {
-            title        => $title,
-            from         => $from_rev->{version},
-            to           => $to_rev->{version},
-            stats        => $dstats,
-            hunks        => $hunks,
-            side_by_side => $rows,
-        });
-    }
-
-    # GET /wiki/:title
-    if ($method eq 'GET' && $path =~ m{^/wiki/([^/]+)$}) {
-        return $self->_serve_wiki_page($1);
-    }
-
-    # POST /wiki/:title
-    if ($method eq 'POST' && $path =~ m{^/wiki/([^/]+)$}) {
-        return $self->_save_wiki_page($1, $req);
     }
 
     # GET /edit/:title
-    if ($method eq 'GET' && $path =~ m{^/edit/([^/]+)$}) {
-        my $title = $1;
-        if (!_valid_title($title)) {
-            return C2Wiki::HTTP::response(400, 'text/plain; charset=utf-8', "Invalid page title\n");
+    if (substr($path, 0, 6) eq '/edit/') {
+        my $title = substr($path, 6);
+        if (length($title) > 0 && index($title, '/') < 0) {
+            if (!_valid_title($title)) {
+                return C2Wiki::HTTP::response(400, 'text/plain; charset=utf-8', "Invalid page title\n");
+            }
+            my $page = $db->get_page($title);
+            my $body = $page ? $page->{body} : "Describe '''$title''' here.\n";
+            my $html = C2Wiki::Render::render_edit($title, $body, $page ? 1 : 0, undef, $stats);
+            return C2Wiki::HTTP::response(200, 'text/html; charset=utf-8', $html);
         }
-        my $page = $db->get_page($title);
-        my $body = $page ? $page->{body} : "Describe '''$title''' here.\n";
-        my $html = C2Wiki::Render::render_edit($title, $body, $page ? 1 : 0, undef, $stats);
-        return C2Wiki::HTTP::response(200, 'text/html; charset=utf-8', $html);
     }
 
     # GET /history/:title
-    if ($method eq 'GET' && $path =~ m{^/history/([^/]+)$}) {
-        my $title = $1;
-        my $page = $db->get_page($title);
-        if (!$page) {
-            my $html = C2Wiki::Render::render_missing_page($title, $db->index()->backlinks($title), $stats);
-            return C2Wiki::HTTP::response(404, 'text/html; charset=utf-8', $html);
+    if (substr($path, 0, 9) eq '/history/') {
+        my $title = substr($path, 9);
+        if (length($title) > 0 && index($title, '/') < 0) {
+            my $page = $db->get_page($title);
+            if (!$page) {
+                my $html = C2Wiki::Render::render_missing_page($title, $db->index()->backlinks($title), $stats);
+                return C2Wiki::HTTP::response(404, 'text/html; charset=utf-8', $html);
+            }
+            my $html = C2Wiki::Render::render_history($page, $stats);
+            return C2Wiki::HTTP::response(200, 'text/html; charset=utf-8', $html);
         }
-        my $html = C2Wiki::Render::render_history($page, $stats);
-        return C2Wiki::HTTP::response(200, 'text/html; charset=utf-8', $html);
     }
 
     # GET /diff/:title?from=1&to=2
-    if ($method eq 'GET' && $path =~ m{^/diff/([^/]+)$}) {
-        my $title = $1;
-        my ($err, $from_rev, $to_rev) = $self->_resolve_diff_revisions($title, $req->{query});
-        if ($err) {
-            my $html = C2Wiki::Render::render_not_found($path, $stats);
-            return C2Wiki::HTTP::response($err->{status}, 'text/html; charset=utf-8', $html);
+    if (substr($path, 0, 6) eq '/diff/') {
+        my $title = substr($path, 6);
+        if (length($title) > 0 && index($title, '/') < 0) {
+            my $query = defined $req->{query} ? $req->{query}
+                      : ($req->{query} = length($req->{raw_query} || '') ? C2Wiki::HTTP::parse_query($req->{raw_query}) : {});
+            my ($err, $from_rev, $to_rev) = $self->_resolve_diff_revisions($title, $query);
+            if ($err) {
+                my $html = C2Wiki::Render::render_not_found($path, $stats);
+                return C2Wiki::HTTP::response($err->{status}, 'text/html; charset=utf-8', $html);
+            }
+            my $ops    = C2Wiki::Diff::diff_ops($from_rev->{body}, $to_rev->{body});
+            my $rows   = C2Wiki::Diff::side_by_side($from_rev->{body}, $to_rev->{body}, 3);
+            my $dstats = C2Wiki::Diff::diff_stats($ops);
+            my $html   = C2Wiki::Render::render_diff($title, $from_rev, $to_rev, $rows, $dstats, $stats);
+            return C2Wiki::HTTP::response(200, 'text/html; charset=utf-8', $html);
         }
-        my $ops    = C2Wiki::Diff::diff_ops($from_rev->{body}, $to_rev->{body});
-        my $rows   = C2Wiki::Diff::side_by_side($from_rev->{body}, $to_rev->{body}, 3);
-        my $dstats = C2Wiki::Diff::diff_stats($ops);
-        my $html   = C2Wiki::Render::render_diff($title, $from_rev, $to_rev, $rows, $dstats, $stats);
-        return C2Wiki::HTTP::response(200, 'text/html; charset=utf-8', $html);
     }
 
     my $html = C2Wiki::Render::render_not_found($path, $stats);
@@ -190,7 +271,11 @@ sub _serve_wiki_page {
     }
 
     my $exists_cb = sub { $db->page_exists($_[0]) };
-    my $html_body = C2Wiki::Render::render_markup($page->{body}, $exists_cb);
+    my $html_body = $self->{no_cache}
+        ? C2Wiki::Render::render_markup($page->{body}, $exists_cb)
+        : C2Wiki::Render::render_markup_cached(
+            $title, $page->{rev_id}, $db->epoch(), $page->{body}, $exists_cb
+        );
     my $backlinks = $db->index()->backlinks($title);
     my $html      = C2Wiki::Render::render_page($page, $html_body, $backlinks, $stats);
     return C2Wiki::HTTP::response(200, 'text/html; charset=utf-8', $html);

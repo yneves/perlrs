@@ -61,9 +61,11 @@ sub new {
         index             => C2Wiki::Index->new(),
         pages             => {},     # title => { title, revisions => [...], bodies => [...], current_body, ... }
         recent_changes    => [],     # newest first
-        next_rev_id       => 1,
-        total_revisions   => 0,
+        next_rev_id        => 1,
+        total_revisions    => 0,
         corrupt_tail_bytes => 0,
+        epoch              => 1,
+        _stats             => undef,
     };
     bless $self, $class;
 
@@ -77,14 +79,18 @@ sub new {
 sub index              { return $_[0]->{index}; }
 sub revlog_path        { return $_[0]->{revlog_path}; }
 sub corrupt_tail_bytes { return $_[0]->{corrupt_tail_bytes}; }
+sub epoch              { return $_[0]->{epoch}; }
 
 sub stats {
     my ($self) = @_;
-    return {
+    return $self->{_stats} if defined $self->{_stats};
+    my $st = {
         pages     => scalar(keys %{ $self->{pages} }),
         revisions => $self->{total_revisions},
         terms     => $self->{index}->term_count(),
     };
+    $self->{_stats} = $st;
+    return $st;
 }
 
 sub close {
@@ -374,6 +380,8 @@ sub save_page {
 
     $self->_apply_record($rev_id, $ts, $len, $rec);
     $self->{index}->index_page($title, $body);
+    $self->{epoch}++;
+    $self->{_stats} = undef;
 
     return $self->get_page($title);
 }

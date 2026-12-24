@@ -476,6 +476,7 @@ mod posix_imp {
         if unsafe { pipe(fds.as_mut_ptr()) } < 0 {
             Err(os_last_errno())
         } else {
+            notify_fd_changed();
             Ok((fds[0], fds[1]))
         }
     }
@@ -485,6 +486,7 @@ mod posix_imp {
         if fd < 0 {
             Err(os_last_errno())
         } else {
+            notify_fd_changed();
             Ok(fd)
         }
     }
@@ -493,6 +495,7 @@ mod posix_imp {
         if unsafe { dup2(oldfd, newfd) } < 0 {
             Err(os_last_errno())
         } else {
+            notify_fd_changed();
             Ok(())
         }
     }
@@ -502,6 +505,7 @@ mod posix_imp {
         if ret < 0 {
             Err(os_last_errno())
         } else {
+            notify_fd_changed();
             Ok(ret)
         }
     }
@@ -709,6 +713,353 @@ mod posix_imp {
         }
     }
 
+    static FD_CHANGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    #[inline]
+    pub fn notify_fd_changed() {
+        FD_CHANGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos_kq {
+        use std::cell::RefCell;
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct Kevent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut c_void,
+        }
+
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+
+        const EVFILT_READ: i16 = -1;
+        const EVFILT_WRITE: i16 = -2;
+        const EV_ADD: u16 = 0x0001;
+        const EV_DELETE: u16 = 0x0002;
+        const EV_ENABLE: u16 = 0x0004;
+        const EV_ERROR: u16 = 0x4000;
+        const F_SETFD: i32 = 2;
+        const FD_CLOEXEC: i32 = 1;
+        const SO_TYPE: i32 = 0x1008;
+
+        extern "C" {
+            fn kqueue() -> i32;
+            fn kevent(
+                kq: i32,
+                changelist: *const Kevent,
+                nchanges: i32,
+                eventlist: *mut Kevent,
+                nevents: i32,
+                timeout: *const Timespec,
+            ) -> i32;
+            fn close(fd: i32) -> i32;
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            fn getpid() -> i32;
+        }
+
+        struct KqCache {
+            kq: i32,
+            pid: i32,
+            epoch: u64,
+            reg_r: [u64; 8],
+            reg_w: [u64; 8],
+        }
+
+        impl KqCache {
+            const fn new() -> Self {
+                Self {
+                    kq: -1,
+                    pid: 0,
+                    epoch: 0,
+                    reg_r: [0; 8],
+                    reg_w: [0; 8],
+                }
+            }
+
+            fn reset(&mut self, cur_pid: i32, cur_epoch: u64) -> bool {
+                if self.kq >= 0 && self.pid == cur_pid {
+                    unsafe {
+                        close(self.kq);
+                    }
+                }
+                let fd = unsafe { kqueue() };
+                if fd < 0 {
+                    self.kq = -1;
+                    return false;
+                }
+                unsafe {
+                    fcntl(fd, F_SETFD, FD_CLOEXEC);
+                }
+                self.kq = fd;
+                self.pid = cur_pid;
+                self.epoch = cur_epoch;
+                self.reg_r = [0; 8];
+                self.reg_w = [0; 8];
+                true
+            }
+        }
+
+        impl Drop for KqCache {
+            fn drop(&mut self) {
+                if self.kq >= 0 && unsafe { getpid() } == self.pid {
+                    unsafe {
+                        close(self.kq);
+                    }
+                }
+            }
+        }
+
+        thread_local! {
+            static KQ_CACHE: RefCell<KqCache> = const { RefCell::new(KqCache::new()) };
+        }
+
+        #[inline]
+        fn read_mask_words(slice: Option<&[u8]>, max_fd: usize) -> [u64; 8] {
+            let mut words = [0u64; 8];
+            let Some(s) = slice else {
+                return words;
+            };
+            let nbytes = ((max_fd + 7) >> 3).min(s.len()).min(64);
+            if nbytes == 0 {
+                return words;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    s.as_ptr(),
+                    words.as_mut_ptr() as *mut u8,
+                    nbytes,
+                );
+            }
+            let rem_bits = max_fd & 63;
+            let full_words = max_fd >> 6;
+            if full_words < 8 {
+                if rem_bits > 0 {
+                    words[full_words] &= (1u64 << rem_bits) - 1;
+                    for w in &mut words[full_words + 1..] {
+                        *w = 0;
+                    }
+                } else {
+                    for w in &mut words[full_words..] {
+                        *w = 0;
+                    }
+                }
+            }
+            words
+        }
+
+        pub fn try_select_kqueue(
+            max_fd: usize,
+            r: Option<&mut [u8]>,
+            w: Option<&mut [u8]>,
+            timeout_us: Option<u64>,
+        ) -> Option<Result<i32, i32>> {
+            if max_fd == 0 || max_fd > 512 {
+                return None;
+            }
+            let req_r = read_mask_words(r.as_deref(), max_fd);
+            let req_w = read_mask_words(w.as_deref(), max_fd);
+            let total_filters: u32 = req_r.iter().map(|x| x.count_ones()).sum::<u32>()
+                + req_w.iter().map(|x| x.count_ones()).sum::<u32>();
+            if total_filters == 0 || total_filters > 128 {
+                return None;
+            }
+
+            let cur_pid = unsafe { getpid() };
+            let cur_epoch = super::FD_CHANGE_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+
+            KQ_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.kq < 0 || cache.pid != cur_pid || cache.epoch != cur_epoch {
+                    if !cache.reset(cur_pid, cur_epoch) {
+                        return None;
+                    }
+                }
+
+                let mut changes = [Kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                }; 64];
+                let mut nchanges = 0usize;
+
+                let nwords = ((max_fd + 63) >> 6).min(8);
+                for wi in 0..8 {
+                    let nr = if wi < nwords { req_r[wi] } else { 0 };
+                    let mut diff_r = nr ^ cache.reg_r[wi];
+                    while diff_r != 0 {
+                        if nchanges >= changes.len() {
+                            return None;
+                        }
+                        let bit = diff_r.trailing_zeros() as usize;
+                        diff_r &= diff_r - 1;
+                        let fd = (wi << 6) | bit;
+                        let add = ((nr >> bit) & 1) != 0;
+                        if add && super::os_getsockopt_int(fd as i32, super::SOL_SOCKET, SO_TYPE).is_err() {
+                            return None;
+                        }
+                        changes[nchanges] = Kevent {
+                            ident: fd,
+                            filter: EVFILT_READ,
+                            flags: if add { EV_ADD | EV_ENABLE } else { EV_DELETE },
+                            fflags: 0,
+                            data: 0,
+                            udata: std::ptr::null_mut(),
+                        };
+                        nchanges += 1;
+                    }
+                    let nw = if wi < nwords { req_w[wi] } else { 0 };
+                    let mut diff_w = nw ^ cache.reg_w[wi];
+                    while diff_w != 0 {
+                        if nchanges >= changes.len() {
+                            return None;
+                        }
+                        let bit = diff_w.trailing_zeros() as usize;
+                        diff_w &= diff_w - 1;
+                        let fd = (wi << 6) | bit;
+                        let add = ((nw >> bit) & 1) != 0;
+                        if add && super::os_getsockopt_int(fd as i32, super::SOL_SOCKET, SO_TYPE).is_err() {
+                            return None;
+                        }
+                        changes[nchanges] = Kevent {
+                            ident: fd,
+                            filter: EVFILT_WRITE,
+                            flags: if add { EV_ADD | EV_ENABLE } else { EV_DELETE },
+                            fflags: 0,
+                            data: 0,
+                            udata: std::ptr::null_mut(),
+                        };
+                        nchanges += 1;
+                    }
+                }
+
+                let ts = timeout_us.map(|us| Timespec {
+                    tv_sec: (us / 1_000_000) as i64,
+                    tv_nsec: ((us % 1_000_000) * 1_000) as i64,
+                });
+                let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const Timespec);
+                let ch_ptr = if nchanges > 0 {
+                    changes.as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+
+                let mut events = [Kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                }; 128];
+
+                let ret = unsafe {
+                    kevent(
+                        cache.kq,
+                        ch_ptr,
+                        nchanges as i32,
+                        events.as_mut_ptr(),
+                        events.len() as i32,
+                        ts_ptr,
+                    )
+                };
+                if ret < 0 {
+                    let err = super::os_last_errno();
+                    if nchanges > 0 {
+                        // Registration state may be partially updated; force clean rebuild next call.
+                        cache.epoch = 0;
+                    }
+                    return Some(Err(err));
+                }
+
+                let count = ret as usize;
+                let mut had_err = false;
+                for ev in &events[..count] {
+                    if (ev.flags & EV_ERROR) != 0 && ev.data != 0 {
+                        had_err = true;
+                        break;
+                    }
+                }
+                if had_err {
+                    // Non-kqueueable fd or EBADF: reset cache and fall back to POSIX select(2).
+                    cache.epoch = 0;
+                    return None;
+                }
+
+                cache.reg_r = req_r;
+                cache.reg_w = req_w;
+
+                if let Some(rs) = r {
+                    rs.fill(0);
+                    if let Some(ws) = w {
+                        ws.fill(0);
+                        let mut nready = 0i32;
+                        for ev in &events[..count] {
+                            let fd = ev.ident;
+                            let byte_idx = fd >> 3;
+                            let bit = 1u8 << (fd & 7);
+                            if ev.filter == EVFILT_READ && byte_idx < rs.len() {
+                                if (rs[byte_idx] & bit) == 0 {
+                                    rs[byte_idx] |= bit;
+                                    nready += 1;
+                                }
+                            } else if ev.filter == EVFILT_WRITE && byte_idx < ws.len() {
+                                if (ws[byte_idx] & bit) == 0 {
+                                    ws[byte_idx] |= bit;
+                                    nready += 1;
+                                }
+                            }
+                        }
+                        return Some(Ok(nready));
+                    } else {
+                        let mut nready = 0i32;
+                        for ev in &events[..count] {
+                            if ev.filter == EVFILT_READ {
+                                let fd = ev.ident;
+                                let byte_idx = fd >> 3;
+                                let bit = 1u8 << (fd & 7);
+                                if byte_idx < rs.len() && (rs[byte_idx] & bit) == 0 {
+                                    rs[byte_idx] |= bit;
+                                    nready += 1;
+                                }
+                            }
+                        }
+                        return Some(Ok(nready));
+                    }
+                } else if let Some(ws) = w {
+                    ws.fill(0);
+                    let mut nready = 0i32;
+                    for ev in &events[..count] {
+                        if ev.filter == EVFILT_WRITE {
+                            let fd = ev.ident;
+                            let byte_idx = fd >> 3;
+                            let bit = 1u8 << (fd & 7);
+                            if byte_idx < ws.len() && (ws[byte_idx] & bit) == 0 {
+                                ws[byte_idx] |= bit;
+                                nready += 1;
+                            }
+                        }
+                    }
+                    return Some(Ok(nready));
+                }
+                Some(Ok(0))
+            })
+        }
+    }
+
     pub fn os_select(
         nfds: i32,
         mut r: Option<&mut [u8]>,
@@ -718,6 +1069,17 @@ mod posix_imp {
     ) -> Result<i32, i32> {
         let clamped_nfds = nfds.clamp(0, 1024);
         let max_fd = clamped_nfds as usize;
+        #[cfg(target_os = "macos")]
+        if e.is_none() && max_fd > 0 && max_fd <= 512 {
+            if let Some(res) = macos_kq::try_select_kqueue(
+                max_fd,
+                r.as_deref_mut(),
+                w.as_deref_mut(),
+                timeout_us,
+            ) {
+                return res;
+            }
+        }
         let mut r_set = r.as_ref().map(|s| encode_fd_set(s, max_fd));
         let mut w_set = w.as_ref().map(|s| encode_fd_set(s, max_fd));
         let mut e_set = e.as_ref().map(|s| encode_fd_set(s, max_fd));
@@ -749,6 +1111,7 @@ mod posix_imp {
         if unsafe { socketpair(domain, ty, proto, sv.as_mut_ptr()) } < 0 {
             Err(os_last_errno())
         } else {
+            notify_fd_changed();
             Ok((sv[0], sv[1]))
         }
     }
@@ -776,6 +1139,7 @@ mod posix_imp {
         if fd < 0 {
             Err(os_last_errno())
         } else {
+            notify_fd_changed();
             Ok(fd)
         }
     }
@@ -808,6 +1172,7 @@ mod posix_imp {
     }
 
     pub fn os_close_fd(fd: i32) -> Result<(), i32> {
+        notify_fd_changed();
         if unsafe { close(fd) } < 0 {
             Err(os_last_errno())
         } else {
@@ -1051,6 +1416,8 @@ mod posix_imp {
         Err(ENOSYS_ERR)
     }
 
+    pub fn notify_fd_changed() {}
+
     pub fn os_close_fd(_fd: i32) -> Result<(), i32> {
         Err(ENOSYS_ERR)
     }
@@ -1085,7 +1452,7 @@ mod posix_imp {
 }
 
 pub use posix_imp::{
-    has_pending_signals, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock,
+    has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock,
     os_flush_stdio,
     os_fork, os_getsockopt_int, os_install_sig_handler, os_kill, os_last_errno, os_lseek_fd,
     os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_nonblock,

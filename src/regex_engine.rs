@@ -133,6 +133,125 @@ pub enum AnchoredTokenKind {
     },
 }
 
+/// Non-panicking lazy UTF-8 fallback engine for ASCII-first regex backends (`AnchoredGBytes`,
+/// `BytesFast`, `AsciiFast`). Tries a 10 MiB linear-time `regex::Regex`, then `fancy_regex`,
+/// never calling `.expect(...)` at match time.
+#[derive(Debug)]
+pub enum Utf8Fallback {
+    Fast(Box<regex::Regex>),
+    Fancy(Box<fancy_regex::Regex>),
+    Failed,
+}
+
+impl Utf8Fallback {
+    fn build(pat: &str) -> Self {
+        if let Ok(re) = regex::RegexBuilder::new(pat)
+            .dfa_size_limit(64 * 1024)
+            .size_limit(10 * 1024 * 1024)
+            .build()
+        {
+            return Utf8Fallback::Fast(Box::new(re));
+        }
+        if let Ok(re) = fancy_regex::RegexBuilder::new(pat)
+            .backtrack_limit(1_000_000)
+            .delegate_size_limit(10 * 1024 * 1024)
+            .build()
+        {
+            return Utf8Fallback::Fancy(Box::new(re));
+        }
+        Utf8Fallback::Failed
+    }
+
+    fn find_at(
+        &self,
+        text: &str,
+        start_byte: usize,
+        anchored_slice: bool,
+        capture_names: &[Option<String>],
+    ) -> Option<MatchResult> {
+        let shift = if anchored_slice { start_byte } else { 0 };
+        match self {
+            Utf8Fallback::Fast(fb) => {
+                if anchored_slice {
+                    let slice = &text[start_byte..];
+                    if fb.captures_len() == 1 {
+                        let m = fb.find(slice)?;
+                        return Some(MatchResult {
+                            full_span: (shift + m.start(), shift + m.end()),
+                            captures: Vec::new(),
+                            named: Vec::new(),
+                        });
+                    }
+                    let caps = fb.captures(slice)?;
+                    let m0 = caps.get(0)?;
+                    let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
+                    let mut named = Vec::new();
+                    for i in 1..caps.len() {
+                        let span = caps.get(i).map(|m| (shift + m.start(), shift + m.end()));
+                        if let Some(Some(name)) = capture_names.get(i - 1) {
+                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                        }
+                        captures.push(span);
+                    }
+                    Some(MatchResult {
+                        full_span: (shift + m0.start(), shift + m0.end()),
+                        captures,
+                        named,
+                    })
+                } else {
+                    if fb.captures_len() == 1 {
+                        let m = fb.find_at(text, start_byte)?;
+                        return Some(MatchResult {
+                            full_span: (m.start(), m.end()),
+                            captures: Vec::new(),
+                            named: Vec::new(),
+                        });
+                    }
+                    let caps = fb.captures_at(text, start_byte)?;
+                    let m0 = caps.get(0)?;
+                    let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
+                    let mut named = Vec::new();
+                    for i in 1..caps.len() {
+                        let span = caps.get(i).map(|m| (m.start(), m.end()));
+                        if let Some(Some(name)) = capture_names.get(i - 1) {
+                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                        }
+                        captures.push(span);
+                    }
+                    Some(MatchResult {
+                        full_span: (m0.start(), m0.end()),
+                        captures,
+                        named,
+                    })
+                }
+            }
+            Utf8Fallback::Fancy(fb) => {
+                let caps = if anchored_slice {
+                    fb.captures(&text[start_byte..]).ok()??
+                } else {
+                    fb.captures_from_pos(text, start_byte).ok()??
+                };
+                let m0 = caps.get(0)?;
+                let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
+                let mut named = Vec::new();
+                for i in 1..caps.len() {
+                    let span = caps.get(i).map(|m| (shift + m.start(), shift + m.end()));
+                    if let Some(Some(name)) = capture_names.get(i - 1) {
+                        named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                    }
+                    captures.push(span);
+                }
+                Some(MatchResult {
+                    full_span: (shift + m0.start(), shift + m0.end()),
+                    captures,
+                    named,
+                })
+            }
+            Utf8Fallback::Failed => None,
+        }
+    }
+}
+
 pub enum RegexBackend {
     /// Tier 0: Pure case-sensitive literal substring (`memchr::memmem::Finder`, zero DFA compile).
     Literal(memchr::memmem::Finder<'static>),
@@ -267,19 +386,30 @@ pub enum RegexBackend {
         class2: Box<[bool; 256]>,
         fallback: std::cell::RefCell<Option<Box<regex::Regex>>>,
     },
+    /// Tier 1 (ASCII fast path): Linear-time byte DFA/NFA (`unicode(false)`) for `\G`-anchored
+    /// patterns (`\A(?:<rest>)` matched against `&text[start_byte..]`), with an optional sound
+    /// 256-bit first-byte pre-filter (`first_bytes`), per-regex reusable capture locations,
+    /// and lazy UTF-8 `regex::Regex` fallback on non-ASCII inputs.
+    AnchoredGBytes {
+        re: regex::bytes::Regex,
+        first_bytes: Option<[u64; 4]>,
+        locs: std::cell::RefCell<Option<regex::bytes::CaptureLocations>>,
+        unicode_norm: Box<str>,
+        fallback: std::cell::RefCell<Option<Utf8Fallback>>,
+    },
     /// Tier 1 (ASCII fast path): Linear-time byte DFA/NFA (`unicode(false)`), zero Unicode tables paged in on ASCII;
     /// lazily upgrades to `regex::Regex` only if non-ASCII input is encountered.
     BytesFast {
         re: regex::bytes::Regex,
         normalized: Box<str>,
-        fallback: std::cell::RefCell<Option<Box<regex::Regex>>>,
+        fallback: std::cell::RefCell<Option<Utf8Fallback>>,
     },
     /// Tier 1 (ASCII fast path): Linear-time `regex::Regex` with ASCII-expanded shorthands;
     /// shares the same `regex::Regex` monomorphization as `Fancy` delegates and lazily upgrades on UTF-8.
     AsciiFast {
         re: regex::Regex,
         unicode_norm: Box<str>,
-        fallback: std::cell::RefCell<Option<Box<regex::Regex>>>,
+        fallback: std::cell::RefCell<Option<Utf8Fallback>>,
     },
     /// Tier 0.5/1.5: Pure-Rust compact bytecode VM for lookarounds, backreferences,
     /// atomic/possessive groups, and short `(?...)` patterns without `regex`/`fancy_regex` allocation.
@@ -1308,6 +1438,339 @@ fn extract_alt_repeat(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> 
         min_rep,
         max_rep,
     })
+}
+
+/// Compile `\G<rest>` into a Tier-1 `\A(?:<rest>)` byte DFA (`unicode(false)`) when `<rest>`
+/// has no context-before-`start_byte` assertions (`^`, `\A`, `\b`, `\B`, `\G`, `\K`, lookarounds,
+/// backrefs) and no top-level unparenthesized `|`.
+fn try_compile_anchored_g_bytes(
+    pattern: &str,
+    flags: RegexFlags,
+) -> Option<(RegexBackend, Vec<Option<String>>)> {
+    if flags.extended || !pattern.is_ascii() {
+        return None;
+    }
+    let rest = pattern.strip_prefix(r"\G")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut in_bracket = false;
+    let mut bracket_start = 0usize;
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let nb = bytes[i + 1];
+            if !in_bracket {
+                if matches!(
+                    nb,
+                    b'G' | b'A' | b'b' | b'B' | b'K' | b'p' | b'P' | b'X' | b'g' | b'k' | b'1'..=b'9'
+                ) {
+                    return None;
+                }
+            } else if matches!(nb, b'p' | b'P') {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' && i > bracket_start {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_bracket = true;
+                bracket_start = i + 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'^' {
+                    bracket_start = i + 2;
+                }
+            }
+            b'(' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'?' {
+                    let c2 = bytes[i + 2];
+                    if matches!(c2, b'=' | b'!' | b'<' | b'>' | b'{' | b'?' | b'(' | b'R') {
+                        return None;
+                    }
+                }
+                paren_depth += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.checked_sub(1)?;
+            }
+            b'|' if paren_depth == 0 => {
+                // Top-level alternation like `\Gfoo|bar`: only the first arm is anchored.
+                return None;
+            }
+            b'^' => {
+                // Unbracketed `^` depends on bytes before `start_byte`.
+                return None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_bracket || paren_depth != 0 {
+        return None;
+    }
+
+    let (norm_rest, perl_capture_names, rest_needs_fancy) = normalize_perl_regex(rest, flags);
+    if rest_needs_fancy {
+        return None;
+    }
+    let unicode_norm = format!(r"\A(?:{})", norm_rest);
+    let re = regex::bytes::RegexBuilder::new(&unicode_norm)
+        .unicode(false)
+        .dfa_size_limit(32 * 1024)
+        .size_limit(128 * 1024)
+        .build()
+        .ok()?;
+    let capture_names = if perl_capture_names.len() == re.captures_len().saturating_sub(1) {
+        perl_capture_names
+    } else {
+        re.capture_names()
+            .skip(1)
+            .map(|n| n.map(|s| s.to_owned()))
+            .collect()
+    };
+    let first_bytes = compute_anchored_first_bytes(rest, flags.case_insensitive);
+    Some((
+        RegexBackend::AnchoredGBytes {
+            re,
+            first_bytes,
+            locs: std::cell::RefCell::new(None),
+            unicode_norm: unicode_norm.into_boxed_str(),
+            fallback: std::cell::RefCell::new(None),
+        },
+        capture_names,
+    ))
+}
+
+/// Sound conservative over-approximation of the set of ASCII bytes that can start a match of
+/// `expr` (for `unicode(false)` byte patterns). Returns `None` if `expr` may match empty or
+/// starts with an unanalyzable atom (`.` / unknown escape / nullable group), never causing
+/// false negatives.
+fn compute_anchored_first_bytes(expr: &str, ci: bool) -> Option<[u64; 4]> {
+    compute_first_bytes_rec(expr.as_bytes(), ci, 0)
+}
+
+fn set_fb_byte(mask: &mut [u64; 4], b: u8, ci: bool) {
+    let idx = b as usize;
+    mask[idx >> 6] |= 1u64 << (idx & 63);
+    if ci && b.is_ascii_alphabetic() {
+        let other = (b ^ 0x20) as usize;
+        mask[other >> 6] |= 1u64 << (other & 63);
+    }
+}
+
+fn is_nullable_quantifier(bytes: &[u8], pos: usize) -> bool {
+    if pos >= bytes.len() {
+        return false;
+    }
+    match bytes[pos] {
+        b'?' | b'*' => true,
+        b'{' => {
+            // `{0,...}` or `{0}` is nullable
+            let mut j = pos + 1;
+            let mut saw_digit = false;
+            let mut all_zero = true;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                saw_digit = true;
+                if bytes[j] != b'0' {
+                    all_zero = false;
+                }
+                j += 1;
+            }
+            saw_digit && all_zero
+        }
+        _ => false,
+    }
+}
+
+fn compute_first_bytes_rec(bytes: &[u8], ci: bool, depth: u8) -> Option<[u64; 4]> {
+    if bytes.is_empty() || depth > 8 {
+        return None;
+    }
+    // Split top-level `|` alternatives
+    let mut alts: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_br = false;
+    let mut br_st = 0usize;
+    let mut pdepth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_br {
+            if b == b']' && i > br_st {
+                in_br = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_br = true;
+                br_st = i + 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'^' {
+                    br_st = i + 2;
+                }
+            }
+            b'(' => pdepth += 1,
+            b')' => pdepth = pdepth.checked_sub(1)?,
+            b'|' if pdepth == 0 => {
+                alts.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    alts.push((start, bytes.len()));
+
+    let mut total = [0u64; 4];
+    for (a_st, a_en) in alts {
+        let alt = &bytes[a_st..a_en];
+        if alt.is_empty() {
+            return None;
+        }
+        match alt[0] {
+            b'(' => {
+                // Find matching `)`
+                let mut j = 1usize;
+                let mut d = 1usize;
+                let mut ib = false;
+                let mut bs = 0usize;
+                while j < alt.len() && d > 0 {
+                    let c = alt[j];
+                    if c == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if ib {
+                        if c == b']' && j > bs {
+                            ib = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    match c {
+                        b'[' => {
+                            ib = true;
+                            bs = j + 1;
+                            if j + 1 < alt.len() && alt[j + 1] == b'^' {
+                                bs = j + 2;
+                            }
+                        }
+                        b'(' => d += 1,
+                        b')' => d -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if d != 0 || is_nullable_quantifier(alt, j) {
+                    return None;
+                }
+                let inner_start = if alt.len() >= 3 && alt[1] == b'?' {
+                    if alt[2] == b':' {
+                        3
+                    } else {
+                        return None;
+                    }
+                } else {
+                    1
+                };
+                let sub = compute_first_bytes_rec(&alt[inner_start..j - 1], ci, depth + 1)?;
+                for k in 0..4 {
+                    total[k] |= sub[k];
+                }
+            }
+            b'[' => {
+                let mut j = 1usize;
+                let mut bs = 1usize;
+                if j < alt.len() && alt[j] == b'^' {
+                    bs = 2;
+                    j = 2;
+                }
+                while j < alt.len() {
+                    if alt[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if alt[j] == b']' && j > bs {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j >= alt.len() || is_nullable_quantifier(alt, j + 1) {
+                    return None;
+                }
+                let (cls, sh, neg) = build_ascii_class_meta(&alt[..=j])?;
+                if sh.is_some() || neg {
+                    return None;
+                }
+                for b in 0u8..=127u8 {
+                    if cls[b as usize] {
+                        set_fb_byte(&mut total, b, ci);
+                    }
+                }
+            }
+            b'\\' => {
+                if alt.len() < 2 || is_nullable_quantifier(alt, 2) {
+                    return None;
+                }
+                match alt[1] {
+                    b'd' => {
+                        for b in b'0'..=b'9' {
+                            set_fb_byte(&mut total, b, false);
+                        }
+                    }
+                    b's' => {
+                        for &b in &[b' ', b'\t', b'\n', b'\r', b'\x0b', b'\x0c'] {
+                            set_fb_byte(&mut total, b, false);
+                        }
+                    }
+                    b'w' => {
+                        for b in b'0'..=b'9' {
+                            set_fb_byte(&mut total, b, false);
+                        }
+                        for b in b'A'..=b'Z' {
+                            set_fb_byte(&mut total, b, false);
+                        }
+                        for b in b'a'..=b'z' {
+                            set_fb_byte(&mut total, b, false);
+                        }
+                        set_fb_byte(&mut total, b'_', false);
+                    }
+                    b't' => set_fb_byte(&mut total, b'\t', false),
+                    b'n' => set_fb_byte(&mut total, b'\n', false),
+                    b'r' => set_fb_byte(&mut total, b'\r', false),
+                    b'f' => set_fb_byte(&mut total, b'\x0c', false),
+                    b if !b.is_ascii_alphanumeric() => set_fb_byte(&mut total, b, false),
+                    _ => return None,
+                }
+            }
+            b'.' | b'$' | b'^' | b'*' | b'+' | b'?' | b'{' | b')' => return None,
+            b => {
+                if is_nullable_quantifier(alt, 1) {
+                    return None;
+                }
+                set_fb_byte(&mut total, b, ci);
+            }
+        }
+    }
+    Some(total)
 }
 
 fn extract_anchored_token(
@@ -2490,6 +2953,17 @@ impl CompiledRegex {
             });
         }
 
+        if let Some((backend, cap_names)) = try_compile_anchored_g_bytes(pattern, flags) {
+            return Ok(Self {
+                pattern: pattern.to_owned(),
+                flags,
+                backend,
+                capture_names: cap_names,
+                literal_needle: None,
+                capture_locs: std::cell::RefCell::new(None),
+            });
+        }
+
         let (normalized, perl_capture_names, needs_fancy) = normalize_perl_regex(pattern, flags);
 
         // Tier 0.5/1.5: Pure-Rust compact bytecode VM for backtracking/lookaround/backref/atomic
@@ -2663,6 +3137,7 @@ impl CompiledRegex {
                 | RegexBackend::TrimEnds { .. }
                 | RegexBackend::LitClassSeq { .. }
                 | RegexBackend::WordAltClass { .. }
+                | RegexBackend::AnchoredGBytes { .. }
                 | RegexBackend::BytesFast { .. }
                 | RegexBackend::AsciiFast { .. }
                 | RegexBackend::Fast(_)
@@ -4065,6 +4540,53 @@ impl CompiledRegex {
                     })
                 }
             }
+            RegexBackend::AnchoredGBytes {
+                re,
+                first_bytes,
+                locs,
+                unicode_norm,
+                fallback,
+            } => {
+                if text.is_ascii() {
+                    let slice = &text.as_bytes()[start_byte..];
+                    if let Some(fb) = first_bytes {
+                        let b0 = *slice.first()? as usize;
+                        if (fb[b0 >> 6] & (1u64 << (b0 & 63))) == 0 {
+                            return None;
+                        }
+                    }
+                    if re.captures_len() == 1 {
+                        let m = re.find(slice)?;
+                        return Some(MatchResult {
+                            full_span: (start_byte + m.start(), start_byte + m.end()),
+                            captures: Vec::new(),
+                            named: Vec::new(),
+                        });
+                    }
+                    let mut locs_ref = locs.borrow_mut();
+                    let loc = locs_ref.get_or_insert_with(|| re.capture_locations());
+                    let m0 = re.captures_read(loc, slice)?;
+                    let ncaps = re.captures_len();
+                    let mut captures = Vec::with_capacity(ncaps.saturating_sub(1));
+                    let mut named = Vec::new();
+                    for i in 1..ncaps {
+                        let span = loc.get(i).map(|(cs, ce)| (start_byte + cs, start_byte + ce));
+                        if let Some(Some(name)) = self.capture_names.get(i - 1) {
+                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                        }
+                        captures.push(span);
+                    }
+                    Some(MatchResult {
+                        full_span: (start_byte + m0.start(), start_byte + m0.end()),
+                        captures,
+                        named,
+                    })
+                } else {
+                    let mut fb_ref = fallback.borrow_mut();
+                    let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(unicode_norm));
+                    fb.find_at(text, start_byte, true, &self.capture_names)
+                }
+            }
             RegexBackend::BytesFast {
                 re,
                 normalized,
@@ -4097,39 +4619,8 @@ impl CompiledRegex {
                     })
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
-                    let re = fb_ref.get_or_insert_with(|| {
-                        Box::new(
-                            regex::RegexBuilder::new(normalized)
-                                .dfa_size_limit(16 * 1024)
-                                .size_limit(64 * 1024)
-                                .build()
-                                .expect("BytesFast UTF-8 fallback regex"),
-                        )
-                    });
-                    if re.captures_len() == 1 {
-                        let m = re.find_at(text, start_byte)?;
-                        return Some(MatchResult {
-                            full_span: (m.start(), m.end()),
-                            captures: Vec::new(),
-                            named: Vec::new(),
-                        });
-                    }
-                    let caps = re.captures_at(text, start_byte)?;
-                    let m0 = caps.get(0)?;
-                    let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
-                    let mut named = Vec::new();
-                    for i in 1..caps.len() {
-                        let span = caps.get(i).map(|m| (m.start(), m.end()));
-                        if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
-                        }
-                        captures.push(span);
-                    }
-                    Some(MatchResult {
-                        full_span: (m0.start(), m0.end()),
-                        captures,
-                        named,
-                    })
+                    let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(normalized));
+                    fb.find_at(text, start_byte, false, &self.capture_names)
                 }
             }
             RegexBackend::AsciiFast {
@@ -4141,40 +4632,8 @@ impl CompiledRegex {
                     re
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
-                    let fb = fb_ref.get_or_insert_with(|| {
-                        Box::new(
-                            regex::RegexBuilder::new(unicode_norm)
-                                .dfa_size_limit(16 * 1024)
-                                .size_limit(64 * 1024)
-                                .build()
-                                .expect("AsciiFast UTF-8 fallback regex"),
-                        )
-                    });
-                    // Use borrowed reference via helper block below
-                    if fb.captures_len() == 1 {
-                        let m = fb.find_at(text, start_byte)?;
-                        return Some(MatchResult {
-                            full_span: (m.start(), m.end()),
-                            captures: Vec::new(),
-                            named: Vec::new(),
-                        });
-                    }
-                    let caps = fb.captures_at(text, start_byte)?;
-                    let m0 = caps.get(0)?;
-                    let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
-                    let mut named = Vec::new();
-                    for i in 1..caps.len() {
-                        let span = caps.get(i).map(|m| (m.start(), m.end()));
-                        if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
-                        }
-                        captures.push(span);
-                    }
-                    return Some(MatchResult {
-                        full_span: (m0.start(), m0.end()),
-                        captures,
-                        named,
-                    });
+                    let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(unicode_norm));
+                    return fb.find_at(text, start_byte, false, &self.capture_names);
                 };
                 if active_re.captures_len() == 1 {
                     let m = active_re.find_at(text, start_byte)?;

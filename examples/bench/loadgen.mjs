@@ -261,17 +261,24 @@ async function runSmoke(opts, routes) {
     if (resp.status !== r.expect) {
       throw new Error(`${opts.app} ${r.path}: expected HTTP ${r.expect}, got ${resp.status}`);
     }
+    let jsonKeys = null;
+    let jsonCounts = null;
     if (r.kind === 'json') {
       const parsed = JSON.parse(text);
       if (parsed === null || typeof parsed !== 'object') {
         throw new Error(`${opts.app} ${r.path}: invalid JSON payload`);
+      }
+      jsonKeys = Object.keys(parsed).sort();
+      jsonCounts = {};
+      for (const k of jsonKeys) {
+        if (Array.isArray(parsed[k])) jsonCounts[k] = parsed[k].length;
       }
     } else if (r.needle && !text.includes(r.needle)) {
       throw new Error(`${opts.app} ${r.path}: HTML missing expected marker "${r.needle}"`);
     }
     const norm = normalizeBodyForParity(r.kind, text);
     const sha256 = crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 16);
-    checks.push({ path: r.path, status: resp.status, bytes: resp.body.length, sha256, ms: Number(ms.toFixed(3)) });
+    checks.push({ path: r.path, kind: r.kind, status: resp.status, bytes: resp.body.length, sha256, jsonKeys, jsonCounts, ms: Number(ms.toFixed(3)) });
   }
   client.close();
   console.log(JSON.stringify({ ok: true, app: opts.app, checks }));

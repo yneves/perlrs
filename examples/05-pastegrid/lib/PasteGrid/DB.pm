@@ -7,6 +7,7 @@ use Fcntl qw(O_RDWR O_CREAT O_APPEND O_TRUNC SEEK_SET SEEK_END);
 use File::Path qw(make_path);
 use JSON::PP qw(encode_json decode_json);
 
+use PasteGrid::HTTP;
 use PasteGrid::Highlight;
 
 use constant {
@@ -57,13 +58,15 @@ sub id_to_slug {
 
 sub slug_to_id {
     my ($slug) = @_;
-    return undef unless defined $slug && $slug =~ /^[0-9a-zA-Z]+$/;
+    return undef unless defined $slug && length($slug) > 0;
+    return undef if ($slug =~ tr/0-9a-zA-Z//c);
     my $s = lc($slug);
     my $n = 0;
-    for my $i (0 .. length($s) - 1) {
-        my $ch = substr($s, $i, 1);
-        return undef unless exists $B36_VAL{$ch};
-        $n = $n * 36 + $B36_VAL{$ch};
+    my $len = length($s);
+    for (my $i = 0; $i < $len; $i++) {
+        my $v = $B36_VAL{substr($s, $i, 1)};
+        return undef unless defined $v;
+        $n = $n * 36 + $v;
     }
     return $n;
 }
@@ -82,6 +85,11 @@ sub new {
         order             => [],        # ids in insertion order
         burned_ids        => {},        # id => 1 (track burned/expired for 410 Gone)
         next_id           => START_ID,
+        next_slug         => id_to_slug(START_ID),
+        epoch             => 1,         # monotonic write/mutation epoch for response cache
+        live_count        => 0,
+        has_expiring      => 0,
+        next_expiry       => 0,
         total_records     => 0,         # physical records currently in slab
         corrupt_records   => 0,
         slab_bytes        => 0,
@@ -93,6 +101,27 @@ sub new {
 
     $self->_load_or_init($args{no_seed});
     return $self;
+}
+
+sub epoch {
+    my ($self) = @_;
+    if ($self->{next_expiry} > 0 && time() >= $self->{next_expiry}) {
+        $self->_refresh_expiry(int(time()));
+    }
+    return $self->{epoch};
+}
+
+sub _refresh_expiry {
+    my ($self, $now) = @_;
+    my $min_exp = 0;
+    for my $rec (values %{ $self->{pastes} }) {
+        my $ex = $rec->{expires_at};
+        if ($ex > $now && ($min_exp == 0 || $ex < $min_exp)) {
+            $min_exp = $ex;
+        }
+    }
+    $self->{next_expiry} = $min_exp;
+    $self->{epoch}++;
 }
 
 sub close_db {
@@ -192,20 +221,24 @@ sub _load_slab {
 
         my $code = defined $meta->{code} ? $meta->{code} : '';
         my $rec = {
-            id          => $id,
-            slug        => id_to_slug($id),
-            created_at  => $created_ts,
-            expires_at  => $expires_ts,
-            crc32       => $stored_crc,
-            payload_len => $len,
-            title       => defined $meta->{title} ? $meta->{title} : 'Untitled',
-            lang        => PasteGrid::Highlight::normalize_lang($meta->{lang}),
-            author      => defined $meta->{author} ? $meta->{author} : 'anonymous',
-            burn        => $meta->{burn} ? 1 : 0,
-            parent_slug => defined $meta->{parent_slug} ? $meta->{parent_slug} : '',
-            code        => $code,
-            lines       => _count_lines($code),
-            bytes       => length($code),
+            id              => $id,
+            slug            => id_to_slug($id),
+            created_at      => $created_ts,
+            expires_at      => $expires_ts,
+            created_utc_str => PasteGrid::HTTP::format_utc($created_ts),
+            created_iso_str => PasteGrid::HTTP::format_iso_utc($created_ts),
+            expires_utc_str => ($expires_ts ? PasteGrid::HTTP::format_utc($expires_ts) : 'never'),
+            crc32           => $stored_crc,
+            crc32_hex       => sprintf('%08x', $stored_crc),
+            payload_len     => $len,
+            title           => defined $meta->{title} ? $meta->{title} : 'Untitled',
+            lang            => PasteGrid::Highlight::normalize_lang($meta->{lang}),
+            author          => defined $meta->{author} ? $meta->{author} : 'anonymous',
+            burn            => $meta->{burn} ? 1 : 0,
+            parent_slug     => defined $meta->{parent_slug} ? $meta->{parent_slug} : '',
+            code            => $code,
+            lines           => _count_lines($code),
+            bytes           => length($code),
         };
 
         $self->{pastes}{$id} = $rec;
@@ -219,6 +252,23 @@ sub _load_slab {
     close($fh);
     $self->{order}      = \@order;
     $self->{slab_bytes} = $offset;
+    $self->{live_count} = scalar(keys %{ $self->{pastes} });
+    $self->{next_slug}  = id_to_slug($self->{next_id});
+
+    my $now_ts  = int(time());
+    my $has_exp = 0;
+    my $min_exp = 0;
+    for my $r (values %{ $self->{pastes} }) {
+        my $ex = $r->{expires_at};
+        if ($ex > 0) {
+            $has_exp = 1;
+            if ($ex > $now_ts && ($min_exp == 0 || $ex < $min_exp)) {
+                $min_exp = $ex;
+            }
+        }
+    }
+    $self->{has_expiring} = $has_exp;
+    $self->{next_expiry}  = $min_exp;
 }
 
 sub _read_exact {
@@ -313,24 +363,37 @@ sub create_paste {
     $self->{total_records}++;
 
     my $rec = {
-        id          => $id,
-        slug        => id_to_slug($id),
-        created_at  => $now,
-        expires_at  => $expires_ts,
-        crc32       => $crc,
-        payload_len => $plen,
-        title       => $title,
-        lang        => $lang,
-        author      => $author,
-        burn        => $burn,
-        parent_slug => $parent_slug,
-        code        => $code,
-        lines       => _count_lines($code),
-        bytes       => length($code),
+        id              => $id,
+        slug            => id_to_slug($id),
+        created_at      => $now,
+        expires_at      => $expires_ts,
+        created_utc_str => PasteGrid::HTTP::format_utc($now),
+        created_iso_str => PasteGrid::HTTP::format_iso_utc($now),
+        expires_utc_str => ($expires_ts ? PasteGrid::HTTP::format_utc($expires_ts) : 'never'),
+        crc32           => $crc,
+        crc32_hex       => sprintf('%08x', $crc),
+        payload_len     => $plen,
+        title           => $title,
+        lang            => $lang,
+        author          => $author,
+        burn            => $burn,
+        parent_slug     => $parent_slug,
+        code            => $code,
+        lines           => _count_lines($code),
+        bytes           => length($code),
     };
 
     $self->{pastes}{$id} = $rec;
     push @{ $self->{order} }, $id;
+    $self->{live_count}++;
+    $self->{next_slug} = id_to_slug($self->{next_id});
+    if ($expires_ts > 0) {
+        $self->{has_expiring} = 1;
+        if ($self->{next_expiry} == 0 || $expires_ts < $self->{next_expiry}) {
+            $self->{next_expiry} = $expires_ts;
+        }
+    }
+    $self->{epoch}++;
     return $rec;
 }
 
@@ -350,6 +413,7 @@ sub get_by_slug {
     my $rec = $self->{pastes}{$id};
     if ($rec->{expires_at} > 0 && $rec->{expires_at} <= $now) {
         $self->{burned_ids}{$id} = 1;
+        $self->{epoch}++;
         return (undef, 'gone');
     }
 
@@ -361,6 +425,8 @@ sub get_by_slug {
         $self->{total_records}++;
         delete $self->{pastes}{$id};
         $self->{burned_ids}{$id} = 1;
+        $self->{live_count}-- if $self->{live_count} > 0;
+        $self->{epoch}++;
         return ($rec, 'burned_now');
     }
 
@@ -404,10 +470,10 @@ sub lang_counts {
 
 sub active_count {
     my ($self, $now) = @_;
+    return $self->{live_count} unless $self->{has_expiring};
     $now = int(time()) unless defined $now;
     my $n = 0;
-    for my $id (keys %{ $self->{pastes} }) {
-        my $rec = $self->{pastes}{$id};
+    for my $rec (values %{ $self->{pastes} }) {
         next if $rec->{expires_at} > 0 && $rec->{expires_at} <= $now;
         $n++;
     }
@@ -471,7 +537,23 @@ sub compact {
     $self->{pastes}        = \%new_pastes;
     $self->{order}         = \@new_order;
     $self->{total_records} = $live_written;
+    $self->{live_count}    = $live_written;
     $self->{slab_bytes}    = $after_bytes;
+
+    my $has_exp = 0;
+    my $min_exp = 0;
+    for my $r (values %new_pastes) {
+        my $ex = $r->{expires_at};
+        if ($ex > 0) {
+            $has_exp = 1;
+            if ($ex > $now && ($min_exp == 0 || $ex < $min_exp)) {
+                $min_exp = $ex;
+            }
+        }
+    }
+    $self->{has_expiring} = $has_exp;
+    $self->{next_expiry}  = $min_exp;
+    $self->{epoch}++;
 
     my $reclaimed = $before_bytes - $after_bytes;
     $reclaimed = 0 if $reclaimed < 0;
@@ -499,8 +581,9 @@ sub compact {
 
 sub slab_stats {
     my ($self, $now) = @_;
-    $now = int(time()) unless defined $now;
-    my $live = $self->active_count($now);
+    my $live = $self->{has_expiring}
+        ? $self->active_count(defined($now) ? $now : int(time()))
+        : $self->{live_count};
     my $dead = $self->{total_records} - $live;
     $dead = 0 if $dead < 0;
     return {
@@ -515,7 +598,7 @@ sub slab_stats {
         reclaimed_bytes   => $self->{reclaimed_bytes},
         expired_purged    => $self->{expired_purged},
         next_id           => $self->{next_id},
-        next_slug         => id_to_slug($self->{next_id}),
+        next_slug         => $self->{next_slug},
     };
 }
 

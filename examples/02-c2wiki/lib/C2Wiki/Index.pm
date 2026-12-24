@@ -144,9 +144,12 @@ sub index_page {
     $title_tf{$_}++ for @title_tokens;
 
     my $dl = scalar(@body_tokens);
+    my $flat = _flatten_body($body);
     $self->{docs}{$title} = {
         title    => $title,
         body     => $body,
+        flat     => $flat,
+        lc_flat  => lc($flat),
         len      => $dl,
         body_tf  => \%body_tf,
         title_tf => \%title_tf,
@@ -279,24 +282,23 @@ sub search {
     for my $title (@ranked) {
         my $doc = $self->{docs}{$title};
         my @mterms = sort keys %{ $matched{$title} };
-        my $snippet = _extract_snippet($doc->{body}, \@raw_words, \@mterms);
+        my $snippet = _extract_snippet_flat($doc->{flat}, $doc->{lc_flat}, \@raw_words, \@mterms);
+        my $bl = $self->{backlinks}{$title};
         push @results, {
             title         => $title,
             score         => sprintf('%.4f', $scores{$title}) + 0.0,
             snippet       => $snippet,
             matched_terms => \@mterms,
-            backlinks     => scalar(@{ $self->backlinks($title) }),
+            backlinks     => $bl ? scalar(keys %$bl) : 0,
         };
     }
 
     return \@results;
 }
 
-sub _extract_snippet {
-    my ($body, $raw_words, $stems) = @_;
+sub _flatten_body {
+    my ($body) = @_;
     return '' unless defined $body && length($body) > 0;
-
-    # Flatten markup noise for readable snippets
     my $flat = $body;
     $flat =~ s/\{\{\{.*?\}\}\}/ [code] /gs;
     $flat =~ s/'''//g;
@@ -305,6 +307,12 @@ sub _extract_snippet {
     $flat =~ s/^----+$//gm;
     $flat =~ s/\s+/ /g;
     $flat =~ s/^\s+|\s+$//g;
+    return $flat;
+}
+
+sub _extract_snippet_flat {
+    my ($flat, $lc_flat, $raw_words, $stems) = @_;
+    return '' unless defined $flat && length($flat) > 0;
 
     my $len = length($flat);
     return $flat if $len <= 190;
@@ -312,11 +320,11 @@ sub _extract_snippet {
     # Find first position matching any raw query word or stem prefix
     my @needles;
     for my $w (@$raw_words) {
-        push @needles, lc($w) if length($w) >= 2 && !$STOPWORDS{lc($w)};
+        my $lw = lc($w);
+        push @needles, $lw if length($lw) >= 2 && !$STOPWORDS{$lw};
     }
     push @needles, @$stems unless @needles;
 
-    my $lc_flat = lc($flat);
     my $best_pos = -1;
     for my $needle (@needles) {
         my $idx = index($lc_flat, $needle);
@@ -343,6 +351,12 @@ sub _extract_snippet {
         $slice = '...' . $slice;
     }
     return $slice;
+}
+
+sub _extract_snippet {
+    my ($body, $raw_words, $stems) = @_;
+    my $flat = _flatten_body($body);
+    return _extract_snippet_flat($flat, lc($flat), $raw_words, $stems);
 }
 
 1;

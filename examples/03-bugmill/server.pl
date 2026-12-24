@@ -25,6 +25,7 @@ my $port         = 8083;
 my $data_dir     = "$script_dir/data";
 my $max_requests = 0;
 my $self_test    = 0;
+my $no_cache     = 0;
 
 my $i = 0;
 while ($i < scalar(@ARGV)) {
@@ -37,10 +38,12 @@ while ($i < scalar(@ARGV)) {
         $data_dir = $ARGV[$i++];
     } elsif ($arg eq '--max-requests') {
         $max_requests = int($ARGV[$i++]);
+    } elsif ($arg eq '--no-cache') {
+        $no_cache = 1;
     } elsif ($arg eq '--self-test') {
         $self_test = 1;
     } elsif ($arg eq '--help' || $arg eq '-h') {
-        print "Usage: perl server.pl [--host 127.0.0.1] [--port 8083] [--data-dir ./data] [--max-requests N] [--self-test]\n";
+        print "Usage: perl server.pl [--host 127.0.0.1] [--port 8083] [--data-dir ./data] [--max-requests N] [--no-cache] [--self-test]\n";
         exit 0;
     } else {
         die "Unknown argument: $arg\n";
@@ -53,11 +56,12 @@ if ($self_test) {
 }
 
 my $db   = BugMill::DB->new(data_dir => $data_dir);
-my $app  = BugMill::App->new(db => $db);
+my $app  = BugMill::App->new(db => $db, no_cache => $no_cache);
 my $http = BugMill::HTTP->new(
     host         => $host,
     port         => $port,
     max_requests => $max_requests,
+    lazy_query   => 1,
     handler      => sub { $app->handle($_[0]) },
 );
 
@@ -258,9 +262,10 @@ sub run_self_test {
         # 5. Live HTTP/1.1 Keep-Alive Reactor over real TCP loopback across ALL routes
         my $app  = BugMill::App->new(db => $db2);
         my $http = BugMill::HTTP->new(
-            host    => '127.0.0.1',
-            port    => 0,
-            handler => sub { $app->handle($_[0]) },
+            host       => '127.0.0.1',
+            port       => 0,
+            lazy_query => 1,
+            handler    => sub { $app->handle($_[0]) },
         );
         my $port = $http->start();
         _assert($port > 0, "Ephemeral port bind failed");
@@ -311,12 +316,40 @@ sub run_self_test {
         my $r_rep = _http_exchange($http, $cli, "GET /reports HTTP/1.1\r\nHost: localhost\r\n\r\n");
         _assert($r_rep->{status} == 200 && index($r_rep->{body}, 'Component &times; Priority') >= 0, "GET /reports SSR mismatch");
 
+        # (f2) GET /health with mixed-case CONTENT-LENGTH body must consume body without stream desync
+        my $r_cl = _http_exchange($http, $cli, "GET /health HTTP/1.1\r\nHost: localhost\r\nCONTENT-LENGTH: 5\r\n\r\nhello");
+        _assert($r_cl->{status} == 200, "GET /health with CONTENT-LENGTH expected 200");
+        my $r_after_cl = _http_exchange($http, $cli, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        _assert($r_after_cl->{status} == 200, "Follow-up GET /health after CONTENT-LENGTH must not desync");
+
+        # (f3) Transfer-Encoding: chunked must be rejected with 501 + Connection: close (no smuggling)
+        my $cli_te = IO::Socket::INET->new(
+            PeerAddr => '127.0.0.1',
+            PeerPort => $port,
+            Proto    => 'tcp',
+        ) or die "Connect for TE test failed: $!\n";
+        $cli_te->blocking(0);
+        my $r_te = _http_exchange($http, $cli_te, "GET /health HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        _assert($r_te->{status} == 501 && lc($r_te->{headers}{connection} || '') eq 'close',
+            "Transfer-Encoding: chunked expected 501 + Connection: close, got $r_te->{status}");
+        close($cli_te);
+
         # (g) GET /export.csv?q=component:VM
         my $r_csv = _http_exchange($http, $cli, "GET /export.csv?q=component:VM HTTP/1.1\r\nHost: localhost\r\n\r\n");
         _assert($r_csv->{status} == 200 && index($r_csv->{headers}{'content-type'} || '', 'text/csv') >= 0, "GET /export.csv header mismatch");
         _assert(index($r_csv->{body}, "id,status,priority,severity,component") == 0, "GET /export.csv header row mismatch");
 
-        # (h) POST /bugs (JSON) -> 201 Created
+        # Prime epoch cache on GET /bugs and GET /api/bugs before mutations
+        my $ep_before_post = $db2->epoch();
+        my $r_bugs_pre = _http_exchange($http, $cli, "GET /bugs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        _assert($r_bugs_pre->{status} == 200 && index($r_bugs_pre->{body}, 'Matched <b>121</b>') >= 0,
+            "Pre-POST GET /bugs count mismatch");
+        my $r_abugs_pre = _http_exchange($http, $cli, "GET /api/bugs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        _assert($r_abugs_pre->{status} == 200, "Pre-POST GET /api/bugs expected 200");
+        my $jab_pre = _parse_json($r_abugs_pre->{body});
+        _assert($jab_pre->{total} == 121, "Pre-POST GET /api/bugs expected 121, got $jab_pre->{total}");
+
+        # (h) POST /bugs (JSON) -> 201 Created + 0ms epoch cache invalidation
         my $post_json = encode_json({
             title       => 'HTTP keep-alive write buffer coalescing check',
             component   => 'Networking',
@@ -335,8 +368,23 @@ sub run_self_test {
         my $jpnew = _parse_json($r_pjson->{body});
         my $new_id = $jpnew->{id};
         _assert($new_id == 122, "Expected new bug id 122, got $new_id");
+        _assert($db2->epoch() > $ep_before_post, "DB epoch must increment on create_bug");
 
-        # (i) POST /bug/122/transition (JSON valid NEW -> ASSIGNED) -> 200
+        # Verify POST /bugs immediately reflects in GET /bugs and GET /api/bugs (0ms staleness)
+        my $r_bugs_post = _http_exchange($http, $cli, "GET /bugs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        _assert($r_bugs_post->{status} == 200
+            && index($r_bugs_post->{body}, 'Matched <b>122</b>') >= 0
+            && index($r_bugs_post->{body}, 'HTTP keep-alive write buffer coalescing check') >= 0,
+            "POST /bugs did not immediately invalidate GET /bugs cache");
+        my $r_abugs_post = _http_exchange($http, $cli, "GET /api/bugs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        _assert($r_abugs_post->{status} == 200, "Post-POST GET /api/bugs expected 200");
+        my $jab_post = _parse_json($r_abugs_post->{body});
+        _assert($jab_post->{total} == 122, "POST /bugs did not immediately invalidate GET /api/bugs cache");
+        my ($b122_pre) = grep { $_->{id} == 122 } @{ $jab_post->{bugs} };
+        _assert($b122_pre && $b122_pre->{status} eq 'NEW', "Bug #122 in GET /api/bugs should be NEW before transition");
+
+        # (i) POST /bug/122/transition (JSON valid NEW -> ASSIGNED) -> 200 + 0ms epoch invalidation
+        my $ep_before_tr = $db2->epoch();
         my $tr_ok_body = encode_json({
             status  => 'ASSIGNED',
             actor   => 'gisle',
@@ -348,6 +396,26 @@ sub run_self_test {
         _assert($r_trok->{status} == 200, "Valid transition expected 200");
         my $jtrok = _parse_json($r_trok->{body});
         _assert($jtrok->{bug}{status} eq 'ASSIGNED', "Bug #$new_id should now be ASSIGNED");
+        _assert($db2->epoch() > $ep_before_tr, "DB epoch must increment on transition_bug");
+
+        # Verify POST /bug/122/transition immediately reflects in GET /bugs and GET /api/bugs (0ms staleness)
+        my $r_bugs_tr = _http_exchange($http, $cli, "GET /bugs?q=id:122 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        _assert($r_bugs_tr->{status} == 200 && index($r_bugs_tr->{body}, 'st-ASSIGNED') >= 0,
+            "POST /bug/122/transition did not immediately reflect in GET /bugs?q=id:122");
+        my $r_bugs_all_tr = _http_exchange($http, $cli, "GET /bugs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        _assert($r_bugs_all_tr->{status} == 200 && index($r_bugs_all_tr->{body}, 'href="/bug/122"><b>#122</b></a></td><td><span class="st-badge st-ASSIGNED">ASSIGNED</span>') >= 0,
+            "POST /bug/122/transition did not immediately invalidate GET /bugs cache");
+        my $r_abugs_tr = _http_exchange($http, $cli, "GET /api/bugs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        _assert($r_abugs_tr->{status} == 200, "Post-transition GET /api/bugs expected 200");
+        my $jab_tr = _parse_json($r_abugs_tr->{body});
+        my ($b122_post) = grep { $_->{id} == 122 } @{ $jab_tr->{bugs} };
+        _assert($b122_post && $b122_post->{status} eq 'ASSIGNED',
+            "POST /bug/122/transition did not immediately invalidate GET /api/bugs cache");
+
+        # Verify no_cache => 1 option works cleanly
+        my $app_nc = BugMill::App->new(db => $db2, no_cache => 1);
+        my $nc_resp = $app_nc->handle({ method => 'GET', target => '/health', path => '/health', query_str => '', query => {}, headers => {} });
+        _assert($nc_resp->{status} == 200 && !exists $app_nc->{cache}{'/health'}, "no_cache => 1 should not populate cache");
 
         # (j) POST /bug/122/transition (JSON invalid ASSIGNED -> CLOSED) -> 400
         my $tr_bad_body = encode_json({ status => 'CLOSED', actor => 'gisle' });

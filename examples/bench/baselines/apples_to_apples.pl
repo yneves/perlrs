@@ -2,6 +2,7 @@
 use strict;
 use warnings;
 use IO::Socket::INET;
+use Socket qw(IPPROTO_TCP TCP_NODELAY);
 use POSIX qw(EAGAIN EINTR);
 use JSON::PP qw(encode_json);
 
@@ -30,34 +31,18 @@ for my $i (1 .. 25) {
     };
 }
 
-sub esc {
-    my $s = $_[0];
-    if ($s =~ /[&<>"]/) {
-        $s =~ s/&/&amp;/g;
-        $s =~ s/</&lt;/g;
-        $s =~ s/>/&gt;/g;
-        $s =~ s/"/&quot;/g;
-    }
-    return $s;
-}
-
 sub render_home {
-    my @parts = (
-        '<!DOCTYPE HTML><html><head><title>SlashBBS</title></head><body bgcolor="#ffffff">',
-        '<table width="100%" bgcolor="#006666"><tr><td><font color="#ffffff"><b>SlashBBS</b></font></td></tr></table>',
-    );
+    my $out = '<!DOCTYPE HTML><html><head><title>SlashBBS</title></head><body bgcolor="#ffffff">'
+            . '<table width="100%" bgcolor="#006666"><tr><td><font color="#ffffff"><b>SlashBBS</b></font></td></tr></table>';
     for my $s (@STORIES) {
-        push @parts,
-            '<table width="100%" border="1"><tr><td bgcolor="#006666"><font color="#ffffff"><b>',
-            esc($s->{title}),
-            '</b></font></td></tr><tr><td>Posted by ',
-            esc($s->{author}), ' [', esc($s->{topic}), '] (Score:', $s->{score}, ', ', $s->{comments},
-            ' comments)</td></tr><tr><td>',
-            esc($s->{body}),
-            '</td></tr></table>';
+        my $ti = $s->{title};  if ($ti =~ /[&<>"]/) { $ti =~ s/&/&amp;/g; $ti =~ s/</&lt;/g; $ti =~ s/>/&gt;/g; $ti =~ s/"/&quot;/g; }
+        my $au = $s->{author}; if ($au =~ /[&<>"]/) { $au =~ s/&/&amp;/g; $au =~ s/</&lt;/g; $au =~ s/>/&gt;/g; $au =~ s/"/&quot;/g; }
+        my $to = $s->{topic};  if ($to =~ /[&<>"]/) { $to =~ s/&/&amp;/g; $to =~ s/</&lt;/g; $to =~ s/>/&gt;/g; $to =~ s/"/&quot;/g; }
+        my $bo = $s->{body};   if ($bo =~ /[&<>"]/) { $bo =~ s/&/&amp;/g; $bo =~ s/</&lt;/g; $bo =~ s/>/&gt;/g; $bo =~ s/"/&quot;/g; }
+        $out .= "<table width=\"100%\" border=\"1\"><tr><td bgcolor=\"#006666\"><font color=\"#ffffff\"><b>$ti</b></font></td></tr><tr><td>Posted by $au [$to] (Score:$s->{score}, $s->{comments} comments)</td></tr><tr><td>$bo</td></tr></table>";
     }
-    push @parts, '</body></html>';
-    return join('', @parts);
+    $out .= '</body></html>';
+    return $out;
 }
 
 my $HDR_HTML_PREFIX = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: keep-alive\r\nContent-Length: ";
@@ -81,44 +66,65 @@ my $rin = '';
 vec($rin, $sfd, 1) = 1;
 my %socks;
 my %rbufs;
+my @fds;
+my $fds_dirty = 0;
 
 while (1) {
     my $rout = $rin;
     my $nready = select($rout, undef, undef, 1.0);
     next if !defined($nready) || $nready <= 0;
 
+    my $rem = $nready;
     if (vec($rout, $sfd, 1)) {
+        $rem--;
         while (my $c = $srv->accept()) {
             $c->blocking(0);
+            eval { setsockopt($c, IPPROTO_TCP, TCP_NODELAY, pack('I', 1)); };
             my $fd = fileno($c);
             $socks{$fd} = $c;
             $rbufs{$fd} = '';
             vec($rin, $fd, 1) = 1;
+            $fds_dirty = 1;
         }
     }
+    next if $rem <= 0;
+    if ($fds_dirty) {
+        @fds = keys %socks;
+        $fds_dirty = 0;
+    }
 
-    for my $fd (keys %socks) {
+    for my $fd (@fds) {
         next unless vec($rout, $fd, 1);
+        $rem--;
         my $sock = $socks{$fd};
-        my $got = sysread($sock, my $chunk, 16384);
+        my $chunk = '';
+        my $got = sysread($sock, $chunk, 16384);
         if (!defined($got) || $got == 0) {
             if (!defined($got) && ($! == EAGAIN || $! == EINTR)) {
+                last if $rem <= 0;
                 next;
             }
             vec($rin, $fd, 1) = 0;
             close($sock);
             delete $socks{$fd};
             delete $rbufs{$fd};
+            $fds_dirty = 1;
+            last if $rem <= 0;
             next;
         }
-        $rbufs{$fd} .= $chunk;
+        my $rbuf = ($rbufs{$fd} eq '') ? $chunk : ($rbufs{$fd} . $chunk);
         while (1) {
-            my $end = index($rbufs{$fd}, "\r\n\r\n");
+            my $end = index($rbuf, "\r\n\r\n");
             last if $end < 0;
-            my $sp1 = index($rbufs{$fd}, ' ');
-            my $sp2 = index($rbufs{$fd}, ' ', $sp1 + 1);
-            my $path = ($sp1 > 0 && $sp2 > $sp1) ? substr($rbufs{$fd}, $sp1 + 1, $sp2 - $sp1 - 1) : '/';
-            substr($rbufs{$fd}, 0, $end + 4, '');
+            my $sp1 = index($rbuf, ' ');
+            my $sp2 = index($rbuf, ' ', $sp1 + 1);
+            my $path = ($sp1 > 0 && $sp2 > $sp1) ? substr($rbuf, $sp1 + 1, $sp2 - $sp1 - 1) : '/';
+            my $need = $end + 4;
+            if (length($rbuf) == $need) {
+                $rbuf = '';
+            } else {
+                $rbuf = substr($rbuf, $need);
+            }
 
             my $resp;
             if ($path eq '/health') {
@@ -139,6 +145,8 @@ while (1) {
                 close($sock);
                 delete $socks{$fd};
                 delete $rbufs{$fd};
+                $fds_dirty = 1;
+                $rbuf = '';
                 last;
             }
             if ($w < length($resp)) {
@@ -156,6 +164,9 @@ while (1) {
                     }
                 }
             }
+            last if $rbuf eq '';
         }
+        $rbufs{$fd} = $rbuf if exists $socks{$fd};
+        last if $rem <= 0;
     }
 }

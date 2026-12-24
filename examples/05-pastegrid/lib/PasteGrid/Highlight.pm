@@ -192,7 +192,7 @@ sub evict_paste {
 sub cache_stats {
     my ($self) = @_;
     my $total = $self->{hits} + $self->{misses};
-    my $rate  = $total > 0 ? (0 + sprintf('%.2f', ($self->{hits} / $total) * 100.0)) : 0;
+    my $rate  = $total > 0 ? int((($self->{hits} / $total) * 10000.0) + 0.5) / 100.0 : 0;
     return {
         entries   => scalar(keys %{ $self->{cache} }),
         capacity  => $self->{cache_max},
@@ -204,6 +204,7 @@ sub cache_stats {
 
 sub _esc {
     my ($s) = @_;
+    return $s if $s !~ /[&<>"']/;
     $s =~ s/&/&amp;/g;
     $s =~ s/</&lt;/g;
     $s =~ s/>/&gt;/g;
@@ -243,8 +244,10 @@ sub _push_token {
 sub highlight {
     my ($code, $lang) = @_;
     $code = '' unless defined $code;
-    $code =~ s/\r\n/\n/g;
-    $code =~ s/\r/\n/g;
+    if (index($code, "\r") >= 0) {
+        $code =~ s/\r\n/\n/g;
+        $code =~ s/\r/\n/g;
+    }
 
     my $norm = normalize_lang($lang);
     my @lines = ('');

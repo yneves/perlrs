@@ -28,6 +28,7 @@ my $host         = '127.0.0.1';
 my $port         = 8084;
 my $data_dir     = "$SCRIPT_DIR/data";
 my $max_requests = 0;
+my $no_cache     = 0;
 my $self_test    = 0;
 
 while (@ARGV) {
@@ -40,10 +41,12 @@ while (@ARGV) {
         $data_dir = shift @ARGV;
     } elsif ($arg eq '--max-requests') {
         $max_requests = int(shift @ARGV);
+    } elsif ($arg eq '--no-cache') {
+        $no_cache = 1;
     } elsif ($arg eq '--self-test') {
         $self_test = 1;
     } elsif ($arg eq '--help' || $arg eq '-h') {
-        print "Usage: $0 [--host 127.0.0.1] [--port 8084] [--data-dir PATH] [--max-requests N] [--self-test]\n";
+        print "Usage: $0 [--host 127.0.0.1] [--port 8084] [--data-dir PATH] [--max-requests N] [--no-cache] [--self-test]\n";
         exit 0;
     } else {
         die "Unknown argument: $arg\n";
@@ -56,7 +59,7 @@ if ($self_test) {
 }
 
 my $db  = PlanetWire::DB->new(data_dir => $data_dir);
-my $app = PlanetWire::App->new(db => $db);
+my $app = PlanetWire::App->new(db => $db, no_cache => $no_cache);
 
 my $http = PlanetWire::HTTP->new(
     host         => $host,
@@ -449,6 +452,25 @@ END_ATOM
         close($sock);
         waitpid($child_pid, 0);
         $child_pid = undef;
+
+        # Verify bounded etag_version cache hit, 304 before cached 200, instant invalidation, and no_cache => 1
+        my $db3 = PlanetWire::DB->new(data_dir => $tmp_dir, auto_seed => 0);
+        my $app_cached = PlanetWire::App->new(db => $db3);
+        my $c1 = $app_cached->handle({ method => 'GET', target => '/', path => '/', query => {}, headers => {} });
+        _assert($c1->{status} == 200 && $app_cached->{cache_count} == 1, 'cache populates on GET /');
+        my $c_304 = $app_cached->handle({ method => 'GET', target => '/', path => '/', query => {}, headers => { 'if-none-match' => $c1->{headers}{'ETag'} } });
+        _assert($c_304->{status} == 304 && $c_304->{body} eq '', 'cached GET preserves 304 Not Modified');
+        my $c2 = $app_cached->handle({ method => 'GET', target => '/', path => '/', query => {}, headers => {} });
+        _assert($c2 == $c1, 'cache hit returns cached response object');
+        $app_cached->handle({ method => 'POST', target => '/item/1/read', path => '/item/1/read', query => {}, form => {}, headers => { accept => 'application/json' } });
+        _assert($app_cached->{cache_count} == 0, 'POST mutation flushes cache immediately');
+        my $c3 = $app_cached->handle({ method => 'GET', target => '/', path => '/', query => {}, headers => {} });
+        _assert($c3->{headers}{'ETag'} ne $c1->{headers}{'ETag'}, 'GET after POST returns fresh ETag');
+
+        my $app_nocache = PlanetWire::App->new(db => $db3, no_cache => 1);
+        my $nc1 = $app_nocache->handle({ method => 'GET', target => '/health', path => '/health', query => {}, headers => {} });
+        _assert($nc1->{status} == 200 && $app_nocache->{cache_count} == 0, 'no_cache => 1 bypasses cache');
+        $db3->close();
 
         1;
     };

@@ -1718,6 +1718,66 @@ fn diff_tr_count_only_vec_and_latin1_syswrite_parity() {
                 push @seen, $row;
             }
             print "cr:out=$out tmp=", (defined $tmp ? $tmp : "UNDEF"), " seen=", join(",", @seen), "\n";
+            # 5. \G.../gc lexer (AnchoredGBytes + first_bytes pre-filter + UTF-8 fallback) & substr fast path
+            my $src = "my \$x = 0x1A + 42; # note\n\"hi\\\"there\" 'ok'";
+            pos($src) = 0;
+            my @toks;
+            while (pos($src) < length($src)) {
+                if ($src =~ /\G([ \t\n]+)/gc) { next; }
+                elsif ($src =~ /\G(#[^\n]*)/gc) { push @toks, "CM:$1"; }
+                elsif ($src =~ /\G("(?:\\.|[^"\\])*")/gcs) { push @toks, "DQ:$1"; }
+                elsif ($src =~ /\G('(?:\\.|[^'\\])*')/gcs) { push @toks, "SQ:$1"; }
+                elsif ($src =~ /\G((?:\$#|\$|\@|%)[A-Za-z_][A-Za-z0-9_]*)/gc) { push @toks, "VR:$1"; }
+                elsif ($src =~ /\G(0[xX][0-9a-fA-F]+|\d+)/gc) { push @toks, "NM:$1"; }
+                elsif ($src =~ /\G([A-Za-z_][A-Za-z0-9_]*)/gc) { push @toks, "ID:$1"; }
+                elsif ($src =~ /\G(==|!=|[+=;])/gc) { push @toks, "OP:$1"; }
+                else { $src =~ /\G(.)/gcs; push @toks, "CH:$1"; }
+            }
+            print "lex:", join("|", @toks), "\n";
+            my $alt = "xxbar";
+            pos($alt) = 0;
+            print "galt:", ($alt =~ /\Gfoo|bar/gc ? "1:" . pos($alt) : "0"), "\n";
+            my $sub_s = "GET /api/stats HTTP/1.1\r\n";
+            print "sub:", substr($sub_s, 0, 4), "|", substr($sub_s, 4, 10), "|", substr($sub_s, 15, 8), "|", substr($sub_s, 25), "\n";
+            # 6. Non-ASCII UTF-8 fallback on multi-word \G regex (must never panic with CompiledTooBig)
+            use utf8;
+            my $u1 = "héllo";
+            pos($u1) = 0;
+            print "utf8g1:", ($u1 =~ /\G(\w+\s+\w+\s+\w+\s+\w+\s+\w+)/gc ? "OK:$1" : "NO"), "\n";
+            my $u2 = "héllo wörld föo bär bäz";
+            pos($u2) = 0;
+            print "utf8g2:", ($u2 =~ /\G(\w+\s+\w+\s+\w+\s+\w+\s+\w+)/gc ? "OK:" . length($1) : "NO"), "\n";
+            # 7. select() on regular file at EOF + >128 incrementally registered writable pipes
+            my $eof_tmp = "/tmp/perlrs_eof_sel_$$.txt";
+            open my $efw, '>', $eof_tmp or die $!;
+            print $efw "abc";
+            close $efw;
+            open my $efr, '<', $eof_tmp or die $!;
+            my $dummy = '';
+            sysread($efr, $dummy, 16);
+            my $erin = '';
+            vec($erin, fileno($efr), 1) = 1;
+            my $erout = $erin;
+            my $en = select($erout, undef, undef, 0.05);
+            close $efr;
+            unlink $eof_tmp;
+            print "eofsel:$en\n";
+            my (@rpipes, @wpipes);
+            my $win = '';
+            my @batches;
+            for my $b (1..3) {
+                for (1..50) {
+                    pipe(my $pr, my $pw) or die $!;
+                    push @rpipes, $pr;
+                    push @wpipes, $pw;
+                    vec($win, fileno($pw), 1) = 1;
+                }
+                my $wout = $win;
+                my $pn = select(undef, $wout, undef, 0.05);
+                push @batches, $pn;
+            }
+            for (@rpipes, @wpipes) { close $_; }
+            print "pipesel:", join(",", @batches), "\n";
         "#,
     );
 }

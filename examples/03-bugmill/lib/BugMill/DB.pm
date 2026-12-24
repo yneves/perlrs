@@ -67,6 +67,46 @@ sub crc32 {
     return ($c ^ 0xFFFFFFFF) & 0xFFFFFFFF;
 }
 
+sub _html_escape {
+    my ($s) = @_;
+    return '' unless defined $s;
+    return $s if $s !~ /[&<>"']/;
+    $s =~ s/&/&amp;/g;
+    $s =~ s/</&lt;/g;
+    $s =~ s/>/&gt;/g;
+    $s =~ s/"/&quot;/g;
+    $s =~ s/'/&#39;/g;
+    return $s;
+}
+
+sub _populate_cached_fields {
+    my ($bug) = @_;
+    $bug->{title_html}     = _html_escape($bug->{title});
+    $bug->{component_html} = _html_escape($bug->{component});
+    $bug->{assignee_html}  = _html_escape($bug->{assignee});
+    $bug->{reporter_html}  = _html_escape($bug->{reporter});
+    $bug->{milestone_html} = _html_escape($bug->{milestone});
+    $bug->{desc_html}      = _html_escape($bug->{description});
+    my $tags = $bug->{tags} || [];
+    if (@$tags) {
+        my $te = _html_escape(join(', ', @$tags));
+        $bug->{tags_esc}  = $te;
+        $bug->{tags_html} = ' <span class="muted">[' . $te . ']</span>';
+    } else {
+        $bug->{tags_esc}  = '';
+        $bug->{tags_html} = '';
+    }
+    my $c_utc = format_utc($bug->{created_ts});
+    my $u_utc = ($bug->{updated_ts} == $bug->{created_ts}) ? $c_utc : format_utc($bug->{updated_ts});
+    $bug->{created_utc}  = $c_utc;
+    $bug->{updated_utc}  = $u_utc;
+    $bug->{updated_date} = substr($u_utc, 0, 10);
+    for my $cm (@{ $bug->{comments} || [] }) {
+        $cm->{utc} = format_utc($cm->{ts}) unless defined $cm->{utc};
+    }
+    return $bug;
+}
+
 sub format_utc {
     my ($epoch) = @_;
     $epoch = 0 unless defined $epoch;
@@ -147,6 +187,7 @@ sub new {
         next_id     => 1,
         record_cnt  => 0,
         wal_cnt     => 0,
+        epoch       => 1,
         idx         => {
             status    => {},
             priority  => {},
@@ -164,6 +205,10 @@ sub new {
         $self->_seed_initial_bugs();
     }
     return $self;
+}
+
+sub epoch {
+    return $_[0]->{epoch};
 }
 
 sub close {
@@ -347,7 +392,7 @@ sub _decode_bug_payload {
 
     my @tags = grep { length($_) } map { my $x = $_; $x =~ s/^\s+|\s+$//g; $x } split /,/, $tags_str;
 
-    return {
+    return _populate_cached_fields({
         id            => $bug_id,
         status        => $CODE_TO_STATUS{$st_c} || 'NEW',
         status_code   => $st_c,
@@ -365,7 +410,7 @@ sub _decode_bug_payload {
         tags          => \@tags,
         description   => $description,
         comments      => \@comments,
-    };
+    });
 }
 
 sub _append_bug_record {
@@ -542,8 +587,19 @@ sub create_bug {
     my $tags      = _normalize_tags($in->{tags});
     my $now       = defined $in->{ts} ? int($in->{ts}) : int(time());
 
+    my @comments_copy;
+    if ($in->{comments}) {
+        for my $cm (@{ $in->{comments} }) {
+            push @comments_copy, {
+                ts     => $cm->{ts},
+                author => $cm->{author},
+                body   => $cm->{body},
+            };
+        }
+    }
+
     my $id = $self->{next_id}++;
-    my $bug = {
+    my $bug = _populate_cached_fields({
         id            => $id,
         status        => $status,
         status_code   => $STATUS_TO_CODE{$status},
@@ -560,13 +616,14 @@ sub create_bug {
         milestone     => $milestone,
         tags          => $tags,
         description   => $desc,
-        comments      => $in->{comments} ? [ @{ $in->{comments} } ] : [],
-    };
+        comments      => \@comments_copy,
+    });
 
     $self->{bugs}{$id} = $bug;
     $self->_index_bug($bug);
     $self->_append_bug_record($bug);
     $self->_append_audit($id, $now, $reporter, 'status', '', $status, 'Bug filed');
+    $self->{epoch}++;
 
     return ($bug, undef);
 }
@@ -619,19 +676,25 @@ sub transition_bug {
     # Maintain secondary indexes incrementally
     $self->_unindex_bug($bug);
 
-    $bug->{status}        = $new_status;
-    $bug->{status_code}   = $STATUS_TO_CODE{$new_status};
-    $bug->{priority}      = $new_priority;
-    $bug->{priority_code} = $PRIO_TO_CODE{$new_priority};
-    $bug->{severity}      = $new_severity;
-    $bug->{severity_code} = $SEV_TO_CODE{$new_severity};
-    $bug->{assignee}      = $new_assignee;
-    $bug->{milestone}     = $new_milestone;
-    $bug->{updated_ts}    = $now;
+    my $u_utc = format_utc($now);
+    $bug->{status}         = $new_status;
+    $bug->{status_code}    = $STATUS_TO_CODE{$new_status};
+    $bug->{priority}       = $new_priority;
+    $bug->{priority_code}  = $PRIO_TO_CODE{$new_priority};
+    $bug->{severity}       = $new_severity;
+    $bug->{severity_code}  = $SEV_TO_CODE{$new_severity};
+    $bug->{assignee}       = $new_assignee;
+    $bug->{assignee_html}  = _html_escape($new_assignee);
+    $bug->{milestone}      = $new_milestone;
+    $bug->{milestone_html} = _html_escape($new_milestone);
+    $bug->{updated_ts}     = $now;
+    $bug->{updated_utc}    = $u_utc;
+    $bug->{updated_date}   = substr($u_utc, 0, 10);
 
     if (length($comment)) {
         push @{ $bug->{comments} }, {
             ts     => $now,
+            utc    => $u_utc,
             author => $actor,
             body   => $comment,
         };
@@ -646,6 +709,7 @@ sub transition_bug {
     if (!@changes && length($comment)) {
         $self->_append_audit($bug->{id}, $now, $actor, 'comment', '', 'added', $comment);
     }
+    $self->{epoch}++;
 
     return ($bug, undef);
 }
@@ -714,13 +778,13 @@ sub serialize_bug {
         description => $bug->{description},
         created_ts  => $bug->{created_ts},
         updated_ts  => $bug->{updated_ts},
-        created_utc => format_utc($bug->{created_ts}),
-        updated_utc => format_utc($bug->{updated_ts}),
+        created_utc => defined $bug->{created_utc} ? $bug->{created_utc} : format_utc($bug->{created_ts}),
+        updated_utc => defined $bug->{updated_utc} ? $bug->{updated_utc} : format_utc($bug->{updated_ts}),
         comments    => [
             map {
                 {
                     ts     => $_->{ts},
-                    utc    => format_utc($_->{ts}),
+                    utc    => defined $_->{utc} ? $_->{utc} : format_utc($_->{ts}),
                     author => $_->{author},
                     body   => $_->{body},
                 }

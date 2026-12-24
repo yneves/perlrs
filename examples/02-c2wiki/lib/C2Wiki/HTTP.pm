@@ -19,6 +19,7 @@ my %STATUS_TEXT = (
     405 => 'Method Not Allowed',
     413 => 'Payload Too Large',
     500 => 'Internal Server Error',
+    501 => 'Not Implemented',
 );
 
 my $MAX_HEADER_BYTES = 32 * 1024;
@@ -42,18 +43,24 @@ sub new {
     ) or die "Failed to bind $host:$port: $!\n";
     $server->blocking(0);
 
+    my $rin = '';
+    my $sfd = fileno($server);
+    vec($rin, $sfd, 1) = 1 if defined $sfd;
+
     my $self = {
-        host          => $host,
-        port          => $server->sockport(),
-        server        => $server,
-        server_fd     => fileno($server),
-        handler       => $handler,
-        max_requests  => $opts{max_requests} || 0,
-        idle_timeout  => $opts{idle_timeout} || $IDLE_TIMEOUT_SEC,
-        handled       => 0,
-        conns         => {},
-        stopping      => 0,
-        last_sweep    => time(),
+        host           => $host,
+        port           => $server->sockport(),
+        server         => $server,
+        server_fd      => $sfd,
+        handler        => $handler,
+        max_requests   => $opts{max_requests} || 0,
+        idle_timeout   => $opts{idle_timeout} || $IDLE_TIMEOUT_SEC,
+        handled        => 0,
+        conns          => {},
+        rin            => $rin,
+        pending_writes => 0,
+        stopping       => 0,
+        last_sweep     => time(),
     };
     return bless $self, $class;
 }
@@ -77,6 +84,8 @@ sub close {
         CORE::close($self->{server});
         $self->{server} = undef;
     }
+    $self->{rin} = '';
+    $self->{pending_writes} = 0;
 }
 
 sub run {
@@ -85,11 +94,7 @@ sub run {
         $self->step(0.10);
         if ($self->{max_requests} > 0 && $self->{handled} >= $self->{max_requests}) {
             # Drain any pending outgoing responses before exit
-            my $pending = 0;
-            for my $c (values %{ $self->{conns} }) {
-                $pending++ if length($c->{wbuf}) > 0;
-            }
-            last if $pending == 0;
+            last if $self->{pending_writes} == 0;
         }
     }
     $self->close();
@@ -99,54 +104,67 @@ sub step {
     my ($self, $timeout) = @_;
     $timeout = 0.05 unless defined $timeout;
 
-    my $rin = '';
-    my $win = '';
     my $accepting = !$self->{stopping}
         && ($self->{max_requests} == 0 || $self->{handled} < $self->{max_requests});
 
-    if ($accepting && defined $self->{server_fd}) {
-        vec($rin, $self->{server_fd}, 1) = 1;
+    if (!$accepting && defined $self->{server_fd}) {
+        vec($self->{rin}, $self->{server_fd}, 1) = 0;
     }
 
-    for my $fd (keys %{ $self->{conns} }) {
-        my $c = $self->{conns}{$fd};
-        if (!$c->{close_after_write}) {
-            vec($rin, $fd, 1) = 1;
+    my $rout = $self->{rin};
+    my ($wout, $nready);
+    if ($self->{pending_writes} > 0) {
+        my $win = '';
+        for my $fd (keys %{ $self->{conns} }) {
+            vec($win, $fd, 1) = 1 if length($self->{conns}{$fd}{wbuf}) > 0;
         }
-        if (length($c->{wbuf}) > 0) {
-            vec($win, $fd, 1) = 1;
-        }
+        $wout = $win;
+        $nready = select($rout, $wout, undef, $timeout);
+    } else {
+        $nready = select($rout, undef, undef, $timeout);
     }
 
-    my $rout = $rin;
-    my $wout = $win;
-    my $nready = select($rout, $wout, undef, $timeout);
     if (!defined $nready || $nready < 0) {
         return 0 if $! == EINTR;
         return 0;
     }
 
+    # Call Time::HiRes::time() at most once per select() tick
     my $now = time();
 
     if ($nready > 0) {
+        my $rem = $nready;
         if ($accepting && defined $self->{server_fd} && vec($rout, $self->{server_fd}, 1)) {
+            $rem--;
             $self->_accept_clients($now);
         }
 
-        my @fds = keys %{ $self->{conns} };
-        for my $fd (@fds) {
-            my $c = $self->{conns}{$fd};
-            next unless $c;
-
-            if (vec($rout, $fd, 1)) {
-                $self->_handle_read($fd, $now);
+        if ($rem > 0) {
+            my $conns = $self->{conns};
+            if ($self->{fds_dirty} || !defined $self->{fd_list}) {
+                $self->{fd_list}   = [ keys %$conns ];
+                $self->{fds_dirty} = 0;
             }
+            my $fds = $self->{fd_list};
+            for my $fd (@$fds) {
+                my $c = $conns->{$fd};
+                next unless $c;
 
-            $c = $self->{conns}{$fd};
-            next unless $c;
+                if (vec($rout, $fd, 1)) {
+                    $rem--;
+                    $self->_handle_read($fd, $now);
+                    $c = $conns->{$fd};
+                    if (!$c) {
+                        last if $rem <= 0;
+                        next;
+                    }
+                }
 
-            if (vec($wout, $fd, 1) || length($c->{wbuf}) > 0) {
-                $self->_handle_write($fd, $now);
+                if (defined $wout && vec($wout, $fd, 1) && length($c->{wbuf}) > 0) {
+                    $rem--;
+                    $self->_handle_write($fd, $now);
+                }
+                last if $rem <= 0;
             }
         }
     }
@@ -166,10 +184,9 @@ sub _accept_clients {
 
     for (1 .. 32) {
         my $client = $srv->accept();
-        if (!$client) {
-            last;
-        }
+        last unless $client;
         $client->blocking(0);
+        eval { setsockopt($client, Socket::IPPROTO_TCP(), Socket::TCP_NODELAY(), pack('I', 1)); };
         my $fd = fileno($client);
         if (!defined $fd) {
             CORE::close($client);
@@ -184,6 +201,8 @@ sub _accept_clients {
             close_after_write => 0,
             req_count         => 0,
         };
+        vec($self->{rin}, $fd, 1) = 1;
+        $self->{fds_dirty} = 1;
     }
 }
 
@@ -203,15 +222,17 @@ sub _handle_read {
                     return;
                 }
                 $c->{close_after_write} = 1;
+                vec($self->{rin}, $fd, 1) = 0;
                 last;
             }
             $c->{rbuf} .= $chunk;
             $c->{last_active} = $now;
             if (length($c->{rbuf}) > $MAX_HEADER_BYTES + $MAX_BODY_BYTES) {
-                $self->_queue_response($c, response(413, 'text/plain; charset=utf-8', "Payload Too Large\n"), 0);
+                $self->_send_response($c, response(413, 'text/plain; charset=utf-8', "Payload Too Large\n"), 0, $now);
                 $c->{rbuf} = '';
                 return;
             }
+            last if $n < 16384;
         } else {
             if ($! == EAGAIN || $! == EINTR) {
                 last;
@@ -221,30 +242,148 @@ sub _handle_read {
         }
     }
 
-    $self->_process_buffer($fd);
+    $self->_process_buffer($fd, $now);
 }
 
 sub _process_buffer {
-    my ($self, $fd) = @_;
+    my ($self, $fd, $now) = @_;
     my $c = $self->{conns}{$fd};
     return unless $c;
 
-    while (length($c->{rbuf}) > 0 && !$c->{close_after_write}) {
-        my $hdr_end = index($c->{rbuf}, "\r\n\r\n");
+    my $rbuf = $c->{rbuf};
+    my $max_reqs = $self->{max_requests};
+
+    while (length($rbuf) > 0 && !$c->{close_after_write}) {
+        my $hdr_end = index($rbuf, "\r\n\r\n");
         if ($hdr_end < 0) {
-            if (length($c->{rbuf}) > $MAX_HEADER_BYTES) {
-                $self->_queue_response($c, response(400, 'text/plain; charset=utf-8', "Header too large\n"), 0);
+            if (length($rbuf) > $MAX_HEADER_BYTES) {
                 $c->{rbuf} = '';
+                $self->_send_response($c, response(400, 'text/plain; charset=utf-8', "Header too large\n"), 0, $now);
+                return;
             }
+            $c->{rbuf} = $rbuf;
             return;
         }
 
-        my $raw_hdr = substr($c->{rbuf}, 0, $hdr_end);
+        # Ultra-fast zero-regex GET fast path
+        my $sp1 = index($rbuf, ' ');
+        if ($sp1 == 3 && substr($rbuf, 0, 3) eq 'GET') {
+            my $first_crlf = index($rbuf, "\r\n");
+            my $sp2        = index($rbuf, ' ', 4);
+            if ($sp2 > 4 && $sp2 < $first_crlf) {
+                my $proto = substr($rbuf, $sp2 + 1, $first_crlf - $sp2 - 1);
+                if ($proto eq 'HTTP/1.1' || $proto eq 'HTTP/1.0') {
+                    my $version = ($proto eq 'HTTP/1.1') ? '1.1' : '1.0';
+                    my $target  = substr($rbuf, 4, $sp2 - 4);
+                    my $is_simple_get = 1;
+                    my $keep_alive;
+                    if ($first_crlf == $hdr_end) {
+                        $keep_alive = ($version eq '1.1') ? 1 : 0;
+                    } else {
+                        my $hdr_lc = lc(substr($rbuf, $first_crlf, $hdr_end - $first_crlf + 2));
+                        if (index($hdr_lc, "\r\ncontent-length:") >= 0
+                            || index($hdr_lc, "\r\ntransfer-encoding:") >= 0)
+                        {
+                            $is_simple_get = 0;
+                        } else {
+                            my $ka_pos = index($rbuf, "\r\nConnection: keep-alive\r\n", $first_crlf);
+                            if ($ka_pos >= 0 && $ka_pos < $hdr_end) {
+                                $keep_alive = 1;
+                            } elsif ($version eq '1.1') {
+                                my $cl_pos = index($rbuf, "\r\nConnection: close\r\n", $first_crlf);
+                                if ($cl_pos >= 0 && $cl_pos < $hdr_end) {
+                                    $keep_alive = 0;
+                                } else {
+                                    my $c_pos = index($hdr_lc, "\r\nconnection:");
+                                    if ($c_pos >= 0) {
+                                        my $eol = index($hdr_lc, "\r\n", $c_pos + 13);
+                                        my $val = substr($hdr_lc, $c_pos + 13, $eol - $c_pos - 13);
+                                        $keep_alive = (index($val, 'close') >= 0) ? 0 : 1;
+                                    } else {
+                                        $keep_alive = 1;
+                                    }
+                                }
+                            } else {
+                                my $c_pos = index($hdr_lc, "\r\nconnection:");
+                                if ($c_pos >= 0) {
+                                    my $eol = index($hdr_lc, "\r\n", $c_pos + 13);
+                                    my $val = substr($hdr_lc, $c_pos + 13, $eol - $c_pos - 13);
+                                    $keep_alive = (index($val, 'keep-alive') >= 0) ? 1 : 0;
+                                } else {
+                                    $keep_alive = 0;
+                                }
+                            }
+                        }
+                    }
+
+                    if ($is_simple_get) {
+                        if ($max_reqs > 0 && ($self->{handled} + 1) >= $max_reqs) {
+                            $keep_alive = 0;
+                        }
+
+                        my $total_needed = $hdr_end + 4;
+                        if (length($rbuf) == $total_needed) {
+                            $rbuf = '';
+                        } else {
+                            substr($rbuf, 0, $total_needed, '');
+                        }
+
+                        my $qpos = index($target, '?');
+                        my ($raw_path, $raw_query, $query);
+                        if ($qpos >= 0) {
+                            $raw_path  = substr($target, 0, $qpos);
+                            $raw_query = substr($target, $qpos + 1);
+                            # Defer parse_query until needed (skips regexes on cached GET hits)
+                            $query     = length($raw_query) > 0 ? undef : {};
+                        } else {
+                            $raw_path  = $target;
+                            $raw_query = '';
+                            $query     = {};
+                        }
+
+                        my $path = (index($raw_path, '%') >= 0 || index($raw_path, '+') >= 0)
+                            ? url_decode($raw_path)
+                            : $raw_path;
+
+                        my $req = ($self->{_get_req} ||= {
+                            method     => 'GET',
+                            headers    => {},
+                            body       => '',
+                            form       => {},
+                            json       => undef,
+                        });
+                        $req->{target}     = $target;
+                        $req->{path}       = $path;
+                        $req->{raw_path}   = $raw_path;
+                        $req->{raw_query}  = $raw_query;
+                        $req->{query}      = $query;
+                        $req->{version}    = $version;
+                        $req->{keep_alive} = $keep_alive;
+
+                        my $res = eval { $self->{handler}->($req) };
+                        if ($@) {
+                            my $err = $@;
+                            $res = response(500, 'text/plain; charset=utf-8', "Internal Server Error: $err\n");
+                            $keep_alive = 0;
+                        }
+
+                        $self->{handled}++;
+                        $c->{req_count}++;
+                        $self->_send_response($c, $res, $keep_alive, $now);
+                        return unless $self->{conns}{$fd};
+                        next;
+                    }
+                }
+            }
+        }
+
+        # Full RFC HTTP/1.1 header + Content-Length + JSON/form body parser (POST, etc.)
+        my $raw_hdr = substr($rbuf, 0, $hdr_end);
         my @lines = split /\r\n/, $raw_hdr;
         my $req_line = shift @lines;
         if (!defined $req_line || $req_line !~ /^([A-Z]+)\s+(\S+)\s+HTTP\/(1\.[01])$/) {
-            $self->_queue_response($c, response(400, 'text/plain; charset=utf-8', "Bad Request\n"), 0);
             $c->{rbuf} = '';
+            $self->_send_response($c, response(400, 'text/plain; charset=utf-8', "Bad Request\n"), 0, $now);
             return;
         }
         my ($method, $target, $version) = ($1, $2, $3);
@@ -258,30 +397,43 @@ sub _process_buffer {
             }
         }
 
+        if (exists $headers{'transfer-encoding'}) {
+            $c->{rbuf} = '';
+            $self->_send_response($c, response(501, 'text/plain; charset=utf-8', "Transfer-Encoding Not Implemented\n"), 0, $now);
+            return;
+        }
+
         my $content_length = 0;
         if (defined $headers{'content-length'}) {
             if ($headers{'content-length'} =~ /^(\d+)$/) {
                 $content_length = $1 + 0;
             } else {
-                $self->_queue_response($c, response(400, 'text/plain; charset=utf-8', "Invalid Content-Length\n"), 0);
                 $c->{rbuf} = '';
+                $self->_send_response($c, response(400, 'text/plain; charset=utf-8', "Invalid Content-Length\n"), 0, $now);
                 return;
             }
         }
 
         if ($content_length > $MAX_BODY_BYTES) {
-            $self->_queue_response($c, response(413, 'text/plain; charset=utf-8', "Payload Too Large\n"), 0);
             $c->{rbuf} = '';
+            $self->_send_response($c, response(413, 'text/plain; charset=utf-8', "Payload Too Large\n"), 0, $now);
             return;
         }
 
         my $total_needed = $hdr_end + 4 + $content_length;
-        return if length($c->{rbuf}) < $total_needed;
+        if (length($rbuf) < $total_needed) {
+            $c->{rbuf} = $rbuf;
+            return;
+        }
 
         my $body = $content_length > 0
-            ? substr($c->{rbuf}, $hdr_end + 4, $content_length)
+            ? substr($rbuf, $hdr_end + 4, $content_length)
             : '';
-        substr($c->{rbuf}, 0, $total_needed, '');
+        if (length($rbuf) == $total_needed) {
+            $rbuf = '';
+        } else {
+            substr($rbuf, 0, $total_needed, '');
+        }
 
         my $conn_hdr = lc($headers{'connection'} || '');
         my $keep_alive;
@@ -290,14 +442,24 @@ sub _process_buffer {
         } else {
             $keep_alive = ($conn_hdr eq 'keep-alive') ? 1 : 0;
         }
-        if ($self->{max_requests} > 0 && ($self->{handled} + 1) >= $self->{max_requests}) {
+        if ($max_reqs > 0 && ($self->{handled} + 1) >= $max_reqs) {
             $keep_alive = 0;
         }
 
-        my ($raw_path, $raw_query) = split /\?/, $target, 2;
-        $raw_query = '' unless defined $raw_query;
-        my $path = url_decode($raw_path);
-        my $query = parse_query($raw_query);
+        my $qpos = index($target, '?');
+        my ($raw_path, $raw_query, $query);
+        if ($qpos >= 0) {
+            $raw_path  = substr($target, 0, $qpos);
+            $raw_query = substr($target, $qpos + 1);
+            $query     = length($raw_query) > 0 ? parse_query($raw_query) : {};
+        } else {
+            $raw_path  = $target;
+            $raw_query = '';
+            $query     = {};
+        }
+        my $path = (index($raw_path, '%') >= 0 || index($raw_path, '+') >= 0)
+            ? url_decode($raw_path)
+            : $raw_path;
 
         my $ctype = lc($headers{'content-type'} || '');
         my $form  = {};
@@ -335,34 +497,84 @@ sub _process_buffer {
 
         $self->{handled}++;
         $c->{req_count}++;
-        $self->_queue_response($c, $res, $keep_alive);
+        $self->_send_response($c, $res, $keep_alive, $now);
+        return unless $self->{conns}{$fd};
     }
+
+    $c->{rbuf} = $rbuf;
 }
 
-sub _queue_response {
-    my ($self, $c, $res, $keep_alive) = @_;
-    my $status  = $res->{status} || 200;
-    my $reason  = $STATUS_TEXT{$status} || 'OK';
-    my $body    = defined $res->{body} ? $res->{body} : '';
-    my $headers = $res->{headers} || {};
-    my $ctype   = $res->{content_type} || $headers->{'Content-Type'} || 'text/html; charset=utf-8';
-    my $len     = length($body);
+sub _send_response {
+    my ($self, $c, $res, $keep_alive, $now) = @_;
 
-    my $conn_val = $keep_alive ? 'keep-alive' : 'close';
-    my $wire = "HTTP/1.1 $status $reason\r\n"
-             . "Server: C2Wiki-Perl5/1.0\r\n"
-             . "Content-Type: $ctype\r\n"
-             . "Content-Length: $len\r\n"
-             . "Connection: $conn_val\r\n";
+    my $wire;
+    if ($keep_alive && defined $res->{_wire_ka}) {
+        $wire = $res->{_wire_ka};
+    } elsif (!$keep_alive && defined $res->{_wire_close}) {
+        $wire = $res->{_wire_close};
+    } else {
+        my $status  = $res->{status} || 200;
+        my $reason  = $STATUS_TEXT{$status} || 'OK';
+        my $body    = defined $res->{body} ? $res->{body} : '';
+        my $headers = $res->{headers};
+        my $ctype   = $res->{content_type} || ($headers && $headers->{'Content-Type'}) || 'text/html; charset=utf-8';
+        my $len     = length($body);
 
-    for my $k (sort keys %$headers) {
-        next if lc($k) eq 'content-type' || lc($k) eq 'content-length' || lc($k) eq 'connection';
-        $wire .= "$k: $headers->{$k}\r\n";
+        my $conn_val = $keep_alive ? 'keep-alive' : 'close';
+        $wire = "HTTP/1.1 $status $reason\r\n"
+              . "Server: C2Wiki-Perl5/1.0\r\n"
+              . "Content-Type: $ctype\r\n"
+              . "Content-Length: $len\r\n"
+              . "Connection: $conn_val\r\n";
+
+        if ($headers && %$headers) {
+            for my $k (sort keys %$headers) {
+                my $lk = lc($k);
+                next if $lk eq 'content-type' || $lk eq 'content-length' || $lk eq 'connection';
+                $wire .= "$k: $headers->{$k}\r\n";
+            }
+        }
+        $wire .= "\r\n" . $body;
+
+        if ($res->{_cacheable}) {
+            if ($keep_alive) {
+                $res->{_wire_ka} = $wire;
+            } else {
+                $res->{_wire_close} = $wire;
+            }
+        }
     }
-    $wire .= "\r\n" . $body;
 
-    $c->{wbuf} .= $wire;
-    $c->{close_after_write} = 1 unless $keep_alive;
+    if (!$keep_alive) {
+        $c->{close_after_write} = 1;
+        vec($self->{rin}, $c->{fd}, 1) = 0;
+    }
+
+    if (length($c->{wbuf}) == 0) {
+        my $wlen = length($wire);
+        my $n = syswrite($c->{sock}, $wire);
+        if (defined $n) {
+            if ($n == $wlen) {
+                $c->{last_active} = $now if defined $now;
+                if ($c->{close_after_write}) {
+                    $self->_close_conn($c->{fd});
+                }
+                return;
+            } elsif ($n > 0) {
+                $c->{wbuf} = substr($wire, $n);
+                $self->{pending_writes}++;
+                $c->{last_active} = $now if defined $now;
+                return;
+            }
+        } elsif ($! != EAGAIN && $! != EINTR) {
+            $self->_close_conn($c->{fd});
+            return;
+        }
+        $c->{wbuf} = $wire;
+        $self->{pending_writes}++;
+    } else {
+        $c->{wbuf} .= $wire;
+    }
 }
 
 sub _handle_write {
@@ -373,7 +585,12 @@ sub _handle_write {
     while (length($c->{wbuf}) > 0) {
         my $n = syswrite($c->{sock}, $c->{wbuf});
         if (defined $n && $n > 0) {
-            substr($c->{wbuf}, 0, $n, '');
+            if ($n == length($c->{wbuf})) {
+                $c->{wbuf} = '';
+                $self->{pending_writes}--;
+            } else {
+                substr($c->{wbuf}, 0, $n, '');
+            }
             $c->{last_active} = $now;
         } elsif (!defined $n && ($! == EAGAIN || $! == EINTR)) {
             last;
@@ -402,8 +619,14 @@ sub _sweep_idle {
 sub _close_conn {
     my ($self, $fd) = @_;
     my $c = delete $self->{conns}{$fd};
-    if ($c && $c->{sock}) {
-        CORE::close($c->{sock});
+    $self->{fds_dirty} = 1;
+    if ($c) {
+        vec($self->{rin}, $fd, 1) = 0;
+        if (length($c->{wbuf}) > 0) {
+            $self->{pending_writes}--;
+            $c->{wbuf} = '';
+        }
+        CORE::close($c->{sock}) if $c->{sock};
     }
 }
 
@@ -437,14 +660,16 @@ sub redirect {
 sub url_decode {
     my ($s) = @_;
     return '' unless defined $s;
+    return $s if index($s, '+') < 0 && index($s, '%') < 0;
     $s =~ tr/+/ /;
-    $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
+    $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg if index($s, '%') >= 0;
     return $s;
 }
 
 sub url_encode {
     my ($s) = @_;
     return '' unless defined $s;
+    return $s if $s !~ /[^A-Za-z0-9\-_.~]/;
     $s =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X", ord($1))/eg;
     return $s;
 }

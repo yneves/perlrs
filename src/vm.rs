@@ -16706,6 +16706,53 @@ fn exec_match_scalar_borrowed(
                 }
             }
         }
+        crate::regex_engine::RegexBackend::AnchoredGBytes { re, first_bytes, locs, .. }
+            if known_ascii.unwrap_or_else(|| text.is_ascii()) =>
+        {
+            handled = true;
+            let slice = &text.as_bytes()[start..];
+            let skip = if let Some(fb) = first_bytes {
+                match slice.first() {
+                    Some(&b0) => (fb[(b0 as usize) >> 6] & (1u64 << (b0 & 63))) == 0,
+                    None => true,
+                }
+            } else {
+                false
+            };
+            if !skip {
+                let ncaps = re.captures_len();
+                if ncaps == 1 && rx.capture_names.is_empty() {
+                    if let Some(m) = re.find(slice) {
+                        last_captures.clear();
+                        matched_span = Some((start + m.start(), start + m.end()));
+                    }
+                } else {
+                    let mut locs_ref = locs.borrow_mut();
+                    let loc = locs_ref.get_or_insert_with(|| re.capture_locations());
+                    if let Some(m) = re.captures_read(loc, slice) {
+                        let nc = ncaps.saturating_sub(1);
+                        last_captures.set_len(nc);
+                        for i in 0..nc {
+                            set_capture_in_place(
+                                last_captures,
+                                i,
+                                loc.get(i + 1).map(|(cs, ce)| &text[start + cs..start + ce]),
+                            );
+                        }
+                        for (idx, name_opt) in rx.capture_names.iter().enumerate() {
+                            if let Some(ref name) = name_opt {
+                                named_out.push((
+                                    name.clone(),
+                                    loc.get(idx + 1)
+                                        .map(|(cs, ce)| text[start + cs..start + ce].to_owned()),
+                                ));
+                            }
+                        }
+                        matched_span = Some((start + m.start(), start + m.end()));
+                    }
+                }
+            }
+        }
         crate::regex_engine::RegexBackend::BytesFast { re, .. }
             if known_ascii.unwrap_or_else(|| text.is_ascii()) =>
         {

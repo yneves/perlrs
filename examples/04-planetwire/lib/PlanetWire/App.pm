@@ -9,12 +9,67 @@ use PlanetWire::HTTP;
 use PlanetWire::XML;
 use PlanetWire::Render;
 
+my $MAX_CACHE_ENTRIES = 256;
+
 sub new {
     my ($class, %args) = @_;
     my $db = $args{db} or die "PlanetWire::App requires db\n";
     return bless {
-        db => $db,
+        db          => $db,
+        no_cache    => $args{no_cache} ? 1 : 0,
+        cache       => {},
+        cache_count => 0,
+        cache_ver   => $db->etag_version(),
     }, $class;
+}
+
+sub _flush_cache {
+    my ($self) = @_;
+    $self->{cache}       = {};
+    $self->{cache_count} = 0;
+    $self->{cache_ver}   = $self->{db}->etag_version();
+}
+
+sub _store_cache {
+    my ($self, $key, $res, $cond_etag) = @_;
+    return unless !$self->{no_cache} && ref($res) eq 'HASH' && ($res->{status} || 0) == 200;
+
+    my $cur_ver = $self->{db}->etag_version();
+    if ($cur_ver != $self->{cache_ver}) {
+        $self->{cache}       = {};
+        $self->{cache_count} = 0;
+        $self->{cache_ver}   = $cur_ver;
+    } elsif (!exists $self->{cache}{$key} && $self->{cache_count} >= $MAX_CACHE_ENTRIES) {
+        $self->{cache}       = {};
+        $self->{cache_count} = 0;
+    }
+
+    # Pre-build keep-alive HTTP/1.1 wire tail (headers + body) for zero-copy inline syswrite
+    my $hdrs   = $res->{headers} || {};
+    my $tail   = '';
+    my $has_ct = 0;
+    for my $k (sort keys %$hdrs) {
+        my $v = $hdrs->{$k};
+        next unless defined $v;
+        my $lk = lc($k);
+        next if $lk eq 'content-length' || $lk eq 'connection' || $lk eq 'transfer-encoding' || $lk eq 'date' || $lk eq 'server';
+        $has_ct = 1 if $lk eq 'content-type';
+        $tail .= "$k: $v\r\n";
+    }
+    $tail .= "Server: PlanetWire/1.0\r\n";
+    $tail .= "Content-Type: text/html; charset=utf-8\r\n" unless $has_ct;
+    my $body = defined $res->{body} ? $res->{body} : '';
+    $tail .= 'Content-Length: ' . length($body) . "\r\n"
+           . "Connection: keep-alive\r\n\r\n"
+           . $body;
+
+    $res->{_wire_ka_tail} = $tail;
+    $res->{_cond_etag}    = $cond_etag if defined $cond_etag;
+
+    if (!exists $self->{cache}{$key}) {
+        $self->{cache_count}++;
+    }
+    $self->{cache}{$key} = $res;
 }
 
 sub handle {
@@ -23,39 +78,86 @@ sub handle {
     my $path   = $req->{path}   || '/';
 
     if ($method eq 'GET' || $method eq 'HEAD') {
+        my $use_cache = !$self->{no_cache};
+        my $cache_key;
+        if ($use_cache) {
+            my $cur_ver = $self->{db}->etag_version();
+            if ($cur_ver != $self->{cache_ver}) {
+                $self->{cache}       = {};
+                $self->{cache_count} = 0;
+                $self->{cache_ver}   = $cur_ver;
+            }
+
+            my $target = defined $req->{target} ? $req->{target} : $path;
+            $cache_key = ($path eq '/planet.xml')
+                ? ($target . "\0" . ($req->{headers}{'host'} || '127.0.0.1:8084'))
+                : $target;
+
+            my $cached = $self->{cache}{$cache_key};
+            if (defined $cached) {
+                # Preserve 304 Not Modified BEFORE returning cached 200!
+                my $inm = $req->{headers}{'if-none-match'};
+                if (defined $inm && $inm ne '' && defined $cached->{_cond_etag}) {
+                    if (PlanetWire::HTTP::etag_matches($inm, $cached->{_cond_etag})) {
+                        return {
+                            status  => 304,
+                            headers => {
+                                'ETag'          => $cached->{_cond_etag},
+                                'Cache-Control' => 'no-cache',
+                            },
+                            body    => '',
+                        };
+                    }
+                }
+                return $cached;
+            }
+        }
+
+        my ($res, $cond_etag);
         if ($path eq '/' || $path eq '/index.html') {
-            return $self->_route_home($req);
+            ($res, $cond_etag) = $self->_route_home($req);
+        } elsif ($path eq '/api/feeds') {
+            ($res, $cond_etag) = $self->_route_api_feeds($req);
+        } elsif ($path eq '/api/items') {
+            ($res, $cond_etag) = $self->_route_api_items($req);
+        } elsif ($path eq '/health') {
+            $res = $self->_route_health($req);
+        } elsif ($path eq '/planet.xml') {
+            ($res, $cond_etag) = $self->_route_planet_xml($req);
+        } elsif ($path eq '/subscriptions.opml') {
+            ($res, $cond_etag) = $self->_route_opml($req);
+        } elsif (substr($path, 0, 6) eq '/item/') {
+            my $id_str = substr($path, 6);
+            if ($id_str =~ /\A[0-9]+\z/) {
+                ($res, $cond_etag) = $self->_route_item($req, int($id_str));
+            } else {
+                return _not_found($path);
+            }
+        } else {
+            return _not_found($path);
         }
-        if ($path =~ m{^/item/(\d+)$}) {
-            return $self->_route_item($req, int($1));
+
+        if ($use_cache && ref($res) eq 'HASH' && ($res->{status} || 0) == 200) {
+            $self->_store_cache($cache_key, $res, $cond_etag);
         }
-        if ($path eq '/planet.xml') {
-            return $self->_route_planet_xml($req);
-        }
-        if ($path eq '/subscriptions.opml') {
-            return $self->_route_opml($req);
-        }
-        if ($path eq '/api/feeds') {
-            return $self->_route_api_feeds($req);
-        }
-        if ($path eq '/api/items') {
-            return $self->_route_api_items($req);
-        }
-        if ($path eq '/health') {
-            return $self->_route_health($req);
-        }
-        return _not_found($path);
+        return $res;
     }
 
     if ($method eq 'POST') {
         if ($path eq '/ingest') {
-            return $self->_route_ingest($req);
+            my $res = $self->_route_ingest($req);
+            $self->_flush_cache() unless $self->{no_cache};
+            return $res;
         }
         if ($path =~ m{^/item/(\d+)/read$}) {
-            return $self->_route_toggle_read($req, int($1));
+            my $res = $self->_route_toggle_read($req, int($1));
+            $self->_flush_cache() unless $self->{no_cache};
+            return $res;
         }
         if ($path =~ m{^/item/(\d+)/star$}) {
-            return $self->_route_toggle_star($req, int($1));
+            my $res = $self->_route_toggle_star($req, int($1));
+            $self->_flush_cache() unless $self->{no_cache};
+            return $res;
         }
         return _not_found($path);
     }
@@ -140,7 +242,7 @@ sub _route_home {
     }
     my $etag = $db->etag($scope);
     if (my $nm = _check_not_modified($req, $etag)) {
-        return $nm;
+        return ($nm, undef);
     }
 
     my $active_feed = ($feed_param ne '' && $feed_param ne 'all') ? $db->find_feed($feed_param) : undef;
@@ -158,7 +260,7 @@ sub _route_home {
         selected_item => $selected,
     );
 
-    return {
+    return ({
         status  => 200,
         headers => {
             'Content-Type'  => 'text/html; charset=utf-8',
@@ -166,18 +268,18 @@ sub _route_home {
             'Cache-Control' => 'no-cache',
         },
         body    => $html,
-    };
+    }, $etag);
 }
 
 sub _route_item {
     my ($self, $req, $id) = @_;
     my $db   = $self->{db};
     my $item = $db->get_item($id);
-    return _not_found("/item/$id") unless $item;
+    return (_not_found("/item/$id"), undef) unless $item;
 
     my $etag = $db->etag("item-$id");
     if (my $nm = _check_not_modified($req, $etag)) {
-        return $nm;
+        return ($nm, undef);
     }
 
     my $html = PlanetWire::Render::render_item_page(
@@ -186,7 +288,7 @@ sub _route_item {
         item  => $item,
     );
 
-    return {
+    return ({
         status  => 200,
         headers => {
             'Content-Type'  => 'text/html; charset=utf-8',
@@ -194,7 +296,7 @@ sub _route_item {
             'Cache-Control' => 'no-cache',
         },
         body    => $html,
-    };
+    }, $etag);
 }
 
 sub _route_ingest {
@@ -334,7 +436,7 @@ sub _route_planet_xml {
     my $db   = $self->{db};
     my $etag = $db->etag();
     if (my $nm = _check_not_modified($req, $etag)) {
-        return $nm;
+        return ($nm, undef);
     }
 
     my $items = $db->query_items(filter => 'all', limit => 100);
@@ -349,7 +451,7 @@ sub _route_planet_xml {
         $items,
     );
 
-    return {
+    return ({
         status  => 200,
         headers => {
             'Content-Type'  => 'application/rss+xml; charset=utf-8',
@@ -357,7 +459,7 @@ sub _route_planet_xml {
             'Cache-Control' => 'no-cache',
         },
         body    => $xml,
-    };
+    }, $etag);
 }
 
 sub _route_opml {
@@ -365,7 +467,7 @@ sub _route_opml {
     my $db   = $self->{db};
     my $etag = $db->etag();
     if (my $nm = _check_not_modified($req, $etag)) {
-        return $nm;
+        return ($nm, undef);
     }
 
     my $xml = PlanetWire::XML::emit_opml(
@@ -376,7 +478,7 @@ sub _route_opml {
         $db->list_feeds(),
     );
 
-    return {
+    return ({
         status  => 200,
         headers => {
             'Content-Type'  => 'text/x-opml; charset=utf-8',
@@ -384,7 +486,7 @@ sub _route_opml {
             'Cache-Control' => 'no-cache',
         },
         body    => $xml,
-    };
+    }, $etag);
 }
 
 sub _route_api_feeds {
@@ -392,7 +494,7 @@ sub _route_api_feeds {
     my $db   = $self->{db};
     my $etag = $db->etag();
     if (my $nm = _check_not_modified($req, $etag)) {
-        return $nm;
+        return ($nm, undef);
     }
 
     my $feeds = $db->list_feeds();
@@ -411,11 +513,11 @@ sub _route_api_feeds {
         };
     }
 
-    return _json_res(200, {
+    return (_json_res(200, {
         etag  => $etag,
         count => scalar(@payload),
         feeds => \@payload,
-    }, { 'ETag' => $etag, 'Cache-Control' => 'no-cache' });
+    }, { 'ETag' => $etag, 'Cache-Control' => 'no-cache' }), $etag);
 }
 
 sub _route_api_items {
@@ -433,7 +535,7 @@ sub _route_api_items {
     }
     my $etag = $db->etag($scope);
     if (my $nm = _check_not_modified($req, $etag)) {
-        return $nm;
+        return ($nm, undef);
     }
 
     my $items = $db->query_items(feed => $feed, filter => $filter, limit => $limit);
@@ -458,11 +560,11 @@ sub _route_api_items {
         };
     }
 
-    return _json_res(200, {
+    return (_json_res(200, {
         etag  => $etag,
         count => scalar(@payload),
         items => \@payload,
-    }, { 'ETag' => $etag, 'Cache-Control' => 'no-cache' });
+    }, { 'ETag' => $etag, 'Cache-Control' => 'no-cache' }), $etag);
 }
 
 sub _route_health {

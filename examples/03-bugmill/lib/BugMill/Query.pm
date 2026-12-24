@@ -37,6 +37,13 @@ my %VALID_SORT = (
     status    => 1,
 );
 
+my %COMP_LC_MAP = map { lc($_) => $_ } BugMill::DB::components();
+
+sub _is_ws {
+    my ($ch) = @_;
+    return ($ch eq ' ' || $ch eq "\t" || $ch eq "\n" || $ch eq "\r") ? 1 : 0;
+}
+
 # Tokenize Query DSL supporting quoted phrases, negation, and field:v1,v2 clauses
 sub parse {
     my ($raw) = @_;
@@ -47,33 +54,46 @@ sub parse {
     my $i   = 0;
 
     while ($i < $len) {
-        # Skip whitespace
-        while ($i < $len && substr($raw, $i, 1) =~ /\s/) { $i++; }
+        # Skip whitespace without per-char regex
+        while ($i < $len) {
+            my $c = substr($raw, $i, 1);
+            last unless ($c eq ' ' || $c eq "\t" || $c eq "\n" || $c eq "\r");
+            $i++;
+        }
         last if $i >= $len;
 
         my $neg = 0;
-        if (substr($raw, $i, 1) eq '-' && $i + 1 < $len && substr($raw, $i + 1, 1) !~ /\s/) {
-            $neg = 1;
-            $i++;
+        my $c0  = substr($raw, $i, 1);
+        if ($c0 eq '-' && $i + 1 < $len) {
+            my $c1 = substr($raw, $i + 1, 1);
+            if ($c1 ne ' ' && $c1 ne "\t" && $c1 ne "\n" && $c1 ne "\r") {
+                $neg = 1;
+                $i++;
+                $c0 = $c1;
+            }
         }
 
-        if (substr($raw, $i, 1) eq '"') {
+        if ($c0 eq '"') {
             $i++;
-            my $start = $i;
-            while ($i < $len && substr($raw, $i, 1) ne '"') {
-                $i++;
+            my $qend = index($raw, '"', $i);
+            my $phrase;
+            if ($qend >= 0) {
+                $phrase = substr($raw, $i, $qend - $i);
+                $i = $qend + 1;
+            } else {
+                $phrase = substr($raw, $i);
+                $i = $len;
             }
-            my $phrase = substr($raw, $start, $i - $start);
-            $i++ if $i < $len && substr($raw, $i, 1) eq '"';
             push @tokens, { neg => $neg, quoted => 1, text => $phrase } if length($phrase);
         } else {
             my $start = $i;
-            while ($i < $len && substr($raw, $i, 1) !~ /\s/) {
-                if (substr($raw, $i, 1) eq '"') {
+            while ($i < $len) {
+                my $c = substr($raw, $i, 1);
+                last if ($c eq ' ' || $c eq "\t" || $c eq "\n" || $c eq "\r");
+                if ($c eq '"') {
                     # Allow field:"quoted value"
-                    $i++;
-                    while ($i < $len && substr($raw, $i, 1) ne '"') { $i++; }
-                    $i++ if $i < $len;
+                    my $qend = index($raw, '"', $i + 1);
+                    $i = ($qend >= 0) ? ($qend + 1) : $len;
                 } else {
                     $i++;
                 }
@@ -163,9 +183,9 @@ sub _normalize_clause_values {
         for my $v (@$vals) { push @out, lc($v); }
     } elsif ($field eq 'component') {
         # Case-insensitive match against canonical component names
-        my %cmap = map { lc($_) => $_ } BugMill::DB::components();
         for my $v (@$vals) {
-            push @out, exists $cmap{lc($v)} ? $cmap{lc($v)} : $v;
+            my $lv = lc($v);
+            push @out, exists $COMP_LC_MAP{$lv} ? $COMP_LC_MAP{$lv} : $v;
         }
     } elsif ($field eq 'is') {
         for my $v (@$vals) { push @out, lc($v); }

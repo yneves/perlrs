@@ -4,18 +4,15 @@ use strict;
 use warnings;
 use SlashBBS::DB;
 
-my %HTML_ESC = (
-    '&'  => '&amp;',
-    '<'  => '&lt;',
-    '>'  => '&gt;',
-    '"'  => '&quot;',
-    "'"  => '&#39;',
-);
-
 sub escape_html {
     my ($s) = @_;
-    return '' unless defined $s;
-    $s =~ s/([&<>"'])/$HTML_ESC{$1}/ge;
+    return '' unless defined $s && length($s);
+    return $s if $s !~ /[&<>"']/;
+    $s =~ s/&/&amp;/g;
+    $s =~ s/</&lt;/g;
+    $s =~ s/>/&gt;/g;
+    $s =~ s/"/&quot;/g;
+    $s =~ s/'/&#39;/g;
     return $s;
 }
 
@@ -86,90 +83,82 @@ my $MASTHEAD_HTML =
   . '<span class="masthead-tag">News for Nerds. Stuff that Compiles. // Est. 2000 // Classic Perl 5 + Binary WAL</span>'
   . '</div>';
 
+my $TOPIC_OPTIONS_HTML = join('', map { '<option value="' . $_ . '">' . $_ . '</option>' } @SlashBBS::DB::TOPICS);
+
+my $SIDEBOX_STATIC_MID =
+    '<div class="sidebox"><div class="sidebox-hdr">Submit a Story</div><div class="sidebox-body">'
+  . '<form method="POST" action="/story" class="form-box" style="margin-top:0;border:0;padding:0;background:transparent;">'
+  . '<label>Title</label><input type="text" name="title" required placeholder="Kernel 2.4.1 benchmark...">'
+  . '<label>Topic</label><select name="topic">' . $TOPIC_OPTIONS_HTML . '</select>'
+  . '<label>Author</label><input type="text" name="author" value="Anonymous Coward">'
+  . '<label>Department</label><input type="text" name="dept" placeholder="from-the-hackers-dept">'
+  . '<label>Summary</label><textarea name="body" required placeholder="Write concise Y2K tech news..."></textarea>'
+  . '<button type="submit" class="btn-primary">Post Story</button>'
+  . '</form></div></div>'
+  . '<div class="sidebox"><div class="sidebox-hdr">Moderation Queue</div><div class="sidebox-body">'
+  . 'Comments are clamped to <span class="mono">-1 .. +5</span>.<br><br>'
+  . '<span class="badge badge-hi">+1</span> Insightful, Informative, Funny<br>'
+  . '<span class="badge badge-lo">-1</span> Offtopic, Flamebait<br><br>'
+  . 'Every vote appends a CRC32-verified <span class="mono">OP_MODERATE</span> frame to <span class="mono">stories.wal</span>.'
+  . '</div></div>';
+
+my @MOD_BUTTONS = (
+    ['+1', 'Insightful'],
+    ['+1', 'Informative'],
+    ['+1', 'Funny'],
+    ['-1', 'Offtopic'],
+    ['-1', 'Flamebait'],
+);
+my %SAFE_MOD_TAGS = map { $_->[1] => 1 } @MOD_BUTTONS;
+
 sub _render_navbar {
     my ($active_topic, $sort, $stats) = @_;
     $active_topic = '' unless defined $active_topic;
     $sort         = 'hot' unless defined $sort;
 
     my $out = '<div class="navbar">';
-    $out .= '<a href="/?sort=' . $sort . '"' . ($active_topic eq '' ? ' class="active"' : '') . '>All Topics</a>';
+    my $all_cls = ($active_topic eq '') ? ' class="active"' : '';
+    $out .= "<a href=\"/?sort=$sort\"$all_cls>All Topics</a>";
     for my $t (@SlashBBS::DB::TOPICS) {
         my $cls = ($active_topic eq $t) ? ' class="active"' : '';
-        $out .= '<a href="/?topic=' . $t . '&amp;sort=' . $sort . '"' . $cls . '>' . $t . '</a>';
+        $out .= "<a href=\"/?topic=$t&amp;sort=$sort\"$cls>$t</a>";
     }
-    $out .= ' | ';
-    $out .= '<a href="/?' . ($active_topic ? "topic=$active_topic&amp;" : '') . 'sort=hot"'
-          . ($sort eq 'hot' ? ' class="active"' : '') . '>Hot</a>';
-    $out .= '<a href="/?' . ($active_topic ? "topic=$active_topic&amp;" : '') . 'sort=new"'
-          . ($sort eq 'new' ? ' class="active"' : '') . '>Newest</a>';
+    my $tp  = $active_topic ? "topic=$active_topic&amp;" : '';
+    my $hc  = ($sort eq 'hot') ? ' class="active"' : '';
+    my $nc  = ($sort eq 'new') ? ' class="active"' : '';
+    $out .= " | <a href=\"/?${tp}sort=hot\"$hc>Hot</a>";
+    $out .= "<a href=\"/?${tp}sort=new\"$nc>Newest</a>";
     $out .= '<a href="/api/stories">JSON API</a>';
-    $out .= '<span class="right">Stories:' . $stats->{stories}
-          . ' Comments:' . $stats->{comments}
-          . ' WAL:' . $stats->{wal_bytes} . 'B</span>';
-    $out .= '</div>';
+    $out .= "<span class=\"right\">Stories:$stats->{stories} Comments:$stats->{comments} WAL:$stats->{wal_bytes}B</span></div>";
     return $out;
 }
 
 sub _render_footer {
     my ($stats) = @_;
-    return '<div class="footer">'
-         . 'SlashBBS/2000 &mdash; Zero-Dependency Classic Perl 5 SSR &amp; Binary WAL (SBW1) | '
-         . 'Stories: ' . $stats->{stories}
-         . ' | Comments: ' . $stats->{comments}
-         . ' | WAL Size: ' . $stats->{wal_bytes} . ' bytes (' . $stats->{wal_frames} . ' frames) | '
-         . '<a href="/health">/health</a> &middot; <a href="/api/stories">/api/stories</a>'
-         . '</div></body></html>';
+    my $out = '<div class="footer">SlashBBS/2000 &mdash; Zero-Dependency Classic Perl 5 SSR &amp; Binary WAL (SBW1) | ';
+    $out .= "Stories: $stats->{stories} | Comments: $stats->{comments} | ";
+    $out .= "WAL Size: $stats->{wal_bytes} bytes ($stats->{wal_frames} frames) | ";
+    $out .= '<a href="/health">/health</a> &middot; <a href="/api/stories">/api/stories</a></div></body></html>';
+    return $out;
 }
 
 sub _render_sidebar {
-    my ($db, $active_topic, $sort) = @_;
+    my ($db, $active_topic, $sort, $stats) = @_;
     my $counts = $db->topic_counts();
-    my $stats  = $db->stats();
+    $stats   ||= $db->stats();
+    my $s_sort = $sort || 'hot';
 
-    my $out = '<td class="side-col">';
-
-    # Sidebox 1: Topics
-    $out .= '<div class="sidebox"><div class="sidebox-hdr">Topics</div><div class="sidebox-body"><ul>';
+    my $out = '<td class="side-col"><div class="sidebox"><div class="sidebox-hdr">Topics</div><div class="sidebox-body"><ul>';
     for my $t (@SlashBBS::DB::TOPICS) {
+        my $cnt  = $counts->{$t} || 0;
         my $mark = ($active_topic && $active_topic eq $t) ? ' &laquo;' : '';
-        $out .= '<li><a href="/?topic=' . $t . '&amp;sort=' . ($sort || 'hot') . '">'
-              . $t . '</a> <span class="mono">(' . ($counts->{$t} || 0) . ')</span>' . $mark . '</li>';
+        $out .= "<li><a href=\"/?topic=$t&amp;sort=$s_sort\">$t</a> <span class=\"mono\">($cnt)</span>$mark</li>";
     }
     $out .= '</ul></div></div>';
-
-    # Sidebox 2: Submit a Story
-    $out .= '<div class="sidebox"><div class="sidebox-hdr">Submit a Story</div><div class="sidebox-body">'
-          . '<form method="POST" action="/story" class="form-box" style="margin-top:0;border:0;padding:0;background:transparent;">'
-          . '<label>Title</label><input type="text" name="title" required placeholder="Kernel 2.4.1 benchmark...">'
-          . '<label>Topic</label><select name="topic">';
-    for my $t (@SlashBBS::DB::TOPICS) {
-        $out .= '<option value="' . $t . '">' . $t . '</option>';
-    }
-    $out .= '</select>'
-          . '<label>Author</label><input type="text" name="author" value="Anonymous Coward">'
-          . '<label>Department</label><input type="text" name="dept" placeholder="from-the-hackers-dept">'
-          . '<label>Summary</label><textarea name="body" required placeholder="Write concise Y2K tech news..."></textarea>'
-          . '<button type="submit" class="btn-primary">Post Story</button>'
-          . '</form></div></div>';
-
-    # Sidebox 3: Moderation Legend
-    $out .= '<div class="sidebox"><div class="sidebox-hdr">Moderation Queue</div><div class="sidebox-body">'
-          . 'Comments are clamped to <span class="mono">-1 .. +5</span>.<br><br>'
-          . '<span class="badge badge-hi">+1</span> Insightful, Informative, Funny<br>'
-          . '<span class="badge badge-lo">-1</span> Offtopic, Flamebait<br><br>'
-          . 'Every vote appends a CRC32-verified <span class="mono">OP_MODERATE</span> frame to <span class="mono">stories.wal</span>.'
-          . '</div></div>';
-
-    # Sidebox 4: Engine Telemetry
-    $out .= '<div class="sidebox"><div class="sidebox-hdr">Storage &amp; Engine</div><div class="sidebox-body mono">'
-          . 'WAL Magic: SBW1<br>'
-          . 'WAL Bytes: ' . $stats->{wal_bytes} . '<br>'
-          . 'WAL Frames: ' . $stats->{wal_frames} . '<br>'
-          . 'HTTP: Non-blocking 1.1<br>'
-          . 'External Deps: 0'
-          . '</div></div>';
-
-    $out .= '</td>';
+    $out .= $SIDEBOX_STATIC_MID;
+    $out .= '<div class="sidebox"><div class="sidebox-hdr">Storage &amp; Engine</div><div class="sidebox-body mono">';
+    $out .= "WAL Magic: SBW1<br>WAL Bytes: $stats->{wal_bytes}<br>WAL Frames: $stats->{wal_frames}<br>";
+    $out .= 'HTTP: Non-blocking 1.1<br>External Deps: 0</div></div></td>';
     return $out;
 }
 
@@ -194,57 +183,57 @@ sub render_frontpage {
     my $stats = $db->stats();
     my $title = length($topic) ? "SlashBBS: $topic ($sort)" : 'SlashBBS: News for Nerds, Stuff that Compiles';
 
-    my $out = $HEAD_PREFIX . escape_html($title) . $HEAD_MID
-            . $MASTHEAD_HTML
-            . _render_navbar($topic, $sort, $stats)
-            . '<table class="layout"><tr><td class="main-col">';
+    my $out = $HEAD_PREFIX . escape_html($title) . $HEAD_MID;
+    $out .= $MASTHEAD_HTML;
+    $out .= _render_navbar($topic, $sort, $stats);
+    $out .= '<table class="layout"><tr><td class="main-col">';
 
     if ($total == 0) {
-        $out .= '<div class="story"><div class="story-hdr">No Stories Found</div>'
-              . '<div class="story-body">No stories match this filter yet. Use the sidebox to submit one!</div></div>';
+        $out .= '<div class="story"><div class="story-hdr">No Stories Found</div>';
+        $out .= '<div class="story-body">No stories match this filter yet. Use the sidebox to submit one!</div></div>';
     } else {
         for my $i ($start .. $end) {
-            my $s = $all_stories->[$i];
-            my $sid = $s->{id};
-            $out .= '<div class="story">'
-                  . '<div class="story-hdr">'
-                  . '<span class="story-topic">' . escape_html($s->{topic}) . '</span>'
-                  . '<a href="/story/' . $sid . '">' . escape_html($s->{title}) . '</a>'
-                  . '</div>'
-                  . '<div class="story-meta">'
-                  . 'Posted by <b>' . escape_html($s->{author}) . '</b> on '
-                  . '<span class="mono">' . SlashBBS::DB::format_slashdate($s->{created_at}) . '</span><br>'
-                  . '<span class="story-dept">' . escape_html($s->{dept}) . '</span>'
-                  . '</div>'
-                  . '<div class="story-body">' . escape_html($s->{body});
-            if (defined($s->{url}) && $s->{url} =~ m{\Ahttps?://[^\s<>"']+\z}i) {
+            my $s       = $all_stories->[$i];
+            my $sid     = $s->{id};
+            my $topic_h = $SlashBBS::DB::VALID_TOPICS{$s->{topic} || ''} ? $s->{topic} : escape_html($s->{topic});
+            my $title_h = defined($s->{title_html})  ? $s->{title_html}  : escape_html($s->{title});
+            my $auth_h  = defined($s->{author_html}) ? $s->{author_html} : escape_html($s->{author});
+            my $dept_h  = defined($s->{dept_html})   ? $s->{dept_html}   : escape_html($s->{dept});
+            my $body_h  = defined($s->{body_html})   ? $s->{body_html}   : escape_html($s->{body});
+            my $date_s  = defined($s->{date_str})    ? $s->{date_str}    : SlashBBS::DB::format_slashdate($s->{created_at});
+
+            $out .= "<div class=\"story\"><div class=\"story-hdr\"><span class=\"story-topic\">$topic_h</span>";
+            $out .= "<a href=\"/story/$sid\">$title_h</a></div>";
+            $out .= "<div class=\"story-meta\">Posted by <b>$auth_h</b> on <span class=\"mono\">$date_s</span><br>";
+            $out .= "<span class=\"story-dept\">$dept_h</span></div>";
+            $out .= "<div class=\"story-body\">$body_h";
+            if (defined($s->{url}) && length($s->{url}) && $s->{url} =~ m{\Ahttps?://[^\s<>"']+\z}i) {
                 my $u = escape_html($s->{url});
-                $out .= '<br><br><span class="mono">Link: <a href="' . $u . '" rel="noopener noreferrer">' . $u . '</a></span>';
+                $out .= "<br><br><span class=\"mono\">Link: <a href=\"$u\" rel=\"noopener noreferrer\">$u</a></span>";
             }
-            $out .= '</div>'
-                  . '<div class="story-foot">'
-                  . '<a href="/story/' . $sid . '">Read More...</a> | '
-                  . '<a href="/story/' . $sid . '#comments">' . $s->{comment_count} . ' comments</a> | '
-                  . 'Score: ' . $s->{score} . ' | Hot: ' . $s->{hot_score}
-                  . '</div></div>';
+            $out .= "</div><div class=\"story-foot\"><a href=\"/story/$sid\">Read More...</a> | ";
+            $out .= "<a href=\"/story/$sid#comments\">$s->{comment_count} comments</a> | ";
+            $out .= "Score: $s->{score} | Hot: $s->{hot_score}</div></div>";
         }
     }
 
-    # Pagination links
     if ($total_pages > 1) {
-        $out .= '<div class="pager">Page ' . $page . ' of ' . $total_pages . ': ';
-        my $qprefix = '/?' . (length($topic) ? 'topic=' . $topic . '&amp;' : '') . 'sort=' . $sort . '&amp;page=';
+        $out .= "<div class=\"pager\">Page $page of $total_pages: ";
+        my $qprefix = '/?' . (length($topic) ? "topic=$topic&amp;" : '') . "sort=$sort&amp;page=";
         for my $p (1 .. $total_pages) {
             if ($p == $page) {
-                $out .= '<b>[' . $p . ']</b> ';
+                $out .= "<b>[$p]</b> ";
             } else {
-                $out .= '<a href="' . $qprefix . $p . '">' . $p . '</a>';
+                $out .= "<a href=\"$qprefix$p\">$p</a>";
             }
         }
         $out .= '</div>';
     }
 
-    $out .= '</td>' . _render_sidebar($db, $topic, $sort) . '</tr></table>' . _render_footer($stats);
+    $out .= '</td>';
+    $out .= _render_sidebar($db, $topic, $sort, $stats);
+    $out .= '</tr></table>';
+    $out .= _render_footer($stats);
     return $out;
 }
 
@@ -252,50 +241,41 @@ sub _render_comment_nodes {
     my ($story_id, $nodes) = @_;
     my $out = '';
     for my $c (@$nodes) {
-        my $cid   = $c->{id};
-        my $depth = $c->{depth} || 0;
+        my $cid    = $c->{id};
+        my $depth  = $c->{depth} || 0;
         my $indent = ($depth > 6 ? 6 : $depth) * 22;
-        my $score = $c->{score};
-        my $tag   = $c->{mod_tag} || '';
-        my $bcls  = $score >= 4 ? 'badge badge-hi' : ($score <= 0 ? 'badge badge-lo' : 'badge');
-        my $score_label = length($tag) ? "(Score:$score, $tag)" : "(Score:$score)";
+        my $score  = $c->{score};
+        my $tag    = $c->{mod_tag} || '';
+        my $bcls   = $score >= 4 ? 'badge badge-hi' : ($score <= 0 ? 'badge badge-lo' : 'badge');
+        my $slabel = length($tag)
+            ? "(Score:$score, " . ($SAFE_MOD_TAGS{$tag} ? $tag : escape_html($tag)) . ')'
+            : "(Score:$score)";
 
-        $out .= '<div id="c' . $cid . '" class="comment" style="margin-left:' . $indent . 'px;">'
-              . '<div class="comment-hdr">'
-              . '<span class="comment-subj">' . escape_html($c->{subject}) . '</span> '
-              . '<span class="' . $bcls . '">' . escape_html($score_label) . '</span><br>'
-              . 'by <b>' . escape_html($c->{author}) . '</b> on '
-              . '<span class="mono">' . SlashBBS::DB::format_utc($c->{created_at}) . '</span> '
-              . '<span class="mono">(#'. $cid . ')</span>'
-              . '</div>'
-              . '<div class="comment-body">' . escape_html($c->{body}) . '</div>'
-              . '<div class="comment-ops">'
-              . 'Moderate: ';
+        my $subj_h = defined($c->{subject_html}) ? $c->{subject_html} : escape_html($c->{subject});
+        my $auth_h = defined($c->{author_html})  ? $c->{author_html}  : escape_html($c->{author});
+        my $body_h = defined($c->{body_html})    ? $c->{body_html}    : escape_html($c->{body});
+        my $date_s = defined($c->{date_str})     ? $c->{date_str}     : SlashBBS::DB::format_utc($c->{created_at});
 
-        for my $pair (
-            ['+1', 'Insightful'],
-            ['+1', 'Informative'],
-            ['+1', 'Funny'],
-            ['-1', 'Offtopic'],
-            ['-1', 'Flamebait'],
-        ) {
+        $out .= "<div id=\"c$cid\" class=\"comment\" style=\"margin-left:${indent}px;\">";
+        $out .= "<div class=\"comment-hdr\"><span class=\"comment-subj\">$subj_h</span> ";
+        $out .= "<span class=\"$bcls\">$slabel</span><br>";
+        $out .= "by <b>$auth_h</b> on <span class=\"mono\">$date_s</span> <span class=\"mono\">(#$cid)</span></div>";
+        $out .= "<div class=\"comment-body\">$body_h</div><div class=\"comment-ops\">Moderate: ";
+
+        for my $pair (@MOD_BUTTONS) {
             my ($d, $t) = @$pair;
-            $out .= '<form method="POST" action="/comment/' . $cid . '/moderate" class="inline-form">'
-                  . '<input type="hidden" name="delta" value="' . $d . '">'
-                  . '<input type="hidden" name="tag" value="' . $t . '">'
-                  . '<button type="submit" class="mod-btn">' . $d . ' ' . $t . '</button>'
-                  . '</form>';
+            $out .= "<form method=\"POST\" action=\"/comment/$cid/moderate\" class=\"inline-form\">";
+            $out .= "<input type=\"hidden\" name=\"delta\" value=\"$d\"><input type=\"hidden\" name=\"tag\" value=\"$t\">";
+            $out .= "<button type=\"submit\" class=\"mod-btn\">$d $t</button></form>";
         }
 
-        $out .= '<details class="reply-details"><summary>Reply to #' . $cid . '</summary>'
-              . '<form method="POST" action="/story/' . $story_id . '/comment" class="form-box">'
-              . '<input type="hidden" name="parent_id" value="' . $cid . '">'
-              . '<label>Author</label><input type="text" name="author" value="Anonymous Coward">'
-              . '<label>Subject</label><input type="text" name="subject" value="' . escape_html('Re: ' . $c->{subject}) . '">'
-              . '<label>Comment</label><textarea name="body" required></textarea>'
-              . '<button type="submit" class="btn-primary">Post Reply</button>'
-              . '</form></details>'
-              . '</div></div>';
+        $out .= "<details class=\"reply-details\"><summary>Reply to #$cid</summary>";
+        $out .= "<form method=\"POST\" action=\"/story/$story_id/comment\" class=\"form-box\">";
+        $out .= "<input type=\"hidden\" name=\"parent_id\" value=\"$cid\">";
+        $out .= '<label>Author</label><input type="text" name="author" value="Anonymous Coward">';
+        $out .= "<label>Subject</label><input type=\"text\" name=\"subject\" value=\"Re: $subj_h\">";
+        $out .= '<label>Comment</label><textarea name="body" required></textarea>';
+        $out .= '<button type="submit" class="btn-primary">Post Reply</button></form></details></div></div>';
 
         if ($c->{children} && @{ $c->{children} }) {
             $out .= _render_comment_nodes($story_id, $c->{children});
@@ -311,79 +291,71 @@ sub render_story_detail {
     my $stats = $db->stats();
     my ($tree, $total_comments, $hidden_comments) = $db->get_comment_tree($sid, $threshold);
 
-    my $out = $HEAD_PREFIX . escape_html($story->{title} . ' - SlashBBS') . $HEAD_MID
-            . $MASTHEAD_HTML
-            . _render_navbar($story->{topic}, 'hot', $stats)
-            . '<table class="layout"><tr><td class="main-col">';
+    my $topic_h = $SlashBBS::DB::VALID_TOPICS{$story->{topic} || ''} ? $story->{topic} : escape_html($story->{topic});
+    my $title_h = defined($story->{title_html})  ? $story->{title_html}  : escape_html($story->{title});
+    my $auth_h  = defined($story->{author_html}) ? $story->{author_html} : escape_html($story->{author});
+    my $dept_h  = defined($story->{dept_html})   ? $story->{dept_html}   : escape_html($story->{dept});
+    my $body_h  = defined($story->{body_html})   ? $story->{body_html}   : escape_html($story->{body});
+    my $date_s  = defined($story->{date_str})    ? $story->{date_str}    : SlashBBS::DB::format_slashdate($story->{created_at});
 
-    # Full story box
-    $out .= '<div class="story">'
-          . '<div class="story-hdr">'
-          . '<span class="story-topic">' . escape_html($story->{topic}) . '</span>'
-          . escape_html($story->{title})
-          . '</div>'
-          . '<div class="story-meta">'
-          . 'Posted by <b>' . escape_html($story->{author}) . '</b> on '
-          . '<span class="mono">' . SlashBBS::DB::format_slashdate($story->{created_at}) . '</span><br>'
-          . '<span class="story-dept">' . escape_html($story->{dept}) . '</span>'
-          . '</div>'
-          . '<div class="story-body">' . escape_html($story->{body});
-    if (defined($story->{url}) && $story->{url} =~ m{\Ahttps?://[^\s<>"']+\z}i) {
+    my $out = $HEAD_PREFIX . $title_h . ' - SlashBBS' . $HEAD_MID;
+    $out .= $MASTHEAD_HTML;
+    $out .= _render_navbar($story->{topic}, 'hot', $stats);
+    $out .= '<table class="layout"><tr><td class="main-col">';
+
+    $out .= "<div class=\"story\"><div class=\"story-hdr\"><span class=\"story-topic\">$topic_h</span>$title_h</div>";
+    $out .= "<div class=\"story-meta\">Posted by <b>$auth_h</b> on <span class=\"mono\">$date_s</span><br>";
+    $out .= "<span class=\"story-dept\">$dept_h</span></div>";
+    $out .= "<div class=\"story-body\">$body_h";
+    if (defined($story->{url}) && length($story->{url}) && $story->{url} =~ m{\Ahttps?://[^\s<>"']+\z}i) {
         my $u = escape_html($story->{url});
-        $out .= '<br><br><span class="mono">Source URL: <a href="' . $u . '" rel="noopener noreferrer">' . $u . '</a></span>';
+        $out .= "<br><br><span class=\"mono\">Source URL: <a href=\"$u\" rel=\"noopener noreferrer\">$u</a></span>";
     }
-    $out .= '</div>'
-          . '<div class="story-foot">'
-          . '<a href="/">&laquo; Back to Frontpage</a> | '
-          . 'Story #' . $sid . ' | Score: ' . $story->{score} . ' | '
-          . $total_comments . ' total comments | '
-          . '<a href="/api/story/' . $sid . '">JSON</a>'
-          . '</div></div>';
+    $out .= '</div><div class="story-foot"><a href="/">&laquo; Back to Frontpage</a> | ';
+    $out .= "Story #$sid | Score: $story->{score} | $total_comments total comments | ";
+    $out .= "<a href=\"/api/story/$sid\">JSON</a></div></div>";
 
-    # Threshold filter bar
-    $out .= '<div id="comments" class="thresh-bar">'
-          . '<b>Threshold:</b> ';
+    $out .= '<div id="comments" class="thresh-bar"><b>Threshold:</b> ';
     for my $th (-1 .. 5) {
         my $cls = ($th == $threshold) ? ' class="sel"' : '';
-        $out .= '<a href="/story/' . $sid . '?threshold=' . $th . '"' . $cls . '>' . $th . '</a>';
+        $out .= "<a href=\"/story/$sid?threshold=$th\"$cls>$th</a>";
     }
-    $out .= ' &nbsp; Showing <b>' . ($total_comments - $hidden_comments) . '</b> of <b>'
-          . $total_comments . '</b> comments (' . $hidden_comments . ' below threshold)'
-          . '</div>';
+    my $shown = $total_comments - $hidden_comments;
+    $out .= " &nbsp; Showing <b>$shown</b> of <b>$total_comments</b> comments ($hidden_comments below threshold)</div>";
 
-    # Top-level reply form
-    $out .= '<div class="form-box" style="margin-top:0;margin-bottom:12px;">'
-          . '<b>Post a Comment to Story #' . $sid . '</b>'
-          . '<form method="POST" action="/story/' . $sid . '/comment">'
-          . '<input type="hidden" name="parent_id" value="0">'
-          . '<label>Author</label><input type="text" name="author" value="Anonymous Coward">'
-          . '<label>Subject</label><input type="text" name="subject" value="' . escape_html('Re: ' . $story->{title}) . '">'
-          . '<label>Comment</label><textarea name="body" required placeholder="Add your technical insight..."></textarea>'
-          . '<button type="submit" class="btn-primary">Post Comment</button>'
-          . '</form></div>';
+    $out .= "<div class=\"form-box\" style=\"margin-top:0;margin-bottom:12px;\"><b>Post a Comment to Story #$sid</b>";
+    $out .= "<form method=\"POST\" action=\"/story/$sid/comment\"><input type=\"hidden\" name=\"parent_id\" value=\"0\">";
+    $out .= '<label>Author</label><input type="text" name="author" value="Anonymous Coward">';
+    $out .= "<label>Subject</label><input type=\"text\" name=\"subject\" value=\"Re: $title_h\">";
+    $out .= '<label>Comment</label><textarea name="body" required placeholder="Add your technical insight..."></textarea>';
+    $out .= '<button type="submit" class="btn-primary">Post Comment</button></form></div>';
 
-    # Nested comment tree
     if (@$tree) {
         $out .= _render_comment_nodes($sid, $tree);
     } else {
-        $out .= '<div class="comment"><div class="comment-body">No comments at threshold ' . $threshold . '. Try lowering the threshold above.</div></div>';
+        $out .= "<div class=\"comment\"><div class=\"comment-body\">No comments at threshold $threshold. Try lowering the threshold above.</div></div>";
     }
 
-    $out .= '</td>' . _render_sidebar($db, $story->{topic}, 'hot') . '</tr></table>' . _render_footer($stats);
+    $out .= '</td>';
+    $out .= _render_sidebar($db, $story->{topic}, 'hot', $stats);
+    $out .= '</tr></table>';
+    $out .= _render_footer($stats);
     return $out;
 }
 
 sub render_error {
     my ($db, $status, $message) = @_;
     my $stats = $db->stats();
-    return $HEAD_PREFIX . "Error $status - SlashBBS" . $HEAD_MID
-         . $MASTHEAD_HTML
-         . _render_navbar('', 'hot', $stats)
-         . '<div style="padding:20px;">'
-         . '<div class="story"><div class="story-hdr">HTTP ' . int($status) . '</div>'
-         . '<div class="story-body">' . escape_html($message) . '<br><br><a href="/">&laquo; Return to SlashBBS Frontpage</a></div>'
-         . '</div></div>'
-         . _render_footer($stats);
+    my $code  = int($status);
+    my $msg_h = escape_html($message);
+    my $out   = $HEAD_PREFIX . "Error $status - SlashBBS" . $HEAD_MID;
+    $out .= $MASTHEAD_HTML;
+    $out .= _render_navbar('', 'hot', $stats);
+    $out .= "<div style=\"padding:20px;\"><div class=\"story\"><div class=\"story-hdr\">HTTP $code</div>";
+    $out .= "<div class=\"story-body\">$msg_h<br><br><a href=\"/\">&laquo; Return to SlashBBS Frontpage</a></div>";
+    $out .= '</div></div>';
+    $out .= _render_footer($stats);
+    return $out;
 }
 
 1;
