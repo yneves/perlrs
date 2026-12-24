@@ -24,6 +24,8 @@ pub struct RunConfig {
     pub preload_mods: Vec<(String, Option<String>)>,
     pub warnings: bool,
     pub check_only: bool,
+    pub switch_vars: bool,
+    pub enable_features: bool,
     pub show_version: bool,
     pub show_version_long: bool,
     pub gc_stats: bool,
@@ -60,13 +62,17 @@ impl RunConfig {
             while j < chars.len() {
                 match chars[j] {
                     'e' | 'E' => {
+                        let sw = chars[j];
+                        if sw == 'E' {
+                            cfg.enable_features = true;
+                        }
                         let rest: String = chars[j + 1..].iter().collect();
                         if !rest.is_empty() {
                             cfg.eval_exprs.push(rest);
                         } else {
                             i += 1;
                             if i >= args.len() {
-                                return Err("Missing argument to -e".to_owned());
+                                return Err(format!("Missing argument to -{}", sw));
                             }
                             cfg.eval_exprs.push(args[i].clone());
                         }
@@ -101,17 +107,24 @@ impl RunConfig {
                     }
                     'l' => cfg.line_end = true,
                     '0' => {
-                        let rest: String = chars[j + 1..].iter().collect();
-                        if rest.is_empty() {
+                        let mut k = j + 1;
+                        while k < chars.len() && ('0'..='7').contains(&chars[k]) {
+                            k += 1;
+                        }
+                        let oct_str: String = chars[j + 1..k].iter().collect();
+                        if oct_str.is_empty() {
                             cfg.irs_override = Some(Some("\0".to_owned()));
-                        } else if rest == "777" {
-                            cfg.irs_override = Some(None);
-                        } else if let Ok(code) = u32::from_str_radix(&rest, 8) {
-                            if let Some(ch) = char::from_u32(code) {
+                        } else if let Ok(code) = u32::from_str_radix(&oct_str, 8) {
+                            if code == 0 {
+                                cfg.irs_override = Some(Some(String::new()));
+                            } else if code >= 0o400 {
+                                cfg.irs_override = Some(None);
+                            } else if let Some(ch) = char::from_u32(code) {
                                 cfg.irs_override = Some(Some(ch.to_string()));
                             }
                         }
-                        break;
+                        j = k;
+                        continue;
                     }
                     'i' => {
                         let rest: String = chars[j + 1..].iter().collect();
@@ -153,7 +166,8 @@ impl RunConfig {
                     'c' => cfg.check_only = true,
                     'v' => cfg.show_version = true,
                     'V' => cfg.show_version_long = true,
-                    's' | 'T' | 'U' | 'C' => {}
+                    's' => cfg.switch_vars = true,
+                    'T' | 'U' | 'C' => {}
                     other => {
                         return Err(format!("Unrecognized switch: -{}", other));
                     }
@@ -174,16 +188,24 @@ impl RunConfig {
     }
 
     pub fn build_source(&self) -> Result<(String, String), String> {
+        self.build_source_with_stdin(None)
+    }
+
+    fn build_source_with_stdin(&self, stdin_override: Option<&[u8]>) -> Result<(String, String), String> {
         let (mut body, name) = if !self.eval_exprs.is_empty() {
             (self.eval_exprs.join(";\n"), "-e".to_owned())
         } else if let Some(ref p) = self.script_path {
             if p == "-" {
-                use std::io::Read;
-                let mut s = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut s)
-                    .map_err(|e| format!("Failed reading stdin: {}", e))?;
-                (s, "-".to_owned())
+                if let Some(bytes) = stdin_override {
+                    (String::from_utf8_lossy(bytes).into_owned(), "-".to_owned())
+                } else {
+                    use std::io::Read;
+                    let mut s = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut s)
+                        .map_err(|e| format!("Failed reading stdin: {}", e))?;
+                    (s, "-".to_owned())
+                }
             } else {
                 let s = fs::read_to_string(p)
                     .map_err(|e| format!("Can't open perl script \"{}\": {}", p, e))?;
@@ -226,6 +248,100 @@ impl RunConfig {
     }
 }
 
+fn format_check_error(err: &str, file_name: &str) -> String {
+    let trimmed = err.trim_end();
+    if let Some(line_str) = trimmed.strip_prefix("Unexpected token Eof at line ") {
+        return format!(
+            "syntax error at {} line {}, at EOF\n{} had compilation errors.\n",
+            file_name,
+            line_str.trim(),
+            file_name
+        );
+    }
+    if let Some(before_got) = trimmed.strip_suffix(", got Eof") {
+        if let Some((_, line_str)) = before_got.rsplit_once(" at line ") {
+            if line_str.trim().chars().all(|c| c.is_ascii_digit()) {
+                return format!(
+                    "syntax error at {} line {}, at EOF\n{} had compilation errors.\n",
+                    file_name,
+                    line_str.trim(),
+                    file_name
+                );
+            }
+        }
+    }
+    if trimmed.contains("had compilation errors.") {
+        format!("{}\n", trimmed)
+    } else {
+        format!("{}\n{} had compilation errors.\n", trimmed, file_name)
+    }
+}
+
+fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
+    let mut arg_idx = 0usize;
+    if cfg.switch_vars {
+        while arg_idx < cfg.script_args.len() {
+            let a = &cfg.script_args[arg_idx];
+            if a == "--" {
+                arg_idx += 1;
+                break;
+            }
+            if !a.starts_with('-') || a == "-" {
+                break;
+            }
+            let body = &a[1..];
+            if let Some((name, val)) = body.split_once('=') {
+                let sym = vm.interner.intern(name);
+                let sv = vm.heap.alloc_str(val.to_owned());
+                vm.set_global_scalar(SymId::MAIN, sym, sv);
+                vm.heap.release(sv);
+            } else {
+                let sym = vm.interner.intern(body);
+                vm.set_global_scalar(SymId::MAIN, sym, crate::value::Value::from_i48_unchecked(1));
+            }
+            arg_idx += 1;
+        }
+    }
+    vm.set_argv(&cfg.script_args[arg_idx..]);
+
+    for dir in cfg.inc_dirs.iter().rev() {
+        vm.prepend_inc(dir);
+    }
+
+    let warn_val = crate::value::Value::from_i48_unchecked(if cfg.warnings { 1 } else { 0 });
+    vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, warn_val);
+
+    if cfg.enable_features {
+        let _ = stdlib::load_module(vm, "feature", false, None, SymId::MAIN);
+    }
+
+    if cfg.line_end {
+        let nl = vm.heap.alloc_str_slice("\n");
+        vm.set_global_scalar(SymId::MAIN, SymId::ORS, nl);
+        vm.heap.release(nl);
+    }
+    if let Some(ref irs) = cfg.irs_override {
+        match irs {
+            None => vm.set_global_scalar(SymId::MAIN, SymId::IRS, crate::value::Value::UNDEF),
+            Some(s) => {
+                let sv = vm.heap.alloc_str(s.clone());
+                vm.set_global_scalar(SymId::MAIN, SymId::IRS, sv);
+                vm.heap.release(sv);
+            }
+        }
+    }
+    for (mod_name, imp) in &cfg.preload_mods {
+        let imp_args = imp.as_ref().map(|s| {
+            s.split(',')
+                .filter(|x| !x.is_empty())
+                .map(|x| vm.heap.alloc_str(x.to_owned()))
+                .collect::<Vec<_>>()
+        });
+        stdlib::load_module(vm, mod_name, false, imp_args, SymId::MAIN)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CapturedRun {
     pub stdout: String,
@@ -256,9 +372,11 @@ pub fn execute_captured(
 
     if cfg.show_version {
         return CapturedRun {
-            stdout: "\nThis is perlrs 0.1.0, a Classic Perl 5 runtime written in pure Rust\n\
-                     (compatible with Perl 5 core semantics, Bacon-Rajan cycle collector, two-tier regex engine)\n\n"
-                .to_owned(),
+            stdout: format!(
+                "\nThis is perlrs {}, a Classic Perl 5 runtime written in pure Rust\n\
+                 (compatible with Perl 5 core semantics, Bacon-Rajan cycle collector, two-tier regex engine)\n\n",
+                env!("CARGO_PKG_VERSION")
+            ),
             exit_code: 0,
             ..Default::default()
         };
@@ -266,7 +384,8 @@ pub fn execute_captured(
     if cfg.show_version_long {
         return CapturedRun {
             stdout: format!(
-                "Summary of perlrs 0.1.0 (os={}, arch={})\n",
+                "Summary of perlrs {} (os={}, arch={})\n",
+                env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ),
@@ -275,46 +394,14 @@ pub fn execute_captured(
         };
     }
 
-    let (source, file_name) = if !cfg.eval_exprs.is_empty() {
-        let mut s = cfg.eval_exprs.join(";\n");
-        if s.starts_with("#!") {
-            if let Some(nl) = s.find('\n') {
-                s = s[nl..].to_owned();
-            }
-        }
-        if cfg.loop_n || cfg.loop_p {
-            let mut preamble = String::new();
-            if cfg.line_end {
-                preamble.push_str("chomp;\n");
-            }
-            if cfg.autosplit {
-                if let Some(ref sep) = cfg.field_sep {
-                    let escaped = sep.replace('\'', "\\'");
-                    preamble.push_str(&format!("@F = split('{}', $_);\n", escaped));
-                } else {
-                    preamble.push_str("@F = split(' ', $_);\n");
-                }
-            }
-            let cont = if cfg.loop_p {
-                " continue { print; }"
-            } else {
-                ""
+    let (source, file_name) = match cfg.build_source_with_stdin(Some(stdin)) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return CapturedRun {
+                stderr: format!("{}\n", e),
+                exit_code: 2,
+                ..Default::default()
             };
-            s = format!("while (<>) {{\n{}{}\n}}{}\n", preamble, s, cont);
-        }
-        (s, "-e".to_owned())
-    } else if cfg.script_path.as_deref() == Some("-") || cfg.script_path.is_none() {
-        (String::new(), "-".to_owned())
-    } else {
-        match cfg.build_source() {
-            Ok(pair) => pair,
-            Err(e) => {
-                return CapturedRun {
-                    stderr: format!("{}\n", e),
-                    exit_code: 2,
-                    ..Default::default()
-                };
-            }
         }
     };
 
@@ -352,60 +439,65 @@ pub fn execute_captured(
     }
 
     if cfg.check_only {
-        return match Parser::parse_source(&source) {
-            Ok(_) => CapturedRun {
-                stderr: format!("{} syntax OK\n", file_name),
-                exit_code: 0,
-                ..Default::default()
-            },
-            Err(e) => CapturedRun {
-                stderr: format!("{}\n", e),
-                exit_code: 2,
-                ..Default::default()
-            },
-        };
-    }
+        let mut vm = Vm::new();
+        vm.set_program_name(&file_name);
+        vm.set_stdin_bytes(stdin.to_vec());
+        vm.capture_stdout = Some(Vec::new());
+        vm.capture_stderr = Some(Vec::new());
+        vm.max_output_bytes = max_output_bytes;
 
-    let mut vm = Vm::new();
-    vm.set_program_name(&file_name);
-    vm.set_argv(&cfg.script_args);
-    vm.set_stdin_bytes(stdin.to_vec());
-    vm.capture_stdout = Some(Vec::new());
-    vm.capture_stderr = Some(Vec::new());
-    vm.max_output_bytes = max_output_bytes;
-
-    for dir in cfg.inc_dirs.iter().rev() {
-        vm.prepend_inc(dir);
-    }
-    if cfg.line_end {
-        let nl = vm.heap.alloc_str_slice("\n");
-        vm.set_global_scalar(SymId::MAIN, SymId::ORS, nl);
-        vm.heap.release(nl);
-    }
-    if let Some(ref irs) = cfg.irs_override {
-        match irs {
-            None => vm.set_global_scalar(SymId::MAIN, SymId::IRS, crate::value::Value::UNDEF),
-            Some(s) => {
-                let sv = vm.heap.alloc_str(s.clone());
-                vm.set_global_scalar(SymId::MAIN, SymId::IRS, sv);
-                vm.heap.release(sv);
-            }
-        }
-    }
-    for (mod_name, imp) in &cfg.preload_mods {
-        let imp_args = imp.as_ref().map(|s| {
-            s.split(',')
-                .filter(|x| !x.is_empty())
-                .map(|x| vm.heap.alloc_str(x.to_owned()))
-                .collect::<Vec<_>>()
-        });
-        if let Err(e) = stdlib::load_module(&mut vm, mod_name, false, imp_args, SymId::MAIN) {
+        if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
             return CapturedRun {
                 stderr: format!("{}\n", e),
                 exit_code: 2,
                 ..Default::default()
             };
         }
+
+        let res = vm.check_syntax(&source, &file_name, cfg.warnings);
+        let stdout =
+            String::from_utf8_lossy(&vm.capture_stdout.take().unwrap_or_default()).into_owned();
+        let mut stderr =
+            String::from_utf8_lossy(&vm.capture_stderr.take().unwrap_or_default()).into_owned();
+        let stats = vm.heap.stats;
+        let regex_cache_len = vm.regex_cache.len();
+        let exit_code = match res {
+            Ok(()) => {
+                stderr.push_str(&format!("{} syntax OK\n", file_name));
+                0
+            }
+            Err(e) => {
+                if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
+                    code_str.parse().unwrap_or(0)
+                } else {
+                    stderr.push_str(&format_check_error(&e, &file_name));
+                    255
+                }
+            }
+        };
+        return CapturedRun {
+            stdout,
+            stderr,
+            exit_code,
+            disasm: None,
+            stats,
+            regex_cache_len,
+        };
+    }
+
+    let mut vm = Vm::new();
+    vm.set_program_name(&file_name);
+    vm.set_stdin_bytes(stdin.to_vec());
+    vm.capture_stdout = Some(Vec::new());
+    vm.capture_stderr = Some(Vec::new());
+    vm.max_output_bytes = max_output_bytes;
+
+    if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
+        return CapturedRun {
+            stderr: format!("{}\n", e),
+            exit_code: 2,
+            ..Default::default()
+        };
     }
 
     let res = vm.run_source(&source, &file_name);
@@ -464,13 +556,19 @@ pub fn execute_cli(args: &[String]) -> i32 {
 
     if cfg.show_version {
         println!(
-            "\nThis is perlrs 0.1.0, a Classic Perl 5 runtime written in pure Rust\n\
-             (compatible with Perl 5 core semantics, Bacon-Rajan cycle collector, two-tier regex engine)\n"
+            "\nThis is perlrs {}, a Classic Perl 5 runtime written in pure Rust\n\
+             (compatible with Perl 5 core semantics, Bacon-Rajan cycle collector, two-tier regex engine)\n",
+            env!("CARGO_PKG_VERSION")
         );
         return 0;
     }
     if cfg.show_version_long {
-        println!("Summary of perlrs 0.1.0 (os={}, arch={})", std::env::consts::OS, std::env::consts::ARCH);
+        println!(
+            "Summary of perlrs {} (os={}, arch={})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
         return 0;
     }
 
@@ -507,52 +605,40 @@ pub fn execute_cli(args: &[String]) -> i32 {
     }
 
     if cfg.check_only {
-        match Parser::parse_source(&source) {
-            Ok(_) => {
+        let mut vm = Vm::new();
+        vm.set_program_name(&file_name);
+        vm.inplace_ext = cfg.inplace_ext.clone();
+
+        if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
+            eprintln!("{}", e);
+            return 2;
+        }
+
+        return match vm.check_syntax(&source, &file_name, cfg.warnings) {
+            Ok(()) => {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
                 eprintln!("{} syntax OK", file_name);
-                return 0;
+                0
             }
             Err(e) => {
-                eprintln!("{}", e);
-                return 2;
+                if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
+                    code_str.parse().unwrap_or(0)
+                } else {
+                    eprint!("{}", format_check_error(&e, &file_name));
+                    255
+                }
             }
-        }
+        };
     }
 
     let mut vm = Vm::new();
     vm.set_program_name(&file_name);
-    vm.set_argv(&cfg.script_args);
     vm.inplace_ext = cfg.inplace_ext.clone();
 
-    for dir in cfg.inc_dirs.iter().rev() {
-        vm.prepend_inc(dir);
-    }
-    if cfg.line_end {
-        let nl = vm.heap.alloc_str_slice("\n");
-        vm.set_global_scalar(SymId::MAIN, SymId::ORS, nl);
-        vm.heap.release(nl);
-    }
-    if let Some(ref irs) = cfg.irs_override {
-        match irs {
-            None => vm.set_global_scalar(SymId::MAIN, SymId::IRS, crate::value::Value::UNDEF),
-            Some(s) => {
-                let sv = vm.heap.alloc_str(s.clone());
-                vm.set_global_scalar(SymId::MAIN, SymId::IRS, sv);
-                vm.heap.release(sv);
-            }
-        }
-    }
-    for (mod_name, imp) in &cfg.preload_mods {
-        let imp_args = imp.as_ref().map(|s| {
-            s.split(',')
-                .filter(|x| !x.is_empty())
-                .map(|x| vm.heap.alloc_str(x.to_owned()))
-                .collect::<Vec<_>>()
-        });
-        if let Err(e) = stdlib::load_module(&mut vm, mod_name, false, imp_args, SymId::MAIN) {
-            eprintln!("{}", e);
-            return 2;
-        }
+    if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
+        eprintln!("{}", e);
+        return 2;
     }
 
     let res = vm.run_source(&source, &file_name);

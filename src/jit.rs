@@ -48,6 +48,8 @@ mod imp {
         size: usize,
         func: LoopFn,
         regs_used: Vec<u16>,
+        min_regs_len: usize,
+        min_consts_len: usize,
     }
 
     impl Drop for CompiledLoop {
@@ -63,6 +65,9 @@ mod imp {
     impl CompiledLoop {
         #[inline]
         pub fn run(&self, regs: &mut [Value], consts: &[Value], heap: &mut Heap) -> bool {
+            if regs.len() < self.min_regs_len || consts.len() < self.min_consts_len {
+                return false;
+            }
             let mut out = [0i64; 10];
             let rc = unsafe {
                 (self.func)(
@@ -205,12 +210,15 @@ mod imp {
 
         // Collect all unique register slots touched in body + idx + limit (max 10 for ARM64 x9..x18).
         let mut regs_used: Vec<u16> = Vec::new();
+        let mut min_regs_len: usize = 0;
+        let mut min_consts_len: usize = 0;
         {
             let mut add_reg = |r: u16| -> Option<u32> {
                 // Reject reg indices >= 4096 so ARM64 imm12 (byte_off >> 3) never overflows.
                 if r >= 4096 {
                     return None;
                 }
+                min_regs_len = min_regs_len.max(r as usize + 1);
                 if let Some(pos) = regs_used.iter().position(|&x| x == r) {
                     return Some(9 + pos as u32);
                 }
@@ -242,6 +250,7 @@ mod imp {
                         if cidx >= 4096 {
                             return None;
                         }
+                        min_consts_len = min_consts_len.max(cidx as usize + 1);
                         add_reg(dst)?;
                     }
                     Op::Nop => {}
@@ -426,6 +435,8 @@ mod imp {
             size: PAGE_SIZE,
             func,
             regs_used,
+            min_regs_len,
+            min_consts_len,
         })
     }
 }

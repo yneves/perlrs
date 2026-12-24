@@ -5,6 +5,24 @@ All notable changes to `perlrs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-24
+
+### Added
+- **Milestone 1 Core Parity (100%):** Official `Perl/perl5 v5.34.1` `t/base` **9/9** (`493 ok, 0 fail, 4 skip`), `t/cmd` **5/5** (`87 ok, 0 fail`), and `t/opbasic` **5/5** (`13,751 ok, 0 fail`). Full pure-Perl core sweep improved from `52/517` to **`62/517`** and `t/re/re_tests` from `973/1440` to **`1037/1440` (72.0%)**.
+- **Expanded Differential Stress Suite (`scripts/stress/`, `scripts/stress-compare.sh`):** 25 brutal head-to-head workloads (24 `.pl` scripts + 14-check CLI streaming flag suite) covering operators, grammar/prototypes/attributes, regex/Unicode, C3 MRO/OO/`tie`, closures/`DESTROY`/unwinding, `pack`/`unpack`/`vec`, I/O/pipes/`dup`/`select`/signals, UTF-8/`bytes`, overloading/typeglobs/symtab, `eval`/exceptions/`caller`/`wantarray`, pathological fuzz/perf/memory, and multi-process `fork`, pipes/IPC, and TCP/Unix sockets — **25/25 PASS** on both JIT (`geomean=1.42x`) and `--no-jit` (`geomean=1.43x`), all `>= 1.04x` faster and `>= 1.00x` RSS vs `perl v5.34.1` (`09_cyclic_gc_torture.pl` verifies `destroyed_gt0=1` at `12.84 MB` vs `140.55 MB` = `10.94x` lighter).
+- **Security Hardening (`tests/security.rs`, 11 tests):** Uniform `expr_depth <= 128` parser guard (incl. chained derefs), strictly bounded regex compilation/backtracking failing closed on `CompiledTooBig`, `TB-04` `CodeEval` gating via `extract_pure_code_eval` in `CompiledRegex::compile_static` (rejecting non-pure and dynamic `(?{...})`/`(??{...})`), `CompiledLoop::run` slice-length bounds checks, synchronous pipe `Child` reaping on `close()` and lexical `Drop` (clearing temp `fh_reg`), and deterministic 520-iteration seeded mutation fuzzing across `Parser`/`Compiler`/`CompiledRegex`/`unpack`.
+- **Language, Runtime & POSIX Coverage:** Lexical `{ package ... }` scoping, `our`, `BEGIN`/`use`, `local` restoration and LIFO `DESTROY` unwinding across `eval`/`die`, `state`, 4-arg `substr` lvalues, `splice`, `goto &sub`, `%h{@k}`/`%a[@i]` KV slices, slice lvalues & `delete` slices, `each` reset on `keys`, blessing coderefs, `<<~` delimiter-indent heredocs, list-context `x`, `s///ge` lexical capture, `s///ee`, `%+`/`%-`/`\k<name>`, possessive quantifiers, composed `/mx` `qr//`, per-scalar `pos_map` with GC pruning, C3 MRO, `TIE*`, `overload`, `%SIG`, `pack`/`unpack` (`B`/`b`, `(n/a*)*`), `vec`, positional `sprintf %N$`, `-00`/`-0777`/`-s`/`-w`/`-E`/`-c` CLI flags, and pure-Rust POSIX `fork`/pipes/sockets/signals (`src/platform.rs`) with `wasm32` stubs.
+- **Performance & Memory:** Compact 16-byte `ArenaSlot`/`ObjHeader`, `MiniProg` fast regex tiering, `TwoClassCapture` fast path, and hot-path VM optimizations. Expanded `benchmarks/bench.sh --assert-2x` to **50/50 PASS** on both JIT (`>= 2.07x`) and `PERLRS_NO_JIT=1` (`>= 2.05x`), strictly lighter RSS, 0 stdout mismatches.
+- **Tests:** Expanded Rust test suite to **77/77 PASS** (`48` differential, `7` memory_leaks, `11` security, `9` unit_core, `2` lib) and WASM verifier to **26/26 PASS**.
+
+### Fixed
+- Fixed Latin-1 decoding in `scripts/parity.sh`, unnumbered TAP `ok - desc` parsing, and deterministic `gzip -nc` output in `scripts/build-wasm.sh`.
+- Fixed `eof()` after `seek()`, `map { s///r } <DATA>` post-block `expect_term`, and `m#(.*)/#` comment skipping inside quotelike delimiters.
+
+### Known Limitations
+- Full `Perl/perl5 v5.34.1` pure-Perl `t/` sweep is `62/517` passing (`453` fail, `2` timeout); `17/27` sampled `t/op` files still stop on `DynaLoader::boot_DynaLoader`.
+- CLI `-T` (taint mode) is currently accepted as a no-op; `-w` uninitialized warnings omit the variable name; single-element `(1) x N` in list context behaves as string repetition.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

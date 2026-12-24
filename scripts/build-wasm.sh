@@ -22,7 +22,7 @@ if command -v wasm-opt >/dev/null 2>&1; then
 fi
 
 RAW_BYTES=$(wc -c < web/pkg/perlrs.wasm | tr -d ' ')
-GZIP_BYTES=$(gzip -c web/pkg/perlrs.wasm | wc -c | tr -d ' ')
+GZIP_BYTES=$(gzip -nc web/pkg/perlrs.wasm | wc -c | tr -d ' ')
 RAW_KB=$(awk -v b="$RAW_BYTES" 'BEGIN { printf "%.1f KB", b / 1024 }')
 GZIP_KB=$(awk -v b="$GZIP_BYTES" 'BEGIN { printf "%.1f KB", b / 1024 }')
 echo "Built web/pkg/perlrs.wasm: raw=${RAW_BYTES} bytes (${RAW_KB}), gzip=${GZIP_BYTES} bytes (${GZIP_KB})"

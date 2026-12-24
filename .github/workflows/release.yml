@@ -161,8 +161,10 @@ jobs:
           **\`perlrs\` ${TAG}** — A fast, leak-free Classic Perl 5 runtime in pure Rust (native + WebAssembly).
 
           - **Live WASM Playground:** https://yneves.com/perlrs
-          - **Benchmarks vs \`perl v5.34.1\`:** 42/42 workloads \`2.12x–33.31x\` faster (JIT) / \`2.13x–5.02x\` (pure bytecode) and \`1.07x–27.37x\` lighter peak RSS
-          - **Tests:** 60/60 Rust tests + 25/25 verified WASM one-liners
+          - **Benchmarks vs \`perl v5.34.1\`:** 50/50 workloads \`>= 2.07x\` faster (JIT) / \`>= 2.05x\` (pure bytecode) and strictly lighter peak RSS (0 stdout mismatches)
+          - **Stress Suite:** 25/25 hairy Perl 5 scripts PASS on JIT (\`geomean=1.42x\`) & \`--no-jit\` (\`geomean=1.43x\`), incl. C3 MRO, \`tie\`, \`overload\`, \`fork\`, pipes, and TCP/Unix sockets
+          - **Parity:** \`t/base\` 9/9, \`t/cmd\` 5/5, \`t/opbasic\` 5/5 (100% Milestone 1), \`62/517\` full core sweep, \`1037/1440\` \`re_tests\`
+          - **Tests:** 77/77 Rust tests + 26/26 verified WASM checks
 
           ### Archives
           - \`perlrs-${TAG}-aarch64-apple-darwin.tar.gz\` — macOS Apple Silicon (includes optional ARM64 loop JIT)

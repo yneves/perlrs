@@ -1,13 +1,76 @@
+use std::cell::RefCell;
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::builtins::{
+    pack_sockaddr_in_bytes, pack_sockaddr_un_bytes, perl_str_to_raw_bytes, raw_bytes_to_perl_str,
+    resolve_io_id_ext, set_os_errno, unpack_sockaddr_in_bytes, unpack_sockaddr_un_bytes,
+};
 use crate::bytecode::Context;
-use crate::gc::{HeapObj, PerlHash};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::gc::{IoInner, IoObj};
+use crate::gc::{GcId, GlobObj, HeapObj, PerlHash};
 use crate::intern::SymId;
 use crate::value::Value;
 use crate::vm::{NativeFn, Vm, VmResult};
+
+static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static UTF8_FLAGGED: RefCell<FxHashSet<(usize, u32, u32)>> =
+        RefCell::new(FxHashSet::default());
+}
+
+pub fn mark_utf8_str_val(vm: &Vm, v: Value) {
+    if let Some(id) = v.as_heap() {
+        if matches!(vm.heap.get(id), Some(HeapObj::Str(_))) {
+            let gen = vm.heap.slot_gen(id);
+            let vm_addr = vm as *const Vm as usize;
+            UTF8_FLAGGED.with(|set| {
+                let mut s = set.borrow_mut();
+                if s.len() > 256 {
+                    s.retain(|&(va, gid, g)| va != vm_addr || vm.heap.is_alive_gen(GcId(gid), g));
+                }
+                s.insert((vm_addr, id.0, gen));
+            });
+        }
+    }
+}
+
+pub fn is_utf8_flagged(vm: &Vm, v: Value) -> bool {
+    let inner = if let Some(id) = v.as_heap() {
+        if let Some(HeapObj::ScalarCell(x)) = vm.heap.get(id) {
+            *x
+        } else {
+            v
+        }
+    } else {
+        v
+    };
+    if let Some((b, l)) = inner.as_small_str() {
+        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        return s.chars().any(|c| (c as u32) > 0xFF);
+    }
+    if let Some(id) = inner.as_heap() {
+        let vm_addr = vm as *const Vm as usize;
+        let gen = vm.heap.slot_gen(id);
+        let flagged = UTF8_FLAGGED.with(|set| set.borrow().contains(&(vm_addr, id.0, gen)));
+        if flagged {
+            return true;
+        }
+        if let Some(HeapObj::Str(s)) = vm.heap.get(id) {
+            return s.chars().any(|c| (c as u32) > 0xFF);
+        }
+    }
+    false
+}
 
 /// Load a module via `use` / `no` / `require`.
 pub fn load_module(
@@ -18,6 +81,10 @@ pub fn load_module(
     caller_pkg: SymId,
 ) -> VmResult<()> {
     if negated {
+        if mod_name == "mro" {
+            vm.mro_c3_pkgs.remove(&caller_pkg);
+            vm.bump_isa_epoch();
+        }
         return Ok(());
     }
     let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
@@ -79,11 +146,32 @@ pub fn load_module(
                 return Ok(());
             }
             "constant" => {
-                if import_args.len() >= 2 {
+                if import_args.len() == 1 {
+                    let hash_entries: Option<Vec<(String, Value)>> = import_args[0]
+                        .as_ref_target(&vm.heap)
+                        .and_then(|hid| match vm.heap.get(hid) {
+                            Some(HeapObj::Hash(m)) => Some(m.entries_vec()),
+                            _ => None,
+                        });
+                    if let Some(entries) = hash_entries {
+                        for (k, v) in entries {
+                            let sym = vm.interner.intern(&k);
+                            vm.register_constant_sub(caller_pkg, sym, v);
+                        }
+                    } else {
+                        let name = import_args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let sym = vm.interner.intern(&name);
+                        vm.register_constant_list_sub(caller_pkg, sym, Vec::new());
+                    }
+                } else if import_args.len() == 2 {
                     let name = import_args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
                     let val = import_args[1];
                     let sym = vm.interner.intern(&name);
                     vm.register_constant_sub(caller_pkg, sym, val);
+                } else if import_args.len() > 2 {
+                    let name = import_args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let sym = vm.interner.intern(&name);
+                    vm.register_constant_list_sub(caller_pkg, sym, import_args[1..].to_vec());
                 }
                 return Ok(());
             }
@@ -92,6 +180,29 @@ pub fn load_module(
                 export_symbols(vm, mod_sym, caller_pkg, &[]);
                 if !import_args.is_empty() {
                     let _ = tm_plan(vm, import_args, Context::Void);
+                }
+                return Ok(());
+            }
+            "overload" => {
+                let mut i = 0;
+                while i + 1 < import_args.len() {
+                    let op = import_args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let handler = import_args[i + 1];
+                    vm.set_overload(caller_pkg, op, handler);
+                    i += 2;
+                }
+                return Ok(());
+            }
+            "mro" => {
+                for a in import_args {
+                    let s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    if s == "c3" {
+                        vm.mro_c3_pkgs.insert(caller_pkg);
+                        vm.bump_isa_epoch();
+                    } else if s == "dfs" {
+                        vm.mro_c3_pkgs.remove(&caller_pkg);
+                        vm.bump_isa_epoch();
+                    }
                 }
                 return Ok(());
             }
@@ -174,6 +285,10 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
 
     for n in names {
         let short = n.strip_prefix('&').unwrap_or(&n);
+        if short == ":DEFAULT" {
+            export_symbols(vm, from_pkg, to_pkg, &[]);
+            continue;
+        }
         if short.starts_with(':') {
             // Export tag from `%EXPORT_TAGS`
             let tag = &short[1..];
@@ -226,11 +341,74 @@ fn register_native(vm: &mut Vm, pkg: SymId, name: &str, f: NativeFn, default_exp
     }
 }
 
+fn register_const(vm: &mut Vm, pkg: SymId, name: &str, val: Value, default_export: bool) {
+    let sym = vm.interner.intern(name);
+    vm.register_constant_sub(pkg, sym, val);
+    vm.heap.release(val);
+    if default_export {
+        let arr_id = vm.get_global_array(pkg, SymId::EXPORT);
+        let sv = vm.heap.alloc_str(name.to_owned());
+        if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
+            arr.push(sv);
+        }
+    }
+}
+
+fn register_export_tag(vm: &mut Vm, pkg: SymId, tag: &str, names: &[&str]) {
+    let mut vals = Vec::with_capacity(names.len());
+    for &n in names {
+        vals.push(vm.heap.alloc_str(n.to_owned()));
+    }
+    let ref_val = vm.heap.alloc_array_ref(vals);
+    let tags_id = vm.get_global_hash(pkg, SymId::EXPORT_TAGS);
+    if let Some(HeapObj::Hash(hm)) = vm.heap.get_mut(tags_id) {
+        if let Some(old) = hm.insert(tag.to_owned(), ref_val) {
+            if old.is_heap() {
+                vm.heap.release(old);
+            }
+        }
+    } else {
+        vm.heap.release(ref_val);
+    }
+}
+
 fn register_native_module(vm: &mut Vm, name: &str) -> bool {
     let pkg = vm.interner.intern(name);
     match name {
         "Exporter" => {
             register_native(vm, pkg, "import", exporter_import, false);
+            true
+        }
+        "warnings" => {
+            register_native(vm, pkg, "import", warnings_noop, false);
+            register_native(vm, pkg, "unimport", warnings_noop, false);
+            register_native(vm, pkg, "enabled", warnings_enabled, false);
+            register_native(vm, pkg, "warn", warnings_warn, false);
+            register_native(vm, pkg, "warnif", warnings_warnif, false);
+            true
+        }
+        "mro" => {
+            register_native(vm, pkg, "import", mro_import, false);
+            register_native(vm, pkg, "get_linear_isa", mro_get_linear_isa, false);
+            register_native(vm, pkg, "set_mro", mro_set_mro, false);
+            register_native(vm, pkg, "get_mro", mro_get_mro, false);
+            register_native(vm, pkg, "invalidate_all_method_caches", mro_invalidate, false);
+            true
+        }
+        "bytes" => {
+            register_native(vm, pkg, "length", bytes_length, false);
+            register_native(vm, pkg, "substr", bytes_substr, false);
+            register_native(vm, pkg, "chr", bytes_chr, false);
+            register_native(vm, pkg, "ord", bytes_ord, false);
+            register_native(vm, pkg, "index", bytes_index, false);
+            register_native(vm, pkg, "rindex", bytes_rindex, false);
+            true
+        }
+        "Symbol" => {
+            register_native(vm, pkg, "gensym", sym_gensym, false);
+            register_native(vm, pkg, "ungensym", warnings_noop, false);
+            register_native(vm, pkg, "qualify", sym_qualify, false);
+            register_native(vm, pkg, "qualify_to_ref", sym_gensym, false);
             true
         }
         "re" => {
@@ -273,9 +451,185 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "usleep", hr_usleep, false);
             true
         }
+        "Fcntl" => {
+            let consts = [
+                ("O_RDONLY", crate::platform::O_RDONLY),
+                ("O_WRONLY", crate::platform::O_WRONLY),
+                ("O_RDWR", crate::platform::O_RDWR),
+                ("O_CREAT", crate::platform::O_CREAT),
+                ("O_EXCL", crate::platform::O_EXCL),
+                ("O_TRUNC", crate::platform::O_TRUNC),
+                ("O_APPEND", crate::platform::O_APPEND),
+                ("O_NONBLOCK", crate::platform::O_NONBLOCK),
+                ("F_DUPFD", crate::platform::F_DUPFD),
+                ("F_GETFL", crate::platform::F_GETFL),
+                ("F_SETFL", crate::platform::F_SETFL),
+                ("SEEK_SET", crate::platform::SEEK_SET),
+                ("SEEK_CUR", crate::platform::SEEK_CUR),
+                ("SEEK_END", crate::platform::SEEK_END),
+                ("LOCK_SH", 1),
+                ("LOCK_EX", 2),
+                ("LOCK_NB", 4),
+                ("LOCK_UN", 8),
+            ];
+            for (cname, cval) in consts {
+                register_const(vm, pkg, cname, Value::from_i48_unchecked(cval as i64), true);
+            }
+            true
+        }
+        "Socket" => {
+            let int_consts = [
+                ("AF_INET", crate::platform::AF_INET),
+                ("AF_UNIX", crate::platform::AF_UNIX),
+                ("PF_INET", crate::platform::AF_INET),
+                ("PF_UNIX", crate::platform::AF_UNIX),
+                ("SOCK_STREAM", crate::platform::SOCK_STREAM),
+                ("SOCK_DGRAM", crate::platform::SOCK_DGRAM),
+                ("SOL_SOCKET", crate::platform::SOL_SOCKET),
+                ("SO_REUSEADDR", crate::platform::SO_REUSEADDR),
+                ("SOMAXCONN", 128),
+                ("SHUT_RD", crate::platform::SHUT_RD),
+                ("SHUT_WR", crate::platform::SHUT_WR),
+                ("SHUT_RDWR", crate::platform::SHUT_RDWR),
+            ];
+            for (cname, cval) in int_consts {
+                register_const(vm, pkg, cname, Value::from_i48_unchecked(cval as i64), true);
+            }
+            let inaddr_any = vm.heap.alloc_str(raw_bytes_to_perl_str(&[0, 0, 0, 0]));
+            register_const(vm, pkg, "INADDR_ANY", inaddr_any, true);
+            let inaddr_loop = vm.heap.alloc_str(raw_bytes_to_perl_str(&[127, 0, 0, 1]));
+            register_const(vm, pkg, "INADDR_LOOPBACK", inaddr_loop, true);
+            let inaddr_none = vm.heap.alloc_str(raw_bytes_to_perl_str(&[255, 255, 255, 255]));
+            register_const(vm, pkg, "INADDR_NONE", inaddr_none, true);
+            register_native(vm, pkg, "inet_aton", sock_inet_aton, true);
+            register_native(vm, pkg, "inet_ntoa", sock_inet_ntoa, true);
+            register_native(vm, pkg, "pack_sockaddr_in", sock_pack_in, true);
+            register_native(vm, pkg, "unpack_sockaddr_in", sock_unpack_in, true);
+            register_native(vm, pkg, "sockaddr_in", sock_sockaddr_in, true);
+            register_native(vm, pkg, "pack_sockaddr_un", sock_pack_un, true);
+            register_native(vm, pkg, "unpack_sockaddr_un", sock_unpack_un, true);
+            register_native(vm, pkg, "sockaddr_un", sock_sockaddr_un, true);
+            register_native(vm, pkg, "getprotobyname", sock_getprotobyname, false);
+            register_native(vm, SymId::CORE, "getprotobyname", sock_getprotobyname, false);
+            true
+        }
+        "IO::Socket::INET" => {
+            register_native(vm, pkg, "new", io_inet_new, false);
+            register_native(vm, pkg, "accept", io_inet_accept, false);
+            register_native(vm, pkg, "sockport", io_inet_sockport, false);
+            register_native(vm, pkg, "sockhost", io_inet_sockhost, false);
+            register_native(vm, pkg, "peerport", io_inet_peerport, false);
+            register_native(vm, pkg, "peerhost", io_inet_peerhost, false);
+            register_native(vm, pkg, "autoflush", io_sock_autoflush, false);
+            register_native(vm, pkg, "close", io_sock_close, false);
+            register_native(vm, pkg, "shutdown", io_sock_shutdown, false);
+            register_native(vm, pkg, "connected", io_inet_connected, false);
+            register_native(vm, pkg, "fileno", io_sock_fileno, false);
+            register_native(vm, pkg, "blocking", io_sock_blocking, false);
+            true
+        }
+        "IO::Socket::UNIX" => {
+            register_native(vm, pkg, "new", io_unix_new, false);
+            register_native(vm, pkg, "accept", io_unix_accept, false);
+            register_native(vm, pkg, "hostpath", io_unix_hostpath, false);
+            register_native(vm, pkg, "peerpath", io_unix_peerpath, false);
+            register_native(vm, pkg, "autoflush", io_sock_autoflush, false);
+            register_native(vm, pkg, "close", io_sock_close, false);
+            register_native(vm, pkg, "shutdown", io_sock_shutdown, false);
+            register_native(vm, pkg, "fileno", io_sock_fileno, false);
+            register_native(vm, pkg, "blocking", io_sock_blocking, false);
+            true
+        }
         "POSIX" => {
             register_native(vm, pkg, "floor", posix_floor, true);
             register_native(vm, pkg, "ceil", posix_ceil, true);
+            register_native(vm, pkg, "WIFEXITED", posix_wifexited, true);
+            register_native(vm, pkg, "WEXITSTATUS", posix_wexitstatus, true);
+            register_native(vm, pkg, "WIFSIGNALED", posix_wifsignaled, true);
+            register_native(vm, pkg, "WTERMSIG", posix_wtermsig, true);
+            register_native(vm, pkg, "WIFSTOPPED", posix_wifstopped, true);
+            register_native(vm, pkg, "WSTOPSIG", posix_wstopsig, true);
+            register_const(vm, pkg, "WNOHANG", Value::from_i48_unchecked(crate::platform::WNOHANG as i64), true);
+            register_const(vm, pkg, "WUNTRACED", Value::from_i48_unchecked(2), true);
+            let posix_consts = [
+                ("O_RDONLY", crate::platform::O_RDONLY),
+                ("O_WRONLY", crate::platform::O_WRONLY),
+                ("O_RDWR", crate::platform::O_RDWR),
+                ("O_CREAT", crate::platform::O_CREAT),
+                ("O_EXCL", crate::platform::O_EXCL),
+                ("O_TRUNC", crate::platform::O_TRUNC),
+                ("O_APPEND", crate::platform::O_APPEND),
+                ("O_NONBLOCK", crate::platform::O_NONBLOCK),
+                ("F_DUPFD", crate::platform::F_DUPFD),
+                ("F_GETFL", crate::platform::F_GETFL),
+                ("F_SETFL", crate::platform::F_SETFL),
+                ("SEEK_SET", crate::platform::SEEK_SET),
+                ("SEEK_CUR", crate::platform::SEEK_CUR),
+                ("SEEK_END", crate::platform::SEEK_END),
+                ("SIGINT", crate::platform::sig_name_to_num("INT").unwrap_or(2)),
+                ("SIGTERM", crate::platform::sig_name_to_num("TERM").unwrap_or(15)),
+                ("SIGHUP", crate::platform::sig_name_to_num("HUP").unwrap_or(1)),
+                ("SIGPIPE", crate::platform::sig_name_to_num("PIPE").unwrap_or(13)),
+                ("SIGALRM", crate::platform::sig_name_to_num("ALRM").unwrap_or(14)),
+                ("SIGCHLD", crate::platform::sig_name_to_num("CHLD").unwrap_or(20)),
+                ("SIGUSR1", crate::platform::sig_name_to_num("USR1").unwrap_or(30)),
+                ("SIGUSR2", crate::platform::sig_name_to_num("USR2").unwrap_or(31)),
+                ("SIGKILL", crate::platform::sig_name_to_num("KILL").unwrap_or(9)),
+                ("ENOENT", 2),
+                ("EINTR", 4),
+                ("ECHILD", 10),
+                ("EACCES", 13),
+                ("EEXIST", 17),
+                ("EINVAL", 22),
+                ("EPIPE", 32),
+                #[cfg(target_os = "macos")]
+                ("EAGAIN", 35),
+                #[cfg(not(target_os = "macos"))]
+                ("EAGAIN", 11),
+            ];
+            for (cname, cval) in posix_consts {
+                register_const(vm, pkg, cname, Value::from_i48_unchecked(cval as i64), true);
+            }
+            register_export_tag(
+                vm,
+                pkg,
+                "sys_wait_h",
+                &[
+                    "WNOHANG",
+                    "WUNTRACED",
+                    "WIFEXITED",
+                    "WEXITSTATUS",
+                    "WIFSIGNALED",
+                    "WTERMSIG",
+                    "WIFSTOPPED",
+                    "WSTOPSIG",
+                ],
+            );
+            register_export_tag(
+                vm,
+                pkg,
+                "signal_h",
+                &[
+                    "SIGINT", "SIGTERM", "SIGHUP", "SIGPIPE", "SIGALRM", "SIGCHLD", "SIGUSR1",
+                    "SIGUSR2", "SIGKILL",
+                ],
+            );
+            register_export_tag(
+                vm,
+                pkg,
+                "errno_h",
+                &["ENOENT", "EINTR", "ECHILD", "EACCES", "EEXIST", "EINVAL", "EPIPE", "EAGAIN"],
+            );
+            register_export_tag(
+                vm,
+                pkg,
+                "fcntl_h",
+                &[
+                    "O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND",
+                    "O_NONBLOCK", "F_DUPFD", "F_GETFL", "F_SETFL", "SEEK_SET", "SEEK_CUR",
+                    "SEEK_END",
+                ],
+            );
             true
         }
         "JSON" | "JSON::PP" | "JSON::XS" => {
@@ -326,10 +680,10 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
             register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
             register_native(vm, pkg, "is_utf8", utf8_true, false);
-            register_native(vm, pkg, "upgrade", utf8_identity, false);
-            register_native(vm, pkg, "downgrade", utf8_identity, false);
-            register_native(vm, pkg, "encode", utf8_identity, false);
-            register_native(vm, pkg, "decode", utf8_identity, false);
+            register_native(vm, pkg, "upgrade", utf8_upgrade, false);
+            register_native(vm, pkg, "downgrade", utf8_downgrade, false);
+            register_native(vm, pkg, "encode", utf8_encode, false);
+            register_native(vm, pkg, "decode", utf8_decode, false);
             true
         }
         "Config" => {
@@ -337,8 +691,13 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             let _ = cfg_hash;
             let cfg_sym = vm.interner.intern("Config");
             let hid = vm.get_global_hash(pkg, cfg_sym);
+            let osname = match std::env::consts::OS {
+                "macos" => "darwin",
+                "windows" => "MSWin32",
+                other => other,
+            };
             let pairs = [
-                ("osname", std::env::consts::OS),
+                ("osname", osname),
                 ("archname", std::env::consts::ARCH),
                 ("path_sep", ":"),
                 ("exe_ext", ""),
@@ -406,7 +765,7 @@ fn su_blessed(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let Some(t) = v.as_ref_target(&vm.heap) else {
+    let Some(t) = v.as_blessable_or_target(&vm.heap) else {
         return Ok(Value::UNDEF);
     };
     match vm.heap.blessed(t) {
@@ -419,52 +778,158 @@ fn su_reftype(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let Some(t) = v.as_ref_target(&vm.heap) else {
+    let Some(t) = v.as_blessable_or_target(&vm.heap) else {
         return Ok(Value::UNDEF);
     };
-    Ok(vm.heap.alloc_str_slice(vm.heap.reftype_str(t)))
+    let rt = match vm.heap.reftype_str(t) {
+        "Regexp" => "REGEXP",
+        other => other,
+    };
+    Ok(vm.heap.alloc_str_slice(rt))
 }
 
 fn su_refaddr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let Some(t) = v.as_ref_target(&vm.heap) else {
+    let Some(t) = v.as_blessable_or_target(&vm.heap) else {
         return Ok(Value::UNDEF);
     };
     Ok(Value::from_i48_unchecked(t.0 as i64 + 0x1000_0000))
+}
+
+fn su_read_slot(vm: &Vm, v: Value) -> Value {
+    let Some(id) = v.as_heap() else {
+        return v;
+    };
+    match vm.heap.get(id) {
+        Some(HeapObj::ScalarCell(inner)) => *inner,
+        Some(HeapObj::LvalueElem { container, key, is_hash }) => {
+            let container = *container;
+            let key = *key;
+            let is_hash = *is_hash;
+            if is_hash {
+                if key.is_small_str() {
+                    return match vm.heap.get(container) {
+                        Some(HeapObj::Hash(m)) => m.get_by_val(key, "").unwrap_or(Value::UNDEF),
+                        _ => Value::UNDEF,
+                    };
+                }
+                let ks = key.to_perl_string(&vm.heap, &vm.interner);
+                match vm.heap.get(container) {
+                    Some(HeapObj::Hash(m)) => m.get_str(&ks).unwrap_or(Value::UNDEF),
+                    _ => Value::UNDEF,
+                }
+            } else {
+                let mut idx = key.to_i64(&vm.heap);
+                match vm.heap.get(container) {
+                    Some(HeapObj::Array(arr)) => {
+                        if idx < 0 {
+                            idx += arr.len() as i64;
+                        }
+                        if idx >= 0 {
+                            arr.get(idx as usize).copied().unwrap_or(Value::UNDEF)
+                        } else {
+                            Value::UNDEF
+                        }
+                    }
+                    _ => Value::UNDEF,
+                }
+            }
+        }
+        _ => v,
+    }
+}
+
+fn su_write_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
+    let Some(id) = slot_v.as_heap() else {
+        return;
+    };
+    match vm.heap.get(id) {
+        Some(HeapObj::ScalarCell(_)) => {
+            vm.heap.cell_set(id, new_val);
+        }
+        Some(HeapObj::LvalueElem { container, key, is_hash }) => {
+            let container = *container;
+            let key = *key;
+            let is_hash = *is_hash;
+            if is_hash {
+                let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                vm.heap.retain(new_val);
+                let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(container) {
+                    m.insert(ks, new_val)
+                } else {
+                    vm.heap.release(new_val);
+                    None
+                };
+                if let Some(ov) = old {
+                    vm.heap.release(ov);
+                }
+            } else {
+                let mut idx = key.to_i64(&vm.heap);
+                vm.heap.retain(new_val);
+                let old = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(container) {
+                    if idx < 0 {
+                        idx += arr.len() as i64;
+                    }
+                    if idx >= 0 {
+                        let u = idx as usize;
+                        if u >= arr.len() {
+                            arr.resize(u + 1, Value::UNDEF);
+                        }
+                        let prev = arr[u];
+                        arr[u] = new_val;
+                        Some(prev)
+                    } else {
+                        vm.heap.release(new_val);
+                        None
+                    }
+                } else {
+                    vm.heap.release(new_val);
+                    None
+                };
+                if let Some(ov) = old {
+                    vm.heap.release(ov);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let Some(id) = v.as_heap() else {
+    let cur = su_read_slot(vm, v);
+    let Some(cid) = cur.as_heap() else {
         return Ok(Value::UNDEF);
     };
-    let target_opt = match vm.heap.get(id) {
+    let target_opt = match vm.heap.get(cid) {
         Some(HeapObj::Ref(t)) => Some(*t),
+        Some(HeapObj::Closure { .. }) | Some(HeapObj::Regex(_)) => Some(cid),
         _ => None,
     };
     if let Some(target) = target_opt {
-        let gen = vm.heap.slot_gen(target);
-        if let Some(HeapObj::Ref(_)) = vm.heap.get(id) {
-            if let Some(slot) = vm.heap.slot_mut(id) {
-                slot.obj = HeapObj::WeakRef(target, gen);
-            }
-            vm.heap.release_id(target);
-        }
+        let weak_v = vm.heap.alloc_weak_ref(target);
+        su_write_slot(vm, v, weak_v);
+        vm.heap.release(weak_v);
     }
     Ok(Value::UNDEF)
 }
 
 fn su_isweak(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
-        return Ok(Value::ZERO);
+        return Ok(Value::FALSE);
     };
-    let is_w = v
+    let cur = su_read_slot(vm, v);
+    let is_w = cur
         .as_heap()
-        .map(|id| matches!(vm.heap.get(id), Some(HeapObj::WeakRef(_, _))))
+        .and_then(|id| match vm.heap.get(id) {
+            Some(HeapObj::WeakRef(t, g)) => Some((*t, *g)),
+            _ => None,
+        })
+        .map(|(t, g)| vm.heap.is_alive_gen(t, g))
         .unwrap_or(false);
     Ok(if is_w { Value::ONE } else { vm.heap.alloc_str(String::new()) })
 }
@@ -473,17 +938,23 @@ fn su_unweaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    if let Some(id) = v.as_heap() {
-        let target_opt = match vm.heap.get(id) {
-            Some(HeapObj::WeakRef(t, g)) if vm.heap.is_alive_gen(*t, *g) => Some(*t),
-            _ => None,
-        };
-        if let Some(target) = target_opt {
+    let cur = su_read_slot(vm, v);
+    let target_opt = cur.as_heap().and_then(|id| match vm.heap.get(id) {
+        Some(HeapObj::WeakRef(t, g)) if vm.heap.is_alive_gen(*t, *g) => Some(*t),
+        _ => None,
+    });
+    if let Some(target) = target_opt {
+        let strong_v = if matches!(
+            vm.heap.get(target),
+            Some(HeapObj::Closure { .. } | HeapObj::Regex(_))
+        ) {
             vm.heap.retain_id(target);
-            if let Some(slot) = vm.heap.slot_mut(id) {
-                slot.obj = HeapObj::Ref(target);
-            }
-        }
+            Value::from_heap(target)
+        } else {
+            vm.heap.alloc_ref(target)
+        };
+        su_write_slot(vm, v, strong_v);
+        vm.heap.release(strong_v);
     }
     Ok(Value::UNDEF)
 }
@@ -1269,14 +1740,121 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
 // Test::More (classic TAP output!)
 // =========================================================================
 
+fn utf8_cell_str(vm: &Vm, v: Value) -> String {
+    if let Some(id) = v.as_heap() {
+        if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(id) {
+            return inner.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        }
+    }
+    v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+}
+
 fn utf8_identity(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    vm.heap.retain(v);
+    if let Some(id) = v.as_heap() {
+        if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(id) {
+            let rv = *inner;
+            if rv.is_heap() {
+                vm.heap.retain(rv);
+            }
+            return Ok(rv);
+        }
+        vm.heap.retain(v);
+    }
     Ok(v)
 }
 
-fn utf8_true(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Ok(Value::ONE)
+fn utf8_upgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let s = utf8_cell_str(vm, v);
+    let byte_len = s.len() as i64;
+    if let Some(id) = v.as_heap() {
+        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
+            let sid = vm.heap.alloc(HeapObj::Str(s));
+            let nv = Value::from_heap(sid);
+            mark_utf8_str_val(vm, nv);
+            vm.heap.cell_set(id, nv);
+            vm.heap.release(nv);
+        }
+    }
+    Ok(Value::from_i48_unchecked(byte_len))
+}
+
+fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let fail_ok = args.get(1).copied().map(|x| x.is_truthy(&vm.heap)).unwrap_or(false);
+    let s = utf8_cell_str(vm, v);
+    if s.chars().all(|c| (c as u32) <= 0xFF) {
+        if let Some(id) = v.as_heap() {
+            if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
+                let nv = vm.heap.alloc_str(s);
+                vm.heap.cell_set(id, nv);
+                vm.heap.release(nv);
+            }
+        }
+        Ok(Value::ONE)
+    } else if fail_ok {
+        Ok(Value::FALSE)
+    } else {
+        Err("Wide character in subroutine entry\n".to_owned())
+    }
+}
+
+fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let s = utf8_cell_str(vm, v);
+    let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
+    if let Some(id) = v.as_heap() {
+        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
+            let nv = vm.heap.alloc_str(encoded);
+            vm.heap.cell_set(id, nv);
+            vm.heap.release(nv);
+        }
+    }
+    Ok(Value::UNDEF)
+}
+
+fn utf8_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let s = utf8_cell_str(vm, v);
+    let mut bytes = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let code = c as u32;
+        if code > 0xFF {
+            return Ok(Value::FALSE);
+        }
+        bytes.push(code as u8);
+    }
+    match String::from_utf8(bytes) {
+        Ok(decoded) => {
+            let non_ascii = !decoded.is_ascii();
+            if let Some(id) = v.as_heap() {
+                if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
+                    let nv = if non_ascii {
+                        let sid = vm.heap.alloc(HeapObj::Str(decoded));
+                        let val = Value::from_heap(sid);
+                        mark_utf8_str_val(vm, val);
+                        val
+                    } else {
+                        vm.heap.alloc_str(decoded)
+                    };
+                    vm.heap.cell_set(id, nv);
+                    vm.heap.release(nv);
+                }
+            }
+            Ok(Value::ONE)
+        }
+        Err(_) => Ok(Value::FALSE),
+    }
+}
+
+fn utf8_true(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    Ok(if is_utf8_flagged(vm, v) {
+        Value::ONE
+    } else {
+        Value::FALSE
+    })
 }
 
 fn config_import(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -1479,4 +2057,1023 @@ fn re_is_regexp(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
         false
     };
     Ok(if is_re { Value::ONE } else { Value::FALSE })
+}
+
+// =========================================================================
+// warnings, mro, bytes, Symbol, POSIX wait macros
+// =========================================================================
+
+fn warnings_noop(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ONE)
+}
+
+fn warnings_enabled(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::FALSE)
+}
+
+fn warnings_warn(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let mut msg = String::new();
+    let start = if args.len() > 1 { 1 } else { 0 };
+    for a in &args[start..] {
+        msg.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
+    }
+    if !msg.ends_with('\n') {
+        msg.push_str(&format!(" at {} line {}.\n", vm.current_file(), vm.current_line()));
+    }
+    vm.write_stderr(msg.as_bytes())?;
+    Ok(Value::ONE)
+}
+
+fn warnings_warnif(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let _ = (vm, args, ctx);
+    Ok(Value::ONE)
+}
+
+fn mro_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let caller = vm.caller_package();
+    for a in args.into_iter().skip(1) {
+        let s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if s == "c3" {
+            vm.mro_c3_pkgs.insert(caller);
+            vm.bump_isa_epoch();
+        } else if s == "dfs" {
+            vm.mro_c3_pkgs.remove(&caller);
+            vm.bump_isa_epoch();
+        }
+    }
+    Ok(Value::ONE)
+}
+
+fn mro_get_linear_isa(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let pkg_name = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_else(|| "main".to_owned());
+    let pkg_sym = vm.interner.intern(&pkg_name);
+    let isa = if let Some(ty_v) = args.get(1) {
+        let ty = ty_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let was_c3 = vm.mro_c3_pkgs.contains(&pkg_sym);
+        if ty == "c3" {
+            vm.mro_c3_pkgs.insert(pkg_sym);
+        } else if ty == "dfs" {
+            vm.mro_c3_pkgs.remove(&pkg_sym);
+        }
+        let list = vm.linear_isa(pkg_sym);
+        if was_c3 {
+            vm.mro_c3_pkgs.insert(pkg_sym);
+        } else {
+            vm.mro_c3_pkgs.remove(&pkg_sym);
+        }
+        list
+    } else {
+        vm.linear_isa(pkg_sym)
+    };
+    let mut vals = Vec::with_capacity(isa.len());
+    for sym in isa {
+        if sym == SymId::UNIVERSAL && pkg_sym != SymId::UNIVERSAL {
+            let explicit_univ = vm
+                .get_global_array_opt(pkg_sym, SymId::ISA)
+                .and_then(|aid| match vm.heap.get(aid) {
+                    Some(HeapObj::Array(arr)) => Some(
+                        arr.iter()
+                            .any(|v| v.to_perl_string(&vm.heap, &vm.interner) == "UNIVERSAL"),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if !explicit_univ {
+                continue;
+            }
+        }
+        vals.push(vm.heap.alloc_str(vm.interner.resolve(sym).to_owned()));
+    }
+    let aid = vm.heap.alloc(HeapObj::Array(vals));
+    let r = vm.heap.alloc_ref(aid);
+    vm.heap.release_id(aid);
+    Ok(r)
+}
+
+fn mro_set_mro(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if args.len() < 2 {
+        return Ok(Value::UNDEF);
+    }
+    let pkg_name = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let ty = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let pkg_sym = vm.interner.intern(&pkg_name);
+    match ty.as_str() {
+        "c3" => {
+            vm.mro_c3_pkgs.insert(pkg_sym);
+            vm.bump_isa_epoch();
+            Ok(Value::ONE)
+        }
+        "dfs" => {
+            vm.mro_c3_pkgs.remove(&pkg_sym);
+            vm.bump_isa_epoch();
+            Ok(Value::ONE)
+        }
+        _ => Err(format!("Invalid mro type: {}", ty)),
+    }
+}
+
+fn mro_get_mro(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let pkg_name = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_else(|| "main".to_owned());
+    let pkg_sym = vm.interner.intern(&pkg_name);
+    let m = if vm.mro_c3_pkgs.contains(&pkg_sym) {
+        "c3"
+    } else {
+        "dfs"
+    };
+    Ok(vm.heap.alloc_str_slice(m))
+}
+
+fn mro_invalidate(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    vm.bump_isa_epoch();
+    Ok(Value::ONE)
+}
+
+fn val_bytes_for_bytes_pragma(vm: &Vm, v: Value) -> Vec<u8> {
+    let u = is_utf8_flagged(vm, v);
+    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    perl_str_to_raw_bytes(&s, u)
+}
+
+fn bytes_length(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args
+        .first()
+        .copied()
+        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+    if !v.is_defined(&vm.heap) {
+        return Ok(Value::UNDEF);
+    }
+    let len = val_bytes_for_bytes_pragma(vm, v).len() as i64;
+    Ok(Value::from_i48_unchecked(len))
+}
+
+fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if args.len() < 2 {
+        return Ok(Value::UNDEF);
+    }
+    let mut raw = val_bytes_for_bytes_pragma(vm, args[0]);
+    let total = raw.len() as i64;
+    let mut off = args[1].to_i64(&vm.heap);
+    if off < 0 {
+        off = (total + off).max(0);
+    }
+    let start = (off as usize).min(raw.len());
+    let end = if args.len() >= 3 && args[2].is_defined(&vm.heap) {
+        let len = args[2].to_i64(&vm.heap);
+        if len < 0 {
+            (total + len).max(start as i64) as usize
+        } else {
+            (start as i64 + len).min(total) as usize
+        }
+    } else {
+        raw.len()
+    };
+    let slice = raw[start..end.max(start)].to_vec();
+    if args.len() >= 4 {
+        let repl_bytes = val_bytes_for_bytes_pragma(vm, args[3]);
+        raw.splice(start..end.max(start), repl_bytes);
+        let new_s = raw_bytes_to_perl_str(&raw);
+        if let Some(id) = args[0].as_heap() {
+            match vm.heap.get(id) {
+                Some(HeapObj::Str(_)) => {
+                    if let Some(HeapObj::Str(ref mut existing)) = vm.heap.get_mut(id) {
+                        *existing = new_s;
+                    }
+                }
+                Some(HeapObj::ScalarCell(_)) => {
+                    let nv = vm.heap.alloc_str(new_s);
+                    vm.heap.cell_set(id, nv);
+                    vm.heap.release(nv);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&slice)))
+}
+
+fn bytes_chr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let code = args
+        .first()
+        .copied()
+        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
+        .to_i64(&vm.heap);
+    let b = (code & 0xFF) as u8;
+    Ok(vm.heap.alloc_str((b as char).to_string()))
+}
+
+fn bytes_ord(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args
+        .first()
+        .copied()
+        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+    if !v.is_defined(&vm.heap) {
+        return Ok(Value::UNDEF);
+    }
+    let raw = val_bytes_for_bytes_pragma(vm, v);
+    Ok(Value::from_i48_unchecked(raw.first().copied().unwrap_or(0) as i64))
+}
+
+fn bytes_index(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if args.len() < 2 {
+        return Ok(Value::from_i48_unchecked(-1));
+    }
+    let hay = val_bytes_for_bytes_pragma(vm, args[0]);
+    let needle = val_bytes_for_bytes_pragma(vm, args[1]);
+    let pos = args
+        .get(2)
+        .map(|v| v.to_i64(&vm.heap).max(0) as usize)
+        .unwrap_or(0)
+        .min(hay.len());
+    if needle.is_empty() {
+        return Ok(Value::from_i48_unchecked(pos as i64));
+    }
+    match hay[pos..].windows(needle.len()).position(|w| w == needle.as_slice()) {
+        Some(rel) => Ok(Value::from_i48_unchecked((pos + rel) as i64)),
+        None => Ok(Value::from_i48_unchecked(-1)),
+    }
+}
+
+fn bytes_rindex(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if args.len() < 2 {
+        return Ok(Value::from_i48_unchecked(-1));
+    }
+    let hay = val_bytes_for_bytes_pragma(vm, args[0]);
+    let needle = val_bytes_for_bytes_pragma(vm, args[1]);
+    let limit = args.get(2).map(|v| v.to_i64(&vm.heap).max(0) as usize);
+    if needle.is_empty() {
+        let p = limit.unwrap_or(hay.len()).min(hay.len());
+        return Ok(Value::from_i48_unchecked(p as i64));
+    }
+    let max_start = limit
+        .map(|l| (l + needle.len()).min(hay.len()))
+        .unwrap_or(hay.len());
+    if needle.len() > max_start {
+        return Ok(Value::from_i48_unchecked(-1));
+    }
+    match hay[..max_start]
+        .windows(needle.len())
+        .rposition(|w| w == needle.as_slice())
+    {
+        Some(idx) => Ok(Value::from_i48_unchecked(idx as i64)),
+        None => Ok(Value::from_i48_unchecked(-1)),
+    }
+}
+
+fn sym_gensym(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let seq = GENSYM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pkg = vm.interner.intern("Symbol");
+    let name = vm.interner.intern(&format!("GEN{}", seq));
+    let gid = vm.heap.alloc(HeapObj::Glob(GlobObj {
+        package: pkg,
+        name,
+        ..Default::default()
+    }));
+    let r = vm.heap.alloc_ref(gid);
+    vm.heap.release_id(gid);
+    Ok(r)
+}
+
+fn sym_qualify(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let name = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    if name.contains("::") {
+        Ok(vm.heap.alloc_str(name))
+    } else {
+        let pkg = args
+            .get(1)
+            .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+            .unwrap_or_else(|| vm.interner.resolve(vm.caller_package()).to_owned());
+        Ok(vm.heap.alloc_str(format!("{}::{}", pkg, name)))
+    }
+}
+
+fn posix_wifexited(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    Ok(if (st & 0x7f) == 0 { Value::ONE } else { Value::ZERO })
+}
+
+fn posix_wexitstatus(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    Ok(Value::from_i48_unchecked((st >> 8) & 0xff))
+}
+
+fn posix_wifsignaled(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let sig = st & 0x7f;
+    Ok(if sig != 0 && sig != 0x7f { Value::ONE } else { Value::ZERO })
+}
+
+fn posix_wtermsig(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    Ok(Value::from_i48_unchecked(st & 0x7f))
+}
+
+fn posix_wifstopped(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    Ok(if (st & 0xff) == 0x7f { Value::ONE } else { Value::ZERO })
+}
+
+fn posix_wstopsig(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    Ok(Value::from_i48_unchecked((st >> 8) & 0xff))
+}
+
+// =========================================================================
+// Socket, IO::Socket::INET, IO::Socket::UNIX
+// =========================================================================
+
+fn parse_ipv4_host(host: &str) -> Option<[u8; 4]> {
+    let h = host.trim();
+    if h.eq_ignore_ascii_case("localhost") {
+        return Some([127, 0, 0, 1]);
+    }
+    if h.is_empty() {
+        return Some([0, 0, 0, 0]);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(ip) = h.parse::<Ipv4Addr>() {
+            return Some(ip.octets());
+        }
+        if let Ok(addrs) = (h, 0u16).to_socket_addrs() {
+            for sa in addrs {
+                if let std::net::SocketAddr::V4(v4) = sa {
+                    return Some(v4.ip().octets());
+                }
+            }
+        }
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() == 4 {
+        let mut oct = [0u8; 4];
+        for (i, p) in parts.iter().enumerate() {
+            oct[i] = p.parse::<u8>().ok()?;
+        }
+        return Some(oct);
+    }
+    None
+}
+
+fn sock_inet_aton(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(host_v) = args.first() else {
+        return Ok(Value::UNDEF);
+    };
+    let host = host_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    match parse_ipv4_host(&host) {
+        Some(oct) => Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&oct))),
+        None => Ok(Value::UNDEF),
+    }
+}
+
+fn sock_inet_ntoa(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(v) = args.first() else {
+        return Ok(Value::UNDEF);
+    };
+    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let b = perl_str_to_raw_bytes(&s, false);
+    if b.len() < 4 {
+        return Ok(Value::UNDEF);
+    }
+    Ok(vm.heap.alloc_str(format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])))
+}
+
+fn sock_pack_in(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if args.len() < 2 {
+        return Ok(Value::UNDEF);
+    }
+    let port = args[0].to_i64(&vm.heap) as u16;
+    let s = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let b = perl_str_to_raw_bytes(&s, false);
+    let ip = if b.len() >= 4 {
+        [b[0], b[1], b[2], b[3]]
+    } else {
+        [0, 0, 0, 0]
+    };
+    let packed = pack_sockaddr_in_bytes(port, ip);
+    Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&packed)))
+}
+
+fn sock_unpack_in(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let Some(v) = args.first() else {
+        return Ok(Value::UNDEF);
+    };
+    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let b = perl_str_to_raw_bytes(&s, false);
+    let Some((port, ip)) = unpack_sockaddr_in_bytes(&b) else {
+        return Ok(Value::UNDEF);
+    };
+    let port_v = Value::from_i48_unchecked(port as i64);
+    let ip_v = vm.heap.alloc_str(raw_bytes_to_perl_str(&ip));
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        vm.list_buf.push(port_v);
+        vm.list_buf.push(ip_v);
+        vm.list_written = true;
+        Ok(Value::from_i48_unchecked(2))
+    } else {
+        vm.heap.release(ip_v);
+        Ok(port_v)
+    }
+}
+
+fn sock_sockaddr_in(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    if args.len() >= 2 {
+        sock_pack_in(vm, args, ctx)
+    } else {
+        sock_unpack_in(vm, args, ctx)
+    }
+}
+
+fn sock_pack_un(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let path = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let packed = pack_sockaddr_un_bytes(&path);
+    Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&packed)))
+}
+
+fn sock_unpack_un(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(v) = args.first() else {
+        return Ok(Value::UNDEF);
+    };
+    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let b = perl_str_to_raw_bytes(&s, false);
+    match unpack_sockaddr_un_bytes(&b) {
+        Some(p) => Ok(vm.heap.alloc_str(p)),
+        None => Ok(Value::UNDEF),
+    }
+}
+
+fn sock_sockaddr_un(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    if s.len() >= 2 && s.as_bytes()[0] <= 128 && s.contains('\0') {
+        sock_unpack_un(vm, args, ctx)
+    } else {
+        sock_pack_un(vm, args, ctx)
+    }
+}
+
+fn sock_getprotobyname(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let name = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let num = match name.as_str() {
+        "ip" => 0,
+        "icmp" => 1,
+        "tcp" => 6,
+        "udp" => 17,
+        _ => return Ok(Value::UNDEF),
+    };
+    let nv = Value::from_i48_unchecked(num);
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        vm.list_buf.push(vm.heap.alloc_str(name));
+        vm.list_buf.push(vm.heap.alloc_str(String::new()));
+        vm.list_buf.push(nv);
+        vm.list_written = true;
+        Ok(Value::from_i48_unchecked(3))
+    } else {
+        Ok(nv)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn split_host_port(spec: &str) -> (String, Option<u16>) {
+    if let Some((h, p)) = spec.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h.to_owned(), Some(port));
+        }
+    }
+    (spec.to_owned(), None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wrap_blessed_io(vm: &mut Vm, pkg_name: &str, io: IoObj) -> Value {
+    let io_id = vm.heap.alloc_io(io);
+    let pkg = vm.interner.intern(pkg_name);
+    vm.heap.set_blessed(io_id, Some(pkg));
+    let r = vm.heap.alloc_ref(io_id);
+    vm.heap.release_id(io_id);
+    r
+}
+
+fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = args;
+        set_os_errno(vm, 38);
+        return Ok(Value::UNDEF);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut local_addr: Option<String> = None;
+        let mut local_port: Option<u16> = None;
+        let mut peer_addr: Option<String> = None;
+        let mut peer_port: Option<u16> = None;
+        let mut listen: Option<i64> = None;
+        let mut reuse_addr = false;
+
+        let rest = if args.len() > 1 { &args[1..] } else { &[] };
+        if rest.len() == 1 {
+            let spec = rest[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (h, p) = split_host_port(&spec);
+            peer_addr = Some(h);
+            peer_port = p;
+        } else {
+            let mut i = 0;
+            while i + 1 < rest.len() {
+                let k = rest[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let v = rest[i + 1];
+                match k.as_str() {
+                    "LocalAddr" | "LocalHost" => {
+                        let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let (h, p) = split_host_port(&s);
+                        local_addr = Some(h);
+                        if p.is_some() && local_port.is_none() {
+                            local_port = p;
+                        }
+                    }
+                    "LocalPort" => {
+                        local_port = Some(v.to_i64(&vm.heap).max(0) as u16);
+                    }
+                    "PeerAddr" | "PeerHost" => {
+                        let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let (h, p) = split_host_port(&s);
+                        peer_addr = Some(h);
+                        if p.is_some() && peer_port.is_none() {
+                            peer_port = p;
+                        }
+                    }
+                    "PeerPort" => {
+                        peer_port = Some(v.to_i64(&vm.heap).max(0) as u16);
+                    }
+                    "Listen" => {
+                        if v.is_defined(&vm.heap) {
+                            listen = Some(v.to_i64(&vm.heap));
+                        }
+                    }
+                    "ReuseAddr" | "Reuse" => {
+                        reuse_addr = v.is_truthy(&vm.heap);
+                    }
+                    _ => {}
+                }
+                i += 2;
+            }
+        }
+        let _ = reuse_addr;
+        let cls = args
+            .first()
+            .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+            .unwrap_or_else(|| "IO::Socket::INET".to_owned());
+
+        if listen.is_some() || (peer_addr.is_none() && (local_addr.is_some() || local_port.is_some())) {
+            let host = local_addr.unwrap_or_else(|| "0.0.0.0".to_owned());
+            let ip = parse_ipv4_host(&host).unwrap_or([0, 0, 0, 0]);
+            let port = local_port.unwrap_or(0);
+            match TcpListener::bind((Ipv4Addr::from(ip), port)) {
+                Ok(listener) => Ok(wrap_blessed_io(vm, &cls, IoObj::from_tcp_listener(listener))),
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(98));
+                    Ok(Value::UNDEF)
+                }
+            }
+        } else {
+            let host = peer_addr.unwrap_or_else(|| "127.0.0.1".to_owned());
+            let port = peer_port.unwrap_or(0);
+            let connect_res = if let Some(ip) = parse_ipv4_host(&host) {
+                TcpStream::connect((Ipv4Addr::from(ip), port))
+            } else {
+                TcpStream::connect((host.as_str(), port))
+            };
+            match connect_res {
+                Ok(stream) => Ok(wrap_blessed_io(vm, &cls, IoObj::from_tcp_stream(stream))),
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(111));
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+    }
+}
+
+fn io_inet_accept(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (args, ctx);
+        set_os_errno(vm, 38);
+        return Ok(Value::UNDEF);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(&self_v) = args.first() else {
+            return Ok(Value::UNDEF);
+        };
+        let Some(io_id) = resolve_io_id_ext(vm, self_v) else {
+            return Ok(Value::UNDEF);
+        };
+        let cls = vm
+            .heap
+            .blessed(io_id)
+            .map(|s| vm.interner.resolve(s).to_owned())
+            .unwrap_or_else(|| "IO::Socket::INET".to_owned());
+        let accepted = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => match &io.inner {
+                IoInner::TcpListener(l) => l.accept(),
+                _ => return Ok(Value::UNDEF),
+            },
+            _ => return Ok(Value::UNDEF),
+        };
+        match accepted {
+            Ok((stream, sa)) => {
+                let conn_val = wrap_blessed_io(vm, &cls, IoObj::from_tcp_stream(stream));
+                if ctx == Context::List {
+                    let packed = match sa {
+                        std::net::SocketAddr::V4(v4) => {
+                            pack_sockaddr_in_bytes(v4.port(), v4.ip().octets())
+                        }
+                        std::net::SocketAddr::V6(_) => {
+                            pack_sockaddr_in_bytes(sa.port(), [127, 0, 0, 1])
+                        }
+                    };
+                    let pv = vm.heap.alloc_str(raw_bytes_to_perl_str(&packed));
+                    vm.list_buf.clear();
+                    vm.heap.retain(conn_val);
+                    vm.list_buf.push(conn_val);
+                    vm.list_buf.push(pv);
+                    vm.list_written = true;
+                }
+                Ok(conn_val)
+            }
+            Err(e) => {
+                set_os_errno(vm, e.raw_os_error().unwrap_or(22));
+                Ok(Value::UNDEF)
+            }
+        }
+    }
+}
+
+fn io_inet_addr(vm: &Vm, self_v: Value, peer: bool) -> Option<(u16, String)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (vm, self_v, peer);
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let io_id = resolve_io_id_ext(vm, self_v)?;
+        let HeapObj::Io(io) = vm.heap.get(io_id)? else {
+            return None;
+        };
+        let sa = match &io.inner {
+            IoInner::TcpListener(l) if !peer => l.local_addr().ok()?,
+            IoInner::TcpStream(s) => {
+                if peer {
+                    s.peer_addr().ok()?
+                } else {
+                    s.local_addr().ok()?
+                }
+            }
+            _ => return None,
+        };
+        Some((sa.port(), sa.ip().to_string()))
+    }
+}
+
+fn io_inet_sockport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some((port, _)) = args.first().and_then(|&v| io_inet_addr(vm, v, false)) else {
+        return Ok(Value::UNDEF);
+    };
+    Ok(Value::from_i48_unchecked(port as i64))
+}
+
+fn io_inet_sockhost(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some((_, host)) = args.first().and_then(|&v| io_inet_addr(vm, v, false)) else {
+        return Ok(Value::UNDEF);
+    };
+    Ok(vm.heap.alloc_str(host))
+}
+
+fn io_inet_peerport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some((port, _)) = args.first().and_then(|&v| io_inet_addr(vm, v, true)) else {
+        return Ok(Value::UNDEF);
+    };
+    Ok(Value::from_i48_unchecked(port as i64))
+}
+
+fn io_inet_peerhost(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some((_, host)) = args.first().and_then(|&v| io_inet_addr(vm, v, true)) else {
+        return Ok(Value::UNDEF);
+    };
+    Ok(vm.heap.alloc_str(host))
+}
+
+fn io_inet_connected(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let ok = args
+        .first()
+        .and_then(|&v| io_inet_addr(vm, v, true))
+        .is_some();
+    Ok(if ok { Value::ONE } else { Value::UNDEF })
+}
+
+fn io_unix_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {
+        let _ = args;
+        set_os_errno(vm, 38);
+        return Ok(Value::UNDEF);
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        let mut local: Option<String> = None;
+        let mut peer: Option<String> = None;
+        let mut listen: Option<i64> = None;
+        let rest = if args.len() > 1 { &args[1..] } else { &[] };
+        if rest.len() == 1 {
+            peer = Some(rest[0].to_perl_string(&vm.heap, &vm.interner).into_owned());
+        } else {
+            let mut i = 0;
+            while i + 1 < rest.len() {
+                let k = rest[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let v = rest[i + 1];
+                match k.as_str() {
+                    "Local" => local = Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned()),
+                    "Peer" => peer = Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned()),
+                    "Listen" => {
+                        if v.is_defined(&vm.heap) {
+                            listen = Some(v.to_i64(&vm.heap));
+                        }
+                    }
+                    _ => {}
+                }
+                i += 2;
+            }
+        }
+        let cls = args
+            .first()
+            .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+            .unwrap_or_else(|| "IO::Socket::UNIX".to_owned());
+        if listen.is_some() || (peer.is_none() && local.is_some()) {
+            let path = local.unwrap_or_default();
+            match UnixListener::bind(&path) {
+                Ok(listener) => {
+                    let mut io = IoObj::from_unix_listener(listener);
+                    io.name = path;
+                    Ok(wrap_blessed_io(vm, &cls, io))
+                }
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(2));
+                    Ok(Value::UNDEF)
+                }
+            }
+        } else {
+            let path = peer.unwrap_or_default();
+            match UnixStream::connect(&path) {
+                Ok(stream) => {
+                    let mut io = IoObj::from_unix_stream(stream);
+                    io.name = path;
+                    Ok(wrap_blessed_io(vm, &cls, io))
+                }
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(111));
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+    }
+}
+
+fn io_unix_accept(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {
+        let _ = (args, ctx);
+        set_os_errno(vm, 38);
+        return Ok(Value::UNDEF);
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        let Some(&self_v) = args.first() else {
+            return Ok(Value::UNDEF);
+        };
+        let Some(io_id) = resolve_io_id_ext(vm, self_v) else {
+            return Ok(Value::UNDEF);
+        };
+        let cls = vm
+            .heap
+            .blessed(io_id)
+            .map(|s| vm.interner.resolve(s).to_owned())
+            .unwrap_or_else(|| "IO::Socket::UNIX".to_owned());
+        let accepted = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => match &io.inner {
+                IoInner::UnixListener(l) => l.accept(),
+                _ => return Ok(Value::UNDEF),
+            },
+            _ => return Ok(Value::UNDEF),
+        };
+        match accepted {
+            Ok((stream, ua)) => {
+                let conn_val = wrap_blessed_io(vm, &cls, IoObj::from_unix_stream(stream));
+                if ctx == Context::List {
+                    let path = ua
+                        .as_pathname()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let pv = vm
+                        .heap
+                        .alloc_str(raw_bytes_to_perl_str(&pack_sockaddr_un_bytes(&path)));
+                    vm.list_buf.clear();
+                    vm.heap.retain(conn_val);
+                    vm.list_buf.push(conn_val);
+                    vm.list_buf.push(pv);
+                    vm.list_written = true;
+                }
+                Ok(conn_val)
+            }
+            Err(e) => {
+                set_os_errno(vm, e.raw_os_error().unwrap_or(22));
+                Ok(Value::UNDEF)
+            }
+        }
+    }
+}
+
+fn io_unix_hostpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {
+        let _ = (vm, args);
+        return Ok(Value::UNDEF);
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) else {
+            return Ok(Value::UNDEF);
+        };
+        let path_opt = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => match &io.inner {
+                IoInner::UnixListener(l) => l
+                    .local_addr()
+                    .ok()
+                    .and_then(|a| a.as_pathname().map(|p| p.to_string_lossy().into_owned()))
+                    .or_else(|| Some(io.name.clone())),
+                IoInner::UnixStream(s) => s
+                    .local_addr()
+                    .ok()
+                    .and_then(|a| a.as_pathname().map(|p| p.to_string_lossy().into_owned())),
+                _ => None,
+            },
+            _ => None,
+        };
+        match path_opt {
+            Some(p) => Ok(vm.heap.alloc_str(p)),
+            None => Ok(Value::UNDEF),
+        }
+    }
+}
+
+fn io_unix_peerpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {
+        let _ = (vm, args);
+        return Ok(Value::UNDEF);
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) else {
+            return Ok(Value::UNDEF);
+        };
+        let path_opt = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => match &io.inner {
+                IoInner::UnixStream(s) => s
+                    .peer_addr()
+                    .ok()
+                    .and_then(|a| a.as_pathname().map(|p| p.to_string_lossy().into_owned()))
+                    .or_else(|| Some(io.name.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        match path_opt {
+            Some(p) => Ok(vm.heap.alloc_str(p)),
+            None => Ok(Value::UNDEF),
+        }
+    }
+}
+
+fn io_sock_autoflush(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) else {
+        return Ok(Value::UNDEF);
+    };
+    let new_val = args
+        .get(1)
+        .map(|nv| nv.is_truthy(&vm.heap))
+        .unwrap_or(true);
+    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+        let prev = io.autoflush;
+        io.autoflush = new_val;
+        Ok(Value::from_bool(prev))
+    } else {
+        Ok(Value::UNDEF)
+    }
+}
+
+fn io_sock_close(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) else {
+        return Ok(Value::ZERO);
+    };
+    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+        let _ = io.close_io();
+        Ok(Value::ONE)
+    } else {
+        Ok(Value::ZERO)
+    }
+}
+
+fn io_sock_shutdown(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = args;
+        set_os_errno(vm, 38);
+        return Ok(Value::UNDEF);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) else {
+            return Ok(Value::UNDEF);
+        };
+        let how_i = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(2);
+        let how = match how_i {
+            0 => Shutdown::Read,
+            1 => Shutdown::Write,
+            _ => Shutdown::Both,
+        };
+        let res = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => match &io.inner {
+                IoInner::TcpStream(s) => s.shutdown(how).map_err(|e| e.raw_os_error().unwrap_or(22)),
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                IoInner::UnixStream(s) => s.shutdown(how).map_err(|e| e.raw_os_error().unwrap_or(22)),
+                _ => Err(22),
+            },
+            _ => Err(9),
+        };
+        match res {
+            Ok(()) => Ok(Value::ONE),
+            Err(e) => {
+                set_os_errno(vm, e);
+                Ok(Value::UNDEF)
+            }
+        }
+    }
+}
+
+fn io_sock_fileno(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) else {
+        return Ok(Value::UNDEF);
+    };
+    let fd_opt = match vm.heap.get(io_id) {
+        Some(HeapObj::Io(io)) => io.fileno(),
+        _ => None,
+    };
+    match fd_opt {
+        Some(fd) => Ok(Value::from_i48_unchecked(fd as i64)),
+        None => Ok(Value::UNDEF),
+    }
+}
+
+fn io_sock_blocking(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (vm, args);
+        return Ok(Value::ONE);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) else {
+            return Ok(Value::UNDEF);
+        };
+        let nonblock = args
+            .get(1)
+            .map(|v| !v.is_truthy(&vm.heap))
+            .unwrap_or(false);
+        let fd_opt = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => io.fileno(),
+            _ => None,
+        };
+        if let Some(fd) = fd_opt {
+            let _ = crate::platform::os_set_nonblock(fd, nonblock);
+        }
+        Ok(Value::ONE)
+    }
 }

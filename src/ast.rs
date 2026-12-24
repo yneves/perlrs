@@ -138,6 +138,7 @@ pub struct SubstLit {
     pub replace: String,
     pub replace_interp: Option<Vec<InterpPart>>,
     pub replace_eval: Option<Expr>, // for /e
+    pub eval_depth: u8,             // 0 = none, 1 = /e, 2 = /ee, etc.
     pub flags: String,
 }
 
@@ -163,6 +164,7 @@ pub struct Stmt {
 #[derive(Clone, Debug)]
 pub enum StmtKind {
     Empty,
+    SetFile(String),
     Expr(Expr),
     Block(Vec<Stmt>),
     BlockContinue {
@@ -254,6 +256,7 @@ pub struct Expr {
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Undef,
+    UndefTarget(Box<Expr>),
     Int(i64),
     Float(f64),
     Str(String),
@@ -302,6 +305,7 @@ pub enum ExprKind {
         target: Box<Expr>,
         indices: Box<Expr>,
         is_hash: bool,
+        is_kv: bool,
     },
     Deref {
         sigil: VarSigil,
@@ -353,6 +357,7 @@ pub enum ExprKind {
         list: Vec<Expr>,
     },
     Return(Option<Box<Expr>>),
+    GotoSub(Box<Expr>), // goto &sub / goto &$ref / goto &{expr}
     Last(Option<String>),
     Next(Option<String>),
     Redo(Option<String>),

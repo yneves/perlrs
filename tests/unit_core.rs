@@ -254,6 +254,25 @@ fn jit_bounds_and_i16_min_add_imm() {
         let mut heap = Heap::new();
         assert!(jit.run(&mut regs, &[], &mut heap));
         assert_eq!(regs[0].as_inline_int(), Some(3 * (i16::MIN as i64)));
+
+        // Short regs slice must safely return false instead of reading out of bounds.
+        let mut short_regs = [Value::from_i48_unchecked(0)];
+        assert!(!jit.run(&mut short_regs, &[], &mut heap));
+    }
+
+    // Short consts slice must safely return false instead of reading out of bounds.
+    let ops_const = vec![
+        Op::LoadConst { dst: 0, idx: 2 },
+        Op::ForIntStep { idx: 1, limit: 2, step: 1, inclusive: true, loop_target: 0 },
+    ];
+    if let Some(jit) = try_compile_for_loop(&ops_const, 0, 1) {
+        let mut regs = [
+            Value::from_i48_unchecked(0),
+            Value::from_i48_unchecked(1),
+            Value::from_i48_unchecked(2),
+        ];
+        let mut heap = Heap::new();
+        assert!(!jit.run(&mut regs, &[Value::ONE], &mut heap));
     }
 }
 

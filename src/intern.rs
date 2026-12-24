@@ -54,6 +54,57 @@ impl SymId {
     pub const LAST_PAREN: SymId = SymId(47); // +
     pub const EXEC_NAME: SymId = SymId(48); // ^X
     pub const ARGV_GLOB: SymId = SymId(49); // ARGVOUT
+    pub const MRO: SymId = SymId(50);
+    pub const BYTES: SymId = SymId(51);
+    pub const WARNINGS: SymId = SymId(52);
+    pub const STRICT: SymId = SymId(53);
+    pub const UTF8: SymId = SymId(54);
+    pub const NEXT: SymId = SymId(55);
+    pub const MAYBE_NEXT: SymId = SymId(56);
+    pub const NEXT_METHOD: SymId = SymId(57);
+    pub const DOES: SymId = SymId(58);
+    pub const OVERLOAD: SymId = SymId(59);
+    pub const PROTOTYPE: SymId = SymId(60);
+    pub const MINUS: SymId = SymId(61); // -
+    pub const WARNING_FLAG: SymId = SymId(62); // ^W
+    pub const TIE_SCALAR: SymId = SymId(63);
+    pub const TIE_ARRAY: SymId = SymId(64);
+    pub const TIE_HASH: SymId = SymId(65);
+    pub const TIE_HANDLE: SymId = SymId(66);
+    pub const FETCH: SymId = SymId(67);
+    pub const STORE: SymId = SymId(68);
+    pub const FETCHSIZE: SymId = SymId(69);
+    pub const STORESIZE: SymId = SymId(70);
+    pub const EXISTS_METHOD: SymId = SymId(71);
+    pub const DELETE_METHOD: SymId = SymId(72);
+    pub const CLEAR_METHOD: SymId = SymId(73);
+    pub const FIRSTKEY: SymId = SymId(74);
+    pub const NEXTKEY: SymId = SymId(75);
+    pub const PUSH_METHOD: SymId = SymId(76);
+    pub const POP_METHOD: SymId = SymId(77);
+    pub const SHIFT_METHOD: SymId = SymId(78);
+    pub const UNSHIFT_METHOD: SymId = SymId(79);
+    pub const SPLICE_METHOD: SymId = SymId(80);
+    pub const PRINT_METHOD: SymId = SymId(81);
+    pub const PRINTF_METHOD: SymId = SymId(82);
+    pub const READLINE_METHOD: SymId = SymId(83);
+    pub const GETC_METHOD: SymId = SymId(84);
+    pub const CLOSE_METHOD: SymId = SymId(85);
+    pub const FALLBACK: SymId = SymId(86);
+    pub const NOMETHOD: SymId = SymId(87);
+    pub const CONSTANT: SymId = SymId(88);
+    pub const BASE: SymId = SymId(89);
+    pub const PARENT: SymId = SymId(90);
+    pub const FEATURE: SymId = SymId(91);
+    pub const SCALAR_UTIL: SymId = SymId(92);
+    pub const IO_SOCKET_INET: SymId = SymId(93);
+    pub const IO_SOCKET_UNIX: SymId = SymId(94);
+    pub const SOCKET: SymId = SymId(95);
+    pub const FCNTL: SymId = SymId(96);
+    pub const POSIX: SymId = SymId(97);
+
+    /// Alias for `LAST_PAREN` (`"+"`, used for `%+` / `$+`).
+    pub const PLUS: SymId = Self::LAST_PAREN;
 }
 
 pub struct Interner {
@@ -124,6 +175,54 @@ impl Interner {
             (SymId::LAST_PAREN, "+"),
             (SymId::EXEC_NAME, "^X"),
             (SymId::ARGV_GLOB, "ARGV_INTERNAL"),
+            (SymId::MRO, "mro"),
+            (SymId::BYTES, "bytes"),
+            (SymId::WARNINGS, "warnings"),
+            (SymId::STRICT, "strict"),
+            (SymId::UTF8, "utf8"),
+            (SymId::NEXT, "next"),
+            (SymId::MAYBE_NEXT, "maybe::next"),
+            (SymId::NEXT_METHOD, "method"),
+            (SymId::DOES, "DOES"),
+            (SymId::OVERLOAD, "overload"),
+            (SymId::PROTOTYPE, "prototype"),
+            (SymId::MINUS, "-"),
+            (SymId::WARNING_FLAG, "^W"),
+            (SymId::TIE_SCALAR, "TIESCALAR"),
+            (SymId::TIE_ARRAY, "TIEARRAY"),
+            (SymId::TIE_HASH, "TIEHASH"),
+            (SymId::TIE_HANDLE, "TIEHANDLE"),
+            (SymId::FETCH, "FETCH"),
+            (SymId::STORE, "STORE"),
+            (SymId::FETCHSIZE, "FETCHSIZE"),
+            (SymId::STORESIZE, "STORESIZE"),
+            (SymId::EXISTS_METHOD, "EXISTS"),
+            (SymId::DELETE_METHOD, "DELETE"),
+            (SymId::CLEAR_METHOD, "CLEAR"),
+            (SymId::FIRSTKEY, "FIRSTKEY"),
+            (SymId::NEXTKEY, "NEXTKEY"),
+            (SymId::PUSH_METHOD, "PUSH"),
+            (SymId::POP_METHOD, "POP"),
+            (SymId::SHIFT_METHOD, "SHIFT"),
+            (SymId::UNSHIFT_METHOD, "UNSHIFT"),
+            (SymId::SPLICE_METHOD, "SPLICE"),
+            (SymId::PRINT_METHOD, "PRINT"),
+            (SymId::PRINTF_METHOD, "PRINTF"),
+            (SymId::READLINE_METHOD, "READLINE"),
+            (SymId::GETC_METHOD, "GETC"),
+            (SymId::CLOSE_METHOD, "CLOSE"),
+            (SymId::FALLBACK, "fallback"),
+            (SymId::NOMETHOD, "nomethod"),
+            (SymId::CONSTANT, "constant"),
+            (SymId::BASE, "base"),
+            (SymId::PARENT, "parent"),
+            (SymId::FEATURE, "feature"),
+            (SymId::SCALAR_UTIL, "Scalar::Util"),
+            (SymId::IO_SOCKET_INET, "IO::Socket::INET"),
+            (SymId::IO_SOCKET_UNIX, "IO::Socket::UNIX"),
+            (SymId::SOCKET, "Socket"),
+            (SymId::FCNTL, "Fcntl"),
+            (SymId::POSIX, "POSIX"),
         ];
         for (expected, s) in builtins {
             let id = interner.intern(s);

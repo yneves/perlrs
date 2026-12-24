@@ -42,7 +42,7 @@
         <span class="sep">&gt;</span>
         <a href="#synopsis">Core Manual</a>
         <span class="sep">&gt;</span>
-        <span>perlrs(1) — v0.1.0 (commit 13d164c)</span>
+        <span>perlrs(1) — v0.2.0</span>
       </div>
       <div>perldoc-style live manual &middot; 100% client-side WebAssembly</div>
     </div>
@@ -191,7 +191,7 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
 
       <h2 class="pod-head" id="benchmarks">BENCHMARKS</h2>
       <p>
-        Measured against system classic C <code class="inline-code">perl v5.34.1</code> at commit <code class="inline-code">13d164c</code> (1 warmup + 5 interleaved A/B median trials, separate peak RSS measurement, identical stdout asserted on all 42 benchmarks in <code class="inline-code">benchmarks/bench.sh --assert-2x</code>).
+        Measured against system classic C <code class="inline-code">perl v5.34.1</code> on macOS ARM64 (1 warmup + 5 interleaved A/B median trials, separate peak RSS measurement, identical stdout asserted on all 50 benchmarks in <code class="inline-code">benchmarks/bench.sh --assert-2x</code>).
       </p>
       <table class="pod-table">
         <thead>
@@ -206,71 +206,57 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
         <tbody>
           <tr>
             <td>1. Numeric loop (sum 1..20M, ARM64 JIT)</td>
-            <td class="num">0.0129s</td>
-            <td class="num">0.4297s</td>
-            <td class="num"><strong>33.31&times;</strong></td>
-            <td class="num">3.23 MB vs 3.72 MB (1.15&times;)</td>
-          </tr>
-          <tr>
-            <td>2. Hash word frequency (1M inserts, 5k keys)</td>
-            <td class="num">0.0262s</td>
-            <td class="num">0.0732s</td>
-            <td class="num"><strong>2.80&times;</strong></td>
-            <td class="num">3.84 MB vs 4.48 MB (1.17&times;)</td>
-          </tr>
-          <tr>
-            <td>3. Regex <code class="inline-code">s///g</code> on ~15 MB text</td>
-            <td class="num">0.0489s</td>
-            <td class="num">0.2347s</td>
-            <td class="num"><strong>4.80&times;</strong></td>
-            <td class="num">30.80 MB vs 32.86 MB (1.07&times;)</td>
-          </tr>
-          <tr>
-            <td>4. OO <code class="inline-code">bless</code> + 2M method calls</td>
-            <td class="num">0.0477s</td>
-            <td class="num">0.1619s</td>
-            <td class="num"><strong>3.39&times;</strong></td>
-            <td class="num">3.23 MB vs 3.80 MB (1.17&times;)</td>
-          </tr>
-          <tr>
-            <td>5. Log one-liner (<code class="inline-code">-n -a</code>, 200k lines)</td>
-            <td class="num">0.0212s</td>
-            <td class="num">0.0518s</td>
-            <td class="num"><strong>2.44&times;</strong></td>
-            <td class="num">3.34 MB vs 3.91 MB (1.17&times;)</td>
+            <td class="num">0.0097s</td>
+            <td class="num">0.2993s</td>
+            <td class="num"><strong>30.85&times;</strong></td>
+            <td class="num">3.52 MB vs 3.69 MB (1.05&times;)</td>
           </tr>
           <tr>
             <td>6. Cyclic graph (400k cycles)</td>
-            <td class="num">0.0413s</td>
-            <td class="num">0.1345s</td>
-            <td class="num"><strong>3.26&times;</strong></td>
-            <td class="num">7.94 MB vs 195.75 MB (<strong>24.66&times;</strong>)</td>
+            <td class="num">0.0272s</td>
+            <td class="num">0.0891s</td>
+            <td class="num"><strong>3.28&times;</strong></td>
+            <td class="num">7.64 MB vs 195.75 MB (<strong>25.62&times;</strong>)</td>
           </tr>
           <tr>
             <td>10. 3-key 3-node ring (250k cycles)</td>
-            <td class="num">0.0330s</td>
-            <td class="num">0.1488s</td>
-            <td class="num"><strong>4.50&times;</strong></td>
-            <td class="num">8.02 MB vs 219.38 MB (<strong>27.37&times;</strong>)</td>
+            <td class="num">0.0257s</td>
+            <td class="num">0.1162s</td>
+            <td class="num"><strong>4.52&times;</strong></td>
+            <td class="num">7.67 MB vs 219.36 MB (<strong>28.59&times;</strong>)</td>
           </tr>
           <tr>
-            <td>39. Regex capture <code class="inline-code">-n</code> <code class="inline-code">/(\d+) ok/</code> (200k)</td>
-            <td class="num">0.0193s</td>
-            <td class="num">0.0582s</td>
-            <td class="num"><strong>3.02&times;</strong></td>
-            <td class="num">3.41 MB vs 4.50 MB (1.32&times;)</td>
+            <td>21. 33-node ring (5k cycles, tightest of 50)</td>
+            <td class="num">0.0116s</td>
+            <td class="num">0.0239s</td>
+            <td class="num"><strong>2.07&times;</strong></td>
+            <td class="num">7.61 MB vs 38.08 MB (<strong>5.00&times;</strong>)</td>
           </tr>
           <tr>
-            <td><em>400k parent/child tree (stress probe)</em></td>
-            <td class="num">0.0695s</td>
-            <td class="num">0.1923s</td>
-            <td class="num"><strong>2.77&times;</strong></td>
-            <td class="num">8.08 MB vs 334.77 MB (<strong>41.44&times;</strong>)</td>
+            <td>26. CSV one-liner (<code class="inline-code">-n -a -F,</code>, 200k lines)</td>
+            <td class="num">0.0124s</td>
+            <td class="num">0.0289s</td>
+            <td class="num"><strong>2.33&times;</strong></td>
+            <td class="num">3.77 MB vs 3.95 MB (1.05&times;)</td>
+          </tr>
+          <tr>
+            <td>44. Log <code class="inline-code">split / /</code> (<code class="inline-code">-n</code>, 200k lines)</td>
+            <td class="num">0.0137s</td>
+            <td class="num">0.0329s</td>
+            <td class="num"><strong>2.40&times;</strong></td>
+            <td class="num">3.77 MB vs 3.91 MB (1.04&times;)</td>
+          </tr>
+          <tr>
+            <td>50. Capture <code class="inline-code">s/([a-z]+)(\d+)/$2:$1/g</code></td>
+            <td class="num">0.0029s</td>
+            <td class="num">0.0066s</td>
+            <td class="num"><strong>2.30&times;</strong></td>
+            <td class="num">3.88 MB vs 6.88 MB (<strong>1.77&times;</strong>)</td>
           </tr>
         </tbody>
       </table>
       <p>
-        With <code class="inline-code">PERLRS_NO_JIT=1</code> (pure bytecode interpreter, same engine as WASM), all 42/42 benchmarks still pass <code class="inline-code">&ge; 2&times;</code> faster (<strong>2.13&times;–5.02&times;</strong>) and strictly lighter RSS (<strong>1.07&times;–27.32&times;</strong>).
+        With <code class="inline-code">PERLRS_NO_JIT=1</code> (pure bytecode interpreter, same engine as WASM), all 50/50 benchmarks still pass <code class="inline-code">&ge; 2&times;</code> faster (<strong>2.05&times;+</strong>) and strictly lighter RSS. All 25/25 hairy stress workloads in <code class="inline-code">scripts/stress-compare.sh</code> pass on both JIT (<strong>1.42&times; geomean</strong>) and <code class="inline-code">--no-jit</code> (<strong>1.43&times; geomean</strong>).
       </p>
 
       <h2 class="pod-head" id="cycle-gc">ZERO-LEAK CYCLE GC</h2>
@@ -292,7 +278,7 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
 
       <h2 class="pod-head" id="parity">PARITY &amp; CAVEATS</h2>
       <div class="pod-note">
-        <strong>Honest Status (v0.1.0, commit 13d164c):</strong> <em>perlrs</em> is a fast, clean-room Classic Perl 5 runtime &mdash; it is <strong>not yet</strong> a full drop-in replacement for every CPAN module or edge case in C Perl.
+        <strong>Honest Status (v0.2.0):</strong> <em>perlrs</em> is a fast, clean-room Classic Perl 5 runtime &mdash; it is <strong>not yet</strong> a full drop-in replacement for every CPAN module or edge case in C Perl.
       </div>
       <table class="pod-table">
         <thead>
@@ -304,24 +290,29 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
         </thead>
         <tbody>
           <tr>
-            <td>Rust unit, leak &amp; differential tests</td>
-            <td><span class="badge-pass">60/60 PASS</span></td>
-            <td>44 differential vs <code class="inline-code">perl v5.34.1</code>, 7 cycle/leak tests, 9 core unit tests.</td>
+            <td>Rust unit, leak, security &amp; differential tests</td>
+            <td><span class="badge-pass">77/77 PASS</span></td>
+            <td>48 differential vs <code class="inline-code">perl v5.34.1</code>, 7 cycle/leak, 11 security (incl. fuzzer), 9 unit, 2 lib.</td>
+          </tr>
+          <tr>
+            <td>Hairy stress suite (<code class="inline-code">stress-compare.sh</code>)</td>
+            <td><span class="badge-pass">25/25 PASS</span></td>
+            <td>24 brutal <code class="inline-code">.pl</code> scripts (incl. C3 MRO, <code class="inline-code">tie</code>, <code class="inline-code">overload</code>, <code class="inline-code">fork</code>, sockets) + 14 CLI flag checks.</td>
           </tr>
           <tr>
             <td>Official <code class="inline-code">t/base</code> (Perl v5.34.1)</td>
-            <td><span class="badge-wip">8/9 PASS</span></td>
-            <td><code class="inline-code">base/rs.t</code> 41/41 ok (4 VMS skips); <code class="inline-code">base/lex.t</code> stops at line 504 (<code class="inline-code">...</code>).</td>
+            <td><span class="badge-pass">9/9 PASS</span></td>
+            <td>493 ok, 0 fail, 4 skip (<code class="inline-code">base/lex.t</code> 120/120, <code class="inline-code">base/translate.t</code> 257/257).</td>
           </tr>
           <tr>
-            <td>Official <code class="inline-code">t/cmd</code> (Perl v5.34.1)</td>
-            <td><span class="badge-wip">3/5 PASS</span></td>
-            <td><code class="inline-code">cmd/for.t</code> 12/16, <code class="inline-code">cmd/subval.t</code> 35/36.</td>
+            <td>Official <code class="inline-code">t/cmd</code> &amp; <code class="inline-code">t/opbasic</code> (Perl v5.34.1)</td>
+            <td><span class="badge-pass">10/10 PASS</span></td>
+            <td><code class="inline-code">t/cmd</code> 5/5 (87 ok), <code class="inline-code">t/opbasic</code> 5/5 (13,751 ok).</td>
           </tr>
           <tr>
             <td>Official <code class="inline-code">t/</code> full pure-Perl sweep</td>
-            <td><span class="badge-wip">52/517 PASS</span></td>
-            <td>457 failed, 8 timeout; <code class="inline-code">t/re/re_tests</code> 973/1440 (67.6%).</td>
+            <td><span class="badge-wip">62/517 PASS</span></td>
+            <td>453 failed, 2 timeout; <code class="inline-code">t/re/re_tests</code> 1037/1440 (72.0%).</td>
           </tr>
           <tr>
             <td>Browser WASM sandbox</td>

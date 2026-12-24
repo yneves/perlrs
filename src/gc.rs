@@ -1,7 +1,14 @@
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Write};
-use std::process::{ChildStdin, ChildStdout};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::rc::Rc;
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{TcpListener, TcpStream};
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+use std::os::unix::io::AsRawFd;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+use std::os::unix::net::{UnixListener, UnixStream};
 
 use rustc_hash::FxHashMap;
 
@@ -26,10 +33,46 @@ pub enum GcColor {
 pub struct ObjHeader {
     pub rc: u32,
     pub gen: u32,
+    blessed_raw: u32,
     pub color: GcColor,
     pub buffered: bool,
     pub destroying: bool,
-    pub blessed: Option<SymId>,
+}
+
+impl ObjHeader {
+    #[inline]
+    pub const fn new(rc: u32, gen: u32) -> Self {
+        Self {
+            rc,
+            gen,
+            blessed_raw: u32::MAX,
+            color: GcColor::Black,
+            buffered: false,
+            destroying: false,
+        }
+    }
+
+    #[inline]
+    pub const fn blessed(&self) -> Option<SymId> {
+        if self.blessed_raw == u32::MAX {
+            None
+        } else {
+            Some(SymId(self.blessed_raw))
+        }
+    }
+
+    #[inline]
+    pub fn set_blessed(&mut self, pkg: Option<SymId>) {
+        self.blessed_raw = match pkg {
+            Some(sym) => sym.0,
+            None => u32::MAX,
+        };
+    }
+
+    #[inline]
+    pub const fn is_blessed(&self) -> bool {
+        self.blessed_raw != u32::MAX
+    }
 }
 
 #[derive(Debug, Default)]
@@ -49,11 +92,26 @@ pub enum IoInner {
     Stderr,
     File(File),
     ReadBuf(BufReader<File>),
-    PipeWrite(ChildStdin),
-    PipeRead(ChildStdout),
+    PipeWrite(ChildStdin, Option<Child>),
+    PipeRead(ChildStdout, Option<Child>),
     InMemoryRead(Cursor<Vec<u8>>),
     InMemoryWrite(Vec<u8>, Option<GcId>), // optional target scalar cell to sync on write/close
     DirRead(Vec<String>, usize),
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    RawFd {
+        fd: i32,
+        readable: bool,
+        writable: bool,
+        owned: bool,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    TcpListener(TcpListener),
+    #[cfg(not(target_arch = "wasm32"))]
+    TcpStream(TcpStream),
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    UnixListener(UnixListener),
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    UnixStream(UnixStream),
     Closed,
 }
 
@@ -63,6 +121,7 @@ pub struct IoObj {
     pub eof: bool,
     pub autoflush: bool,
     pub binmode: bool,
+    pub utf8_layer: bool,
     pub name: String,
     pub mode: String,
     pub pushback: String,
@@ -70,6 +129,21 @@ pub struct IoObj {
     pub raw_pos: usize,
     pub raw_is_ascii: bool,
     pub is_eof_reached: bool,
+    read_chunk_cap: usize,
+}
+
+impl Drop for IoObj {
+    fn drop(&mut self) {
+        let _ = self.close_io();
+    }
+}
+
+#[inline]
+fn bytes_to_string_lossy(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 impl IoObj {
@@ -80,6 +154,7 @@ impl IoObj {
             eof: false,
             autoflush: false,
             binmode: false,
+            utf8_layer: false,
             name: "STDIN".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -87,6 +162,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            read_chunk_cap: 0,
         }
     }
 
@@ -97,6 +173,7 @@ impl IoObj {
             eof: false,
             autoflush: false,
             binmode: false,
+            utf8_layer: false,
             name: "STDOUT".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -104,6 +181,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            read_chunk_cap: 0,
         }
     }
 
@@ -114,6 +192,7 @@ impl IoObj {
             eof: false,
             autoflush: true,
             binmode: false,
+            utf8_layer: false,
             name: "STDERR".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -121,16 +200,20 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            read_chunk_cap: 0,
         }
     }
 
     pub fn from_file(file: File, name: String, mode: String) -> Self {
+        let utf8_layer = mode.contains(":utf8");
+        let binmode = mode.contains(":raw") || mode.contains(":bytes");
         Self {
             inner: IoInner::File(file),
             lineno: 0,
             eof: false,
             autoflush: false,
-            binmode: false,
+            binmode,
+            utf8_layer,
             name,
             mode,
             pushback: String::new(),
@@ -138,6 +221,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            read_chunk_cap: 0,
         }
     }
 
@@ -148,6 +232,7 @@ impl IoObj {
             eof: false,
             autoflush: false,
             binmode: false,
+            utf8_layer: false,
             name: "<scalar>".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -155,6 +240,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            read_chunk_cap: 0,
         }
     }
 
@@ -165,6 +251,7 @@ impl IoObj {
             eof: false,
             autoflush: true,
             binmode: false,
+            utf8_layer: false,
             name: "<scalar>".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -172,6 +259,351 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            read_chunk_cap: 0,
+        }
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    pub fn from_raw_fd(fd: i32, readable: bool, writable: bool) -> Self {
+        let mode = match (readable, writable) {
+            (true, true) => "+<",
+            (false, true) => ">",
+            _ => "<",
+        };
+        Self {
+            inner: IoInner::RawFd {
+                fd,
+                readable,
+                writable,
+                owned: fd > 2,
+            },
+            lineno: 0,
+            eof: false,
+            autoflush: writable,
+            binmode: false,
+            utf8_layer: false,
+            name: format!("fd({fd})"),
+            mode: mode.to_owned(),
+            pushback: String::new(),
+            raw_buf: Vec::new(),
+            raw_pos: 0,
+            raw_is_ascii: false,
+            is_eof_reached: false,
+            read_chunk_cap: 0,
+        }
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    pub fn from_raw_fd_borrowed(fd: i32, readable: bool, writable: bool) -> Self {
+        let mut obj = Self::from_raw_fd(fd, readable, writable);
+        if let IoInner::RawFd { ref mut owned, .. } = obj.inner {
+            *owned = false;
+        }
+        obj
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_tcp_listener(listener: TcpListener) -> Self {
+        Self {
+            inner: IoInner::TcpListener(listener),
+            lineno: 0,
+            eof: false,
+            autoflush: false,
+            binmode: true,
+            utf8_layer: false,
+            name: "<tcp_listener>".to_owned(),
+            mode: "<".to_owned(),
+            pushback: String::new(),
+            raw_buf: Vec::new(),
+            raw_pos: 0,
+            raw_is_ascii: false,
+            is_eof_reached: false,
+            read_chunk_cap: 0,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_tcp_stream(stream: TcpStream) -> Self {
+        Self {
+            inner: IoInner::TcpStream(stream),
+            lineno: 0,
+            eof: false,
+            autoflush: true,
+            binmode: true,
+            utf8_layer: false,
+            name: "<tcp_stream>".to_owned(),
+            mode: "+<".to_owned(),
+            pushback: String::new(),
+            raw_buf: Vec::new(),
+            raw_pos: 0,
+            raw_is_ascii: false,
+            is_eof_reached: false,
+            read_chunk_cap: 0,
+        }
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    pub fn from_unix_listener(listener: UnixListener) -> Self {
+        Self {
+            inner: IoInner::UnixListener(listener),
+            lineno: 0,
+            eof: false,
+            autoflush: false,
+            binmode: true,
+            utf8_layer: false,
+            name: "<unix_listener>".to_owned(),
+            mode: "<".to_owned(),
+            pushback: String::new(),
+            raw_buf: Vec::new(),
+            raw_pos: 0,
+            raw_is_ascii: false,
+            is_eof_reached: false,
+            read_chunk_cap: 0,
+        }
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    pub fn from_unix_stream(stream: UnixStream) -> Self {
+        Self {
+            inner: IoInner::UnixStream(stream),
+            lineno: 0,
+            eof: false,
+            autoflush: true,
+            binmode: true,
+            utf8_layer: false,
+            name: "<unix_stream>".to_owned(),
+            mode: "+<".to_owned(),
+            pushback: String::new(),
+            raw_buf: Vec::new(),
+            raw_pos: 0,
+            raw_is_ascii: false,
+            is_eof_reached: false,
+            read_chunk_cap: 0,
+        }
+    }
+
+    pub fn binmode_layer(&mut self, layer: &str) {
+        let trimmed = layer.trim();
+        if trimmed.is_empty() {
+            self.utf8_layer = false;
+            self.binmode = true;
+            return;
+        }
+        for part in trimmed.split(':') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if p.eq_ignore_ascii_case("utf8")
+                || p.eq_ignore_ascii_case("encoding(utf8)")
+                || p.eq_ignore_ascii_case("encoding(utf-8)")
+            {
+                self.utf8_layer = true;
+                self.binmode = false;
+            } else if p.eq_ignore_ascii_case("raw") || p.eq_ignore_ascii_case("bytes") {
+                self.utf8_layer = false;
+                self.binmode = true;
+            }
+        }
+    }
+
+    pub fn fileno(&self) -> Option<i32> {
+        match &self.inner {
+            IoInner::Stdin => Some(0),
+            IoInner::Stdout => Some(1),
+            IoInner::Stderr => Some(2),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::File(f) => Some(f.as_raw_fd()),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::ReadBuf(r) => Some(r.get_ref().as_raw_fd()),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::PipeRead(p, _) => Some(p.as_raw_fd()),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::PipeWrite(p, _) => Some(p.as_raw_fd()),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd { fd, .. } => Some(*fd),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::TcpListener(l) => Some(l.as_raw_fd()),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::TcpStream(s) => Some(s.as_raw_fd()),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixListener(l) => Some(l.as_raw_fd()),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixStream(s) => Some(s.as_raw_fd()),
+            _ => None,
+        }
+    }
+
+    pub fn flush_write(&mut self) -> std::io::Result<()> {
+        match &mut self.inner {
+            IoInner::Stdout => std::io::stdout().lock().flush(),
+            IoInner::Stderr => std::io::stderr().lock().flush(),
+            IoInner::File(f) => f.flush(),
+            IoInner::PipeWrite(p, _) => p.flush(),
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpStream(s) => s.flush(),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixStream(s) => s.flush(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Close the underlying handle cleanly (releasing owned FDs or reaping pipe children).
+    /// Returns `Some((cell_id, buf))` when closing an `InMemoryWrite` bound to a scalar cell.
+    pub fn close_io(&mut self) -> Option<(GcId, Vec<u8>)> {
+        let _ = self.flush_write();
+        self.raw_buf.clear();
+        self.raw_pos = 0;
+        self.raw_is_ascii = false;
+        self.eof = true;
+        self.is_eof_reached = true;
+        let old = std::mem::replace(&mut self.inner, IoInner::Closed);
+        match old {
+            IoInner::InMemoryWrite(buf, Some(cell_id)) => Some((cell_id, buf)),
+            IoInner::PipeRead(pipe, Some(mut child)) => {
+                drop(pipe);
+                let _ = child.wait();
+                None
+            }
+            IoInner::PipeWrite(pipe, Some(mut child)) => {
+                drop(pipe);
+                let _ = child.wait();
+                None
+            }
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd { fd, owned, .. } => {
+                if owned && fd > 2 {
+                    let _ = crate::platform::os_close_fd(fd);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Duplicate this handle (`>&` / `<&`).
+    pub fn dup_handle(&mut self, readable: bool, writable: bool) -> std::io::Result<Self> {
+        let _ = (readable, writable);
+        let _ = self.flush_write();
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let Some(fd) = self.fileno() {
+            let new_fd =
+                crate::platform::os_dup(fd).map_err(std::io::Error::from_raw_os_error)?;
+            let mut obj = Self::from_raw_fd(new_fd, readable, writable);
+            obj.utf8_layer = self.utf8_layer;
+            obj.binmode = self.binmode;
+            obj.autoflush = self.autoflush;
+            return Ok(obj);
+        }
+        match &self.inner {
+            IoInner::Stdin => Ok(Self::stdin()),
+            IoInner::Stdout => Ok(Self::stdout()),
+            IoInner::Stderr => Ok(Self::stderr()),
+            IoInner::File(f) => {
+                let cloned = f.try_clone()?;
+                let mut obj = Self::from_file(cloned, self.name.clone(), self.mode.clone());
+                obj.utf8_layer = self.utf8_layer;
+                obj.binmode = self.binmode;
+                obj.autoflush = self.autoflush;
+                Ok(obj)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpStream(s) => Ok(Self::from_tcp_stream(s.try_clone()?)),
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpListener(l) => Ok(Self::from_tcp_listener(l.try_clone()?)),
+            IoInner::InMemoryRead(c) => {
+                let mut obj = Self::from_in_memory_read(c.get_ref().clone());
+                obj.utf8_layer = self.utf8_layer;
+                obj.binmode = self.binmode;
+                Ok(obj)
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "cannot duplicate filehandle",
+            )),
+        }
+    }
+
+    /// Redirect `self`'s OS file descriptor onto `src`'s OS file descriptor via `dup2`.
+    pub fn dup2_from(&mut self, src: &mut Self) -> std::io::Result<()> {
+        let _ = src.flush_write();
+        let _ = self.flush_write();
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let (Some(src_fd), Some(dst_fd)) = (src.fileno(), self.fileno()) {
+            if src_fd != dst_fd {
+                crate::platform::os_dup2(src_fd, dst_fd)
+                    .map_err(std::io::Error::from_raw_os_error)?;
+            }
+            self.raw_buf.clear();
+            self.raw_pos = 0;
+            self.raw_is_ascii = false;
+            self.eof = false;
+            self.is_eof_reached = false;
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "dup2 not supported on this handle",
+        ))
+    }
+
+    #[inline]
+    pub fn buffered_len(&self) -> usize {
+        self.raw_buf.len().saturating_sub(self.raw_pos)
+    }
+
+    #[inline]
+    fn read_inner_retry(inner: &mut IoInner, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let res = match inner {
+                IoInner::Stdin => std::io::stdin().lock().read(buf),
+                IoInner::File(f) => f.read(buf),
+                IoInner::ReadBuf(r) => r.read(buf),
+                IoInner::PipeRead(p, _) => p.read(buf),
+                IoInner::InMemoryRead(c) => c.read(buf),
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                IoInner::RawFd {
+                    fd,
+                    readable: true,
+                    ..
+                } => crate::platform::os_read_fd(*fd, buf)
+                    .map_err(std::io::Error::from_raw_os_error),
+                #[cfg(not(target_arch = "wasm32"))]
+                IoInner::TcpStream(s) => s.read(buf),
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                IoInner::UnixStream(s) => s.read(buf),
+                _ => return Ok(0),
+            };
+            match res {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
+    #[inline]
+    fn read_inner_once(inner: &mut IoInner, buf: &mut [u8]) -> std::io::Result<usize> {
+        match inner {
+            IoInner::Stdin => std::io::stdin().lock().read(buf),
+            IoInner::File(f) => f.read(buf),
+            IoInner::ReadBuf(r) => r.read(buf),
+            IoInner::PipeRead(p, _) => p.read(buf),
+            IoInner::InMemoryRead(c) => c.read(buf),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd {
+                fd,
+                readable: true,
+                ..
+            } => crate::platform::os_read_fd(*fd, buf)
+                .map_err(std::io::Error::from_raw_os_error),
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpStream(s) => s.read(buf),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixStream(s) => s.read(buf),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "filehandle not open for reading",
+            )),
         }
     }
 
@@ -198,7 +630,7 @@ impl IoObj {
                 }
                 Ok(data.len())
             }
-            IoInner::PipeWrite(p) => {
+            IoInner::PipeWrite(p, _) => {
                 p.write_all(data)?;
                 if self.autoflush {
                     p.flush()?;
@@ -209,6 +641,49 @@ impl IoObj {
                 buf.extend_from_slice(data);
                 Ok(data.len())
             }
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd {
+                fd,
+                writable: true,
+                ..
+            } => {
+                let mut off = 0usize;
+                while off < data.len() {
+                    match crate::platform::os_write_fd(*fd, &data[off..]) {
+                        Ok(0) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WriteZero,
+                                "failed to write whole buffer",
+                            ));
+                        }
+                        Ok(n) => off += n,
+                        Err(e) => {
+                            let err = std::io::Error::from_raw_os_error(e);
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(data.len())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpStream(s) => {
+                s.write_all(data)?;
+                if self.autoflush {
+                    s.flush()?;
+                }
+                Ok(data.len())
+            }
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixStream(s) => {
+                s.write_all(data)?;
+                if self.autoflush {
+                    s.flush()?;
+                }
+                Ok(data.len())
+            }
             _ => Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "filehandle not open for writing",
@@ -216,21 +691,231 @@ impl IoObj {
         }
     }
 
-    pub fn read_some(&mut self, max: usize) -> std::io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; max];
-        let n = match &mut self.inner {
-            IoInner::Stdin => std::io::stdin().lock().read(&mut buf)?,
-            IoInner::File(f) => f.read(&mut buf)?,
-            IoInner::ReadBuf(r) => r.read(&mut buf)?,
-            IoInner::PipeRead(p) => p.read(&mut buf)?,
-            IoInner::InMemoryRead(c) => c.read(&mut buf)?,
-            _ => 0,
-        };
+    pub fn sysread(&mut self, len: usize) -> std::io::Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if self.raw_pos < self.raw_buf.len() {
+            let avail = &self.raw_buf[self.raw_pos..];
+            let take = avail.len().min(len);
+            let out = avail[..take].to_vec();
+            self.raw_pos += take;
+            if self.raw_pos == self.raw_buf.len() {
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+            }
+            return Ok(out);
+        }
+        let mut buf = vec![0u8; len];
+        let n = Self::read_inner_once(&mut self.inner, &mut buf)?;
         buf.truncate(n);
         if n == 0 {
             self.eof = true;
+            self.is_eof_reached = true;
         }
         Ok(buf)
+    }
+
+    pub fn syswrite(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        match &mut self.inner {
+            IoInner::Stdout => std::io::stdout().lock().write(data),
+            IoInner::Stderr => std::io::stderr().lock().write(data),
+            IoInner::File(f) => f.write(data),
+            IoInner::PipeWrite(p, _) => p.write(data),
+            IoInner::InMemoryWrite(buf, _) => {
+                buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd {
+                fd,
+                writable: true,
+                ..
+            } => crate::platform::os_write_fd(*fd, data).map_err(std::io::Error::from_raw_os_error),
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpStream(s) => s.write(data),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixStream(s) => s.write(data),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "filehandle not open for writing",
+            )),
+        }
+    }
+
+    pub fn sysseek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
+        let sf = match whence {
+            0 => SeekFrom::Start(u64::try_from(pos).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative seek offset")
+            })?),
+            1 => SeekFrom::Current(pos),
+            2 => SeekFrom::End(pos),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid whence",
+                ))
+            }
+        };
+        self.raw_buf.clear();
+        self.raw_pos = 0;
+        self.raw_is_ascii = false;
+        match &mut self.inner {
+            IoInner::File(f) => f.seek(sf),
+            IoInner::InMemoryRead(c) => c.seek(sf),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd { fd, .. } => {
+                crate::platform::os_lseek_fd(*fd, pos, whence)
+                    .map_err(std::io::Error::from_raw_os_error)
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "handle is not seekable",
+            )),
+        }
+    }
+
+    /// Buffered Perl `seek`: repositions stream and clears PerlIO EOF state on success.
+    pub fn seek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
+        let off = self.sysseek(pos, whence)?;
+        self.eof = false;
+        self.is_eof_reached = false;
+        Ok(off)
+    }
+
+    pub fn tell_pos(&mut self) -> std::io::Result<u64> {
+        let raw = match &mut self.inner {
+            IoInner::File(f) => f.stream_position()?,
+            IoInner::InMemoryRead(c) => c.position(),
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd { fd, .. } => crate::platform::os_lseek_fd(
+                *fd,
+                0,
+                crate::platform::SEEK_CUR,
+            )
+            .map_err(std::io::Error::from_raw_os_error)?,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "handle is not seekable",
+                ))
+            }
+        };
+        Ok(raw.saturating_sub(self.buffered_len() as u64))
+    }
+
+    pub fn is_at_eof(&mut self) -> bool {
+        if matches!(self.inner, IoInner::Closed) {
+            return true;
+        }
+        if self.eof || self.is_eof_reached {
+            return true;
+        }
+        if self.raw_pos < self.raw_buf.len() {
+            return false;
+        }
+        match &self.inner {
+            IoInner::InMemoryRead(c) => {
+                if (c.position() as usize) >= c.get_ref().len() {
+                    self.eof = true;
+                    self.is_eof_reached = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            IoInner::DirRead(entries, idx) => *idx >= entries.len(),
+            IoInner::Stdout
+            | IoInner::Stderr
+            | IoInner::PipeWrite(_, _)
+            | IoInner::InMemoryWrite(_, _) => false,
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpListener(_) => false,
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixListener(_) => false,
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd { readable: false, .. } => false,
+            _ => match self.fill_raw_buf() {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+                Err(_) => true,
+            },
+        }
+    }
+
+    pub fn read_some(&mut self, max: usize) -> std::io::Result<Vec<u8>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        if self.raw_pos < self.raw_buf.len() {
+            let avail = &self.raw_buf[self.raw_pos..];
+            let take = avail.len().min(max);
+            let out = avail[..take].to_vec();
+            self.raw_pos += take;
+            if self.raw_pos == self.raw_buf.len() {
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+            }
+            return Ok(out);
+        }
+        let mut buf = vec![0u8; max];
+        let n = Self::read_inner_retry(&mut self.inner, &mut buf)?;
+        buf.truncate(n);
+        if n == 0 {
+            self.eof = true;
+            self.is_eof_reached = true;
+        }
+        Ok(buf)
+    }
+
+    #[inline]
+    fn is_raw_layer(&self) -> bool {
+        self.binmode && !self.utf8_layer
+    }
+
+    #[inline]
+    fn decode_bytes_vec(&self, bytes: Vec<u8>) -> String {
+        if self.is_raw_layer() {
+            if bytes.is_ascii() {
+                unsafe { String::from_utf8_unchecked(bytes) }
+            } else {
+                bytes.into_iter().map(|b| b as char).collect()
+            }
+        } else {
+            bytes_to_string_lossy(bytes)
+        }
+    }
+
+    #[inline]
+    fn decode_bytes_slice(&self, slice: &[u8]) -> String {
+        if self.is_raw_layer() {
+            if slice.is_ascii() {
+                unsafe { std::str::from_utf8_unchecked(slice) }.to_owned()
+            } else {
+                slice.iter().map(|&b| b as char).collect()
+            }
+        } else {
+            String::from_utf8_lossy(slice).into_owned()
+        }
+    }
+
+    #[inline]
+    fn push_decoded_slice(&self, dst: &mut String, slice: &[u8]) {
+        if self.raw_is_ascii {
+            unsafe { dst.as_mut_vec().extend_from_slice(slice) };
+        } else if self.is_raw_layer() {
+            dst.reserve(slice.len());
+            for &b in slice {
+                dst.push(b as char);
+            }
+        } else if let Ok(s) = std::str::from_utf8(slice) {
+            dst.push_str(s);
+        } else {
+            dst.push_str(&String::from_utf8_lossy(slice));
+        }
     }
 
     /// Read one record delimited by `irs` (`None` = slurp mode, `Some("")` = paragraph mode).
@@ -240,7 +925,9 @@ impl IoObj {
             let mut all = Vec::new();
             if self.raw_pos < self.raw_buf.len() {
                 all.extend_from_slice(&self.raw_buf[self.raw_pos..]);
-                self.raw_pos = self.raw_buf.len();
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
             }
             loop {
                 let chunk = self.read_some(65536)?;
@@ -251,11 +938,13 @@ impl IoObj {
             }
             if all.is_empty() {
                 self.eof = true;
+                self.is_eof_reached = true;
                 return Ok(None);
             }
             self.lineno += 1;
             self.eof = true;
-            return Ok(Some(String::from_utf8_lossy(&all).into_owned()));
+            self.is_eof_reached = true;
+            return Ok(Some(self.decode_bytes_vec(all)));
         }
 
         let sep = irs.unwrap();
@@ -268,11 +957,12 @@ impl IoObj {
                 let avail = &self.raw_buf[self.raw_pos..];
                 if let Some(pos) = memchr::memchr(b'\n', avail) {
                     let take = pos + 1;
-                    let s = String::from_utf8_lossy(&avail[..take]).into_owned();
+                    let s = self.decode_bytes_slice(&avail[..take]);
                     self.raw_pos += take;
                     if self.raw_pos == self.raw_buf.len() {
                         self.raw_buf.clear();
                         self.raw_pos = 0;
+                        self.raw_is_ascii = false;
                     }
                     self.lineno += 1;
                     return Ok(Some(s));
@@ -280,34 +970,99 @@ impl IoObj {
             }
         }
 
-        // Paragraph mode ($/ = "")
+        // Paragraph mode ($/ = ""): skip leading '\n', read until "\n\n", consume trailing '\n's.
         if sep_bytes.is_empty() {
-            // Skip leading blank lines
             loop {
-                let line = self.read_delimited(b"\n")?;
-                match line {
-                    None => {
-                        return if out.is_empty() {
-                            Ok(None)
-                        } else {
-                            Ok(Some(String::from_utf8_lossy(&out).into_owned()))
-                        };
-                    }
-                    Some(l) if l == b"\n" && out.is_empty() => continue,
-                    Some(l) if l == b"\n" => {
-                        out.extend_from_slice(&l);
-                        // consume trailing blank lines
-                        break;
-                    }
-                    Some(l) => out.extend_from_slice(&l),
+                while self.raw_pos < self.raw_buf.len() && self.raw_buf[self.raw_pos] == b'\n' {
+                    self.raw_pos += 1;
+                }
+                if self.raw_pos < self.raw_buf.len() {
+                    break;
+                }
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+                if self.is_eof_reached || self.fill_raw_buf()? == 0 {
+                    self.eof = true;
+                    return Ok(None);
                 }
             }
-            return Ok(Some(String::from_utf8_lossy(&out).into_owned()));
+
+            let mut prev_nl = false;
+            loop {
+                if self.raw_pos < self.raw_buf.len() {
+                    let avail = &self.raw_buf[self.raw_pos..];
+                    if prev_nl && avail[0] == b'\n' {
+                        out.push(b'\n');
+                        self.raw_pos += 1;
+                        if self.raw_pos == self.raw_buf.len() {
+                            self.raw_buf.clear();
+                            self.raw_pos = 0;
+                            self.raw_is_ascii = false;
+                        }
+                        break;
+                    }
+                    if let Some(pos) = memchr::memchr(b'\n', avail) {
+                        if pos + 1 < avail.len() {
+                            if avail[pos + 1] == b'\n' {
+                                out.extend_from_slice(&avail[..pos + 2]);
+                                self.raw_pos += pos + 2;
+                                if self.raw_pos == self.raw_buf.len() {
+                                    self.raw_buf.clear();
+                                    self.raw_pos = 0;
+                                    self.raw_is_ascii = false;
+                                }
+                                break;
+                            } else {
+                                out.extend_from_slice(&avail[..pos + 1]);
+                                self.raw_pos += pos + 1;
+                                prev_nl = false;
+                                continue;
+                            }
+                        } else {
+                            out.extend_from_slice(avail);
+                            self.raw_buf.clear();
+                            self.raw_pos = 0;
+                            self.raw_is_ascii = false;
+                            prev_nl = true;
+                        }
+                    } else {
+                        out.extend_from_slice(avail);
+                        self.raw_buf.clear();
+                        self.raw_pos = 0;
+                        self.raw_is_ascii = false;
+                        prev_nl = false;
+                    }
+                }
+                if self.is_eof_reached || self.fill_raw_buf()? == 0 {
+                    self.eof = true;
+                    self.lineno += 1;
+                    return Ok(Some(self.decode_bytes_vec(out)));
+                }
+            }
+
+            loop {
+                while self.raw_pos < self.raw_buf.len() && self.raw_buf[self.raw_pos] == b'\n' {
+                    self.raw_pos += 1;
+                }
+                if self.raw_pos < self.raw_buf.len() {
+                    break;
+                }
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+                if self.is_eof_reached || self.fill_raw_buf()? == 0 {
+                    break;
+                }
+            }
+
+            self.lineno += 1;
+            return Ok(Some(self.decode_bytes_vec(out)));
         }
 
         match self.read_delimited(sep_bytes)? {
             None => Ok(None),
-            Some(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Some(bytes) => Ok(Some(self.decode_bytes_vec(bytes))),
         }
     }
 
@@ -323,6 +1078,7 @@ impl IoObj {
                     if self.raw_pos == self.raw_buf.len() {
                         self.raw_buf.clear();
                         self.raw_pos = 0;
+                        self.raw_is_ascii = false;
                     }
                     self.lineno += 1;
                     return Ok(Some(result));
@@ -330,6 +1086,7 @@ impl IoObj {
                 result.extend_from_slice(avail);
                 self.raw_buf.clear();
                 self.raw_pos = 0;
+                self.raw_is_ascii = false;
             }
 
             if self.is_eof_reached {
@@ -342,22 +1099,16 @@ impl IoObj {
                 };
             }
 
-            // Read next 64 KB chunk into raw_buf (works for files, pipes, and stdin)
-            let chunk_size = 131072usize;
+            // Read next chunk into raw_buf (adaptive: 8 KB initial -> up to 64 KB on full reads)
+            let chunk_size = self.next_chunk_size();
             if self.raw_buf.len() < chunk_size {
                 self.raw_buf.resize(chunk_size, 0);
             }
-            let n = match &mut self.inner {
-                IoInner::Stdin => std::io::stdin().lock().read(&mut self.raw_buf)?,
-                IoInner::File(f) => f.read(&mut self.raw_buf)?,
-                IoInner::ReadBuf(r) => r.read(&mut self.raw_buf)?,
-                IoInner::PipeRead(p) => p.read(&mut self.raw_buf)?,
-                IoInner::InMemoryRead(c) => c.read(&mut self.raw_buf)?,
-                _ => 0,
-            };
+            let n = Self::read_inner_retry(&mut self.inner, &mut self.raw_buf)?;
             if n == 0 {
                 self.raw_buf.clear();
                 self.raw_pos = 0;
+                self.raw_is_ascii = false;
                 self.is_eof_reached = true;
                 self.eof = true;
                 return if result.is_empty() {
@@ -367,26 +1118,50 @@ impl IoObj {
                     Ok(Some(result))
                 };
             }
+            self.record_chunk_fill(n, chunk_size);
             self.raw_buf.truncate(n);
             self.raw_pos = 0;
+            self.raw_is_ascii = self.raw_buf.is_ascii();
         }
     }
 
-    /// Refill `raw_buf` with up to 128 KB when empty. Returns bytes read (`0` on EOF).
+    #[inline]
+    fn next_chunk_size(&self) -> usize {
+        match &self.inner {
+            IoInner::InMemoryRead(c) => c
+                .get_ref()
+                .len()
+                .saturating_sub(c.position() as usize)
+                .clamp(1, 65536),
+            _ => {
+                if self.read_chunk_cap == 0 {
+                    8192
+                } else {
+                    self.read_chunk_cap
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn record_chunk_fill(&mut self, n: usize, chunk_size: usize) {
+        if !matches!(self.inner, IoInner::InMemoryRead(_)) {
+            if n == chunk_size && chunk_size < 65536 {
+                self.read_chunk_cap = (chunk_size * 2).min(65536);
+            } else if self.read_chunk_cap == 0 {
+                self.read_chunk_cap = 8192;
+            }
+        }
+    }
+
+    /// Refill `raw_buf` adaptively when empty. Returns bytes read (`0` on EOF).
     #[inline]
     pub fn fill_raw_buf(&mut self) -> std::io::Result<usize> {
-        let chunk_size = 131072usize;
+        let chunk_size = self.next_chunk_size();
         if self.raw_buf.len() < chunk_size {
             self.raw_buf.resize(chunk_size, 0);
         }
-        let n = match &mut self.inner {
-            IoInner::Stdin => std::io::stdin().lock().read(&mut self.raw_buf)?,
-            IoInner::File(f) => f.read(&mut self.raw_buf)?,
-            IoInner::ReadBuf(r) => r.read(&mut self.raw_buf)?,
-            IoInner::PipeRead(p) => p.read(&mut self.raw_buf)?,
-            IoInner::InMemoryRead(c) => c.read(&mut self.raw_buf)?,
-            _ => 0,
-        };
+        let n = Self::read_inner_retry(&mut self.inner, &mut self.raw_buf)?;
         if n == 0 {
             self.raw_buf.clear();
             self.raw_pos = 0;
@@ -394,6 +1169,7 @@ impl IoObj {
             self.is_eof_reached = true;
             self.eof = true;
         } else {
+            self.record_chunk_fill(n, chunk_size);
             self.raw_buf.truncate(n);
             self.raw_pos = 0;
             self.raw_is_ascii = self.raw_buf.is_ascii();
@@ -411,13 +1187,7 @@ impl IoObj {
                 if let Some(pos) = memchr::memchr(b'\n', avail) {
                     let take = pos + 1;
                     let slice = &avail[..take];
-                    if self.raw_is_ascii {
-                        unsafe { dst.as_mut_vec().extend_from_slice(slice) };
-                    } else if let Ok(s) = std::str::from_utf8(slice) {
-                        dst.push_str(s);
-                    } else {
-                        dst.push_str(&String::from_utf8_lossy(slice));
-                    }
+                    self.push_decoded_slice(dst, slice);
                     self.raw_pos += take;
                     if self.raw_pos == self.raw_buf.len() {
                         self.raw_buf.clear();
@@ -427,13 +1197,7 @@ impl IoObj {
                     self.lineno += 1;
                     return Ok(true);
                 }
-                if self.raw_is_ascii {
-                    unsafe { dst.as_mut_vec().extend_from_slice(avail) };
-                } else if let Ok(s) = std::str::from_utf8(avail) {
-                    dst.push_str(s);
-                } else {
-                    dst.push_str(&String::from_utf8_lossy(avail));
-                }
+                self.push_decoded_slice(dst, avail);
                 self.raw_buf.clear();
                 self.raw_pos = 0;
                 self.raw_is_ascii = false;
@@ -472,6 +1236,7 @@ impl IoObj {
                 if self.raw_pos == self.raw_buf.len() {
                     self.raw_buf.clear();
                     self.raw_pos = 0;
+                    self.raw_is_ascii = false;
                 }
                 continue;
             }
@@ -483,6 +1248,7 @@ impl IoObj {
                 self.is_eof_reached = true;
                 break;
             }
+            self.raw_is_ascii = chunk.is_ascii();
             self.raw_buf = chunk;
             self.raw_pos = 0;
         }
@@ -491,7 +1257,7 @@ impl IoObj {
             return Ok(None);
         }
         self.lineno += 1;
-        Ok(Some(String::from_utf8_lossy(&out).into_owned()))
+        Ok(Some(self.decode_bytes_vec(out)))
     }
 }
 
@@ -701,7 +1467,13 @@ impl SmallKeyMap {
     }
 
     pub fn into_values(self) -> Vec<Value> {
-        self.slots.into_iter().filter(|e| !e.0.is_undef()).map(|e| e.1).collect()
+        let mut out = Vec::with_capacity(self.len);
+        for e in self.slots {
+            if !e.0.is_undef() {
+                out.push(e.1);
+            }
+        }
+        out
     }
 }
 
@@ -1006,7 +1778,13 @@ impl MedKeyMap {
     }
 
     pub fn into_values(self) -> Vec<Value> {
-        self.slots.into_iter().filter(|e| e.key[0] != 0).map(|e| e.val).collect()
+        let mut out = Vec::with_capacity(self.len);
+        for e in self.slots {
+            if e.key[0] != 0 {
+                out.push(e.val);
+            }
+        }
+        out
     }
 }
 
@@ -1111,17 +1889,52 @@ fn hash_bytes_fast(b: &[u8]) -> u64 {
     }
 }
 
+#[inline(always)]
+fn hash_bytes_fast32(b: &[u8]) -> u32 {
+    let h = hash_bytes_fast(b);
+    ((h ^ (h >> 32)) as u32) | 1
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct ArenaSlot {
-    hash: u64,
+    hash32: u32,
     off: u32,
-    len: u32,
     val: Value,
 }
 
+#[inline(always)]
+unsafe fn arena_entry_eq(arena_ptr: *const u8, off: u32, kb: &[u8]) -> bool {
+    let p = arena_ptr.add(off as usize);
+    let klen = kb.len();
+    let tag = *p as usize;
+    if klen < 255 {
+        tag == klen && bytes_eq_fast(p.add(1), kb.as_ptr(), klen)
+    } else {
+        if tag != 255 {
+            return false;
+        }
+        let len = std::ptr::read_unaligned(p.add(1) as *const u32) as usize;
+        len == klen && bytes_eq_fast(p.add(5), kb.as_ptr(), klen)
+    }
+}
+
+#[inline(always)]
+unsafe fn arena_entry_parts<'a>(arena: &'a [u8], off: u32) -> (&'a str, usize) {
+    let p = arena.as_ptr().add(off as usize);
+    let tag = *p as usize;
+    if tag < 255 {
+        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(p.add(1), tag));
+        (s, 1 + tag)
+    } else {
+        let len = std::ptr::read_unaligned(p.add(1) as *const u32) as usize;
+        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(p.add(5), len));
+        (s, 5 + len)
+    }
+}
+
 /// General arena-backed open-addressed hash table for arbitrary-length UTF-8 string keys
-/// (`hash == 0` = empty). Exact 24-byte slot, zero per-key heap `String` allocations.
+/// (`hash32 == 0` = empty). Compact 16-byte slot, zero per-key heap `String` allocations.
 pub struct ArenaStrMap {
     slots: Vec<ArenaSlot>,
     arena: Vec<u8>,
@@ -1136,7 +1949,7 @@ impl ArenaStrMap {
     pub fn with_capacity(cap: usize) -> Self {
         let p = cap.max(8).next_power_of_two();
         Self {
-            slots: vec![ArenaSlot { hash: 0, off: 0, len: 0, val: Value::UNDEF }; p],
+            slots: vec![ArenaSlot { hash32: 0, off: 0, val: Value::UNDEF }; p],
             arena: Vec::new(),
             mask: p - 1,
             shift: 64 - p.trailing_zeros(),
@@ -1156,31 +1969,38 @@ impl ArenaStrMap {
     }
 
     #[inline(always)]
-    fn idx(&self, h: u64) -> usize {
-        (h >> self.shift) as usize
+    fn idx(&self, h32: u32) -> usize {
+        ((h32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
     #[inline(always)]
-    fn slot_eq(&self, e: ArenaSlot, h: u64, kb: &[u8]) -> bool {
-        if e.hash != h || e.len as usize != kb.len() {
+    fn slot_eq(&self, e: ArenaSlot, h32: u32, kb: &[u8]) -> bool {
+        if e.hash32 != h32 {
             return false;
         }
-        let start = e.off as usize;
-        unsafe { bytes_eq_fast(self.arena.as_ptr().add(start), kb.as_ptr(), kb.len()) }
+        unsafe { arena_entry_eq(self.arena.as_ptr(), e.off, kb) }
     }
 
     #[inline]
-    fn alloc_key_bytes(&mut self, kb: &[u8]) -> (u32, u32) {
-        if self.arena.len().saturating_add(kb.len()) > u32::MAX as usize {
+    fn alloc_key_bytes(&mut self, kb: &[u8]) -> u32 {
+        let extra = if kb.len() < 255 { 1 } else { 5 };
+        let need = extra + kb.len();
+        if self.arena.len().saturating_add(need) > u32::MAX as usize {
             self.compact_arena();
         }
         assert!(
-            self.arena.len().saturating_add(kb.len()) <= u32::MAX as usize,
+            self.arena.len().saturating_add(need) <= u32::MAX as usize,
             "ArenaStrMap arena exceeded u32::MAX bytes"
         );
         let off = self.arena.len() as u32;
+        if kb.len() < 255 {
+            self.arena.push(kb.len() as u8);
+        } else {
+            self.arena.push(255u8);
+            self.arena.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+        }
         self.arena.extend_from_slice(kb);
-        (off, kb.len() as u32)
+        off
     }
 
     #[cold]
@@ -1188,11 +2008,19 @@ impl ArenaStrMap {
     fn compact_arena(&mut self) {
         let mut next = Vec::with_capacity(self.arena.len().saturating_sub(self.dead_bytes));
         for e in &mut self.slots {
-            if e.hash != 0 {
+            if e.hash32 != 0 {
                 let start = e.off as usize;
-                let end = start + e.len as usize;
+                let total_len = unsafe {
+                    let p = self.arena.as_ptr().add(start);
+                    let tag = *p as usize;
+                    if tag < 255 {
+                        1 + tag
+                    } else {
+                        5 + std::ptr::read_unaligned(p.add(1) as *const u32) as usize
+                    }
+                };
                 let new_off = next.len() as u32;
-                next.extend_from_slice(&self.arena[start..end]);
+                next.extend_from_slice(&self.arena[start..start + total_len]);
                 e.off = new_off;
             }
         }
@@ -1206,11 +2034,12 @@ impl ArenaStrMap {
         let new_cap = self.slots.len() * 2;
         let new_mask = new_cap - 1;
         let new_shift = 64 - new_cap.trailing_zeros();
-        let mut next = vec![ArenaSlot { hash: 0, off: 0, len: 0, val: Value::UNDEF }; new_cap];
+        let mut next = vec![ArenaSlot { hash32: 0, off: 0, val: Value::UNDEF }; new_cap];
         for &e in &self.slots {
-            if e.hash != 0 {
-                let mut i = (e.hash >> new_shift) as usize;
-                while next[i].hash != 0 {
+            if e.hash32 != 0 {
+                let mut i = ((e.hash32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> new_shift)
+                    as usize;
+                while next[i].hash32 != 0 {
                     i = (i + 1) & new_mask;
                 }
                 next[i] = e;
@@ -1227,14 +2056,14 @@ impl ArenaStrMap {
     #[inline]
     pub fn get(&self, k: &str) -> Option<&Value> {
         let kb = k.as_bytes();
-        let h = hash_bytes_fast(kb);
-        let mut i = self.idx(h);
+        let h32 = hash_bytes_fast32(kb);
+        let mut i = self.idx(h32);
         loop {
             let entry = unsafe { *self.slots.get_unchecked(i) };
-            if entry.hash == 0 {
+            if entry.hash32 == 0 {
                 return None;
             }
-            if self.slot_eq(entry, h, kb) {
+            if self.slot_eq(entry, h32, kb) {
                 return Some(unsafe { &self.slots.get_unchecked(i).val });
             }
             i = (i + 1) & self.mask;
@@ -1244,14 +2073,14 @@ impl ArenaStrMap {
     #[inline]
     pub fn get_mut(&mut self, k: &str) -> Option<&mut Value> {
         let kb = k.as_bytes();
-        let h = hash_bytes_fast(kb);
-        let mut i = self.idx(h);
+        let h32 = hash_bytes_fast32(kb);
+        let mut i = self.idx(h32);
         loop {
             let entry = unsafe { *self.slots.get_unchecked(i) };
-            if entry.hash == 0 {
+            if entry.hash32 == 0 {
                 return None;
             }
-            if self.slot_eq(entry, h, kb) {
+            if self.slot_eq(entry, h32, kb) {
                 return Some(unsafe { &mut self.slots.get_unchecked_mut(i).val });
             }
             i = (i + 1) & self.mask;
@@ -1260,21 +2089,21 @@ impl ArenaStrMap {
 
     #[cold]
     #[inline(never)]
-    fn insert_new(&mut self, i: usize, h: u64, kb: &[u8], v: Value) {
-        if (self.len + 1) * 10 >= (self.mask + 1) * 7 {
+    fn insert_new(&mut self, i: usize, h32: u32, kb: &[u8], v: Value) {
+        if (self.len + 1) * 4 >= (self.mask + 1) * 3 {
             self.grow();
-            let (off, len) = self.alloc_key_bytes(kb);
-            let mut j = self.idx(h);
-            while unsafe { self.slots.get_unchecked(j).hash != 0 } {
+            let off = self.alloc_key_bytes(kb);
+            let mut j = self.idx(h32);
+            while unsafe { self.slots.get_unchecked(j).hash32 != 0 } {
                 j = (j + 1) & self.mask;
             }
             unsafe {
-                *self.slots.get_unchecked_mut(j) = ArenaSlot { hash: h, off, len, val: v };
+                *self.slots.get_unchecked_mut(j) = ArenaSlot { hash32: h32, off, val: v };
             }
         } else {
-            let (off, len) = self.alloc_key_bytes(kb);
+            let off = self.alloc_key_bytes(kb);
             unsafe {
-                *self.slots.get_unchecked_mut(i) = ArenaSlot { hash: h, off, len, val: v };
+                *self.slots.get_unchecked_mut(i) = ArenaSlot { hash32: h32, off, val: v };
             }
         }
         self.len += 1;
@@ -1283,15 +2112,15 @@ impl ArenaStrMap {
     #[inline]
     pub fn insert(&mut self, k: &str, v: Value) -> Option<Value> {
         let kb = k.as_bytes();
-        let h = hash_bytes_fast(kb);
-        let mut i = self.idx(h);
+        let h32 = hash_bytes_fast32(kb);
+        let mut i = self.idx(h32);
         loop {
             let entry = unsafe { *self.slots.get_unchecked(i) };
-            if entry.hash == 0 {
-                self.insert_new(i, h, kb, v);
+            if entry.hash32 == 0 {
+                self.insert_new(i, h32, kb, v);
                 return None;
             }
-            if self.slot_eq(entry, h, kb) {
+            if self.slot_eq(entry, h32, kb) {
                 let slot = unsafe { self.slots.get_unchecked_mut(i) };
                 let old = slot.val;
                 slot.val = v;
@@ -1304,23 +2133,20 @@ impl ArenaStrMap {
     #[inline(always)]
     pub fn try_inc_int(&mut self, k: &str, delta: i64) -> Value {
         let kb = k.as_bytes();
-        let h = hash_bytes_fast(kb);
+        let h32 = hash_bytes_fast32(kb);
         let mask = self.mask;
-        let mut i = self.idx(h);
+        let mut i = self.idx(h32);
         let slots_ptr = self.slots.as_mut_ptr();
         let arena_ptr = self.arena.as_ptr();
         loop {
             let slot = unsafe { &mut *slots_ptr.add(i) };
-            let sh = slot.hash;
+            let sh = slot.hash32;
             if sh == 0 {
                 let nv = Value::from_i48_unchecked(delta);
-                self.insert_new(i, h, kb, nv);
+                self.insert_new(i, h32, kb, nv);
                 return Value::ZERO;
             }
-            if sh == h
-                && slot.len as usize == kb.len()
-                && unsafe { bytes_eq_fast(arena_ptr.add(slot.off as usize), kb.as_ptr(), kb.len()) }
-            {
+            if sh == h32 && unsafe { arena_entry_eq(arena_ptr, slot.off, kb) } {
                 let old = slot.val;
                 if let Some(ii) = old.as_inline_int() {
                     let next = ii + delta;
@@ -1343,25 +2169,25 @@ impl ArenaStrMap {
 
     pub fn remove(&mut self, k: &str) -> Option<Value> {
         let kb = k.as_bytes();
-        let h = hash_bytes_fast(kb);
-        let mut i = self.idx(h);
+        let h32 = hash_bytes_fast32(kb);
+        let mut i = self.idx(h32);
         loop {
             let entry = self.slots[i];
-            if entry.hash == 0 {
+            if entry.hash32 == 0 {
                 return None;
             }
-            if self.slot_eq(entry, h, kb) {
+            if self.slot_eq(entry, h32, kb) {
                 let old = entry.val;
-                let removed_len = entry.len as usize;
-                self.slots[i] = ArenaSlot { hash: 0, off: 0, len: 0, val: Value::UNDEF };
+                let removed_len = unsafe { arena_entry_parts(&self.arena, entry.off).1 };
+                self.slots[i] = ArenaSlot { hash32: 0, off: 0, val: Value::UNDEF };
                 self.len -= 1;
                 self.dead_bytes += removed_len;
                 let mut j = (i + 1) & self.mask;
-                while self.slots[j].hash != 0 {
+                while self.slots[j].hash32 != 0 {
                     let moved = self.slots[j];
-                    self.slots[j] = ArenaSlot { hash: 0, off: 0, len: 0, val: Value::UNDEF };
-                    let mut p = self.idx(moved.hash);
-                    while self.slots[p].hash != 0 {
+                    self.slots[j] = ArenaSlot { hash32: 0, off: 0, val: Value::UNDEF };
+                    let mut p = self.idx(moved.hash32);
+                    while self.slots[p].hash32 != 0 {
                         p = (p + 1) & self.mask;
                     }
                     self.slots[p] = moved;
@@ -1378,30 +2204,32 @@ impl ArenaStrMap {
 
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&str, Value)> + '_ {
-        self.slots.iter().filter(|e| e.hash != 0).map(|e| {
-            let start = e.off as usize;
-            let end = start + e.len as usize;
-            let s = unsafe { std::str::from_utf8_unchecked(&self.arena[start..end]) };
+        self.slots.iter().filter(|e| e.hash32 != 0).map(|e| {
+            let (s, _) = unsafe { arena_entry_parts(&self.arena, e.off) };
             (s, e.val)
         })
     }
 
     #[inline]
     pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
-        self.slots.iter().filter(|e| e.hash != 0).map(|e| {
-            let start = e.off as usize;
-            let end = start + e.len as usize;
-            unsafe { std::str::from_utf8_unchecked(&self.arena[start..end]) }
+        self.slots.iter().filter(|e| e.hash32 != 0).map(|e| {
+            unsafe { arena_entry_parts(&self.arena, e.off).0 }
         })
     }
 
     #[inline]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
-        self.slots.iter().filter(|e| e.hash != 0).map(|e| e.val)
+        self.slots.iter().filter(|e| e.hash32 != 0).map(|e| e.val)
     }
 
     pub fn into_values(self) -> Vec<Value> {
-        self.slots.into_iter().filter(|e| e.hash != 0).map(|e| e.val).collect()
+        let mut out = Vec::with_capacity(self.len);
+        for e in self.slots {
+            if e.hash32 != 0 {
+                out.push(e.val);
+            }
+        }
+        out
     }
 }
 
@@ -1993,7 +2821,42 @@ impl PerlHash {
         }
         match self {
             PerlHash::Map(m) => m.try_inc_int(k, delta),
-            _ => Value::UNDEF,
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                let mut map = ArenaStrMap::with_capacity(8);
+                for i in 0..n {
+                    if let Some((b, l)) = entries[i].0.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        map.insert(s, entries[i].1);
+                    }
+                }
+                let res = map.try_inc_int(k, delta);
+                *self = PerlHash::Map(map);
+                res
+            }
+            PerlHash::SmallKeys(sm) => {
+                let mut map = ArenaStrMap::with_capacity(sm.len() + 4);
+                let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                for (kv, v) in old_sm.iter() {
+                    if let Some((b, l)) = kv.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        map.insert(s, v);
+                    }
+                }
+                let res = map.try_inc_int(k, delta);
+                *self = PerlHash::Map(map);
+                res
+            }
+            PerlHash::MedKeys(mm) => {
+                let mut map = ArenaStrMap::with_capacity(mm.len() + 4);
+                let old_mm = std::mem::replace(mm, MedKeyMap::with_capacity(8));
+                for (mk, v) in old_mm.iter() {
+                    map.insert(med_key_as_str(&mk), v);
+                }
+                let res = map.try_inc_int(k, delta);
+                *self = PerlHash::Map(map);
+                res
+            }
         }
     }
 
@@ -2068,7 +2931,13 @@ impl PerlHash {
                 }
                 out
             }
-            PerlHash::Map(m) => m.keys().map(|k| k.to_owned()).collect(),
+            PerlHash::Map(m) => {
+                let mut out = Vec::with_capacity(m.len());
+                for k in m.keys() {
+                    out.push(k.to_owned());
+                }
+                out
+            }
         }
     }
 
@@ -2077,9 +2946,21 @@ impl PerlHash {
             PerlHash::Small { entries, len } => {
                 entries[..(*len as usize)].iter().map(|e| e.1).collect()
             }
-            PerlHash::SmallKeys(sm) => sm.values().collect(),
-            PerlHash::MedKeys(mm) => mm.values().collect(),
-            PerlHash::Map(m) => m.values().collect(),
+            PerlHash::SmallKeys(sm) => {
+                let mut out = Vec::with_capacity(sm.len());
+                out.extend(sm.values());
+                out
+            }
+            PerlHash::MedKeys(mm) => {
+                let mut out = Vec::with_capacity(mm.len());
+                out.extend(mm.values());
+                out
+            }
+            PerlHash::Map(m) => {
+                let mut out = Vec::with_capacity(m.len());
+                out.extend(m.values());
+                out
+            }
         }
     }
 
@@ -2116,7 +2997,13 @@ impl PerlHash {
                 }
                 out
             }
-            PerlHash::Map(m) => m.iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            PerlHash::Map(m) => {
+                let mut out = Vec::with_capacity(m.len());
+                for (k, v) in m.iter() {
+                    out.push((k.to_owned(), v));
+                }
+                out
+            }
         }
     }
 
@@ -2208,6 +3095,11 @@ pub enum HeapObj {
     Glob(GlobObj),
     Io(Box<IoObj>),
     Regex(Rc<CompiledRegex>),
+    LvalueElem {
+        container: GcId,
+        key: Value,
+        is_hash: bool,
+    },
 }
 
 impl HeapObj {
@@ -2221,6 +3113,7 @@ impl HeapObj {
                 | HeapObj::ScalarCell(_)
                 | HeapObj::Closure { .. }
                 | HeapObj::Glob(_)
+                | HeapObj::LvalueElem { .. }
         )
     }
 
@@ -2271,6 +3164,12 @@ impl HeapObj {
                     f(id);
                 }
             }
+            HeapObj::LvalueElem { container, key, .. } => {
+                f(*container);
+                if let Some(id) = key.as_heap() {
+                    f(id);
+                }
+            }
             HeapObj::Str(_)
             | HeapObj::DualVar { .. }
             | HeapObj::BigInt(_)
@@ -2289,6 +3188,7 @@ impl HeapObj {
             HeapObj::Glob(_) => "GLOB",
             HeapObj::Io(_) => "IO",
             HeapObj::Regex(_) => "Regexp",
+            HeapObj::LvalueElem { .. } => "SCALAR",
         }
     }
 }
@@ -2352,17 +3252,17 @@ impl Default for Heap {
 impl Heap {
     pub fn new() -> Self {
         Self {
-            slots: Vec::with_capacity(256),
+            slots: Vec::with_capacity(32),
             free_list: Vec::new(),
-            generations: Vec::with_capacity(256),
-            free_strings: Vec::with_capacity(64),
-            free_vecs: Vec::with_capacity(256),
+            generations: Vec::with_capacity(32),
+            free_strings: Vec::new(),
+            free_vecs: Vec::new(),
             free_gcid_vecs: Vec::new(),
             purple_roots: Vec::new(),
-            ring_refs: Vec::with_capacity(64),
-            ring_containers: Vec::with_capacity(64),
-            ring_leaves: Vec::with_capacity(128),
-            ring_tmp: Vec::with_capacity(16),
+            ring_refs: Vec::new(),
+            ring_containers: Vec::new(),
+            ring_leaves: Vec::new(),
+            ring_tmp: Vec::new(),
             gc_live_roots: Vec::new(),
             gc_deferred: Vec::new(),
             gc_stack: Vec::new(),
@@ -2375,6 +3275,20 @@ impl Heap {
             pending_destroys: Vec::new(),
             stats: GcStats::default(),
         }
+    }
+
+    #[inline]
+    pub fn alloc_io(&mut self, io: IoObj) -> GcId {
+        self.alloc(HeapObj::Io(Box::new(io)))
+    }
+
+    pub fn flush_all_io(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            if let HeapObj::Io(ref mut io) = slot.obj {
+                let _ = io.flush_write();
+            }
+        }
+        crate::platform::os_flush_stdio();
     }
 
     #[inline]
@@ -2401,14 +3315,7 @@ impl Heap {
             let gen = self.generations[idx as usize].wrapping_add(1);
             self.generations[idx as usize] = gen;
             self.slots[idx as usize] = Some(Slot {
-                header: ObjHeader {
-                    rc: 1,
-                    gen,
-                    color: GcColor::Black,
-                    buffered: false,
-                    destroying: false,
-                    blessed: None,
-                },
+                header: ObjHeader::new(1, gen),
                 obj,
             });
             GcId(idx)
@@ -2416,14 +3323,7 @@ impl Heap {
             let idx = self.slots.len() as u32;
             self.generations.push(1);
             self.slots.push(Some(Slot {
-                header: ObjHeader {
-                    rc: 1,
-                    gen: 1,
-                    color: GcColor::Black,
-                    buffered: false,
-                    destroying: false,
-                    blessed: None,
-                },
+                header: ObjHeader::new(1, 1),
                 obj,
             }));
             GcId(idx)
@@ -2625,27 +3525,13 @@ impl Heap {
             let hgen = self.generations[hidx as usize].wrapping_add(1);
             self.generations[hidx as usize] = hgen;
             self.slots[hidx as usize] = Some(Slot {
-                header: ObjHeader {
-                    rc: 1,
-                    gen: hgen,
-                    color: GcColor::Black,
-                    buffered: false,
-                    destroying: false,
-                    blessed: None,
-                },
+                header: ObjHeader::new(1, hgen),
                 obj: HeapObj::Hash(hash),
             });
             let rgen = self.generations[ridx as usize].wrapping_add(1);
             self.generations[ridx as usize] = rgen;
             self.slots[ridx as usize] = Some(Slot {
-                header: ObjHeader {
-                    rc: 1,
-                    gen: rgen,
-                    color: GcColor::Black,
-                    buffered: false,
-                    destroying: false,
-                    blessed: None,
-                },
+                header: ObjHeader::new(1, rgen),
                 obj: HeapObj::Ref(GcId(hidx)),
             });
             self.stats.total_allocs += 2;
@@ -2674,27 +3560,13 @@ impl Heap {
             let agen = self.generations[aidx as usize].wrapping_add(1);
             self.generations[aidx as usize] = agen;
             self.slots[aidx as usize] = Some(Slot {
-                header: ObjHeader {
-                    rc: 1,
-                    gen: agen,
-                    color: GcColor::Black,
-                    buffered: false,
-                    destroying: false,
-                    blessed: None,
-                },
+                header: ObjHeader::new(1, agen),
                 obj: HeapObj::Array(arr),
             });
             let rgen = self.generations[ridx as usize].wrapping_add(1);
             self.generations[ridx as usize] = rgen;
             self.slots[ridx as usize] = Some(Slot {
-                header: ObjHeader {
-                    rc: 1,
-                    gen: rgen,
-                    color: GcColor::Black,
-                    buffered: false,
-                    destroying: false,
-                    blessed: None,
-                },
+                header: ObjHeader::new(1, rgen),
                 obj: HeapObj::Ref(GcId(aidx)),
             });
             self.stats.total_allocs += 2;
@@ -2780,13 +3652,13 @@ impl Heap {
 
     #[inline]
     pub fn blessed(&self, id: GcId) -> Option<SymId> {
-        self.slot(id).and_then(|s| s.header.blessed)
+        self.slot(id).and_then(|s| s.header.blessed())
     }
 
     #[inline]
     pub fn set_blessed(&mut self, id: GcId, pkg: Option<SymId>) {
         if let Some(slot) = self.slot_mut(id) {
-            slot.header.blessed = pkg;
+            slot.header.set_blessed(pkg);
         }
     }
 
@@ -2877,7 +3749,7 @@ impl Heap {
                 }
                 return;
             }
-            if slot.header.blessed.is_none() && matches!(slot.obj, HeapObj::Str(_)) {
+            if !slot.header.is_blessed() && matches!(slot.obj, HeapObj::Str(_)) {
                 if let Some(taken) = self.slots[id.0 as usize].take() {
                     if let HeapObj::Str(s) = taken.obj {
                         let cap = s.capacity();
@@ -2915,7 +3787,7 @@ impl Heap {
                 }
                 return true;
             }
-            if slot.header.blessed.is_none()
+            if !slot.header.is_blessed()
                 && matches!(&slot.obj, HeapObj::Str(st) if st.capacity() <= 256)
             {
                 return false;
@@ -2945,7 +3817,7 @@ impl Heap {
                     }
                     slot.header.rc -= 1;
                     if slot.header.rc == 0 {
-                        if slot.header.blessed.is_some() && !slot.header.destroying {
+                        if slot.header.is_blessed() && !slot.header.destroying {
                             // Keep alive until VM runs $obj->DESTROY() deterministically.
                             slot.header.destroying = true;
                             slot.header.rc = 1;
@@ -3185,7 +4057,7 @@ impl Heap {
         let has_undestroyed_blessed = self.has_any_destroy
             && white_set.iter().any(|&id| {
                 self.slot(id)
-                    .map(|s| s.header.blessed.is_some() && !s.header.destroying)
+                    .map(|s| s.header.is_blessed() && !s.header.destroying)
                     .unwrap_or(false)
             });
 
@@ -3358,11 +4230,11 @@ impl Heap {
             for &id in &white_set {
                 let mut action = 0u8;
                 if let Some(slot) = self.slot_mut(id) {
-                    if slot.header.blessed.is_some() && !slot.header.destroying {
+                    if slot.header.is_blessed() && !slot.header.destroying {
                         slot.header.destroying = true;
                         slot.header.rc = slot.header.rc.saturating_add(1);
                         action = 1;
-                    } else if slot.header.blessed.is_none()
+                    } else if !slot.header.is_blessed()
                         && slot.obj.is_cycle_candidate()
                         && !slot.header.buffered
                     {
@@ -3469,7 +4341,7 @@ impl Heap {
             let mut has_kids_vec = false;
             let visit = match self.slots.get_mut(u.0 as usize) {
                 Some(Some(slot)) if slot.header.color != GcColor::Gray => {
-                    if self.has_any_destroy && slot.header.blessed.is_some() {
+                    if self.has_any_destroy && slot.header.is_blessed() {
                         aborted = true;
                         break;
                     }
@@ -3628,14 +4500,14 @@ impl Heap {
     fn try_collect_ring(&mut self, r0: GcId) -> Option<usize> {
         // Fast O(1) 1-pass collector for pure 2-node `ScalarCell <-> Closure` self-cycles.
         if let Some(Some(s0)) = self.slots.get(r0.0 as usize) {
-            if s0.header.rc == 1 && (!self.has_any_destroy || s0.header.blessed.is_none()) {
+            if s0.header.rc == 1 && (!self.has_any_destroy || !s0.header.is_blessed()) {
                 let pair: Option<(GcId, GcId)> = match &s0.obj {
                     HeapObj::ScalarCell(v) => {
                         if let Some(clo_id) = v.as_heap() {
                             if clo_id != r0 {
                                 if let Some(Some(cs)) = self.slots.get(clo_id.0 as usize) {
                                     if cs.header.rc == 1
-                                        && (!self.has_any_destroy || cs.header.blessed.is_none())
+                                        && (!self.has_any_destroy || !cs.header.is_blessed())
                                         && matches!(&cs.obj, HeapObj::Closure { upvalues, .. } if upvalues.len() == 1 && upvalues[0] == r0)
                                     {
                                         Some((clo_id, r0))
@@ -3657,7 +4529,7 @@ impl Heap {
                         if cell_id != r0 {
                             if let Some(Some(cs)) = self.slots.get(cell_id.0 as usize) {
                                 if cs.header.rc == 1
-                                    && (!self.has_any_destroy || cs.header.blessed.is_none())
+                                    && (!self.has_any_destroy || !cs.header.is_blessed())
                                     && matches!(cs.obj, HeapObj::ScalarCell(v) if v.as_heap() == Some(r0))
                                 {
                                     Some((r0, cell_id))
@@ -3755,7 +4627,7 @@ impl Heap {
             let (h, old_rc) = match self.slots.get_mut(cur_r.0 as usize).and_then(|o| o.as_mut()) {
                 Some(s)
                     if s.header.rc == 1
-                        && (!self.has_any_destroy || s.header.blessed.is_none())
+                        && (!self.has_any_destroy || !s.header.is_blessed())
                         && s.header.color != GcColor::Gray =>
                 {
                     match s.obj {
@@ -3774,7 +4646,7 @@ impl Heap {
             let old_hc = match self.slots.get_mut(h.0 as usize).and_then(|o| o.as_mut()) {
                 Some(s)
                     if s.header.rc == 1
-                        && (!self.has_any_destroy || s.header.blessed.is_none())
+                        && (!self.has_any_destroy || !s.header.is_blessed())
                         && s.header.color != GcColor::Gray =>
                 {
                     let oc = s.header.color;
@@ -3801,7 +4673,7 @@ impl Heap {
                             ok = false;
                             return;
                         };
-                        if self.has_any_destroy && cs.header.blessed.is_some() {
+                        if self.has_any_destroy && cs.header.is_blessed() {
                             ok = false;
                             return;
                         }

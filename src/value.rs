@@ -238,7 +238,7 @@ impl Value {
         }
     }
 
-    /// True if value is defined (everything except `undef`).
+    /// True if value is defined (everything except `undef` and dead `WeakRef`).
     #[inline]
     pub fn is_defined(self, heap: &Heap) -> bool {
         if self.is_undef() {
@@ -248,9 +248,12 @@ impl Value {
             return true;
         }
         if let Some(id) = self.as_heap() {
-            if let Some(HeapObj::ScalarCell(inner)) = heap.get(id) {
-                return inner.is_defined(heap);
-            }
+            return match heap.get(id) {
+                None => false,
+                Some(HeapObj::ScalarCell(inner)) => inner.is_defined(heap),
+                Some(HeapObj::WeakRef(t, gen)) => heap.is_alive_gen(*t, *gen),
+                _ => true,
+            };
         }
         true
     }
@@ -279,14 +282,15 @@ impl Value {
                 Some(HeapObj::DualVar { str_val, .. }) => !str_val.is_empty() && str_val != "0",
                 Some(HeapObj::BigInt(i)) => *i != 0,
                 Some(HeapObj::ScalarCell(inner)) => inner.is_truthy(heap),
+                Some(HeapObj::WeakRef(t, gen)) => heap.is_alive_gen(*t, *gen),
                 Some(HeapObj::Ref(_))
-                | Some(HeapObj::WeakRef(_, _))
                 | Some(HeapObj::Array(_))
                 | Some(HeapObj::Hash(_))
                 | Some(HeapObj::Closure { .. })
                 | Some(HeapObj::Glob(_))
                 | Some(HeapObj::Io(_))
                 | Some(HeapObj::Regex(_)) => true,
+                Some(HeapObj::LvalueElem { .. }) => false,
             };
         }
         false
@@ -315,6 +319,8 @@ impl Value {
                 Some(HeapObj::DualVar { num, .. }) => *num,
                 Some(HeapObj::BigInt(i)) => *i as f64,
                 Some(HeapObj::ScalarCell(inner)) => inner.to_f64(heap),
+                Some(HeapObj::Ref(t)) => t.0 as f64 + (0x1000_0000 as f64),
+                Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as f64 + (0x1000_0000 as f64),
                 // References numify to their address/id in Perl 5
                 Some(_) => id.0 as f64 + (0x1000_0000 as f64),
             };
@@ -353,6 +359,8 @@ impl Value {
                 Some(HeapObj::DualVar { iv, num, .. }) => iv.unwrap_or_else(|| float_to_i64(*num)),
                 Some(HeapObj::BigInt(i)) => *i as i64,
                 Some(HeapObj::ScalarCell(inner)) => inner.to_i64(heap),
+                Some(HeapObj::Ref(t)) => t.0 as i64 + 0x1000_0000,
+                Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as i64 + 0x1000_0000,
                 Some(_) => id.0 as i64 + 0x1000_0000,
             };
         }
@@ -395,8 +403,9 @@ impl Value {
                 }
                 Some(HeapObj::Array(_)) => Cow::Owned(format!("ARRAY(0x{:x})", id.0 as usize + 0x1000_0000)),
                 Some(HeapObj::Hash(_)) => Cow::Owned(format!("HASH(0x{:x})", id.0 as usize + 0x1000_0000)),
-                Some(HeapObj::Closure { .. }) => Cow::Owned(format!("CODE(0x{:x})", id.0 as usize + 0x1000_0000)),
+                Some(HeapObj::Closure { .. }) => Cow::Owned(format_ref(id, heap, interner)),
                 Some(HeapObj::Io(_)) => Cow::Owned(format!("GLOB(0x{:x})", id.0 as usize + 0x1000_0000)),
+                Some(HeapObj::LvalueElem { .. }) => Cow::Borrowed(""),
             };
         }
         Cow::Borrowed("")
@@ -432,6 +441,21 @@ impl Value {
             HeapObj::Ref(t) => Some(*t),
             HeapObj::WeakRef(t, gen) if heap.is_alive_gen(*t, *gen) => Some(*t),
             HeapObj::ScalarCell(inner) => inner.as_ref_target(heap),
+            _ => None,
+        }
+    }
+
+    /// Returns the target `GcId` for references (`Ref`/`WeakRef`) as well as directly
+    /// heap-allocated blessable objects (`Closure`, `Regex`) that Perl represents as references
+    /// without an intermediate `HeapObj::Ref` wrapper.
+    #[inline]
+    pub fn as_blessable_or_target(self, heap: &Heap) -> Option<GcId> {
+        let id = self.as_heap()?;
+        match heap.get(id)? {
+            HeapObj::Ref(t) => Some(*t),
+            HeapObj::WeakRef(t, gen) if heap.is_alive_gen(*t, *gen) => Some(*t),
+            HeapObj::Closure { .. } | HeapObj::Regex(_) => Some(id),
+            HeapObj::ScalarCell(inner) => inner.as_blessable_or_target(heap),
             _ => None,
         }
     }
@@ -834,4 +858,222 @@ pub fn perl_str_inc(s: &str) -> Option<String> {
         out.insert(0, prefix);
     }
     Some(unsafe { String::from_utf8_unchecked(out) })
+}
+
+#[inline]
+fn str_to_perl_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let u = c as u32;
+        if u <= 0xFF {
+            out.push(u as u8);
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
+}
+
+/// Classic Perl 5 stringwise bitwise operators:
+/// `op`: `0` = `&` (truncates to min byte len), `1` = `|` (zero-extends to max len),
+/// `2` = `^` (zero-extends to max len), `3` = `~` (inverts every byte of `a`).
+/// Preserves raw `0x80..=0xFF` bytes losslessly as Latin-1 chars (`b as char`),
+/// matching `pack`/`unpack` and lexer `\xHH` conventions.
+pub fn perl_str_bitwise(op: u8, a: &str, b: &str) -> String {
+    if a.is_ascii() && (op == 3 || b.is_ascii()) {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        match op {
+            0 => {
+                let len = ab.len().min(bb.len());
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(ab[i] & bb[i]);
+                }
+                return unsafe { String::from_utf8_unchecked(out) };
+            }
+            1 => {
+                let len = ab.len().max(bb.len());
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let av = ab.get(i).copied().unwrap_or(0);
+                    let bv = bb.get(i).copied().unwrap_or(0);
+                    out.push(av | bv);
+                }
+                return unsafe { String::from_utf8_unchecked(out) };
+            }
+            2 => {
+                let len = ab.len().max(bb.len());
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let av = ab.get(i).copied().unwrap_or(0);
+                    let bv = bb.get(i).copied().unwrap_or(0);
+                    out.push(av ^ bv);
+                }
+                return unsafe { String::from_utf8_unchecked(out) };
+            }
+            3 => {
+                let mut out = String::with_capacity(ab.len() * 2);
+                for &x in ab {
+                    out.push((!x) as char);
+                }
+                return out;
+            }
+            _ => return String::new(),
+        }
+    }
+
+    let ab = str_to_perl_bytes(a);
+    match op {
+        0 => {
+            let bb = str_to_perl_bytes(b);
+            let len = ab.len().min(bb.len());
+            let mut out = String::with_capacity(len);
+            for i in 0..len {
+                out.push((ab[i] & bb[i]) as char);
+            }
+            out
+        }
+        1 => {
+            let bb = str_to_perl_bytes(b);
+            let len = ab.len().max(bb.len());
+            let mut out = String::with_capacity(len);
+            for i in 0..len {
+                let av = ab.get(i).copied().unwrap_or(0);
+                let bv = bb.get(i).copied().unwrap_or(0);
+                out.push((av | bv) as char);
+            }
+            out
+        }
+        2 => {
+            let bb = str_to_perl_bytes(b);
+            let len = ab.len().max(bb.len());
+            let mut out = String::with_capacity(len);
+            for i in 0..len {
+                let av = ab.get(i).copied().unwrap_or(0);
+                let bv = bb.get(i).copied().unwrap_or(0);
+                out.push((av ^ bv) as char);
+            }
+            out
+        }
+        3 => {
+            let mut out = String::with_capacity(ab.len() * 2);
+            for &x in &ab {
+                out.push((!x) as char);
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Unicode full casefolding (`fc` / `\F` per Perl 5 / Unicode CaseFolding.txt C+F).
+pub fn perl_fc(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '\u{00B5}' => out.push('\u{03BC}'),         // µ -> μ
+            '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"), // ß / ẞ -> ss
+            '\u{0130}' => out.push_str("i\u{0307}"),    // İ -> i̇
+            '\u{0149}' => out.push_str("\u{02BC}n"),    // ŉ
+            '\u{017F}' => out.push('s'),                // ſ -> s
+            '\u{01F0}' => out.push_str("j\u{030C}"),    // ǰ
+            '\u{0345}' => out.push('\u{03B9}'),         // combining ypogegrammeni -> ι
+            '\u{03C2}' => out.push('\u{03C3}'),         // ς (final sigma) -> σ
+            '\u{03D0}' => out.push('\u{03B2}'),         // ϐ -> β
+            '\u{03D1}' => out.push('\u{03B8}'),         // ϑ -> θ
+            '\u{03D5}' => out.push('\u{03C6}'),         // ϕ -> φ
+            '\u{03D6}' => out.push('\u{03C0}'),         // ϖ -> π
+            '\u{03F0}' => out.push('\u{03BA}'),         // ϰ -> κ
+            '\u{03F1}' => out.push('\u{03C1}'),         // ϱ -> ρ
+            '\u{03F4}' => out.push('\u{03B8}'),         // ϴ -> θ
+            '\u{03F5}' => out.push('\u{03B5}'),         // ϵ -> ε
+            '\u{1E96}' => out.push_str("h\u{0331}"),    // ẖ
+            '\u{1E97}' => out.push_str("t\u{0308}"),    // ẗ
+            '\u{1E98}' => out.push_str("w\u{030A}"),    // ẘ
+            '\u{1E99}' => out.push_str("y\u{030A}"),    // ẙ
+            '\u{1E9A}' => out.push_str("a\u{02BE}"),    // ẚ
+            '\u{1E9B}' => out.push('\u{1E61}'),         // ẛ -> ṡ
+            '\u{1F50}' => out.push_str("\u{03C5}\u{0313}"), // ὐ
+            '\u{1F52}' => out.push_str("\u{03C5}\u{0313}\u{0300}"),
+            '\u{1F54}' => out.push_str("\u{03C5}\u{0313}\u{0301}"),
+            '\u{1F56}' => out.push_str("\u{03C5}\u{0313}\u{0342}"),
+            '\u{1F80}'..='\u{1F87}' => {
+                let base = char::from_u32(0x1F00 + (c as u32 - 0x1F80)).unwrap();
+                out.push(base);
+                out.push('\u{03B9}');
+            }
+            '\u{1F88}'..='\u{1F8F}' => {
+                let base = char::from_u32(0x1F00 + (c as u32 - 0x1F88)).unwrap();
+                out.push(base);
+                out.push('\u{03B9}');
+            }
+            '\u{1F90}'..='\u{1F97}' => {
+                let base = char::from_u32(0x1F20 + (c as u32 - 0x1F90)).unwrap();
+                out.push(base);
+                out.push('\u{03B9}');
+            }
+            '\u{1F98}'..='\u{1F9F}' => {
+                let base = char::from_u32(0x1F20 + (c as u32 - 0x1F98)).unwrap();
+                out.push(base);
+                out.push('\u{03B9}');
+            }
+            '\u{1FA0}'..='\u{1FA7}' => {
+                let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA0)).unwrap();
+                out.push(base);
+                out.push('\u{03B9}');
+            }
+            '\u{1FA8}'..='\u{1FAF}' => {
+                let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA8)).unwrap();
+                out.push(base);
+                out.push('\u{03B9}');
+            }
+            '\u{1FB2}' => out.push_str("\u{1F70}\u{03B9}"),
+            '\u{1FB3}' | '\u{1FBC}' => out.push_str("\u{03B1}\u{03B9}"),
+            '\u{1FB4}' => out.push_str("\u{03AC}\u{03B9}"),
+            '\u{1FB6}' => out.push_str("\u{03B1}\u{0342}"),
+            '\u{1FB7}' => out.push_str("\u{03B1}\u{0342}\u{03B9}"),
+            '\u{1FBE}' => out.push('\u{03B9}'),
+            '\u{1FC2}' => out.push_str("\u{1F74}\u{03B9}"),
+            '\u{1FC3}' | '\u{1FCC}' => out.push_str("\u{03B7}\u{03B9}"),
+            '\u{1FC4}' => out.push_str("\u{03AE}\u{03B9}"),
+            '\u{1FC6}' => out.push_str("\u{03B7}\u{0342}"),
+            '\u{1FC7}' => out.push_str("\u{03B7}\u{0342}\u{03B9}"),
+            '\u{1FD2}' => out.push_str("\u{03B9}\u{0308}\u{0300}"),
+            '\u{1FD3}' => out.push_str("\u{03B9}\u{0308}\u{0301}"),
+            '\u{1FD6}' => out.push_str("\u{03B9}\u{0342}"),
+            '\u{1FD7}' => out.push_str("\u{03B9}\u{0308}\u{0342}"),
+            '\u{1FE2}' => out.push_str("\u{03C5}\u{0308}\u{0300}"),
+            '\u{1FE3}' => out.push_str("\u{03C5}\u{0308}\u{0301}"),
+            '\u{1FE4}' => out.push_str("\u{03C1}\u{0313}"),
+            '\u{1FE6}' => out.push_str("\u{03C5}\u{0342}"),
+            '\u{1FE7}' => out.push_str("\u{03C5}\u{0308}\u{0342}"),
+            '\u{1FF2}' => out.push_str("\u{1F7C}\u{03B9}"),
+            '\u{1FF3}' | '\u{1FFC}' => out.push_str("\u{03C9}\u{03B9}"),
+            '\u{1FF4}' => out.push_str("\u{03CE}\u{03B9}"),
+            '\u{1FF6}' => out.push_str("\u{03C9}\u{0342}"),
+            '\u{1FF7}' => out.push_str("\u{03C9}\u{0342}\u{03B9}"),
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+            '\u{FB13}' => out.push_str("\u{0574}\u{0576}"),
+            '\u{FB14}' => out.push_str("\u{0574}\u{0565}"),
+            '\u{FB15}' => out.push_str("\u{0574}\u{056B}"),
+            '\u{FB16}' => out.push_str("\u{057E}\u{0576}"),
+            '\u{FB17}' => out.push_str("\u{0574}\u{056D}"),
+            _ => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
 }

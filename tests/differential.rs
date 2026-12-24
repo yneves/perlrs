@@ -787,6 +787,7 @@ fn diff_round4_nested_last_push_autoviv_mod_nan_print_block_xeq_return_map_nonut
         "floored_mod_and_nan_spaceship",
         r#"
             print join("|", 1 % -4, -1 % -4, -5 % 3, 13.333333 % 5, -13.9 % 5, 13.9 % -5), "\n";
+            print join("|", abs(13e21 % 4e21 - 1e21) < 1e6, abs(-13e21 % 4e21 - 3e21) < 1e6, abs(13e21 % -4e21 - -3e21) < 1e6, abs(-13e21 % -4e21 - -1e21) < 1e6), "\n";
             my $inf = 9**9**9;
             my $nan = $inf - $inf;
             print((defined($nan <=> 1) ? ($nan <=> 1) : "undef"), "\n");
@@ -1038,5 +1039,201 @@ fn diff_round6_post_audit_regex_and_open_fixes() {
             my $ok = open(my $fh, "<", $a) ? 1 : 0;
             print "$ok:", scalar(@$a), "\n";
         "#,
+    );
+}
+
+#[test]
+fn diff_undef_each_phase_yadayada_and_anchored_regex() {
+    assert_matches_perl(
+        "undef_targets",
+        r#"
+            my $s = 5;
+            undef $s;
+            $s -= -1;
+            print "s=$s\n";
+            my @a = (1, 2, 3);
+            undef @a;
+            print "a=", scalar(@a), "\n";
+            my %h = (x => 1, y => 2);
+            undef %h;
+            print "h=", scalar(keys %h), "\n";
+            my %m = (k => 9);
+            undef $m{k};
+            print "mk=", (defined($m{k}) ? $m{k} : "undef"), "\n";
+        "#,
+    );
+
+    assert_matches_perl(
+        "each_array",
+        r#"
+            my @arr = qw(alpha beta gamma);
+            while (my ($i, $v) = each @arr) {
+                print "$i:$v\n";
+            }
+            while (defined(my $i = each @arr)) {
+                print "idx=$i\n";
+            }
+        "#,
+    );
+
+    assert_matches_perl(
+        "global_phase_order",
+        r#"
+            BEGIN { print "B:${^GLOBAL_PHASE}\n" }
+            CHECK { print "C:${^GLOBAL_PHASE}\n" }
+            INIT  { print "I:${^GLOBAL_PHASE}\n" }
+            print "R:${^GLOBAL_PHASE}\n";
+            sub G::DESTROY { print "D:${^GLOBAL_PHASE}\n" }
+            our $g = bless {}, G::;
+            END { print "E:${^GLOBAL_PHASE}\n" }
+        "#,
+    );
+
+    assert_matches_perl(
+        "yadayada_unimplemented",
+        r#"
+            eval { ... };
+            print(($@ =~ /^Unimplemented at /) ? "yada-ok\n" : "yada-bad:$@\n");
+        "#,
+    );
+
+    assert_matches_perl(
+        "split_space_and_anchored_literals",
+        r#"
+            my @f = split / /, "a  b c";
+            print join("|", @f), "\n";
+            for my $s ("ok", "ok\n", "no", "prefix ok", "start here", "nope") {
+                print(($s =~ /^start/) ? "P" : ".");
+                print(($s =~ /ok$/) ? "S" : ".");
+                print "\n";
+            }
+        "#,
+    );
+
+    assert_matches_perl(
+        "arg_list_with_nested_calls",
+        r#"
+            sub t { return join("|", @_); }
+            my $i = 1;
+            print t($i++, abs(-1) < 2, "x" . uc("y")), "\n";
+            print t($i++, "a" . (join("-", 1, 2)), length("hello") + 1), "\n";
+            my $r = [10, 20];
+            print t("pre", @{ [ $r->[0] + abs(-5), uc("z") ] }, "post"), "\n";
+            my @n = map { { id => $_ } } 0..2;
+            $n[0]->{next} = $n[1];
+            $n[1]->{next} = $n[2];
+            $n[2]->{next} = $n[0];
+            print ref($n[0]), "|", $n[0]->{next}->{next}->{next}->{id}, "\n";
+            sub empty_h { {} }
+            sub kv_h { { a => 1, b => 2 } }
+            print ref(empty_h()), "|", kv_h()->{b}, "|", { k => 42 }->{k}, "\n";
+            my $h = {};
+            print "C:", (defined($h->{x}->{y}) ? $h->{x}->{y} : "undef"), "\n";
+        "#,
+    );
+}
+
+fn run_bin_full(bin: &str, args: &[&str]) -> (String, String, i32) {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .expect("failed to execute binary");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+fn assert_matches_perl_with_stderr(name: &str, code: &str) {
+    let (got_out, got_err, got_code) = run_bin_full(PERLRS_BIN, &["-e", code]);
+    let (exp_out, exp_err, exp_code) = run_bin_full("perl", &["-e", code]);
+    assert_eq!(
+        got_code, exp_code,
+        "[{}] exit code mismatch: perlrs={} perl={}\nperlrs err: {:?}\nperl err:   {:?}",
+        name, got_code, exp_code, got_err, exp_err
+    );
+    assert_eq!(
+        got_out, exp_out,
+        "[{}] stdout mismatch!\nperlrs: {:?}\nperl:   {:?}",
+        name, got_out, exp_out
+    );
+    assert_eq!(
+        got_err, exp_err,
+        "[{}] stderr mismatch!\nperlrs: {:?}\nperl:   {:?}",
+        name, got_err, exp_err
+    );
+}
+
+#[test]
+fn diff_tie_array_splice_and_defor_split() {
+    assert_matches_perl(
+        "tie_array_splice",
+        r#"
+            package TArrSplice;
+            sub TIEARRAY  { bless [], $_[0] }
+            sub FETCH     { $_[0]->[$_[1]] }
+            sub STORE     { $_[0]->[$_[1]] = $_[2] }
+            sub FETCHSIZE { scalar @{$_[0]} }
+            sub STORESIZE { $#{$_[0]} = $_[1] - 1 }
+            sub EXTEND    {}
+            sub CLEAR     { @{$_[0]} = () }
+            sub SPLICE {
+                my $s = shift;
+                my $o = shift // 0;
+                my $l = shift // (@$s - $o);
+                splice(@$s, $o, $l, @_);
+            }
+            package main;
+            tie my @a, "TArrSplice";
+            @a = (1, 2, 3, 4);
+            my @r = splice(@a, 1, 2, 99);
+            print join(",", @r), "|", join(",", @a), "\n";
+        "#,
+    );
+
+    assert_matches_perl(
+        "shift_pop_defor_and_split_empty",
+        r#"
+            sub f {
+                my $a = shift // 10;
+                my $b = pop // 20;
+                return "$a:$b";
+            }
+            print f(), "|", f(3, 4), "\n";
+            print join("-", split //, "abc"), "|", join("-", split(//, "xyz", 2)), "\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_substr4_lvalue_array_and_nested_deref() {
+    assert_matches_perl(
+        "substr4_array_elem_and_nested_deref",
+        r#"
+            my @a = ("abcdef");
+            my $r1 = substr($a[0], 2, 2, "XY");
+            print "$r1|$a[0]\n";
+
+            my $s = { in => ["ab\n"] };
+            my $r2 = substr($s->{in}[0], 0, 1, "");
+            print "$r2|$s->{in}[0]";
+        "#,
+    );
+}
+
+#[test]
+fn diff_warnings_our_redeclared_and_neg_repeat() {
+    assert_matches_perl_with_stderr(
+        "warn_our_redeclared_same_block",
+        r#"use warnings; our $x = 1; our $x = 2; print "$x\n";"#,
+    );
+    assert_matches_perl_with_stderr(
+        "warn_our_redeclared_inner_block",
+        r#"use warnings; our $x = 1; { our $x = 2; } print "$x\n";"#,
+    );
+    assert_matches_perl_with_stderr(
+        "warn_neg_repeat_scalar_and_list",
+        r#"use warnings; my $s = "x" x -1; my $t = (1) x -2; my @a = (1, 2) x -2; print "[$s][$t]", scalar(@a), "\n";"#,
     );
 }

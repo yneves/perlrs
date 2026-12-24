@@ -251,6 +251,46 @@ benchmarks = [
         "42. General cyclic (closure<->hash, 100k)",
         ["-e", 'for (my $i = 0; $i < 100000; $i++) { my $h = {}; $h->{cb} = sub { $h } } print "done\\n"'],
     ),
+    (
+        "B2_exists_count",
+        "43. General hash (exists+inc, 500k)",
+        ["-e", 'my %h; for (my $i = 0; $i < 500000; $i++) { my $k = "k".($i % 5000); $h{$k} = 0 unless exists $h{$k}; $h{$k}++ } print $h{"k42"}, "\\n"'],
+    ),
+    (
+        "B5_substr_split",
+        "44. General -n (my @f=split / /, 200k)",
+        ["-n", "-e", 'my @f = split / /; $s += $f[1]; END { print "$s\\n" }', tmp_log],
+    ),
+    (
+        "B5_chomp_regex",
+        "45. General -n (chomp; /ok$/, 200k)",
+        ["-n", "-e", 'chomp; $c++ if /ok$/; END { print "$c\\n" }', tmp_log],
+    ),
+    (
+        "B4_cond_method",
+        "46. General OO (cond field add, 500k)",
+        ["-e", 'package C; sub new { bless { n => 0 }, $_[0] } sub add { my ($s,$x)=@_; $s->{n}+=$x if $x>0 } package main; my $o=C->new(); for (my $i=0;$i<500000;$i++){ $o->add($i%3) } print "$o->{n}\\n"'],
+    ),
+    (
+        "B4_multi_field_ret",
+        "47. General OO (multi-field+ret, 300k)",
+        ["-e", 'package C; sub new { bless { a => 0, b => 0 }, $_[0] } sub step { my ($s,$x)=@_; $s->{a}+=$x; $s->{b}+=1; $s->{a}+$s->{b} } package main; my $o=C->new(); my $t=0; for (my $i=0;$i<300000;$i++){ $t+=$o->step(1) } print "$t\\n"'],
+    ),
+    (
+        "B4_method_with_local",
+        "48. General OO (local temp add, 500k)",
+        ["-e", 'package C; sub new { bless { n => 0 }, $_[0] } sub add { my ($s,$x)=@_; my $d=$x+1; $s->{n}+=$d } package main; my $o=C->new(); for (my $i=0;$i<500000;$i++){ $o->add(1) } print "$o->{n}\\n"'],
+    ),
+    (
+        "B5_two_captures",
+        "49. General -n (if /(\\w+) (\\d+)/, 200k)",
+        ["-n", "-e", '$s += $2 if /(\\w+) (\\d+)/; END { print "$s\\n" }', tmp_log],
+    ),
+    (
+        "B3_subst_capture",
+        "50. General subst (s/([a-z]+)(\\d+)/$2:$1/g)",
+        ["-e", 'my $s = ("foo123 bar456 baz789 " x 5000); my $n = ($s =~ s/([a-z]+)(\\d+)/$2:$1/g); print "$n ", length($s), "\\n"'],
+    ),
 ]
 
 def run_timed_once(exe, args):

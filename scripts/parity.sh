@@ -44,6 +44,7 @@ def run_tap_file(exe, path, cwd):
             cwd=cwd,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=10,
         )
         dt = time.monotonic() - t0
@@ -100,6 +101,12 @@ def run_tap_file(exe, path, cwd):
                 not_ok_cnt += 1
             else:
                 seen_ok.add(tid)
+            continue
+        if re.match(r"^ok(?:\s+-|\s+#|\s*$)", line):
+            tid = max(seen_ok | seen_fail, default=0) + 1
+            if re.search(r"#\s*skip(?:ped)?\b", line, re.IGNORECASE):
+                skipped_cnt += 1
+            seen_ok.add(tid)
             continue
         if re.match(r"^ok\b", line):
             malformed.append(line[:80])
@@ -170,6 +177,7 @@ t_inventory = dict(sorted(t_inventory.items()))
 
 base_files = glob.glob(os.path.join(t_dir, "base", "*.t"))
 cmd_files = glob.glob(os.path.join(t_dir, "cmd", "*.t"))
+opbasic_files = glob.glob(os.path.join(t_dir, "opbasic", "*.t"))
 
 # Verified existing v5.34.1 pure-Perl core sample paths (no nonexistent filenames)
 op_candidates = [
@@ -305,7 +313,7 @@ if os.path.exists(re_tests_path):
     for start in range(0, len(raw_cases), 100):
         chunk_cases = raw_cases[start:start + 100]
         chunk_lines = perl_lines[start:start + 100]
-        proc = subprocess.run([perl_path, "-e", "\n".join(chunk_lines)], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run([perl_path, "-e", "\n".join(chunk_lines)], capture_output=True, text=True, errors="replace", timeout=15)
         passed_idx = set()
         if proc.returncode == 0:
             for ln in proc.stdout.splitlines():
@@ -357,7 +365,7 @@ if os.path.exists(re_tests_path):
         for start in range(0, len(calibrated), 100):
             chunk = cal_lines[start:start + 100]
             try:
-                proc = subprocess.run([exe, "-e", "\n".join(chunk)], capture_output=True, text=True, timeout=15)
+                proc = subprocess.run([exe, "-e", "\n".join(chunk)], capture_output=True, text=True, errors="replace", timeout=15)
                 seen = {}
                 for ln in proc.stdout.splitlines():
                     if ":" in ln:
@@ -378,6 +386,7 @@ if os.path.exists(re_tests_path):
 suites = [
     run_suite("t/base", base_files),
     run_suite("t/cmd", cmd_files),
+    run_suite("t/opbasic", opbasic_files),
     run_suite("t/op (sample)", op_files),
     run_suite("t/re (sample)", re_files),
 ]
@@ -410,6 +419,7 @@ def run_tap_fast(path):
             cwd=t_dir,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=2.0,
         )
         out = proc.stdout
@@ -420,6 +430,7 @@ def run_tap_fast(path):
     saw_skip_all = False
     seen_ok = set()
     seen_fail = set()
+    next_num = 1
     not_ok = 0
     skipped = 0
     bail = False
@@ -437,13 +448,26 @@ def run_tap_fast(path):
             not_ok += 1
             mn = re.search(r"not ok\s+(\d+)", line)
             if mn:
-                seen_fail.add(int(mn.group(1)))
+                n = int(mn.group(1))
+                seen_fail.add(n)
+                next_num = n + 1
+            elif re.match(r"^not ok(?:\s|$|-|#)", line):
+                seen_fail.add(next_num)
+                next_num += 1
             continue
         mo = re.match(r"^ok\s+(\d+)(?:\s|$|-|#)", line)
         if mo:
             if re.search(r"#\s*skip(?:ped)?\b", line, re.IGNORECASE):
                 skipped += 1
-            seen_ok.add(int(mo.group(1)))
+            n = int(mo.group(1))
+            seen_ok.add(n)
+            next_num = n + 1
+            continue
+        if re.match(r"^ok(?:\s*(?:-|#|$))", line):
+            if re.search(r"#\s*skip(?:ped)?\b", line, re.IGNORECASE):
+                skipped += 1
+            seen_ok.add(next_num)
+            next_num += 1
     if planned > 0:
         missing_cnt = len(set(range(1, planned + 1)) - seen_ok - seen_fail)
         not_ok += missing_cnt
