@@ -120,10 +120,130 @@ pub fn load_module(
             "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
                 | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
                 | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
+                | "locale" | "open" | "charnames" | "less" | "sigtrap" | "fields"
+                | "attributes" | "encoding" | "Tie::Array" | "Tie::Hash" | "Tie::Scalar"
+                | "version" | "PerlIO" | "Errno" | "NEXT"
         ) {
             let val = vm.heap.alloc_str(format!("<pragma:{}>", mod_name));
             vm.set_inc(&inc_key, val);
             vm.heap.release(val);
+            match mod_name {
+                "Tie::Array" => {
+                    let _ = vm.run_source_in_file(
+                        r#"
+                        package Tie::Array;
+                        sub TIEARRAY { my $c = shift; bless [], $c }
+                        sub FETCHSIZE { scalar @{$_[0]} }
+                        sub STORESIZE { $#{$_[0]} = $_[1] - 1 }
+                        sub STORE { $_[0]->[$_[1]] = $_[2] }
+                        sub FETCH { $_[0]->[$_[1]] }
+                        sub CLEAR { @{$_[0]} = () }
+                        sub POP { pop @{$_[0]} }
+                        sub PUSH { my $o = shift; push @$o, @_ }
+                        sub SHIFT { shift @{$_[0]} }
+                        sub UNSHIFT { my $o = shift; unshift @$o, @_ }
+                        sub EXISTS { exists $_[0]->[$_[1]] }
+                        sub DELETE { delete $_[0]->[$_[1]] }
+                        sub EXTEND {}
+                        sub SPLICE { my $o = shift; my $off = shift // 0; my $len = shift // (@$o - $off); splice @$o, $off, $len, @_ }
+                        package Tie::StdArray;
+                        our @ISA = ('Tie::Array');
+                        1;
+                        "#,
+                        "<Tie/Array.pm>",
+                        SymId::MAIN,
+                    );
+                }
+                "Tie::Hash" => {
+                    let _ = vm.run_source_in_file(
+                        r#"
+                        package Tie::Hash;
+                        sub TIEHASH { my $c = shift; bless {}, $c }
+                        sub STORE { $_[0]->{$_[1]} = $_[2] }
+                        sub FETCH { $_[0]->{$_[1]} }
+                        sub FIRSTKEY { my $a = scalar keys %{$_[0]}; each %{$_[0]} }
+                        sub NEXTKEY { each %{$_[0]} }
+                        sub EXISTS { exists $_[0]->{$_[1]} }
+                        sub DELETE { delete $_[0]->{$_[1]} }
+                        sub CLEAR { %{$_[0]} = () }
+                        sub SCALAR { scalar %{$_[0]} }
+                        package Tie::StdHash;
+                        our @ISA = ('Tie::Hash');
+                        1;
+                        "#,
+                        "<Tie/Hash.pm>",
+                        SymId::MAIN,
+                    );
+                }
+                "Tie::Scalar" => {
+                    let _ = vm.run_source_in_file(
+                        r#"
+                        package Tie::Scalar;
+                        sub TIESCALAR { my $c = shift; my $v; bless \$v, $c }
+                        sub FETCH { ${$_[0]} }
+                        sub STORE { ${$_[0]} = $_[1] }
+                        package Tie::StdScalar;
+                        our @ISA = ('Tie::Scalar');
+                        1;
+                        "#,
+                        "<Tie/Scalar.pm>",
+                        SymId::MAIN,
+                    );
+                }
+                "version" => {
+                    let _ = vm.run_source_in_file(
+                        r#"
+                        package version;
+                        sub parse { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
+                        sub new { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
+                        sub numify { $_[0]->{v} }
+                        sub stringify { $_[0]->{v} }
+                        1;
+                        "#,
+                        "<version.pm>",
+                        SymId::MAIN,
+                    );
+                }
+                "PerlIO" => {
+                    let _ = vm.run_source_in_file(
+                        r#"
+                        package PerlIO::Layer;
+                        sub find {
+                            my ($c, $name) = @_;
+                            return bless { name => $name }, $c if $name =~ /^(?:unix|stdio|perlio|crlf|raw|utf8|bytes|scalar|pop|mmap)$/;
+                            return undef;
+                        }
+                        package PerlIO;
+                        sub get_layers { return ('unix', 'perlio'); }
+                        1;
+                        "#,
+                        "<PerlIO.pm>",
+                        SymId::MAIN,
+                    );
+                }
+                "Errno" => {
+                    let _ = vm.run_source_in_file(
+                        r#"
+                        package Errno;
+                        our @EXPORT_OK = qw(ENOENT EINTR ECHILD EACCES EEXIST EINVAL EPIPE EAGAIN ENOSYS EBADF EPERM EIO ENOMEM EBUSY ENOTDIR EISDIR EMFILE ENOSPC EROFS ERANGE);
+                        sub ENOENT () { 2 } sub EINTR () { 4 } sub EIO () { 5 } sub EBADF () { 9 }
+                        sub ECHILD () { 10 } sub EAGAIN () { $^O eq 'darwin' ? 35 : 11 }
+                        sub ENOMEM () { 12 } sub EACCES () { 13 } sub EBUSY () { 16 }
+                        sub EEXIST () { 17 } sub ENOTDIR () { 20 } sub EISDIR () { 21 }
+                        sub EINVAL () { 22 } sub EMFILE () { 24 } sub ENOSPC () { 28 }
+                        sub EROFS () { 30 } sub EPIPE () { 32 } sub ERANGE () { 34 }
+                        sub EPERM () { 1 } sub ENOSYS () { $^O eq 'darwin' ? 78 : 38 }
+                        1;
+                        "#,
+                        "<Errno.pm>",
+                        SymId::MAIN,
+                    );
+                }
+                "NEXT" => {
+                    let _ = vm.run_source_in_file("package NEXT; 1;", "<NEXT.pm>", SymId::MAIN);
+                }
+                _ => {}
+            }
         } else {
             return Err(format!("Can't locate {} in @INC", inc_key));
         }
@@ -220,7 +340,8 @@ pub fn load_module(
                 return Ok(());
             }
             "vars" | "strict" | "warnings" | "utf8" | "feature" | "integer" | "bytes"
-                | "PerlIO::scalar" => {
+                | "PerlIO::scalar" | "locale" | "open" | "charnames" | "less" | "sigtrap"
+                | "fields" | "attributes" | "encoding" | "PerlIO" => {
                 return Ok(());
             }
             _ => {
@@ -405,6 +526,10 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "get_linear_isa", mro_get_linear_isa, false);
             register_native(vm, pkg, "set_mro", mro_set_mro, false);
             register_native(vm, pkg, "get_mro", mro_get_mro, false);
+            register_native(vm, pkg, "get_pkg_gen", mro_get_pkg_gen, false);
+            register_native(vm, pkg, "get_isarev", mro_get_isarev, false);
+            register_native(vm, pkg, "is_universal", mro_is_universal, false);
+            register_native(vm, pkg, "method_changed_in", mro_invalidate, false);
             register_native(vm, pkg, "invalidate_all_method_caches", mro_invalidate, false);
             true
         }
@@ -601,7 +726,14 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("EAGAIN", 35),
                 #[cfg(not(target_os = "macos"))]
                 ("EAGAIN", 11),
+                ("LC_ALL", 0),
+                ("LC_COLLATE", 1),
+                ("LC_CTYPE", 2),
+                ("LC_MONETARY", 3),
+                ("LC_NUMERIC", 4),
+                ("LC_TIME", 5),
             ];
+            register_native(vm, pkg, "setlocale", posix_setlocale, true);
             for (cname, cval) in posix_consts {
                 register_const(vm, pkg, cname, Value::from_i48_unchecked(cval as i64), true);
             }
@@ -1246,6 +1378,17 @@ fn posix_floor(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 fn posix_ceil(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let n = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0).ceil();
     Ok(vm.num_to_value(n))
+}
+
+fn posix_setlocale(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let loc = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned());
+    match loc {
+        None => Ok(vm.heap.alloc_str("C".to_owned())),
+        Some(ref s) if s.is_empty() || s == "C" || s == "POSIX" || s == "C.UTF-8" => {
+            Ok(vm.heap.alloc_str(if s.is_empty() { "C".to_owned() } else { s.clone() }))
+        }
+        Some(_) => Ok(Value::UNDEF),
+    }
 }
 
 // =========================================================================
@@ -2197,24 +2340,11 @@ fn mro_get_linear_isa(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_else(|| "main".to_owned());
     let pkg_sym = vm.interner.intern(&pkg_name);
-    let isa = if let Some(ty_v) = args.get(1) {
-        let ty = ty_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-        let was_c3 = vm.mro_c3_pkgs.contains(&pkg_sym);
-        if ty == "c3" {
-            vm.mro_c3_pkgs.insert(pkg_sym);
-        } else if ty == "dfs" {
-            vm.mro_c3_pkgs.remove(&pkg_sym);
-        }
-        let list = vm.linear_isa(pkg_sym);
-        if was_c3 {
-            vm.mro_c3_pkgs.insert(pkg_sym);
-        } else {
-            vm.mro_c3_pkgs.remove(&pkg_sym);
-        }
-        list
-    } else {
-        vm.linear_isa(pkg_sym)
-    };
+    let force_c3 = args.get(1).map(|ty_v| {
+        let ty = ty_v.to_perl_string(&vm.heap, &vm.interner);
+        ty == "c3"
+    });
+    let isa = vm.linear_isa_checked(pkg_sym, force_c3)?;
     let mut vals = Vec::with_capacity(isa.len());
     for sym in isa {
         if sym == SymId::UNIVERSAL && pkg_sym != SymId::UNIVERSAL {
@@ -2279,6 +2409,47 @@ fn mro_get_mro(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 fn mro_invalidate(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     vm.bump_isa_epoch();
     Ok(Value::ONE)
+}
+
+fn mro_get_pkg_gen(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let g = vm.pkg_gen_epoch();
+    Ok(Value::from_i64(g as i64, &mut vm.heap))
+}
+
+fn mro_get_isarev(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let target = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_else(|| "main".to_owned());
+    let target_sym = vm.interner.intern(&target);
+    let all_pkgs = vm.all_known_packages();
+    let mut subs = Vec::new();
+    for p in all_pkgs {
+        if p == target_sym {
+            continue;
+        }
+        let isa = vm.linear_isa(p);
+        if isa.contains(&target_sym) {
+            let name = vm.interner.resolve(p).to_owned();
+            subs.push(vm.heap.alloc_str(name));
+        }
+    }
+    let aid = vm.heap.alloc(HeapObj::Array(subs));
+    let rid = vm.heap.alloc(HeapObj::Ref(aid));
+    Ok(Value::from_heap(rid))
+}
+
+fn mro_is_universal(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let target = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    if target == "UNIVERSAL" {
+        return Ok(Value::ONE);
+    }
+    let target_sym = vm.interner.intern(&target);
+    let u_isa = vm.linear_isa(SymId::UNIVERSAL);
+    Ok(if u_isa.contains(&target_sym) { Value::ONE } else { Value::FALSE })
 }
 
 fn val_bytes_for_bytes_pragma(vm: &Vm, v: Value) -> Vec<u8> {

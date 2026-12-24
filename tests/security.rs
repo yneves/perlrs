@@ -342,3 +342,50 @@ fn seeded_mutation_fuzz_parser_regex_no_panic() {
         let _ = perlrs::execute_captured(&args, b"", Some(4096));
     }
 }
+
+#[test]
+fn shm_oob_and_ioctl_bounds_safety() {
+    // Verify SysV shmread/shmwrite reject out-of-bounds offset/size via shmctl(IPC_STAT)
+    // without crashing or reading/writing past the segment boundary.
+    let code = r#"
+        use strict;
+        use warnings;
+        my $shmid = shmget(0, 32, 0600 | 01000);
+        if (!defined($shmid)) {
+            print "SHM_UNAVAILABLE_OK\n";
+            exit(0);
+        }
+        my $ok_w = shmwrite($shmid, "SAFE", 0, 4) ? 1 : 0;
+        my $buf = "";
+        my $ok_r = shmread($shmid, $buf, 0, 4) ? 1 : 0;
+        my $oob1 = shmread($shmid, $buf, 1000000, 16) ? 1 : 0;
+        my $oob2 = shmread($shmid, $buf, 16, 64) ? 1 : 0;
+        my $oob3 = shmwrite($shmid, "X" x 64, 0, 64) ? 1 : 0;
+        my $oob4 = shmwrite($shmid, "X", -1, 1) ? 1 : 0;
+        my $oob5 = shmread($shmid, $buf, 0, -5) ? 1 : 0;
+        shmctl($shmid, 0, undef);
+        print "SHM_OK:$ok_w:$ok_r:$buf:$oob1:$oob2:$oob3:$oob4:$oob5\n";
+    "#;
+    let args = vec!["-e".to_owned(), code.to_owned()];
+    let res = perlrs::execute_captured(&args, b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+    assert!(
+        res.stdout.trim() == "SHM_UNAVAILABLE_OK" || res.stdout.trim() == "SHM_OK:1:1:SAFE:0:0:0:0:0",
+        "unexpected shm bounds output: {:?}",
+        res.stdout
+    );
+
+    // Oversize msgrcv allocation cap: must reject cleanly with EINVAL (no OOM abort / overflow panic)
+    let msg_code = r#"
+        use strict;
+        use warnings;
+        my $buf = "";
+        my $ok = msgrcv(0, $buf, 1 << 40, 0, 0) ? 1 : 0;
+        my $ok2 = msgrcv(0, $buf, 32 * 1024 * 1024, 0, 0) ? 1 : 0;
+        print "MSG_OOB:$ok:$ok2\n";
+    "#;
+    let margs = vec!["-e".to_owned(), msg_code.to_owned()];
+    let mres = perlrs::execute_captured(&margs, b"", Some(4096));
+    assert_eq!(mres.exit_code, 0, "stderr: {}", mres.stderr);
+    assert_eq!(mres.stdout.trim(), "MSG_OOB:0:0");
+}

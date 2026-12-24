@@ -236,6 +236,30 @@ pub enum StmtKind {
         kind: ModifierKind,
         expr: Expr,
     },
+    /// `given (EXPR) { ... }` (localizes `$_` and allows `when`/`default`/`break`)
+    Given {
+        topic: Expr,
+        body: Vec<Stmt>,
+    },
+    /// `when (EXPR) { ... }` (smartmatches `$_` against `cond`, executes `body`, then breaks enclosing `given`)
+    When {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    /// `default { ... }` (executes `body` and breaks enclosing `given`)
+    Default {
+        body: Vec<Stmt>,
+    },
+    /// `break;` (exits enclosing `given`)
+    Break,
+    /// `continue;` (inside `when`, falls through to the next `when`/`default` in `given`)
+    ContinueWhen,
+    /// `format [NAME] = \n ... \n .`
+    FormatDef {
+        name: String,
+        /// Sequence of `(picture_line, expr_list)` pairs parsed from the format body.
+        lines: Vec<(String, Vec<Expr>)>,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -326,6 +350,7 @@ pub enum ExprKind {
     DoFile(Box<Expr>),
     EvalBlock(Vec<Stmt>),
     EvalStr(Box<Expr>),
+    EvalBytes(Box<Expr>),
     Match {
         target: Option<Box<Expr>>, // None => $_
         regex: Box<RegexLit>,

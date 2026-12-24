@@ -132,9 +132,10 @@ def run_tap_file(exe, path, cwd):
     if planned > 0 and ok_cnt != planned:
         passed = False
 
+    status_str = ("SKIP_ALL" if (ok_cnt == 0 and saw_skip_all) else "PASS") if passed else "FAIL"
     return {
         "file": os.path.relpath(path, t_dir),
-        "status": "PASS" if passed else "FAIL",
+        "status": status_str,
         "ok": ok_cnt,
         "not_ok": not_ok_cnt,
         "skipped_assertions": skipped_cnt,
@@ -149,13 +150,17 @@ def run_tap_file(exe, path, cwd):
 def run_suite(name, files, exe=None):
     exe = exe or bin_path
     results = [run_tap_file(exe, f, t_dir) for f in sorted(files)]
-    passed_files = sum(1 for r in results if r["status"] == "PASS")
+    passed_active = sum(1 for r in results if r["status"] == "PASS")
+    skip_all_files = sum(1 for r in results if r["status"] == "SKIP_ALL")
+    passed_files = passed_active + skip_all_files
     total_ok = sum(r["ok"] for r in results)
     total_not_ok = sum(r["not_ok"] for r in results)
     total_skipped = sum(r["skipped_assertions"] for r in results)
     return {
         "suite": name,
         "files_total": len(results),
+        "files_passed_active": passed_active,
+        "files_skip_all": skip_all_files,
         "files_passed": passed_files,
         "assertions_ok": total_ok,
         "assertions_failed": total_not_ok,
@@ -473,7 +478,11 @@ def run_tap_fast(path):
         not_ok += missing_cnt
     ok_cnt = len(seen_ok)
     passed = (rc == 0) and (not bail) and (not_ok == 0) and (ok_cnt > 0 or saw_skip_all) and (planned == 0 or ok_cnt == planned)
-    return (os.path.relpath(path, t_dir), "PASS" if passed else "FAIL", ok_cnt, not_ok, skipped)
+    if passed:
+        st = "SKIP_ALL" if (ok_cnt == 0 and saw_skip_all) else "PASS"
+    else:
+        st = "FAIL"
+    return (os.path.relpath(path, t_dir), st, ok_cnt, not_ok, skipped)
 
 pure_perl_dirs = ["base", "cmd", "comp", "io", "japh", "lib", "mro", "op", "opbasic", "re", "run", "test_pl", "uni"]
 sweep_files = []
@@ -502,9 +511,13 @@ timeout_files = []
 with ThreadPoolExecutor(max_workers=8) as ex:
     for rel, st, okc, nok, skp in ex.map(run_tap_fast, sweep_files):
         top = rel.split(os.sep)[0]
-        rec = by_dir.setdefault(top, {"total": 0, "passed": 0, "failed": 0, "timeout": 0, "ok": 0, "not_ok": 0, "skipped": 0})
+        rec = by_dir.setdefault(top, {"total": 0, "passed_active": 0, "skip_all": 0, "passed": 0, "failed": 0, "timeout": 0, "ok": 0, "not_ok": 0, "skipped": 0})
         rec["total"] += 1
         if st == "PASS":
+            rec["passed_active"] += 1
+            rec["passed"] += 1
+        elif st == "SKIP_ALL":
+            rec["skip_all"] += 1
             rec["passed"] += 1
         elif st == "TIMEOUT":
             rec["timeout"] += 1
@@ -532,11 +545,17 @@ def classify_timeout(rel):
         return "blocking_pipe_ipc"
     if re.search(r"\bsleep\s+[1-9]", src):
         return "sleep_exceeds_budget"
+    if "fresh_perl" in src or "runperl" in src or "waitpid" in rel:
+        return "subprocess_exceeds_2s_budget"
+    if "test.pl" in src:
+        return "heavy_test_pl_exceeds_2s_budget"
     return "unknown"
 
 t_full_sweep = {
     "dirs_swept": sorted(by_dir.keys()),
     "files_swept": len(sweep_files),
+    "files_passed_active": sum(v["passed_active"] for v in by_dir.values()),
+    "files_skip_all": sum(v["skip_all"] for v in by_dir.values()),
     "files_passed": sum(v["passed"] for v in by_dir.values()),
     "files_failed": sum(v["failed"] for v in by_dir.values()),
     "files_timeout": sum(v["timeout"] for v in by_dir.values()),
@@ -583,12 +602,13 @@ with open(report_path, "w") as fh:
 
 print("=== Official Perl/perl5 v5.34.1 Parity Scorecard ===")
 print(f"  Full t/ inventory: {total_files} .t files across {len(t_inventory)} directories (pure_perl_swept={probed_files}, excluded_non_core={total_files - probed_files}, missing_candidates={len(missing_candidates)})")
-print(f"  t_full_sweep:    {t_full_sweep['files_passed']}/{t_full_sweep['files_swept']} files PASS (fail={t_full_sweep['files_failed']}, timeout={t_full_sweep['files_timeout']})")
+print(f"  t_full_sweep:    {t_full_sweep['files_passed_active']}/{t_full_sweep['files_swept']} active PASS + {t_full_sweep['files_skip_all']} skip_all ({t_full_sweep['files_passed']} total non-fail, fail={t_full_sweep['files_failed']}, timeout={t_full_sweep['files_timeout']})")
 for s in suites:
-    pct = (100.0 * s["files_passed"] / s["files_total"]) if s["files_total"] else 0.0
-    print(f"  {s['suite']:<16} files: {s['files_passed']:>2}/{s['files_total']:<2} ({pct:5.1f}%) | ok: {s['assertions_ok']:>5} | fail: {s['assertions_failed']} | skip: {s['assertions_skipped']}")
+    pct = (100.0 * s["files_passed_active"] / s["files_total"]) if s["files_total"] else 0.0
+    sk_note = f" (+{s['files_skip_all']} skip_all)" if s["files_skip_all"] else ""
+    print(f"  {s['suite']:<16} files: {s['files_passed_active']:>2}/{s['files_total']:<2} active ({pct:5.1f}%){sk_note} | ok: {s['assertions_ok']:>5} | fail: {s['assertions_failed']} | skip: {s['assertions_skipped']}")
     for r in s["results"]:
-        if r["status"] != "PASS":
+        if r["status"] not in ("PASS", "SKIP_ALL"):
             extra = f" missing={r['missing_ids']}" if r["missing_ids"] else ""
             if r["malformed"]:
                 extra += f" malformed={r['malformed']}"

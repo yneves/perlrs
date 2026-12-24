@@ -1396,7 +1396,12 @@ impl SmallKeyMap {
     #[cold]
     #[inline(never)]
     fn insert_new(&mut self, i: usize, k: Value, v: Value) {
-        if (self.len + 1) * 12 >= (self.mask + 1) * 7 {
+        let need_grow = if self.mask == 7 {
+            self.len >= 6
+        } else {
+            (self.len + 1) * 12 >= (self.mask + 1) * 7
+        };
+        if need_grow {
             self.grow();
             let mut j = self.hash_idx(k);
             while !unsafe { self.slots.get_unchecked(j).0.is_undef() } {
@@ -1686,7 +1691,12 @@ impl MedKeyMap {
     #[cold]
     #[inline(never)]
     fn insert_new(&mut self, i: usize, k: MedKey, v: Value, update_mru: bool) {
-        if (self.len + 1) * 10 >= (self.mask + 1) * 7 {
+        let need_grow = if self.mask == 7 {
+            self.len >= 6
+        } else {
+            (self.len + 1) * 10 >= (self.mask + 1) * 7
+        };
+        if need_grow {
             self.grow();
             let mut j = self.hash_idx_key(k);
             while unsafe { self.slots.get_unchecked(j).key[0] != 0 } {

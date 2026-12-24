@@ -185,13 +185,16 @@ run_one() {
 }
 
 if [[ "$MODE" == "smoke" ]]; then
-  echo "=== Smoke & Cross-Runtime Parity Check (all selected apps x runtimes + apples-to-apples) ==="
+  echo "=== Smoke & Cross-Runtime Parity Check (all selected apps x runtimes + 06-sysmon + apples-to-apples) ==="
   SMOKE_APPS=("${APPS[@]}")
   if [[ ${#APPS[@]} -eq 5 ]]; then
-    SMOKE_APPS+=(apples-to-apples)
+    SMOKE_APPS+=(06-sysmon apples-to-apples)
   fi
   for app in "${SMOKE_APPS[@]}"; do
     for rt in "${RUNTIMES[@]}"; do
+      if [[ "$app" == "06-sysmon" && "$rt" != "perlrs" && "$rt" != "perlrs-nojit" && "$rt" != "perl" ]]; then
+        continue
+      fi
       run_one "$app" "$rt"
     done
     # Assert cross-runtime parity across ALL 5 runtimes:

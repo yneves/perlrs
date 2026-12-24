@@ -31,3 +31,9 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[profile.release.package.regex-syntax]
+opt-level = "s"
+
+[profile.release.package.aho-corasick]
+opt-level = "s"

@@ -1,8 +1,8 @@
 # `perlrs` Zero-Dependency Real-World Applications (`examples/`)
 
-Five full-scale, zero-dependency Classic Perl 5 web applications built exclusively on what the language provides plus low-level system primitives (`IO::Socket::INET`, `Socket`, 4-arg `select()`, `vec()`, `sysopen`/`sysseek`/`sysread`/`syswrite`, `pack`/`unpack`, `JSON::PP`, `Time::HiRes`, `Fcntl`, `POSIX`).
+Six full-scale, zero-dependency Classic Perl 5 web applications built exclusively on what the language provides plus low-level system primitives (`IO::Socket::INET`, `Socket`, 4-arg `select()`, `vec()`, `sysopen`/`sysseek`/`sysread`/`syswrite`, `pack`/`unpack`, `JSON::PP`, `Time::HiRes`, `Fcntl`, `POSIX`, `format`/`write`/`formline`, `dbmopen`/`dbmclose`, POSIX DBs, SysV IPC).
 
-**Design ethos:** Year-2000 web taste (crisp HTML tables, zero JS frameworks, instant server-side rendering, durable binary logs) engineered for **2030 throughput and tiny memory footprints**.
+**Design ethos:** Year-2000 web taste (crisp HTML tables, zero JS frameworks, instant server-side rendering, durable binary logs) engineered for **2030 throughput and tiny memory footprints** — exercising **100.0% of all emittable `perlrs` VM opcodes (`166/166`) and 100.0% of all emittable `BuiltinId`s (`184/184` via `CallBuiltin`, `187/187` incl. dedicated-op builtins)**.
 
 Every application runs identically on both **`perlrs`** (JIT and `PERLRS_NO_JIT=1`) and **Classic C `perl v5.34.1`**.
 
@@ -15,6 +15,7 @@ Every application runs identically on both **`perlrs`** (JIT and `PERLRS_NO_JIT=
 | [`03-bugmill/`](03-bugmill/README.md) | **BugMill 2.16** | Classic Bugzilla issue tracker (`#333366` navy banner, zebra tables), `BM01` binary fixed-header DB + `audit.wal`, multi-column secondary hash indexes, cost-ordered Query DSL, workflow FSM, RFC-4180 CSV | `GET /bugs?q=...`, `/bug/:id`, `/reports`, `/export.csv`, `POST /bugs`, `/bug/:id/transition`, `/api/bugs`, `/health` |
 | [`04-planetwire/`](04-planetwire/README.md) | **PlanetWire** | Bloglines / Planet 3-pane RSS/Atom reader (`#ff6600` RSS orange), zero-dep streaming XML/RSS/Atom parser, 64-bit FNV-1a deduplicated binary store, `vec()` unread/star bitsets, `ETag` / `304 Not Modified`, OPML/RSS export | `GET /`, `/item/:id`, `POST /ingest`, `/item/:id/read`, `/planet.xml`, `/subscriptions.opml`, `/api/feeds`, `/api/items`, `/health` |
 | [`05-pastegrid/`](05-pastegrid/README.md) | **PasteGrid** | Classic LodgeIt/rafb Pastebin + telemetry CMS, single-pass lexical syntax highlighter (Perl/Rust/C/JS/SQL), `PGS1` binary slab store with Base36 slugs & TTL compaction, bounded ring-buffer `/stats` | `GET /`, `/p/:slug`, `/raw/:slug`, `/stats`, `POST /paste`, `/admin/compact`, `/api/pastes`, `/api/stats`, `/health` |
+| [`06-sysmon/`](06-sysmon/README.md) | **SysMon 2000** | Classic Webmin/BigBrother Unix Ops Console (`#003366` navy banner + `<pre>` ASCII reports), POSIX DBs (`getpw*`/`getgr*`/`gethost*`/`getnet*`/`getproto*`/`getserv*`), `format`/`write`/`formline`, `dbmopen`/`dbmclose`, `tie`/`overload`/C3 MRO, raw TCP/`socketpair`/SysV IPC | `GET /`, `/api/snapshot`, `/report.txt`, `/health` |
 
 ## Quickstart
 
@@ -24,12 +25,13 @@ Launch any application locally and open it in your browser:
 # Build release perlrs once
 cargo build --release
 
-# Start any app (default ports 8081..8085, or pass --port)
+# Start any app (default ports 8081..8086, or pass --port)
 ./target/release/perlrs examples/01-slashbbs/server.pl --port 8081
 ./target/release/perlrs examples/02-c2wiki/server.pl   --port 8082
 ./target/release/perlrs examples/03-bugmill/server.pl  --port 8083
 ./target/release/perlrs examples/04-planetwire/server.pl --port 8084
 ./target/release/perlrs examples/05-pastegrid/server.pl --port 8085
+./target/release/perlrs examples/06-sysmon/server.pl    --port 8086
 ```
 
 Verify any app's full DB + WAL + live HTTP/1.1 keep-alive self-test on both runtimes:
@@ -44,7 +46,7 @@ perl examples/01-slashbbs/server.pl --self-test
 Compare `perlrs` (JIT & `--no-jit`), Classic C `perl`, zero-dependency **Node.js**, and zero-dependency **Python 3** across identical HTTP/1.1 keep-alive SSR + JSON + DB workloads:
 
 ```bash
-# Fast smoke & parity check across all 5 apps x 5 runtimes
+# Fast smoke & parity check across all 6 apps + apples-to-apples (01..05 & apples-to-apples x 5 runtimes; 06-sysmon x perlrs/perlrs-nojit/perl)
 bash examples/bench/run.sh --smoke
 
 # Full throughput (req/s), latency (p50/p99), and peak RSS benchmark

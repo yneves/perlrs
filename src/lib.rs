@@ -8,6 +8,7 @@ pub mod intern;
 pub mod jit;
 pub mod lexer;
 pub mod parser;
+pub mod perlfunc_ext;
 pub mod platform;
 pub mod regex_engine;
 pub mod stdlib;

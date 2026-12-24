@@ -112,6 +112,10 @@ pub enum TokenKind {
     ShrEq,
 
     LineFile(String),
+    FormatDecl {
+        name: String,
+        body: String,
+    },
     Eof,
 }
 
@@ -154,6 +158,7 @@ pub struct Lexer {
     paren_is_cond: Vec<bool>,
     last_rparen_was_cond: bool,
     pending_line_file: Option<String>,
+    utf8_mode: bool,
 }
 
 impl Lexer {
@@ -179,7 +184,18 @@ impl Lexer {
             paren_is_cond: Vec::new(),
             last_rparen_was_cond: false,
             pending_line_file: None,
+            utf8_mode: false,
         }
+    }
+
+    #[inline]
+    fn is_ident_start(&self, c: char) -> bool {
+        c.is_ascii_alphabetic() || c == '_' || (self.utf8_mode && c.is_alphabetic())
+    }
+
+    #[inline]
+    fn is_ident_cont(&self, c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_' || (self.utf8_mode && c.is_alphanumeric())
     }
 
     pub fn tokenize_all(mut self) -> Result<(Vec<Token>, Option<String>), String> {
@@ -865,10 +881,10 @@ impl Lexer {
                 } else if expect
                     && self
                         .peek()
-                        .map(|c| c.is_ascii_alphabetic() || c == '_' || c == '{')
+                        .map(|c| self.is_ident_start(c) || c == '{' || c == ':' || c == '$')
                         .unwrap_or(false)
                 {
-                    if self.peek() == Some('{') {
+                    if self.peek() == Some('{') || self.peek() == Some('$') {
                         self.expect_term = true;
                         TokenKind::Star
                     } else {
@@ -1219,7 +1235,7 @@ impl Lexer {
                 self.prev_word = None;
                 num
             }
-            c if c.is_ascii_alphabetic() || c == '_' => {
+            c if self.is_ident_start(c) => {
                 let tok = self.lex_word_or_quotelike(expect)?;
                 tok
             }
@@ -1467,7 +1483,7 @@ impl Lexer {
     fn read_qualified_ident_inner(&mut self, allow_quotelike_apostrophe: bool) -> String {
         let mut s = String::new();
         while let Some(ch) = self.peek() {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
+            if self.is_ident_cont(ch) {
                 s.push(ch);
                 self.bump();
             } else if ch == ':' && self.peek_at(1) == Some(':') {
@@ -1479,7 +1495,7 @@ impl Lexer {
             } else if ch == '\''
                 && self
                     .peek_at(1)
-                    .map(|c| c.is_ascii_alphabetic() || c == '_')
+                    .map(|c| self.is_ident_start(c))
                     .unwrap_or(false)
             {
                 if !allow_quotelike_apostrophe
@@ -1501,7 +1517,7 @@ impl Lexer {
         let Some(ch) = self.peek() else {
             return String::new();
         };
-        if ch.is_ascii_alphabetic() || ch == '_' {
+        if self.is_ident_start(ch) {
             return self.read_qualified_ident();
         }
         if ch == ':' && self.peek_at(1) == Some(':') {
@@ -1541,7 +1557,99 @@ impl Lexer {
     fn lex_word_or_quotelike(&mut self, expect: bool) -> Result<TokenKind, String> {
         let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
         let after_sub = matches!(self.prev_word.as_deref(), Some("sub"));
+        let word_start = self.pos;
         let word = self.read_qualified_ident_inner(after_arrow || after_sub);
+
+        if word == "utf8" {
+            if self.prev_word.as_deref() == Some("use") {
+                self.utf8_mode = true;
+            } else if self.prev_word.as_deref() == Some("no") {
+                self.utf8_mode = false;
+            }
+        }
+
+        // Classic Perl repeat operator without space before digits: `"a" x5`, `(1) x10`
+        if !expect
+            && !after_arrow
+            && !after_sub
+            && word.starts_with('x')
+            && word.len() >= 2
+            && word[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            self.pos = word_start + 1;
+            self.expect_term = true;
+            self.prev_word = Some("x".to_owned());
+            return Ok(TokenKind::Ident("x".to_owned()));
+        }
+
+        // Classic Perl `format [NAME] = \n ... \n .`
+        if word == "format" && !after_arrow && !after_sub {
+            let saved_pos = self.pos;
+            let saved_line = self.line;
+            while matches!(self.peek(), Some(' ') | Some('\t')) {
+                self.bump();
+            }
+            let fmt_name = if self
+                .peek()
+                .map(|c| c.is_ascii_alphabetic() || c == '_')
+                .unwrap_or(false)
+            {
+                self.read_qualified_ident()
+            } else {
+                "STDOUT".to_owned()
+            };
+            while matches!(self.peek(), Some(' ') | Some('\t')) {
+                self.bump();
+            }
+            if self.peek() == Some('=') && self.peek_at(1) != Some('>') && self.peek_at(1) != Some('=') {
+                self.bump(); // '='
+                while matches!(self.peek(), Some(' ') | Some('\t')) {
+                    self.bump();
+                }
+                if self.peek() == Some('#') {
+                    while let Some(c) = self.peek() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                }
+                if self.peek() == Some('\r') {
+                    self.bump();
+                }
+                if self.peek() == Some('\n') {
+                    self.bump();
+                    let mut body = String::new();
+                    loop {
+                        if self.pos >= self.chars.len() {
+                            break;
+                        }
+                        let mut line_s = String::new();
+                        while let Some(c) = self.bump() {
+                            if c == '\n' {
+                                break;
+                            }
+                            if c != '\r' {
+                                line_s.push(c);
+                            }
+                        }
+                        if line_s == "." {
+                            break;
+                        }
+                        body.push_str(&line_s);
+                        body.push('\n');
+                    }
+                    self.expect_term = true;
+                    self.prev_word = None;
+                    return Ok(TokenKind::FormatDecl {
+                        name: fmt_name,
+                        body,
+                    });
+                }
+            }
+            self.pos = saved_pos;
+            self.line = saved_line;
+        }
 
         // Capture __DATA__ / __END__
         if word == "__DATA__" || word == "__END__" {
@@ -1579,7 +1687,8 @@ impl Lexer {
                         Some('=') => self.peek_after_ws_at(1) != Some('>') && self.peek_after_ws_at(1) != Some('='),
                         Some('-') => self.peek_after_ws_at(1) != Some('>'),
                         Some(';') => matches!(word.as_str(), "q" | "qq" | "qw" | "qx") || had_comment_or_nl,
-                        Some(':') | Some(',') | Some(')') | Some('}') | Some(']') => false,
+                        Some(',') => self.peek() == Some(','),
+                        Some(':') | Some(')') | Some('}') | Some(']') => false,
                         Some(c) if c.is_ascii_alphanumeric() || c == '_' => false,
                         Some(_) => true,
                         None => false,
@@ -1686,6 +1795,7 @@ impl Lexer {
                 | "accept" | "connect" | "setsockopt" | "getsockopt" | "getsockname"
                 | "getpeername" | "shutdown" | "send" | "recv" | "socketpair"
                 | "last" | "next" | "redo" | "goto" | "new" | "package" | "sub" | "elsif"
+                | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
         );
 
         Ok(TokenKind::Ident(word))
@@ -1894,7 +2004,7 @@ impl Lexer {
             if keep_escapes && ch == '\n' && !self.pending_heredocs.is_empty() {
                 self.collect_heredocs()?;
             }
-            if ch == '\\' {
+            if ch == '\\' && close != '\\' {
                 if let Some(next) = self.bump() {
                     if keep_escapes {
                         if next == close || next == open {
@@ -1944,7 +2054,7 @@ impl Lexer {
         let mut rx_heredocs: Vec<(u32, PendingHeredoc)> = Vec::new();
         let mut out = String::new();
         while let Some(ch) = self.bump() {
-            if ch == '\\' {
+            if ch == '\\' && close != '\\' {
                 if let Some(next) = self.bump() {
                     if next == close && !paired {
                         out.push(next);
@@ -2031,7 +2141,7 @@ impl Lexer {
             if keep_escapes && ch == '\n' && !self.pending_heredocs.is_empty() {
                 self.collect_heredocs()?;
             }
-            if ch == '\\' {
+            if ch == '\\' && close != '\\' {
                 if let Some(next) = self.bump() {
                     if keep_escapes {
                         if next == close {
@@ -2320,6 +2430,15 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                                     i += 1;
                                     continue;
                                 }
+                            } else if let Some(ch) = lookup_unicode_char_name(trimmed) {
+                                if in_regex {
+                                    lit.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                } else {
+                                    lit.push(ch);
+                                }
+                                i = end;
+                                i += 1;
+                                continue;
                             }
                         }
                     }
@@ -2623,7 +2742,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 || matches!(
                     next,
                     '!' | '@' | '?' | '.' | '/' | '\\' | ',' | '"' | '|' | '&' | '`' | '\'' | '+'
-                        | ']'
+                        | '-' | ']'
                 )
             {
                 if !lit.is_empty() {
@@ -3016,4 +3135,96 @@ pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
         }
     }
     out
+}
+
+fn lookup_unicode_char_name(name: &str) -> Option<char> {
+    let up = name.trim().to_ascii_uppercase();
+    // Single-letter ASCII names: LATIN CAPITAL LETTER X / LATIN SMALL LETTER X
+    if let Some(rest) = up.strip_prefix("LATIN CAPITAL LETTER ") {
+        if rest.len() == 1 {
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_uppercase() {
+                return Some(b as char);
+            }
+        }
+    }
+    if let Some(rest) = up.strip_prefix("LATIN SMALL LETTER ") {
+        if rest.len() == 1 {
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_uppercase() {
+                return Some((b + 32) as char);
+            }
+        }
+    }
+    Some(match up.as_str() {
+        "NULL" | "NUL" => '\u{0000}',
+        "CHARACTER TABULATION" | "TAB" | "HT" => '\t',
+        "LINE FEED" | "LF" | "NEW LINE" | "NL" => '\n',
+        "LINE TABULATION" | "VT" => '\u{000B}',
+        "FORM FEED" | "FF" => '\u{000C}',
+        "CARRIAGE RETURN" | "CR" => '\r',
+        "ESCAPE" | "ESC" => '\u{001B}',
+        "SPACE" | "SP" => ' ',
+        "EXCLAMATION MARK" => '!',
+        "QUOTATION MARK" => '"',
+        "NUMBER SIGN" => '#',
+        "DOLLAR SIGN" => '$',
+        "PERCENT SIGN" => '%',
+        "AMPERSAND" => '&',
+        "APOSTROPHE" => '\'',
+        "LEFT PARENTHESIS" => '(',
+        "RIGHT PARENTHESIS" => ')',
+        "ASTERISK" => '*',
+        "PLUS SIGN" => '+',
+        "COMMA" => ',',
+        "HYPHEN-MINUS" => '-',
+        "FULL STOP" => '.',
+        "SOLIDUS" => '/',
+        "COLON" => ':',
+        "SEMICOLON" => ';',
+        "LESS-THAN SIGN" => '<',
+        "EQUALS SIGN" => '=',
+        "GREATER-THAN SIGN" => '>',
+        "QUESTION MARK" => '?',
+        "COMMERCIAL AT" => '@',
+        "LEFT SQUARE BRACKET" => '[',
+        "REVERSE SOLIDUS" => '\\',
+        "RIGHT SQUARE BRACKET" => ']',
+        "CIRCUMFLEX ACCENT" => '^',
+        "LOW LINE" => '_',
+        "GRAVE ACCENT" => '`',
+        "LEFT CURLY BRACKET" => '{',
+        "VERTICAL LINE" => '|',
+        "RIGHT CURLY BRACKET" => '}',
+        "TILDE" => '~',
+        "DELETE" | "DEL" => '\u{007F}',
+        "NEXT LINE" | "NEL" => '\u{0085}',
+        "NO-BREAK SPACE" | "NBSP" => '\u{00A0}',
+        "LATIN SMALL LETTER SHARP S" => '\u{00DF}',
+        "LATIN CAPITAL LETTER SHARP S" => '\u{1E9E}',
+        "LATIN SMALL LETTER Y WITH DIAERESIS" => '\u{00FF}',
+        "LATIN CAPITAL LETTER Y WITH DIAERESIS" => '\u{0178}',
+        "LATIN SMALL LETTER LONG S" => '\u{017F}',
+        "LATIN CAPITAL LETTER I WITH DOT ABOVE" => '\u{0130}',
+        "LATIN SMALL LETTER DOTLESS I" => '\u{0131}',
+        "GREEK SMALL LETTER MU" => '\u{03BC}',
+        "MICRO SIGN" => '\u{00B5}',
+        "ZERO WIDTH NON-JOINER" | "ZWNJ" => '\u{200C}',
+        "ZERO WIDTH JOINER" | "ZWJ" => '\u{200D}',
+        "LINE SEPARATOR" => '\u{2028}',
+        "PARAGRAPH SEPARATOR" => '\u{2029}',
+        "KELVIN SIGN" => '\u{212A}',
+        "ANGSTROM SIGN" => '\u{212B}',
+        "LATIN SMALL LIGATURE FF" => '\u{FB00}',
+        "LATIN SMALL LIGATURE FI" => '\u{FB01}',
+        "LATIN SMALL LIGATURE FL" => '\u{FB02}',
+        "LATIN SMALL LIGATURE FFI" => '\u{FB03}',
+        "LATIN SMALL LIGATURE FFL" => '\u{FB04}',
+        "LATIN SMALL LIGATURE LONG S T" => '\u{FB05}',
+        "LATIN SMALL LIGATURE ST" => '\u{FB06}',
+        "IDEOGRAPHIC SPACE" => '\u{3000}',
+        "BOM" | "BYTE ORDER MARK" | "ZERO WIDTH NO-BREAK SPACE" => '\u{FEFF}',
+        "REPLACEMENT CHARACTER" => '\u{FFFD}',
+        _ => return None,
+    })
 }

@@ -416,6 +416,8 @@ mod posix_imp {
         fn shutdown(fd: i32, how: i32) -> i32;
         fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize;
         fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> isize;
+        fn getuid() -> u32;
+        fn geteuid() -> u32;
     }
 
     static PENDING_SIGNALS: AtomicU64 = AtomicU64::new(0);
@@ -429,6 +431,23 @@ mod posix_imp {
     #[inline]
     pub fn os_last_errno() -> i32 {
         unsafe { *abi::errno_ptr() }
+    }
+
+    #[inline]
+    pub fn os_set_last_errno(e: i32) {
+        unsafe {
+            *abi::errno_ptr() = e;
+        }
+    }
+
+    #[inline]
+    pub fn os_getuid() -> u32 {
+        unsafe { getuid() }
+    }
+
+    #[inline]
+    pub fn os_geteuid() -> u32 {
+        unsafe { geteuid() }
     }
 
     pub fn os_strerror(errno: i32) -> String {
@@ -1300,6 +1319,9 @@ mod posix_imp {
         ENOSYS_ERR
     }
 
+    #[inline]
+    pub fn os_set_last_errno(_e: i32) {}
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn os_strerror(errno: i32) -> String {
         let msg = std::io::Error::from_raw_os_error(errno).to_string();
@@ -1449,13 +1471,17 @@ mod posix_imp {
         }
         0.0
     }
+
+    pub fn os_getuid() -> u32 { 0 }
+    pub fn os_geteuid() -> u32 { 0 }
 }
 
 pub use posix_imp::{
     has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock,
     os_flush_stdio,
-    os_fork, os_getsockopt_int, os_install_sig_handler, os_kill, os_last_errno, os_lseek_fd,
-    os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_nonblock,
+    os_fork, os_geteuid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_lseek_fd,
+    os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_last_errno,
+    os_set_nonblock,
     os_setsockopt_int, os_shutdown_fd, os_sleep_interruptible, os_socketpair, os_strerror,
     os_waitpid, os_write_fd, sig_name_to_num, sig_num_to_name, take_pending_signals, AF_INET,
     AF_UNIX, F_DUPFD, F_GETFL, F_SETFL, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,

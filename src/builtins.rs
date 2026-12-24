@@ -230,7 +230,7 @@ fn find_method_on_obj(vm: &mut Vm, obj: Value, method: SymId) -> Option<Value> {
     vm.find_sub_in_pkg(SymId::UNIVERSAL, method)
 }
 
-fn call_tied_method_opt(
+pub(crate) fn call_tied_method_opt(
     vm: &mut Vm,
     tie_obj: Value,
     method: SymId,
@@ -578,6 +578,7 @@ pub fn call_builtin(
             }
             let len = args[2].to_i64(&vm.heap).max(0) as usize;
             let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
+                set_os_errno(vm, 9);
                 return Ok(Value::UNDEF);
             };
             let (res, is_bin, is_utf8) = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
@@ -1201,21 +1202,47 @@ pub fn call_builtin(
             if args.len() < 2 {
                 return Ok(Value::from_i48_unchecked(-1));
             }
-            let hay_ascii = args[0]
-                .as_heap()
-                .and_then(|sid| vm.heap.str_is_ascii(sid));
-            let hay = args[0].to_perl_string(&vm.heap, &vm.interner);
-            let needle = args[1].to_perl_string(&vm.heap, &vm.interner);
+            let hay_ov = if args[0].is_heap() && !vm.overloads.is_empty() {
+                Some(vm.overload_to_perl_string(args[0])?)
+            } else {
+                None
+            };
+            let needle_ov = if args[1].is_heap() && !vm.overloads.is_empty() {
+                Some(vm.overload_to_perl_string(args[1])?)
+            } else {
+                None
+            };
+            let hay_ascii = if hay_ov.is_some() {
+                None
+            } else {
+                args[0].as_heap().and_then(|sid| vm.heap.str_is_ascii(sid))
+            };
+            let hay_cow;
+            let hay: &str = match &hay_ov {
+                Some(s) => s.as_str(),
+                None => {
+                    hay_cow = args[0].to_perl_string(&vm.heap, &vm.interner);
+                    &hay_cow
+                }
+            };
+            let needle_cow;
+            let needle: &str = match &needle_ov {
+                Some(s) => s.as_str(),
+                None => {
+                    needle_cow = args[1].to_perl_string(&vm.heap, &vm.interner);
+                    &needle_cow
+                }
+            };
             let pos = args.get(2).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
             if hay_ascii.unwrap_or_else(|| hay.is_ascii()) {
                 let byte_pos = pos.min(hay.len());
-                return match hay[byte_pos..].find(&*needle) {
+                return match hay[byte_pos..].find(needle) {
                     Some(rel) => Ok(Value::from_i48_unchecked((byte_pos + rel) as i64)),
                     None => Ok(Value::from_i48_unchecked(-1)),
                 };
             }
             let byte_pos = hay.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(hay.len());
-            match hay[byte_pos..].find(&*needle) {
+            match hay[byte_pos..].find(needle) {
                 Some(rel) => {
                     let abs = byte_pos + rel;
                     let char_idx = hay[..abs].chars().count() as i64;
@@ -1228,16 +1255,46 @@ pub fn call_builtin(
             if args.len() < 2 {
                 return Ok(Value::from_i48_unchecked(-1));
             }
-            let hay = args[0].to_perl_string(&vm.heap, &vm.interner);
-            let needle = args[1].to_perl_string(&vm.heap, &vm.interner);
-            let limit_chars = args
-                .get(2)
-                .map(|v| v.to_i64(&vm.heap).max(0) as usize);
+            let hay_ov = if args[0].is_heap() && !vm.overloads.is_empty() {
+                Some(vm.overload_to_perl_string(args[0])?)
+            } else {
+                None
+            };
+            let needle_ov = if args[1].is_heap() && !vm.overloads.is_empty() {
+                Some(vm.overload_to_perl_string(args[1])?)
+            } else {
+                None
+            };
+            let hay_cow;
+            let hay: &str = match &hay_ov {
+                Some(s) => s.as_str(),
+                None => {
+                    hay_cow = args[0].to_perl_string(&vm.heap, &vm.interner);
+                    &hay_cow
+                }
+            };
+            let needle_cow;
+            let needle: &str = match &needle_ov {
+                Some(s) => s.as_str(),
+                None => {
+                    needle_cow = args[1].to_perl_string(&vm.heap, &vm.interner);
+                    &needle_cow
+                }
+            };
+            let limit_chars = if let Some(v) = args.get(2) {
+                let raw = v.to_i64(&vm.heap);
+                if raw < 0 {
+                    return Ok(Value::from_i48_unchecked(if needle.is_empty() { 0 } else { -1 }));
+                }
+                Some(raw as usize)
+            } else {
+                None
+            };
             if hay.is_ascii() && needle.is_ascii() {
                 let search_end = limit_chars
                     .map(|lc| lc.saturating_add(needle.len()).min(hay.len()))
                     .unwrap_or(hay.len());
-                return match hay[..search_end].rfind(&*needle) {
+                return match hay[..search_end].rfind(needle) {
                     Some(abs) => Ok(Value::from_i48_unchecked(abs as i64)),
                     None => Ok(Value::from_i48_unchecked(-1)),
                 };
@@ -1251,7 +1308,7 @@ pub fn call_builtin(
             } else {
                 hay.len()
             };
-            match hay[..search_end].rfind(&*needle) {
+            match hay[..search_end].rfind(needle) {
                 Some(abs) => {
                     let char_idx = hay[..abs].chars().count() as i64;
                     Ok(Value::from_i48_unchecked(char_idx))
@@ -1324,6 +1381,9 @@ pub fn call_builtin(
         BuiltinId::Hex => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
+            if s.chars().any(|c| (c as u32) > 0xFF) {
+                return Err("Wide character in hex\n".to_owned());
+            }
             let s = s.trim();
             let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
             let val = u64::from_str_radix(s, 16).unwrap_or(0) as i64;
@@ -1332,6 +1392,9 @@ pub fn call_builtin(
         BuiltinId::Oct => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
+            if s.chars().any(|c| (c as u32) > 0xFF) {
+                return Err("Wide character in oct\n".to_owned());
+            }
             let s = s.trim();
             let val = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
                 u64::from_str_radix(h, 16).unwrap_or(0) as i64
@@ -1632,6 +1695,9 @@ pub fn call_builtin(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
+            if vm.readonly_ids.contains(&arr_id) {
+                return Err("Modification of a read-only value attempted\n".to_owned());
+            }
             for &v in &args[1..] {
                 vm.heap.retain(v);
             }
@@ -1775,7 +1841,9 @@ pub fn call_builtin(
             let Some(id) = h.as_ref_target(&vm.heap).or_else(|| h.as_heap()) else {
                 return Ok(Value::ZERO);
             };
-            vm.each_iters.remove(&id.0);
+            if !vm.each_iters.is_empty() {
+                vm.each_iters.remove(&id.0);
+            }
             if let Some(&tie_obj) = vm.tied_hashes.get(&id) {
                 let mut key_vals = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
@@ -1812,6 +1880,14 @@ pub fn call_builtin(
                 }
                 return Ok(Value::from_i48_unchecked(sz as i64));
             }
+            if ctx != Context::List {
+                let count = match vm.heap.get(id) {
+                    Some(HeapObj::Hash(map)) => map.len() as i64,
+                    Some(HeapObj::Array(arr)) => arr.len() as i64,
+                    _ => 0,
+                };
+                return Ok(Value::from_i48_unchecked(count));
+            }
             let keys: Vec<String> = match vm.heap.get(id) {
                 Some(HeapObj::Hash(map)) => map.keys_vec(),
                 Some(HeapObj::Array(arr)) => (0..arr.len()).map(|i| i.to_string()).collect(),
@@ -1834,7 +1910,9 @@ pub fn call_builtin(
             let Some(id) = h.as_ref_target(&vm.heap).or_else(|| h.as_heap()) else {
                 return Ok(Value::ZERO);
             };
-            vm.each_iters.remove(&id.0);
+            if !vm.each_iters.is_empty() {
+                vm.each_iters.remove(&id.0);
+            }
             if let Some(&tie_obj) = vm.tied_hashes.get(&id) {
                 let mut val_list = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
@@ -1884,6 +1962,14 @@ pub fn call_builtin(
                     }
                 }
                 return Ok(Value::from_i48_unchecked(sz as i64));
+            }
+            if ctx != Context::List {
+                let count = match vm.heap.get(id) {
+                    Some(HeapObj::Hash(map)) => map.len() as i64,
+                    Some(HeapObj::Array(arr)) => arr.len() as i64,
+                    _ => 0,
+                };
+                return Ok(Value::from_i48_unchecked(count));
             }
             let vals: Vec<Value> = match vm.heap.get(id) {
                 Some(HeapObj::Hash(map)) => map.values_vec(),
@@ -2028,18 +2114,19 @@ pub fn call_builtin(
             }
         }
         BuiltinId::Ref => {
+            let empty_sstr = Value::from_small_str("").unwrap();
             let Some(&v) = args.first() else {
-                return Ok(vm.heap.alloc_str(String::new()));
+                return Ok(empty_sstr);
             };
             let Some(target) = v.as_blessable_or_target(&vm.heap) else {
-                return Ok(vm.heap.alloc_str(String::new()));
+                return Ok(empty_sstr);
             };
-            let name = if let Some(pkg) = vm.heap.blessed(target) {
-                vm.interner.resolve(pkg).to_owned()
+            if let Some(pkg) = vm.heap.blessed(target) {
+                let name = vm.interner.resolve(pkg);
+                Ok(vm.heap.alloc_str_val(name))
             } else {
-                vm.heap.reftype_str(target).to_owned()
-            };
-            Ok(vm.heap.alloc_str(name))
+                Ok(vm.heap.alloc_str_val(vm.heap.reftype_str(target)))
+            }
         }
         BuiltinId::Bless => {
             let Some(&r) = args.first() else {
@@ -2515,6 +2602,19 @@ pub fn call_builtin(
             }
         }
         BuiltinId::Sysopen => builtin_sysopen(vm, &args),
+        other => call_builtin_ext(vm, other, args, ctx),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn call_builtin_ext(
+    vm: &mut Vm,
+    id: BuiltinId,
+    args: Vec<Value>,
+    ctx: Context,
+) -> VmResult<Value> {
+    match id {
         BuiltinId::Sysread => builtin_sysread(vm, &args),
         BuiltinId::Syswrite => builtin_syswrite(vm, &args),
         BuiltinId::Sysseek => builtin_sysseek(vm, &args),
@@ -2532,6 +2632,371 @@ pub fn call_builtin(
         BuiltinId::Recv => builtin_recv(vm, &args),
         BuiltinId::Socketpair => builtin_socketpair(vm, &args),
         BuiltinId::Getppid => Ok(Value::from_i64(platform_getppid(), &mut vm.heap)),
+        BuiltinId::Rewinddir => builtin_rewinddir(vm, &args),
+        BuiltinId::Seekdir => builtin_seekdir(vm, &args),
+        BuiltinId::Telldir => builtin_telldir(vm, &args),
+        BuiltinId::Times => builtin_times(vm, ctx),
+        BuiltinId::Getlogin => Ok(match crate::perlfunc_ext::os_getlogin() {
+            Some(s) => vm.heap.alloc_str(s),
+            None => Value::UNDEF,
+        }),
+        BuiltinId::Getpgrp => {
+            let pid = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            match crate::perlfunc_ext::os_getpgrp(pid) {
+                Ok(pg) => Ok(Value::from_i64(pg as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Setpgrp => {
+            let pid = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let pgrp = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            match crate::perlfunc_ext::os_setpgrp(pid, pgrp) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Getpriority => {
+            let which = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let who = args.get(1).map(|v| v.to_i64(&vm.heap) as u32).unwrap_or(0);
+            match crate::perlfunc_ext::os_getpriority(which, who) {
+                Ok(p) => Ok(Value::from_i64(p as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Setpriority => {
+            let which = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let who = args.get(1).map(|v| v.to_i64(&vm.heap) as u32).unwrap_or(0);
+            let prio = args.get(2).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            match crate::perlfunc_ext::os_setpriority(which, who, prio) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Chroot => {
+            let path = if let Some(a) = args.first() {
+                a.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            } else {
+                vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE)
+                    .to_perl_string(&vm.heap, &vm.interner)
+                    .into_owned()
+            };
+            match crate::perlfunc_ext::os_chroot(&path) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::ZERO)
+                }
+            }
+        }
+        BuiltinId::Crypt => {
+            let plain = args
+                .first()
+                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                .unwrap_or_default();
+            let salt = args
+                .get(1)
+                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                .unwrap_or_default();
+            Ok(vm.heap.alloc_str(crate::perlfunc_ext::perl_crypt(&plain, &salt)))
+        }
+        BuiltinId::Ioctl => builtin_ioctl(vm, &args),
+        BuiltinId::Syscall => builtin_syscall(vm, &args),
+        BuiltinId::Getpwent => Ok(pw_to_perl(vm, crate::perlfunc_ext::os_getpwent(), ctx, false)),
+        BuiltinId::Getpwnam => {
+            let name = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            Ok(pw_to_perl(vm, crate::perlfunc_ext::os_getpwnam(&name), ctx, true))
+        }
+        BuiltinId::Getpwuid => {
+            let uid = args.first().map(|v| v.to_i64(&vm.heap) as u32).unwrap_or(0);
+            Ok(pw_to_perl(vm, crate::perlfunc_ext::os_getpwuid(uid), ctx, false))
+        }
+        BuiltinId::Setpwent => {
+            crate::perlfunc_ext::os_setpwent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Endpwent => {
+            crate::perlfunc_ext::os_endpwent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Getgrent => Ok(gr_to_perl(vm, crate::perlfunc_ext::os_getgrent(), ctx, false)),
+        BuiltinId::Getgrnam => {
+            let name = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            Ok(gr_to_perl(vm, crate::perlfunc_ext::os_getgrnam(&name), ctx, true))
+        }
+        BuiltinId::Getgrgid => {
+            let gid = args.first().map(|v| v.to_i64(&vm.heap) as u32).unwrap_or(0);
+            Ok(gr_to_perl(vm, crate::perlfunc_ext::os_getgrgid(gid), ctx, false))
+        }
+        BuiltinId::Setgrent => {
+            crate::perlfunc_ext::os_setgrent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Endgrent => {
+            crate::perlfunc_ext::os_endgrent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Gethostent => Ok(host_to_perl(vm, crate::perlfunc_ext::os_gethostent(), ctx, false)),
+        BuiltinId::Gethostbyname => {
+            let name = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            Ok(host_to_perl(vm, crate::perlfunc_ext::os_gethostbyname(&name), ctx, true))
+        }
+        BuiltinId::Gethostbyaddr => {
+            let raw = args
+                .first()
+                .map(|v| {
+                    let s = v.to_perl_string(&vm.heap, &vm.interner);
+                    perl_str_to_raw_bytes(&s, false)
+                })
+                .unwrap_or_default();
+            Ok(host_to_perl(vm, crate::perlfunc_ext::os_gethostbyaddr(&raw), ctx, false))
+        }
+        BuiltinId::Sethostent => {
+            crate::perlfunc_ext::os_sethostent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Endhostent => {
+            crate::perlfunc_ext::os_endhostent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Getnetent => Ok(net_to_perl(vm, crate::perlfunc_ext::os_getnetent(), ctx, false)),
+        BuiltinId::Getnetbyname => {
+            let name = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            Ok(net_to_perl(vm, crate::perlfunc_ext::os_getnetbyname(&name), ctx, true))
+        }
+        BuiltinId::Getnetbyaddr => {
+            let net = args.first().map(|v| v.to_i64(&vm.heap) as u32).unwrap_or(0);
+            Ok(net_to_perl(vm, crate::perlfunc_ext::os_getnetbyaddr(net), ctx, false))
+        }
+        BuiltinId::Setnetent => {
+            crate::perlfunc_ext::os_setnetent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Endnetent => {
+            crate::perlfunc_ext::os_endnetent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Getprotoent => Ok(proto_to_perl(vm, crate::perlfunc_ext::os_getprotoent(), ctx, false)),
+        BuiltinId::Getprotobyname => {
+            let name = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            Ok(proto_to_perl(vm, crate::perlfunc_ext::os_getprotobyname(&name), ctx, true))
+        }
+        BuiltinId::Getprotobynumber => {
+            let num = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            Ok(proto_to_perl(vm, crate::perlfunc_ext::os_getprotobynumber(num), ctx, false))
+        }
+        BuiltinId::Setprotoent => {
+            crate::perlfunc_ext::os_setprotoent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Endprotoent => {
+            crate::perlfunc_ext::os_endprotoent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Getservent => Ok(serv_to_perl(vm, crate::perlfunc_ext::os_getservent(), ctx, false)),
+        BuiltinId::Getservbyname => {
+            let name = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            let proto = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            Ok(serv_to_perl(vm, crate::perlfunc_ext::os_getservbyname(&name, &proto), ctx, true))
+        }
+        BuiltinId::Getservbyport => {
+            let port = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let proto = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            Ok(serv_to_perl(vm, crate::perlfunc_ext::os_getservbyport(port, &proto), ctx, false))
+        }
+        BuiltinId::Setservent => {
+            crate::perlfunc_ext::os_setservent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Endservent => {
+            crate::perlfunc_ext::os_endservent();
+            Ok(Value::ONE)
+        }
+        BuiltinId::Shmget => {
+            let key = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let size = args.get(1).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
+            let flags = args.get(2).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            match crate::perlfunc_ext::os_shmget(key, size, flags) {
+                Ok(id) => Ok(Value::from_i64(id as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Shmctl => builtin_shmctl(vm, &args),
+        BuiltinId::Shmread => builtin_shmread(vm, &args),
+        BuiltinId::Shmwrite => builtin_shmwrite(vm, &args),
+        BuiltinId::Semget => {
+            let key = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let nsems = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(1);
+            let flags = args.get(2).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            match crate::perlfunc_ext::os_semget(key, nsems, flags) {
+                Ok(id) => Ok(Value::from_i64(id as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Semctl => {
+            let id = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let semnum = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let cmd = args.get(2).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let arg = args.get(3).map(|v| v.to_i64(&vm.heap) as usize).unwrap_or(0);
+            match crate::perlfunc_ext::os_semctl(id, semnum, cmd, arg) {
+                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Semop => {
+            let id = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let mut raw = args
+                .get(1)
+                .map(|v| perl_str_to_raw_bytes(&v.to_perl_string(&vm.heap, &vm.interner), false))
+                .unwrap_or_default();
+            match crate::perlfunc_ext::os_semop(id, &mut raw) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::FALSE)
+                }
+            }
+        }
+        BuiltinId::Msgget => {
+            let key = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let flags = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            match crate::perlfunc_ext::os_msgget(key, flags) {
+                Ok(id) => Ok(Value::from_i64(id as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Msgctl => builtin_msgctl(vm, &args),
+        BuiltinId::Msgsnd => {
+            let id = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let raw = args
+                .get(1)
+                .map(|v| perl_str_to_raw_bytes(&v.to_perl_string(&vm.heap, &vm.interner), false))
+                .unwrap_or_default();
+            let flags = args.get(2).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            match crate::perlfunc_ext::os_msgsnd(id, &raw, flags) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::FALSE)
+                }
+            }
+        }
+        BuiltinId::Msgrcv => builtin_msgrcv(vm, &args),
+        BuiltinId::Format => {
+            if args.len() >= 2 {
+                let fname = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let (pkg, sym) = split_pkg_sym(vm, &fname);
+                let closure = args[1];
+                vm.heap.retain(closure);
+                if let Some(old) = vm.formats.insert((pkg, sym), closure) {
+                    vm.heap.release(old);
+                }
+            }
+            Ok(Value::ONE)
+        }
+        BuiltinId::Formline => builtin_formline(vm, &args),
+        BuiltinId::Write => builtin_write(vm, &args),
+        BuiltinId::Dbmopen => builtin_dbmopen(vm, &args),
+        BuiltinId::Dbmclose => builtin_untie(vm, &args),
+        BuiltinId::Readpipe => builtin_readpipe(vm, &args, ctx),
+        BuiltinId::Reset => {
+            let spec = args
+                .first()
+                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                .unwrap_or_default();
+            vm.reset_pkg_globals(&spec);
+            Ok(Value::ONE)
+        }
+        BuiltinId::Study => Ok(Value::ONE),
+        BuiltinId::Lock => {
+            let v = args.first().copied().unwrap_or(Value::UNDEF);
+            vm.heap.retain(v);
+            Ok(v)
+        }
+        BuiltinId::Dump => {
+            crate::perlfunc_ext::os_abort();
+        }
+        BuiltinId::Import => Ok(Value::ONE),
+        BuiltinId::Chown => builtin_chown(vm, &args),
+        BuiltinId::Fcntl => builtin_fcntl(vm, &args),
+        BuiltinId::Link => {
+            if args.len() < 2 {
+                set_os_errno(vm, 22);
+                return Ok(Value::FALSE);
+            }
+            let old = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let new = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            match crate::perlfunc_ext::os_link(&old, &new) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::FALSE)
+                }
+            }
+        }
+        BuiltinId::Symlink => {
+            if args.len() < 2 {
+                set_os_errno(vm, 22);
+                return Ok(Value::FALSE);
+            }
+            let old = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let new = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            match crate::perlfunc_ext::os_symlink(&old, &new) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::FALSE)
+                }
+            }
+        }
+        BuiltinId::Readlink => {
+            let path = if let Some(a) = args.first() {
+                a.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            } else {
+                vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE)
+                    .to_perl_string(&vm.heap, &vm.interner)
+                    .into_owned()
+            };
+            match crate::perlfunc_ext::os_readlink(&path) {
+                Ok(target) => Ok(vm.heap.alloc_str(target)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            }
+        }
+        BuiltinId::Truncate => builtin_truncate(vm, &args),
+        BuiltinId::Umask => {
+            let mask = args.first().map(|v| v.to_i64(&vm.heap) as u32);
+            let prev = crate::perlfunc_ext::os_umask(mask);
+            Ok(Value::from_i64(prev as i64, &mut vm.heap))
+        }
+        BuiltinId::Utime => builtin_utime(vm, &args),
+        _ => unreachable!(),
     }
 }
 
@@ -4426,7 +4891,64 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
                 Value::ZERO
             }
         }
-        _ => Value::ONE,
+        'p' | 'S' | 'b' | 'c' | 'u' | 'g' | 'k' => {
+            #[cfg(unix)]
+            {
+                let mode = m.mode();
+                let hit = match flag {
+                    'p' => (mode & 0o170000) == 0o010000,
+                    'S' => (mode & 0o170000) == 0o140000,
+                    'b' => (mode & 0o170000) == 0o060000,
+                    'c' => (mode & 0o170000) == 0o020000,
+                    'u' => (mode & 0o4000) != 0,
+                    'g' => (mode & 0o2000) != 0,
+                    'k' => (mode & 0o1000) != 0,
+                    _ => false,
+                };
+                if hit { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+            }
+            #[cfg(not(unix))]
+            {
+                vm.heap.alloc_str(String::new())
+            }
+        }
+        'o' | 'O' => {
+            #[cfg(unix)]
+            {
+                let target_uid = if flag == 'o' {
+                    crate::platform::os_geteuid()
+                } else {
+                    crate::platform::os_getuid()
+                };
+                if m.uid() == target_uid {
+                    Value::ONE
+                } else {
+                    vm.heap.alloc_str(String::new())
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                Value::ONE
+            }
+        }
+        'T' | 'B' => {
+            let is_bin = if m.is_dir() {
+                true
+            } else {
+                fs::read(&path)
+                    .map(|bytes| {
+                        let sample = &bytes[..bytes.len().min(512)];
+                        sample.contains(&0)
+                            || (sample.len() > 0
+                                && sample.iter().filter(|&&b| b < 7 || (b > 13 && b < 32)).count() * 3
+                                    > sample.len())
+                    })
+                    .unwrap_or(false)
+            };
+            let hit = if flag == 'B' { is_bin } else { !is_bin };
+            if hit { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+        }
+        _ => vm.heap.alloc_str(String::new()),
     }
 }
 
@@ -5002,7 +5524,7 @@ fn perl_pack_slice(
 
         let (star, count) = parse_pack_count(chars, &mut i);
 
-        if ch == 'U' {
+        if ch == 'U' || ch == 'W' {
             promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
             let limit = if star { args.len().saturating_sub(*ai) } else { count };
             for _ in 0..limit {
@@ -5569,7 +6091,7 @@ fn perl_unpack_slice(
                     out.push(Value::from_f64(v));
                 }
             }
-            'U' => {
+            'U' | 'W' => {
                 let limit = if star {
                     data_chars.len().saturating_sub(*char_pos)
                 } else {
@@ -5710,3 +6232,1003 @@ fn epoch_to_tm(secs: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
 
 #[allow(dead_code)]
 fn _unused(_: FxHashMap<String, Value>, _: GcId) {}
+
+fn write_lvalue_cell_str(vm: &mut Vm, cell_val: Value, s: String) {
+    let new_v = vm.heap.alloc_str(s);
+    if let Some(id) = cell_val.as_ref_target(&vm.heap).or_else(|| cell_val.as_heap()) {
+        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
+            vm.heap.cell_set(id, new_v);
+            vm.heap.release(new_v);
+            return;
+        }
+    }
+    vm.heap.release(new_v);
+}
+
+fn builtin_rewinddir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let Some(&fh) = args.first() else {
+        set_os_errno(vm, 9);
+        return Ok(Value::FALSE);
+    };
+    let Some(io_id) = resolve_io_id_ext(vm, fh) else {
+        set_os_errno(vm, 9);
+        return Ok(Value::FALSE);
+    };
+    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+        if let IoInner::DirRead(_, ref mut pos) = io.inner {
+            *pos = 0;
+            return Ok(Value::ONE);
+        }
+    }
+    set_os_errno(vm, 9);
+    Ok(Value::FALSE)
+}
+
+fn builtin_seekdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let Some(&fh) = args.first() else {
+        set_os_errno(vm, 9);
+        return Ok(Value::FALSE);
+    };
+    let new_pos = args.get(1).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
+    let Some(io_id) = resolve_io_id_ext(vm, fh) else {
+        set_os_errno(vm, 9);
+        return Ok(Value::FALSE);
+    };
+    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+        if let IoInner::DirRead(ref entries, ref mut pos) = io.inner {
+            *pos = new_pos.min(entries.len());
+            return Ok(Value::ONE);
+        }
+    }
+    set_os_errno(vm, 9);
+    Ok(Value::FALSE)
+}
+
+fn builtin_telldir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let Some(&fh) = args.first() else {
+        set_os_errno(vm, 9);
+        return Ok(Value::from_i48_unchecked(-1));
+    };
+    let Some(io_id) = resolve_io_id_ext(vm, fh) else {
+        set_os_errno(vm, 9);
+        return Ok(Value::from_i48_unchecked(-1));
+    };
+    if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+        if let IoInner::DirRead(_, pos) = io.inner {
+            return Ok(Value::from_i64(pos as i64, &mut vm.heap));
+        }
+    }
+    set_os_errno(vm, 9);
+    Ok(Value::from_i48_unchecked(-1))
+}
+
+fn builtin_times(vm: &mut Vm, ctx: Context) -> VmResult<Value> {
+    let (u, s, cu, cs) = crate::perlfunc_ext::os_times();
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        vm.list_buf.push(Value::from_f64(u));
+        vm.list_buf.push(Value::from_f64(s));
+        vm.list_buf.push(Value::from_f64(cu));
+        vm.list_buf.push(Value::from_f64(cs));
+        vm.list_written = true;
+    }
+    Ok(Value::from_f64(u))
+}
+
+fn builtin_ioctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 2 {
+        set_os_errno(vm, 22);
+        return Ok(Value::UNDEF);
+    }
+    let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
+        set_os_errno(vm, 9);
+        return Ok(Value::UNDEF);
+    };
+    let req = args[1].to_i64(&vm.heap) as usize;
+    let fd_opt = match vm.heap.get(io_id) {
+        Some(HeapObj::Io(io)) => io.fileno(),
+        _ => None,
+    };
+    let Some(fd) = fd_opt else {
+        set_os_errno(vm, 9);
+        return Ok(Value::UNDEF);
+    };
+    if let Some(&arg2) = args.get(2) {
+        if !arg2.is_heap() && !arg2.is_small_str() && !arg2.is_undef() {
+            let iv = arg2.to_i64(&vm.heap) as usize;
+            return match crate::perlfunc_ext::os_ioctl_int(fd, req, iv) {
+                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            };
+        }
+        let cur = read_lvalue_slot(vm, arg2);
+        if !cur.is_heap() && !cur.is_small_str() && !cur.is_undef() {
+            let iv = cur.to_i64(&vm.heap) as usize;
+            return match crate::perlfunc_ext::os_ioctl_int(fd, req, iv) {
+                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            };
+        }
+        let mut raw = perl_str_to_raw_bytes(&cur.to_perl_string(&vm.heap, &vm.interner), false);
+        let orig_len = raw.len();
+        if raw.len() < 256 {
+            raw.resize(256, 0);
+        }
+        return match crate::perlfunc_ext::os_ioctl(fd, req, &mut raw) {
+            Ok(rc) => {
+                let keep_len = if orig_len > 0 { orig_len } else { raw.len() };
+                raw.truncate(keep_len);
+                let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&raw));
+                write_lvalue_slot(vm, arg2, nv);
+                vm.heap.release(nv);
+                if rc == 0 {
+                    Ok(vm.heap.alloc_str("0 but true".to_owned()))
+                } else {
+                    Ok(Value::from_i64(rc as i64, &mut vm.heap))
+                }
+            }
+            Err(e) => {
+                set_os_errno(vm, e);
+                Ok(Value::UNDEF)
+            }
+        };
+    }
+    match crate::perlfunc_ext::os_ioctl_int(fd, req, 0) {
+        Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+        Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::UNDEF)
+        }
+    }
+}
+
+fn builtin_syscall(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let Some(&num_v) = args.first() else {
+        set_os_errno(vm, 22);
+        return Ok(Value::from_i48_unchecked(-1));
+    };
+    let num = num_v.to_i64(&vm.heap) as isize;
+    let mut owned_bufs: Vec<Vec<u8>> = Vec::new();
+    let mut raw_args: Vec<usize> = Vec::new();
+    for &a in args.iter().skip(1).take(6) {
+        if !a.is_heap() && !a.is_small_str() && !a.is_undef() {
+            raw_args.push(a.to_i64(&vm.heap) as usize);
+        } else {
+            let mut b = perl_str_to_raw_bytes(&a.to_perl_string(&vm.heap, &vm.interner), false);
+            b.push(0);
+            owned_bufs.push(b);
+            raw_args.push(owned_bufs.last().unwrap().as_ptr() as usize);
+        }
+    }
+    match crate::perlfunc_ext::os_syscall(num, &raw_args) {
+        Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::from_i48_unchecked(-1))
+        }
+    }
+}
+
+fn pw_to_perl(
+    vm: &mut Vm,
+    entry: Option<crate::perlfunc_ext::PwEntry>,
+    ctx: Context,
+    scalar_is_uid: bool,
+) -> Value {
+    let Some(e) = entry else {
+        if ctx == Context::List {
+            vm.list_buf.clear();
+            vm.list_written = true;
+        }
+        return Value::UNDEF;
+    };
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        let vals = [
+            vm.heap.alloc_str(e.name),
+            vm.heap.alloc_str(e.passwd),
+            Value::from_i64(e.uid as i64, &mut vm.heap),
+            Value::from_i64(e.gid as i64, &mut vm.heap),
+            vm.heap.alloc_str(e.quota),
+            vm.heap.alloc_str(e.comment),
+            vm.heap.alloc_str(e.gcos),
+            vm.heap.alloc_str(e.dir),
+            vm.heap.alloc_str(e.shell),
+        ];
+        vm.list_buf.extend_from_slice(&vals);
+        vm.list_written = true;
+        return Value::from_i48_unchecked(vals.len() as i64);
+    }
+    if scalar_is_uid {
+        Value::from_i64(e.uid as i64, &mut vm.heap)
+    } else {
+        vm.heap.alloc_str(e.name)
+    }
+}
+
+fn gr_to_perl(
+    vm: &mut Vm,
+    entry: Option<crate::perlfunc_ext::GrEntry>,
+    ctx: Context,
+    scalar_is_gid: bool,
+) -> Value {
+    let Some(e) = entry else {
+        if ctx == Context::List {
+            vm.list_buf.clear();
+            vm.list_written = true;
+        }
+        return Value::UNDEF;
+    };
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        let vals = [
+            vm.heap.alloc_str(e.name),
+            vm.heap.alloc_str(e.passwd),
+            Value::from_i64(e.gid as i64, &mut vm.heap),
+            vm.heap.alloc_str(e.members),
+        ];
+        vm.list_buf.extend_from_slice(&vals);
+        vm.list_written = true;
+        return Value::from_i48_unchecked(vals.len() as i64);
+    }
+    if scalar_is_gid {
+        Value::from_i64(e.gid as i64, &mut vm.heap)
+    } else {
+        vm.heap.alloc_str(e.name)
+    }
+}
+
+fn host_to_perl(
+    vm: &mut Vm,
+    entry: Option<crate::perlfunc_ext::HostEntry>,
+    ctx: Context,
+    scalar_is_addr: bool,
+) -> Value {
+    let Some(e) = entry else {
+        if ctx == Context::List {
+            vm.list_buf.clear();
+            vm.list_written = true;
+        }
+        return Value::UNDEF;
+    };
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        vm.list_buf.push(vm.heap.alloc_str(e.name));
+        vm.list_buf.push(vm.heap.alloc_str(e.aliases));
+        vm.list_buf.push(Value::from_i64(e.addrtype as i64, &mut vm.heap));
+        vm.list_buf.push(Value::from_i64(e.length as i64, &mut vm.heap));
+        for ip in e.addrs {
+            vm.list_buf.push(vm.heap.alloc_str(raw_bytes_to_perl_str(&ip)));
+        }
+        vm.list_written = true;
+        return Value::from_i64(vm.list_buf.len() as i64, &mut vm.heap);
+    }
+    if scalar_is_addr {
+        e.addrs
+            .first()
+            .map(|ip| vm.heap.alloc_str(raw_bytes_to_perl_str(ip)))
+            .unwrap_or(Value::UNDEF)
+    } else {
+        vm.heap.alloc_str(e.name)
+    }
+}
+
+fn net_to_perl(
+    vm: &mut Vm,
+    entry: Option<crate::perlfunc_ext::NetEntry>,
+    ctx: Context,
+    scalar_is_net: bool,
+) -> Value {
+    let Some(e) = entry else {
+        if ctx == Context::List {
+            vm.list_buf.clear();
+            vm.list_written = true;
+        }
+        return Value::UNDEF;
+    };
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        let vals = [
+            vm.heap.alloc_str(e.name),
+            vm.heap.alloc_str(e.aliases),
+            Value::from_i64(e.addrtype as i64, &mut vm.heap),
+            Value::from_i64(e.net as i64, &mut vm.heap),
+        ];
+        vm.list_buf.extend_from_slice(&vals);
+        vm.list_written = true;
+        return Value::from_i48_unchecked(vals.len() as i64);
+    }
+    if scalar_is_net {
+        Value::from_i64(e.net as i64, &mut vm.heap)
+    } else {
+        vm.heap.alloc_str(e.name)
+    }
+}
+
+fn proto_to_perl(
+    vm: &mut Vm,
+    entry: Option<crate::perlfunc_ext::ProtoEntry>,
+    ctx: Context,
+    scalar_is_num: bool,
+) -> Value {
+    let Some(e) = entry else {
+        if ctx == Context::List {
+            vm.list_buf.clear();
+            vm.list_written = true;
+        }
+        return Value::UNDEF;
+    };
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        let vals = [
+            vm.heap.alloc_str(e.name),
+            vm.heap.alloc_str(e.aliases),
+            Value::from_i64(e.proto as i64, &mut vm.heap),
+        ];
+        vm.list_buf.extend_from_slice(&vals);
+        vm.list_written = true;
+        return Value::from_i48_unchecked(vals.len() as i64);
+    }
+    if scalar_is_num {
+        Value::from_i64(e.proto as i64, &mut vm.heap)
+    } else {
+        vm.heap.alloc_str(e.name)
+    }
+}
+
+fn serv_to_perl(
+    vm: &mut Vm,
+    entry: Option<crate::perlfunc_ext::ServEntry>,
+    ctx: Context,
+    scalar_is_port: bool,
+) -> Value {
+    let Some(e) = entry else {
+        if ctx == Context::List {
+            vm.list_buf.clear();
+            vm.list_written = true;
+        }
+        return Value::UNDEF;
+    };
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        let vals = [
+            vm.heap.alloc_str(e.name),
+            vm.heap.alloc_str(e.aliases),
+            Value::from_i64(e.port as i64, &mut vm.heap),
+            vm.heap.alloc_str(e.proto),
+        ];
+        vm.list_buf.extend_from_slice(&vals);
+        vm.list_written = true;
+        return Value::from_i48_unchecked(vals.len() as i64);
+    }
+    if scalar_is_port {
+        Value::from_i64(e.port as i64, &mut vm.heap)
+    } else {
+        vm.heap.alloc_str(e.name)
+    }
+}
+
+fn builtin_shmctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let id = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+    let cmd = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+    let use_buf = args
+        .get(2)
+        .map(|&v| !read_lvalue_slot(vm, v).is_undef() || matches!(v.as_heap().and_then(|id| vm.heap.get(id)), Some(HeapObj::ScalarCell(_))))
+        .unwrap_or(false)
+        && cmd != 0; // IPC_RMID = 0 passes NULL
+    let mut buf = if use_buf {
+        let cur = read_lvalue_slot(vm, args[2]);
+        let mut b = if cur.is_undef() {
+            Vec::new()
+        } else {
+            perl_str_to_raw_bytes(&cur.to_perl_string(&vm.heap, &vm.interner), false)
+        };
+        if b.len() < 256 {
+            b.resize(256, 0);
+        }
+        b
+    } else {
+        Vec::new()
+    };
+    let res = crate::perlfunc_ext::os_shmctl(id, cmd, if use_buf { Some(&mut buf) } else { None });
+    match res {
+        Ok(rc) => {
+            if use_buf {
+                if let Some(&cell) = args.get(2) {
+                    let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&buf));
+                    write_lvalue_slot(vm, cell, nv);
+                    vm.heap.release(nv);
+                }
+            }
+            if rc == 0 {
+                Ok(vm.heap.alloc_str("0 but true".to_owned()))
+            } else {
+                Ok(Value::from_i64(rc as i64, &mut vm.heap))
+            }
+        }
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::UNDEF)
+        }
+    }
+}
+
+fn builtin_shmread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 4 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    let id = args[0].to_i64(&vm.heap) as i32;
+    let pos_i = args[2].to_i64(&vm.heap);
+    let size_i = args[3].to_i64(&vm.heap);
+    if pos_i < 0 || size_i < 0 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    let pos = pos_i as usize;
+    let size = size_i as usize;
+    match crate::perlfunc_ext::os_shmread(id, pos, size) {
+        Ok(bytes) => {
+            write_lvalue_cell_str(vm, args[1], raw_bytes_to_perl_str(&bytes));
+            Ok(Value::ONE)
+        }
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::FALSE)
+        }
+    }
+}
+
+fn builtin_shmwrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 4 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    let id = args[0].to_i64(&vm.heap) as i32;
+    let data = perl_str_to_raw_bytes(&args[1].to_perl_string(&vm.heap, &vm.interner), false);
+    let pos_i = args[2].to_i64(&vm.heap);
+    let size_i = args[3].to_i64(&vm.heap);
+    if pos_i < 0 || size_i < 0 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    let pos = pos_i as usize;
+    let size = size_i as usize;
+    match crate::perlfunc_ext::os_shmwrite(id, &data, pos, size) {
+        Ok(()) => Ok(Value::ONE),
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::FALSE)
+        }
+    }
+}
+
+fn builtin_msgctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let id = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+    let cmd = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+    let use_buf = args
+        .get(2)
+        .map(|&v| !read_lvalue_slot(vm, v).is_undef() || matches!(v.as_heap().and_then(|id| vm.heap.get(id)), Some(HeapObj::ScalarCell(_))))
+        .unwrap_or(false)
+        && cmd != 0;
+    let mut buf = if use_buf {
+        let cur = read_lvalue_slot(vm, args[2]);
+        let mut b = if cur.is_undef() {
+            Vec::new()
+        } else {
+            perl_str_to_raw_bytes(&cur.to_perl_string(&vm.heap, &vm.interner), false)
+        };
+        if b.len() < 256 {
+            b.resize(256, 0);
+        }
+        b
+    } else {
+        Vec::new()
+    };
+    let res = crate::perlfunc_ext::os_msgctl(id, cmd, if use_buf { Some(&mut buf) } else { None });
+    match res {
+        Ok(rc) => {
+            if use_buf {
+                if let Some(&cell) = args.get(2) {
+                    let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&buf));
+                    write_lvalue_slot(vm, cell, nv);
+                    vm.heap.release(nv);
+                }
+            }
+            if rc == 0 {
+                Ok(vm.heap.alloc_str("0 but true".to_owned()))
+            } else {
+                Ok(Value::from_i64(rc as i64, &mut vm.heap))
+            }
+        }
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::UNDEF)
+        }
+    }
+}
+
+fn builtin_msgrcv(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 5 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    let id = args[0].to_i64(&vm.heap) as i32;
+    let size_i = args[2].to_i64(&vm.heap);
+    if size_i < 0 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    let size = size_i as usize;
+    let mtype = args[3].to_i64(&vm.heap) as isize;
+    let flags = args[4].to_i64(&vm.heap) as i32;
+    match crate::perlfunc_ext::os_msgrcv(id, size, mtype, flags) {
+        Ok(bytes) => {
+            write_lvalue_cell_str(vm, args[1], raw_bytes_to_perl_str(&bytes));
+            Ok(Value::ONE)
+        }
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::FALSE)
+        }
+    }
+}
+
+fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let Some(&pic_v) = args.first() else {
+        return Ok(Value::ONE);
+    };
+    let pic = pic_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let mut vals: Vec<String> = args
+        .iter()
+        .skip(1)
+        .map(|&v| read_lvalue_slot(vm, v).to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .collect();
+    let orig_vals = vals.clone();
+    let formatted = crate::perlfunc_ext::format_picture(&pic, &mut vals);
+    // Write back any mutated `^<<<`/`^>>>`/`^|||` fill-mode remainders to Perl lvalues
+    for (idx, (&arg_v, new_s)) in args.iter().skip(1).zip(vals.into_iter()).enumerate() {
+        if new_s != orig_vals[idx] {
+            let nv = vm.heap.alloc_str(new_s);
+            write_lvalue_slot(vm, arg_v, nv);
+            vm.heap.release(nv);
+        }
+    }
+    let acc_sym = vm.interner.intern("^A");
+    let prev = vm
+        .get_global_scalar(SymId::MAIN, acc_sym)
+        .to_perl_string(&vm.heap, &vm.interner)
+        .into_owned();
+    let combined = format!("{}{}", prev, formatted);
+    let nv = vm.heap.alloc_str(combined);
+    vm.set_global_scalar(SymId::MAIN, acc_sym, nv);
+    vm.heap.release(nv);
+    Ok(Value::ONE)
+}
+
+fn builtin_write(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let fh_arg = args.first().copied();
+    let fmt_name = if let Some(fh) = fh_arg {
+        let s = fh.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if !s.is_empty() && !s.starts_with("GLOB(") && !s.starts_with("IO::") {
+            s
+        } else {
+            let tilde = vm.interner.intern("~");
+            let v = vm.get_global_scalar(SymId::MAIN, tilde);
+            if v.is_undef() {
+                "STDOUT".to_owned()
+            } else {
+                v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            }
+        }
+    } else {
+        let tilde = vm.interner.intern("~");
+        let v = vm.get_global_scalar(SymId::MAIN, tilde);
+        if v.is_undef() {
+            "STDOUT".to_owned()
+        } else {
+            v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+        }
+    };
+    let (pkg, sym) = split_pkg_sym(vm, &fmt_name);
+    let cur_pkg = vm.current_package();
+    let closure_opt = vm
+        .formats
+        .get(&(pkg, sym))
+        .or_else(|| vm.formats.get(&(cur_pkg, sym)))
+        .or_else(|| vm.formats.get(&(SymId::MAIN, sym)))
+        .copied();
+    let Some(closure) = closure_opt else {
+        return Err(format!("Undefined format \"{}\"", fmt_name));
+    };
+    let rendered = vm.call_value(closure, Vec::new(), Context::Scalar)?;
+    let out_str = rendered.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    vm.heap.release(rendered);
+    let out_val = vm.heap.alloc_str(out_str);
+    let res = call_builtin(vm, BuiltinId::Print, vec![out_val], fh_arg, Context::Scalar);
+    vm.heap.release(out_val);
+    res
+}
+
+fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 2 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    vm.ensure_dbm_tie_registered();
+    let Some(TieTarget::Hash(hid)) = resolve_tie_target(vm, args[0], false) else {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    };
+    let dbname = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let mode = args.get(2).and_then(|v| {
+        if v.is_undef() {
+            None
+        } else {
+            Some(v.to_i64(&vm.heap) as u32)
+        }
+    });
+    let db = match crate::perlfunc_ext::DbmFile::open(&dbname, mode) {
+        Ok(d) => d,
+        Err(e) => {
+            set_os_errno(vm, e);
+            return Ok(Value::FALSE);
+        }
+    };
+    let pkg = vm.interner.intern("PerlRS::DBM");
+    let obj_id = vm.heap.alloc(HeapObj::Hash(crate::gc::PerlHash::new()));
+    vm.heap.set_blessed(obj_id, Some(pkg));
+    vm.dbm_stores.insert(obj_id, db);
+    let ref_id = vm.heap.alloc(HeapObj::Ref(obj_id));
+    let obj_val = Value::from_heap(ref_id);
+    if let Some(old) = vm.tied_hashes.insert(hid, obj_val) {
+        vm.heap.release(old);
+    }
+    Ok(Value::ONE)
+}
+
+pub(crate) fn dbm_tiehash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let dbname = args
+        .get(1)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let mode = args.get(2).and_then(|v| if v.is_undef() { None } else { Some(v.to_i64(&vm.heap) as u32) });
+    let db = crate::perlfunc_ext::DbmFile::open(&dbname, mode).map_err(|e| crate::platform::os_strerror(e))?;
+    let pkg = vm.interner.intern("PerlRS::DBM");
+    let obj_id = vm.heap.alloc(HeapObj::Hash(crate::gc::PerlHash::new()));
+    vm.heap.set_blessed(obj_id, Some(pkg));
+    vm.dbm_stores.insert(obj_id, db);
+    let ref_id = vm.heap.alloc(HeapObj::Ref(obj_id));
+    Ok(Value::from_heap(ref_id))
+}
+
+pub(crate) fn dbm_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
+        return Ok(Value::UNDEF);
+    };
+    let key = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let val = vm.dbm_stores.get(&oid).and_then(|db| db.entries.get(&key).cloned());
+    Ok(match val {
+        Some(s) => vm.heap.alloc_str(s),
+        None => Value::UNDEF,
+    })
+}
+
+pub(crate) fn dbm_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
+        return Ok(Value::UNDEF);
+    };
+    let key = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let val = args.get(2).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    if let Some(db) = vm.dbm_stores.get_mut(&oid) {
+        db.entries.insert(key, val.clone());
+        let _ = db.flush();
+    }
+    Ok(vm.heap.alloc_str(val))
+}
+
+pub(crate) fn dbm_delete(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
+        return Ok(Value::UNDEF);
+    };
+    let key = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let prev = if let Some(db) = vm.dbm_stores.get_mut(&oid) {
+        let p = db.entries.remove(&key);
+        let _ = db.flush();
+        p
+    } else {
+        None
+    };
+    Ok(match prev {
+        Some(s) => vm.heap.alloc_str(s),
+        None => Value::UNDEF,
+    })
+}
+
+pub(crate) fn dbm_exists(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
+        return Ok(Value::FALSE);
+    };
+    let key = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let ex = vm.dbm_stores.get(&oid).map(|db| db.entries.contains_key(&key)).unwrap_or(false);
+    Ok(if ex { Value::ONE } else { Value::FALSE })
+}
+
+pub(crate) fn dbm_firstkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
+        return Ok(Value::UNDEF);
+    };
+    let keys: Vec<String> = vm
+        .dbm_stores
+        .get(&oid)
+        .map(|db| db.entries.keys().cloned().collect())
+        .unwrap_or_default();
+    if let Some(first) = keys.first().cloned() {
+        vm.dbm_iter_keys.insert(oid, (keys, 1));
+        Ok(vm.heap.alloc_str(first))
+    } else {
+        vm.dbm_iter_keys.remove(&oid);
+        Ok(Value::UNDEF)
+    }
+}
+
+pub(crate) fn dbm_nextkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
+        return Ok(Value::UNDEF);
+    };
+    let next = if let Some((keys, idx)) = vm.dbm_iter_keys.get_mut(&oid) {
+        if *idx < keys.len() {
+            let k = keys[*idx].clone();
+            *idx += 1;
+            Some(k)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match next {
+        Some(k) => Ok(vm.heap.alloc_str(k)),
+        None => {
+            vm.dbm_iter_keys.remove(&oid);
+            Ok(Value::UNDEF)
+        }
+    }
+}
+
+pub(crate) fn dbm_clear(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) {
+        if let Some(db) = vm.dbm_stores.get_mut(&oid) {
+            db.entries.clear();
+            let _ = db.flush();
+        }
+    }
+    Ok(Value::UNDEF)
+}
+
+pub(crate) fn dbm_untie(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) {
+        if let Some(db) = vm.dbm_stores.remove(&oid) {
+            let _ = db.flush();
+        }
+        vm.dbm_iter_keys.remove(&oid);
+    }
+    Ok(Value::ONE)
+}
+
+fn builtin_chown(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 3 {
+        return Ok(Value::ZERO);
+    }
+    let uid = args[0].to_i64(&vm.heap) as i32;
+    let gid = args[1].to_i64(&vm.heap) as i32;
+    let mut count = 0i64;
+    for &p in &args[2..] {
+        let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        match crate::perlfunc_ext::os_chown(uid, gid, &path) {
+            Ok(()) => count += 1,
+            Err(e) => set_os_errno(vm, e),
+        }
+    }
+    Ok(Value::from_i64(count, &mut vm.heap))
+}
+
+fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 2 {
+        set_os_errno(vm, 22);
+        return Ok(Value::UNDEF);
+    }
+    let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
+        set_os_errno(vm, 9);
+        return Ok(Value::UNDEF);
+    };
+    let cmd = args[1].to_i64(&vm.heap) as i32;
+    let fd_opt = match vm.heap.get(io_id) {
+        Some(HeapObj::Io(io)) => io.fileno(),
+        _ => None,
+    };
+    let Some(fd) = fd_opt else {
+        set_os_errno(vm, 9);
+        return Ok(Value::UNDEF);
+    };
+    if let Some(&arg2) = args.get(2) {
+        let cur = read_lvalue_slot(vm, arg2);
+        if (!arg2.is_heap() && !arg2.is_small_str() && !arg2.is_undef())
+            || (!cur.is_heap() && !cur.is_small_str() && !cur.is_undef())
+        {
+            let iv = cur.to_i64(&vm.heap) as usize;
+            return match crate::perlfunc_ext::os_fcntl_int(fd, cmd, iv) {
+                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e);
+                    Ok(Value::UNDEF)
+                }
+            };
+        }
+        let mut raw = perl_str_to_raw_bytes(&cur.to_perl_string(&vm.heap, &vm.interner), false);
+        let orig_len = raw.len();
+        if raw.len() < 128 {
+            raw.resize(128, 0);
+        }
+        return match crate::perlfunc_ext::os_fcntl_buf(fd, cmd, &mut raw) {
+            Ok(rc) => {
+                if orig_len > 0 {
+                    raw.truncate(orig_len);
+                }
+                let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&raw));
+                write_lvalue_slot(vm, arg2, nv);
+                vm.heap.release(nv);
+                if rc == 0 {
+                    Ok(vm.heap.alloc_str("0 but true".to_owned()))
+                } else {
+                    Ok(Value::from_i64(rc as i64, &mut vm.heap))
+                }
+            }
+            Err(e) => {
+                set_os_errno(vm, e);
+                Ok(Value::UNDEF)
+            }
+        };
+    }
+    match crate::perlfunc_ext::os_fcntl_int(fd, cmd, 0) {
+        Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+        Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::UNDEF)
+        }
+    }
+}
+
+fn builtin_truncate(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 2 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    let raw_len = args[1].to_i64(&vm.heap);
+    if raw_len < 0 {
+        set_os_errno(vm, 22);
+        return Ok(Value::FALSE);
+    }
+    let len = raw_len;
+    if let Some(io_id) = resolve_io_id_ext(vm, args[0]) {
+        if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+            match &mut io.inner {
+                IoInner::File(f) => {
+                    return match f.set_len(len as u64) {
+                        Ok(()) => Ok(Value::ONE),
+                        Err(e) => {
+                            set_os_errno(vm, e.raw_os_error().unwrap_or(5));
+                            Ok(Value::FALSE)
+                        }
+                    };
+                }
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                IoInner::RawFd { fd, .. } => {
+                    let fd = *fd;
+                    return match crate::perlfunc_ext::os_ftruncate_fd(fd, len) {
+                        Ok(()) => Ok(Value::ONE),
+                        Err(e) => {
+                            set_os_errno(vm, e);
+                            Ok(Value::FALSE)
+                        }
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    let path = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+    match crate::perlfunc_ext::os_truncate_path(&path, len as u64) {
+        Ok(()) => Ok(Value::ONE),
+        Err(e) => {
+            set_os_errno(vm, e);
+            Ok(Value::FALSE)
+        }
+    }
+}
+
+fn builtin_utime(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 3 {
+        return Ok(Value::ZERO);
+    }
+    let atime = if args[0].is_undef() && args[1].is_undef() {
+        None
+    } else {
+        Some(args[0].to_f64(&vm.heap))
+    };
+    let mtime = if args[0].is_undef() && args[1].is_undef() {
+        None
+    } else {
+        Some(args[1].to_f64(&vm.heap))
+    };
+    let mut count = 0i64;
+    for &p in &args[2..] {
+        let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        match crate::perlfunc_ext::os_utime(atime, mtime, &path) {
+            Ok(()) => count += 1,
+            Err(e) => set_os_errno(vm, e),
+        }
+    }
+    Ok(Value::from_i64(count, &mut vm.heap))
+}
+
+fn builtin_readpipe(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
+    let cmd = if let Some(&a) = args.first() {
+        a.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    } else {
+        vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE)
+            .to_perl_string(&vm.heap, &vm.interner)
+            .into_owned()
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (cmd, ctx);
+        set_os_errno(vm, 38);
+        return Ok(Value::UNDEF);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let output = if cfg!(windows) {
+            Command::new("cmd").args(["/C", &cmd]).output()
+        } else {
+            Command::new("/bin/sh").args(["-c", &cmd]).output()
+        };
+        match output {
+            Ok(out) => {
+                #[cfg(unix)]
+                let raw_status = out.status.into_raw();
+                #[cfg(not(unix))]
+                let raw_status = out.status.code().unwrap_or(0) << 8;
+                let st_v = Value::from_i64(raw_status as i64, &mut vm.heap);
+                vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, st_v);
+                vm.heap.release(st_v);
+                let text = raw_bytes_to_perl_str(&out.stdout);
+                if ctx == Context::List {
+                    vm.list_buf.clear();
+                    for line in text.split_inclusive('\n') {
+                        vm.list_buf.push(vm.heap.alloc_str(line.to_owned()));
+                    }
+                    vm.list_written = true;
+                    Ok(Value::from_i64(vm.list_buf.len() as i64, &mut vm.heap))
+                } else {
+                    Ok(vm.heap.alloc_str(text))
+                }
+            }
+            Err(e) => {
+                set_os_errno(vm, e.raw_os_error().unwrap_or(2));
+                Ok(Value::UNDEF)
+            }
+        }
+    }
+}

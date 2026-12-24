@@ -299,6 +299,14 @@ impl Parser {
                 line,
             });
         }
+        if let TokenKind::FormatDecl { name, body } = self.peek().kind.clone() {
+            self.bump();
+            let lines = parse_format_body(&body, line)?;
+            return Ok(Stmt {
+                kind: StmtKind::FormatDef { name, lines },
+                line,
+            });
+        }
         if self.eat(&TokenKind::Semi) {
             return Ok(Stmt {
                 kind: StmtKind::Empty,
@@ -419,6 +427,62 @@ impl Parser {
         if self.is_word("for") || self.is_word("foreach") {
             return self.parse_for();
         }
+        if self.is_word("given") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
+            self.bump();
+            self.expect(&TokenKind::LParen, "'('")?;
+            let topic = self.parse_expr(0)?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            let body = self.parse_block()?;
+            return Ok(Stmt {
+                kind: StmtKind::Given { topic, body },
+                line,
+            });
+        }
+        if self.is_word("when") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
+            self.bump();
+            self.expect(&TokenKind::LParen, "'('")?;
+            let cond = self.parse_expr(0)?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            let body = self.parse_block()?;
+            return Ok(Stmt {
+                kind: StmtKind::When { cond, body },
+                line,
+            });
+        }
+        if self.is_word("default") && matches!(self.peek_at(1).kind, TokenKind::LBrace) {
+            self.bump();
+            let body = self.parse_block()?;
+            return Ok(Stmt {
+                kind: StmtKind::Default { body },
+                line,
+            });
+        }
+        if self.is_word("break")
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+            )
+        {
+            self.bump();
+            self.eat(&TokenKind::Semi);
+            return Ok(Stmt {
+                kind: StmtKind::Break,
+                line,
+            });
+        }
+        if self.is_word("continue")
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+            )
+        {
+            self.bump();
+            self.eat(&TokenKind::Semi);
+            return Ok(Stmt {
+                kind: StmtKind::ContinueWhen,
+                line,
+            });
+        }
         if self.is_word("sub") {
             // Distinguish `sub name { ... }` from anonymous `sub { ... }` expression
             if matches!(self.peek_at(1).kind, TokenKind::Ident(_)) {
@@ -507,6 +571,9 @@ impl Parser {
             self.expect(&TokenKind::RParen, "')'")?;
             let eb = self.parse_block()?;
             elsifs.push((ec, eb));
+        }
+        if self.is_word("elseif") {
+            return Err(format!("elseif should be elsif at line {}", self.line()));
         }
         let else_block = if self.eat_word("else") {
             Some(self.parse_block()?)
@@ -853,11 +920,28 @@ impl Parser {
         let module = match self.peek().kind.clone() {
             TokenKind::Ident(s) => {
                 self.bump();
-                // Check `use v5.34;`
+                // Check `use v5.34;` / `use v5.22;`
                 if s.starts_with('v') && s[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                    version = Some(s.clone());
+                    let mut full = s.clone();
+                    while self.eat(&TokenKind::Dot) {
+                        if let TokenKind::Int(n) = self.peek().kind {
+                            self.bump();
+                            full.push('.');
+                            full.push_str(&n.to_string());
+                        } else {
+                            break;
+                        }
+                    }
+                    version = Some(full.clone());
+                    full
+                } else {
+                    s
                 }
-                s
+            }
+            TokenKind::Str(v) => {
+                self.bump();
+                version = Some(v.clone());
+                v
             }
             TokenKind::Float(f) => {
                 self.bump();
@@ -2815,6 +2899,32 @@ impl Parser {
                     })
                 }
             }
+            "evalbytes" => {
+                let e = if self.at(&TokenKind::LParen) {
+                    let args = self.parse_paren_args()?;
+                    args.into_iter().next().unwrap_or(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    })
+                } else if self.starts_term() {
+                    self.parse_expr(45)?
+                } else {
+                    Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::EvalBytes(Box::new(e)),
+                    line,
+                })
+            }
             "require" => {
                 let e = self.parse_expr(45)?;
                 Ok(Expr {
@@ -3609,6 +3719,13 @@ fn is_zero_arg_builtin(w: &str) -> bool {
     matches!(
         w,
         "time" | "fork" | "wait" | "wantarray" | "getppid" | "done_testing"
+            | "times" | "getlogin"
+            | "getpwent" | "setpwent" | "endpwent"
+            | "getgrent" | "setgrent" | "endgrent"
+            | "gethostent" | "endhostent"
+            | "getnetent" | "endnetent"
+            | "getprotoent" | "endprotoent"
+            | "getservent" | "endservent"
     )
 }
 
@@ -3622,6 +3739,14 @@ fn is_bare_zero_arg_builtin(w: &str) -> bool {
             | "warn" | "reverse" | "glob" | "stat" | "lstat" | "defined" | "ref"
             | "ord" | "chr" | "hex" | "oct" | "abs" | "int" | "sqrt" | "sin" | "cos"
             | "exp" | "log" | "quotemeta" | "getppid" | "done_testing"
+            | "times" | "getlogin" | "getpgrp" | "setpgrp" | "chroot" | "write"
+            | "reset" | "study" | "dump" | "evalbytes" | "readpipe" | "umask" | "readlink"
+            | "getpwent" | "setpwent" | "endpwent"
+            | "getgrent" | "setgrent" | "endgrent"
+            | "gethostent" | "sethostent" | "endhostent"
+            | "getnetent" | "setnetent" | "endnetent"
+            | "getprotoent" | "setprotoent" | "endprotoent"
+            | "getservent" | "setservent" | "endservent"
     )
 }
 
@@ -3638,7 +3763,14 @@ fn is_unparen_list_op(w: &str) -> bool {
             | "waitpid" | "pipe" | "kill" | "sysopen" | "sysread" | "syswrite" | "sysseek"
             | "socket" | "bind" | "listen" | "accept" | "connect" | "setsockopt"
             | "getsockopt" | "getsockname" | "getpeername" | "shutdown" | "send" | "recv"
-            | "socketpair"
+            | "socketpair" | "flock"
+            | "seekdir" | "setpgrp" | "getpriority" | "setpriority" | "crypt" | "ioctl" | "syscall"
+            | "gethostbyaddr" | "getnetbyaddr" | "getservbyname" | "getservbyport"
+            | "shmget" | "shmctl" | "shmread" | "shmwrite"
+            | "semget" | "semctl" | "semop"
+            | "msgget" | "msgctl" | "msgsnd" | "msgrcv"
+            | "formline" | "dbmopen" | "import"
+            | "chown" | "fcntl" | "link" | "symlink" | "truncate" | "utime"
     )
 }
 
@@ -3652,7 +3784,67 @@ fn is_unparen_unary_op(w: &str) -> bool {
             | "exit" | "sleep" | "stat" | "lstat" | "chdir"
             | "opendir" | "readdir" | "closedir" | "glob" | "localtime" | "gmtime"
             | "caller" | "getc" | "alarm" | "fileno" | "prototype" | "pos"
+            | "rewinddir" | "telldir" | "getpgrp" | "chroot" | "write" | "dbmclose"
+            | "evalbytes" | "readpipe" | "reset" | "study" | "lock" | "dump"
+            | "getpwnam" | "getpwuid" | "getgrnam" | "getgrgid"
+            | "gethostbyname" | "sethostent" | "getnetbyname" | "setnetent"
+            | "getprotobyname" | "getprotobynumber" | "setprotoent" | "setservent"
+            | "readlink" | "umask"
     )
+}
+
+fn format_line_has_fields(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if (bytes[i] == b'@' || bytes[i] == b'^')
+            && matches!(bytes[i + 1], b'<' | b'>' | b'|' | b'#' | b'*')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn parse_format_body(body: &str, base_line: u32) -> Result<Vec<(String, Vec<Expr>)>, String> {
+    let raw_lines: Vec<&str> = body.lines().collect();
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let pic = raw_lines[idx];
+        idx += 1;
+        if pic.trim_start().starts_with('#') {
+            continue;
+        }
+        let pic_nl = format!("{}\n", pic);
+        if format_line_has_fields(pic) && idx < raw_lines.len() {
+            let expr_line = raw_lines[idx].trim();
+            idx += 1;
+            let exprs = if expr_line.is_empty() {
+                Vec::new()
+            } else {
+                let e = Parser::parse_expr_source(expr_line)?;
+                flatten_comma_exprs(e)
+            };
+            out.push((pic_nl, exprs));
+        } else {
+            out.push((pic_nl, Vec::new()));
+        }
+    }
+    let _ = base_line;
+    Ok(out)
+}
+
+fn flatten_comma_exprs(expr: Expr) -> Vec<Expr> {
+    match expr.kind {
+        ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
+            let mut out = flatten_comma_exprs(*lhs);
+            out.extend(flatten_comma_exprs(*rhs));
+            out
+        }
+        _ => vec![expr],
+    }
 }
 
 fn autoquote_fat_arrow_lhs(expr: &mut Expr) {

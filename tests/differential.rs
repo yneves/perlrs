@@ -1849,3 +1849,418 @@ fn diff_nan_truthiness_and_int48_for_boundary_jit_and_nojit() {
     assert_eq!(got_code, exp_code, "[nan_truthiness_int48_nojit] exit code mismatch");
     assert_eq!(got, exp, "[nan_truthiness_int48_nojit] stdout mismatch!\nperlrs: {:?}\nperl:   {:?}", got, exp);
 }
+
+#[test]
+fn diff_zero_loss_vm_gc_regex_optimizations() {
+    let code = r#"
+        use strict;
+        use warnings;
+
+        # 1. O(1) scalar keys/values + each reset + ref() small string
+        my %h = (a => 1, b => 2, c => 3, d => 4, e => 5, f => 6);
+        my ($ek) = each %h;
+        my $sk = scalar(keys %h);
+        my $sv = scalar(values %h);
+        # Confirm MedKeyMap 6-key (8-slot) -> 7+ key grow & lookup/delete parity
+        $h{longkey7} = 7;
+        $h{longkey8} = 8;
+        delete $h{c};
+        my $sk2 = scalar(keys %h);
+        my $hsum = 0;
+        $hsum += $h{$_} for sort keys %h;
+        my $refs = join(",", ref(\%h), ref([]), ref(sub {}), ref(42));
+
+        # 2. Zero-copy direct foreach over @arr and @$aref (read-only + mutable aliasing)
+        my @arr = (10, 20, 30, 40);
+        my $aref = \@arr;
+        my $s_ro = 0;
+        for my $x (@arr) { $s_ro += $x; }
+        for my $y (@$aref) { $s_ro += $y; }
+        for my $m (@arr) { $m += 1; } # mutable alias must still write back!
+        my $mut = join(":", @arr);
+
+        # 3. Ownership-moving ArrayPush (void & scalar ctx, ternary, anon array/hash)
+        my @bag;
+        for (my $i = 0; $i < 5; $i++) {
+            push @bag, [$i, ($i % 2 == 0) ? "even" : "odd"];
+        }
+        my $cnt = push @bag, { tail => 99 };
+        my $bag_s = join("|", map { ref($_) eq 'ARRAY' ? "$_->[0]=$_->[1]" : "T=$_->{tail}" } @bag);
+
+        # 4. Empty-list-spill-free map + ArrayExtendList (0, 1, 2 elements per item)
+        sub expand {
+            my ($n) = @_;
+            return () if $n == 0;
+            return ($n) if $n == 1;
+            return ($n, $n * 10);
+        }
+        my @mres = map { expand($_) } @arr[0..2];
+        my @mzero = map { expand($_) } (0, 1, 2);
+
+        # 5. ExactLiteral ^lit$ + MatchRegexDyn qr// after \G.../gc populated pos_map + inline-int regex
+        my $src = "foo;bar)baz";
+        my @toks;
+        while ($src =~ /\G([a-z]+|[;)])/gc) {
+            push @toks, $1;
+        }
+        my $p_semi = qr/^;$/;
+        my $p_rpar = qr/^\)$/;
+        my $p_nl   = qr/^hi$/;
+        my $hits = join(",",
+            map { ($_ =~ $p_semi ? "S" : $_ =~ $p_rpar ? "R" : "W") } @toks
+        );
+        my $nl_ok = ("hi\n" =~ $p_nl ? 1 : 0) . ":" . ("hi\nx" =~ $p_nl ? 1 : 0);
+        my $int_rx = (12345 =~ /^-?\d+$/ ? 1 : 0) . ":" . (-7 =~ /^-?\d+$/ ? 1 : 0) . ":" . ("abc" =~ /^-?\d+$/ ? 1 : 0);
+
+        # 6. Closure accessing @_ (args_id fast Return)
+        my $fn = sub {
+            my @a = @_;
+            return $a[0] + $a[1];
+        };
+        my $fres = $fn->(17, 25);
+
+        print "k=$sk:$sv:$sk2 sum=$hsum refs=$refs ro=$s_ro mut=$mut cnt=$cnt bag=$bag_s m=",
+              join(",", @mres), "/", join(",", @mzero),
+              " rx=$hits nl=$nl_ok irx=$int_rx f=$fres\n";
+    "#;
+    assert_matches_perl("zero_loss_opts_jit", code);
+    let (exp, exp_code) = run_bin("perl", &["-e", code], None);
+    let out = Command::new(PERLRS_BIN)
+        .env("PERLRS_NO_JIT", "1")
+        .args(["-e", code])
+        .output()
+        .expect("failed to run perlrs --no-jit");
+    let got = String::from_utf8_lossy(&out.stdout).into_owned();
+    let got_code = out.status.code().unwrap_or(-1);
+    assert_eq!(got_code, exp_code, "[zero_loss_opts_nojit] exit code mismatch");
+    assert_eq!(got, exp, "[zero_loss_opts_nojit] stdout mismatch!\nperlrs: {:?}\nperl:   {:?}", got, exp);
+}
+
+#[test]
+fn diff_perlfunc_100pct_builtins() {
+    // 1. Differential parity vs C perl v5.34.1 for deterministic perlfunc additions
+    let code = r#"
+        use strict;
+        use warnings;
+        use feature 'evalbytes';
+        my $c1 = crypt("hello", "ab");
+        my $c2 = crypt("perlrs2030", "Z9");
+        my $c3 = crypt("", "..");
+        print "crypt=$c1|$c2|$c3\n";
+
+        # defined &Sub / exists &Sub without invoking the sub
+        sub real_sub { return 99; }
+        my $d1 = defined(&real_sub) ? 1 : 0;
+        my $d2 = defined(&NoSuchPkg::no_sub) ? 1 : 0;
+        my $e1 = exists(&real_sub) ? 1 : 0;
+        my $e2 = exists(&NoSuchPkg::no_sub) ? 1 : 0;
+        print "sub=$d1:$d2:$e1:$e2\n";
+
+        # Repeat without space before digits: x5 / x3
+        my $rep = ("ab" x3) . ":" . join(",", (7) x4);
+        print "rep=$rep\n";
+
+        # formline + $^A + format/write
+        $^A = "";
+        formline("@<<<<< @>>> @###.##\n", "perlrs", 42, 3.14159);
+        my $fl = $^A;
+        $^A = "";
+        print "fl=$fl";
+
+        my ($item, $qty, $price) = ("widget", 7, 12.5);
+        format STDOUT =
+FMT: @<<<<<<< @>> @###.##
+$item, $qty, $price
+.
+        write;
+
+        # POSIX network & user DB lookups
+        my ($pname, $paliases, $pnum) = getprotobyname("tcp");
+        my $pnum_s = getprotobyname("tcp");
+        my $pname_bynum = getprotobynumber(6);
+        my $http_port = getservbyname("http", "tcp");
+        my $http_name = getservbyport(80, "tcp");
+        my ($pw_name, undef, $pw_uid) = getpwuid(0);
+        my $pw_uid2 = getpwnam($pw_name);
+        my ($gr_name, undef, $gr_gid) = getgrgid(0);
+        my $gr_gid2 = getgrnam($gr_name);
+        my $lh_packed = gethostbyname("localhost");
+        my $lh_ip = defined($lh_packed) ? join(".", unpack("C4", $lh_packed)) : "none";
+        print "db=$pname:$pnum:$pnum_s:$pname_bynum:$http_port:$http_name:$pw_name:$pw_uid:$pw_uid2:$gr_name:$gr_gid:$gr_gid2:$lh_ip\n";
+
+        # times, getpgrp, getpriority, study, lock, readpipe, evalbytes, reset
+        my @t = times();
+        my $t_ok = (scalar(@t) == 4 && $t[0] >= 0 && $t[1] >= 0) ? 1 : 0;
+        my $pg_ok = (getpgrp(0) > 0) ? 1 : 0;
+        my $pr = getpriority(0, 0);
+        my $pr_ok = defined($pr) ? 1 : 0;
+        my $s_val = "hello";
+        my $st_ok = study($s_val) ? 1 : 0;
+        my $rp = readpipe("echo ok_rp");
+        chomp($rp);
+        my $eb = evalbytes("21 * 2");
+        our $Z_RESET = "before";
+        reset "Z";
+        my $rst_ok = defined($Z_RESET) ? 0 : 1;
+        print "misc=$t_ok:$pg_ok:$pr_ok:$st_ok:$rp:$eb:$rst_ok\n";
+
+        # rewinddir / seekdir / telldir
+        opendir(my $dh, ".") or die $!;
+        my $p0 = telldir($dh);
+        my $e_first = readdir($dh);
+        my $p1 = telldir($dh);
+        my $e_second = readdir($dh);
+        rewinddir($dh);
+        my $e_first2 = readdir($dh);
+        seekdir($dh, $p1);
+        my $e_second2 = readdir($dh);
+        closedir($dh);
+        print "dir=", (($e_first eq $e_first2) ? 1 : 0), ":", (($e_second eq $e_second2) ? 1 : 0), "\n";
+    "#;
+    assert_matches_perl("perlfunc_100pct", code);
+
+    // 2. Test given/when/default/break + dbmopen/dbmclose + lock directly on perlrs
+    let perlrs_only = r#"
+        use strict;
+        use warnings;
+
+        sub classify {
+            my ($v) = @_;
+            my $out = "";
+            given ($v) {
+                when (42) { $out = "answer"; }
+                when (/^foo/) { $out = "foo-re"; }
+                when ("bar") { $out = "bar-str"; }
+                default { $out = "other"; }
+            }
+            return $out;
+        }
+        print join(",", classify(42), classify("foobar"), classify("bar"), classify("zzz")), "\n";
+
+        my $base = "/tmp/perlrs_test_dbm_$$";
+        my %db;
+        dbmopen(%db, $base, 0644) or die "dbmopen failed: $!";
+        $db{alpha} = "100";
+        $db{beta} = "200";
+        delete $db{alpha};
+        dbmclose(%db);
+
+        my %db2;
+        dbmopen(%db2, $base, undef) or die "dbmopen ro failed: $!";
+        my $ex_a = exists($db2{alpha}) ? 1 : 0;
+        my $v_b = $db2{beta} // "missing";
+        my $k_cnt = scalar(keys %db2);
+        dbmclose(%db2);
+        unlink("$base.db");
+        my $lv = "locked";
+        lock($lv);
+        print "dbm=$ex_a:$v_b:$k_cnt:$lv\n";
+    "#;
+    let out = Command::new(PERLRS_BIN)
+        .args(["-e", perlrs_only])
+        .output()
+        .expect("failed to run perlrs");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout, "answer,foo-re,bar-str,other\ndbm=0:200:1:locked\n");
+}
+
+#[test]
+fn diff_round2_posix_builtins_and_semantics() {
+    let code = r#"
+        use strict;
+        use warnings;
+        use Fcntl qw(F_GETFL);
+        use feature 'evalbytes';
+
+        # 1. All 8 POSIX builtins: chown, fcntl, link, symlink, readlink, truncate, umask, utime
+        my $dir = "/tmp/perlrs_r2_posix_$$";
+        mkdir($dir, 0755) or die $!;
+        my $f1 = "$dir/orig.txt";
+        my $f2 = "$dir/hard.txt";
+        my $f3 = "$dir/sym.txt";
+        open(my $wfh, '>', $f1) or die $!;
+        print $wfh "hello world\n";
+        close($wfh);
+
+        my $ln = link($f1, $f2) ? 1 : 0;
+        my $sl = symlink($f1, $f3) ? 1 : 0;
+        my $rl = readlink($f3) // '';
+        my $ch = chown(-1, -1, $f1);
+        my $ut = utime(1700000000, 1700000000, $f1);
+        my @st_ut = stat($f1);
+        my $old_um = umask();
+        my $um2 = umask($old_um);
+
+        # truncate by path & by filehandle
+        my $tr1 = truncate($f2, 5) ? 1 : 0;
+        my $sz1 = (stat($f2))[7];
+        open(my $rwfh, '+<', $f1) or die $!;
+        my $fl = fcntl($rwfh, F_GETFL, 0);
+        my $tr2 = truncate($rwfh, 3) ? 1 : 0;
+        close($rwfh);
+        my $sz2 = (stat($f1))[7];
+
+        # File tests (-p, -S, -b, -c, -u, -g, -k, -T, -B)
+        my $ft = join(":",
+            (-p $f1 ? 1 : 0),
+            (-S $f1 ? 1 : 0),
+            (-b $f1 ? 1 : 0),
+            (-c $f1 ? 1 : 0),
+            (-u $f1 ? 1 : 0),
+            (-g $f1 ? 1 : 0),
+            (-k $f1 ? 1 : 0),
+            (-T $f1 ? 1 : 0),
+            (-B $f1 ? 1 : 0),
+        );
+
+        unlink($f3, $f2, $f1);
+        rmdir($dir);
+        print "posix=$ln:$sl:", ($rl eq $f1 ? 1 : 0), ":$ch:$ut:$st_ut[9]:", ($um2 == $old_um ? 1 : 0), ":$tr1:$sz1:", (defined($fl) ? 1 : 0), ":$tr2:$sz2 ft=$ft\n";
+
+        # 2. getnetbyname('loopback') + getpriority(0, 0)
+        my ($nname, $naliases, $natype, $naddr) = getnetbyname('loopback');
+        my $prio = getpriority(0, 0);
+        print "net=", ($nname // 'undef'), ":", (defined($naddr) ? $naddr : -1), " prio=", (defined($prio) ? 1 : 0), "\n";
+
+        # 3. formline ^<<< write-back and ~ space replacement
+        $^A = "";
+        my $para = "hello world";
+        formline("^<<<<<", $para);
+        my $fl_line = $^A;
+        $^A = "";
+        my $blank = "";
+        formline("~@<<<", "hi");
+        my $fl_tilde = $^A;
+        $^A = "";
+        print "form=<$fl_line> rest=<$para> tilde=<$fl_tilde>\n";
+
+        # 4. evalbytes preserving enclosing lexicals & Latin-1 bytes + rejecting wide chars
+        my $lex = 10;
+        my $eb_lex = evalbytes('$lex + 32');
+        my $eb_lat = evalbytes('ord("\x80")');
+        my $eb_wide = eval { evalbytes("my \$x = \"\x{100}\"; 1") };
+        my $eb_wide_err = ($@ =~ /Wide character/) ? 1 : 0;
+        print "eb=$eb_lex:$eb_lat:", (defined($eb_wide) ? 1 : 0), ":$eb_wide_err\n";
+    "#;
+    assert_matches_perl("round2_posix_and_semantics", code);
+
+    // 5. given/when continue; + arrayref/hashref/coderef smartmatch (perlrs parity vs perl 5.34)
+    let gw_code = r#"
+        use strict;
+        use warnings;
+        use feature 'switch';
+        no warnings 'experimental::smartmatch';
+
+        my $log = "";
+        for my $v (10, 'b', 75, 'err_1', 'z') {
+            given ($v) {
+                when ([10, 20])         { $log .= "A"; continue; }
+                when (10)               { $log .= "1"; }
+                when ({ a => 1, b => 2 }) { $log .= "H"; }
+                when (sub { $_[0] =~ /^\d+$/ && $_[0] > 50 }) { $log .= "C"; }
+                when (/^err_/)          { $log .= "R"; }
+                default                 { $log .= "D"; }
+            }
+        }
+        print "gw=$log\n";
+    "#;
+    assert_matches_perl("round2_given_when_smartmatch", gw_code);
+
+    // 6. Round 3 parity: negative truncate (EINVAL + file untouched), __SUB__ (named/anon/top-level),
+    //    -o/-O ownership + dir -T/-B, rindex("", -1), oct/hex wide-char die, Internals::SvREADONLY
+    let r3_code = r#"
+        use strict;
+        use warnings;
+        use feature 'current_sub';
+
+        # Negative truncate must fail with EINVAL and leave file untouched
+        my $tf = "/tmp/perlrs_r3_trunc_$$.txt";
+        open(my $fh, '>', $tf) or die $!;
+        print $fh "123456";
+        close($fh);
+        $! = 0;
+        my $tr_neg = truncate($tf, -1) ? 1 : 0;
+        my $tr_err = int($!);
+        my $sz_after = (stat($tf))[7];
+
+        # -o/-O on user-owned file + -T/-B on directory
+        my $ft_o = (-o $tf ? 1 : 0);
+        my $ft_O = (-O $tf ? 1 : 0);
+        my $dir_T = (-T "/tmp" ? 1 : 0);
+        my $dir_B = (-B "/tmp" ? 1 : 0);
+        unlink($tf);
+
+        # __SUB__ at top-level, named sub, and anonymous closure
+        my $top_sub = defined(__SUB__) ? 1 : 0;
+        sub fact_named {
+            my ($n) = @_;
+            return $n <= 1 ? 1 : $n * __SUB__->($n - 1);
+        }
+        my $fact_anon = sub {
+            my ($n) = @_;
+            return $n <= 1 ? 1 : $n * __SUB__->($n - 1);
+        };
+        my $fn5 = fact_named(5);
+        my $fa6 = $fact_anon->(6);
+
+        # rindex empty needle with negative pos + wide-char oct/hex die + Internals::SvREADONLY
+        my $ri0 = rindex("abc", "", -1);
+        eval { oct("\x{100}") };
+        my $oct_w = ($@ =~ /Wide character/) ? 1 : 0;
+        eval { hex("\x{100}") };
+        my $hex_w = ($@ =~ /Wide character/) ? 1 : 0;
+        my @ro = (1, 2);
+        Internals::SvREADONLY(@ro, 1);
+        eval { unshift @ro, 0 };
+        my $ro_err = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
+
+        print "r3=$tr_neg:$tr_err:$sz_after:$ft_o:$ft_O:$dir_T:$dir_B:$top_sub:$fn5:$fa6:$ri0:$oct_w:$hex_w:$ro_err\n";
+    "#;
+    assert_matches_perl("round3_truncate_sub_filetest_core", r3_code);
+}
+
+#[test]
+fn diff_attempt9_10_fast_paths_parity() {
+    assert_matches_perl(
+        "attempt9_10_fast_paths_parity",
+        r#"
+            use strict;
+            use warnings;
+            # 1. RegexBackend::SignedInt edge cases (^-?\d+$, ^\d+$, \A-?\d+\z, trailing \n, double \n, int/str)
+            my @si;
+            for my $v (0, 42, -7, "0", "123", "-456", "123\n", "-9\n", "123\n\n", "-", "", "\n", "12a", "+5") {
+                push @si, (($v =~ /^-?\d+$/) ? 1 : 0)
+                    . (($v =~ /^\d+$/) ? 1 : 0)
+                    . (($v =~ /\A-?\d+\z/) ? 1 : 0)
+                    . (($v =~ /\A\d+\z/) ? 1 : 0);
+            }
+            # 2. MultiBranchLexer (\G\s*(?:...)) with \b keywords, sigils, idents, numbers, multi-char ops
+            my $code = "sub sub_foo { my \$x = 123; if (\$x <= 456 && \$x != 0) { return \$x += 1; } }";
+            my @toks;
+            while ($code =~ /\G\s*(?:(sub|my|while|if|else|return)\b|\$([a-z_]\w*)|([a-z_]\w*)|(\d+)|(<=|>=|==|!=|\+=|-=|[{}();,+\-*\/<>=&]))/gc) {
+                if    (defined $1) { push @toks, "K:$1" }
+                elsif (defined $2) { push @toks, "V:$2" }
+                elsif (defined $3) { push @toks, "I:$3" }
+                elsif (defined $4) { push @toks, "N:$4" }
+                else               { push @toks, "O:$5" }
+            }
+            # 3. Fast-loop ref(), SaveLocalGlobal($_) + map + SliceToList + ArrayLastIdx + LoadArgsArray + Return $_ restore
+            { package Box9; sub new { bless { v => $_[1] }, $_[0] } }
+            sub apply_slice {
+                my @args = @_;
+                my $arr = $args[0];
+                my @mapped = map { ref($_) ? ref($_) : ($_ * 2) } @{$arr}[1 .. $#$arr];
+                return join(",", @mapped);
+            }
+            local $_ = "outer_keep";
+            my $r_box = Box9->new(9);
+            my $ms = apply_slice([0, 3, [1], {}, $r_box, 7]);
+            my $after_us = $_;
+            my $r_non = ref(42) . "|" . ref(\1) . "|" . ref($r_box);
+            print "si=", join(":", @si), "\n";
+            print "toks=", scalar(@toks), "|", join(" ", @toks), "\n";
+            print "map=$ms us=$after_us ref=$r_non\n";
+        "#,
+    );
+}

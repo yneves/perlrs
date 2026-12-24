@@ -70,6 +70,13 @@ const APP_ROUTES = {
     { method: 'GET', path: '/api/stats', expect: 200, kind: 'json' },
     { method: 'GET', path: '/health', expect: 200, kind: 'json' },
   ],
+  '06-sysmon': [
+    { method: 'GET', path: '/', expect: 200, kind: 'html', needle: 'SysMon 2000' },
+    { method: 'GET', path: '/api/snapshot', expect: 200, kind: 'json' },
+    { method: 'GET', path: '/report.txt', expect: 200, kind: 'text', needle: 'SYSMON 2000 OPS REPORT' },
+    { method: 'GET', path: '/health', expect: 200, kind: 'json' },
+    { method: 'GET', path: '/missing', expect: 404, kind: 'text', needle: 'Not Found' },
+  ],
   'apples-to-apples': [
     { method: 'GET', path: '/', expect: 200, kind: 'html', needle: 'SlashBBS' },
     { method: 'GET', path: '/api/stories', expect: 200, kind: 'json' },
@@ -223,6 +230,7 @@ const VOLATILE_JSON_KEYS = new Set([
   'requests_per_sec', 'req_per_sec', 'latency_samples', 'latency_ms',
   'latency_buckets', 'route_avg_ms', 'route_max_ms', 'buckets', 'recent',
   'bytes_served', 'total_bytes', 'slab_path',
+  'pid', 'ppid', 'pgrp', 'cpu_user', 'cpu_sys', 'cpu_cuser', 'cpu_csys',
 ]);
 
 function canonicalizeJson(val) {
@@ -246,7 +254,8 @@ function normalizeBodyForParity(kind, text) {
   return text
     .replace(/\b\d+(?:\.\d+)?\s*(?:&mu;s|µs|us|ms)\b/gi, '<T>')
     .replace(/WAL:\s*\d+\s*bytes/gi, 'WAL: <B> bytes')
-    .replace(/Slab:\s*\d+\s*bytes/gi, 'Slab: <B> bytes');
+    .replace(/Slab:\s*\d+\s*bytes/gi, 'Slab: <B> bytes')
+    .replace(/\(PID \d+ \| PPID \d+ \| PGRP \d+\)/g, '(PID <P> | PPID <PP> | PGRP <PG>)');
 }
 
 async function runSmoke(opts, routes) {

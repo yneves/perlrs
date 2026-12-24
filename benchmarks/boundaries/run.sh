@@ -30,6 +30,7 @@ mkdir -p "$(dirname "$JSON_OUT")"
 python3 - "$ROOT" "$BIN" "$PERL" "$TIMEOUT_S" "$MAX_RSS_MB" "$JSON_OUT" "$NO_JIT" "$FILTER" <<'PY'
 import glob
 import json
+import math
 import os
 import re
 import signal
@@ -166,8 +167,8 @@ for sp in scripts:
 
     spd = (p["time_s"] / r["time_s"]) if r["time_s"] > 0 else 0.0
     mem = (p["rss_mb"] / r["rss_mb"]) if r["rss_mb"] > 0 else 0.0
-    spd_s = f">{spd:.1f}x" if p["status"] == "TIMEOUT" else f"{spd:.2f}x"
-    mem_s = f">{mem:.0f}x" if p["status"] == "OOM_CAP" else f"{mem:.2f}x"
+    spd_s = f">{math.floor(spd * 10.0) / 10.0:.1f}x" if p["status"] == "TIMEOUT" else f"{spd:.2f}x"
+    mem_s = f">{math.floor(mem * 10.0) / 10.0:.1f}x" if p["status"] == "OOM_CAP" else f"{mem:.2f}x"
 
     print(
         f"{name:<34} {p['status']:<8} {p['time_s']:>7.3f}s {p['rss_mb']:>8.1f}M | "
