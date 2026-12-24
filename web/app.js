@@ -1,5 +1,7 @@
 import { CATEGORIES, ONELINERS, formatCliCommand } from './oneliners.js';
 
+const CATEGORY_LABELS = new Map(CATEGORIES.map((c) => [c.id, c.label]));
+
 // ── DOM references ─────────────────────────────────────────────────────────
 const statusPill = document.getElementById('wasm-status');
 const statusText = document.getElementById('wasm-status-text');
@@ -56,14 +58,14 @@ function spawnWorker() {
     worker = null;
   }
   workerReady = false;
-  setStatus('loading', 'wasm: loading...');
+  setStatus('loading', 'WASM: loading...');
   worker = new Worker(new URL('./worker.js', import.meta.url));
   worker.onmessage = (ev) => {
     const msg = ev.data;
     if (!msg) return;
     if (msg.type === 'ready') {
       workerReady = true;
-      setStatus('ready', `wasm: ready (${msg.loadMs}ms)`);
+      setStatus('ready', `WASM: ready (${msg.loadMs}ms)`);
       if (wasmSizeEl && msg.wasmFileBytes > 0) {
         wasmSizeEl.textContent = `${Math.round(msg.wasmFileBytes / 1024)} KB`;
       }
@@ -72,7 +74,7 @@ function spawnWorker() {
     }
     if (msg.type === 'error') {
       workerReady = false;
-      setStatus('error', 'wasm: load error');
+      setStatus('error', 'WASM: load error');
       termMetricsEl.innerHTML = `<span class="fail">Failed to load perlrs.wasm</span>`;
       outStderrEl.textContent = msg.error;
       return;
@@ -86,7 +88,7 @@ function spawnWorker() {
     }
   };
   worker.onerror = (err) => {
-    setStatus('error', 'wasm: worker error');
+    setStatus('error', 'WASM: worker error');
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(new Error(err.message || 'Worker error'));
@@ -278,10 +280,10 @@ modInputEl.addEventListener('input', syncFlagPills);
 codeEl.addEventListener('input', syncFlagPills);
 
 copyCliBtn.addEventListener('click', () => {
-  navigator.clipboard.writeText(cliPreviewEl.textContent).then(() => showToast('Copied CLI command'));
+  navigator.clipboard.writeText(cliPreviewEl.textContent).then(() => showToast('Copied command'));
 });
 copyBannerCliBtn.addEventListener('click', () => {
-  navigator.clipboard.writeText(cliPreviewEl.textContent).then(() => showToast('Copied CLI command'));
+  navigator.clipboard.writeText(cliPreviewEl.textContent).then(() => showToast('Copied command'));
 });
 
 // ── Share Link (#hash encoding) ────────────────────────────────────────────
@@ -377,20 +379,21 @@ function renderOneliners() {
     card.id = `ol-${item.id}`;
     const cmdText = formatCliCommand(item.flags, item.code);
     const stdinBadge = item.stdin
-      ? `<span class="ol-stdin-badge">stdin: ${item.stdin.split('\n').filter(Boolean).length} lines</span>`
+      ? `<span class="ol-stdin-badge">STDIN: ${item.stdin.split('\n').filter(Boolean).length} lines</span>`
       : '';
 
+    const catLabel = CATEGORY_LABELS.get(item.category) || item.category;
     card.innerHTML = `
       <div class="ol-card-head">
         <h3 class="ol-title">${escapeHtml(item.title)}</h3>
-        <span class="ol-cat">${escapeHtml(item.category)}</span>
+        <span class="ol-cat">${escapeHtml(catLabel)}</span>
       </div>
       <p class="ol-blurb">${escapeHtml(item.blurb)}</p>
       <pre class="ol-cmd">$ ${escapeHtml(cmdText)}</pre>
       <div class="ol-actions">
-        <button type="button" class="btn btn-primary btn-sm" data-action="run">▶ Run Inline</button>
-        <button type="button" class="btn btn-sm" data-action="load">Load in Playground</button>
-        <button type="button" class="btn btn-sm" data-action="copy">Copy CLI</button>
+        <button type="button" class="btn btn-primary btn-sm" data-action="run">Run</button>
+        <button type="button" class="btn btn-sm" data-action="load">Open in playground</button>
+        <button type="button" class="btn btn-sm" data-action="copy">Copy command</button>
         ${stdinBadge}
       </div>
       <div class="ol-out hidden"></div>
@@ -421,7 +424,7 @@ function renderOneliners() {
     });
 
     card.querySelector('[data-action="copy"]').addEventListener('click', () => {
-      navigator.clipboard.writeText(cmdText).then(() => showToast('Copied CLI command'));
+      navigator.clipboard.writeText(cmdText).then(() => showToast('Copied command'));
     });
 
     olListEl.appendChild(card);

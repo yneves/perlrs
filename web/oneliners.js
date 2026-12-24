@@ -3,16 +3,16 @@
 
 export const CATEGORIES = [
   { id: 'all', label: 'All (25)' },
-  { id: 'folklore', label: 'Folklore & Art' },
-  { id: 'regex', label: 'Regex Wizardry' },
-  { id: 'text', label: 'Text & Logs' },
-  { id: 'math', label: 'Math & Algo' },
-  { id: 'tools', label: 'Unix & JSON' },
-  { id: 'gc', label: 'Zero-Leak GC' },
+  { id: 'folklore', label: 'Folklore' },
+  { id: 'regex', label: 'Regular Expressions' },
+  { id: 'text', label: 'Text' },
+  { id: 'math', label: 'Math' },
+  { id: 'tools', label: 'Unix' },
+  { id: 'gc', label: 'GC' },
 ];
 
 export const ONELINERS = [
-  // ── Folklore & Art ────────────────────────────────────────────────────────
+  // ── Folklore ──────────────────────────────────────────────────────────────
   {
     id: 'japh',
     category: 'folklore',
@@ -50,11 +50,11 @@ export const ONELINERS = [
     stdin: '',
   },
 
-  // ── Regex Wizardry ────────────────────────────────────────────────────────
+  // ── Regular Expressions ───────────────────────────────────────────────────
   {
     id: 'prime-regex',
     category: 'regex',
-    title: 'Unary Prime Number Test (The Legend)',
+    title: 'Unary Prime Number Test (Abigail)',
     blurb: 'Abigail\'s famous Perl regex tests primality by turning n into n "1"s and asking the backtracking engine if it divides evenly.',
     flags: ['-le'],
     code: 'print join(" ", grep { (1 x $_) !~ /^1?$|^(11+?)\\1+$/ } 1..50)',
@@ -106,7 +106,7 @@ export const ONELINERS = [
     stdin: 'Contact Larry@perl.org, support@cpan.org, or LARRY@PERL.ORG.\nCc: dev-team@rust-lang.org, ops@yneves.com\n',
   },
 
-  // ── Text & Logs ───────────────────────────────────────────────────────────
+  // ── Text ──────────────────────────────────────────────────────────────────
   {
     id: 'log-status',
     category: 'text',
@@ -120,7 +120,7 @@ export const ONELINERS = [
     id: 'dedupe-order',
     category: 'text',
     title: 'Order-Preserving Dedupe (uniq without sort)',
-    blurb: 'Probably the most pasted Perl one-liner in history: !$seen{$_}++ keeps first occurrence without reordering.',
+    blurb: 'Prints unique lines in input order using !$seen{$_}++.',
     flags: ['-ne'],
     code: 'print unless $seen{$_}++',
     stdin: 'cherry\napple\nbanana\napple\ndate\ncherry\nelderberry\nbanana\n',
@@ -147,13 +147,13 @@ export const ONELINERS = [
     id: 'line-numbers',
     category: 'text',
     title: 'Number Non-Empty Lines (-pe)',
-    blurb: 'Uses Perl\'s line-counter punctuation variable $. inside an auto-printing -pe filter.',
+    blurb: 'Numbers non-empty lines with s///e and a running ++$n counter under -pe.',
     flags: ['-pe'],
     code: 's/^/sprintf("%3d | ", ++$n)/e if /\\S/',
     stdin: 'use strict;\nuse warnings;\n\nsub greet {\n    my ($name) = @_;\n    return "hello, $name";\n}\n',
   },
 
-  // ── Math & Algo ───────────────────────────────────────────────────────────
+  // ── Math ──────────────────────────────────────────────────────────────────
   {
     id: 'sieve',
     category: 'math',
@@ -200,21 +200,21 @@ export const ONELINERS = [
     stdin: '',
   },
 
-  // ── Unix & JSON ───────────────────────────────────────────────────────────
+  // ── Unix ──────────────────────────────────────────────────────────────────
   {
     id: 'json-query',
     category: 'tools',
     title: 'JSON Decode & Pretty Print (-MJSON::PP)',
-    blurb: 'Decodes JSON from stdin with perlrs\'s built-in zero-overhead JSON codec and emits sorted pretty JSON.',
+    blurb: 'Decodes and pretty-prints JSON via the built-in JSON::PP module.',
     flags: ['-MJSON::PP', '-0777', '-ne'],
     code: 'my $d = decode_json($_); print "runtime=$d->{runtime} speedup=$d->{speedup}x\\n"; print JSON::PP->new->pretty->encode($d)',
-    stdin: '{"runtime":"perlrs","lang":"Rust","speedup":33.3,"features":["wasm","cycle-gc","arm64-jit"],"leaks":0}',
+    stdin: '{"runtime":"perlrs","lang":"Rust","speedup":30.9,"features":["wasm","cycle-gc","arm64-jit"],"leaks":0}',
   },
   {
     id: 'hexdump',
     category: 'tools',
     title: 'Hex Dump (xxd-style)',
-    blurb: 'Uses Perl\'s unpack("H2") and printable ASCII folding to format a clean 16-byte-per-row hex dump.',
+    blurb: 'Formats 16-byte rows with sprintf("%02x", ord($_)) and printable ASCII folding.',
     flags: ['-0777', '-ne'],
     code: 'my $s=$_; for (my $i=0; $i<length($s); $i+=16) { my $c=substr($s,$i,16); my $h=join(" ", map { sprintf("%02x", ord($_)) } split //, $c); my $a=$c; $a=~s/[^\\x20-\\x7e]/./g; printf "%04x: %-47s  %s\\n", $i, $h, $a }',
     stdin: 'Just Another Perl Hacker\n0123456789ABCDEF\n',
@@ -223,13 +223,13 @@ export const ONELINERS = [
     id: 'histogram',
     category: 'tools',
     title: 'ASCII Bar Chart Histogram',
-    blurb: 'Turns numeric label/value pairs into a proportional Unicode/ASCII bar chart scaled to the max entry.',
+    blurb: 'Renders a proportional ASCII bar chart scaled to the maximum entry.',
     flags: ['-lane'],
     code: 'push @k,$F[0]; $v{$F[0]}=$F[1]; $max=$F[1] if $F[1]>$max; END { for (@k) { my $w=int(30*$v{$_}/($max||1)); printf "%-10s |%-30s| %s\\n", $_, "#" x $w, $v{$_} } }',
-    stdin: 'num_loop 33.3\nregex_sub 4.8\nring_gc 4.5\noo_calls 3.4\nhash_freq 2.8\nlog_parse 2.4\n',
+    stdin: 'num_loop 30.9\nregex_sub 4.7\nring_gc 4.5\noo_calls 3.4\nhash_freq 2.8\nlog_parse 2.4\n',
   },
 
-  // ── Zero-Leak GC ──────────────────────────────────────────────────────────
+  // ── GC ────────────────────────────────────────────────────────────────────
   {
     id: 'gc-cycles',
     category: 'gc',

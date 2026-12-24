@@ -9,7 +9,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://yneves.com/perlrs" />
   <meta property="og:title" content="perlrs(1) — Classic Perl 5 Runtime in Rust & WebAssembly" />
-  <meta property="og:description" content="Zero-leak Classic Perl 5 runtime in pure Rust (2x–33x faster), running natively and in the browser via WebAssembly. Interactive playground + 25 verified one-liners." />
+  <meta property="og:description" content="Zero-leak Classic Perl 5 runtime in pure Rust (2.1x–30.9x faster than perl v5.34.1), running natively and in the browser via WebAssembly. Interactive playground + 25 verified one-liners." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%232b4c7e'/%3E%3Crect x='2' y='2' width='28' height='28' rx='2' fill='%23ffffff'/%3E%3Ctext x='16' y='20' font-family='monospace' font-size='11' font-weight='700' text-anchor='middle' fill='%231f3961'%3E%25%24%3A%3A%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./style.css">
 </head>
@@ -20,13 +20,13 @@
         <div class="brand-sigil" aria-hidden="true">%$::</div>
         <div>
           <h1 class="brand-title">perlrs <span class="man-sec">(1)</span></h1>
-          <p class="brand-sub">Classic Perl 5 runtime written in pure Rust — zero leaks, 2&times;–33&times; faster, runs in WASM</p>
+          <p class="brand-sub">Classic Perl 5 runtime written in pure Rust — zero leaks, 2.1&times;–30.9&times; faster than perl v5.34.1, runs in WASM</p>
         </div>
       </div>
       <div class="topbar-right">
         <span id="wasm-status" class="status-pill loading">
           <span class="status-dot"></span>
-          <span id="wasm-status-text">wasm: loading...</span>
+          <span id="wasm-status-text">WASM: loading...</span>
         </span>
         <a class="topbar-link" href="#playground">Playground</a>
         <a class="topbar-link" href="#oneliners">One-Liners (25)</a>
@@ -40,11 +40,11 @@
       <div>
         <a href="#name">perlrs</a>
         <span class="sep">&gt;</span>
-        <a href="#synopsis">Core Manual</a>
+        <a href="#synopsis">Reference</a>
         <span class="sep">&gt;</span>
         <span>perlrs(1) — v0.2.0</span>
       </div>
-      <div>perldoc-style live manual &middot; 100% client-side WebAssembly</div>
+      <div>client-side WebAssembly</div>
     </div>
   </nav>
 
@@ -56,24 +56,24 @@
         <li><a href="#synopsis">SYNOPSIS</a></li>
         <li><a href="#playground">PLAYGROUND</a></li>
         <li><a href="#oneliners">ONE-LINERS</a></li>
-        <li class="sub"><a href="#oneliners" data-jump-cat="folklore">Folklore &amp; Art</a></li>
-        <li class="sub"><a href="#oneliners" data-jump-cat="regex">Regex Wizardry</a></li>
-        <li class="sub"><a href="#oneliners" data-jump-cat="text">Text &amp; Logs</a></li>
-        <li class="sub"><a href="#oneliners" data-jump-cat="math">Math &amp; Algo</a></li>
-        <li class="sub"><a href="#oneliners" data-jump-cat="tools">Unix &amp; JSON</a></li>
-        <li class="sub"><a href="#oneliners" data-jump-cat="gc">Zero-Leak GC</a></li>
+        <li class="sub"><a href="#oneliners" data-jump-cat="folklore">Folklore</a></li>
+        <li class="sub"><a href="#oneliners" data-jump-cat="regex">Regular Expressions</a></li>
+        <li class="sub"><a href="#oneliners" data-jump-cat="text">Text</a></li>
+        <li class="sub"><a href="#oneliners" data-jump-cat="math">Math</a></li>
+        <li class="sub"><a href="#oneliners" data-jump-cat="tools">Unix</a></li>
+        <li class="sub"><a href="#oneliners" data-jump-cat="gc">GC</a></li>
         <li><a href="#benchmarks">BENCHMARKS</a></li>
-        <li><a href="#cycle-gc">CYCLE GC</a></li>
+        <li><a href="#cycle-gc">CYCLE COLLECTION</a></li>
         <li><a href="#architecture">ARCHITECTURE</a></li>
-        <li><a href="#parity">PARITY &amp; CAVEATS</a></li>
+        <li><a href="#parity">COMPATIBILITY &amp; CAVEATS</a></li>
         <li><a href="#see-also">SEE ALSO</a></li>
       </ul>
       <div class="side-meta">
         <div><strong>Target:</strong> Classic Perl 5</div>
-        <div><strong>Impl:</strong> Pure Rust (0 C dep)</div>
+        <div><strong>Impl:</strong> Pure Rust (no libperl)</div>
         <div><strong>WASM:</strong> wasm32-unknown-unknown</div>
         <div><strong>Baseline:</strong> perl v5.34.1</div>
-        <div><strong>Tests:</strong> 60/60 Rust + 25/25 WASM</div>
+        <div><strong>Tests:</strong> 77/77 Rust + 26/26 WASM</div>
       </div>
     </aside>
 
@@ -85,11 +85,11 @@
 
       <div class="hero-stats">
         <div class="stat-box">
-          <div class="stat-val">2.1&times;–33.3&times;</div>
-          <div class="stat-lbl">Speedup (42/42 benches)</div>
+          <div class="stat-val">2.1&times;–30.9&times;</div>
+          <div class="stat-lbl">Speedup (50/50 benches)</div>
         </div>
         <div class="stat-box">
-          <div class="stat-val">1.1&times;–41.4&times;</div>
+          <div class="stat-val">1.04&times;–28.6&times;</div>
           <div class="stat-lbl">Lighter Peak RSS</div>
         </div>
         <div class="stat-box">
@@ -98,7 +98,7 @@
         </div>
         <div class="stat-box">
           <div class="stat-val" id="wasm-size-stat">— KB</div>
-          <div class="stat-lbl">Raw WASM Binary</div>
+          <div class="stat-lbl">WASM Transfer Size</div>
         </div>
       </div>
 
@@ -109,7 +109,7 @@ $ perlrs -F, -lane '$sum{$F[0]} += $F[2]; END { printf "%s: %.2f\n", $_, $sum{$_
 $ perlrs --gc-stats -e 'for (1..50000) { my $a={}; my $b={}; $a-&gt;{n}=$b; $b-&gt;{n}=$a }'
 $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
 
-      <h2 class="pod-head" id="playground">INTERACTIVE PLAYGROUND</h2>
+      <h2 class="pod-head" id="playground">PLAYGROUND</h2>
       <p>
         Runs real <code class="inline-code">perlrs.wasm</code> locally inside a Web Worker — nothing leaves your browser. Edit code, toggle CLI flags, feed <code class="inline-code">STDIN</code>, or inspect the compiled bytecode via <code class="inline-code">--disasm</code>.
       </p>
@@ -131,7 +131,7 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
 
         <div class="pg-cli">
           <div><span class="prompt">$ </span><code id="cli-preview">perlrs -le '...'</code></div>
-          <button type="button" class="btn btn-sm" id="copy-banner-cli">Copy</button>
+          <button type="button" class="btn btn-sm" id="copy-banner-cli">Copy command</button>
         </div>
 
         <div class="pg-editors">
@@ -153,12 +153,12 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
 
         <div class="pg-actions">
           <div class="pg-actions-left">
-            <button type="button" class="btn btn-primary" id="run-btn" disabled>&#9654; Run</button>
+            <button type="button" class="btn btn-primary" id="run-btn" disabled>Run</button>
             <button type="button" class="btn btn-danger" id="stop-btn" disabled>&#9632; Stop</button>
             <button type="button" class="btn" id="toggle-stdin-btn">Show STDIN</button>
           </div>
           <div class="pg-actions-right">
-            <button type="button" class="btn" id="copy-cli-btn">Copy CLI</button>
+            <button type="button" class="btn" id="copy-cli-btn">Copy command</button>
             <button type="button" class="btn" id="share-btn">Share Link</button>
           </div>
         </div>
@@ -168,19 +168,19 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
             <div class="tab-buttons">
               <button type="button" class="term-tab active" data-tab="stdout">STDOUT</button>
               <button type="button" class="term-tab" data-tab="stderr">STDERR <span id="stderr-badge" class="tab-badge">0</span></button>
-              <button type="button" class="term-tab" data-tab="disasm">Bytecode (--disasm)</button>
+              <button type="button" class="term-tab" data-tab="disasm">DISASM (--disasm)</button>
             </div>
             <div id="term-metrics" class="term-metrics">ready</div>
           </div>
-          <pre id="out-stdout" class="term-pane dim">Click "▶ Run" (or press ⌘↵) to execute in WebAssembly.</pre>
+          <pre id="out-stdout" class="term-pane dim">Click "Run" (or press ⌘↵) to execute in WebAssembly.</pre>
           <pre id="out-stderr" class="term-pane err-pane dim hidden">(empty stderr)</pre>
           <pre id="out-disasm" class="term-pane dim hidden">(run to inspect compiled bytecode)</pre>
         </div>
       </section>
 
-      <h2 class="pod-head" id="oneliners">COOLEST ONE-LINERS</h2>
+      <h2 class="pod-head" id="oneliners">ONE-LINERS</h2>
       <p>
-        25 classic Perl 5 one-liners verified directly against <code class="inline-code">perlrs.wasm</code>. Click <strong>▶ Run Inline</strong> to execute right inside the manual entry, or <strong>Load in Playground</strong> to tweak and inspect its bytecode.
+        25 classic Perl 5 one-liners verified directly against <code class="inline-code">perlrs.wasm</code>. Click <strong>Run</strong> to execute in place, or <strong>Open in playground</strong> to edit and inspect disassembly.
       </p>
 
       <div class="ol-controls">
@@ -256,29 +256,29 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
         </tbody>
       </table>
       <p>
-        With <code class="inline-code">PERLRS_NO_JIT=1</code> (pure bytecode interpreter, same engine as WASM), all 50/50 benchmarks still pass <code class="inline-code">&ge; 2&times;</code> faster (<strong>2.05&times;+</strong>) and strictly lighter RSS. All 25/25 hairy stress workloads in <code class="inline-code">scripts/stress-compare.sh</code> pass on both JIT (<strong>1.42&times; geomean</strong>) and <code class="inline-code">--no-jit</code> (<strong>1.43&times; geomean</strong>).
+        With <code class="inline-code">PERLRS_NO_JIT=1</code> (pure bytecode interpreter, same engine as WASM), all 50/50 benchmarks still pass <code class="inline-code">&ge; 2&times;</code> faster (<strong>2.05&times;+</strong>) and strictly lighter RSS. All 25/25 differential stress workloads in <code class="inline-code">scripts/stress-compare.sh</code> pass on both JIT (<strong>1.42&times; geomean</strong>) and <code class="inline-code">--no-jit</code> (<strong>1.43&times; geomean</strong>).
       </p>
 
-      <h2 class="pod-head" id="cycle-gc">ZERO-LEAK CYCLE GC</h2>
+      <h2 class="pod-head" id="cycle-gc">CYCLE COLLECTION</h2>
       <p>
         Classic Perl 5 uses pure reference counting, so cyclic graphs (<code class="inline-code">$a-&gt;{b} = $b; $b-&gt;{a} = $a</code>) and self-referencing closures leak permanently unless manually broken with <code class="inline-code">Scalar::Util::weaken</code>.
       </p>
       <p>
-        <strong>perlrs</strong> combines deterministic reference counting (so non-cyclic objects still call <code class="inline-code">DESTROY</code> immediately in LIFO order on scope exit) with a <strong>Bacon-Rajan trial-deletion cycle collector</strong> plus an L1-hot closed-SCC fast collector. Try the two <a href="#oneliners" data-jump-cat="gc">Zero-Leak GC</a> one-liners above to watch <code class="inline-code">cycles_collected</code> climb while <code class="inline-code">live</code> stays flat!
+        <strong>perlrs</strong> combines deterministic reference counting (so non-cyclic objects still call <code class="inline-code">DESTROY</code> immediately in LIFO order on scope exit) with a <strong>Bacon-Rajan trial-deletion cycle collector</strong> plus a fast collector for closed reference cycles. Try the two <a href="#oneliners" data-jump-cat="gc">GC</a> one-liners above to watch <code class="inline-code">cycles_collected</code> climb while <code class="inline-code">live</code> stays flat!
       </p>
 
       <h2 class="pod-head" id="architecture">ARCHITECTURE</h2>
       <ul>
-        <li><strong>64-bit NaN-boxed <code class="inline-code">Value</code>:</strong> unboxed signed 48-bit ints, IEEE-754 floats, <code class="inline-code">undef</code>, inline small strings (&le;7 bytes), and heap handles with zero allocations for numeric hot paths.</li>
+        <li><strong>64-bit NaN-boxed <code class="inline-code">Value</code>:</strong> unboxed signed 48-bit ints, IEEE-754 floats, <code class="inline-code">undef</code>, inline small strings (&le;6 bytes), and heap handles with zero allocations for numeric hot paths.</li>
         <li><strong>Compact Register Bytecode VM:</strong> fused <code class="inline-code">ForIntStep</code> loops, 4-entry inline <code class="inline-code">PerlHash::Small</code>, <code class="inline-code">ArenaStrMap</code> for long keys, leaf-method specialization, and monomorphic inline caches.</li>
         <li><strong>Optional Native ARM64 Loop JIT:</strong> compiles hot integer loops directly to machine code on Apple Silicon (gracefully disabled on WASM / non-ARM64).</li>
         <li><strong>Three-Tier Regex Engine:</strong> SIMD literal finder &rarr; <code class="inline-code">AnchoredClassCapture</code> / bounded linear-time <code class="inline-code">regex</code> &rarr; full PCRE-style <code class="inline-code">fancy-regex</code> backtracking (so even Abigail's unary prime regex works natively in WASM).</li>
         <li><strong>Zero-Dep Browser WASM Binding:</strong> thin C-ABI (<code class="inline-code">wasm_alloc</code>, <code class="inline-code">wasm_run</code>, <code class="inline-code">wasm_result_ptr</code>) with a single imported clock function (<code class="inline-code">env.perlrs_now_ms</code>). Runs inside a Web Worker with a 5s timeout and 2 MB output cap.</li>
       </ul>
 
-      <h2 class="pod-head" id="parity">PARITY &amp; CAVEATS</h2>
+      <h2 class="pod-head" id="parity">COMPATIBILITY &amp; CAVEATS</h2>
       <div class="pod-note">
-        <strong>Honest Status (v0.2.0):</strong> <em>perlrs</em> is a fast, clean-room Classic Perl 5 runtime &mdash; it is <strong>not yet</strong> a full drop-in replacement for every CPAN module or edge case in C Perl.
+        <strong>Status (v0.2.0):</strong> <em>perlrs</em> is a fast, clean-room Classic Perl 5 runtime &mdash; it is <strong>not yet</strong> a full drop-in replacement for every CPAN module or edge case in C Perl.
       </div>
       <table class="pod-table">
         <thead>
@@ -295,9 +295,9 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
             <td>48 differential vs <code class="inline-code">perl v5.34.1</code>, 7 cycle/leak, 11 security (incl. fuzzer), 9 unit, 2 lib.</td>
           </tr>
           <tr>
-            <td>Hairy stress suite (<code class="inline-code">stress-compare.sh</code>)</td>
+            <td>Differential stress suite (<code class="inline-code">stress-compare.sh</code>)</td>
             <td><span class="badge-pass">25/25 PASS</span></td>
-            <td>24 brutal <code class="inline-code">.pl</code> scripts (incl. C3 MRO, <code class="inline-code">tie</code>, <code class="inline-code">overload</code>, <code class="inline-code">fork</code>, sockets) + 14 CLI flag checks.</td>
+            <td>24 standalone <code class="inline-code">.pl</code> scripts (incl. C3 MRO, <code class="inline-code">tie</code>, <code class="inline-code">overload</code>, <code class="inline-code">fork</code>, sockets) + 14 CLI flag checks.</td>
           </tr>
           <tr>
             <td>Official <code class="inline-code">t/base</code> (Perl v5.34.1)</td>
