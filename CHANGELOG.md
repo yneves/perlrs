@@ -5,6 +5,23 @@ All notable changes to `perlrs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-24
+
+### Added
+- **125-Workload Benchmark & Gauntlet Organization (`benchmarks/`):** Consolidated all suites under `benchmarks/run-all.sh` (50 Core micro/macro + 25 Iconic Classics + 25 Boundary Cliffs + 25 Hairy Stress).
+  - **Core 50 (`benchmarks/bench.sh --assert-2x`):** **50/50 PASS** on JIT (**`2.17x–36.83x`** faster) and `PERLRS_NO_JIT=1` (**`2.18x–5.17x`** faster), strictly lighter peak RSS on every workload.
+  - **Iconic Classics 25 (`benchmarks/classics/run.sh`):** **25/25 EXACT PARITY** (`1.54x` geomean speedup, `1.15x` lighter geomean RSS; `25_spectral_norm_and_matmul.pl` **10.06x**, `01_mandelbrot_ascii.pl` **6.94x**, `18_cooley_tukey_fft.pl` **2.62x**, `20_rsa_miller_rabin_sieve.pl` **2.18x**, `02_conway_life_torus.pl` **2.15x**).
+  - **Boundary Gauntlet 25 (`benchmarks/boundaries/run.sh`):** Under identical 8 s / 1 GB RSS limits, **`perlrs` survives 25/25** while **`perl v5.34.1` survives 4/25** (**21/25** classic Perl 5 cliffs broken: up to `> 397.0x` on ReDoS, up to `> 181.5x` less RAM on cyclic leaks, up to `> 30.4x` on 1B numeric compute).
+  - **Hairy Stress 25 (`benchmarks/stress/run.sh`):** **25/25 PASS** on JIT (`1.47x` geomean) and `--no-jit` (`1.47x` geomean).
+- **ARM64 Float & Integer Loop JIT (`src/jit.rs`):** Added native `FloatForLoop`, `FloatWhileLoop`, and expanded `IntLoop` JIT tiers on macOS ARM64 with deopt, `false_mask`, and `undef_mask` guards.
+- **Tests:** Expanded Rust test suite to **86/86 PASS** (`56` differential vs `perl v5.34.1`, `8` memory_leaks, `11` security, `9` unit_core, `2` lib) under `-D warnings`, plus **26/26 PASS** WASM verification.
+
+### Fixed
+- **NaN Truthiness Parity (`src/value.rs`):** Matched classic Perl 5 (`NaN` is truthy) consistently across both the bytecode VM and the ARM64 Float JIT.
+- **Portable `ForIntStep` `INT48` Overflow Safety (`src/vm.rs`):** Separated accumulator vs index overflow checks so `PERLRS_NO_JIT=1` never wraps `INT48_MAX`/`INT48_MIN` loop indices.
+- **Bacon-Rajan Cycle Collector (`src/gc.rs`):** Fixed UAF edge case, reused `purple_roots` buffer capacity across waves, and gated `prune_dead_purple_roots()` at 25% of `cycle_threshold` to eliminate quadratic ring-GC thrashing.
+- **Release Profile (`Cargo.toml`):** Tuned `opt-level = 2`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, and `panic = "abort"` for lower binary footprint and RSS.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

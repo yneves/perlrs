@@ -58,7 +58,7 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 
 ## Honest Parity Status (`Perl/perl5 v5.34.1`)
 
-`perlrs` v0.2.0 is an active, fast Classic Perl 5 runtime—not yet a full drop-in replacement for every C Perl edge case or XS/CPAN module:
+`perlrs` v0.3.0 is an active, fast Classic Perl 5 runtime—not yet a full drop-in replacement for every C Perl edge case or XS/CPAN module:
 
 | Suite | Status | Notes |
 | --- | --- | --- |
