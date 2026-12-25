@@ -290,7 +290,7 @@ impl Value {
                 | Some(HeapObj::Glob(_))
                 | Some(HeapObj::Io(_))
                 | Some(HeapObj::Regex(_)) => true,
-                Some(HeapObj::LvalueElem { .. }) => false,
+                Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. }) => false,
             };
         }
         false
@@ -342,6 +342,13 @@ impl Value {
         }
         if let Some((bytes, len)) = self.as_small_str() {
             let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+            let trimmed = s.trim_start();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return i;
+            }
+            if let Ok(u) = trimmed.parse::<u64>() {
+                return u as i64;
+            }
             let f = perl_str_to_f64(s);
             return if f.is_finite() { float_to_i64(f) } else { 0 };
         }
@@ -349,6 +356,13 @@ impl Value {
             return match heap.get(id) {
                 None => 0,
                 Some(HeapObj::Str(s)) => {
+                    let trimmed = s.trim_start();
+                    if let Ok(i) = trimmed.parse::<i64>() {
+                        return i;
+                    }
+                    if let Ok(u) = trimmed.parse::<u64>() {
+                        return u as i64;
+                    }
                     let f = perl_str_to_f64(s);
                     if f.is_finite() {
                         float_to_i64(f)
@@ -362,6 +376,85 @@ impl Value {
                 Some(HeapObj::Ref(t)) => t.0 as i64 + 0x1000_0000,
                 Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as i64 + 0x1000_0000,
                 Some(_) => id.0 as i64 + 0x1000_0000,
+            };
+        }
+        0
+    }
+
+    /// Convert to `u64` (unsigned Perl UV) following Perl 5 rules.
+    #[inline]
+    pub fn to_u64(self, heap: &Heap) -> u64 {
+        if let Some(i) = self.as_inline_int() {
+            return i as u64;
+        }
+        if let Some(f) = self.as_float() {
+            if !f.is_finite() {
+                return if f.is_sign_positive() && f.is_infinite() { u64::MAX } else { 0 };
+            }
+            if f >= 0.0 {
+                if f >= 18446744073709551616.0 {
+                    return u64::MAX;
+                }
+                return f as u64;
+            }
+            return float_to_i64(f) as u64;
+        }
+        if self.is_undef() || self.is_false_singleton() {
+            return 0;
+        }
+        if let Some((bytes, len)) = self.as_small_str() {
+            let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+            let trimmed = s.trim_start();
+            if let Ok(u) = trimmed.parse::<u64>() {
+                return u;
+            }
+            let f = perl_str_to_f64(s);
+            if !f.is_finite() {
+                return 0;
+            }
+            if f >= 0.0 {
+                return if f >= 18446744073709551616.0 { u64::MAX } else { f as u64 };
+            }
+            return float_to_i64(f) as u64;
+        }
+        if let Some(id) = self.as_heap() {
+            return match heap.get(id) {
+                None => 0,
+                Some(HeapObj::Str(s)) => {
+                    let trimmed = s.trim_start();
+                    if let Ok(u) = trimmed.parse::<u64>() {
+                        return u;
+                    }
+                    let f = perl_str_to_f64(s);
+                    if !f.is_finite() {
+                        return 0;
+                    }
+                    if f >= 0.0 {
+                        if f >= 18446744073709551616.0 { u64::MAX } else { f as u64 }
+                    } else {
+                        float_to_i64(f) as u64
+                    }
+                }
+                Some(HeapObj::DualVar { iv, num, .. }) => {
+                    if let Some(i) = iv {
+                        *i as u64
+                    } else if *num >= 0.0 {
+                        if *num >= 18446744073709551616.0 { u64::MAX } else { *num as u64 }
+                    } else {
+                        float_to_i64(*num) as u64
+                    }
+                }
+                Some(HeapObj::BigInt(i)) => {
+                    if *i >= 0 {
+                        (*i as u128).min(u64::MAX as u128) as u64
+                    } else {
+                        *i as i64 as u64
+                    }
+                }
+                Some(HeapObj::ScalarCell(inner)) => inner.to_u64(heap),
+                Some(HeapObj::Ref(t)) => (t.0 as u64).wrapping_add(0x1000_0000),
+                Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => (t.0 as u64).wrapping_add(0x1000_0000),
+                Some(_) => (id.0 as u64).wrapping_add(0x1000_0000),
             };
         }
         0
@@ -405,7 +498,7 @@ impl Value {
                 Some(HeapObj::Hash(_)) => Cow::Owned(format!("HASH(0x{:x})", id.0 as usize + 0x1000_0000)),
                 Some(HeapObj::Closure { .. }) => Cow::Owned(format_ref(id, heap, interner)),
                 Some(HeapObj::Io(_)) => Cow::Owned(format!("GLOB(0x{:x})", id.0 as usize + 0x1000_0000)),
-                Some(HeapObj::LvalueElem { .. }) => Cow::Borrowed(""),
+                Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. }) => Cow::Borrowed(""),
             };
         }
         Cow::Borrowed("")
@@ -643,11 +736,7 @@ pub fn format_perl_float(f: f64) -> String {
         };
     }
     if f == 0.0 {
-        return if f.is_sign_negative() {
-            "-0".to_owned()
-        } else {
-            "0".to_owned()
-        };
+        return "0".to_owned();
     }
     let abs = f.abs();
     // Perl uses scientific notation for very small or very large numbers (>= 1e15 or < 1e-4)

@@ -995,12 +995,25 @@ fn call_builtin_rest(
             Ok(Value::from_i48_unchecked(total))
         }
         BuiltinId::Chop => {
+            fn pop_perl_char(s: &mut String) -> Option<String> {
+                if s.ends_with('\u{10FFFF}') {
+                    let without_end = &s[..s.len() - '\u{10FFFF}'.len_utf8()];
+                    if let Some(start) = without_end.rfind('\u{10FFFE}') {
+                        let hex_part = &without_end[start + '\u{10FFFE}'.len_utf8()..];
+                        if !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            let popped = s.split_off(start);
+                            return Some(popped);
+                        }
+                    }
+                }
+                s.pop().map(|c| c.to_string())
+            }
             let mut last_ch = String::new();
             if args.is_empty() {
                 let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
                 let mut s = u.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                if let Some(c) = s.pop() {
-                    last_ch.push(c);
+                if let Some(c) = pop_perl_char(&mut s) {
+                    last_ch = c;
                     let nv = vm.heap.alloc_str(s);
                     vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, nv);
                     vm.heap.release(nv);
@@ -1012,9 +1025,8 @@ fn call_builtin_rest(
                             Some(HeapObj::ScalarCell(_)) => {
                                 let inner = vm.heap.cell_get(id);
                                 let mut s = inner.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                                if let Some(c) = s.pop() {
-                                    last_ch.clear();
-                                    last_ch.push(c);
+                                if let Some(c) = pop_perl_char(&mut s) {
+                                    last_ch = c;
                                     let nv = vm.heap.alloc_str(s);
                                     vm.heap.cell_set(id, nv);
                                     vm.heap.release(nv);
@@ -1025,9 +1037,8 @@ fn call_builtin_rest(
                                 let mut new_elems = Vec::with_capacity(elems.len());
                                 for el in elems {
                                     let mut s = el.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                                    if let Some(c) = s.pop() {
-                                        last_ch.clear();
-                                        last_ch.push(c);
+                                    if let Some(c) = pop_perl_char(&mut s) {
+                                        last_ch = c;
                                         new_elems.push(vm.heap.alloc_str(s));
                                     } else {
                                         vm.heap.retain(el);
@@ -1049,9 +1060,8 @@ fn call_builtin_rest(
                                 let pairs = h.entries_vec();
                                 for (k, v) in pairs {
                                     let mut s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                                    if let Some(c) = s.pop() {
-                                        last_ch.clear();
-                                        last_ch.push(c);
+                                    if let Some(c) = pop_perl_char(&mut s) {
+                                        last_ch = c;
                                         let nv = vm.heap.alloc_str(s);
                                         if let Some(HeapObj::Hash(ref mut hm)) = vm.heap.get_mut(id) {
                                             if let Some(old) = hm.insert(k, nv) {
@@ -1065,9 +1075,8 @@ fn call_builtin_rest(
                             }
                             Some(HeapObj::Str(_)) => {
                                 if let Some(HeapObj::Str(ref mut existing)) = vm.heap.get_mut(id) {
-                                    if let Some(c) = existing.pop() {
-                                        last_ch.clear();
-                                        last_ch.push(c);
+                                    if let Some(c) = pop_perl_char(existing) {
+                                        last_ch = c;
                                     }
                                 }
                             }
@@ -5787,8 +5796,8 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
     }
 }
 
-/// Full classic Perl `sprintf` formatting (`%s`, `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%b`, `%f`, `%e`, `%E`, `%g`, `%G`, `%c`, `%vd`, `%%`, POSIX `%N$` and `*N$`).
-pub fn perl_sprintf(vm: &Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
+/// Full classic Perl `sprintf` formatting (`%s`, `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%b`, `%f`, `%e`, `%E`, `%g`, `%G`, `%c`, `%n`, `%vd`, `%%`, POSIX `%N$` and `*N$`).
+pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut i = 0usize;
@@ -5980,6 +5989,14 @@ pub fn perl_sprintf(vm: &Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
             continue;
         }
 
+        if spec == 'n' {
+            let count = out.chars().count() as i64;
+            let cv = Value::from_i64(count, &mut vm.heap);
+            vm.write_lvalue_target(val, cv)?;
+            vm.heap.release(cv);
+            continue;
+        }
+
         let raw = match spec {
             's' => {
                 let mut s = val.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -6001,21 +6018,21 @@ pub fn perl_sprintf(vm: &Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
                     n.to_string()
                 }
             }
-            'u' => (val.to_i64(&vm.heap) as u64).to_string(),
+            'u' => val.to_u64(&vm.heap).to_string(),
             'x' => {
-                let n = val.to_i64(&vm.heap) as u64;
+                let n = val.to_u64(&vm.heap);
                 if alt_form && n != 0 { format!("0x{:x}", n) } else { format!("{:x}", n) }
             }
             'X' => {
-                let n = val.to_i64(&vm.heap) as u64;
+                let n = val.to_u64(&vm.heap);
                 if alt_form && n != 0 { format!("0X{:X}", n) } else { format!("{:X}", n) }
             }
             'o' => {
-                let n = val.to_i64(&vm.heap) as u64;
+                let n = val.to_u64(&vm.heap);
                 if alt_form && n != 0 { format!("0{:o}", n) } else { format!("{:o}", n) }
             }
             'b' => {
-                let n = val.to_i64(&vm.heap) as u64;
+                let n = val.to_u64(&vm.heap);
                 if alt_form && n != 0 { format!("0b{:b}", n) } else { format!("{:b}", n) }
             }
             'c' => {

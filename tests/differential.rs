@@ -2302,3 +2302,24 @@ fn diff_consecutive_match_offset_arrays_and_warn_reentrancy() {
         "#,
     );
 }
+
+#[test]
+fn diff_ternary_parenthesized_else_precedence() {
+    assert_matches_perl(
+        "ternary_parenthesized_else_precedence",
+        r#"
+            use strict;
+            use warnings;
+            print (1 ? 100 : (0 ? 2 : 3) + 10), "\n";
+            print (0 ? 100 : (0 ? 2 : 3) + 10), "\n";
+            print (1 ? 100 : (0 ? 2 : 3) ? 4 : 5), "\n";
+            print (0 ? 100 : (0 ? 2 : 3) ? 4 : 5), "\n";
+            print (1 ? "a" : (0 ? "b" : "c") . "d"), "\n";
+            print (0 ? "a" : (0 ? "b" : "c") . "d"), "\n";
+            print (1 ? 100 : (0 ? 2 : (0 ? 3 : 4) + 5)), "\n";
+            print (0 ? 100 : (0 ? 2 : (0 ? 3 : 4) + 5)), "\n";
+            print (0 ? 1 : 0 ? 2 : (0 ? 3 : 4) + 10), "\n";
+            print (0 ? 1 : 1 ? 2 : (0 ? 3 : 4) + 10), "\n";
+        "#,
+    );
+}

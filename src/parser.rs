@@ -11,6 +11,7 @@ pub struct Parser {
     current_package: String,
     expr_depth: usize,
     feature_evalbytes: bool,
+    typed_my_classes: Vec<(String, String, u32)>,
 }
 
 impl Parser {
@@ -53,11 +54,13 @@ impl Parser {
             current_package: "main".to_owned(),
             expr_depth: 0,
             feature_evalbytes: false,
+            typed_my_classes: Vec::new(),
         };
         let stmts = parser.parse_stmts(false)?;
         Ok(Program {
             stmts,
             data_section: parser.data_section,
+            typed_my_classes: parser.typed_my_classes,
         })
     }
 
@@ -72,6 +75,7 @@ impl Parser {
             current_package: "main".to_owned(),
             expr_depth: 0,
             feature_evalbytes: false,
+            typed_my_classes: Vec::new(),
         };
         let expr = parser.parse_expr(0)?;
         if !parser.at(&TokenKind::Eof) {
@@ -1036,7 +1040,7 @@ impl Parser {
         }
         if self.eat(&TokenKind::Semi) {
             return Ok(Stmt {
-                kind: StmtKind::Empty,
+                kind: StmtKind::SubDecl { name, proto },
                 line,
             });
         }
@@ -1671,7 +1675,8 @@ impl Parser {
                 self.expect(&TokenKind::Colon, "':'")?;
                 let mut branches: Vec<(Expr, Expr, u32)> = vec![(lhs, then_expr, line)];
                 let mut open_parens: usize = 0;
-                let else_expr = loop {
+                let mut first_paren: Option<(usize, usize)> = None;
+                let mut else_expr = loop {
                     if branches.len() < 100_000 {
                         let saved_pos = self.pos;
                         let had_paren = if self.at(&TokenKind::LParen) {
@@ -1686,10 +1691,13 @@ impl Parser {
                                 self.bump();
                                 let next_then = self.parse_expr(0)?;
                                 self.expect(&TokenKind::Colon, "':'")?;
-                                branches.push((next_cond, next_then, next_line));
                                 if had_paren {
+                                    if first_paren.is_none() {
+                                        first_paren = Some((saved_pos, branches.len()));
+                                    }
                                     open_parens += 1;
                                 }
+                                branches.push((next_cond, next_then, next_line));
                                 continue;
                             }
                         }
@@ -1697,8 +1705,43 @@ impl Parser {
                     }
                     break self.parse_expr(24)?;
                 };
-                for _ in 0..open_parens {
-                    self.expect(&TokenKind::RParen, "')'")?;
+                if open_parens > 0 {
+                    let mut closed_ok = true;
+                    for _ in 0..open_parens {
+                        if !self.eat(&TokenKind::RParen) {
+                            closed_ok = false;
+                            break;
+                        }
+                    }
+                    let safe_after_paren = closed_ok
+                        && matches!(
+                            &self.peek().kind,
+                            TokenKind::Semi
+                                | TokenKind::Comma
+                                | TokenKind::FatArrow
+                                | TokenKind::RParen
+                                | TokenKind::RBracket
+                                | TokenKind::RBrace
+                                | TokenKind::Colon
+                                | TokenKind::Eof
+                        )
+                        || (closed_ok
+                            && matches!(
+                                &self.peek().kind,
+                                TokenKind::Ident(w)
+                                    if matches!(
+                                        w.as_str(),
+                                        "and" | "or" | "xor" | "if" | "unless" | "while"
+                                            | "until" | "for" | "foreach" | "when"
+                                    )
+                            ));
+                    if !safe_after_paren {
+                        if let Some((rewind_pos, saved_len)) = first_paren {
+                            self.pos = rewind_pos;
+                            branches.truncate(saved_len);
+                            else_expr = self.parse_expr(24)?;
+                        }
+                    }
                 }
                 lhs = if branches.len() <= 8 {
                     let mut acc = else_expr;
@@ -3085,6 +3128,12 @@ impl Parser {
             }
             TokenKind::Ident(word) => {
                 self.bump();
+                if word == "CORE::__SUB__" {
+                    return Ok(Expr {
+                        kind: ExprKind::Bareword("CORE::__SUB__".to_owned()),
+                        line,
+                    });
+                }
                 let word = word.strip_prefix("CORE::").map(|s| s.to_owned()).unwrap_or(word);
                 self.parse_word_primary(word, line)
             }
@@ -3190,6 +3239,7 @@ impl Parser {
                     TokenKind::VarScalar(_)
                         | TokenKind::VarArray(_)
                         | TokenKind::VarHash(_)
+                        | TokenKind::VarCode(_)
                         | TokenKind::VarGlob(_)
                         | TokenKind::Dollar
                         | TokenKind::At
@@ -3295,6 +3345,27 @@ impl Parser {
                 };
                 if self.at(&TokenKind::Plus) && matches!(self.peek_at(1).kind, TokenKind::LParen) {
                     self.bump();
+                }
+                // Typed lexical: `my Foo $obj`, `my Foo:: $obj`, `my __PACKAGE__ $obj`, `my Foo ($a, $b)`
+                if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
+                    if let TokenKind::Ident(class_name) = self.peek().kind.clone() {
+                        let next_is_var = matches!(
+                            self.peek_at(1).kind,
+                            TokenKind::VarScalar(_)
+                                | TokenKind::VarArray(_)
+                                | TokenKind::VarHash(_)
+                                | TokenKind::LParen
+                                | TokenKind::Backslash
+                        );
+                        if next_is_var {
+                            self.bump();
+                            self.typed_my_classes.push((
+                                class_name,
+                                self.current_package.clone(),
+                                line,
+                            ));
+                        }
+                    }
                 }
                 let _is_ref_decl = self.eat(&TokenKind::Backslash);
                 // Preserve single-element parenthesized lists like `my ($a) = @_;` so RHS compiles in List context!

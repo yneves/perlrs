@@ -182,7 +182,7 @@ impl RunConfig {
                         }
                     }
                     'U' | 'f' | 'S' => {}
-                    'C' => break,
+                    'C' | 'd' | 'D' => break,
                     other => {
                         return Err(format!("Unrecognized switch: -{}", other));
                     }
@@ -421,6 +421,7 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     );
 
     if cfg.enable_features {
+        vm.initial_current_sub = true;
         let _ = stdlib::load_module(vm, "feature", false, None, SymId::MAIN);
     }
 
@@ -440,6 +441,49 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         }
     }
     for (mod_name, imp) in &cfg.preload_mods {
+        if mod_name == "feature" {
+            let items: Vec<&str> = imp
+                .as_deref()
+                .map(|s| s.split(',').filter(|x| !x.is_empty()).collect())
+                .unwrap_or_default();
+            if items.is_empty()
+                || items.iter().any(|c| {
+                    matches!(
+                        *c,
+                        "current_sub"
+                            | ":5.16"
+                            | ":5.18"
+                            | ":5.20"
+                            | ":5.22"
+                            | ":5.24"
+                            | ":5.26"
+                            | ":5.28"
+                            | ":5.30"
+                            | ":5.32"
+                            | ":5.34"
+                            | ":all"
+                    )
+                })
+            {
+                vm.initial_current_sub = true;
+            }
+            if items.iter().any(|c| {
+                matches!(
+                    *c,
+                    "bitwise" | ":5.28" | ":5.30" | ":5.32" | ":5.34" | ":all"
+                )
+            }) {
+                vm.initial_bitwise = true;
+            }
+        } else if mod_name == "mro" {
+            if imp
+                .as_deref()
+                .map(|s| s.split(',').any(|c| c == "c3"))
+                .unwrap_or(false)
+            {
+                vm.initial_mro_c3 = true;
+            }
+        }
         let imp_args = imp.as_ref().map(|s| {
             s.split(',')
                 .filter(|x| !x.is_empty())

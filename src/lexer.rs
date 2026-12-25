@@ -163,6 +163,7 @@ pub struct Lexer {
     tokens: Vec<Token>,
     /// Tracks whether the previous token was a word that accepts a bare quote/etc.
     prev_word: Option<String>,
+    prev_was_indirect_var: bool,
     brace_is_stmt: Vec<bool>,
     paren_is_cond: Vec<bool>,
     last_rparen_was_cond: bool,
@@ -193,6 +194,7 @@ impl Lexer {
             next_heredoc_id: 0,
             tokens: Vec::new(),
             prev_word: None,
+            prev_was_indirect_var: false,
             brace_is_stmt: Vec::new(),
             paren_is_cond: Vec::new(),
             last_rparen_was_cond: false,
@@ -641,7 +643,11 @@ impl Lexer {
     }
 
     pub fn next_token(&mut self) -> Result<Token, String> {
+        let pos_before_ws = self.pos;
         self.skip_ws_and_comments()?;
+        let had_ws = self.pos > pos_before_ws;
+        let was_indirect_var = self.prev_was_indirect_var;
+        self.prev_was_indirect_var = false;
         let line = self.line;
         if let Some(fname) = self.pending_line_file.take() {
             return Ok(Token {
@@ -970,9 +976,16 @@ impl Lexer {
                 }
             }
             '/' => {
-                if expect
-                    && !(self.peek_at(1) == Some('/')
-                        && matches!(self.prev_word.as_deref(), Some("shift") | Some("pop") | Some("undef")))
+                let indirect_regex = !expect
+                    && was_indirect_var
+                    && had_ws
+                    && self
+                        .peek_at(1)
+                        .is_some_and(|c| !c.is_ascii_whitespace() && c != '/' && c != '=');
+                if indirect_regex
+                    || (expect
+                        && !(self.peek_at(1) == Some('/')
+                            && matches!(self.prev_word.as_deref(), Some("shift") | Some("pop") | Some("undef"))))
                 {
                     // Bare regex literal `/pattern/flags`
                     let (pattern, flags) = self.read_regex_literal()?;
@@ -1040,6 +1053,19 @@ impl Lexer {
                 }
             }
             '$' => {
+                let prev_indirect_ok = self.prev_word.as_deref().is_some_and(|w| {
+                    matches!(w, "print" | "say" | "printf" | "sort" | "exec" | "system")
+                        || !matches!(
+                            w,
+                            "if" | "unless" | "elsif" | "else" | "while" | "until" | "for" | "foreach"
+                                | "return" | "my" | "our" | "local" | "state" | "and" | "or" | "xor"
+                                | "not" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "x" | "isa"
+                                | "use" | "no" | "package" | "sub" | "do" | "eval" | "given" | "when"
+                                | "defined" | "undef" | "ref" | "scalar" | "length" | "exists" | "delete"
+                                | "shift" | "pop" | "push" | "unshift" | "keys" | "values" | "each"
+                                | "int" | "abs" | "chr" | "ord" | "hex" | "oct" | "lc" | "uc" | "fc"
+                        )
+                });
                 self.bump();
                 self.prev_word = None;
                 if self.peek() == Some('#') {
@@ -1123,6 +1149,7 @@ impl Lexer {
                         TokenKind::Dollar
                     } else {
                         self.expect_term = false;
+                        self.prev_was_indirect_var = prev_indirect_ok;
                         TokenKind::VarScalar(name)
                     }
                 }
@@ -2437,7 +2464,7 @@ impl Lexer {
                 out.push(ch);
             }
         }
-        Err(format!("Unterminated regex starting at line {}", start_line))
+        Err(format!("Search pattern not terminated at line {}", start_line))
     }
 
     fn read_until_delim(&mut self, close: char, keep_escapes: bool) -> Result<String, String> {

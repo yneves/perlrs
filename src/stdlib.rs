@@ -984,6 +984,10 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("d_fchdir", "define"),
                 ("d_crypt", "define"),
                 ("d_getcwd", "define"),
+                ("d_sem", "define"),
+                ("d_semctl_semid_ds", "define"),
+                ("d_msg", "define"),
+                ("d_shm", "define"),
                 ("i_pwd", "define"),
                 ("ivsize", "8"),
                 ("uvsize", "8"),
@@ -2821,17 +2825,20 @@ fn mro_get_isarev(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
         .first()
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_else(|| "main".to_owned());
-    let target_sym = vm.interner.intern(&target);
+    let target_equivs = vm.stash_equiv_names(&target);
+    let target_syms: Vec<SymId> = target_equivs.iter().map(|s| vm.interner.intern(s)).collect();
     let all_pkgs = vm.all_known_packages();
     let mut subs = Vec::new();
     for p in all_pkgs {
-        if p == target_sym {
+        if target_syms.contains(&p) {
             continue;
         }
         let isa = vm.linear_isa(p);
-        if isa.contains(&target_sym) {
+        if isa.iter().any(|ip| target_syms.contains(ip)) {
             let name = vm.interner.resolve(p).to_owned();
-            subs.push(vm.heap.alloc_str(name));
+            if !vm.is_secondary_stash_alias(&name) {
+                subs.push(vm.heap.alloc_str(name));
+            }
         }
     }
     let aid = vm.heap.alloc(HeapObj::Array(subs));

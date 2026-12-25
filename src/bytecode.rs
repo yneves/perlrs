@@ -557,6 +557,7 @@ pub enum Op {
     /// Push scalar or flattened container `src` onto `vm.list_buf`.
     PushListFlatten { src: Reg, sigil: GlobalSigil },
     PopListTo { dst: Reg },
+    PopListRaw { dst: Reg },
     ListLen { dst: Reg },
     /// Build integer or string range `a..b` into `vm.list_buf`.
     BuildRangeList { lhs: Reg, rhs: Reg },
@@ -589,6 +590,9 @@ pub enum Op {
     Mul { dst: Reg, a: Reg, b: Reg },
     Div { dst: Reg, a: Reg, b: Reg },
     Mod { dst: Reg, a: Reg, b: Reg },
+    AddInt { dst: Reg, a: Reg, b: Reg },
+    SubInt { dst: Reg, a: Reg, b: Reg },
+    MulInt { dst: Reg, a: Reg, b: Reg },
     DivInt { dst: Reg, a: Reg, b: Reg },
     ModInt { dst: Reg, a: Reg, b: Reg },
     Pow { dst: Reg, a: Reg, b: Reg },
@@ -647,6 +651,7 @@ pub enum Op {
     Shr { dst: Reg, a: Reg, b: Reg },
     Not { dst: Reg, src: Reg },
     IsDefined { dst: Reg, src: Reg },
+    SubExists { dst: Reg, src: Reg },
     IsDefinedGlob { dst: Reg, src: Reg },
     Xor { dst: Reg, a: Reg, b: Reg },
 
@@ -800,6 +805,8 @@ pub enum Op {
     StrEqBytes { dst: Reg, a: Reg, b: Reg },
     /// Push a non-autovivifying lvalue element alias onto `vm.list_buf` for `$_[i] = val`
     PushLvalueElem { target: Reg, key: Reg, is_hash: bool, for_sub_call: bool },
+    MakeLvalueSubstr { dst: Reg, target: Reg, off: Reg, len: Reg },
+    MakeConstRef { dst: Reg, kind: u8 },
     /// Push a `local_undo` mark onto the VM local-mark stack for normal block / `eval {}` exit.
     PushLocalMark,
     /// Restore `local_undo` entries down to the matching mark on normal block / `eval {}` exit.

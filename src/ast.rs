@@ -162,6 +162,7 @@ pub struct TranslitLit {
 pub struct Program {
     pub stmts: Vec<Stmt>,
     pub data_section: Option<String>,
+    pub typed_my_classes: Vec<(String, String, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +224,10 @@ pub enum StmtKind {
         name: String,
         proto: Option<String>,
         body: Vec<Stmt>,
+    },
+    SubDecl {
+        name: String,
+        proto: Option<String>,
     },
     PhaseBlock {
         phase: String, // BEGIN, END, INIT, CHECK

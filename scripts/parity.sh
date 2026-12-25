@@ -417,10 +417,10 @@ for s_idx, bl_key in ((0, "t/base"), (1, "t/cmd")):
 # Fast parallel sweep across ALL pure-Perl t/ directories (closes UNK-01)
 from concurrent.futures import ThreadPoolExecutor
 
-def run_tap_fast(path):
+def run_tap_fast(path, exe=bin_path):
     try:
         proc = subprocess.run(
-            [bin_path, "-I.", path],
+            [exe, "-I.", path],
             cwd=t_dir,
             capture_output=True,
             text=True,
@@ -428,9 +428,18 @@ def run_tap_fast(path):
             timeout=2.0,
         )
         out = proc.stdout
+        err = proc.stderr
         rc = proc.returncode
     except subprocess.TimeoutExpired:
-        return (os.path.relpath(path, t_dir), "TIMEOUT", 0, 1, 0)
+        return (os.path.relpath(path, t_dir), "TIMEOUT", 0, 1, 0, -999, False, "timeout>2.0s")
+    crashed = (
+        (rc < 0)
+        or (rc == 101)
+        or ("panicked at" in err)
+        or ("SIGABRT" in err)
+        or ("SIGSEGV" in err)
+        or ("fatal runtime error" in err)
+    )
     planned = 0
     saw_skip_all = False
     seen_ok = set()
@@ -477,12 +486,15 @@ def run_tap_fast(path):
         missing_cnt = len(set(range(1, planned + 1)) - seen_ok - seen_fail)
         not_ok += missing_cnt
     ok_cnt = len(seen_ok)
-    passed = (rc == 0) and (not bail) and (not_ok == 0) and (ok_cnt > 0 or saw_skip_all) and (planned == 0 or ok_cnt == planned)
+    passed = (rc == 0) and (not crashed) and (not bail) and (not_ok == 0) and (ok_cnt > 0 or saw_skip_all) and (planned == 0 or ok_cnt == planned)
     if passed:
         st = "SKIP_ALL" if (ok_cnt == 0 and saw_skip_all) else "PASS"
     else:
         st = "FAIL"
-    return (os.path.relpath(path, t_dir), st, ok_cnt, not_ok, skipped)
+    first_err = next((l.strip() for l in err.splitlines() if l.strip()), "")
+    if not first_err and saw_skip_all:
+        first_err = next((l.strip() for l in out.splitlines() if l.startswith("1..0")), "")
+    return (os.path.relpath(path, t_dir), st, ok_cnt, not_ok, skipped, rc, crashed, first_err[:180])
 
 pure_perl_dirs = ["base", "cmd", "comp", "io", "japh", "lib", "mro", "op", "opbasic", "re", "run", "test_pl", "uni"]
 sweep_files = []
@@ -508,26 +520,51 @@ def cleanup_stale_tmp():
 cleanup_stale_tmp()
 by_dir = {}
 timeout_files = []
+crash_files = []
+skip_all_files = []
+failed_files = {}
 with ThreadPoolExecutor(max_workers=8) as ex:
-    for rel, st, okc, nok, skp in ex.map(run_tap_fast, sweep_files):
+    for rel, st, okc, nok, skp, rc, crashed, ferr in ex.map(run_tap_fast, sweep_files):
         top = rel.split(os.sep)[0]
-        rec = by_dir.setdefault(top, {"total": 0, "passed_active": 0, "skip_all": 0, "passed": 0, "failed": 0, "timeout": 0, "ok": 0, "not_ok": 0, "skipped": 0})
+        rec = by_dir.setdefault(top, {"total": 0, "passed_active": 0, "skip_all": 0, "passed": 0, "failed": 0, "timeout": 0, "crash": 0, "ok": 0, "not_ok": 0, "skipped": 0})
         rec["total"] += 1
+        if crashed:
+            rec["crash"] += 1
+            crash_files.append({"file": rel, "rc": rc, "err": ferr})
         if st == "PASS":
             rec["passed_active"] += 1
             rec["passed"] += 1
         elif st == "SKIP_ALL":
             rec["skip_all"] += 1
             rec["passed"] += 1
+            skip_all_files.append((rel, ferr))
         elif st == "TIMEOUT":
             rec["timeout"] += 1
             timeout_files.append(rel)
         else:
             rec["failed"] += 1
+            failed_files[rel] = {"rc": rc, "ok": okc, "not_ok": nok, "crashed": crashed, "err": ferr}
         rec["ok"] += okc
         rec["not_ok"] += nok
         rec["skipped"] += skp
 cleanup_stale_tmp()
+
+# Probe system perl on every perlrs SKIP_ALL file to distinguish legitimate skips vs false skips
+legit_skip_all = []
+false_skip_all = []
+if skip_all_files:
+    def _probe_perl_skip(item):
+        rel, reason = item
+        p = os.path.join(t_dir, rel)
+        _, pst, pok, pnok, _, prc, _, perr = run_tap_fast(p, exe=perl_path)
+        return (rel, reason, pst, pok, pnok, prc, perr)
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for rel, reason, pst, pok, pnok, prc, perr in ex.map(_probe_perl_skip, skip_all_files):
+            if pst == "SKIP_ALL":
+                legit_skip_all.append({"file": rel, "reason": reason, "perl_reason": perr})
+            else:
+                false_skip_all.append({"file": rel, "reason": reason, "perl_status": pst, "perl_ok": pok})
+    cleanup_stale_tmp()
 
 def classify_timeout(rel):
     fp = os.path.join(t_dir, rel)
@@ -556,11 +593,18 @@ t_full_sweep = {
     "files_swept": len(sweep_files),
     "files_passed_active": sum(v["passed_active"] for v in by_dir.values()),
     "files_skip_all": sum(v["skip_all"] for v in by_dir.values()),
+    "files_skip_all_legit": len(legit_skip_all),
+    "files_skip_all_false": len(false_skip_all),
     "files_passed": sum(v["passed"] for v in by_dir.values()),
     "files_failed": sum(v["failed"] for v in by_dir.values()),
     "files_timeout": sum(v["timeout"] for v in by_dir.values()),
+    "files_crash": len(crash_files),
+    "crash_files": crash_files,
     "timeout_files": sorted(timeout_files),
     "timeout_triage": {f: classify_timeout(f) for f in sorted(timeout_files)},
+    "false_skip_all_files": false_skip_all,
+    "legit_skip_all_files": legit_skip_all,
+    "failed_files": dict(sorted(failed_files.items())),
     "excluded_non_core_dirs": {k: v for k, v in t_inventory.items() if k not in pure_perl_dirs},
     "by_dir": dict(sorted(by_dir.items())),
 }
@@ -602,7 +646,7 @@ with open(report_path, "w") as fh:
 
 print("=== Official Perl/perl5 v5.34.1 Parity Scorecard ===")
 print(f"  Full t/ inventory: {total_files} .t files across {len(t_inventory)} directories (pure_perl_swept={probed_files}, excluded_non_core={total_files - probed_files}, missing_candidates={len(missing_candidates)})")
-print(f"  t_full_sweep:    {t_full_sweep['files_passed_active']}/{t_full_sweep['files_swept']} active PASS + {t_full_sweep['files_skip_all']} skip_all ({t_full_sweep['files_passed']} total non-fail, fail={t_full_sweep['files_failed']}, timeout={t_full_sweep['files_timeout']})")
+print(f"  t_full_sweep:    {t_full_sweep['files_passed_active']}/{t_full_sweep['files_swept']} active PASS + {t_full_sweep['files_skip_all']} skip_all (legit={t_full_sweep['files_skip_all_legit']}, false={t_full_sweep['files_skip_all_false']}) | fail={t_full_sweep['files_failed']} | timeout={t_full_sweep['files_timeout']} | crash={t_full_sweep['files_crash']}")
 for s in suites:
     pct = (100.0 * s["files_passed_active"] / s["files_total"]) if s["files_total"] else 0.0
     sk_note = f" (+{s['files_skip_all']} skip_all)" if s["files_skip_all"] else ""
@@ -633,6 +677,9 @@ if gate_flag:
     subval_ok = subval["ok"] if subval else 0
     if cmd["files_passed"] < 3 or (cmd["files_passed"] < 4 and subval_ok < 34):
         print(f"GATE FAIL: t/cmd must pass >= 4/5 files or >= 3/5 with cmd/subval.t >= 34/36 (got {cmd['files_passed']}/{cmd['files_total']}, subval={subval_ok}/36)")
+        ok = False
+    if t_full_sweep["files_crash"] != 0:
+        print(f"GATE FAIL: t_full_sweep had {t_full_sweep['files_crash']} crashes: {t_full_sweep['crash_files']}")
         ok = False
     if rt["tested"] == 0 or rt["perl_pct"] < 100.0:
         print(f"GATE FAIL: calibrated re_tests harness must score 100% on system perl (got {rt['perl_pct']}%)")

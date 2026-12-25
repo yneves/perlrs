@@ -3188,6 +3188,11 @@ pub enum HeapObj {
         key: Value,
         is_hash: bool,
     },
+    LvalueSubstr {
+        target: GcId,
+        offset: i64,
+        len: Option<i64>,
+    },
 }
 
 impl HeapObj {
@@ -3202,6 +3207,7 @@ impl HeapObj {
                 | HeapObj::Closure { .. }
                 | HeapObj::Glob(_)
                 | HeapObj::LvalueElem { .. }
+                | HeapObj::LvalueSubstr { .. }
         )
     }
 
@@ -3258,6 +3264,9 @@ impl HeapObj {
                     f(id);
                 }
             }
+            HeapObj::LvalueSubstr { target, .. } => {
+                f(*target);
+            }
             HeapObj::Str(_)
             | HeapObj::DualVar { .. }
             | HeapObj::BigInt(_)
@@ -3276,7 +3285,7 @@ impl HeapObj {
             HeapObj::Glob(_) => "GLOB",
             HeapObj::Io(_) => "IO",
             HeapObj::Regex(_) => "Regexp",
-            HeapObj::LvalueElem { .. } => "SCALAR",
+            HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. } => "SCALAR",
         }
     }
 }
