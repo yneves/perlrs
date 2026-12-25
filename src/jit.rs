@@ -714,6 +714,7 @@ mod imp {
             for (bi, &op) in body.iter().enumerate() {
                 match op {
                     Op::Add { dst, a, b }
+                    | Op::AddNoWarnLhs { dst, a, b }
                     | Op::Sub { dst, a, b }
                     | Op::Mul { dst, a, b }
                     | Op::BitAnd { dst, a, b }
@@ -971,7 +972,7 @@ mod imp {
                 continue;
             }
             match op {
-                Op::Add { dst, a, b } => {
+                Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b } => {
                     code.push(adds_x(phys_of(dst), phys_of(a), phys_of(b)));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
@@ -1281,6 +1282,7 @@ mod imp {
             for (bi, &op) in body.iter().enumerate() {
                 match op {
                     Op::Add { dst, a, b }
+                    | Op::AddNoWarnLhs { dst, a, b }
                     | Op::Sub { dst, a, b }
                     | Op::Mul { dst, a, b }
                     | Op::Div { dst, a, b }
@@ -1493,7 +1495,7 @@ mod imp {
             }
             op_pcs[bi] = code.len();
             match op {
-                Op::Add { dst, a, b } => {
+                Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b } => {
                     code.push(fadd_d(fp_of(dst), fp_of(a), fp_of(b)));
                     emit_mark_def(&mut code, &mut block_written, pos_of(dst), true);
                 }
@@ -1843,6 +1845,7 @@ mod imp {
                 let op = body[bi];
                 match op {
                     Op::Add { dst, a, b }
+                    | Op::AddNoWarnLhs { dst, a, b }
                     | Op::Sub { dst, a, b }
                     | Op::Mul { dst, a, b }
                     | Op::NumEq { dst, a, b }
@@ -2214,7 +2217,7 @@ mod imp {
                 continue;
             }
             match body[bi] {
-                Op::Add { dst, a, b } => {
+                Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b } => {
                     code.push(fadd_d(fp_of(dst), fp_of(a), fp_of(b)));
                     emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
                 }

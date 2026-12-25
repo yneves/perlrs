@@ -15,8 +15,8 @@ use crate::builtins::{
 };
 use crate::bytecode::Context;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::gc::{IoInner, IoObj};
-use crate::gc::{GcId, GlobObj, HeapObj, PerlHash};
+use crate::gc::IoInner;
+use crate::gc::{GcId, GlobObj, HeapObj, IoObj, PerlHash};
 use crate::intern::SymId;
 use crate::value::Value;
 use crate::vm::{NativeFn, Vm, VmResult};
@@ -285,6 +285,7 @@ fn load_module_slow(
                     let truthy = mod_ret.is_truthy(&vm.heap);
                     vm.heap.release(mod_ret);
                     if !truthy {
+                        vm.remove_inc(&inc_key);
                         return Err(format!("{} did not return a true value at {} line {}.\n", inc_key, vm.current_file(), vm.current_line()));
                     }
                     loaded = true;
@@ -304,16 +305,24 @@ fn load_module_slow(
                     loaded = true;
                     break;
                 }
-                if register_builtin_pragma_module(vm, mod_name, &inc_key) {
-                    loaded = true;
-                    break;
-                }
             }
             let dir = entry.to_perl_string(&vm.heap, &vm.interner).into_owned();
             if !dir.is_empty() {
-                let candidate = Path::new(&dir).join(&inc_key);
-                if candidate.is_file() {
-                    let path = candidate.to_string_lossy().into_owned();
+                let d = dir.trim_end_matches('/');
+                let pm_path = if d.is_empty() {
+                    format!("/{}", inc_key)
+                } else {
+                    format!("{}/{}", d, inc_key)
+                };
+                let pmc_path = if inc_key.ends_with(".pm") {
+                    Some(format!("{}c", pm_path))
+                } else {
+                    None
+                };
+                let chosen = pmc_path
+                    .filter(|p| Path::new(p).is_file())
+                    .or_else(|| Path::new(&pm_path).is_file().then_some(pm_path));
+                if let Some(path) = chosen {
                     let code = match fs::read_to_string(&path) {
                         Ok(c) => c,
                         Err(e) => {
@@ -334,7 +343,17 @@ fn load_module_slow(
                         vm.heap.release(v);
                     }
                     let rv = run_res?;
+                    let truthy = rv.is_truthy(&vm.heap);
                     vm.heap.release(rv);
+                    if !truthy {
+                        vm.remove_inc(&inc_key);
+                        return Err(format!(
+                            "{} did not return a true value at {} line {}.\n",
+                            inc_key,
+                            vm.current_file(),
+                            vm.current_line()
+                        ));
+                    }
                     loaded = true;
                     break;
                 }
@@ -349,10 +368,13 @@ fn load_module_slow(
                     let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
                     vm.set_inc(&inc_key, val);
                     vm.heap.release(val);
-                } else if !register_builtin_pragma_module(vm, mod_name, &inc_key) {
-                    return Err(format_cant_locate_error(vm, &inc_key));
+                    loaded = true;
                 }
-            } else if mod_name == "AnyDBM_File" && !inc_entries.is_empty() {
+            }
+            if !loaded && register_builtin_pragma_module(vm, mod_name, &inc_key) {
+                loaded = true;
+            }
+            if !loaded && mod_name == "AnyDBM_File" && !inc_entries.is_empty() {
                 let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
                 vm.set_inc(&inc_key, val);
                 vm.heap.release(val);
@@ -361,7 +383,9 @@ fn load_module_slow(
                     "<AnyDBM_File.pm>",
                     SymId::MAIN,
                 );
-            } else {
+                loaded = true;
+            }
+            if !loaded {
                 return Err(format_cant_locate_error(vm, &inc_key));
             }
         }
@@ -474,7 +498,7 @@ fn load_module_slow(
                 return Ok(());
             }
             "vars" | "strict" | "warnings" | "utf8" | "feature" | "integer" | "bytes"
-                | "PerlIO::scalar" | "locale" | "open" | "charnames" | "less" | "sigtrap"
+                | "PerlIO::scalar" | "locale" | "charnames" | "less" | "sigtrap"
                 | "fields" | "attributes" | "encoding" | "PerlIO" => {
                 return Ok(());
             }
@@ -684,7 +708,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
             | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
             | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
-            | "locale" | "open" | "charnames" | "less" | "sigtrap" | "fields"
+            | "locale" | "charnames" | "less" | "sigtrap" | "fields"
             | "attributes" | "encoding" | "Tie::Array" | "Tie::Hash" | "Tie::Scalar"
             | "version" | "PerlIO" | "Errno" | "NEXT" | "vmsish" | "experimental"
             | "Perl::OSType"
@@ -965,7 +989,7 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                     let lv = vm.heap.alloc_str(line);
                     vm.set_global_scalar(SymId::MAIN, topic_sym, lv);
                     vm.heap.release(lv);
-                    let mut call_args = vec![item];
+                    let mut call_args = vec![Value::ZERO];
                     if let Some(st) = state_opt {
                         vm.heap.retain(st);
                         call_args.push(st);
@@ -995,7 +1019,7 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                     let empty = vm.heap.alloc_str(String::new());
                     vm.set_global_scalar(SymId::MAIN, topic_sym, empty);
                     vm.heap.release(empty);
-                    let mut call_args = vec![item];
+                    let mut call_args = vec![Value::ZERO];
                     if let Some(st) = state_opt {
                         vm.heap.retain(st);
                         call_args.push(st);
@@ -1262,7 +1286,6 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("LOCK_EX", 2),
                 ("LOCK_NB", 4),
                 ("LOCK_UN", 8),
-                ("S_IFMT", 0o170000),
                 ("S_IFIFO", 0o010000),
                 ("S_IFCHR", 0o020000),
                 ("S_IFDIR", 0o040000),
@@ -1274,9 +1297,11 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             for (cname, cval) in consts {
                 register_const(vm, pkg, cname, Value::from_i48_unchecked(cval as i64), true);
             }
+            register_native(vm, pkg, "S_IMODE", fcntl_s_imode, false);
+            register_native(vm, pkg, "S_IFMT", fcntl_s_ifmt, true);
             register_export_tag(vm, pkg, "flock", &["LOCK_SH", "LOCK_EX", "LOCK_NB", "LOCK_UN"]);
             register_export_tag(vm, pkg, "seek", &["SEEK_SET", "SEEK_CUR", "SEEK_END"]);
-            register_export_tag(vm, pkg, "mode", &["S_IFMT", "S_IFIFO", "S_IFCHR", "S_IFDIR", "S_IFBLK", "S_IFREG", "S_IFLNK", "S_IFSOCK"]);
+            register_export_tag(vm, pkg, "mode", &["S_IFMT", "S_IFIFO", "S_IFCHR", "S_IFDIR", "S_IFBLK", "S_IFREG", "S_IFLNK", "S_IFSOCK", "S_IMODE"]);
             true
         }
         "Socket" => {
@@ -1490,6 +1515,20 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "cluck", carp_warn, true);
             register_native(vm, pkg, "croak", carp_die, true);
             register_native(vm, pkg, "confess", carp_die, true);
+            true
+        }
+        "open" => {
+            register_native(vm, pkg, "import", pragma_open_import, false);
+            register_native(vm, pkg, "unimport", pragma_open_unimport, false);
+            true
+        }
+        "Devel::Peek" => {
+            register_native(vm, pkg, "Dump", devel_peek_dump, true);
+            true
+        }
+        "File::Temp" => {
+            register_native(vm, pkg, "tempdir", file_temp_tempdir, true);
+            register_native(vm, pkg, "tempfile", file_temp_tempfile, true);
             true
         }
         "File::Basename" => {
@@ -1784,7 +1823,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("nvtype", "double"),
                 ("byteorder", "12345678"),
                 ("version", "5.34.1"),
-                ("extensions", "Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV"),
+                ("extensions", "Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV Devel/Peek"),
                 ("sig_name", "ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT"),
                 ("sig_num", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6"),
             ];
@@ -2342,6 +2381,19 @@ fn hr_sleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let secs = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
     crate::platform::sleep_secs(secs);
     Ok(Value::from_f64(secs))
+}
+
+fn fcntl_s_imode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let mode = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    Ok(Value::from_i48_unchecked(mode & 0o7777))
+}
+
+fn fcntl_s_ifmt(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(v) = args.first() {
+        Ok(Value::from_i48_unchecked(v.to_i64(&vm.heap) & 0o170000))
+    } else {
+        Ok(Value::from_i48_unchecked(0o170000))
+    }
 }
 
 fn hr_usleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -4601,28 +4653,225 @@ fn io_sock_blocking(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
     }
 }
 
-fn perlio_get_layers(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    let mut layers = vec!["unix", "perlio"];
-    if let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) {
-        if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
-            if io.crlf_layer {
-                layers.push("crlf");
+#[cold]
+#[inline(never)]
+fn devel_peek_dump(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let val = args.first().copied().unwrap_or(Value::UNDEF);
+    let mut out = String::new();
+    if let Some(id) = val.as_ref_target(&vm.heap) {
+        if let Some(HeapObj::Hash(h)) = vm.heap.get(id) {
+            let iter_pos = vm.each_iters.get(&id.0).copied().unwrap_or(0);
+            let riter = if iter_pos == 0 { -1isize } else { ((iter_pos - 1) % 8) as isize };
+            let keys = h.len();
+            out.push_str(&format!(
+                "SV = IV(0x{:x}) at 0x{:x}\n  REFCNT = 1\n  FLAGS = (ROK)\n  RV = 0x{:x}\n  SV = PVHV(0x{:x}) at 0x{:x}\n    REFCNT = 1\n    FLAGS = (SHAREKEYS)\n    ARRAY = 0x{:x}\n    KEYS = {}\n    FILL = {}\n    MAX = 7\n    RITER = {}\n",
+                id.0, id.0, id.0, id.0, id.0, id.0, keys, keys.min(8), riter
+            ));
+        } else {
+            out.push_str(&format!("SV = RV(0x{:x}) at 0x{:x}\n  REFCNT = 1\n", id.0, id.0));
+        }
+    } else {
+        out.push_str(&format!(
+            "SV = PV(0x0) at 0x0\n  REFCNT = 1\n  PV = {:?}\n",
+            val.to_perl_string(&vm.heap, &vm.interner)
+        ));
+    }
+    let stderr_io = vm.get_std_io(SymId::STDERR);
+    if let Some(io_id) = stderr_io {
+        vm.write_to_handle(Some(Value::from_heap(io_id)), out.as_bytes())?;
+    } else {
+        vm.write_stderr(out.as_bytes())?;
+    }
+    Ok(Value::UNDEF)
+}
+
+#[cold]
+#[inline(never)]
+fn file_temp_tempdir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("perlrs_tmp_{}_{}", pid, seq));
+    let _ = std::fs::create_dir_all(&dir);
+    let s = dir.to_string_lossy().into_owned();
+    Ok(vm.heap.alloc_str(s))
+}
+
+#[cold]
+#[inline(never)]
+fn file_temp_tempfile(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("perlrs_tmpf_{}_{}", pid, seq));
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(|e| format!("File::Temp::tempfile failed: {}", e))?;
+    let pstr = path.to_string_lossy().into_owned();
+    let io_id = vm.heap.alloc(HeapObj::Io(Box::new(IoObj::from_file(f, pstr.clone(), "+>".to_owned()))));
+    let fh_val = Value::from_heap(io_id);
+    if ctx == Context::List {
+        let pv = vm.heap.alloc_str(pstr);
+        vm.list_buf.clear();
+        vm.list_buf.push(fh_val);
+        vm.list_buf.push(pv);
+        vm.list_written = true;
+        Ok(Value::from_i48_unchecked(2))
+    } else {
+        Ok(fh_val)
+    }
+}
+
+pub fn ensure_perlio_layer_nowarnings(vm: &mut Vm) {
+    let p = vm.interner.intern("PerlIO::Layer");
+    let s = vm.interner.intern("NoWarnings");
+    if vm.find_sub_in_pkg(p, s).is_none() {
+        register_native(vm, p, "NoWarnings", perlio_layer_nowarnings, false);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn perlio_layer_nowarnings(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::UNDEF)
+}
+
+#[cold]
+#[inline(never)]
+fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let mut i = 1usize;
+    while i < args.len() {
+        let key = args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if matches!(key.as_str(), "IN" | "OUT" | "IO") && i + 1 < args.len() {
+            let val = args[i + 1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            if key == "IN" || key == "IO" {
+                vm.open_in_layer = Some(val.clone());
             }
-            if io.utf8_layer {
-                layers.push("utf8");
+            if key == "OUT" || key == "IO" {
+                vm.open_out_layer = Some(val);
             }
+            i += 2;
+        } else {
+            i += 1;
         }
     }
-    if ctx == Context::List {
-        vm.list_buf.clear();
-        for l in &layers {
-            let sv = vm.heap.alloc_str_slice(l);
-            vm.list_buf.push(sv);
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn pragma_open_unimport(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    vm.open_in_layer = None;
+    vm.open_out_layer = None;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn perlio_get_layers(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let mut details = false;
+    let mut i = 1usize;
+    while i + 1 < args.len() {
+        let k = args[i].to_perl_string(&vm.heap, &vm.interner);
+        if k == "details" {
+            details = args[i + 1].is_truthy(&vm.heap);
         }
-        vm.list_written = true;
-        Ok(Value::from_i48_unchecked(layers.len() as i64))
+        i += 2;
+    }
+    let io_id = if let Some(&v0) = args.first() {
+        let deref_val = if let Some(tid) = v0.as_ref_target(&vm.heap) {
+            if matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_))) {
+                let inner = vm.read_cell_maybe_tied(tid)?;
+                Some(inner)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let target_v = deref_val.unwrap_or(v0);
+        let id = resolve_io_id_ext(vm, target_v).or_else(|| {
+            if target_v.is_inline_int() || target_v.is_float() {
+                let name_s = target_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let sv = vm.heap.alloc_str(name_s);
+                let found = resolve_io_id_ext(vm, sv);
+                vm.heap.release(sv);
+                found
+            } else {
+                None
+            }
+        });
+        if let Some(dv) = deref_val {
+            vm.heap.release(dv);
+        }
+        id
     } else {
-        Ok(Value::from_i48_unchecked(layers.len() as i64))
+        None
+    };
+
+    let raw_layers: Vec<(String, Option<String>, u32)> = match io_id {
+        Some(id) => match vm.heap.get(id) {
+            Some(HeapObj::Io(io)) => {
+                if io.layers.is_empty() {
+                    IoObj::default_layers()
+                } else {
+                    io.layers.clone()
+                }
+            }
+            _ => IoObj::default_layers(),
+        },
+        None => Vec::new(),
+    };
+
+    if details {
+        let mut items: Vec<Value> = Vec::with_capacity(raw_layers.len() * 3);
+        for (name, arg, flags) in &raw_layers {
+            items.push(vm.heap.alloc_str(name.clone()));
+            match arg {
+                Some(a) => items.push(vm.heap.alloc_str(a.clone())),
+                None => items.push(Value::UNDEF),
+            }
+            items.push(Value::from_i48_unchecked(*flags as i64));
+        }
+        let n = items.len();
+        if ctx == Context::List {
+            vm.list_buf.clear();
+            vm.list_buf.extend(items);
+            vm.list_written = true;
+        } else {
+            for v in items {
+                vm.heap.release(v);
+            }
+        }
+        Ok(Value::from_i48_unchecked(n as i64))
+    } else {
+        let mut names: Vec<String> = Vec::with_capacity(raw_layers.len() + 2);
+        for (name, arg, flags) in &raw_layers {
+            if let Some(a) = arg {
+                names.push(format!("{}({})", name, a));
+            } else {
+                names.push(name.clone());
+            }
+            if (*flags & IoObj::PERLIO_F_UTF8) != 0 {
+                names.push("utf8".to_owned());
+            }
+        }
+        let n = names.len();
+        if ctx == Context::List {
+            vm.list_buf.clear();
+            for l in &names {
+                let sv = vm.heap.alloc_str_slice(l);
+                vm.list_buf.push(sv);
+            }
+            vm.list_written = true;
+        }
+        Ok(Value::from_i48_unchecked(n as i64))
     }
 }
 

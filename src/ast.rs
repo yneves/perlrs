@@ -255,6 +255,12 @@ pub enum StmtKind {
         topic: Expr,
         body: Vec<Stmt>,
     },
+    TryCatch {
+        try_body: Vec<Stmt>,
+        catch_var: String,
+        catch_body: Vec<Stmt>,
+        catch_line: u32,
+    },
     /// `when (EXPR) { ... }` (smartmatches `$_` against `cond`, executes `body`, then breaks enclosing `given`)
     When {
         cond: Expr,

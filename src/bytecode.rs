@@ -64,7 +64,8 @@ pub mod warn_flags {
     pub const DEPRECATED: u32 = 1 << 17;
     pub const PROTOTYPE_OFF: u32 = 1 << 18;
     pub const CONST_ATTR_OFF: u32 = 1 << 19;
-    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF;
+    pub const TRY_OFF: u32 = 1 << 20;
+    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF | TRY_OFF;
     pub const ALL: u32 = 0xFFFF_FFFF & !SPECIAL_BITS;
 
     #[inline]
@@ -84,7 +85,9 @@ pub mod warn_flags {
             "taint" => TAINT,
             "misc" => MISC,
             "deprecated" => DEPRECATED,
-            "experimental" | "experimental::const_attr" => CONST_ATTR_OFF,
+            "experimental" => CONST_ATTR_OFF | TRY_OFF,
+            "experimental::const_attr" => CONST_ATTR_OFF,
+            "experimental::try" => TRY_OFF,
             _ => 0,
         }
     }
@@ -596,6 +599,8 @@ pub enum Op {
 
     // Arithmetic (fast unboxed 48-bit int path + float fallback)
     Add { dst: Reg, a: Reg, b: Reg },
+    /// Compound `+=` addition: identical to `Add` on numbers, suppresses LHS undef warning.
+    AddNoWarnLhs { dst: Reg, a: Reg, b: Reg },
     Sub { dst: Reg, a: Reg, b: Reg },
     Mul { dst: Reg, a: Reg, b: Reg },
     Div { dst: Reg, a: Reg, b: Reg },
@@ -801,7 +806,7 @@ pub enum Op {
     EvalString { dst: Reg, src: Reg, ctx: Context, env_idx: u16, is_bytes: bool },
     SmartMatch { dst: Reg, topic: Reg, pat: Reg },
     DoFile { dst: Reg, path_reg: Reg, ctx: Context },
-    RequireModule { dst: Reg, spec_reg: Reg, is_bareword: bool },
+    RequireModule { dst: Reg, spec_reg: Reg, is_bareword: u8 },
     UseModule {
         negated: bool,
         mod_sym: SymId,
@@ -1488,44 +1493,74 @@ impl CompiledSub {
                 }
             }
 
-            // Optional `if $x > 0` guard: Move(r4, arg1), LoadConst(r5, 0), NumGt(r3, r4, r5), Move(0, r3), JumpIfFalse(r3, _)
-            if leaf_len == 0 && self_reg.is_some() && arg1_reg.is_some() && rem.len() >= 5 {
-                if let (
-                    Op::Move { dst: r4, src: s4 },
+            // Optional `if $x > 0` guard:
+            //   4-op (zero-Move): LoadConst(r5, 0), NumGt(r3, arg1, r5), Move(0, r3), JumpIfFalse(r3, _)
+            //   5-op (legacy):    Move(r4, arg1), LoadConst(r5, 0), NumGt(r3, r4, r5), Move(0, r3), JumpIfFalse(r3, _)
+            if leaf_len == 0 && self_reg.is_some() && arg1_reg.is_some() && rem.len() >= 4 {
+                let guard_step = if let (
                     Op::LoadConst { dst: r5, idx: zi },
                     Op::NumGt { dst: r3, a: ga, b: gb },
                     Op::Move { src: ms, .. },
                     Op::JumpIfFalse { cond: jc, .. },
-                ) = (rem[0], rem[1], rem[2], rem[3], rem[4])
+                ) = (rem[0], rem[1], rem[2], rem[3])
                 {
-                    if Some(s4) == arg1_reg
-                        && ga == r4
+                    if Some(ga) == arg1_reg
                         && gb == r5
                         && ms == r3
                         && jc == r3
                         && self.const_vals.get(zi as usize).copied() == Some(Value::ZERO)
                     {
-                        leaf_ops[leaf_len] = LeafOp::GuardArgGtZero;
-                        leaf_len += 1;
-                        pos += 5;
-                        // Skip optional 5-op autoviv guard right after `if $x > 0`
-                        if pos + 5 < active.len() {
-                            if let (
-                                Op::Move { dst: t1, src: s1 },
-                                Op::JumpIfDefined { cond: c1, .. },
-                                Op::ClearList,
-                                Op::NewHashRefFromList { dst: t2 },
-                                Op::Move { dst: s2, src: t3 },
-                            ) = (active[pos], active[pos + 1], active[pos + 2], active[pos + 3], active[pos + 4])
-                            {
-                                if Some(s1) == self_reg && c1 == t1 && t2 == t1 && t3 == t1 && Some(s2) == self_reg {
-                                    self_alias_reg = Some(t1);
-                                    pos += 5;
-                                }
+                        Some(4usize)
+                    } else {
+                        None
+                    }
+                } else if rem.len() >= 5 {
+                    if let (
+                        Op::Move { dst: r4, src: s4 },
+                        Op::LoadConst { dst: r5, idx: zi },
+                        Op::NumGt { dst: r3, a: ga, b: gb },
+                        Op::Move { src: ms, .. },
+                        Op::JumpIfFalse { cond: jc, .. },
+                    ) = (rem[0], rem[1], rem[2], rem[3], rem[4])
+                    {
+                        if Some(s4) == arg1_reg
+                            && ga == r4
+                            && gb == r5
+                            && ms == r3
+                            && jc == r3
+                            && self.const_vals.get(zi as usize).copied() == Some(Value::ZERO)
+                        {
+                            Some(5usize)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(step) = guard_step {
+                    leaf_ops[leaf_len] = LeafOp::GuardArgGtZero;
+                    leaf_len += 1;
+                    pos += step;
+                    // Skip optional 5-op autoviv guard right after `if $x > 0`
+                    if pos + 5 < active.len() {
+                        if let (
+                            Op::Move { dst: t1, src: s1 },
+                            Op::JumpIfDefined { cond: c1, .. },
+                            Op::ClearList,
+                            Op::NewHashRefFromList { dst: t2 },
+                            Op::Move { dst: s2, src: t3 },
+                        ) = (active[pos], active[pos + 1], active[pos + 2], active[pos + 3], active[pos + 4])
+                        {
+                            if Some(s1) == self_reg && c1 == t1 && t2 == t1 && t3 == t1 && Some(s2) == self_reg {
+                                self_alias_reg = Some(t1);
+                                pos += 5;
                             }
                         }
-                        continue;
                     }
+                    continue;
                 }
             }
             // Optional `my $d = $x + imm;` local offset right before `HashAddVal`
@@ -1621,7 +1656,7 @@ impl CompiledSub {
                                 _ => (a1, 1usize),
                             };
                             if next_p < rem.len() {
-                                if let Op::Add { dst: rnew, a: aa, b: ab } = rem[next_p] {
+                                if let Op::Add { dst: rnew, a: aa, b: ab } | Op::AddNoWarnLhs { dst: rnew, a: aa, b: ab } = rem[next_p] {
                                     if (aa == rval && ab == ra) || (aa == ra && ab == rval) {
                                         next_p += 1;
                                         let mut set_alias: Option<Reg> = None;
@@ -1661,7 +1696,7 @@ impl CompiledSub {
                     if let (
                         Op::LoadConst { dst: rk, idx: ki },
                         Op::IndexGet { dst: rval, target: gt, key: gk, is_hash: false },
-                        Op::Add { dst: rnew, a: aa, b: ab },
+                        Op::Add { dst: rnew, a: aa, b: ab } | Op::AddNoWarnLhs { dst: rnew, a: aa, b: ab },
                         Op::ArraySetImm { target: st, idx: si, val: sv },
                     ) = (rem[0], rem[1], rem[2], rem[3])
                     {
@@ -1790,7 +1825,7 @@ impl CompiledSub {
                             None
                         }
                     } else if head.len() >= 3 {
-                        if let Some(Op::Add { dst: ad, a: aa, b: ab }) = head.last().copied() {
+                        if let Some(Op::Add { dst: ad, a: aa, b: ab } | Op::AddNoWarnLhs { dst: ad, a: aa, b: ab }) = head.last().copied() {
                             if ad == sv {
                                 match head[head.len() - 2] {
                                     Op::LoadConst { dst: cd, idx: cidx } if cd == ab => {
@@ -1818,7 +1853,7 @@ impl CompiledSub {
                                 Op::LoadStr { dst: r1, idx: k1 },
                                 Op::IndexGet { dst: a, target: gt, key: gk, is_hash: true },
                                 Op::LoadArgElem { dst: b, idx: 1 },
-                                Op::Add { dst: res, a: aa, b: ab },
+                                Op::Add { dst: res, a: aa, b: ab } | Op::AddNoWarnLhs { dst: res, a: aa, b: ab },
                                 Op::LoadArgElem { dst: r2, idx: 0 },
                             ) = (rem[0], rem[1], rem[2], rem[3], rem[4], rem[5])
                             {
@@ -1842,7 +1877,7 @@ impl CompiledSub {
                                 Op::LoadStr { dst: r1, idx: k1 },
                                 Op::IndexGet { dst: a, target: gt, key: gk, is_hash: true },
                                 Op::LoadArgElem { dst: b, idx: 1 },
-                                Op::Add { dst: res, a: aa, b: ab },
+                                Op::Add { dst: res, a: aa, b: ab } | Op::AddNoWarnLhs { dst: res, a: aa, b: ab },
                                 Op::LoadArgElem { dst: r2, idx: 0 },
                                 Op::LoadStr { dst: r3, idx: k2 },
                             ) = (rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6])

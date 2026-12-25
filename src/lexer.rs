@@ -1495,7 +1495,7 @@ impl Lexer {
                         if hex.is_empty() && frac.is_empty() {
                             return Err(format!("Missing hexadecimal digits in floating point literal at line {}", self.line));
                         }
-                        let mut exp: i32 = 0;
+                        let mut exp: i64 = 0;
                         if matches!(self.peek(), Some('p' | 'P')) {
                             self.bump();
                             let neg_exp = if self.peek() == Some('-') {
@@ -1521,26 +1521,91 @@ impl Lexer {
                             if exp_str.is_empty() {
                                 return Err(format!("Missing exponent in hexadecimal floating point literal at line {}", self.line));
                             }
-                            let e_abs = exp_str.parse::<i32>().unwrap_or(i32::MAX / 2);
+                            let e_abs = exp_str.parse::<i64>().unwrap_or(i64::MAX / 4);
                             exp = if neg_exp { -e_abs } else { e_abs };
                         }
-                        let mut val = 0.0f64;
+                        // Exact binary mantissa + exponent normalization so fractional hex floats
+                        // like `0x0.0001p1025` (= 2^1009) never prematurely overflow on raw `exp`.
+                        let mut mant: u64 = 0;
+                        let mut bits_used: u32 = 0;
+                        let mut eff_exp: i64 = exp;
+                        let mut sticky = false;
+                        let mut guard = false;
+                        let mut round_bit = false;
+                        let mut extra_bits: u32 = 0;
+                        let mut feed_nibble = |nib: u32, is_frac: bool| {
+                            for bit_i in (0..4).rev() {
+                                let bit = ((nib >> bit_i) & 1) as u64;
+                                if bits_used == 0 {
+                                    if bit == 0 {
+                                        if is_frac {
+                                            eff_exp -= 1;
+                                        }
+                                        continue;
+                                    }
+                                    mant = 1;
+                                    bits_used = 1;
+                                    if is_frac {
+                                        eff_exp -= 1;
+                                    }
+                                } else if bits_used < 53 {
+                                    mant = (mant << 1) | bit;
+                                    bits_used += 1;
+                                    if is_frac {
+                                        eff_exp -= 1;
+                                    }
+                                } else {
+                                    if !is_frac {
+                                        eff_exp += 1;
+                                    }
+                                    if extra_bits == 0 {
+                                        guard = bit != 0;
+                                    } else if extra_bits == 1 {
+                                        round_bit = bit != 0;
+                                    } else if bit != 0 {
+                                        sticky = true;
+                                    }
+                                    extra_bits = extra_bits.saturating_add(1);
+                                }
+                            }
+                        };
                         for ch in hex.chars() {
-                            val = val * 16.0 + (ch.to_digit(16).unwrap_or(0) as f64);
+                            feed_nibble(ch.to_digit(16).unwrap_or(0), false);
                         }
-                        let mut scale = 1.0f64 / 16.0;
                         for ch in frac.chars() {
-                            val += (ch.to_digit(16).unwrap_or(0) as f64) * scale;
-                            scale /= 16.0;
+                            feed_nibble(ch.to_digit(16).unwrap_or(0), true);
                         }
-                        let fval = if val == 0.0 {
-                            0.0
-                        } else if exp > 1024 {
-                            f64::INFINITY
-                        } else if exp < -1075 {
+                        let fval = if bits_used == 0 {
                             0.0
                         } else {
-                            val * 2.0f64.powi(exp)
+                            // Round to nearest even on 53-bit significand
+                            if guard && (round_bit || sticky || (mant & 1) != 0) {
+                                mant += 1;
+                                if mant == (1u64 << 53) {
+                                    mant >>= 1;
+                                    eff_exp += 1;
+                                }
+                            }
+                            // Value = mant * 2^eff_exp where 2^(bits_used-1) <= mant < 2^bits_used
+                            let top_exp = eff_exp + (bits_used as i64 - 1);
+                            if top_exp > 1023 {
+                                f64::INFINITY
+                            } else if top_exp < -1075 {
+                                0.0
+                            } else {
+                                // Scale in two bounded steps so 2.0f64.powi never overflows/underflows
+                                let mut v = mant as f64;
+                                let mut rem = eff_exp;
+                                while rem > 512 {
+                                    v *= 2.0f64.powi(512);
+                                    rem -= 512;
+                                }
+                                while rem < -512 {
+                                    v *= 2.0f64.powi(-512);
+                                    rem += 512;
+                                }
+                                v * 2.0f64.powi(rem as i32)
+                            }
                         };
                         return Ok(TokenKind::Float(fval));
                     }
@@ -2267,9 +2332,12 @@ impl Lexer {
             }
             "m" => {
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
-                let flags = self.read_regex_flags();
+                let mut flags = self.read_regex_flags();
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'g' | b'c' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
+                }
+                if open == '?' {
+                    flags.push('?');
                 }
                 Ok(TokenKind::Regex(Box::new(RegexTok {
                     pattern,

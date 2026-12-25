@@ -2947,3 +2947,147 @@ fn round8_verifier_gaps_and_parity() {
         "#,
     );
 }
+
+#[test]
+fn round9_verifier_gaps_and_parity() {
+    assert_matches_perl(
+        "round9_verifier_gaps_and_parity",
+        r#"
+            use strict;
+            use warnings;
+            use feature qw(state try);
+            no warnings 'experimental::const_attr';
+            no warnings 'experimental::try';
+            use Fcntl qw(S_IMODE S_IFMT);
+            use PerlIO;
+
+            # GAP-24: @INC generator receives (0, $state), module returning false removed from %INC
+            my $gen_sig = "";
+            {
+                my $state = "ST";
+                my @lines = ("package R9Gen; sub ok { 42 } 1;\n");
+                local @INC = (sub {
+                    my ($self, $f) = @_;
+                    if ($f eq "R9Gen.pm") {
+                        return (sub {
+                            $gen_sig = scalar(@_) . ":" . $_[0] . ":" . (defined $_[1] ? $_[1] : "U");
+                            $_ = shift @lines;
+                            defined $_ ? 1 : 0;
+                        }, $state);
+                    }
+                    if ($f eq "R9False.pm") {
+                        my $src = "package R9False; 0;\n";
+                        return \$src;
+                    }
+                    return;
+                }, @INC);
+                require R9Gen;
+                eval { require R9False; };
+                my $inc_gone = exists($INC{"R9False.pm"}) ? 0 : 1;
+                $gen_sig .= ":" . R9Gen::ok() . ":" . $inc_gone;
+            }
+
+            # GAP-25: Match localization in while/foreach/C-for/do and zero-capture clears $+
+            "abcd" =~ /(b)(c)/;
+            my $before25 = join("|", $&, $+, "$1$2");
+            my $i25 = 0;
+            while ($i25++ < 1) { "xyz" =~ /(y)/; }
+            my $w25 = join("|", $&, $+, "$1$2");
+            for (1) { "xyz" =~ /(z)/; }
+            my $f25 = join("|", $&, $+, "$1$2");
+            for (my $j = 0; $j < 1; $j++) { "xyz" =~ /(x)/; }
+            my $c25 = join("|", $&, $+, "$1$2");
+            do { "xyz" =~ /(y)/; };
+            my $d25 = join("|", $&, $+, "$1$2");
+            "hello" =~ /ell/;
+            my $nc25 = defined($+) ? $+ : "UNDEF";
+            my $g25 = ($before25 eq $w25 && $before25 eq $f25 && $before25 eq $c25 && $before25 eq $d25 ? "OK" : "DIFF") . ":$nc25";
+
+            # GAP-26: += and .= suppress LHS undef warn (lexical & tied), while *= warns on LHS undef and += warns on RHS undef
+            {
+                package R9Tie;
+                sub TIESCALAR { my $x; bless \$x }
+                sub FETCH { ${$_[0]} }
+                sub STORE { ${$_[0]} = $_[1] }
+            }
+            my $w26 = "";
+            {
+                local $SIG{__WARN__} = sub { $w26 .= "W" };
+                my ($a, $b, $u);
+                $a += 1;
+                $b .= "x";
+                tie my $ta, 'R9Tie';
+                tie my $tb, 'R9Tie';
+                $ta += 1;
+                $tb .= "y";
+                my $m_lhs = $w26;
+                my $c = 1;
+                $c += $u;
+                my $d;
+                $d *= 1;
+                $w26 = "$m_lhs:" . length($w26) . ":$a:$b:$ta:$tb";
+            }
+
+            # GAP-27: sub :const with state + @a scalar/list context
+            my $cs_state = sub :const { state $x = 42; ++$x };
+            my @arr27 = (10, 20, 30);
+            my $cs_arr = sub :const { @arr27 };
+            my $dyn_arr = sub { @arr27 };
+            my $g27 = join(":", $cs_state->(), $cs_state->(), scalar($cs_arr->()), join(",", $cs_arr->()), scalar($dyn_arr->()), join(",", $dyn_arr->()));
+
+            # GAP-28: exact hex float normalization
+            my $g28 = sprintf("%.6e", 0x0.0001p1025);
+
+            # GAP-29: above-Unicode chr(0x110000) without sentinel collision on \x{10FFFE}41\x{10FFFF}
+            my $hi = chr(0x110000);
+            my $lit = "\x{10FFFE}41\x{10FFFF}";
+            my $g29 = join(":", length($hi), ord($hi), length($lit), sprintf("%x", ord($lit)));
+
+            # Wave 9 core parity: map $_ restore, /p & ^MATCH, try/catch + :lvalue, m?pat? + reset, PerlIO::get_layers, map +(...)
+            $_ = "KEEP";
+            my @ords = map ord, split //, "ab\n";
+            my $map_u = $_;
+
+            $_ = "012-345-6789";
+            my $pat = "345";
+            my $pm1 = (/$pat/p ? (${^PREMATCH} . "|" . ${^MATCH} . "|" . ${^POSTMATCH}) : "NO");
+            my $pm2 = (/345/ ? (defined(${^MATCH}) ? ${^MATCH} : "U") : "NO");
+            my $pm3;
+            "a" =~ /(?p:a(?{ $pm3 = ${^MATCH} }))/;
+
+            my $tc_out = "";
+            eval { die "outer\n" };
+            try { die "boom\n" } catch ($e) { $tc_out = "$e|err=$@" };
+            $tc_out =~ s/\n//g;
+            my $tc_after = $@;
+            $tc_after =~ s/\n//g;
+            my $lv_s;
+            sub r9_lv :lvalue { try { return $lv_s } catch ($e) {} }
+            r9_lv = 77;
+            my $tc_do = do { try { die 0 } catch ($e) { "caught:$e" } };
+
+            my $mo_cnt = 0;
+            for (1..3) { $mo_cnt++ if "abc" =~ m?b?; }
+            reset;
+            for (1..2) { $mo_cnt++ if "abc" =~ m?b?; }
+
+            my %mp = map +($_ => 1), ("a".."e");
+            my $fc_ok = (S_IMODE(0100755) == 0755 && S_IFMT(0100755) == 0100000) ? 1 : 0;
+
+            print join(";",
+                "G24=$gen_sig",
+                "G25=$g25",
+                "G26=$w26",
+                "G27=$g27",
+                "G28=$g28",
+                "G29=$g29",
+                "MAP=$map_u:@ords",
+                "PM=$pm1/$pm2/$pm3",
+                "TC=$tc_out|$tc_after|$lv_s|$tc_do",
+                "MO=$mo_cnt",
+                "MP=" . scalar(keys %mp),
+                "FC=$fc_ok",
+            ), "\n";
+        "#,
+    );
+}

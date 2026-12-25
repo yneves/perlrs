@@ -1615,7 +1615,7 @@ impl<'a> MiniCompiler<'a> {
                         if c == b'-' && !in_off {
                             in_off = true;
                             self.pos += 1;
-                        } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'a' | b'u' | b'd' | b'l')
+                        } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'a' | b'u' | b'd' | b'l' | b'p')
                         {
                             let val = !in_off;
                             match c {
@@ -2729,6 +2729,8 @@ pub struct RegexFlags {
     pub extended_xx: bool,      // /xx
     pub ascii_aa: bool,         // /aa
     pub no_capture: bool,       // /n
+    pub preserve_match: bool,   // /p
+    pub match_once: bool,       // m?pat?
 }
 
 impl RegexFlags {
@@ -2761,6 +2763,8 @@ impl RegexFlags {
                 'e' => f.eval_replace = true,
                 'd' => f.translit_del = true,
                 'n' => f.no_capture = true,
+                'p' => f.preserve_match = true,
+                '?' => f.match_once = true,
                 _ => {}
             }
         }
@@ -2821,6 +2825,8 @@ impl RegexFlags {
             | ((self.is_extended_xx() as u16) << 6)
             | ((self.translit_del as u16) << 7)
             | ((self.no_capture as u16) << 8)
+            | ((self.preserve_match as u16) << 9)
+            | ((self.match_once as u16) << 10)
     }
 }
 

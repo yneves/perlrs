@@ -118,9 +118,48 @@ pub(crate) fn latin1_utf8_into_raw(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+const EXT_UTF8_PREFIX: &str = "\u{10FFFE}\u{10FFFF}\u{10FFFE}";
+const EXT_UTF8_SUFFIX: char = '\u{10FFFF}';
+
+#[inline]
+pub(crate) fn parse_ext_utf8_sentinel(s: &str) -> Option<(u64, usize)> {
+    let rest = s.strip_prefix(EXT_UTF8_PREFIX)?;
+    let end = rest.find(EXT_UTF8_SUFFIX)?;
+    let hex_part = &rest[..end];
+    if hex_part.is_empty() || hex_part.len() > 16 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let cp = u64::from_str_radix(hex_part, 16).ok()?;
+    if cp <= 0x10FFFF && !(0xD800..=0xDFFF).contains(&cp) {
+        return None;
+    }
+    Some((cp, EXT_UTF8_PREFIX.len() + end + EXT_UTF8_SUFFIX.len_utf8()))
+}
+
+#[inline]
+pub(crate) fn perl_str_char_len(s: &str) -> usize {
+    if !s.contains(EXT_UTF8_PREFIX) {
+        return s.chars().count();
+    }
+    let mut count = 0usize;
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some((_, byte_len)) = parse_ext_utf8_sentinel(rest) {
+            count += 1;
+            rest = &rest[byte_len..];
+        } else if let Some(ch) = rest.chars().next() {
+            count += 1;
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    count
+}
+
 #[inline]
 pub(crate) fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
-    if s.contains('\u{10FFFE}') {
+    if s.contains(EXT_UTF8_PREFIX) {
         return decode_extended_utf8_sentinels(s);
     }
     if is_utf8 || s.is_ascii() {
@@ -175,18 +214,16 @@ fn encode_perl_ext_utf8(cp: u64, out: &mut Vec<u8>) {
 fn decode_extended_utf8_sentinels(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s;
-    while let Some(pos) = rest.find('\u{10FFFE}') {
+    while let Some(pos) = rest.find(EXT_UTF8_PREFIX) {
         out.extend_from_slice(&rest.as_bytes()[..pos]);
-        let after = &rest[pos + '\u{10FFFE}'.len_utf8()..];
-        if let Some(end) = after.find('\u{10FFFF}') {
-            if let Ok(cp) = u64::from_str_radix(&after[..end], 16) {
-                encode_perl_ext_utf8(cp, &mut out);
-                rest = &after[end + '\u{10FFFF}'.len_utf8()..];
-                continue;
-            }
+        let at_prefix = &rest[pos..];
+        if let Some((cp, byte_len)) = parse_ext_utf8_sentinel(at_prefix) {
+            encode_perl_ext_utf8(cp, &mut out);
+            rest = &at_prefix[byte_len..];
+            continue;
         }
-        out.extend_from_slice('\u{10FFFE}'.encode_utf8(&mut [0u8; 4]).as_bytes());
-        rest = after;
+        out.extend_from_slice(EXT_UTF8_PREFIX.as_bytes());
+        rest = &at_prefix[EXT_UTF8_PREFIX.len()..];
     }
     out.extend_from_slice(rest.as_bytes());
     out
@@ -844,25 +881,51 @@ fn call_builtin_rest(
                 set_os_errno(vm, 9);
                 return Ok(Value::UNDEF);
             };
-            let (res, is_bin, is_utf8) = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-                (io.read_some(len), io.binmode && !io.utf8_layer, io.utf8_layer)
+            let (is_bin, is_utf8) = if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+                (io.binmode && !io.utf8_layer, io.utf8_layer)
             } else {
                 return Ok(Value::UNDEF);
             };
-            let bytes = match res {
-                Ok(b) => b,
-                Err(e) => {
-                    let errno = e.raw_os_error().unwrap_or_else(crate::platform::os_last_errno);
-                    set_os_errno(vm, errno);
+            let (text, n, valid_utf8) = if is_utf8 {
+                let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+                    io.read_n_utf8_chars(len)
+                } else {
                     return Ok(Value::UNDEF);
+                };
+                match res {
+                    Ok(Some((s, all_valid))) => {
+                        let chars = s.chars().count();
+                        (s, chars, all_valid)
+                    }
+                    Ok(None) => (String::new(), 0, true),
+                    Err(e) => {
+                        let errno = e.raw_os_error().unwrap_or_else(crate::platform::os_last_errno);
+                        set_os_errno(vm, errno);
+                        return Ok(Value::UNDEF);
+                    }
                 }
-            };
-            let n = bytes.len();
-            let valid_utf8 = std::str::from_utf8(&bytes).is_ok();
-            let text = if is_bin || !valid_utf8 {
-                raw_bytes_to_perl_str(&bytes)
             } else {
-                unsafe { String::from_utf8_unchecked(bytes) }
+                let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+                    io.read_some(len)
+                } else {
+                    return Ok(Value::UNDEF);
+                };
+                let bytes = match res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let errno = e.raw_os_error().unwrap_or_else(crate::platform::os_last_errno);
+                        set_os_errno(vm, errno);
+                        return Ok(Value::UNDEF);
+                    }
+                };
+                let n = bytes.len();
+                let valid = std::str::from_utf8(&bytes).is_ok();
+                let t = if is_bin || !valid {
+                    raw_bytes_to_perl_str(&bytes)
+                } else {
+                    unsafe { String::from_utf8_unchecked(bytes) }
+                };
+                (t, n, valid)
             };
             let mark_utf8 = is_utf8 && !text.is_ascii() && valid_utf8;
             let s = if args.len() >= 4 {
@@ -966,6 +1029,9 @@ fn call_builtin_rest(
                 .get(1)
                 .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
                 .unwrap_or_default();
+            if layer.contains("encoding(") {
+                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+            }
             let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 Some(io.binmode_layer(&layer))
             } else {
@@ -1143,13 +1209,14 @@ fn call_builtin_rest(
         }
         BuiltinId::Chop => {
             fn pop_perl_char(s: &mut String) -> Option<String> {
-                if s.ends_with('\u{10FFFF}') {
-                    let without_end = &s[..s.len() - '\u{10FFFF}'.len_utf8()];
-                    if let Some(start) = without_end.rfind('\u{10FFFE}') {
-                        let hex_part = &without_end[start + '\u{10FFFE}'.len_utf8()..];
-                        if !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            let popped = s.split_off(start);
-                            return Some(popped);
+                if s.ends_with(EXT_UTF8_SUFFIX) {
+                    let without_end = &s[..s.len() - EXT_UTF8_SUFFIX.len_utf8()];
+                    if let Some(start) = without_end.rfind(EXT_UTF8_PREFIX) {
+                        if let Some((_, byte_len)) = parse_ext_utf8_sentinel(&s[start..]) {
+                            if start + byte_len == s.len() {
+                                let popped = s.split_off(start);
+                                return Some(popped);
+                            }
                         }
                     }
                 }
@@ -1271,7 +1338,7 @@ fn call_builtin_rest(
                         return Ok(Value::ZERO);
                     }
                     let s = rv.to_perl_string(&vm.heap, &vm.interner);
-                    let len = if s.is_ascii() { s.len() as i64 } else { s.chars().count() as i64 };
+                    let len = if s.is_ascii() { s.len() as i64 } else { perl_str_char_len(&s) as i64 };
                     vm.heap.release(rv);
                     return Ok(Value::from_i48_unchecked(len));
                 }
@@ -1282,7 +1349,7 @@ fn call_builtin_rest(
                         let len = if is_asc {
                             s.len() as i64
                         } else {
-                            s.chars().count() as i64
+                            perl_str_char_len(s) as i64
                         };
                         return Ok(Value::from_i48_unchecked(len));
                     }
@@ -1292,7 +1359,7 @@ fn call_builtin_rest(
             let len = if s.is_ascii() {
                 s.len() as i64
             } else {
-                s.chars().count() as i64
+                perl_str_char_len(&s) as i64
             };
             Ok(Value::from_i48_unchecked(len))
         }
@@ -1774,7 +1841,7 @@ fn call_builtin_rest(
             if let Some(ch) = u32::try_from(u).ok().and_then(char::from_u32) {
                 Ok(vm.heap.alloc_str(ch.to_string()))
             } else {
-                Ok(vm.heap.alloc_str(format!("\u{10FFFE}{:x}\u{10FFFF}", u)))
+                Ok(vm.heap.alloc_str(format!("{}{:x}{}", EXT_UTF8_PREFIX, u, EXT_UTF8_SUFFIX)))
             }
         }
         BuiltinId::Ord => {
@@ -1788,12 +1855,8 @@ fn call_builtin_rest(
                 }
             }
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            if let Some(rest) = s.strip_prefix('\u{10FFFE}') {
-                if let Some(end) = rest.find('\u{10FFFF}') {
-                    if let Ok(cp) = u64::from_str_radix(&rest[..end], 16) {
-                        return Ok(Value::from_i64(cp as i64, &mut vm.heap));
-                    }
-                }
+            if let Some((cp, _)) = parse_ext_utf8_sentinel(&s) {
+                return Ok(Value::from_i64(cp as i64, &mut vm.heap));
             }
             let code = s
                 .chars()
@@ -3334,9 +3397,13 @@ fn call_builtin_rest(
                     return Err("exec not supported in embedded mode".to_owned());
                 }
                 if args.is_empty() {
+                    set_os_errno(vm, 2);
                     return Ok(Value::FALSE);
                 }
                 vm.heap.flush_all_io();
+                crate::platform::os_flush_stdio();
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                let _ = std::io::Write::flush(&mut std::io::stderr());
                 use std::os::unix::process::CommandExt;
                 let mut command = if args.len() == 1 {
                     let cmd = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -4155,11 +4222,12 @@ fn call_builtin_ext(
         BuiltinId::Dbmclose => builtin_untie(vm, &args),
         BuiltinId::Readpipe => builtin_readpipe(vm, &args, ctx),
         BuiltinId::Reset => {
-            let spec = args
-                .first()
-                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                .unwrap_or_default();
-            vm.reset_pkg_globals(&spec);
+            if args.is_empty() {
+                vm.reset_match_once_in_current_pkg();
+            } else {
+                let spec = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                vm.reset_pkg_globals(&spec);
+            }
             Ok(Value::ONE)
         }
         BuiltinId::Study => Ok(Value::ONE),
@@ -6027,11 +6095,29 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             return Ok(Value::UNDEF);
         };
         if let Some(rest_layer) = mode.split_once(':').map(|(_, r)| r) {
+            if rest_layer.contains("encoding(") {
+                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+            }
             if let Err((eno, msg)) = new_io.binmode_layer(rest_layer) {
                 set_os_errno(vm, eno);
                 let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
                 let _ = vm.emit_runtime_warning(wmsg);
                 return Ok(Value::UNDEF);
+            }
+        } else {
+            let trimmed_m = mode.trim();
+            let default_layer = if trimmed_m.starts_with('>') || trimmed_m.starts_with("+>") {
+                vm.open_out_layer.clone()
+            } else if trimmed_m.starts_with('<') || trimmed_m.is_empty() {
+                vm.open_in_layer.clone()
+            } else {
+                None
+            };
+            if let Some(dl) = default_layer {
+                if dl.contains("encoding(") {
+                    crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+                }
+                let _ = new_io.binmode_layer(&dl);
             }
         }
         if let Some(existing_id) = resolve_io_id_ext(vm, args[0]) {
@@ -6247,12 +6333,27 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.heap.release(target_val);
     }
     if let Some((_, rest_layer)) = mode.split_once(':') {
+        if rest_layer.contains("encoding(") {
+            crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+        }
         if let Err((eno, msg)) = io_obj.binmode_layer(rest_layer) {
             set_os_errno(vm, eno);
             let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
             let _ = vm.emit_runtime_warning(wmsg);
             return Ok(Value::UNDEF);
         }
+    } else if base_mode == "<" && vm.open_in_layer.is_some() {
+        let dl = vm.open_in_layer.clone().unwrap();
+        if dl.contains("encoding(") {
+            crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+        }
+        let _ = io_obj.binmode_layer(&dl);
+    } else if (base_mode == ">" || base_mode == ">>") && vm.open_out_layer.is_some() {
+        let dl = vm.open_out_layer.clone().unwrap();
+        if dl.contains("encoding(") {
+            crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+        }
+        let _ = io_obj.binmode_layer(&dl);
     } else if (vm.unicode_flags & 8) != 0 && base_mode == "<" {
         if vm.current_file() == vm.main_file_name {
             io_obj.utf8_layer = true;

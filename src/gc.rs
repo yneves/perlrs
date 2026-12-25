@@ -131,6 +131,7 @@ pub struct IoObj {
     pub binmode: bool,
     pub utf8_layer: bool,
     pub crlf_layer: bool,
+    pub layers: Vec<(String, Option<String>, u32)>,
     pub name: String,
     pub mode: String,
     pub pushback: String,
@@ -158,6 +159,15 @@ fn bytes_to_string_lossy(bytes: Vec<u8>) -> String {
 }
 
 impl IoObj {
+    pub const PERLIO_F_OPEN: u32 = 0x0000_0200;
+    pub const PERLIO_F_UTF8: u32 = 0x0000_8000;
+
+    pub fn default_layers() -> Vec<(String, Option<String>, u32)> {
+        vec![
+            ("unix".to_owned(), None, Self::PERLIO_F_OPEN),
+            ("perlio".to_owned(), None, Self::PERLIO_F_OPEN),
+        ]
+    }
     pub fn stdin() -> Self {
         Self {
             inner: IoInner::Stdin,
@@ -167,6 +177,7 @@ impl IoObj {
             binmode: false,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "STDIN".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -189,6 +200,7 @@ impl IoObj {
             binmode: false,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "STDOUT".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -211,6 +223,7 @@ impl IoObj {
             binmode: false,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "STDERR".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -236,6 +249,7 @@ impl IoObj {
             binmode,
             utf8_layer,
             crlf_layer,
+            layers: Vec::new(),
             name,
             mode,
             pushback: String::new(),
@@ -264,6 +278,7 @@ impl IoObj {
             binmode: false,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "<scalar>".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -286,6 +301,7 @@ impl IoObj {
             binmode: false,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "<scalar>".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -310,6 +326,7 @@ impl IoObj {
             binmode: false,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "<scalar>".to_owned(),
             mode: "+<".to_owned(),
             pushback: String::new(),
@@ -343,6 +360,7 @@ impl IoObj {
             binmode: false,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: format!("fd({fd})"),
             mode: mode.to_owned(),
             pushback: String::new(),
@@ -375,6 +393,7 @@ impl IoObj {
             binmode: true,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "<tcp_listener>".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -398,6 +417,7 @@ impl IoObj {
             binmode: true,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "<tcp_stream>".to_owned(),
             mode: "+<".to_owned(),
             pushback: String::new(),
@@ -421,6 +441,7 @@ impl IoObj {
             binmode: true,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "<unix_listener>".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -444,6 +465,7 @@ impl IoObj {
             binmode: true,
             utf8_layer: false,
             crlf_layer: false,
+            layers: Vec::new(),
             name: "<unix_stream>".to_owned(),
             mode: "+<".to_owned(),
             pushback: String::new(),
@@ -457,17 +479,22 @@ impl IoObj {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn binmode_layer(&mut self, layer: &str) -> Result<(), (i32, String)> {
         let trimmed = layer.trim();
         if trimmed.is_empty() {
             self.utf8_layer = false;
             self.crlf_layer = false;
             self.binmode = true;
+            self.layers = Self::default_layers();
             return Ok(());
         }
         let mut saw_any = false;
-        let mut new_utf8 = self.utf8_layer;
-        let mut new_crlf = self.crlf_layer;
+        let mut new_layers = self.layers.clone();
+        if new_layers.is_empty() {
+            new_layers = Self::default_layers();
+        }
         let mut new_binmode = self.binmode;
         for part in trimmed.split(':') {
             let p = part.trim();
@@ -479,32 +506,58 @@ impl IoObj {
             if !first.is_ascii_alphabetic() && first != '_' {
                 return Err((22, format!("Invalid argument in PerlIO layer \"{}\"", p)));
             }
-            if p.eq_ignore_ascii_case("utf8")
-                || p.eq_ignore_ascii_case("encoding(utf8)")
-                || p.eq_ignore_ascii_case("encoding(utf-8)")
-            {
-                new_utf8 = true;
+            if p.eq_ignore_ascii_case("utf8") {
+                if let Some(top) = new_layers.last_mut() {
+                    top.2 |= Self::PERLIO_F_UTF8;
+                }
                 new_binmode = false;
             } else if p.eq_ignore_ascii_case("crlf") {
-                new_crlf = true;
+                let top_is_plain_crlf = new_layers
+                    .last()
+                    .is_some_and(|(n, _, f)| n == "crlf" && (*f & Self::PERLIO_F_UTF8) == 0);
+                if !top_is_plain_crlf {
+                    let inherit_utf8 = new_layers
+                        .last()
+                        .map(|(_, _, f)| *f & Self::PERLIO_F_UTF8)
+                        .unwrap_or(0);
+                    new_layers.push(("crlf".to_owned(), None, Self::PERLIO_F_OPEN | inherit_utf8));
+                }
                 new_binmode = false;
-            } else if p.eq_ignore_ascii_case("raw") || p.eq_ignore_ascii_case("bytes") {
-                new_utf8 = false;
-                new_crlf = false;
+            } else if p.eq_ignore_ascii_case("raw") {
+                new_layers = Self::default_layers();
+                new_binmode = true;
+            } else if p.eq_ignore_ascii_case("bytes") {
+                if let Some(top) = new_layers.last_mut() {
+                    top.2 &= !Self::PERLIO_F_UTF8;
+                }
                 new_binmode = true;
             } else if p.eq_ignore_ascii_case("pop") {
-                if new_utf8 {
-                    new_utf8 = false;
-                } else if new_crlf {
-                    new_crlf = false;
+                if new_layers.len() > 2 {
+                    new_layers.pop();
+                } else if let Some(top) = new_layers.last_mut() {
+                    top.2 &= !Self::PERLIO_F_UTF8;
                 }
+            } else if p.starts_with("encoding(") && p.ends_with(')') {
+                let raw_enc = p[9..p.len() - 1].trim();
+                let canon = if raw_enc.eq_ignore_ascii_case("latin1")
+                    || raw_enc.eq_ignore_ascii_case("latin-1")
+                {
+                    "iso-8859-1".to_owned()
+                } else {
+                    raw_enc.to_owned()
+                };
+                new_layers.push((
+                    "encoding".to_owned(),
+                    Some(canon),
+                    Self::PERLIO_F_OPEN | Self::PERLIO_F_UTF8,
+                ));
+                new_binmode = false;
             } else if p.eq_ignore_ascii_case("unix")
                 || p.eq_ignore_ascii_case("stdio")
                 || p.eq_ignore_ascii_case("perlio")
                 || p.eq_ignore_ascii_case("mmap")
                 || p.eq_ignore_ascii_case("scalar")
                 || p.eq_ignore_ascii_case("win32")
-                || p.starts_with("encoding(")
                 || p.starts_with("via(")
             {
                 // Valid standard PerlIO discipline
@@ -515,8 +568,12 @@ impl IoObj {
         if !saw_any && trimmed.starts_with(':') && trimmed.len() == 1 {
             return Err((22, "Unknown PerlIO layer \"\"".to_owned()));
         }
-        self.utf8_layer = new_utf8;
-        self.crlf_layer = new_crlf;
+        self.layers = new_layers;
+        self.utf8_layer = self
+            .layers
+            .iter()
+            .any(|(_, _, f)| (*f & Self::PERLIO_F_UTF8) != 0);
+        self.crlf_layer = self.layers.iter().any(|(n, _, _)| n == "crlf");
         self.binmode = new_binmode;
         Ok(())
     }
@@ -622,6 +679,7 @@ impl IoObj {
             let mut obj = Self::from_raw_fd(new_fd, readable, writable);
             obj.utf8_layer = self.utf8_layer;
             obj.crlf_layer = self.crlf_layer;
+            obj.layers = self.layers.clone();
             obj.binmode = self.binmode;
             obj.autoflush = self.autoflush;
             return Ok(obj);
@@ -1198,6 +1256,12 @@ impl IoObj {
                 all.extend_from_slice(&chunk);
             }
             if all.is_empty() {
+                if !self.eof && !self.is_eof_reached && self.lineno == 0 {
+                    self.lineno += 1;
+                    self.eof = true;
+                    self.is_eof_reached = true;
+                    return Ok(Some(String::new()));
+                }
                 self.eof = true;
                 self.is_eof_reached = true;
                 return Ok(None);
@@ -1477,10 +1541,86 @@ impl IoObj {
         }
     }
 
-    /// Read up to `max_bytes` raw bytes (used for `$/ = \N`).
+    /// Read up to `max_chars` UTF-8 characters on a `:utf8` handle, returning `(text, all_valid_utf8)`.
+    pub fn read_n_utf8_chars(&mut self, max_chars: usize) -> std::io::Result<Option<(String, bool)>> {
+        if max_chars == 0 {
+            return Ok(None);
+        }
+        let mut out = String::new();
+        let mut chars_read = 0usize;
+        let mut all_valid = true;
+        while chars_read < max_chars {
+            if self.raw_pos >= self.raw_buf.len() {
+                if self.is_eof_reached {
+                    break;
+                }
+                let chunk = self.read_some((max_chars - chars_read).saturating_mul(4).max(4096).min(65536))?;
+                if chunk.is_empty() {
+                    self.is_eof_reached = true;
+                    break;
+                }
+                self.raw_is_ascii = chunk.is_ascii();
+                self.raw_buf = chunk;
+                self.raw_pos = 0;
+            }
+            let avail = &self.raw_buf[self.raw_pos..];
+            let b0 = avail[0];
+            let need = if b0 < 0x80 {
+                1
+            } else if (b0 & 0xE0) == 0xC0 {
+                2
+            } else if (b0 & 0xF0) == 0xE0 {
+                3
+            } else if (b0 & 0xF8) == 0xF0 {
+                4
+            } else {
+                1
+            };
+            if avail.len() < need && !self.is_eof_reached {
+                let mut rem = avail.to_vec();
+                let extra = self.read_some(4096)?;
+                if extra.is_empty() {
+                    self.is_eof_reached = true;
+                } else {
+                    rem.extend_from_slice(&extra);
+                }
+                self.raw_is_ascii = rem.is_ascii();
+                self.raw_buf = rem;
+                self.raw_pos = 0;
+            }
+            let avail = &self.raw_buf[self.raw_pos..];
+            let take = need.min(avail.len());
+            let slice = &avail[..take];
+            if let Ok(s) = std::str::from_utf8(slice) {
+                out.push_str(s);
+                self.raw_pos += take;
+            } else {
+                all_valid = false;
+                out.push(slice[0] as char);
+                self.raw_pos += 1;
+            }
+            if self.raw_pos == self.raw_buf.len() {
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+            }
+            chars_read += 1;
+        }
+        if out.is_empty() {
+            self.eof = true;
+            return Ok(None);
+        }
+        self.lineno += 1;
+        Ok(Some((out, all_valid)))
+    }
+
+    /// Read up to `max_bytes` raw bytes (or `max_bytes` UTF-8 chars when `:utf8` layer is active; used for `$/ = \N`).
     pub fn read_n_bytes(&mut self, max_bytes: usize) -> std::io::Result<Option<String>> {
         if max_bytes == 0 {
             return Ok(None);
+        }
+        if self.utf8_layer {
+            return self.read_n_utf8_chars(max_bytes).map(|opt| opt.map(|(s, _)| s));
         }
         let mut out = Vec::with_capacity(max_bytes.min(65536));
         if self.crlf_layer {

@@ -40,7 +40,9 @@ pub struct Parser {
     sub_protos: FxHashMap<String, String>,
     current_package: String,
     expr_depth: usize,
+    block_depth: usize,
     feature_evalbytes: bool,
+    feature_try: bool,
     declared_packages: FxHashSet<String>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
     begin_count: usize,
@@ -86,6 +88,9 @@ impl Parser {
                 declared_subs.insert(s.to_owned());
             }
         }
+        if source.contains("PerlIO::") {
+            declared_subs.insert("PerlIO::get_layers".to_owned());
+        }
         for s in extra_subs {
             declared_subs.insert(s.clone());
         }
@@ -97,7 +102,9 @@ impl Parser {
             sub_protos: FxHashMap::default(),
             current_package: "main".to_owned(),
             expr_depth: 0,
+            block_depth: 0,
             feature_evalbytes: false,
+            feature_try: false,
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
             begin_count: 0,
@@ -120,7 +127,9 @@ impl Parser {
             sub_protos: FxHashMap::default(),
             current_package: "main".to_owned(),
             expr_depth: 0,
+            block_depth: 0,
             feature_evalbytes: false,
+            feature_try: false,
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
             begin_count: 0,
@@ -363,9 +372,9 @@ impl Parser {
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
         let line = self.line();
-        self.expr_depth += 1;
-        if self.expr_depth > 128 {
-            self.expr_depth -= 1;
+        self.block_depth += 1;
+        if self.block_depth > 200 {
+            self.block_depth -= 1;
             return Err(format!("Block nested too deeply at line {}", line));
         }
         let saved_pkg = self.current_package.clone();
@@ -379,14 +388,14 @@ impl Parser {
             Ok(stmts)
         })();
         self.current_package = saved_pkg;
-        self.expr_depth -= 1;
+        self.block_depth -= 1;
         res
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         self.expr_depth += 1;
-        if self.expr_depth > 128 {
+        if self.expr_depth > 200 {
             self.expr_depth -= 1;
             return Err(format!("Statement nested too deeply at line {}", line));
         }
@@ -398,6 +407,39 @@ impl Parser {
     #[cold]
     #[inline(never)]
     fn parse_given_when_stmt(&mut self, line: u32) -> Result<Option<Stmt>, String> {
+        if self.feature_try
+            && self.is_word("try")
+            && matches!(self.peek_at(1).kind, TokenKind::LBrace)
+        {
+            self.bump();
+            let try_body = self.parse_block()?;
+            let catch_line = self.line();
+            if !self.is_word("catch") {
+                return Err(format!("Expected 'catch' after 'try' block at line {}", catch_line));
+            }
+            self.bump();
+            self.expect(&TokenKind::LParen, "'('")?;
+            let catch_var = match self.bump().kind {
+                TokenKind::VarScalar(n) => n,
+                other => {
+                    return Err(format!(
+                        "Expected scalar variable in catch(...), got {:?} at line {}",
+                        other, catch_line
+                    ))
+                }
+            };
+            self.expect(&TokenKind::RParen, "')'")?;
+            let catch_body = self.parse_block()?;
+            return Ok(Some(Stmt {
+                kind: StmtKind::TryCatch {
+                    try_body,
+                    catch_var,
+                    catch_body,
+                    catch_line,
+                },
+                line,
+            }));
+        }
         if (self.is_word("given") || self.is_word("CORE::given"))
             && matches!(self.peek_at(1).kind, TokenKind::LParen)
         {
@@ -485,6 +527,34 @@ impl Parser {
                 kind: StmtKind::Empty,
                 line,
             });
+        }
+        // Yada-yada (`...`) is ONLY valid as a standalone complete statement (RT #132150)
+        if self.at(&TokenKind::DotDotDot) {
+            if matches!(
+                self.peek_at(1).kind,
+                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+            ) {
+                self.bump();
+                self.eat(&TokenKind::Semi);
+                return Ok(Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("die".to_owned()),
+                                line,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str("Unimplemented".to_owned()),
+                                line,
+                            }],
+                            filehandle: None,
+                        },
+                        line,
+                    }),
+                    line,
+                });
+            }
+            return Err(format!("syntax error at line {}, near \"...\"", line));
         }
 
         // Check label `LABEL: stmt`
@@ -619,6 +689,7 @@ impl Parser {
             || self.is_word("CORE::when")
             || self.is_word("default")
             || self.is_word("CORE::default")
+            || (self.feature_try && self.is_word("try"))
             || self.is_word("break")
             || self.is_word("CORE::break")
             || self.is_word("continue")
@@ -1118,6 +1189,7 @@ impl Parser {
 
     fn skip_sub_attrs(&mut self, proto_out: &mut Option<String>) -> bool {
         let mut is_const = false;
+        let mut is_lvalue = false;
         if !self.eat(&TokenKind::Colon) {
             return false;
         }
@@ -1133,6 +1205,8 @@ impl Parser {
             };
             if attr_name == "const" {
                 is_const = true;
+            } else if attr_name == "lvalue" {
+                is_lvalue = true;
             }
             if self.at(&TokenKind::LParen) {
                 let p = self.maybe_parse_proto();
@@ -1145,6 +1219,10 @@ impl Parser {
             if !self.at(&TokenKind::Colon) && !matches!(self.peek().kind, TokenKind::Ident(_)) {
                 break;
             }
+        }
+        if is_lvalue && !is_const {
+            let clean = proto_out.take().unwrap_or_default();
+            *proto_out = Some(format!("\x01lvalue:{}", clean));
         }
         is_const
     }
@@ -1448,6 +1526,7 @@ impl Parser {
             if let Some(ref expr) = args {
                 let items = flatten_comma(expr.clone());
                 let mut touched = false;
+                let mut touched_try = false;
                 for it in items {
                     match it.kind {
                         ExprKind::Str(n) | ExprKind::Bareword(n) => {
@@ -1457,6 +1536,9 @@ impl Parser {
                                     | ":5.26" | ":5.28" | ":5.30" | ":5.32" | ":5.34" | ":all"
                             ) {
                                 touched = true;
+                            }
+                            if n.as_str() == "try" {
+                                touched_try = true;
                             }
                         }
                         ExprKind::Qw(names) => {
@@ -1469,12 +1551,18 @@ impl Parser {
                             }) {
                                 touched = true;
                             }
+                            if names.iter().any(|n| n.as_str() == "try") {
+                                touched_try = true;
+                            }
                         }
                         _ => {}
                     }
                 }
                 if touched {
                     self.feature_evalbytes = !negated;
+                }
+                if touched_try {
+                    self.feature_try = !negated;
                 }
             }
         }
@@ -3198,21 +3286,7 @@ impl Parser {
                 })
             }
             TokenKind::DotDotDot => {
-                self.bump();
-                Ok(Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(Expr {
-                            kind: ExprKind::Bareword("die".to_owned()),
-                            line,
-                        }),
-                        args: vec![Expr {
-                            kind: ExprKind::Str("Unimplemented".to_owned()),
-                            line,
-                        }],
-                        filehandle: None,
-                    },
-                    line,
-                })
+                return Err(format!("syntax error at line {}, near \"...\"", line));
             }
             TokenKind::DoubleColon => {
                 self.bump();
@@ -3235,7 +3309,7 @@ impl Parser {
                         line,
                     });
                 }
-                let word = if word == "CORE::evalbytes" {
+                let word = if word == "CORE::evalbytes" || word == "CORE::require" {
                     word
                 } else {
                     word.strip_prefix("CORE::").map(|s| s.to_owned()).unwrap_or(word)
@@ -3258,6 +3332,27 @@ impl Parser {
         }
         let res = (|| {
             if self.eat(&TokenKind::LBrace) {
+                if self.at(&TokenKind::DotDotDot)
+                    && matches!(self.peek_at(1).kind, TokenKind::RBrace | TokenKind::Semi)
+                {
+                    self.bump();
+                    self.eat(&TokenKind::Semi);
+                    self.expect(&TokenKind::RBrace, "'}'")?;
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("die".to_owned()),
+                                line,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str("Unimplemented".to_owned()),
+                                line,
+                            }],
+                            filehandle: None,
+                        },
+                        line,
+                    });
+                }
                 if let TokenKind::Ident(w) = &self.peek().kind {
                     if matches!(self.peek_at(1).kind, TokenKind::RBrace) && w.ends_with("::") {
                         let s = w.clone();
@@ -3726,6 +3821,39 @@ impl Parser {
             }
             "evalbytes" if !self.declared_subs.contains("evalbytes") && !self.at(&TokenKind::LParen) && !self.at(&TokenKind::FatArrow) && self.starts_term() => {
                 Err(format!("syntax error at line {} near \"evalbytes ...\"", line))
+            }
+            "CORE::require" => {
+                let e = if self.at(&TokenKind::LParen) {
+                    let args = self.parse_paren_args()?;
+                    args.into_iter().next().unwrap_or(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    })
+                } else if self.starts_term() {
+                    self.parse_expr(45)?
+                } else {
+                    Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("CORE::require".to_owned()),
+                            line,
+                        }),
+                        args: vec![e],
+                        filehandle: None,
+                    },
+                    line,
+                })
             }
             "require" => {
                 let e = if self.starts_term() {
@@ -4783,7 +4911,13 @@ fn make_regex_lit(pattern: String, interpolate: bool, flags: String) -> Result<R
         } else {
             None
         }
-    } else if let Some((prefix, _)) = extract_prefix_code_eval(&pattern) {
+    } else if let Some((prefix, _)) = extract_prefix_code_eval(&pattern).or_else(|| {
+        if pattern.starts_with("(?p:") && pattern.ends_with(')') {
+            extract_prefix_code_eval(&pattern[4..pattern.len() - 1])
+        } else {
+            None
+        }
+    }) {
         if interpolate && has_var_interp(prefix) {
             let raw = crate::lexer::tokenize_interp_regex(prefix);
             Some(convert_raw_interp_regex(raw)?)

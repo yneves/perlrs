@@ -3411,6 +3411,101 @@ pub struct MatchResult {
     pub named: Vec<(String, Option<String>)>,
 }
 
+/// Detect and strip Perl 5 inline `/p` modifier (`(?p)` or `(?p:...)` or `(?ip:...)`)
+/// while preserving any surrounding inline flags.
+#[cold]
+#[inline(never)]
+fn strip_inline_preserve_flag(pattern: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    if !pattern.contains("(?") || !pattern.contains('p') {
+        return (std::borrow::Cow::Borrowed(pattern), false);
+    }
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut found_p = false;
+    let mut out = String::with_capacity(len);
+    let mut last_copied = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' && i + 1 < len && bytes[i + 1] == b'?' {
+            let mut j = i + 2;
+            let mut in_off = false;
+            let mut saw_p = false;
+            let mut valid = true;
+            let mut kept_flags = Vec::new();
+            while j < len {
+                let c = bytes[j];
+                if c == b'-' && !in_off {
+                    in_off = true;
+                    kept_flags.push(c);
+                    j += 1;
+                } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'a' | b'u' | b'd' | b'l' | b'n' | b'p' | b'^') {
+                    if c == b'p' {
+                        if !in_off {
+                            saw_p = true;
+                        }
+                    } else {
+                        kept_flags.push(c);
+                    }
+                    j += 1;
+                } else if c == b':' || c == b')' {
+                    break;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && saw_p && j < len && (bytes[j] == b':' || bytes[j] == b')') {
+                found_p = true;
+                out.push_str(&pattern[last_copied..i]);
+                // Trim trailing '-' if no negated flags follow
+                while kept_flags.last() == Some(&b'-') {
+                    kept_flags.pop();
+                }
+                if bytes[j] == b':' {
+                    out.push_str("(?");
+                    for &f in &kept_flags {
+                        out.push(f as char);
+                    }
+                    out.push(':');
+                } else if !kept_flags.is_empty() {
+                    out.push_str("(?");
+                    for &f in &kept_flags {
+                        out.push(f as char);
+                    }
+                    out.push(')');
+                }
+                i = j + 1;
+                last_copied = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if !found_p {
+        return (std::borrow::Cow::Borrowed(pattern), false);
+    }
+    out.push_str(&pattern[last_copied..]);
+    (std::borrow::Cow::Owned(out), true)
+}
+
 impl CompiledRegex {
     /// Compile a static (compile-time literal) regex, permitting `(?{ ... })` code blocks
     /// only when the entire pattern is a pure single balanced `(?{ ... })` wrapper.
@@ -3455,10 +3550,20 @@ impl CompiledRegex {
         Self::compile(pattern, flags)
     }
 
-    pub fn compile(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
+    pub fn compile(pattern: &str, mut flags: RegexFlags) -> Result<Self, String> {
         if pattern.contains("(?{") || pattern.contains("(??{") {
             return Err("Dynamic regex code execution (?{...}) is disabled".to_owned());
         }
+
+        let (stripped_pat, has_inline_p) = if pattern.contains("(?") && pattern.contains('p') {
+            strip_inline_preserve_flag(pattern)
+        } else {
+            (std::borrow::Cow::Borrowed(pattern), false)
+        };
+        if has_inline_p {
+            flags.preserve_match = true;
+        }
+        let pattern: &str = stripped_pat.as_ref();
 
         let literal_needle = extract_literal_needle(pattern, flags);
         if let Some(needle) = literal_needle {
@@ -3741,7 +3846,8 @@ impl CompiledRegex {
             && !pattern.contains(r"\d")
             && !pattern.contains(r"\D")
             && !pattern.contains(r"\s")
-            && !pattern.contains(r"\S");
+            && !pattern.contains(r"\S")
+            && !pattern.contains(r"\b");
         let is_short_lazy = pattern.len() <= 24
             && (pattern.contains("*?") || pattern.contains("+?"));
         let is_simple_unicode_prop = pattern.len() <= 32
@@ -3793,9 +3899,9 @@ impl CompiledRegex {
                     || normalized.contains(r"\s")
                     || normalized.contains(r"\b"));
             if can_ascii_first {
-                // Lazy tier-up: for short ASCII patterns (<80B), compile a ~5us MiniProg first
+                // Lazy tier-up: for short ASCII patterns (<=160B normalized), compile a ~5us MiniProg first
                 // and only build `regex::Regex` if cumulative scanned bytes exceed 4 KiB.
-                if pattern.len() <= 80 && !pattern.starts_with(r"\G") {
+                if normalized.len() <= 160 && !pattern.starts_with(r"\G") {
                     if let Some(mini) = try_compile_mini(
                         &normalized,
                         (
