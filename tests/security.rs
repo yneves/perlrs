@@ -389,3 +389,33 @@ fn shm_oob_and_ioctl_bounds_safety() {
     assert_eq!(mres.exit_code, 0, "stderr: {}", mres.stderr);
     assert_eq!(mres.stdout.trim(), "MSG_OOB:0:0");
 }
+
+#[test]
+fn reentrant_recursion_hits_limit_not_sigabrt() {
+    let cases = [
+        ("sort", r#"sub f { sort { f() } 1, 2 } f()"#),
+        ("subst_e", r#"sub f { my $s = "a"; $s =~ s/a/f()/e } f()"#),
+        ("eval_str", r#"sub f { eval "f()"; die $@ if $@ } f()"#),
+        (
+            "tied_fetch",
+            r#"package T; sub TIESCALAR { bless {}, shift } sub FETCH { my $x; tie $x, "T"; $x } package main; tie my $x, "T"; my $y = $x"#,
+        ),
+        (
+            "overload",
+            r#"package O; use overload "+" => sub { $_[0] + $_[1] }; package main; my $a = bless {}, "O"; my $b = $a + $a"#,
+        ),
+        ("autoload", r#"sub AUTOLOAD { foo() } foo()"#),
+    ];
+    for (name, code) in cases {
+        let (_out, err, status) = run_bin(&["-e", code], None);
+        assert_ne!(status, 0, "{name}: expected non-zero exit");
+        assert!(
+            status != 134 && status != 139 && status != -6 && status != -11,
+            "{name}: crashed with status={status}, stderr={err}"
+        );
+        assert!(
+            err.contains("Deep recursion") || err.contains("call stack limit"),
+            "{name}: expected call stack limit diagnostic, got status={status} stderr={err}"
+        );
+    }
+}

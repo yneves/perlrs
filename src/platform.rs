@@ -1305,16 +1305,38 @@ mod posix_imp {
         tm_zone: *const c_char,
     }
 
+    #[cfg(target_pointer_width = "32")]
+    type CTime = i32;
+    #[cfg(target_pointer_width = "64")]
+    type CTime = i64;
+
     extern "C" {
         fn tzset();
-        fn localtime_r(timep: *const i64, result: *mut CTm) -> *mut CTm;
+        fn localtime_r(timep: *const CTime, result: *mut CTm) -> *mut CTm;
     }
 
-    pub fn os_localtime_r(secs: i64) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
-        unsafe {
+    static TZ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cold]
+    #[inline(never)]
+    pub fn os_localtime_r_with_tz(
+        secs: i64,
+        tz_opt: Option<&str>,
+    ) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
+        let t = CTime::try_from(secs).ok()?;
+        let _guard = TZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_tz = std::env::var_os("TZ");
+        let changed = prev_tz.as_deref().and_then(|s| s.to_str()) != tz_opt;
+        if changed {
+            match tz_opt {
+                Some(tz) => std::env::set_var("TZ", tz),
+                None => std::env::remove_var("TZ"),
+            }
+        }
+        let res = unsafe {
             tzset();
             let mut out = std::mem::zeroed::<CTm>();
-            let p = localtime_r(&secs as *const i64, &mut out as *mut CTm);
+            let p = localtime_r(&t as *const CTime, &mut out as *mut CTm);
             if p.is_null() {
                 None
             } else {
@@ -1330,7 +1352,17 @@ mod posix_imp {
                     out.tm_isdst as i64,
                 ))
             }
+        };
+        if changed {
+            match prev_tz {
+                Some(old) => std::env::set_var("TZ", old),
+                None => std::env::remove_var("TZ"),
+            }
+            unsafe {
+                tzset();
+            }
         }
+        res
     }
 }
 
@@ -1527,13 +1559,18 @@ mod posix_imp {
 
     pub fn os_getuid() -> u32 { 0 }
     pub fn os_geteuid() -> u32 { 0 }
-    pub fn os_localtime_r(_secs: i64) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> { None }
+    pub fn os_localtime_r_with_tz(
+        _secs: i64,
+        _tz_opt: Option<&str>,
+    ) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
+        None
+    }
 }
 
 pub use posix_imp::{
     has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock, os_set_cloexec,
     os_flush_stdio,
-    os_fork, os_geteuid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_localtime_r, os_lseek_fd,
+    os_fork, os_geteuid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_localtime_r_with_tz, os_lseek_fd,
     os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_last_errno,
     os_set_nonblock,
     os_setsockopt_int, os_shutdown_fd, os_sleep_interruptible, os_socketpair, os_strerror,

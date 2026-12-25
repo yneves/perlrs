@@ -830,6 +830,7 @@ pub enum Op {
     /// Push a non-autovivifying lvalue element alias onto `vm.list_buf` for `$_[i] = val`
     PushLvalueElem { target: Reg, key: Reg, is_hash: bool, for_sub_call: bool },
     MakeLvalueSubstr { dst: Reg, target: Reg, off: Reg, len: Reg },
+    MakeLvalueVec { dst: Reg, target: Reg, off: Reg, bits: Reg },
     MakeConstRef { dst: Reg, kind: u8 },
     /// Wrap a runtime scalar `val` in a constant anonymous closure (`sub :const { ... }`).
     MakeConstClosure { dst: Reg, val: Reg },

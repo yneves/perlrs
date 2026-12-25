@@ -1204,19 +1204,21 @@ impl Parser {
                 .insert(format!("{}::{}", self.current_package, name));
         }
         if let Some(ref p) = proto {
-            let clean_p = p.strip_prefix("\x01lvalue:").unwrap_or(p.as_str());
-            if !is_parser_signature_not_proto(clean_p) {
-                if name.contains("::") {
-                    self.sub_protos.insert(name.clone(), clean_p.to_owned());
-                    if let Some(short) = name.strip_prefix("main::") {
-                        self.sub_protos.insert(short.to_owned(), clean_p.to_owned());
+            if p != "\x01lvalue" {
+                let clean_p = p.strip_prefix("\x01lvalue:").unwrap_or(p.as_str());
+                if !is_parser_signature_not_proto(clean_p) {
+                    if name.contains("::") {
+                        self.sub_protos.insert(name.clone(), clean_p.to_owned());
+                        if let Some(short) = name.strip_prefix("main::") {
+                            self.sub_protos.insert(short.to_owned(), clean_p.to_owned());
+                        }
+                    } else if self.current_package == "main" {
+                        self.sub_protos.insert(name.clone(), clean_p.to_owned());
+                        self.sub_protos.insert(format!("main::{}", name), clean_p.to_owned());
+                    } else {
+                        self.sub_protos
+                            .insert(format!("{}::{}", self.current_package, name), clean_p.to_owned());
                     }
-                } else if self.current_package == "main" {
-                    self.sub_protos.insert(name.clone(), clean_p.to_owned());
-                    self.sub_protos.insert(format!("main::{}", name), clean_p.to_owned());
-                } else {
-                    self.sub_protos
-                        .insert(format!("{}::{}", self.current_package, name), clean_p.to_owned());
                 }
             }
         }
@@ -1267,8 +1269,11 @@ impl Parser {
             }
         }
         if is_lvalue && !is_const {
-            let clean = proto_out.take().unwrap_or_default();
-            *proto_out = Some(format!("\x01lvalue:{}", clean));
+            if let Some(clean) = proto_out.take() {
+                *proto_out = Some(format!("\x01lvalue:{}", clean));
+            } else {
+                *proto_out = Some("\x01lvalue".to_owned());
+            }
         }
         is_const
     }
@@ -2541,7 +2546,31 @@ impl Parser {
                 });
             }
         }
-        self.parse_expr(0)
+        let expr = self.parse_expr(0)?;
+        if matches!(expr.kind, ExprKind::Binary { op: BinOp::Comma, .. }) {
+            let mut items = flatten_comma(expr);
+            let mut args = Vec::with_capacity(items.len() + 1);
+            args.push(Expr {
+                kind: ExprKind::Var {
+                    sigil: VarSigil::Scalar,
+                    name: ";".to_owned(),
+                },
+                line,
+            });
+            args.append(&mut items);
+            return Ok(Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Bareword("join".to_owned()),
+                        line,
+                    }),
+                    args,
+                    filehandle: None,
+                },
+                line,
+            });
+        }
+        Ok(expr)
     }
 
     fn parse_paren_args(&mut self) -> Result<Vec<Expr>, String> {
@@ -2875,6 +2904,15 @@ impl Parser {
             }
             TokenKind::Diamond(inner) => {
                 self.bump();
+                if inner == "\x00DOUBLE_DIAMOND" {
+                    return Ok(Expr {
+                        kind: ExprKind::Readline(Some(Box::new(Expr {
+                            kind: ExprKind::Str("\x00DOUBLE_DIAMOND".to_owned()),
+                            line,
+                        }))),
+                        line,
+                    });
+                }
                 let trimmed = inner.trim();
                 if trimmed.is_empty() {
                     Ok(Expr {

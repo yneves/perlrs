@@ -321,6 +321,7 @@ impl Value {
                 Some(HeapObj::ScalarCell(inner)) => inner.to_f64(heap),
                 Some(HeapObj::Ref(t)) => t.0 as f64 + (0x1000_0000 as f64),
                 Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as f64 + (0x1000_0000 as f64),
+                Some(HeapObj::Regex(_)) => 0.0,
                 // References numify to their address/id in Perl 5
                 Some(_) => id.0 as f64 + (0x1000_0000 as f64),
             };
@@ -375,6 +376,7 @@ impl Value {
                 Some(HeapObj::ScalarCell(inner)) => inner.to_i64(heap),
                 Some(HeapObj::Ref(t)) => t.0 as i64 + 0x1000_0000,
                 Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as i64 + 0x1000_0000,
+                Some(HeapObj::Regex(_)) => 0,
                 Some(_) => id.0 as i64 + 0x1000_0000,
             };
         }
@@ -488,7 +490,13 @@ impl Value {
                 Some(HeapObj::DualVar { str_val, .. }) => Cow::Borrowed(str_val.as_str()),
                 Some(HeapObj::BigInt(i)) => Cow::Owned(i.to_string()),
                 Some(HeapObj::ScalarCell(inner)) => inner.to_perl_string(heap, interner),
-                Some(HeapObj::Ref(target)) => Cow::Owned(format_ref(*target, heap, interner)),
+                Some(HeapObj::Ref(target)) => {
+                    if let Some(HeapObj::Regex(rx)) = heap.get(*target) {
+                        Cow::Owned(rx.to_perl_string())
+                    } else {
+                        Cow::Owned(format_ref(*target, heap, interner))
+                    }
+                }
                 Some(HeapObj::WeakRef(target, gen)) => {
                     if heap.is_alive_gen(*target, *gen) {
                         if let Some(HeapObj::Regex(rx)) = heap.get(*target) {

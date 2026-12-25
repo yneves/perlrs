@@ -3574,6 +3574,7 @@ pub enum HeapObj {
         target: GcId,
         offset: i64,
         len: Option<i64>,
+        is_vec: bool,
     },
 }
 
@@ -4352,6 +4353,14 @@ impl Heap {
         if let Some(slot) = self.slot_mut(id) {
             slot.header.set_blessed(pkg);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn has_blessed_pkg(&self, pkg: SymId) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|sl| sl.header.blessed() == Some(pkg)))
     }
 
     #[cold]

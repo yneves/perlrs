@@ -1340,6 +1340,22 @@ impl Lexer {
                 }
             }
             '<' => {
+                if expect
+                    && self.peek_at(1) == Some('<')
+                    && self.peek_at(2) == Some('>')
+                    && self.peek_at(3) == Some('>')
+                {
+                    self.bump();
+                    self.bump();
+                    self.bump();
+                    self.bump();
+                    self.prev_word = None;
+                    self.expect_term = false;
+                    return Ok(Token {
+                        kind: TokenKind::Diamond("\x00DOUBLE_DIAMOND".to_owned()),
+                        line,
+                    });
+                }
                 if self.peek_at(1) == Some('<') {
                     // Check heredoc vs bitshift `<<` (also allow quoted heredoc after bareword sub / indirect FH / scalar FH)
                     let allow_unexpect_heredoc = !expect

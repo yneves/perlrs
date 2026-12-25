@@ -790,6 +790,7 @@ fn builtin_bless_slow(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             vm.interner.intern(&ps)
         };
         vm.un_anonymize_stash(sym);
+        let _ = vm.get_or_create_glob(sym, SymId::EMPTY);
         sym
     } else {
         let cp = vm.current_package();
@@ -1132,12 +1133,20 @@ fn call_builtin_rest(
             Ok(Value::from_i64(pos, &mut vm.heap))
         }
         BuiltinId::Eof => {
-            let io_id_opt = if let Some(fh) = args.first().copied() {
-                resolve_io_id_ext(vm, fh)
-            } else {
-                vm.last_read_io
-            };
-            let Some(io_id) = io_id_opt else {
+            if let Some(fh) = args.first().copied() {
+                if fh == Value::from_small_str("\x00ARGV").unwrap() {
+                    return Ok(Value::from_bool(vm.check_argv_eof()));
+                }
+                let Some(io_id) = resolve_io_id_ext(vm, fh) else {
+                    return Ok(Value::ONE);
+                };
+                let eof = match vm.heap.get_mut(io_id) {
+                    Some(HeapObj::Io(io)) => io.is_at_eof(),
+                    _ => true,
+                };
+                return Ok(Value::from_bool(eof));
+            }
+            let Some(io_id) = vm.last_read_io else {
                 return Ok(Value::ONE);
             };
             let eof = match vm.heap.get_mut(io_id) {
@@ -3386,7 +3395,23 @@ fn call_builtin_rest(
             {
                 Ok(vm.heap.alloc_str_val("GLOB"))
             } else {
-                Ok(vm.heap.alloc_str_val(vm.heap.reftype_str(target)))
+                let inner_is_raw_rx = match vm.heap.get(target) {
+                    Some(HeapObj::ScalarCell(inner)) => inner
+                        .as_heap()
+                        .and_then(|id| vm.heap.get(id))
+                        .is_some_and(|o| matches!(o, HeapObj::Regex(_))),
+                    Some(HeapObj::LvalueElem { .. }) => vm
+                        .deref_lvalue_elem(Value::from_heap(target))
+                        .as_heap()
+                        .and_then(|id| vm.heap.get(id))
+                        .is_some_and(|o| matches!(o, HeapObj::Regex(_))),
+                    _ => false,
+                };
+                if inner_is_raw_rx {
+                    Ok(vm.heap.alloc_str_val("REGEXP"))
+                } else {
+                    Ok(vm.heap.alloc_str_val(vm.heap.reftype_str(target)))
+                }
             }
         }
         BuiltinId::Wantarray => {
@@ -3505,15 +3530,11 @@ fn call_builtin_rest(
                 crate::platform::unix_time_secs()
             };
             let (sec, min, hour, mday, mon, year, wday, yday, isdst) = if id == BuiltinId::Localtime {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let tz_opt = vm.get_env_var_opt("TZ");
-                    match tz_opt {
-                        Some(tz) => std::env::set_var("TZ", tz),
-                        None => std::env::remove_var("TZ"),
-                    }
-                }
-                if let Some(tm) = crate::platform::os_localtime_r(ts) {
+                let tz_opt = vm.get_env_var_opt("TZ");
+                if matches!(tz_opt.as_deref(), Some("UTC" | "GMT" | "UTC0" | "GMT0" | "")) {
+                    let (s, m, h, d, mo, y, wd, yd) = epoch_to_tm(ts);
+                    (s, m, h, d, mo, y, wd, yd, 0)
+                } else if let Some(tm) = crate::platform::os_localtime_r_with_tz(ts, tz_opt.as_deref()) {
                     tm
                 } else {
                     let (s, m, h, d, mo, y, wd, yd) = epoch_to_tm(ts);

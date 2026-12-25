@@ -281,6 +281,7 @@ impl CaptureBuf {
 }
 
 const MAX_CALL_DEPTH: usize = 131072;
+const MAX_HOST_REENTRANCY_DEPTH: u16 = 32;
 
 #[inline(always)]
 fn is_perl_ws(b: u8) -> bool {
@@ -1049,6 +1050,7 @@ pub struct Vm {
     pub initial_bitwise: bool,
     pub initial_mro_c3: bool,
     pub skip_exit_gc: bool,
+    host_reentrancy_depth: u16,
     has_lvalue_substr: bool,
     pub(crate) in_inc_hook: bool,
     pub open_in_layer: Option<String>,
@@ -1057,6 +1059,8 @@ pub struct Vm {
     deleted_call_bindings: FxHashMap<(u32, usize), GcId>,
     current_begin_pc: Option<(u32, usize, u32)>,
     in_die_handler: bool,
+    die_hook_fired: bool,
+    in_global_destruct: bool,
     elem_ref_cells: FxHashMap<(GcId, u32, u64), (GcId, u32)>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_inplace: Vec<(GcId, String, String, Option<String>, Option<std::fs::Permissions>)>,
@@ -1201,6 +1205,7 @@ impl Vm {
             initial_bitwise: false,
             initial_mro_c3: false,
             skip_exit_gc: false,
+            host_reentrancy_depth: 0,
             has_lvalue_substr: false,
             in_inc_hook: false,
             open_in_layer: None,
@@ -1209,6 +1214,8 @@ impl Vm {
             deleted_call_bindings: FxHashMap::default(),
             current_begin_pc: None,
             in_die_handler: false,
+            die_hook_fired: false,
+            in_global_destruct: false,
             elem_ref_cells: FxHashMap::default(),
             pending_inplace: Vec::new(),
             sub_proto_cache: FxHashMap::default(),
@@ -1320,6 +1327,7 @@ impl Vm {
         {
             return;
         }
+        self.in_global_destruct = true;
         self.set_global_phase("DESTRUCT");
         let phase_sym = self.interner.intern("^GLOBAL_PHASE");
         let entries: Vec<((SymId, SymId), GcId)> = self.stashes.iter().map(|(&k, &v)| (k, v)).collect();
@@ -2021,7 +2029,7 @@ impl Vm {
             let pos = full.len().saturating_sub(data.len()) as u64;
             let io_id = self.heap.alloc(HeapObj::Io(Box::new(IoObj::from_in_memory_read_at(full, pos))));
             self.data_io = Some(io_id);
-            self.set_glob_io(SymId::MAIN, SymId::DATA, io_id);
+            self.set_glob_io(compiled.data_pkg, SymId::DATA, io_id);
         }
         if check_typed {
             self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(0), pkg, &file_only_sub_counts)?;
@@ -2206,6 +2214,7 @@ impl Vm {
                 SymId::AUTOFLUSH => Value::ZERO,
                 SymId::MINUS => Value::from_i48_unchecked(60),
                 _ => match self.interner.resolve(name) {
+                    ";" => Value::from_small_str("\x1c").unwrap(),
                     "^A" => Value::from_small_str("").unwrap(),
                     "^" => self.heap.alloc_str_slice("STDOUT_TOP"),
                     "~" => Value::from_small_str("STDOUT").unwrap(),
@@ -2279,6 +2288,7 @@ impl Vm {
                 SymId::AUTOFLUSH => return Value::ZERO,
                 SymId::MINUS => return Value::from_i48_unchecked(60),
                 _ => match self.interner.resolve(name) {
+                    ";" => return Value::from_small_str("\x1c").unwrap(),
                     "~" => return Value::from_small_str("STDOUT").unwrap(),
                     "=" => return Value::from_i48_unchecked(60),
                     "%" => return Value::ZERO,
@@ -3719,9 +3729,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn read_cell_maybe_tied(&mut self, cid: GcId) -> VmResult<Value> {
-        if let Some(HeapObj::LvalueSubstr { target, offset, len }) = self.heap.get(cid) {
-            let (t, o, l) = (*target, *offset, *len);
-            return self.read_lvalue_substr(t, o, l);
+        if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(cid) {
+            let (t, o, l, iv) = (*target, *offset, *len, *is_vec);
+            return self.read_lvalue_substr(t, o, l, iv);
         }
         if matches!(self.heap.get(cid), Some(HeapObj::LvalueElem { .. })) {
             let v = self.deref_lvalue_elem(Value::from_heap(cid));
@@ -3912,7 +3922,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn read_lvalue_substr(&mut self, target: GcId, offset: i64, len: Option<i64>) -> VmResult<Value> {
+    pub(crate) fn read_lvalue_substr(&mut self, target: GcId, offset: i64, len: Option<i64>, is_vec: bool) -> VmResult<Value> {
         let base_val = match self.heap.get(target) {
             Some(HeapObj::ScalarCell(_)) => self.read_cell_maybe_tied(target)?,
             Some(HeapObj::LvalueElem { .. }) => {
@@ -3932,6 +3942,18 @@ impl Vm {
             base_val.to_perl_string(&self.heap, &self.interner).into_owned()
         };
         self.heap.release(base_val);
+        if is_vec {
+            let bits_i = len.unwrap_or(8);
+            let bits = match bits_i {
+                1 | 2 | 4 | 8 | 16 | 32 | 64 => bits_i as usize,
+                _ => return Err(format!("Illegal number of bits in vec: {}\n", bits_i)),
+            };
+            if offset < 0 {
+                return Ok(Value::ZERO);
+            }
+            let res = crate::builtins::perl_vec_get(&s, offset as usize, bits);
+            return Ok(Value::from_i128(res as i128, &mut self.heap));
+        }
         let chars: Vec<char> = s.chars().collect();
         let total = chars.len() as i64;
         if offset > total || (offset < 0 && total + offset < 0) {
@@ -3961,7 +3983,7 @@ impl Vm {
         enum TargetKind {
             ScalarCell,
             LvalueElem { container: GcId, key: Value, is_hash: bool },
-            LvalueSubstr { target: GcId, offset: i64, len: Option<i64> },
+            LvalueSubstr { target: GcId, offset: i64, len: Option<i64>, is_vec: bool },
             Other,
         }
         let kind = match self.heap.get(tid) {
@@ -3971,10 +3993,11 @@ impl Vm {
                 key: *key,
                 is_hash: *is_hash,
             },
-            Some(HeapObj::LvalueSubstr { target, offset, len }) => TargetKind::LvalueSubstr {
+            Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) => TargetKind::LvalueSubstr {
                 target: *target,
                 offset: *offset,
                 len: *len,
+                is_vec: *is_vec,
             },
             _ => TargetKind::Other,
         };
@@ -4050,7 +4073,7 @@ impl Vm {
                     }
                 }
             }
-            TargetKind::LvalueSubstr { target, offset, len } => {
+            TargetKind::LvalueSubstr { target, offset, len, is_vec } => {
                 let base_val = match self.heap.get(target) {
                     Some(HeapObj::ScalarCell(_)) => self.read_cell_maybe_tied(target)?,
                     Some(HeapObj::LvalueElem { .. }) => {
@@ -4070,6 +4093,26 @@ impl Vm {
                     base_val.to_perl_string(&self.heap, &self.interner).into_owned()
                 };
                 self.heap.release(base_val);
+                if is_vec {
+                    let bits_i = len.unwrap_or(8);
+                    let bits = match bits_i {
+                        1 | 2 | 4 | 8 | 16 | 32 | 64 => bits_i as usize,
+                        _ => return Err(format!("Illegal number of bits in vec: {}\n", bits_i)),
+                    };
+                    if offset < 0 {
+                        return Err("Negative offset to vec in lvalue context\n".to_owned());
+                    }
+                    let val = new_val
+                        .as_exact_i128(&self.heap)
+                        .map(|v| v as u64)
+                        .unwrap_or_else(|| new_val.to_i64(&self.heap) as u64);
+                    crate::builtins::perl_vec_set(&mut s, offset as usize, bits, val);
+                    let nv = self.heap.alloc_str(s);
+                    let res = self.write_lvalue_target(Value::from_heap(target), nv);
+                    self.heap.release(nv);
+                    res?;
+                    return Ok(());
+                }
                 let repl = new_val.to_perl_string(&self.heap, &self.interner).into_owned();
                 let chars: Vec<char> = s.chars().collect();
                 let total = chars.len() as i64;
@@ -4186,9 +4229,9 @@ impl Vm {
                 self.heap.retain(dv);
                 Ok(dv)
             }
-            Some(HeapObj::LvalueSubstr { target, offset, len }) => {
-                let (t, o, l) = (*target, *offset, *len);
-                self.read_lvalue_substr(t, o, l)
+            Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) => {
+                let (t, o, l, iv) = (*target, *offset, *len, *is_vec);
+                self.read_lvalue_substr(t, o, l, iv)
             }
             _ => {
                 self.heap.retain_id(id);
@@ -4220,9 +4263,9 @@ impl Vm {
                 self.heap.release(v);
                 Ok(dv)
             }
-            Some(HeapObj::LvalueSubstr { target, offset, len }) => {
-                let (t, o, l) = (*target, *offset, *len);
-                let sv = self.read_lvalue_substr(t, o, l)?;
+            Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) => {
+                let (t, o, l, iv) = (*target, *offset, *len, *is_vec);
+                let sv = self.read_lvalue_substr(t, o, l, iv)?;
                 self.heap.release(v);
                 Ok(sv)
             }
@@ -4247,9 +4290,9 @@ impl Vm {
         let mut temp_owned = Vec::new();
         for &v in args {
             if let Some(id) = v.as_heap() {
-                if let Some(HeapObj::LvalueSubstr { target, offset, len }) = self.heap.get(id) {
-                    let (t, o, l) = (*target, *offset, *len);
-                    let sv = self.read_lvalue_substr(t, o, l)?;
+                if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(id) {
+                    let (t, o, l, iv) = (*target, *offset, *len, *is_vec);
+                    let sv = self.read_lvalue_substr(t, o, l, iv)?;
                     resolved.push(sv);
                     temp_owned.push(sv);
                     continue;
@@ -5574,9 +5617,11 @@ impl Vm {
             return self.call_value(al, args, ctx);
         }
         Err(format!(
-            "Undefined subroutine &{}::{} called",
+            "Undefined subroutine &{}::{} called at {} line {}.\n",
             self.interner.resolve(pkg),
-            self.interner.resolve(name)
+            self.interner.resolve(name),
+            self.current_file(),
+            self.current_line()
         ))
     }
 
@@ -5832,6 +5877,13 @@ impl Vm {
                                 let _ = self.emit_runtime_warning(msg);
                             }
                         }
+                        if self.in_global_destruct && self.heap.rc_of(pending.id) > 1 {
+                            let msg = format!(
+                                "DESTROY created new reference to dead object '{}' during global destruction.\n",
+                                self.interner.resolve(pkg)
+                            );
+                            let _ = self.write_stderr(msg.as_bytes());
+                        }
                     }
                 }
                 self.heap.finish_destroy(pending);
@@ -5875,7 +5927,7 @@ impl Vm {
         let warnings_mask = if sub.uses_warnings {
             sub.warnings_mask
         } else {
-            warn_flags::NONE
+            sub.warnings_mask & warn_flags::SPECIAL_BITS
         };
         let prev_lw = self.list_written;
         self.list_written = false;
@@ -5940,7 +5992,7 @@ impl Vm {
         let warnings_mask = if sub.uses_warnings {
             sub.warnings_mask
         } else {
-            warn_flags::NONE
+            sub.warnings_mask & warn_flags::SPECIAL_BITS
         };
         let prev_lw = self.list_written;
         self.list_written = false;
@@ -6415,6 +6467,9 @@ impl Vm {
             }
             let pkg = self.interner.resolve(caller.package).to_owned();
             let callee_sub = &self.subs[callee.func_id as usize];
+            let forwarded_args = caller_ip >= 2
+                && matches!(caller_sub.ops.get(caller_ip - 2), Some(Op::LoadArgsArray { .. }))
+                && matches!(caller_sub.ops.get(caller_ip - 1), Some(Op::ArrayToList { .. }));
             let (sub_name, has_args, eval_text, is_req) = if callee_sub.is_eval {
                 (
                     "(eval)".to_owned(),
@@ -6425,18 +6480,26 @@ impl Vm {
             } else if callee_sub.name == SymId::EMPTY {
                 (
                     format!("{}::__ANON__", self.interner.resolve(callee_sub.default_package)),
-                    true,
+                    !forwarded_args,
                     None,
                     None,
                 )
             } else {
+                let sname = self.interner.resolve(callee_sub.name);
+                let is_phase = matches!(sname, "BEGIN" | "END" | "INIT" | "CHECK" | "UNITCHECK" | "main" | "__ANON__");
+                let is_deleted = !is_phase
+                    && self.find_sub_in_pkg(callee_sub.default_package, callee_sub.name).is_none();
                 (
-                    format!(
-                        "{}::{}",
-                        self.interner.resolve(callee_sub.default_package),
-                        self.interner.resolve(callee_sub.name)
-                    ),
-                    true,
+                    if is_deleted {
+                        format!("{}::__ANON__", self.interner.resolve(callee_sub.default_package))
+                    } else {
+                        format!(
+                            "{}::{}",
+                            self.interner.resolve(callee_sub.default_package),
+                            sname
+                        )
+                    },
+                    !forwarded_args,
                     None,
                     None,
                 )
@@ -6529,6 +6592,7 @@ impl Vm {
             | Op::MakeRef { dst, .. }
             | Op::MakeElemRef { dst, .. }
             | Op::MakeLvalueSubstr { dst, .. }
+            | Op::MakeLvalueVec { dst, .. }
             | Op::MakeConstRef { dst, .. }
             | Op::IndexGet { dst, .. }
             | Op::IndexExists { dst, .. }
@@ -7575,6 +7639,17 @@ impl Vm {
     }
 
     fn run_loop(&mut self, stop_depth: usize) -> VmResult<Value> {
+        if self.host_reentrancy_depth >= MAX_HOST_REENTRANCY_DEPTH {
+            return Err("Deep recursion: call stack limit exceeded\n".to_string());
+        }
+        self.host_reentrancy_depth += 1;
+        let res = self.run_loop_inner(stop_depth);
+        self.host_reentrancy_depth -= 1;
+        res
+    }
+
+    #[inline(always)]
+    fn run_loop_inner(&mut self, stop_depth: usize) -> VmResult<Value> {
         let mut last_ret = Value::UNDEF;
 
         loop {
@@ -11673,7 +11748,7 @@ impl Vm {
                                             let new_warn = if new_sub.uses_warnings {
                                                 new_sub.warnings_mask
                                             } else {
-                                                warn_flags::NONE
+                                                new_sub.warnings_mask & warn_flags::SPECIAL_BITS
                                             };
                                             let prev_lw = list_written_out;
                                             list_written_out = false;
@@ -11763,7 +11838,7 @@ impl Vm {
                                             let new_warn = if new_sub.uses_warnings {
                                                 new_sub.warnings_mask
                                             } else {
-                                                warn_flags::NONE
+                                                new_sub.warnings_mask & warn_flags::SPECIAL_BITS
                                             };
                                             let prev_lw = list_written_out;
                                             list_written_out = false;
@@ -12194,9 +12269,9 @@ impl Vm {
                                 let v = self.deref_lvalue_elem(cv);
                                 if v.is_heap() { self.heap.retain(v); }
                                 v
-                            } else if let Some(HeapObj::LvalueSubstr { target, offset, len }) = self.heap.get(cid) {
-                                let (t, o, l) = (*target, *offset, *len);
-                                self.read_lvalue_substr(t, o, l)?
+                            } else if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(cid) {
+                                let (t, o, l, iv) = (*target, *offset, *len, *is_vec);
+                                self.read_lvalue_substr(t, o, l, iv)?
                             } else if !self.tied_scalars.is_empty() {
                                 self.read_cell_maybe_tied(cid)?
                             } else {
@@ -12435,6 +12510,9 @@ impl Vm {
                                     ..Default::default()
                                 }));
                                 let old_gid = self.stashes.insert((pkg, name), fresh_gid);
+                                if pkg == SymId::MAIN && name == SymId::UNDERSCORE {
+                                    self.underscore_cell = self.ensure_global_scalar_cell(SymId::MAIN, SymId::UNDERSCORE);
+                                }
                                 self.local_undo.push(LocalUndo::GlobalGlob {
                                     pkg,
                                     name,
@@ -13577,8 +13655,22 @@ impl Vm {
                                 }
                             }
                         }
-                        let fa = if !self.overloads.is_empty() && self.is_overloaded(va) { self.overload_to_f64(va)? } else { va.to_f64(&self.heap) };
-                        let fb = if !self.overloads.is_empty() && self.is_overloaded(vb) { self.overload_to_f64(vb)? } else { vb.to_f64(&self.heap) };
+                        let fa = if !self.overloads.is_empty() && self.is_overloaded(va) {
+                            self.overload_to_f64(va)?
+                        } else {
+                            if warn_lhs && !va.is_undef() && !va.looks_like_number(&self.heap) && va.as_ref_target(&self.heap).is_none() {
+                                self.emit_non_numeric_warning(fidx, va, "addition (+)")?;
+                            }
+                            va.to_f64(&self.heap)
+                        };
+                        let fb = if !self.overloads.is_empty() && self.is_overloaded(vb) {
+                            self.overload_to_f64(vb)?
+                        } else {
+                            if !vb.is_undef() && !vb.looks_like_number(&self.heap) && vb.as_ref_target(&self.heap).is_none() {
+                                self.emit_non_numeric_warning(fidx, vb, "addition (+)")?;
+                            }
+                            vb.to_f64(&self.heap)
+                        };
                         let r = self.num_to_value(fa + fb);
                         self.set_reg_owned(base, dst, r);
                     }
@@ -13605,6 +13697,8 @@ impl Vm {
                         }
                         if va.is_undef() {
                             self.emit_uninit_add_warning(fidx)?;
+                        } else if !va.looks_like_number(&self.heap) && va.as_ref_target(&self.heap).is_none() {
+                            self.emit_non_numeric_warning(fidx, va, "addition (+)")?;
                         }
                         if let Some(ia) = va.as_exact_i128(&self.heap) {
                             if let Some(s) = ia.checked_add(imm as i128) {
@@ -14478,6 +14572,31 @@ impl Vm {
                             target: tid,
                             offset: off_v,
                             len: len_v,
+                            is_vec: false,
+                        });
+                        self.set_reg_owned(base, dst, Value::from_heap(id));
+                    }
+                    Op::MakeLvalueVec { dst, target, off, bits } => {
+                        let tv = self.regs[base + target as usize];
+                        let off_v = self.regs[base + off as usize].to_i64(&self.heap);
+                        let bits_v = self.regs[base + bits as usize].to_i64(&self.heap);
+                        let tid = if let Some(raw_id) = tv.as_heap() {
+                            let id = match self.heap.get(raw_id) {
+                                Some(HeapObj::Ref(inner)) => *inner,
+                                Some(HeapObj::WeakRef(inner, gen)) if self.heap.is_alive_gen(*inner, *gen) => *inner,
+                                _ => raw_id,
+                            };
+                            self.heap.retain_id(id);
+                            id
+                        } else {
+                            self.heap.alloc(HeapObj::ScalarCell(tv))
+                        };
+                        self.has_lvalue_substr = true;
+                        let id = self.heap.alloc(HeapObj::LvalueSubstr {
+                            target: tid,
+                            offset: off_v,
+                            len: Some(bits_v),
+                            is_vec: true,
                         });
                         self.set_reg_owned(base, dst, Value::from_heap(id));
                     }
@@ -15518,7 +15637,9 @@ impl Vm {
                         {
                             self.heap.set_blessed(id, Some(regexp_sym));
                         }
-                        self.set_reg_owned(base, dst, Value::from_heap(id));
+                        let rv = self.heap.alloc_ref(id);
+                        self.heap.release_id(id);
+                        self.set_reg_owned(base, dst, rv);
                     }
                     Op::MakeQrDyn { dst, pat_reg, flags_str } => {
                         let rx = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
@@ -15529,7 +15650,9 @@ impl Vm {
                         {
                             self.heap.set_blessed(id, Some(regexp_sym));
                         }
-                        self.set_reg_owned(base, dst, Value::from_heap(id));
+                        let rv = self.heap.alloc_ref(id);
+                        self.heap.release_id(id);
+                        self.set_reg_owned(base, dst, rv);
                     }
                     Op::SubstRegex { dst, target_out, target, rx_idx, repl_reg, negated, non_destructive } => {
                         self.exec_subst_regex_op(fidx, fid, ip, base, dst, target_out, target, rx_idx, repl_reg, negated, non_destructive)?;
@@ -15948,6 +16071,80 @@ impl Vm {
             self.current_line()
         );
         self.emit_runtime_warning(msg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_non_numeric_warning(&mut self, fidx: usize, val: Value, op_desc: &str) -> VmResult<()> {
+        let warn_on = (self.frames[fidx].warnings_mask & warn_flags::NUMERIC) != 0
+            || self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
+        if !warn_on {
+            return Ok(());
+        }
+        let s = val.to_perl_string(&self.heap, &self.interner).into_owned();
+        let msg = format!(
+            "Argument \"{}\" isn't numeric in {} at {} line {}.\n",
+            s,
+            op_desc,
+            self.current_file(),
+            self.current_line()
+        );
+        self.emit_runtime_warning(msg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invoke_die_hook_for_err(&mut self, msg: &str) {
+        let die_cb = if let Some(HeapObj::Hash(m)) = self.heap.get(self.sig_hash_id) {
+            m.get_str("__DIE__").unwrap_or(Value::UNDEF)
+        } else {
+            Value::UNDEF
+        };
+        if die_cb
+            .as_heap()
+            .and_then(|id| self.heap.get(id))
+            .map(|o| matches!(o, HeapObj::Closure { .. }))
+            .unwrap_or(false)
+        {
+            let arg_val = self.heap.alloc_str(msg.to_owned());
+            self.heap.retain(die_cb);
+            self.in_die_handler = true;
+            let cr = self.call_value(die_cb, vec![arg_val], Context::Void);
+            self.in_die_handler = false;
+            self.heap.release(die_cb);
+            if let Ok(rv) = cr {
+                self.heap.release(rv);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn format_missing_method_err(&self, lookup_pkg: SymId, eff_method: SymId) -> String {
+        let pkg_s = self.interner.resolve(lookup_pkg);
+        let meth_s = self.interner.resolve(eff_method);
+        let exists = lookup_pkg == SymId::MAIN
+            || lookup_pkg == SymId::UNIVERSAL
+            || self.stashes.keys().any(|&(p, _)| p == lookup_pkg)
+            || self.heap.has_blessed_pkg(lookup_pkg);
+        if exists {
+            format!(
+                "Can't locate object method \"{}\" via package \"{}\" at {} line {}.\n",
+                meth_s,
+                pkg_s,
+                self.current_file(),
+                self.current_line()
+            )
+        } else {
+            format!(
+                "Can't locate object method \"{}\" via package \"{}\" (perhaps you forgot to load \"{}\"?) at {} line {}.\n",
+                meth_s,
+                pkg_s,
+                pkg_s,
+                self.current_file(),
+                self.current_line()
+            )
+        }
     }
 
     #[cold]
@@ -17548,9 +17745,9 @@ impl Vm {
             } else {
                 match self.heap.get(tid) {
                     Some(HeapObj::ScalarCell(inner)) if sigil == GlobalSigil::Scalar => *inner,
-                    Some(HeapObj::LvalueSubstr { target, offset, len }) if sigil == GlobalSigil::Scalar => {
-                        let (t, o, l) = (*target, *offset, *len);
-                        let sv = self.read_lvalue_substr(t, o, l)?;
+                    Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) if sigil == GlobalSigil::Scalar => {
+                        let (t, o, l, iv) = (*target, *offset, *len, *is_vec);
+                        let sv = self.read_lvalue_substr(t, o, l, iv)?;
                         self.set_reg_owned(base, dst, sv);
                         return Ok(());
                     }
@@ -17584,6 +17781,22 @@ impl Vm {
             if v.as_heap().and_then(|id| self.heap.get(id)).map(|o| matches!(o, HeapObj::Glob(_))).unwrap_or(false) {
                 self.set_reg(base, dst, v);
             } else {
+                if (self.frames[fidx].warnings_mask & warn_flags::STRICT_REFS) != 0 {
+                    if v.is_undef() {
+                        return Err(format!(
+                            "Can't use an undefined value as a symbol reference at {} line {}.\n",
+                            self.current_file(),
+                            self.current_line()
+                        ));
+                    }
+                    let ns = v.to_perl_string(&self.heap, &self.interner).into_owned();
+                    return Err(format!(
+                        "Can't use string (\"{}\") as a symbol ref while \"strict refs\" in use at {} line {}.\n",
+                        ns,
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
                 let ns = v.to_perl_string(&self.heap, &self.interner).into_owned();
                 let cur_pkg = self.frames[fidx].package;
                 let (gpkg, gsym) = if ns == "::" {
@@ -17644,6 +17857,13 @@ impl Vm {
                 let out = self.heap.cell_get(cid);
                 self.set_reg(base, dst, out);
             } else {
+                if (self.frames[fidx].warnings_mask & warn_flags::STRICT_REFS) != 0 {
+                    return Err(format!(
+                        "Can't use an undefined value as a SCALAR reference at {} line {}.\n",
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
                 self.set_reg_owned(base, dst, Value::UNDEF);
             }
         } else if !v.is_undef() {
@@ -17866,6 +18086,7 @@ impl Vm {
                 };
                 self.heap.retain(die_cb);
                 self.in_die_handler = true;
+                self.die_hook_fired = true;
                 let cr = self.call_value(die_cb, vec![arg_val], Context::Void);
                 self.in_die_handler = false;
                 self.heap.release(die_cb);
@@ -18508,7 +18729,12 @@ impl Vm {
                 let _ = crate::stdlib::require_module(self, "IO::File");
                 Ok(self.interner.intern("IO::File"))
             }
-            _ => Err(format!("Can't call method \"{}\" on unblessed reference", method_name_str)),
+            _ => Err(format!(
+                "Can't call method \"{}\" on unblessed reference at {} line {}.\n",
+                method_name_str,
+                self.current_file(),
+                self.current_line()
+            )),
         }
     }
 
@@ -18789,11 +19015,7 @@ impl Vm {
                     self.current_line()
                 ));
             }
-            return Err(format!(
-                "Can't locate object method \"{}\" via package \"{}\"",
-                self.interner.resolve(method),
-                self.interner.resolve(pkg)
-            ));
+            return Err(self.format_missing_method_err(lookup_pkg, eff_method));
         };
         if is_autoload {
             let full = format!("{}::{}", self.interner.resolve(pkg), self.interner.resolve(method));
@@ -18901,7 +19123,12 @@ impl Vm {
                 None if matches!(self.heap.get(tid), Some(HeapObj::Regex(_))) => {
                     self.interner.intern("Regexp")
                 }
-                None => return Err(format!("Can't call method \"{}\" on unblessed reference", mname)),
+                None => return Err(format!(
+                    "Can't call method \"{}\" on unblessed reference at {} line {}.\n",
+                    mname,
+                    self.current_file(),
+                    self.current_line()
+                )),
             }
         } else {
             let s = inv.to_perl_string(&self.heap, &self.interner).into_owned();
@@ -18923,11 +19150,7 @@ impl Vm {
                     self.current_line()
                 ));
             }
-            return Err(format!(
-                "Can't locate object method \"{}\" via package \"{}\"",
-                mname,
-                self.interner.resolve(pkg)
-            ));
+            return Err(self.format_missing_method_err(pkg, method));
         };
         if is_autoload {
             let full = format!("{}::{}", self.interner.resolve(pkg), mname);
@@ -19437,17 +19660,18 @@ impl Vm {
         } else {
             None
         };
-        if fh_reg == u16::MAX {
+        if fh_reg == u16::MAX || fh_reg == u16::MAX - 1 {
+            let double_diamond = fh_reg == u16::MAX - 1;
             if ctx == Context::List {
                 let mut lines = Vec::new();
-                while let Some(l) = self.read_argv_record(irs.as_deref()) {
+                while let Some(l) = self.read_argv_record_mode(irs.as_deref(), double_diamond) {
                     lines.push(self.heap.alloc_str(l));
                 }
                 let n = lines.len() as i64;
                 self.list_buf = lines;
                 self.set_reg_owned(base, dst, Value::from_i48_unchecked(n));
             } else {
-                if irs.as_deref() == Some("\n") && fixed_bytes.is_none() {
+                if !double_diamond && irs.as_deref() == Some("\n") && fixed_bytes.is_none() {
                     let existing_id = self.regs[base + dst as usize]
                         .as_heap()
                         .filter(|&id| self.heap.rc_of(id) == 1 && matches!(self.heap.get(id), Some(HeapObj::Str(_))));
@@ -19476,7 +19700,7 @@ impl Vm {
                     self.set_reg_owned(base, dst, v);
                     return Ok(());
                 }
-                let v = match self.read_argv_record(irs.as_deref()) {
+                let v = match self.read_argv_record_mode(irs.as_deref(), double_diamond) {
                     Some(l) => self.heap.alloc_str(l),
                     None => Value::UNDEF,
                 };
@@ -19796,7 +20020,74 @@ impl Vm {
             None
         };
         let tgt = ov_opt.unwrap_or(v);
-        if let Some(tid) = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap()) {
+        let resolved_tid = if let Some(tid) = tgt.as_ref_target(&self.heap) {
+            Some(tid)
+        } else if let Some(id) = tgt.as_heap() {
+            match self.heap.get(id) {
+                Some(HeapObj::Array(_) | HeapObj::Hash(_) | HeapObj::Glob(_)) => Some(id),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let effective_tid = if let Some(tid) = resolved_tid {
+            Some(tid)
+        } else if matches!(sigil, GlobalSigil::Array | GlobalSigil::Hash) {
+            let strict_refs = self
+                .frames
+                .last()
+                .is_some_and(|f| (f.warnings_mask & warn_flags::STRICT_REFS) != 0);
+            if tgt.is_undef() {
+                if strict_refs {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    let kind = if sigil == GlobalSigil::Array { "an ARRAY" } else { "a HASH" };
+                    return Err(format!(
+                        "Can't use an undefined value as {} reference at {} line {}.\n",
+                        kind,
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
+                None
+            } else {
+                let ns = tgt.to_perl_string(&self.heap, &self.interner).into_owned();
+                if strict_refs {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    let kind = if sigil == GlobalSigil::Array { "an ARRAY" } else { "a HASH" };
+                    return Err(format!(
+                        "Can't use string (\"{}\") as {} ref while \"strict refs\" in use at {} line {}.\n",
+                        ns,
+                        kind,
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
+                let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns };
+                let cur_pkg = self.current_package();
+                let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
+                    let p = &normalized[..pos];
+                    let s = &normalized[pos + 2..];
+                    (
+                        if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) },
+                        self.interner.intern(s),
+                    )
+                } else {
+                    (cur_pkg, self.interner.intern(&normalized))
+                };
+                Some(if sigil == GlobalSigil::Array {
+                    self.get_global_array(gpkg, gsym)
+                } else {
+                    self.get_global_hash(gpkg, gsym)
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(tid) = effective_tid {
             match sigil {
                 GlobalSigil::Array => {
                     if let Some(tie_obj) = self.tied_arrays.get_live(tid, &self.heap) {
@@ -20148,8 +20439,12 @@ impl Vm {
                 }
                 if matches!(self.heap.get(id), Some(HeapObj::Regex(_))) {
                     self.heap.retain(vv);
-                    if let Some(old) = self.regex_scalars.insert(id, vv) {
-                        self.heap.release(old);
+                    if self.heap.blessed(id).is_none() {
+                        let re_sym = self.interner.intern("Regexp");
+                        self.heap.set_blessed(id, Some(re_sym));
+                    }
+                    if let Some(slot) = self.heap.get_mut(id) {
+                        *slot = HeapObj::ScalarCell(vv);
                     }
                     return Ok(());
                 }
@@ -21850,6 +22145,10 @@ impl Vm {
                         if e.starts_with("\x00EXIT:") || e.starts_with("\x00LOOPCTL:") {
                             return Err(e);
                         }
+                        let already_fired = std::mem::replace(&mut self.die_hook_fired, false);
+                        if !already_fired && self.has_sig_handlers && !self.in_die_handler {
+                            self.invoke_die_hook_for_err(&e);
+                        }
                         if let Some(obj) = self.pending_die_obj.take() {
                             self.set_global_scalar(SymId::MAIN, SymId::EVAL_ERR, obj);
                             self.heap.release(obj);
@@ -22216,16 +22515,102 @@ impl Vm {
             self.sync_argv_io_cache(None);
             just_closed_eof = true;
         }
-        if let Some(s) = self.read_argv_record_inner(Some("\n"), just_closed_eof, carry_lineno) {
+        if let Some(s) = self.read_argv_record_inner(Some("\n"), just_closed_eof, carry_lineno, false) {
             *dst = s;
             return true;
         }
         false
     }
 
-    /// Read next record from `<>` (reads files shifted from `@ARGV`, or `STDIN` if `@ARGV` is empty).
-    fn read_argv_record(&mut self, irs: Option<&str>) -> Option<String> {
-        self.read_argv_record_inner(irs, false, 0)
+    /// Read next record from `<>` or `<<>>` (reads files shifted from `@ARGV`, or `STDIN` if `@ARGV` is empty).
+    fn read_argv_record_mode(&mut self, irs: Option<&str>, double_diamond: bool) -> Option<String> {
+        self.read_argv_record_inner(irs, false, 0, double_diamond)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_argv_eof(&mut self) -> bool {
+        let mut just_closed_eof = false;
+        let mut carry_lineno = 0u64;
+        loop {
+            if let Some(io_id) = self.get_std_io(SymId::ARGV).filter(|&id| {
+                !matches!(self.heap.get(id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed))
+            }) {
+                let (at_eof, ln) = match self.heap.get_mut(io_id) {
+                    Some(HeapObj::Io(io)) => (io.is_at_eof(), io.lineno),
+                    _ => (true, 0),
+                };
+                if !at_eof {
+                    return false;
+                }
+                carry_lineno = ln;
+                let argvout_sym = self.interner.intern("ARGVOUT");
+                if let Some(out_id) = self.get_std_io(argvout_sym) {
+                    self.commit_pending_inplace_for(out_id);
+                    if self.selected_fh == Some(out_id) {
+                        self.selected_fh = None;
+                    }
+                    self.clear_glob_io(SymId::MAIN, argvout_sym);
+                }
+                self.clear_glob_io(SymId::MAIN, SymId::ARGV);
+                self.sync_argv_io_cache(None);
+                just_closed_eof = true;
+            }
+            let next_val = self.get_global_array_opt(SymId::MAIN, SymId::ARGV).and_then(|aid| {
+                if let Some(HeapObj::Array(a)) = self.heap.get_mut(aid) {
+                    if !a.is_empty() {
+                        Some(a.remove(0))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            let Some(pv_raw) = next_val else {
+                if just_closed_eof {
+                    return true;
+                }
+                if let Some(stdin_id) = self.get_std_io(SymId::STDIN) {
+                    let dash = self.heap.alloc_str("-".to_owned());
+                    self.set_global_scalar(SymId::MAIN, SymId::ARGV, dash);
+                    self.heap.release(dash);
+                    self.set_glob_io(SymId::MAIN, SymId::ARGV, stdin_id);
+                    self.sync_argv_io_cache(Some(stdin_id));
+                    continue;
+                }
+                return true;
+            };
+            let path = pv_raw.to_perl_string(&self.heap, &self.interner).into_owned();
+            self.heap.release(pv_raw);
+            let pv = self.heap.alloc_str(path.clone());
+            self.set_global_scalar(SymId::MAIN, SymId::ARGV, pv);
+            self.heap.release(pv);
+            if path == "-" {
+                if let Some(stdin_id) = self.get_std_io(SymId::STDIN) {
+                    if carry_lineno > 0 {
+                        if let Some(HeapObj::Io(io)) = self.heap.get_mut(stdin_id) {
+                            io.lineno = carry_lineno;
+                        }
+                    }
+                    self.set_glob_io(SymId::MAIN, SymId::ARGV, stdin_id);
+                    self.sync_argv_io_cache(Some(stdin_id));
+                    continue;
+                }
+            }
+            if !path.is_empty() {
+                if let Ok(f) = std::fs::File::open(&path) {
+                    let mut io = IoObj::from_file(f, path, "<".to_owned());
+                    io.lineno = carry_lineno;
+                    let io_id = self.heap.alloc(HeapObj::Io(Box::new(io)));
+                    self.set_glob_io(SymId::MAIN, SymId::ARGV, io_id);
+                    self.sync_argv_io_cache(Some(io_id));
+                    self.heap.release_id(io_id);
+                    continue;
+                }
+            }
+            just_closed_eof = true;
+        }
     }
 
     #[cold]
@@ -22334,7 +22719,7 @@ impl Vm {
         false
     }
 
-    fn read_argv_record_inner(&mut self, irs: Option<&str>, mut just_closed_eof: bool, mut carry_lineno: u64) -> Option<String> {
+    fn read_argv_record_inner(&mut self, irs: Option<&str>, mut just_closed_eof: bool, mut carry_lineno: u64, double_diamond: bool) -> Option<String> {
         loop {
             if let Some(io_id) = self.get_std_io(SymId::ARGV).filter(|&id| {
                 !matches!(self.heap.get(id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed))
@@ -22400,7 +22785,7 @@ impl Vm {
             self.set_global_scalar(SymId::MAIN, SymId::ARGV, pv);
             self.heap.release(pv);
 
-            if path == "-" {
+            if !double_diamond && path == "-" {
                 if let Some(stdin_id) = self.get_std_io(SymId::STDIN) {
                     if carry_lineno > 0 {
                         if let Some(HeapObj::Io(io)) = self.heap.get_mut(stdin_id) {
@@ -22444,8 +22829,20 @@ impl Vm {
                     self.heap.release_id(io_id);
                 }
                 Err(e) => {
-                    let msg = format!("Can't open {}: {}\n", path, e);
-                    let _ = self.write_stderr(msg.as_bytes());
+                    let chunk = if carry_lineno > 0 {
+                        format!(", <> line {}", carry_lineno)
+                    } else {
+                        String::new()
+                    };
+                    let msg = format!(
+                        "Can't open {}: {} at {} line {}{}.\n",
+                        path,
+                        e,
+                        self.current_file(),
+                        self.current_line(),
+                        chunk
+                    );
+                    let _ = self.emit_runtime_warning(msg);
                     just_closed_eof = true;
                 }
             }
@@ -22560,6 +22957,9 @@ impl Vm {
                         }
                         guard += 1;
                     }
+                } else if !sa.is_empty() && !a.looks_like_number(&self.heap) && !a.is_undef() {
+                    let sv = self.heap.alloc_str(sa);
+                    self.list_buf.push(sv);
                 } else {
                     let ia = a.to_i64(&self.heap);
                     let ib = b.to_i64(&self.heap);

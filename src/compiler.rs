@@ -299,6 +299,7 @@ pub struct CompiledProgram {
     pub init_ids: Vec<u32>,
     pub end_ids: Vec<u32>,
     pub data_section: Option<String>,
+    pub data_pkg: SymId,
     pub compile_warnings: Vec<String>,
     pub utf8_const_strs: Vec<(u32, u16)>,
     pub mentioned_globals: Vec<(SymId, SymId)>,
@@ -483,7 +484,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                StmtKind::SubDef { name, proto: Some(p), .. } => {
+                StmtKind::SubDef { name, proto: Some(p), .. } if p != "\x01lvalue" => {
                     let clean_p = p.strip_prefix("\x01lvalue:").unwrap_or(p.as_str());
                     if !is_signature_not_proto(clean_p) {
                         let (spkg, short) = if name.contains("::") {
@@ -644,6 +645,7 @@ impl<'a> Compiler<'a> {
             0,
         );
         let mut main_fc = self.stack.pop().unwrap();
+        let data_pkg = main_fc.package;
         main_fc.patch_gotos();
         shrink_compiled_sub(&mut main_fc.sub);
         self.subs[main_id as usize] = main_fc.sub;
@@ -662,6 +664,7 @@ impl<'a> Compiler<'a> {
             init_ids: self.init_ids,
             end_ids: self.end_ids,
             data_section: prog.data_section.clone(),
+            data_pkg,
             compile_warnings: self.compile_warnings,
             utf8_const_strs: self.utf8_const_strs,
             mentioned_globals: self.global_mention_order,
@@ -713,6 +716,7 @@ impl<'a> Compiler<'a> {
         self.stack[0].mro_c3 = self.initial_mro_c3;
         self.stack[0].uses_warnings = self.initial_uses_warnings;
         self.stack[0].warnings_mask = self.initial_warnings_mask;
+        self.stack[0].sub.warnings_mask = self.initial_warnings_mask;
         self.stack[0].sub.is_eval = true;
         self.stack[0].eval_env = eval_env.to_vec();
         self.stack[0].captured_names = collect_captured_in_stmts(&prog.stmts);
@@ -770,6 +774,7 @@ impl<'a> Compiler<'a> {
             init_ids: self.init_ids,
             end_ids: self.end_ids,
             data_section: prog.data_section.clone(),
+            data_pkg: pkg,
             compile_warnings: self.compile_warnings,
             utf8_const_strs: self.utf8_const_strs,
             mentioned_globals: self.global_mention_order,
@@ -1870,17 +1875,20 @@ impl<'a> Compiler<'a> {
                     (self.cur().package, self.interner.intern(name))
                 };
                 if let Some(ref p) = proto {
-                    let (is_lv, clean_p) = match p.strip_prefix("\x01lvalue:") {
-                        Some(rest) => (true, rest),
-                        None => (false, p.as_str()),
+                    let (is_lv, clean_p_opt) = if p == "\x01lvalue" {
+                        (true, None)
+                    } else if let Some(rest) = p.strip_prefix("\x01lvalue:") {
+                        (true, Some(rest))
+                    } else {
+                        (false, Some(p.as_str()))
                     };
                     if is_lv {
                         self.lvalue_subs.insert((pkg, short));
                     }
-                    if !clean_p.is_empty() && !is_signature_not_proto(clean_p) {
-                        self.sub_protos.insert((pkg, short), clean_p.to_owned());
-                    } else if p.is_empty() {
-                        self.sub_protos.insert((pkg, short), String::new());
+                    if let Some(clean_p) = clean_p_opt {
+                        if !is_signature_not_proto(clean_p) {
+                            self.sub_protos.insert((pkg, short), clean_p.to_owned());
+                        }
                     }
                 }
                 self.named_subs.push((pkg, short, u32::MAX, self.begin_ids.len(), line));
@@ -1896,9 +1904,10 @@ impl<'a> Compiler<'a> {
                     self.record_sub_mention(pkg, short, line);
                 }
                 let (is_lvalue_sub, clean_proto) = match proto.as_deref() {
+                    Some("\x01lvalue") => (true, None),
                     Some(p) if p.starts_with("\x01lvalue:") => {
                         let rest = &p["\x01lvalue:".len()..];
-                        (true, if rest.is_empty() { None } else { Some(rest.to_owned()) })
+                        (true, Some(rest.to_owned()))
                     }
                     _ => (false, proto.clone()),
                 };
@@ -2439,7 +2448,8 @@ impl<'a> Compiler<'a> {
                             | ExprKind::Index { .. }
                             | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
                             | ExprKind::Slice { is_kv: true, .. }
-                    ) || self.expr_is_lvalue_sub_call(e) =>
+                    ) || is_lvalue_substr_or_vec(e)
+                        || self.expr_is_lvalue_sub_call(e) =>
                 {
                     Some((i, e))
                 }
@@ -6485,6 +6495,13 @@ impl<'a> Compiler<'a> {
                         return Ok(());
                     }
                 }
+                if matches!(w.as_str(), "keys" | "values" | "each") {
+                    let fname = self.interner.resolve(self.file);
+                    return Err(format!(
+                        "Not enough arguments for {} at {} line {}, near \"{}\"\n",
+                        w, fname, line, w
+                    ));
+                }
                 // Zero-arg builtin check (e.g. `time`, `rand`, `wantarray`, `caller`, `shift`, `pop`, `eof`, `tell`)
                 if matches!(
                     w.as_str(),
@@ -7298,7 +7315,8 @@ impl<'a> Compiler<'a> {
                                 ..
                             } | ExprKind::Index { .. }
                                 | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
-                        ) || self.expr_is_lvalue_sub_call(v))
+                        ) || is_lvalue_substr_or_vec(v)
+                            || self.expr_is_lvalue_sub_call(v))
                     {
                         self.compile_lvalue_return(v, dst, line, false)?;
                     } else if matches!(
@@ -8565,6 +8583,29 @@ impl<'a> Compiler<'a> {
                         let lv_r = self.cur().alloc_reg();
                         self.cur().sub.emit(
                             Op::MakeLvalueSubstr { dst: lv_r, target: tr, off: off_r, len: len_r },
+                            line,
+                        );
+                        self.cur().sub.emit(Op::MakeRef { dst, src: lv_r }, line);
+                        self.cur().free_to(mark);
+                    }
+                    ExprKind::Call { callee, args, filehandle: None }
+                        if matches!(&callee.kind, ExprKind::Bareword(w) if w == "vec")
+                            && args.len() == 3 =>
+                    {
+                        let mark = self.cur().next_reg;
+                        let tr = self.cur().alloc_reg();
+                        if is_mutable_substr_target(&args[0]) {
+                            self.compile_lvalue_cell_to_reg(&args[0], tr, line)?;
+                        } else {
+                            self.compile_expr(&args[0], Context::Scalar, tr)?;
+                        }
+                        let off_r = self.cur().alloc_reg();
+                        self.compile_expr(&args[1], Context::Scalar, off_r)?;
+                        let bits_r = self.cur().alloc_reg();
+                        self.compile_expr(&args[2], Context::Scalar, bits_r)?;
+                        let lv_r = self.cur().alloc_reg();
+                        self.cur().sub.emit(
+                            Op::MakeLvalueVec { dst: lv_r, target: tr, off: off_r, bits: bits_r },
                             line,
                         );
                         self.cur().sub.emit(Op::MakeRef { dst, src: lv_r }, line);
@@ -12894,12 +12935,23 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Readline(fh) => {
                 if let Some(fh_expr) = fh {
-                    self.record_bareword_glob_mention(fh_expr, line);
-                    let fr = self.cur().alloc_reg();
-                    self.compile_expr(fh_expr, Context::Scalar, fr)?;
-                    self.cur().sub.emit(Op::Readline { dst, fh_reg: fr, ctx }, line);
-                    self.cur().sub.emit(Op::ClearReg { reg: fr }, line);
-                    self.cur().free_to(fr);
+                    if matches!(&fh_expr.kind, ExprKind::Str(s) if s == "\x00DOUBLE_DIAMOND") {
+                        self.cur().sub.emit(
+                            Op::Readline {
+                                dst,
+                                fh_reg: u16::MAX - 1,
+                                ctx,
+                            },
+                            line,
+                        );
+                    } else {
+                        self.record_bareword_glob_mention(fh_expr, line);
+                        let fr = self.cur().alloc_reg();
+                        self.compile_expr(fh_expr, Context::Scalar, fr)?;
+                        self.cur().sub.emit(Op::Readline { dst, fh_reg: fr, ctx }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: fr }, line);
+                        self.cur().free_to(fr);
+                    }
                 } else {
                     self.cur().sub.emit(
                         Op::Readline {
@@ -13408,6 +13460,9 @@ impl<'a> Compiler<'a> {
                         self.compile_expr(&args[0], Context::Scalar, t)?;
                         (t, true)
                     };
+                    if !self.global_mention_order.contains(&(pkg_sym, SymId::EMPTY)) {
+                        self.global_mention_order.push((pkg_sym, SymId::EMPTY));
+                    }
                     self.cur().sub.emit(Op::BlessConst { dst, obj: obj_r, pkg: pkg_sym }, line);
                     if obj_is_temp && obj_r != dst {
                         self.cur().sub.emit(Op::ClearReg { reg: obj_r }, line);
@@ -13736,6 +13791,36 @@ impl<'a> Compiler<'a> {
                     }
                 }
 
+                if bid == BuiltinId::Eof && args.is_empty() {
+                    let sr = self.cur().alloc_reg();
+                    let sidx = self.cur().sub.add_const_str("\x00ARGV".to_owned());
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::LoadStr { dst: sr, idx: sidx }, line);
+                    self.cur().sub.emit(Op::PushList { src: sr }, line);
+                    self.cur().free_to(sr);
+                    self.cur().sub.emit(
+                        Op::CallBuiltin {
+                            dst,
+                            id: BuiltinId::Eof as u16,
+                            fh_reg: u16::MAX,
+                            ctx,
+                        },
+                        line,
+                    );
+                    return Ok(());
+                }
+                if args.is_empty() && matches!(bid, BuiltinId::Keys | BuiltinId::Values | BuiltinId::Each) {
+                    let bname = match bid {
+                        BuiltinId::Keys => "keys",
+                        BuiltinId::Values => "values",
+                        _ => "each",
+                    };
+                    let fname = self.interner.resolve(self.file);
+                    return Err(format!(
+                        "Not enough arguments for {} at {} line {}, near \"{}\"\n",
+                        bname, fname, line, bname
+                    ));
+                }
                 if (first_is_container || is_scalar_op) && !args.is_empty() {
                     let first = &args[0];
                     if matches!(
@@ -17111,6 +17196,17 @@ fn flatten_comma_refs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+fn is_lvalue_substr_or_vec(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { callee, args, filehandle: None } => match &callee.kind {
+            ExprKind::Bareword(w) if w == "substr" => args.len() == 2 || args.len() == 3,
+            ExprKind::Bareword(w) if w == "vec" => args.len() == 3,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn is_mutable_substr_target(e: &Expr) -> bool {
     matches!(
         &e.kind,
@@ -18060,6 +18156,7 @@ fn ops_may_leave_heap_in_reg(ops: &[Op], reg: Reg) -> bool {
             | Op::MakeRef { dst, .. }
             | Op::MakeElemRef { dst, .. }
             | Op::MakeLvalueSubstr { dst, .. }
+            | Op::MakeLvalueVec { dst, .. }
             | Op::AddInt { dst, .. }
             | Op::SubInt { dst, .. }
             | Op::MulInt { dst, .. }
