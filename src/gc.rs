@@ -129,6 +129,7 @@ pub struct IoObj {
     pub autoflush: bool,
     pub binmode: bool,
     pub utf8_layer: bool,
+    pub crlf_layer: bool,
     pub name: String,
     pub mode: String,
     pub pushback: String,
@@ -162,6 +163,7 @@ impl IoObj {
             autoflush: false,
             binmode: false,
             utf8_layer: false,
+            crlf_layer: false,
             name: "STDIN".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -181,6 +183,7 @@ impl IoObj {
             autoflush: false,
             binmode: false,
             utf8_layer: false,
+            crlf_layer: false,
             name: "STDOUT".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -200,6 +203,7 @@ impl IoObj {
             autoflush: true,
             binmode: false,
             utf8_layer: false,
+            crlf_layer: false,
             name: "STDERR".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -213,6 +217,7 @@ impl IoObj {
 
     pub fn from_file(file: File, name: String, mode: String) -> Self {
         let utf8_layer = mode.contains(":utf8");
+        let crlf_layer = mode.contains(":crlf");
         let binmode = mode.contains(":raw") || mode.contains(":bytes");
         Self {
             inner: IoInner::File(file),
@@ -221,6 +226,7 @@ impl IoObj {
             autoflush: false,
             binmode,
             utf8_layer,
+            crlf_layer,
             name,
             mode,
             pushback: String::new(),
@@ -246,6 +252,7 @@ impl IoObj {
             autoflush: false,
             binmode: false,
             utf8_layer: false,
+            crlf_layer: false,
             name: "<scalar>".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -265,6 +272,7 @@ impl IoObj {
             autoflush: true,
             binmode: false,
             utf8_layer: false,
+            crlf_layer: false,
             name: "<scalar>".to_owned(),
             mode: ">".to_owned(),
             pushback: String::new(),
@@ -295,6 +303,7 @@ impl IoObj {
             autoflush: writable,
             binmode: false,
             utf8_layer: false,
+            crlf_layer: false,
             name: format!("fd({fd})"),
             mode: mode.to_owned(),
             pushback: String::new(),
@@ -324,6 +333,7 @@ impl IoObj {
             autoflush: false,
             binmode: true,
             utf8_layer: false,
+            crlf_layer: false,
             name: "<tcp_listener>".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -344,6 +354,7 @@ impl IoObj {
             autoflush: true,
             binmode: true,
             utf8_layer: false,
+            crlf_layer: false,
             name: "<tcp_stream>".to_owned(),
             mode: "+<".to_owned(),
             pushback: String::new(),
@@ -364,6 +375,7 @@ impl IoObj {
             autoflush: false,
             binmode: true,
             utf8_layer: false,
+            crlf_layer: false,
             name: "<unix_listener>".to_owned(),
             mode: "<".to_owned(),
             pushback: String::new(),
@@ -384,6 +396,7 @@ impl IoObj {
             autoflush: true,
             binmode: true,
             utf8_layer: false,
+            crlf_layer: false,
             name: "<unix_stream>".to_owned(),
             mode: "+<".to_owned(),
             pushback: String::new(),
@@ -399,6 +412,7 @@ impl IoObj {
         let trimmed = layer.trim();
         if trimmed.is_empty() {
             self.utf8_layer = false;
+            self.crlf_layer = false;
             self.binmode = true;
             return;
         }
@@ -413,9 +427,19 @@ impl IoObj {
             {
                 self.utf8_layer = true;
                 self.binmode = false;
+            } else if p.eq_ignore_ascii_case("crlf") {
+                self.crlf_layer = true;
+                self.binmode = false;
             } else if p.eq_ignore_ascii_case("raw") || p.eq_ignore_ascii_case("bytes") {
                 self.utf8_layer = false;
+                self.crlf_layer = false;
                 self.binmode = true;
+            } else if p.eq_ignore_ascii_case("pop") {
+                if self.utf8_layer {
+                    self.utf8_layer = false;
+                } else if self.crlf_layer {
+                    self.crlf_layer = false;
+                }
             }
         }
     }
@@ -510,6 +534,7 @@ impl IoObj {
                 crate::platform::os_dup(fd).map_err(std::io::Error::from_raw_os_error)?;
             let mut obj = Self::from_raw_fd(new_fd, readable, writable);
             obj.utf8_layer = self.utf8_layer;
+            obj.crlf_layer = self.crlf_layer;
             obj.binmode = self.binmode;
             obj.autoflush = self.autoflush;
             return Ok(obj);
@@ -926,7 +951,7 @@ impl IoObj {
 
     #[inline]
     fn decode_bytes_vec(&self, bytes: Vec<u8>) -> String {
-        if self.is_raw_layer() {
+        let s = if self.is_raw_layer() {
             if bytes.is_ascii() {
                 unsafe { String::from_utf8_unchecked(bytes) }
             } else {
@@ -934,12 +959,17 @@ impl IoObj {
             }
         } else {
             bytes_to_string_lossy(bytes)
+        };
+        if self.crlf_layer && s.contains("\r\n") {
+            s.replace("\r\n", "\n")
+        } else {
+            s
         }
     }
 
     #[inline]
     fn decode_bytes_slice(&self, slice: &[u8]) -> String {
-        if self.is_raw_layer() {
+        let s = if self.is_raw_layer() {
             if slice.is_ascii() {
                 unsafe { std::str::from_utf8_unchecked(slice) }.to_owned()
             } else {
@@ -947,6 +977,11 @@ impl IoObj {
             }
         } else {
             String::from_utf8_lossy(slice).into_owned()
+        };
+        if self.crlf_layer && s.contains("\r\n") {
+            s.replace("\r\n", "\n")
+        } else {
+            s
         }
     }
 
@@ -3767,13 +3802,13 @@ impl Heap {
 
     /// Append `tail` in-place to a `HeapObj::Str` slot while preserving its cached `ascii_state`
     /// (`1` stays `1` when appending ASCII onto an ASCII or empty string) and updating
-    /// `live_string_bytes`. Returns `Some(true)` if the resulting string is known ASCII.
+    /// `live_string_bytes`. Returns `Some((is_ascii, new_len))`.
     #[inline]
-    pub fn append_str_in_place(&mut self, id: GcId, tail: &str) -> Option<bool> {
+    pub fn append_str_in_place(&mut self, id: GcId, tail: &str) -> Option<(bool, usize)> {
         if self.utf8_cursor.0 == id.0 {
             self.utf8_cursor.0 = u32::MAX;
         }
-        let (oc, nc, is_ascii) = {
+        let (oc, nc, is_ascii, new_len) = {
             let slot = self.slots.get_mut(id.0 as usize)?.as_mut()?;
             let prev = slot.header.ascii_state;
             let HeapObj::Str(ref mut s) = slot.obj else {
@@ -3789,12 +3824,12 @@ impl Heap {
                 0
             };
             slot.header.ascii_state = next_state;
-            (oc, nc, next_state == 1)
+            (oc, nc, next_state == 1, s.len())
         };
         if nc != oc {
             self.update_str_bytes(oc, nc);
         }
-        Some(is_ascii)
+        Some((is_ascii, new_len))
     }
 
     /// Compute UTF-8 `(byte_start, byte_end)` for non-negative `start_c` and optional non-negative

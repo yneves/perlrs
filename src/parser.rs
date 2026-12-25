@@ -11,6 +11,7 @@ pub struct Parser {
     current_package: String,
     expr_depth: usize,
     feature_evalbytes: bool,
+    declared_packages: FxHashSet<String>,
     typed_my_classes: Vec<(String, String, u32)>,
 }
 
@@ -30,17 +31,19 @@ impl Parser {
     ) -> Result<Program, String> {
         let (tokens, data_section) = Lexer::new_with_utf8(source, utf8_mode).tokenize_all()?;
         let mut declared_subs = FxHashSet::default();
-        for s in [
-            "utf8::encode",
-            "utf8::decode",
-            "utf8::upgrade",
-            "utf8::downgrade",
-            "utf8::is_utf8",
-            "utf8::valid",
-            "utf8::native_to_unicode",
-            "utf8::unicode_to_native",
-        ] {
-            declared_subs.insert(s.to_owned());
+        if source.contains("utf8::") {
+            for s in [
+                "utf8::encode",
+                "utf8::decode",
+                "utf8::upgrade",
+                "utf8::downgrade",
+                "utf8::is_utf8",
+                "utf8::valid",
+                "utf8::native_to_unicode",
+                "utf8::unicode_to_native",
+            ] {
+                declared_subs.insert(s.to_owned());
+            }
         }
         for s in extra_subs {
             declared_subs.insert(s.clone());
@@ -54,6 +57,7 @@ impl Parser {
             current_package: "main".to_owned(),
             expr_depth: 0,
             feature_evalbytes: false,
+            declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
         };
         let stmts = parser.parse_stmts(false)?;
@@ -75,6 +79,7 @@ impl Parser {
             current_package: "main".to_owned(),
             expr_depth: 0,
             feature_evalbytes: false,
+            declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
         };
         let expr = parser.parse_expr(0)?;
@@ -607,7 +612,9 @@ impl Parser {
             let body = self.parse_block()?;
             if phase == "BEGIN" {
                 let mut eval_strs: Vec<String> = Vec::new();
-                fn collect_eval_use_strs(e: &Expr, out: &mut Vec<String>) {
+                #[cold]
+            #[inline(never)]
+            fn collect_eval_use_strs(e: &Expr, out: &mut Vec<String>) {
                     match &e.kind {
                         ExprKind::EvalStr(inner) => {
                             if let ExprKind::Str(s) = &inner.kind {
@@ -903,9 +910,9 @@ impl Parser {
             };
             return Ok(Stmt {
                 kind: StmtKind::Foreach {
-                    var,
+                    var: var.map(Box::new),
                     decl,
-                    list,
+                    list: Box::new(list),
                     body,
                     continue_block,
                     label: None,
@@ -920,19 +927,19 @@ impl Parser {
             let init = if self.at(&TokenKind::Semi) {
                 None
             } else {
-                Some(self.parse_expr(0)?)
+                Some(Box::new(self.parse_expr(0)?))
             };
             self.expect(&TokenKind::Semi, "';'")?;
             let cond = if self.at(&TokenKind::Semi) {
                 None
             } else {
-                Some(self.parse_expr(0)?)
+                Some(Box::new(self.parse_expr(0)?))
             };
             self.expect(&TokenKind::Semi, "';'")?;
             let step = if self.at(&TokenKind::RParen) {
                 None
             } else {
-                Some(self.parse_expr(0)?)
+                Some(Box::new(self.parse_expr(0)?))
             };
             self.expect(&TokenKind::RParen, "')'")?;
             let body = self.parse_block()?;
@@ -965,7 +972,7 @@ impl Parser {
                 kind: StmtKind::Foreach {
                     var: None,
                     decl: None,
-                    list,
+                    list: Box::new(list),
                     body,
                     continue_block,
                     label: None,
@@ -1181,6 +1188,7 @@ impl Parser {
             }
             _ => None,
         };
+        self.declared_packages.insert(name.trim_end_matches("::").to_owned());
         let block = if self.at(&TokenKind::LBrace) {
             let saved_pkg = std::mem::replace(&mut self.current_package, name.clone());
             let b = self.parse_block();
@@ -1201,6 +1209,8 @@ impl Parser {
         })
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_use(&mut self, negated: bool) -> Result<Stmt, String> {
         let line = self.line();
         self.bump(); // use/no
@@ -1361,6 +1371,19 @@ impl Parser {
                 if touched {
                     self.feature_evalbytes = !negated;
                 }
+            }
+        }
+        if let Some(ref ver) = version {
+            let vtrim = ver.trim_start_matches('v');
+            let parts: Vec<u32> = vtrim.split('.').filter_map(|p| p.parse().ok()).collect();
+            let enables_516 = if parts.len() >= 2 && parts[0] >= 5 {
+                let minor = if parts[1] >= 100 { parts[1] / 1000 } else { parts[1] };
+                parts[0] > 5 || minor >= 15
+            } else {
+                false
+            };
+            if enables_516 {
+                self.feature_evalbytes = !negated;
             }
         }
         if module == "mro" {
@@ -1850,13 +1873,9 @@ impl Parser {
             if matches!(op, BinOp::Match | BinOp::NotMatch) {
                 let negated = op == BinOp::NotMatch;
                 match self.peek().kind.clone() {
-                    TokenKind::Regex {
-                        pattern,
-                        interpolate,
-                        flags,
-                    } => {
+                    TokenKind::Regex(rt) => {
                         self.bump();
-                        let lit = make_regex_lit(pattern, interpolate, flags)?;
+                        let lit = make_regex_lit(rt.pattern, rt.interpolate, rt.flags)?;
                         lhs = Expr {
                             kind: ExprKind::Match {
                                 target: Some(Box::new(lhs)),
@@ -1867,20 +1886,14 @@ impl Parser {
                         };
                         continue;
                     }
-                    TokenKind::Subst {
-                        pattern,
-                        pattern_interp,
-                        replace,
-                        replace_interp,
-                        flags,
-                    } => {
+                    TokenKind::Subst(st) => {
                         self.bump();
                         let lit = make_subst_lit(
-                            pattern,
-                            pattern_interp,
-                            replace,
-                            replace_interp,
-                            flags,
+                            st.pattern,
+                            st.pattern_interp,
+                            st.replace,
+                            st.replace_interp,
+                            st.flags,
                         )?;
                         lhs = Expr {
                             kind: ExprKind::Subst {
@@ -1892,19 +1905,15 @@ impl Parser {
                         };
                         continue;
                     }
-                    TokenKind::Translit {
-                        search,
-                        replace,
-                        flags,
-                    } => {
+                    TokenKind::Translit(tt) => {
                         self.bump();
                         lhs = Expr {
                             kind: ExprKind::Translit {
                                 target: Some(Box::new(lhs)),
                                 translit: Box::new(TranslitLit {
-                                    search,
-                                    replace,
-                                    flags,
+                                    search: tt.search,
+                                    replace: tt.replace,
+                                    flags: tt.flags,
                                 }),
                                 negated,
                             },
@@ -2535,13 +2544,9 @@ impl Parser {
                     line,
                 })
             }
-            TokenKind::Regex {
-                pattern,
-                interpolate,
-                flags,
-            } => {
+            TokenKind::Regex(rt) => {
                 self.bump();
-                let lit = make_regex_lit(pattern, interpolate, flags)?;
+                let lit = make_regex_lit(rt.pattern, rt.interpolate, rt.flags)?;
                 Ok(Expr {
                     kind: ExprKind::Match {
                         target: None,
@@ -2551,28 +2556,23 @@ impl Parser {
                     line,
                 })
             }
-            TokenKind::Qr {
-                pattern,
-                interpolate,
-                flags,
-            } => {
+            TokenKind::Qr(rt) => {
                 self.bump();
-                let lit = make_regex_lit(pattern, interpolate, flags)?;
+                let lit = make_regex_lit(rt.pattern, rt.interpolate, rt.flags)?;
                 Ok(Expr {
                     kind: ExprKind::Qr(Box::new(lit)),
                     line,
                 })
             }
-            TokenKind::Subst {
-                pattern,
-                pattern_interp,
-                replace,
-                replace_interp,
-                flags,
-            } => {
+            TokenKind::Subst(st) => {
                 self.bump();
-                let lit =
-                    make_subst_lit(pattern, pattern_interp, replace, replace_interp, flags)?;
+                let lit = make_subst_lit(
+                    st.pattern,
+                    st.pattern_interp,
+                    st.replace,
+                    st.replace_interp,
+                    st.flags,
+                )?;
                 Ok(Expr {
                     kind: ExprKind::Subst {
                         target: None,
@@ -2582,19 +2582,15 @@ impl Parser {
                     line,
                 })
             }
-            TokenKind::Translit {
-                search,
-                replace,
-                flags,
-            } => {
+            TokenKind::Translit(tt) => {
                 self.bump();
                 Ok(Expr {
                     kind: ExprKind::Translit {
                         target: None,
                         translit: Box::new(TranslitLit {
-                            search,
-                            replace,
-                            flags,
+                            search: tt.search,
+                            replace: tt.replace,
+                            flags: tt.flags,
                         }),
                         negated: false,
                     },
@@ -2613,7 +2609,7 @@ impl Parser {
                     && trimmed.len() >= 2
                     && trimmed[1..]
                         .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
                 {
                     let fh = Parser::parse_expr_source(trimmed)?;
                     Ok(Expr {
@@ -2622,7 +2618,7 @@ impl Parser {
                     })
                 } else if trimmed
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
                 {
                     Ok(Expr {
                         kind: ExprKind::Readline(Some(Box::new(Expr {
@@ -3134,7 +3130,11 @@ impl Parser {
                         line,
                     });
                 }
-                let word = word.strip_prefix("CORE::").map(|s| s.to_owned()).unwrap_or(word);
+                let word = if word == "CORE::evalbytes" {
+                    word
+                } else {
+                    word.strip_prefix("CORE::").map(|s| s.to_owned()).unwrap_or(word)
+                };
                 self.parse_word_primary(word, line)
             }
             other => Err(format!(
@@ -3229,6 +3229,9 @@ impl Parser {
                         self.bump();
                         let e = self.parse_expr(0)?;
                         self.expect(&TokenKind::RParen, "')'")?;
+                        if matches!(e.kind, ExprKind::Binary { op: BinOp::Comma, .. }) {
+                            return Err(format!("Too many arguments for undef at line {}.\n", line));
+                        }
                         Ok(Expr {
                             kind: ExprKind::UndefTarget(Box::new(e)),
                             line,
@@ -3320,18 +3323,36 @@ impl Parser {
                     })
                 }
             }
-            "__LINE__" => Ok(Expr {
-                kind: ExprKind::SpecialConst(SpecialConst::Line),
-                line,
-            }),
-            "__FILE__" => Ok(Expr {
-                kind: ExprKind::SpecialConst(SpecialConst::File),
-                line,
-            }),
-            "__PACKAGE__" => Ok(Expr {
-                kind: ExprKind::SpecialConst(SpecialConst::Package),
-                line,
-            }),
+            "__LINE__" => {
+                if self.at(&TokenKind::LParen) && matches!(self.peek_at(1).kind, TokenKind::RParen) {
+                    self.bump();
+                    self.bump();
+                }
+                Ok(Expr {
+                    kind: ExprKind::SpecialConst(SpecialConst::Line),
+                    line,
+                })
+            }
+            "__FILE__" => {
+                if self.at(&TokenKind::LParen) && matches!(self.peek_at(1).kind, TokenKind::RParen) {
+                    self.bump();
+                    self.bump();
+                }
+                Ok(Expr {
+                    kind: ExprKind::SpecialConst(SpecialConst::File),
+                    line,
+                })
+            }
+            "__PACKAGE__" => {
+                if self.at(&TokenKind::LParen) && matches!(self.peek_at(1).kind, TokenKind::RParen) {
+                    self.bump();
+                    self.bump();
+                }
+                Ok(Expr {
+                    kind: ExprKind::SpecialConst(SpecialConst::Package),
+                    line,
+                })
+            }
             "__SUB__" => Ok(Expr {
                 kind: ExprKind::SpecialConst(SpecialConst::Sub),
                 line,
@@ -3359,11 +3380,14 @@ impl Parser {
                         );
                         if next_is_var {
                             self.bump();
-                            self.typed_my_classes.push((
-                                class_name,
-                                self.current_package.clone(),
-                                line,
-                            ));
+                            let norm_cls = class_name.trim_end_matches("::");
+                            if !self.declared_packages.contains(norm_cls) {
+                                self.typed_my_classes.push((
+                                    class_name,
+                                    self.current_package.clone(),
+                                    line,
+                                ));
+                            }
                         }
                     }
                 }
@@ -3531,6 +3555,32 @@ impl Parser {
                         line,
                     })
                 }
+            }
+            "CORE::evalbytes" => {
+                let e = if self.at(&TokenKind::LParen) {
+                    let args = self.parse_paren_args()?;
+                    args.into_iter().next().unwrap_or(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    })
+                } else if self.starts_term() {
+                    self.parse_expr(45)?
+                } else {
+                    Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::EvalBytes(Box::new(e)),
+                    line,
+                })
             }
             "evalbytes" if self.feature_evalbytes => {
                 let e = if self.at(&TokenKind::LParen) {
@@ -4331,10 +4381,10 @@ impl Parser {
             | TokenKind::InterpStr(_)
             | TokenKind::Qw(_)
             | TokenKind::Qx(_)
-            | TokenKind::Regex { .. }
-            | TokenKind::Qr { .. }
-            | TokenKind::Subst { .. }
-            | TokenKind::Translit { .. }
+            | TokenKind::Regex(_)
+            | TokenKind::Qr(_)
+            | TokenKind::Subst(_)
+            | TokenKind::Translit(_)
             | TokenKind::Diamond(_)
             | TokenKind::VarScalar(_)
             | TokenKind::VarArray(_)
@@ -4665,7 +4715,7 @@ fn is_unparen_list_op(w: &str) -> bool {
             | "shmget" | "shmctl" | "shmread" | "shmwrite"
             | "semget" | "semctl" | "semop"
             | "msgget" | "msgctl" | "msgsnd" | "msgrcv"
-            | "formline" | "dbmopen" | "import"
+            | "formline" | "dbmopen"
             | "chown" | "fcntl" | "link" | "symlink" | "truncate" | "utime"
     )
 }

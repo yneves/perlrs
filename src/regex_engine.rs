@@ -5987,36 +5987,40 @@ impl CompiledRegex {
         if text.is_empty() && limit <= 0 {
             return Vec::new();
         }
-        let mut parts = Vec::new();
-        let mut pos = 0usize;
-        let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
-
-        while parts.len() + 1 < max_parts {
-            let Some(m) = self.find_from(text, pos) else {
-                break;
-            };
-            if m.full_span.0 == m.full_span.1 && m.full_span.0 == pos && pos == 0 {
-                // Zero-width match at start: emit empty only if splitting by empty pattern
-                if self.pattern.is_empty() {
-                    if let Some(ch) = text[pos..].chars().next() {
-                        parts.push(ch.to_string());
-                        pos += ch.len_utf8();
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            if self.pattern.is_empty() {
-                if pos >= text.len() {
-                    break;
-                }
+        if self.pattern.is_empty() {
+            let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
+            let mut parts = Vec::new();
+            let mut pos = 0usize;
+            while parts.len() + 1 < max_parts && pos < text.len() {
                 let ch = text[pos..].chars().next().unwrap();
                 parts.push(ch.to_string());
                 pos += ch.len_utf8();
+            }
+            if pos < text.len() {
+                parts.push(text[pos..].to_owned());
+            } else if limit < 0 {
+                parts.push(String::new());
+            }
+            return parts;
+        }
+        let mut parts = Vec::new();
+        let mut field_start = 0usize;
+        let mut search_pos = 0usize;
+        let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
+
+        while parts.len() + 1 < max_parts && search_pos <= text.len() {
+            let Some(m) = self.find_from(text, search_pos) else {
+                break;
+            };
+            if m.full_span.0 == m.full_span.1 && m.full_span.0 == field_start && field_start == 0 && search_pos == 0 {
+                // Zero-width match at start of string (e.g. split(/^/, $s)): skip without consuming char 0.
+                if search_pos >= text.len() {
+                    break;
+                }
+                search_pos += text[search_pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                 continue;
             }
-            parts.push(text[pos..m.full_span.0].to_owned());
+            parts.push(text[field_start..m.full_span.0].to_owned());
             for cap in &m.captures {
                 if let Some((cs, ce)) = cap {
                     parts.push(text[*cs..*ce].to_owned());
@@ -6024,22 +6028,24 @@ impl CompiledRegex {
                     parts.push(String::new());
                 }
             }
-            pos = if m.full_span.1 == m.full_span.0 {
-                if pos >= text.len() {
+            field_start = m.full_span.1;
+            if m.full_span.1 == m.full_span.0 {
+                if m.full_span.1 >= text.len() {
                     break;
                 }
-                pos + text[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
+                search_pos = m.full_span.1
+                    + text[m.full_span.1..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
             } else {
-                m.full_span.1
-            };
+                search_pos = m.full_span.1;
+            }
         }
 
-        if self.pattern.is_empty() {
-            if pos < text.len() {
-                parts.push(text[pos..].to_owned());
-            }
-        } else if pos <= text.len() {
-            parts.push(text[pos..].to_owned());
+        if field_start <= text.len() {
+            parts.push(text[field_start..].to_owned());
         }
 
         if limit == 0 {

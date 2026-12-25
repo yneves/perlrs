@@ -519,6 +519,14 @@ mod posix_imp {
         }
     }
 
+    pub fn os_set_cloexec(fd: i32, cloexec: bool) {
+        const F_SETFD: i32 = 2;
+        const FD_CLOEXEC: i32 = 1;
+        unsafe {
+            let _ = fcntl(fd, F_SETFD, if cloexec { FD_CLOEXEC } else { 0 });
+        }
+    }
+
     pub fn os_fcntl_dupfd(fd: i32, min_fd: i32) -> Result<i32, i32> {
         let ret = unsafe { fcntl(fd, F_DUPFD, min_fd) };
         if ret < 0 {
@@ -1366,6 +1374,8 @@ mod posix_imp {
         Err(ENOSYS_ERR)
     }
 
+    pub fn os_set_cloexec(_fd: i32, _cloexec: bool) {}
+
     pub fn os_fcntl_dupfd(_fd: i32, _min_fd: i32) -> Result<i32, i32> {
         Err(ENOSYS_ERR)
     }
@@ -1477,7 +1487,7 @@ mod posix_imp {
 }
 
 pub use posix_imp::{
-    has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock,
+    has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock, os_set_cloexec,
     os_flush_stdio,
     os_fork, os_geteuid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_lseek_fd,
     os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_last_errno,

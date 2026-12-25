@@ -205,17 +205,17 @@ pub enum StmtKind {
         label: Option<String>,
     },
     CFor {
-        init: Option<Expr>,
-        cond: Option<Expr>,
-        step: Option<Expr>,
+        init: Option<Box<Expr>>,
+        cond: Option<Box<Expr>>,
+        step: Option<Box<Expr>>,
         body: Vec<Stmt>,
         continue_block: Option<Vec<Stmt>>,
         label: Option<String>,
     },
     Foreach {
-        var: Option<Expr>, // None => $_
+        var: Option<Box<Expr>>, // None => $_
         decl: Option<DeclKind>,
-        list: Expr,
+        list: Box<Expr>,
         body: Vec<Stmt>,
         continue_block: Option<Vec<Stmt>>,
         label: Option<String>,

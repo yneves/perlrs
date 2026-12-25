@@ -408,6 +408,9 @@ impl Value {
             if let Ok(u) = trimmed.parse::<u64>() {
                 return u;
             }
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return i as u64;
+            }
             let f = perl_str_to_f64(s);
             if !f.is_finite() {
                 return 0;
@@ -424,6 +427,9 @@ impl Value {
                     let trimmed = s.trim_start();
                     if let Ok(u) = trimmed.parse::<u64>() {
                         return u;
+                    }
+                    if let Ok(i) = trimmed.parse::<i64>() {
+                        return i as u64;
                     }
                     let f = perl_str_to_f64(s);
                     if !f.is_finite() {

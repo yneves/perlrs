@@ -1,6 +1,29 @@
 use crate::ast::CaseMode;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct RegexTok {
+    pub pattern: String,
+    pub interpolate: bool,
+    pub flags: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubstTok {
+    pub pattern: String,
+    pub pattern_interp: bool,
+    pub replace: String,
+    pub replace_interp: bool,
+    pub flags: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranslitTok {
+    pub search: String,
+    pub replace: String,
+    pub flags: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
     // Literals
     Int(i64),
@@ -9,28 +32,10 @@ pub enum TokenKind {
     InterpStr(Vec<RawInterpPart>),
     Qw(Vec<String>),
     Qx(Vec<RawInterpPart>),
-    Regex {
-        pattern: String,
-        interpolate: bool,
-        flags: String,
-    },
-    Qr {
-        pattern: String,
-        interpolate: bool,
-        flags: String,
-    },
-    Subst {
-        pattern: String,
-        pattern_interp: bool,
-        replace: String,
-        replace_interp: bool,
-        flags: String,
-    },
-    Translit {
-        search: String,
-        replace: String,
-        flags: String,
-    },
+    Regex(Box<RegexTok>),
+    Qr(Box<RegexTok>),
+    Subst(Box<SubstTok>),
+    Translit(Box<TranslitTok>),
     Diamond(String), // "" for <>, "FH", "$fh", or glob pattern
 
     // Identifiers & Variables
@@ -293,8 +298,8 @@ impl Lexer {
                             }
                         }
                     }
-                    TokenKind::Subst { replace, .. } => {
-                        patch_str_placeholders(replace);
+                    TokenKind::Subst(st) => {
+                        patch_str_placeholders(&mut st.replace);
                     }
                     TokenKind::InterpStr(parts) => {
                         for p in parts.iter_mut() {
@@ -991,11 +996,11 @@ impl Lexer {
                     let (pattern, flags) = self.read_regex_literal()?;
                     self.expect_term = false;
                     self.prev_word = None;
-                    TokenKind::Regex {
+                    TokenKind::Regex(Box::new(RegexTok {
                         pattern,
                         interpolate: true,
                         flags,
-                    }
+                    }))
                 } else {
                     self.bump();
                     self.prev_word = None;
@@ -2222,11 +2227,11 @@ impl Lexer {
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'g' | b'c' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
                 }
-                Ok(TokenKind::Regex {
+                Ok(TokenKind::Regex(Box::new(RegexTok {
                     pattern,
                     interpolate,
                     flags,
-                })
+                })))
             }
             "qr" => {
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
@@ -2234,11 +2239,11 @@ impl Lexer {
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
                 }
-                Ok(TokenKind::Qr {
+                Ok(TokenKind::Qr(Box::new(RegexTok {
                     pattern,
                     interpolate,
                     flags,
-                })
+                })))
             }
             "s" => {
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
@@ -2265,13 +2270,13 @@ impl Lexer {
                         replace = self.extract_heredocs_from_subst_eval(&replace);
                     }
                 }
-                Ok(TokenKind::Subst {
+                Ok(TokenKind::Subst(Box::new(SubstTok {
                     pattern,
                     pattern_interp: interpolate,
                     replace,
                     replace_interp,
                     flags,
-                })
+                })))
             }
             "tr" | "y" => {
                 let search = self.read_delimited_regex_body(open, close, paired)?;
@@ -2288,11 +2293,11 @@ impl Lexer {
                     self.read_until_delim(close, false)?
                 };
                 let flags = self.read_regex_flags();
-                Ok(TokenKind::Translit {
+                Ok(TokenKind::Translit(Box::new(TranslitTok {
                     search,
                     replace,
                     flags,
-                })
+                })))
             }
             _ => Err(format!("Unknown quote-like op '{}'", op)),
         }
@@ -3217,9 +3222,11 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 parts.push(RawInterpPart::ExprCode(format!("$#{}", name)));
                 continue;
             }
-            // $name, $a[0], $h{k}, $r->[0], $1, $_, etc.
-            if next.is_ascii_alphanumeric()
+            // $name, $::name, $a[0], $h{k}, $r->[0], $1, $_, etc.
+            let is_leading_colons = next == ':' && chars.get(i + 2) == Some(&':');
+            if next.is_alphanumeric()
                 || next == '_'
+                || is_leading_colons
                 || matches!(
                     next,
                     '!' | '@' | '?' | '.' | '/' | '\\' | ',' | '"' | '|' | '&' | '`' | '\'' | '+'
@@ -3232,9 +3239,9 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 let start = i;
                 i += 1;
                 let mut name = String::new();
-                if next.is_ascii_alphabetic() || next == '_' {
+                if next.is_alphabetic() || next == '_' || is_leading_colons {
                     while i < chars.len() {
-                        if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
+                        if chars[i].is_alphanumeric() || chars[i] == '_' {
                             name.push(chars[i]);
                             i += 1;
                         } else if chars[i] == ':'
@@ -3245,13 +3252,16 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                             i += 2;
                         } else if chars[i] == '\''
                             && i + 1 < chars.len()
-                            && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_')
+                            && (chars[i + 1].is_alphabetic() || chars[i + 1] == '_')
                         {
                             name.push_str("::");
                             i += 1;
                         } else {
                             break;
                         }
+                    }
+                    if let Some(rest) = name.strip_prefix("::") {
+                        name = format!("main::{}", rest);
                     }
                 } else if next.is_ascii_digit() {
                     while i < chars.len() && chars[i].is_ascii_digit() {
@@ -3383,7 +3393,10 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 let expr_str: String = chars[start_a..i].iter().collect();
                 parts.push(RawInterpPart::ExprCode(expr_str));
                 continue;
-            } else if next.is_ascii_alphabetic() || next == '_' {
+            } else if next.is_alphabetic()
+                || next == '_'
+                || (next == ':' && chars.get(i + 2) == Some(&':'))
+            {
                 if !lit.is_empty() {
                     parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                 }
@@ -3391,7 +3404,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 i += 1;
                 let mut name = String::new();
                 while i < chars.len() {
-                    if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
+                    if chars[i].is_alphanumeric() || chars[i] == '_' {
                         name.push(chars[i]);
                         i += 1;
                     } else if chars[i] == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
@@ -3406,6 +3419,9 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     } else {
                         break;
                     }
+                }
+                if let Some(rest) = name.strip_prefix("::") {
+                    name = format!("main::{}", rest);
                 }
                 // Check for array slice `@arr[0..1]` in non-regex interpolation
                 if !in_regex && i < chars.len() && chars[i] == '[' {

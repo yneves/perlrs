@@ -412,19 +412,30 @@ fn format_bytes_for_io(vm: &Vm, fh_val: Option<Value>, text: &str, text_is_utf8:
         .and_then(|f| resolve_io_id_ext(vm, f))
         .or(vm.selected_fh)
         .or_else(|| vm.get_std_io(SymId::STDOUT));
-    let (binmode, utf8_layer) = io_id
+    let (binmode, utf8_layer, crlf_layer) = io_id
         .and_then(|id| match vm.heap.get(id) {
-            Some(HeapObj::Io(io)) => Some((io.binmode, io.utf8_layer)),
+            Some(HeapObj::Io(io)) => Some((io.binmode, io.utf8_layer, io.crlf_layer)),
             _ => None,
         })
-        .unwrap_or((false, false));
-    if utf8_layer {
-        return text.as_bytes().to_vec();
+        .unwrap_or((false, false, false));
+    let mut out = if utf8_layer {
+        text.as_bytes().to_vec()
+    } else if (binmode || !text_is_utf8) && text.chars().all(|c| (c as u32) <= 0xFF) {
+        text.chars().map(|c| c as u8).collect()
+    } else {
+        text.as_bytes().to_vec()
+    };
+    if crlf_layer && out.contains(&b'\n') {
+        let mut crlf_out = Vec::with_capacity(out.len() + 16);
+        for &b in &out {
+            if b == b'\n' {
+                crlf_out.push(b'\r');
+            }
+            crlf_out.push(b);
+        }
+        out = crlf_out;
     }
-    if (binmode || !text_is_utf8) && text.chars().all(|c| (c as u32) <= 0xFF) {
-        return text.chars().map(|c| c as u8).collect();
-    }
-    text.as_bytes().to_vec()
+    out
 }
 
 pub fn call_builtin(
@@ -1275,6 +1286,13 @@ fn call_builtin_rest(
                             };
                             let oc = existing.capacity();
                             let total = existing.len() as i64;
+                            if offset_arg > total || (offset_arg < 0 && total + offset_arg < 0) {
+                                return Err(format!(
+                                    "substr outside of string at {} line {}.\n",
+                                    vm.current_file(),
+                                    vm.current_line()
+                                ));
+                            }
                             let start = if offset_arg < 0 {
                                 (total + offset_arg).max(0) as usize
                             } else {
@@ -1316,6 +1334,13 @@ fn call_builtin_rest(
             let mut s = target_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
             let (byte_start, byte_end) = if s.is_ascii() {
                 let total = s.len() as i64;
+                if offset_arg > total || (offset_arg < 0 && total + offset_arg < 0) {
+                    return Err(format!(
+                        "substr outside of string at {} line {}.\n",
+                        vm.current_file(),
+                        vm.current_line()
+                    ));
+                }
                 let start = if offset_arg < 0 {
                     (total + offset_arg).max(0) as usize
                 } else {
@@ -1330,6 +1355,13 @@ fn call_builtin_rest(
                 (start, end)
             } else {
                 let total = s.chars().count() as i64;
+                if offset_arg > total || (offset_arg < 0 && total + offset_arg < 0) {
+                    return Err(format!(
+                        "substr outside of string at {} line {}.\n",
+                        vm.current_file(),
+                        vm.current_line()
+                    ));
+                }
                 let start_c = if offset_arg < 0 {
                     (total + offset_arg).max(0) as usize
                 } else {
@@ -2031,11 +2063,20 @@ fn call_builtin_rest(
                             Some(HeapObj::Regex(r)) => r.clone(),
                             _ => unreachable!(),
                         };
-                        rx.split_perl(&text, limit)
+                        if rx.pattern == "^" && !rx.flags.multiline {
+                            let mut fl = rx.flags;
+                            fl.multiline = true;
+                            let mrx = vm.regex_cache.get_or_compile("^", fl)?;
+                            mrx.split_perl(&text, limit)
+                        } else {
+                            rx.split_perl(&text, limit)
+                        }
                     } else {
-                        let rx = vm
-                            .regex_cache
-                            .get_or_compile(&ps, crate::regex_engine::RegexFlags::default())?;
+                        let mut fl = crate::regex_engine::RegexFlags::default();
+                        if ps == "^" {
+                            fl.multiline = true;
+                        }
+                        let rx = vm.regex_cache.get_or_compile(&ps, fl)?;
                         rx.split_perl(&text, limit)
                     }
                 }
@@ -2067,6 +2108,87 @@ fn call_builtin_rest(
             if args.is_empty() {
                 return Ok(vm.heap.alloc_str(String::new()));
             }
+            if let Some((tb, tl)) = args[0].as_small_str() {
+                if tl > 0 && tb[..tl].iter().all(|&c| matches!(c, b'C' | b'n' | b'N' | b'a')) {
+                    let mut raw = [0u8; 32];
+                    let mut rlen = 0usize;
+                    let mut ok = true;
+                    for (idx, &code) in tb[..tl].iter().enumerate() {
+                        let av = args.get(idx + 1).copied().unwrap_or(Value::UNDEF);
+                        match code {
+                            b'C' => {
+                                let v = if let Some(i) = av.as_inline_int() {
+                                    i as u8
+                                } else {
+                                    ok = false;
+                                    break;
+                                };
+                                if rlen + 1 > raw.len() { ok = false; break; }
+                                raw[rlen] = v;
+                                rlen += 1;
+                            }
+                            b'n' => {
+                                let v = if let Some(i) = av.as_inline_int() {
+                                    i as u16
+                                } else {
+                                    ok = false;
+                                    break;
+                                };
+                                if rlen + 2 > raw.len() { ok = false; break; }
+                                raw[rlen] = (v >> 8) as u8;
+                                raw[rlen + 1] = v as u8;
+                                rlen += 2;
+                            }
+                            b'N' => {
+                                let v = if let Some(i) = av.as_inline_int() {
+                                    i as u32
+                                } else {
+                                    ok = false;
+                                    break;
+                                };
+                                if rlen + 4 > raw.len() { ok = false; break; }
+                                raw[rlen..rlen + 4].copy_from_slice(&v.to_be_bytes());
+                                rlen += 4;
+                            }
+                            b'a' => {
+                                if rlen + 1 > raw.len() { ok = false; break; }
+                                let b = if let Some((sb, sl)) = av.as_small_str() {
+                                    if sl == 0 {
+                                        0u8
+                                    } else if sb[0] < 0x80 {
+                                        sb[0]
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    ok = false;
+                                    break;
+                                };
+                                raw[rlen] = b;
+                                rlen += 1;
+                            }
+                            _ => { ok = false; break; }
+                        }
+                    }
+                    if ok {
+                        let mut utf8 = [0u8; 64];
+                        let mut ulen = 0usize;
+                        for &b in &raw[..rlen] {
+                            if b < 0x80 {
+                                utf8[ulen] = b;
+                                ulen += 1;
+                            } else {
+                                utf8[ulen] = 0xC0 | (b >> 6);
+                                utf8[ulen + 1] = 0x80 | (b & 0x3F);
+                                ulen += 2;
+                            }
+                        }
+                        let s = unsafe { std::str::from_utf8_unchecked(&utf8[..ulen]) };
+                        return Ok(vm.heap.alloc_str_val(s));
+                    }
+                }
+            }
             let tmpl = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
             let (s, is_utf8) = perl_pack_str(vm, &tmpl, &args[1..]);
             if is_utf8 {
@@ -2081,6 +2203,67 @@ fn call_builtin_rest(
         BuiltinId::Unpack => {
             if args.len() < 2 {
                 return Ok(Value::UNDEF);
+            }
+            if let Some((tb, tl)) = args[0].as_small_str() {
+                if tl > 0
+                    && tb[..tl].iter().all(|&c| matches!(c, b'C' | b'n' | b'N'))
+                    && !crate::stdlib::is_utf8_flagged(vm, args[1])
+                {
+                    let mut raw = [0u8; 32];
+                    let mut rlen = 0usize;
+                    let mut ok = true;
+                    let mut extract = |s: &str| {
+                        for ch in s.chars() {
+                            let cp = ch as u32;
+                            if cp > 0xFF || rlen >= raw.len() {
+                                ok = false;
+                                break;
+                            }
+                            raw[rlen] = cp as u8;
+                            rlen += 1;
+                        }
+                    };
+                    if let Some((sb, sl)) = args[1].as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&sb[..sl]) };
+                        extract(s);
+                    } else if let Some(sid) = args[1].as_heap() {
+                        if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
+                            extract(s.as_str());
+                        } else {
+                            ok = false;
+                        }
+                    } else {
+                        ok = false;
+                    }
+                    if ok {
+                        let mut need = 0usize;
+                        for &c in &tb[..tl] {
+                            need += match c { b'C' => 1, b'n' => 2, _ => 4 };
+                        }
+                        if rlen >= need {
+                            let mut pos = 0usize;
+                            if ctx == Context::List {
+                                vm.list_buf.clear();
+                                for &c in &tb[..tl] {
+                                    let val = match c {
+                                        b'C' => { let v = raw[pos] as i64; pos += 1; v }
+                                        b'n' => { let v = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as i64; pos += 2; v }
+                                        _ => { let v = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as i64; pos += 4; v }
+                                    };
+                                    vm.list_buf.push(Value::from_i48_unchecked(val));
+                                }
+                                return Ok(Value::from_i48_unchecked(tl as i64));
+                            } else {
+                                let val = match tb[0] {
+                                    b'C' => raw[0] as i64,
+                                    b'n' => u16::from_be_bytes([raw[0], raw[1]]) as i64,
+                                    _ => u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as i64,
+                                };
+                                return Ok(Value::from_i48_unchecked(val));
+                            }
+                        }
+                    }
+                }
             }
             let tmpl = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
             let data = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -5594,6 +5777,12 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.heap.release(target_val);
     }
 
+    if let Some(fd) = io_obj.fileno() {
+        if fd > 2 {
+            let max_fd = vm.get_system_fd_max();
+            crate::platform::os_set_cloexec(fd, fd > max_fd);
+        }
+    }
     let io_id = vm.heap.alloc(HeapObj::Io(Box::new(io_obj)));
     store_fh_arg(vm, args[0], io_id);
     vm.heap.release_id(io_id);

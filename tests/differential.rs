@@ -2323,3 +2323,67 @@ fn diff_ternary_parenthesized_else_precedence() {
         "#,
     );
 }
+
+#[test]
+fn diff_use_integer_wrapping_compound_and_bitwise() {
+    assert_matches_perl(
+        "use_integer_wrapping_compound_and_bitwise",
+        r#"
+            use strict;
+            use warnings;
+            {
+                use integer;
+                my $x = 9223372036854775807;
+                $x = $x + 1;
+                print "wrap_add=$x\n";
+                my $y = -9223372036854775808;
+                $y = $y - 1;
+                print "wrap_sub=$y\n";
+                my $a = 5;
+                $a /= 2;
+                print "div_assign=$a\n";
+                my $b = 9223372036854775807;
+                $b += 1;
+                print "add_assign=$b\n";
+                my $m = 9223372036854775807;
+                $m *= 2;
+                print "mul_assign=$m\n";
+                print "bit=", (-1 & -1), "|", (-5 | -3), "|", (-1 ^ 0), "|", (~0), "\n";
+                my $c = -5;
+                $c |= -3;
+                print "bitor_assign=$c\n";
+            }
+            print "unsigned_not=", (~0), "\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_lvalue_substr_typed_my_and_lvalue_ternary() {
+    assert_matches_perl(
+        "lvalue_substr_typed_my_and_lvalue_ternary",
+        r#"
+            use strict;
+            use warnings;
+            my $s1 = "abcdef";
+            for (substr($s1, 1, 3)) { $_ = "XY" }
+            my $s2 = "abcdef";
+            for my $x (substr($s2, 1, 3)) { $x = "XY" }
+            my $s3 = "abcdef";
+            sub mutate_arg { $_[0] = "XY" }
+            mutate_arg(substr($s3, 1, 3));
+            print "$s1|$s2|$s3\n";
+            eval q{ my $t = "abc"; substr($t, 10, 2) = "X" };
+            print(($@ =~ /substr outside of string/ ? "oob_err" : "oob_ok"), "\n");
+            eval q{ my $t = "abc"; my $r = \substr($t, 10, 2); $$r = "X" };
+            print(($@ =~ /substr outside of string/ ? "ref_oob_err" : "ref_oob_ok"), "\n");
+            eval q{ my LaterPkg $x; package LaterPkg; };
+            print(($@ =~ /No such class LaterPkg/ ? "typed_err" : "typed_ok"), "\n");
+            eval q{ package EarlierPkg; my EarlierPkg $x; 1 };
+            print(($@ eq "" ? "typed_earlier_ok" : "typed_earlier_err:$@"), "\n");
+            my ($a, $b) = (1, 2);
+            0 ? $a : (0 ? $b : $a) = 9;
+            print "tern=$a,$b\n";
+        "#,
+    );
+}

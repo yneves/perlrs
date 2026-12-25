@@ -86,12 +86,31 @@ pub fn is_utf8_flagged(vm: &Vm, v: Value) -> bool {
 }
 
 /// Load a module via `use` / `no` / `require`.
+#[cold]
+#[inline(never)]
+pub fn require_module(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
+    load_module_inner(vm, mod_name, false, None, SymId::MAIN, false)
+}
+
+#[cold]
+#[inline(never)]
 pub fn load_module(
     vm: &mut Vm,
     mod_name: &str,
     negated: bool,
     args: Option<Vec<Value>>,
     caller_pkg: SymId,
+) -> VmResult<()> {
+    load_module_inner(vm, mod_name, negated, args, caller_pkg, true)
+}
+
+fn load_module_inner(
+    vm: &mut Vm,
+    mod_name: &str,
+    negated: bool,
+    args: Option<Vec<Value>>,
+    caller_pkg: SymId,
+    do_import: bool,
 ) -> VmResult<()> {
     let inc_is_default = vm
         .get_global_array_opt(SymId::MAIN, SymId::INC)
@@ -136,7 +155,7 @@ pub fn load_module(
         }
         return Ok(());
     }
-    load_module_slow(vm, mod_name, negated, args, caller_pkg)
+    load_module_slow(vm, mod_name, negated, args, caller_pkg, do_import)
 }
 
 #[cold]
@@ -147,6 +166,7 @@ fn load_module_slow(
     negated: bool,
     args: Option<Vec<Value>>,
     caller_pkg: SymId,
+    do_import: bool,
 ) -> VmResult<()> {
     if negated {
         if mod_name == "mro" {
@@ -281,12 +301,13 @@ fn load_module_slow(
                             return undef;
                         }
                         package PerlIO;
-                        sub get_layers { return ('unix', 'perlio'); }
                         1;
                         "#,
                         "<PerlIO.pm>",
                         SymId::MAIN,
                     );
+                    let perlio_pkg = vm.interner.intern("PerlIO");
+                    register_native(vm, perlio_pkg, "get_layers", perlio_get_layers, false);
                 }
                 "Errno" => {
                     let _ = vm.run_source_in_file(
@@ -314,6 +335,10 @@ fn load_module_slow(
         } else {
             return Err(format!("Can't locate {} in @INC", inc_key));
         }
+    }
+
+    if !do_import {
+        return Ok(());
     }
 
     // Special compile-time pragmas that take args
@@ -1003,7 +1028,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("nvtype", "double"),
                 ("byteorder", "12345678"),
                 ("version", "5.34.1"),
-                ("extensions", ""),
+                ("extensions", "Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket"),
                 ("sig_name", "ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM"),
                 ("sig_num", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"),
             ];
@@ -1030,6 +1055,24 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "pass", tm_pass, true);
             register_native(vm, pkg, "fail", tm_fail, true);
             register_native(vm, pkg, "diag", tm_diag, true);
+            register_native(vm, pkg, "skip", tm_skip, true);
+            register_native(vm, pkg, "can_ok", tm_can_ok, true);
+            register_native(vm, pkg, "isa_ok", tm_isa_ok, true);
+            register_native(vm, pkg, "require_ok", tm_require_ok, true);
+            register_native(vm, pkg, "use_ok", tm_use_ok, true);
+            register_native(vm, pkg, "eq_array", tm_eq_array, true);
+            register_native(vm, pkg, "eq_hash", tm_eq_hash, true);
+            register_native(vm, pkg, "eq_set", tm_eq_set, true);
+            true
+        }
+        "Encode" => {
+            register_native(vm, pkg, "decode", encode_decode, true);
+            register_native(vm, pkg, "encode", encode_encode, true);
+            register_native(vm, pkg, "decode_utf8", encode_decode_utf8, true);
+            register_native(vm, pkg, "encode_utf8", encode_encode_utf8, true);
+            register_native(vm, pkg, "is_utf8", encode_is_utf8, true);
+            register_native(vm, pkg, "_utf8_on", encode_utf8_on, true);
+            register_native(vm, pkg, "_utf8_off", encode_utf8_off, true);
             true
         }
         _ => false,
@@ -3743,4 +3786,229 @@ fn io_sock_blocking(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
         }
         Ok(Value::ONE)
     }
+}
+
+fn perlio_get_layers(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let mut layers = vec!["unix", "perlio"];
+    if let Some(io_id) = args.first().and_then(|&v| resolve_io_id_ext(vm, v)) {
+        if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+            if io.crlf_layer {
+                layers.push("crlf");
+            }
+            if io.utf8_layer {
+                layers.push("utf8");
+            }
+        }
+    }
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        for l in &layers {
+            let sv = vm.heap.alloc_str_slice(l);
+            vm.list_buf.push(sv);
+        }
+        vm.list_written = true;
+        Ok(Value::from_i48_unchecked(layers.len() as i64))
+    } else {
+        Ok(Value::from_i48_unchecked(layers.len() as i64))
+    }
+}
+
+fn tm_skip(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let why = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let count = args.get(1).map(|v| v.to_i64(&vm.heap)).unwrap_or(1).max(0);
+    for _ in 0..count {
+        vm.tap_count += 1;
+        let line = format!("ok {} # skip {}\n", vm.tap_count, why);
+        vm.write_to_handle(None, line.as_bytes())?;
+    }
+    Ok(Value::ONE)
+}
+
+fn tm_can_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&inv) = args.first() else {
+        return tm_emit(vm, false, "can_ok");
+    };
+    let pkg_opt = if let Some(tid) = inv.as_blessable_or_target(&vm.heap) {
+        vm.heap.blessed(tid)
+    } else {
+        let s = inv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if s.is_empty() { None } else { Some(vm.interner.intern(&s)) }
+    };
+    let mut ok = pkg_opt.is_some();
+    if let Some(pkg) = pkg_opt {
+        let mro = vm.linear_isa(pkg);
+        for m in args.iter().skip(1) {
+            let ms = m.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let msym = vm.interner.intern(&ms);
+            if !mro.iter().any(|&c| vm.find_sub_in_pkg(c, msym).is_some()) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    tm_emit(vm, ok, "can_ok")
+}
+
+fn tm_isa_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let obj = args.first().copied().unwrap_or(Value::UNDEF);
+    let cls = args
+        .get(1)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let ok = if let Some(tid) = obj.as_blessable_or_target(&vm.heap) {
+        if let Some(pkg) = vm.heap.blessed(tid) {
+            let target_sym = vm.interner.intern(&cls);
+            vm.linear_isa(pkg).contains(&target_sym)
+        } else {
+            vm.heap.reftype_str(tid) == cls
+        }
+    } else {
+        let s = obj.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let pkg = vm.interner.intern(&s);
+        let target_sym = vm.interner.intern(&cls);
+        vm.linear_isa(pkg).contains(&target_sym)
+    };
+    tm_emit(vm, ok, &format!("isa '{}'", cls))
+}
+
+fn tm_require_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let m = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let caller = vm.caller_package();
+    let ok = load_module(vm, &m, false, None, caller).is_ok();
+    tm_emit(vm, ok, &format!("require '{}'", m))
+}
+
+fn tm_use_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let m = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let caller = vm.caller_package();
+    let imp = if args.len() > 1 { Some(args[1..].to_vec()) } else { None };
+    let ok = load_module(vm, &m, false, imp, caller).is_ok();
+    tm_emit(vm, ok, &format!("use '{}'", m))
+}
+
+fn tm_eq_array(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let a = args.first().copied().unwrap_or(Value::UNDEF);
+    let b = args.get(1).copied().unwrap_or(Value::UNDEF);
+    Ok(Value::from_bool(deep_eq(vm, a, b)))
+}
+
+fn tm_eq_hash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let a = args.first().copied().unwrap_or(Value::UNDEF);
+    let b = args.get(1).copied().unwrap_or(Value::UNDEF);
+    Ok(Value::from_bool(deep_eq(vm, a, b)))
+}
+
+fn tm_eq_set(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let a = args.first().copied().unwrap_or(Value::UNDEF);
+    let b = args.get(1).copied().unwrap_or(Value::UNDEF);
+    let get_sorted = |v: Value| -> Option<Vec<String>> {
+        let tid = v.as_ref_target(&vm.heap)?;
+        match vm.heap.get(tid) {
+            Some(HeapObj::Array(arr)) => {
+                let mut items: Vec<String> = arr
+                    .iter()
+                    .map(|x| x.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                    .collect();
+                items.sort();
+                Some(items)
+            }
+            _ => None,
+        }
+    };
+    let ok = match (get_sorted(a), get_sorted(b)) {
+        (Some(sa), Some(sb)) => sa == sb,
+        _ => false,
+    };
+    Ok(Value::from_bool(ok))
+}
+
+fn encode_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let enc = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).to_ascii_lowercase())
+        .unwrap_or_default();
+    let Some(&val) = args.get(1) else {
+        return Ok(Value::UNDEF);
+    };
+    if !val.is_defined(&vm.heap) {
+        return Ok(Value::UNDEF);
+    }
+    let s = val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let out = if enc == "utf-8" || enc == "utf8" || enc == "utf-8-strict" {
+        if s.chars().all(|c| (c as u32) <= 0xFF) {
+            let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    let rv = vm.heap.alloc_str(out);
+    mark_utf8_str_val(vm, rv);
+    Ok(rv)
+}
+
+fn encode_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let enc = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).to_ascii_lowercase())
+        .unwrap_or_default();
+    let Some(&val) = args.get(1) else {
+        return Ok(Value::UNDEF);
+    };
+    if !val.is_defined(&vm.heap) {
+        return Ok(Value::UNDEF);
+    }
+    let s = val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let out = if enc == "utf-8" || enc == "utf8" || enc == "utf-8-strict" {
+        s.as_bytes().iter().map(|&b| b as char).collect()
+    } else {
+        s
+    };
+    Ok(vm.heap.alloc_str(out))
+}
+
+fn encode_decode_utf8(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let mut a = vec![vm.heap.alloc_str_slice("UTF-8")];
+    if let Some(&v) = args.first() {
+        a.push(v);
+    }
+    let res = encode_decode(vm, a.clone(), ctx);
+    vm.heap.release(a[0]);
+    res
+}
+
+fn encode_encode_utf8(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let mut a = vec![vm.heap.alloc_str_slice("UTF-8")];
+    if let Some(&v) = args.first() {
+        a.push(v);
+    }
+    let res = encode_encode(vm, a.clone(), ctx);
+    vm.heap.release(a[0]);
+    res
+}
+
+fn encode_is_utf8(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    Ok(Value::from_bool(is_utf8_flagged(vm, v)))
+}
+
+fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    mark_utf8_str_val(vm, v);
+    Ok(Value::ONE)
+}
+
+fn encode_utf8_off(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::FALSE)
 }
