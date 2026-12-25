@@ -1065,8 +1065,14 @@ impl Parser {
             }
         };
         let mut proto = self.maybe_parse_proto();
-        // Skip optional subroutine attributes like `:lvalue`, `:prototype($)`
-        self.skip_sub_attrs(&mut proto);
+        // Skip optional subroutine attributes like `:lvalue`, `:prototype($)`, `:const`
+        let has_const_attr = self.skip_sub_attrs(&mut proto);
+        if has_const_attr {
+            return Err(format!(
+                ":const is not permitted on named subroutines at - line {}.\n",
+                line
+            ));
+        }
         // Optional post-attribute signature/prototype (e.g. `sub foo :prototype($) ($a)`)
         if self.at(&TokenKind::LParen) {
             let post = self.maybe_parse_proto();
@@ -1110,9 +1116,10 @@ impl Parser {
         })
     }
 
-    fn skip_sub_attrs(&mut self, proto_out: &mut Option<String>) {
+    fn skip_sub_attrs(&mut self, proto_out: &mut Option<String>) -> bool {
+        let mut is_const = false;
         if !self.eat(&TokenKind::Colon) {
-            return;
+            return false;
         }
         loop {
             let _ = self.eat(&TokenKind::Colon);
@@ -1124,6 +1131,9 @@ impl Parser {
             } else {
                 String::new()
             };
+            if attr_name == "const" {
+                is_const = true;
+            }
             if self.at(&TokenKind::LParen) {
                 let p = self.maybe_parse_proto();
                 if attr_name == "prototype" {
@@ -1136,6 +1146,7 @@ impl Parser {
                 break;
             }
         }
+        is_const
     }
 
     fn maybe_parse_proto(&mut self) -> Option<String> {
@@ -3583,8 +3594,8 @@ impl Parser {
             }
             "sub" => {
                 let mut proto = self.maybe_parse_proto();
-                // Skip optional subroutine attributes like `:lvalue`, `:prototype($)`
-                self.skip_sub_attrs(&mut proto);
+                // Skip optional subroutine attributes like `:lvalue`, `:prototype($)`, `:const`
+                let has_const_attr = self.skip_sub_attrs(&mut proto);
                 if self.at(&TokenKind::LParen) {
                     let post = self.maybe_parse_proto();
                     if proto.is_none() {
@@ -3598,6 +3609,10 @@ impl Parser {
                     ));
                 }
                 let body = self.parse_block()?;
+                if has_const_attr {
+                    let inner = proto.unwrap_or_default();
+                    proto = Some(format!("\x01const:{}", inner));
+                }
                 Ok(Expr {
                     kind: ExprKind::AnonSub { proto, body },
                     line,

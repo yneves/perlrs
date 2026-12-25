@@ -332,6 +332,14 @@ impl MiniClass {
             let b = ch as u8;
             if self.table[b as usize] {
                 true
+            } else if self.ci
+                && !self.ascii_aa
+                && !self.ranges.is_empty()
+                && matches!(b, b'k' | b'K' | b's' | b'S')
+            {
+                let target = if matches!(b, b'k' | b'K') { 0x212A } else { 0x017F };
+                self.ranges.iter().any(|&(lo, hi)| target >= lo && target <= hi)
+                    || self.atoms.iter().any(|a| a.matches_char(ch, self.ci))
             } else {
                 self.atoms.iter().any(|a| a.matches_char(ch, self.ci))
             }
@@ -3281,6 +3289,40 @@ pub fn normalize_perl_regex(
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
             last_atom_start = out.len();
+            // Single-element Unicode multi-char casefold class like `[\x{00DF}]`, `[\x{1E9E}]`, `[\x{0130}]`
+            if cur_i
+                && cur_charset != CharsetMode::AsciiAA
+                && ci_expand_count < 16
+                && bytes.get(i + 1) == Some(&b'\\')
+                && bytes.get(i + 2) == Some(&b'x')
+                && bytes.get(i + 3) == Some(&b'{')
+            {
+                if let Some(rel_end) = pattern[i + 4..].find('}') {
+                    let close_brace = i + 4 + rel_end;
+                    if bytes.get(close_brace + 1) == Some(&b']')
+                        && !is_quantifier_byte(bytes.get(close_brace + 2).copied())
+                    {
+                        let raw_hex = &pattern[i + 4..close_brace];
+                        let cleaned: String = raw_hex
+                            .chars()
+                            .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                            .collect();
+                        if let Ok(cp) = u32::from_str_radix(&cleaned, 16) {
+                            if cp == 0x00DF || cp == 0x1E9E {
+                                out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
+                                ci_expand_count += 1;
+                                i = close_brace + 2;
+                                continue;
+                            } else if cp == 0x0130 {
+                                out.push_str("(?:i\u{0307}|\u{0130})");
+                                ci_expand_count += 1;
+                                i = close_brace + 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             in_char_class = true;
             class_start = true;
             out.push('[');
@@ -3463,12 +3505,62 @@ pub fn normalize_perl_regex(
                                 if cur_i
                                     && cur_charset != CharsetMode::AsciiAA
                                     && ci_expand_count < 16
-                                    && (cp == 0x00DF || cp == 0x1E9E)
                                 {
-                                    out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
-                                    ci_expand_count += 1;
-                                    i = end;
-                                    continue;
+                                    if cp == 0x00DF || cp == 0x1E9E {
+                                        out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
+                                        ci_expand_count += 1;
+                                        i = end;
+                                        continue;
+                                    } else if cp == 0x0130 {
+                                        out.push_str("(?:i\u{0307}|\u{0130})");
+                                        ci_expand_count += 1;
+                                        i = end;
+                                        continue;
+                                    } else if (cp == 0x0073 || cp == 0x0053)
+                                        && bytes.get(end) == Some(&b'\\')
+                                        && bytes.get(end + 1) == Some(&b'x')
+                                        && bytes.get(end + 2) == Some(&b'{')
+                                    {
+                                        if let Some(rel2) = pattern[end + 3..].find('}') {
+                                            let end2 = end + 3 + rel2 + 1;
+                                            let c2: String = pattern[end + 3..end + 3 + rel2]
+                                                .chars()
+                                                .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                                                .collect();
+                                            if let Ok(cp2) = u32::from_str_radix(&c2, 16) {
+                                                if (cp2 == 0x0073 || cp2 == 0x0053)
+                                                    && !is_quantifier_byte(bytes.get(end2).copied())
+                                                {
+                                                    out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
+                                                    ci_expand_count += 1;
+                                                    i = end2;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    } else if (cp == 0x0069 || cp == 0x0049)
+                                        && bytes.get(end) == Some(&b'\\')
+                                        && bytes.get(end + 1) == Some(&b'x')
+                                        && bytes.get(end + 2) == Some(&b'{')
+                                    {
+                                        if let Some(rel2) = pattern[end + 3..].find('}') {
+                                            let end2 = end + 3 + rel2 + 1;
+                                            let c2: String = pattern[end + 3..end + 3 + rel2]
+                                                .chars()
+                                                .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                                                .collect();
+                                            if let Ok(cp2) = u32::from_str_radix(&c2, 16) {
+                                                if cp2 == 0x0307
+                                                    && !is_quantifier_byte(bytes.get(end2).copied())
+                                                {
+                                                    out.push_str("(?:i\u{0307}|\u{0130})");
+                                                    ci_expand_count += 1;
+                                                    i = end2;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             out.push_str("\\x{");

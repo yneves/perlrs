@@ -62,7 +62,9 @@ pub mod warn_flags {
     pub const LOCALE: u32 = 1 << 15;
     pub const REDEFINE_OFF: u32 = 1 << 16;
     pub const DEPRECATED: u32 = 1 << 17;
-    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF;
+    pub const PROTOTYPE_OFF: u32 = 1 << 18;
+    pub const CONST_ATTR_OFF: u32 = 1 << 19;
+    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF;
     pub const ALL: u32 = 0xFFFF_FFFF & !SPECIAL_BITS;
 
     #[inline]
@@ -82,6 +84,7 @@ pub mod warn_flags {
             "taint" => TAINT,
             "misc" => MISC,
             "deprecated" => DEPRECATED,
+            "experimental" | "experimental::const_attr" => CONST_ATTR_OFF,
             _ => 0,
         }
     }
@@ -821,6 +824,10 @@ pub enum Op {
     PushLvalueElem { target: Reg, key: Reg, is_hash: bool, for_sub_call: bool },
     MakeLvalueSubstr { dst: Reg, target: Reg, off: Reg, len: Reg },
     MakeConstRef { dst: Reg, kind: u8 },
+    /// Wrap a runtime scalar `val` in a constant anonymous closure (`sub :const { ... }`).
+    MakeConstClosure { dst: Reg, val: Reg },
+    /// Identify winning marker capture bit in `mask`, strip synthetic marker captures from `$1..$N`/`@-`/`@+`, and store branch index in `dst_branch`.
+    MatchAltMarker { dst_branch: Reg, mask: u64 },
     /// Push a `local_undo` mark onto the VM local-mark stack for normal block / `eval {}` exit.
     PushLocalMark,
     /// Restore `local_undo` entries down to the matching mark on normal block / `eval {}` exit.
@@ -879,6 +886,14 @@ pub struct LoopEntry {
     pub redo_ip: u32,
 }
 
+#[derive(Clone, Debug)]
+pub enum CompileHintEvent {
+    PushScope,
+    PopScope,
+    RunBegin(usize),
+    Snapshot(u32),
+}
+
 #[derive(Clone)]
 pub struct CompiledSub {
     pub id: u32,
@@ -903,6 +918,7 @@ pub struct CompiledSub {
     pub is_const_sub: bool,
     pub file: SymId,
     pub file_ranges: Vec<(u32, String)>,
+    pub hint_ranges: Vec<(u32, u32)>,
     pub proto: Option<String>,
     pub uses_warnings: bool,
     pub warnings_mask: u32,
@@ -937,6 +953,7 @@ impl CompiledSub {
             is_const_sub: false,
             file,
             file_ranges: Vec::new(),
+            hint_ranges: Vec::new(),
             proto: None,
             uses_warnings: false,
             warnings_mask: warn_flags::NONE,

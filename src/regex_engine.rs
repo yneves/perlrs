@@ -393,9 +393,12 @@ pub enum RegexBackend {
         fallback: std::cell::RefCell<Option<Utf8Fallback>>,
     },
     /// Tier 1 (ASCII fast path): Linear-time `regex::Regex` with ASCII-expanded shorthands;
-    /// shares the same `regex::Regex` monomorphization as `Fancy` delegates and lazily upgrades on UTF-8.
+    /// lazily tiers up from compact `MiniProg` (~5us compile) to `regex::Regex` after 4 KiB
+    /// scanned so short CLI scripts pay zero DFA build cost, and lazily upgrades on UTF-8.
     AsciiFast {
-        re: regex::Regex,
+        re: std::cell::OnceCell<Option<regex::Regex>>,
+        mini: Option<Box<MiniProg>>,
+        scanned_bytes: std::cell::Cell<usize>,
         unicode_norm: Box<str>,
         fallback: std::cell::RefCell<Option<Utf8Fallback>>,
     },
@@ -1466,6 +1469,10 @@ fn try_compile_anchored_g_bytes(
         return None;
     }
 
+    // Pure literal `\Gfoo` (no metacharacters): let lightweight MiniProg handle it with 0 KB DFA RSS.
+    if rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
     let (norm_rest, perl_capture_names, rest_needs_fancy, rest_needs_vm, _) =
         normalize_perl_regex(rest, flags);
     if rest_needs_fancy || rest_needs_vm {
@@ -1474,8 +1481,8 @@ fn try_compile_anchored_g_bytes(
     let unicode_norm = format!(r"\A(?:{})", norm_rest);
     let re = regex::bytes::RegexBuilder::new(&unicode_norm)
         .unicode(false)
-        .dfa_size_limit(32 * 1024)
-        .size_limit(128 * 1024)
+        .dfa_size_limit(8 * 1024)
+        .size_limit(64 * 1024)
         .build()
         .ok()?;
     let capture_names = if perl_capture_names.len() == re.captures_len().saturating_sub(1) {
@@ -2886,11 +2893,55 @@ fn extract_literal_needle(pattern: &str, flags: RegexFlags) -> Option<Box<[u8]>>
     unescape_literal_bytes(pattern)
 }
 
+fn build_ascii_fast_re(unicode_norm: &str) -> Option<regex::Regex> {
+    let ascii_cow: std::borrow::Cow<'_, str> = if unicode_norm.contains(r"\u{200C}") {
+        std::borrow::Cow::Owned(unicode_norm.replace(r"[\w\u{200C}\u{200D}]", r"\w"))
+    } else {
+        std::borrow::Cow::Borrowed(unicode_norm)
+    };
+    if let Ok(r) = regex::RegexBuilder::new(&ascii_cow)
+        .unicode(false)
+        .dfa_size_limit(8 * 1024)
+        .size_limit(64 * 1024)
+        .build()
+    {
+        return Some(r);
+    }
+    if let Ok(r) = regex::RegexBuilder::new(&ascii_cow)
+        .unicode(false)
+        .dfa_size_limit(32 * 1024)
+        .size_limit(256 * 1024)
+        .build()
+    {
+        return Some(r);
+    }
+    regex::RegexBuilder::new(unicode_norm)
+        .dfa_size_limit(32 * 1024)
+        .size_limit(256 * 1024)
+        .build()
+        .ok()
+}
+
 /// Returns `(kind, literal)` where `kind`: 0 = suffix (`lit$`), 1 = prefix (`^lit`), 2 = exact (`^lit$`).
 fn extract_anchored_literal(pattern: &str, flags: RegexFlags) -> Option<(u8, Box<[u8]>)> {
-    if flags.case_insensitive || flags.multiline || flags.singleline || flags.extended {
+    if flags.case_insensitive || flags.multiline || flags.extended {
         return None;
     }
+    // Strip standard Perl `qr//` wrapper `(?^:...)` / `(?^s:...)` / `(?^u:...)` / `(?^su:...)`
+    let pattern = if let Some(rest) = pattern.strip_prefix("(?^") {
+        if let Some(colon) = rest.find(':') {
+            let fl = &rest[..colon];
+            if rest.ends_with(')') && fl.chars().all(|c| matches!(c, 's' | 'u' | 'd' | 'a')) {
+                &rest[colon + 1..rest.len() - 1]
+            } else {
+                pattern
+            }
+        } else {
+            pattern
+        }
+    } else {
+        pattern
+    };
     if pattern.len() < 2 {
         return None;
     }
@@ -3708,7 +3759,7 @@ impl CompiledRegex {
                     || is_short_loop_free
                     || is_short_lazy
                     || is_simple_unicode_prop
-                    || pattern.contains("(?")
+                    || (pattern.contains("(?") && !pattern.starts_with("(?^"))
                     || pattern.contains("??")
                     || pattern.contains("}?")))
         {
@@ -3742,6 +3793,41 @@ impl CompiledRegex {
                     || normalized.contains(r"\s")
                     || normalized.contains(r"\b"));
             if can_ascii_first {
+                // Lazy tier-up: for short ASCII patterns (<80B), compile a ~5us MiniProg first
+                // and only build `regex::Regex` if cumulative scanned bytes exceed 4 KiB.
+                if pattern.len() <= 80 && !pattern.starts_with(r"\G") {
+                    if let Some(mini) = try_compile_mini(
+                        &normalized,
+                        (
+                            flags.case_insensitive,
+                            flags.multiline,
+                            flags.singleline,
+                            flags.extended,
+                            flags.is_ascii_aa(),
+                        ),
+                        true,
+                    ) {
+                        let capture_names = if perl_capture_names.len() == mini.num_caps {
+                            perl_capture_names
+                        } else {
+                            vec![None; mini.num_caps]
+                        };
+                        return Ok(Self {
+                            pattern: pattern.to_owned(),
+                            flags,
+                            backend: RegexBackend::AsciiFast {
+                                re: std::cell::OnceCell::new(),
+                                mini: Some(Box::new(mini)),
+                                scanned_bytes: std::cell::Cell::new(0),
+                                unicode_norm: normalized.into_boxed_str(),
+                                fallback: std::cell::RefCell::new(None),
+                            },
+                            capture_names,
+                            literal_needle,
+                            capture_locs: std::cell::RefCell::new(None),
+                        });
+                    }
+                }
                 if let Ok(ascii_re) = regex::RegexBuilder::new(&normalized)
                     .unicode(false)
                     .dfa_size_limit(8 * 1024)
@@ -3757,11 +3843,15 @@ impl CompiledRegex {
                             .map(|n| n.map(|s| s.to_owned()))
                             .collect()
                     };
+                    let cell = std::cell::OnceCell::new();
+                    let _ = cell.set(Some(ascii_re));
                     return Ok(Self {
                         pattern: pattern.to_owned(),
                         flags,
                         backend: RegexBackend::AsciiFast {
-                            re: ascii_re,
+                            re: cell,
+                            mini: None,
+                            scanned_bytes: std::cell::Cell::new(usize::MAX),
                             unicode_norm: normalized.into_boxed_str(),
                             fallback: std::cell::RefCell::new(None),
                         },
@@ -3997,9 +4087,19 @@ impl CompiledRegex {
     }
 
     pub fn find_from(&self, text: &str, start_byte: usize) -> Option<MatchResult> {
+        self.find_from_ascii(text, start_byte, None)
+    }
+
+    pub fn find_from_ascii(
+        &self,
+        text: &str,
+        start_byte: usize,
+        text_is_ascii: Option<bool>,
+    ) -> Option<MatchResult> {
         if start_byte > text.len() {
             return None;
         }
+        let check_ascii = || text_is_ascii.unwrap_or_else(|| text.is_ascii());
         match &self.backend {
             RegexBackend::Literal(finder) => {
                 let rel = finder.find(&text.as_bytes()[start_byte..])?;
@@ -4033,7 +4133,7 @@ impl CompiledRegex {
                 if start_byte != 0 {
                     return None;
                 }
-                if text.is_ascii() || self.flags.is_ascii_aa() {
+                if check_ascii() || self.flags.is_ascii_aa() {
                     return match_signed_int_bytes(
                         text.as_bytes(),
                         *allow_minus,
@@ -4105,7 +4205,7 @@ impl CompiledRegex {
             }
             RegexBackend::LiteralCaseFold(folded) => {
                 let fstr: &str = folded;
-                if text.is_ascii() && fstr.is_ascii() {
+                if check_ascii() && fstr.is_ascii() {
                     let hay = &text.as_bytes()[start_byte..];
                     let needle = fstr.as_bytes();
                     if hay.len() >= needle.len() {
@@ -4224,7 +4324,7 @@ impl CompiledRegex {
                             if inner_start >= hay.len() {
                                 return None;
                             }
-                            if text.is_ascii() {
+                            if check_ascii() {
                                 inner_start + 1
                             } else {
                                 inner_start
@@ -4258,7 +4358,7 @@ impl CompiledRegex {
                     if p_abs >= hay.len() {
                         break;
                     }
-                    let step = if text.is_ascii() {
+                    let step = if check_ascii() {
                         1
                     } else {
                         text[p_abs..]
@@ -5453,7 +5553,7 @@ impl CompiledRegex {
                 anchored_g,
                 fallback,
             } => {
-                if text.is_ascii() {
+                if check_ascii() {
                     let (full, c1, c2) =
                         match_two_class_at(text.as_bytes(), start_byte, class1, sep, class2)?;
                     if *anchored_g && full.0 != start_byte {
@@ -5499,7 +5599,7 @@ impl CompiledRegex {
                 unicode_norm,
                 fallback,
             } => {
-                if text.is_ascii() {
+                if check_ascii() {
                     let slice = &text.as_bytes()[start_byte..];
                     if let Some(fb) = first_bytes {
                         let b0 = *slice.first()? as usize;
@@ -5550,7 +5650,7 @@ impl CompiledRegex {
                 normalized,
                 fallback,
             } => {
-                if text.is_ascii() {
+                if check_ascii() {
                     if re.captures_len() == 1 {
                         let m = re.find_at(text.as_bytes(), start_byte)?;
                         return Some(MatchResult {
@@ -5583,15 +5683,58 @@ impl CompiledRegex {
             }
             RegexBackend::AsciiFast {
                 re,
+                mini,
+                scanned_bytes,
                 unicode_norm,
                 fallback,
             } => {
-                let active_re = if text.is_ascii() {
-                    re
-                } else {
+                if !check_ascii() {
+                    if !self.flags.case_insensitive {
+                        if let Some(prog) = mini.as_deref() {
+                            let cur = scanned_bytes.get();
+                            if cur < 4096 && fallback.borrow().is_none() {
+                                let next = cur.saturating_add(text.len().saturating_sub(start_byte));
+                                if next <= 4096 {
+                                    scanned_bytes.set(next);
+                                    return prog.find_from(text, start_byte, &self.capture_names).map(|m| MatchResult {
+                                        full_span: m.full_span,
+                                        captures: m.captures,
+                                        named: m.named,
+                                    });
+                                }
+                                scanned_bytes.set(usize::MAX);
+                            }
+                        }
+                    }
                     let mut fb_ref = fallback.borrow_mut();
                     let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(unicode_norm));
                     return fb.find_at(text, start_byte, false, &self.capture_names);
+                }
+                if let Some(prog) = mini.as_deref() {
+                    let cur = scanned_bytes.get();
+                    if cur < 4096 && re.get().is_none() {
+                        let next = cur.saturating_add(text.len().saturating_sub(start_byte));
+                        if next <= 4096 {
+                            scanned_bytes.set(next);
+                            return prog.find_from(text, start_byte, &self.capture_names).map(|m| MatchResult {
+                                full_span: m.full_span,
+                                captures: m.captures,
+                                named: m.named,
+                            });
+                        }
+                        scanned_bytes.set(usize::MAX);
+                    }
+                }
+                let built_opt = re.get_or_init(|| build_ascii_fast_re(unicode_norm));
+                let Some(active_re) = built_opt.as_ref() else {
+                    if let Some(prog) = mini.as_deref() {
+                        return prog.find_from(text, start_byte, &self.capture_names).map(|m| MatchResult {
+                            full_span: m.full_span,
+                            captures: m.captures,
+                            named: m.named,
+                        });
+                    }
+                    return None;
                 };
                 if active_re.captures_len() == 1 {
                     let m = active_re.find_at(text, start_byte)?;
@@ -5650,7 +5793,7 @@ impl CompiledRegex {
                 unicode_norm,
                 unicode_fallback,
             } => {
-                let caps = if text.is_ascii() || unicode_norm.is_none() {
+                let caps = if unicode_norm.is_none() || check_ascii() {
                     re.captures_from_pos(text, start_byte).ok()??
                 } else {
                     let mut fb_ref = unicode_fallback.borrow_mut();
@@ -5688,6 +5831,37 @@ impl CompiledRegex {
     }
 
     /// Find all non-overlapping matches (for list-context `m//g`).
+    #[inline]
+    pub fn get_or_upgrade_ascii_re(&self, text_len: usize) -> Option<&regex::Regex> {
+        match &self.backend {
+            RegexBackend::Fast(re) => Some(re),
+            RegexBackend::AsciiFast {
+                re,
+                mini,
+                scanned_bytes,
+                unicode_norm,
+                ..
+            } => {
+                if let Some(opt) = re.get() {
+                    return opt.as_ref();
+                }
+                if mini.is_some() {
+                    let cur = scanned_bytes.get();
+                    if cur < 4096 {
+                        let next = cur.saturating_add(text_len);
+                        if next <= 4096 {
+                            scanned_bytes.set(next);
+                            return None;
+                        }
+                    }
+                }
+                scanned_bytes.set(usize::MAX);
+                re.get_or_init(|| build_ascii_fast_re(unicode_norm)).as_ref()
+            }
+            _ => None,
+        }
+    }
+
     pub fn find_all(&self, text: &str) -> Vec<MatchResult> {
         match &self.backend {
             RegexBackend::AltRepeat {
@@ -5859,15 +6033,19 @@ impl CompiledRegex {
                     })
                     .collect();
             }
-            RegexBackend::AsciiFast { re, .. } if text.is_ascii() && re.captures_len() == 1 => {
-                return re
-                    .find_iter(text)
-                    .map(|m| MatchResult {
-                        full_span: (m.start(), m.end()),
-                        captures: Vec::new(),
-                        named: Vec::new(),
-                    })
-                    .collect();
+            RegexBackend::AsciiFast { .. } if text.is_ascii() => {
+                if let Some(active_re) = self.get_or_upgrade_ascii_re(text.len()) {
+                    if active_re.captures_len() == 1 {
+                        return active_re
+                            .find_iter(text)
+                            .map(|m| MatchResult {
+                                full_span: (m.start(), m.end()),
+                                captures: Vec::new(),
+                                named: Vec::new(),
+                            })
+                            .collect();
+                    }
+                }
             }
             RegexBackend::Fast(re) if re.captures_len() == 1 => {
                 return re
@@ -5883,7 +6061,8 @@ impl CompiledRegex {
         }
         let mut results = Vec::new();
         let mut pos = 0;
-        while let Some(m) = self.find_from(text, pos) {
+        let text_is_ascii = Some(text.is_ascii());
+        while let Some(m) = self.find_from_ascii(text, pos, text_is_ascii) {
             let next = if m.full_span.1 == m.full_span.0 {
                 // Advance one char on zero-width match to avoid infinite loop
                 if m.full_span.1 >= text.len() {

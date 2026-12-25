@@ -174,217 +174,196 @@ fn load_module_slow(
             vm.mro_c3_pkgs.remove(&caller_pkg);
             vm.bump_isa_epoch();
         }
+        if do_import {
+            let mod_pkg = vm.interner.intern(mod_name);
+            let unimp_sym = vm.interner.intern("unimport");
+            if let Some(mval) = vm.find_sub_in_pkg(mod_pkg, unimp_sym) {
+                let mut call_args = Vec::new();
+                call_args.push(vm.heap.alloc_str(mod_name.to_owned()));
+                if let Some(extra) = args {
+                    for a in extra {
+                        vm.heap.retain(a);
+                        call_args.push(a);
+                    }
+                }
+                let saved_list = std::mem::take(&mut vm.list_buf);
+                let saved_lw = vm.list_written;
+                let res = vm.call_value(mval, call_args, Context::Void);
+                for v in vm.list_buf.drain(..) {
+                    vm.heap.release(v);
+                }
+                vm.list_buf = saved_list;
+                vm.list_written = saved_lw;
+                let r = res?;
+                vm.heap.release(r);
+            }
+        }
         return Ok(());
     }
     let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
     let already_loaded = vm.has_inc(&inc_key);
 
     if !already_loaded {
-        // Check `@INC` coderef hooks (standard Perl 5 `unshift @INC, sub { ... }`)
-        if let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) {
-            let hooks: Vec<Value> = match vm.heap.get(inc_id) {
-                Some(HeapObj::Array(arr)) => arr
-                    .iter()
-                    .copied()
-                    .filter(|v| {
-                        v.as_heap()
-                            .and_then(|id| vm.heap.get(id))
-                            .is_some_and(|o| matches!(o, HeapObj::Closure { .. }))
-                    })
-                    .collect(),
+        // Walk `@INC` in exact array order per Perl 5 `require` semantics:
+        // - Leading coderef hooks (`unshift @INC, sub { ... }`) run BEFORE stdlib/dir entries.
+        // - Trailing coderef hooks (`push @INC, sub { ... }`) only run if earlier entries did not resolve.
+        // - Returned filehandles, scalar refs, or generator coderefs are read and executed!
+        let inc_entries: Vec<Value> = if let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) {
+            match vm.heap.get(inc_id) {
+                Some(HeapObj::Array(arr)) => arr.clone(),
                 _ => Vec::new(),
-            };
-            for hook in hooks {
-                vm.heap.retain(hook);
+            }
+        } else {
+            Vec::new()
+        };
+        for &v in &inc_entries {
+            vm.heap.retain(v);
+        }
+        let mut loaded = false;
+        let mut tried_native = false;
+        for entry in &inc_entries {
+            let is_closure = entry
+                .as_heap()
+                .and_then(|id| vm.heap.get(id))
+                .is_some_and(|o| matches!(o, HeapObj::Closure { .. }));
+            if is_closure {
+                let hook = *entry;
                 let fname_v = vm.heap.alloc_str(inc_key.clone());
                 let prev_hook = vm.in_inc_hook;
                 vm.in_inc_hook = true;
-                let res = vm.call_value(hook, vec![hook, fname_v], Context::Scalar);
+                let saved_list = std::mem::take(&mut vm.list_buf);
+                let saved_lw = vm.list_written;
+                vm.heap.retain(hook);
+                let res = vm.call_value(hook, vec![hook, fname_v], Context::List);
+                let mut ret_items = std::mem::take(&mut vm.list_buf);
+                let lw = vm.list_written;
+                vm.list_buf = saved_list;
+                vm.list_written = saved_lw;
                 vm.in_inc_hook = prev_hook;
-                vm.heap.release(fname_v);
-                vm.heap.release(hook);
-                let rv = res?;
-                if rv.is_defined(&vm.heap) {
+                let rv = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        for it in ret_items {
+                            vm.heap.release(it);
+                        }
+                        for &v in &inc_entries {
+                            vm.heap.release(v);
+                        }
+                        return Err(e);
+                    }
+                };
+                if !lw && ret_items.is_empty() && rv.is_defined(&vm.heap) {
+                    ret_items.push(rv);
+                } else {
                     vm.heap.release(rv);
-                    let val = vm.heap.alloc_str(format!("<hook:{}>", inc_key));
+                }
+                let has_defined = ret_items.iter().any(|v| v.is_defined(&vm.heap));
+                if has_defined {
+                    let src_res = read_inc_hook_source(vm, &ret_items, &inc_key);
+                    for it in ret_items {
+                        vm.heap.release(it);
+                    }
+                    let src = match src_res {
+                        Ok(s) => s,
+                        Err(e) => {
+                            for &v in &inc_entries {
+                                vm.heap.release(v);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if !vm.has_inc(&inc_key) {
+                        let val = vm.heap.alloc_str(format!("<hook:{}>", inc_key));
+                        vm.set_inc(&inc_key, val);
+                        vm.heap.release(val);
+                    }
+                    let run_res = vm.run_source_in_file(&src, &inc_key, SymId::MAIN);
+                    for &v in &inc_entries {
+                        vm.heap.release(v);
+                    }
+                    let mod_ret = run_res?;
+                    let truthy = mod_ret.is_truthy(&vm.heap);
+                    vm.heap.release(mod_ret);
+                    if !truthy {
+                        return Err(format!("{} did not return a true value at {} line {}.\n", inc_key, vm.current_file(), vm.current_line()));
+                    }
+                    loaded = true;
+                    break;
+                }
+                for it in ret_items {
+                    vm.heap.release(it);
+                }
+                continue;
+            }
+            if !tried_native {
+                tried_native = true;
+                if register_native_module(vm, mod_name) {
+                    let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
                     vm.set_inc(&inc_key, val);
                     vm.heap.release(val);
-                    return Ok(());
+                    loaded = true;
+                    break;
+                }
+                if register_builtin_pragma_module(vm, mod_name, &inc_key) {
+                    loaded = true;
+                    break;
+                }
+            }
+            let dir = entry.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            if !dir.is_empty() {
+                let candidate = Path::new(&dir).join(&inc_key);
+                if candidate.is_file() {
+                    let path = candidate.to_string_lossy().into_owned();
+                    let code = match fs::read_to_string(&path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            for &v in &inc_entries {
+                                vm.heap.release(v);
+                            }
+                            return Err(format!("Can't read {}: {}", path, e));
+                        }
+                    };
+                    let pv = vm.heap.alloc_str(path.clone());
+                    vm.set_inc(&inc_key, pv);
+                    vm.heap.release(pv);
+                    // Perl 5 clears compile-time `$^H` / `%^H` across `require` file boundaries
+                    let saved_hints = vm.save_and_clear_live_hints();
+                    let run_res = vm.run_source_in_file(&code, &path, SymId::MAIN);
+                    vm.restore_and_release_live_hints(saved_hints);
+                    for &v in &inc_entries {
+                        vm.heap.release(v);
+                    }
+                    let rv = run_res?;
+                    vm.heap.release(rv);
+                    loaded = true;
+                    break;
                 }
             }
         }
-        if register_native_module(vm, mod_name) {
-            let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
-            vm.set_inc(&inc_key, val);
-            vm.heap.release(val);
-        } else if let Some(path) = find_in_inc(vm, &inc_key) {
-            let code = fs::read_to_string(&path)
-                .map_err(|e| format!("Can't read {}: {}", path, e))?;
-            let pv = vm.heap.alloc_str(path.clone());
-            vm.set_inc(&inc_key, pv);
-            vm.heap.release(pv);
-            vm.run_source_in_file(&code, &path, SymId::MAIN)?;
-        } else if mod_name == "AnyDBM_File"
-            && vm
-                .get_global_array_opt(SymId::MAIN, SymId::INC)
-                .and_then(|id| match vm.heap.get(id) {
-                    Some(HeapObj::Array(a)) => Some(!a.is_empty()),
-                    _ => None,
-                })
-                .unwrap_or(false)
-        {
-            let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
-            vm.set_inc(&inc_key, val);
-            vm.heap.release(val);
-            let _ = vm.run_source_in_file(
-                "package AnyDBM_File; our @ISA = ('PerlRS::DBM'); 1;",
-                "<AnyDBM_File.pm>",
-                SymId::MAIN,
-            );
-        } else if matches!(
-            mod_name,
-            "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
-                | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
-                | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
-                | "locale" | "open" | "charnames" | "less" | "sigtrap" | "fields"
-                | "attributes" | "encoding" | "Tie::Array" | "Tie::Hash" | "Tie::Scalar"
-                | "version" | "PerlIO" | "Errno" | "NEXT"
-        ) {
-            let val = vm.heap.alloc_str(format!("<pragma:{}>", mod_name));
-            vm.set_inc(&inc_key, val);
-            vm.heap.release(val);
-            match mod_name {
-                "Tie::Array" => {
-                    let _ = vm.run_source_in_file(
-                        r#"
-                        package Tie::Array;
-                        sub TIEARRAY { my $c = shift; bless [], $c }
-                        sub FETCHSIZE { scalar @{$_[0]} }
-                        sub STORESIZE { $#{$_[0]} = $_[1] - 1 }
-                        sub STORE { $_[0]->[$_[1]] = $_[2] }
-                        sub FETCH { $_[0]->[$_[1]] }
-                        sub CLEAR { @{$_[0]} = () }
-                        sub POP { pop @{$_[0]} }
-                        sub PUSH { my $o = shift; push @$o, @_ }
-                        sub SHIFT { shift @{$_[0]} }
-                        sub UNSHIFT { my $o = shift; unshift @$o, @_ }
-                        sub EXISTS { exists $_[0]->[$_[1]] }
-                        sub DELETE { delete $_[0]->[$_[1]] }
-                        sub EXTEND {}
-                        sub SPLICE { my $o = shift; my $off = shift // 0; my $len = shift // (@$o - $off); splice @$o, $off, $len, @_ }
-                        package Tie::StdArray;
-                        our @ISA = ('Tie::Array');
-                        1;
-                        "#,
-                        "<Tie/Array.pm>",
-                        SymId::MAIN,
-                    );
-                }
-                "Tie::Hash" => {
-                    let _ = vm.run_source_in_file(
-                        r#"
-                        package Tie::Hash;
-                        sub TIEHASH { my $c = shift; bless {}, $c }
-                        sub STORE { $_[0]->{$_[1]} = $_[2] }
-                        sub FETCH { $_[0]->{$_[1]} }
-                        sub FIRSTKEY { my $a = scalar keys %{$_[0]}; each %{$_[0]} }
-                        sub NEXTKEY { each %{$_[0]} }
-                        sub EXISTS { exists $_[0]->{$_[1]} }
-                        sub DELETE { delete $_[0]->{$_[1]} }
-                        sub CLEAR { %{$_[0]} = () }
-                        sub SCALAR { scalar %{$_[0]} }
-                        package Tie::StdHash;
-                        our @ISA = ('Tie::Hash');
-                        1;
-                        "#,
-                        "<Tie/Hash.pm>",
-                        SymId::MAIN,
-                    );
-                }
-                "Tie::Scalar" => {
-                    let _ = vm.run_source_in_file(
-                        r#"
-                        package Tie::Scalar;
-                        sub TIESCALAR { my $c = shift; my $v; bless \$v, $c }
-                        sub FETCH { ${$_[0]} }
-                        sub STORE { ${$_[0]} = $_[1] }
-                        package Tie::StdScalar;
-                        our @ISA = ('Tie::Scalar');
-                        1;
-                        "#,
-                        "<Tie/Scalar.pm>",
-                        SymId::MAIN,
-                    );
-                }
-                "version" => {
-                    let _ = vm.run_source_in_file(
-                        r#"
-                        package version;
-                        sub parse { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
-                        sub new { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
-                        sub declare { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
-                        sub qv { my $v = @_ > 1 ? $_[1] : $_[0]; bless { v => "$v" }, 'version' }
-                        sub numify { $_[0]->{v} }
-                        sub stringify { $_[0]->{v} }
-                        sub is_strict {
-                            my $v = @_ > 1 ? $_[1] : $_[0];
-                            return 0 unless defined $v;
-                            return ($v =~ /\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\z/ || $v =~ /\Av(?:0|[1-9][0-9]*)(?:\.[0-9]{1,3}){2,}\z/) ? 1 : 0;
-                        }
-                        sub is_lax {
-                            my $v = @_ > 1 ? $_[1] : $_[0];
-                            return 0 unless defined $v;
-                            return ($v =~ /\A[0-9]+(?:\.[0-9]*)?(?:_[0-9]+)?\z/ || $v =~ /\A\.[0-9]+(?:_[0-9]+)?\z/ || $v =~ /\Av?[0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?\z/) ? 1 : 0;
-                        }
-                        1;
-                        "#,
-                        "<version.pm>",
-                        SymId::MAIN,
-                    );
-                }
-                "PerlIO" => {
-                    let _ = vm.run_source_in_file(
-                        r#"
-                        package PerlIO::Layer;
-                        sub find {
-                            my ($c, $name) = @_;
-                            return bless { name => $name }, $c if $name =~ /^(?:unix|stdio|perlio|crlf|raw|utf8|bytes|scalar|pop|mmap)$/;
-                            return undef;
-                        }
-                        package PerlIO;
-                        1;
-                        "#,
-                        "<PerlIO.pm>",
-                        SymId::MAIN,
-                    );
-                    let perlio_pkg = vm.interner.intern("PerlIO");
-                    register_native(vm, perlio_pkg, "get_layers", perlio_get_layers, false);
-                }
-                "Errno" => {
-                    let _ = vm.run_source_in_file(
-                        r#"
-                        package Errno;
-                        our @EXPORT_OK = qw(ENOENT EINTR ECHILD EACCES EEXIST EINVAL EPIPE EAGAIN ENOSYS EBADF EPERM EIO ENOMEM EBUSY ENOTDIR EISDIR EMFILE ENOSPC EROFS ERANGE);
-                        sub ENOENT () { 2 } sub EINTR () { 4 } sub EIO () { 5 } sub EBADF () { 9 }
-                        sub ECHILD () { 10 } sub EAGAIN () { $^O eq 'darwin' ? 35 : 11 }
-                        sub ENOMEM () { 12 } sub EACCES () { 13 } sub EBUSY () { 16 }
-                        sub EEXIST () { 17 } sub ENOTDIR () { 20 } sub EISDIR () { 21 }
-                        sub EINVAL () { 22 } sub EMFILE () { 24 } sub ENOSPC () { 28 }
-                        sub EROFS () { 30 } sub EPIPE () { 32 } sub ERANGE () { 34 }
-                        sub EPERM () { 1 } sub ENOSYS () { $^O eq 'darwin' ? 78 : 38 }
-                        1;
-                        "#,
-                        "<Errno.pm>",
-                        SymId::MAIN,
-                    );
-                }
-                "NEXT" => {
-                    let _ = vm.run_source_in_file("package NEXT; 1;", "<NEXT.pm>", SymId::MAIN);
-                }
-                _ => {}
+        if !loaded {
+            for &v in &inc_entries {
+                vm.heap.release(v);
             }
-        } else {
-            return Err(format_cant_locate_error(vm, &inc_key));
+            if !tried_native && inc_entries.is_empty() {
+                if register_native_module(vm, mod_name) {
+                    let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
+                    vm.set_inc(&inc_key, val);
+                    vm.heap.release(val);
+                } else if !register_builtin_pragma_module(vm, mod_name, &inc_key) {
+                    return Err(format_cant_locate_error(vm, &inc_key));
+                }
+            } else if mod_name == "AnyDBM_File" && !inc_entries.is_empty() {
+                let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
+                vm.set_inc(&inc_key, val);
+                vm.heap.release(val);
+                let _ = vm.run_source_in_file(
+                    "package AnyDBM_File; our @ISA = ('PerlRS::DBM'); 1;",
+                    "<AnyDBM_File.pm>",
+                    SymId::MAIN,
+                );
+            } else {
+                return Err(format_cant_locate_error(vm, &inc_key));
+            }
         }
     }
 
@@ -636,6 +615,9 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
                     let sym = vm.interner.intern(&tv);
                     if let Some(code) = vm.find_sub_in_pkg(from_pkg, sym) {
                         vm.set_sub_val(to_pkg, sym, code);
+                        if to_pkg != from_pkg {
+                            vm.imported_cvs.insert((to_pkg, sym));
+                        }
                     }
                 }
             }
@@ -644,6 +626,9 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
         let sym = vm.interner.intern(short);
         if let Some(code) = vm.find_sub_in_pkg(from_pkg, sym) {
             vm.set_sub_val(to_pkg, sym, code);
+            if to_pkg != from_pkg {
+                vm.imported_cvs.insert((to_pkg, sym));
+            }
         }
     }
 }
@@ -693,9 +678,373 @@ fn register_export_tag(vm: &mut Vm, pkg: SymId, tag: &str, names: &[&str]) {
 
 #[cold]
 #[inline(never)]
+fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) -> bool {
+    if !matches!(
+        mod_name,
+        "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
+            | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
+            | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
+            | "locale" | "open" | "charnames" | "less" | "sigtrap" | "fields"
+            | "attributes" | "encoding" | "Tie::Array" | "Tie::Hash" | "Tie::Scalar"
+            | "version" | "PerlIO" | "Errno" | "NEXT" | "vmsish" | "experimental"
+            | "Perl::OSType"
+    ) {
+        return false;
+    }
+    let val = vm.heap.alloc_str(format!("<pragma:{}>", mod_name));
+    vm.set_inc(inc_key, val);
+    vm.heap.release(val);
+    match mod_name {
+        "Tie::Array" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package Tie::Array;
+                sub TIEARRAY { my $c = shift; bless [], $c }
+                sub FETCHSIZE { scalar @{$_[0]} }
+                sub STORESIZE { $#{$_[0]} = $_[1] - 1 }
+                sub STORE { $_[0]->[$_[1]] = $_[2] }
+                sub FETCH { $_[0]->[$_[1]] }
+                sub CLEAR { @{$_[0]} = () }
+                sub POP { pop @{$_[0]} }
+                sub PUSH { my $o = shift; push @$o, @_ }
+                sub SHIFT { shift @{$_[0]} }
+                sub UNSHIFT { my $o = shift; unshift @$o, @_ }
+                sub EXISTS { exists $_[0]->[$_[1]] }
+                sub DELETE { delete $_[0]->[$_[1]] }
+                sub EXTEND {}
+                sub SPLICE { my $o = shift; my $off = shift // 0; my $len = shift // (@$o - $off); splice @$o, $off, $len, @_ }
+                package Tie::StdArray;
+                our @ISA = ('Tie::Array');
+                1;
+                "#,
+                "<Tie/Array.pm>",
+                SymId::MAIN,
+            );
+        }
+        "Tie::Hash" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package Tie::Hash;
+                sub TIEHASH { my $c = shift; bless {}, $c }
+                sub STORE { $_[0]->{$_[1]} = $_[2] }
+                sub FETCH { $_[0]->{$_[1]} }
+                sub FIRSTKEY { my $a = scalar keys %{$_[0]}; each %{$_[0]} }
+                sub NEXTKEY { each %{$_[0]} }
+                sub EXISTS { exists $_[0]->{$_[1]} }
+                sub DELETE { delete $_[0]->{$_[1]} }
+                sub CLEAR { %{$_[0]} = () }
+                sub SCALAR { scalar %{$_[0]} }
+                package Tie::StdHash;
+                our @ISA = ('Tie::Hash');
+                1;
+                "#,
+                "<Tie/Hash.pm>",
+                SymId::MAIN,
+            );
+        }
+        "Tie::Scalar" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package Tie::Scalar;
+                sub TIESCALAR { my $c = shift; my $v = shift; bless \$v, $c }
+                sub FETCH { ${$_[0]} }
+                sub STORE { ${$_[0]} = $_[1] }
+                package Tie::StdScalar;
+                our @ISA = ('Tie::Scalar');
+                1;
+                "#,
+                "<Tie/Scalar.pm>",
+                SymId::MAIN,
+            );
+        }
+        "version" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package version;
+                sub parse { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
+                sub new { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
+                sub declare { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
+                sub qv { my $v = @_ > 1 ? $_[1] : $_[0]; bless { v => "$v" }, 'version' }
+                sub numify { $_[0]->{v} }
+                sub stringify { $_[0]->{v} }
+                sub is_strict {
+                    my $v = @_ > 1 ? $_[1] : $_[0];
+                    return 0 unless defined $v;
+                    return ($v =~ /\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\z/ || $v =~ /\Av(?:0|[1-9][0-9]*)(?:\.[0-9]{1,3}){2,}\z/) ? 1 : 0;
+                }
+                sub is_lax {
+                    my $v = @_ > 1 ? $_[1] : $_[0];
+                    return 0 unless defined $v;
+                    return ($v =~ /\A[0-9]+(?:\.[0-9]*)?(?:_[0-9]+)?\z/ || $v =~ /\A\.[0-9]+(?:_[0-9]+)?\z/ || $v =~ /\Av?[0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?\z/) ? 1 : 0;
+                }
+                1;
+                "#,
+                "<version.pm>",
+                SymId::MAIN,
+            );
+        }
+        "PerlIO" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package PerlIO::Layer;
+                sub find {
+                    my ($c, $name) = @_;
+                    return bless { name => $name }, $c if $name =~ /^(?:unix|stdio|perlio|crlf|raw|utf8|bytes|scalar|pop|mmap)$/;
+                    return undef;
+                }
+                sub NoWarnings { 0 }
+                package PerlIO;
+                1;
+                "#,
+                "<PerlIO.pm>",
+                SymId::MAIN,
+            );
+            let perlio_pkg = vm.interner.intern("PerlIO");
+            register_native(vm, perlio_pkg, "get_layers", perlio_get_layers, false);
+        }
+        "Errno" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package Errno;
+                our @EXPORT_OK = qw(
+                    EPERM ENOENT ESRCH EINTR EIO ENXIO E2BIG ENOEXEC EBADF ECHILD
+                    ENOMEM EACCES EFAULT EBUSY EEXIST EXDEV ENODEV ENOTDIR EISDIR
+                    EINVAL ENFILE EMFILE ENOTTY EFBIG ENOSPC ESPIPE EROFS EMLINK
+                    EPIPE EDOM ERANGE EAGAIN EWOULDBLOCK EOPNOTSUPP EADDRINUSE
+                    EADDRNOTAVAIL ECONNRESET ETIMEDOUT ECONNREFUSED ELOOP
+                    ENAMETOOLONG ENOTEMPTY ENOSYS
+                );
+                our %EXPORT_TAGS = (POSIX => \@EXPORT_OK);
+                sub EPERM () { 1 } sub ENOENT () { 2 } sub ESRCH () { 3 } sub EINTR () { 4 }
+                sub EIO () { 5 } sub ENXIO () { 6 } sub E2BIG () { 7 } sub ENOEXEC () { 8 }
+                sub EBADF () { 9 } sub ECHILD () { 10 }
+                sub ENOMEM () { 12 } sub EACCES () { 13 } sub EFAULT () { 14 }
+                sub EBUSY () { 16 } sub EEXIST () { 17 } sub EXDEV () { 18 }
+                sub ENODEV () { 19 } sub ENOTDIR () { 20 } sub EISDIR () { 21 }
+                sub EINVAL () { 22 } sub ENFILE () { 23 } sub EMFILE () { 24 }
+                sub ENOTTY () { 25 } sub EFBIG () { 27 } sub ENOSPC () { 28 }
+                sub ESPIPE () { 29 } sub EROFS () { 30 } sub EMLINK () { 31 }
+                sub EPIPE () { 32 } sub EDOM () { 33 } sub ERANGE () { 34 }
+                sub EAGAIN () { $^O eq 'darwin' ? 35 : 11 }
+                sub EWOULDBLOCK () { $^O eq 'darwin' ? 35 : 11 }
+                sub EADDRINUSE () { $^O eq 'darwin' ? 48 : 98 }
+                sub EADDRNOTAVAIL () { $^O eq 'darwin' ? 49 : 99 }
+                sub ECONNRESET () { $^O eq 'darwin' ? 54 : 104 }
+                sub ETIMEDOUT () { $^O eq 'darwin' ? 60 : 110 }
+                sub ECONNREFUSED () { $^O eq 'darwin' ? 61 : 111 }
+                sub ELOOP () { $^O eq 'darwin' ? 62 : 40 }
+                sub ENAMETOOLONG () { $^O eq 'darwin' ? 63 : 36 }
+                sub ENOTEMPTY () { $^O eq 'darwin' ? 66 : 39 }
+                sub ENOSYS () { $^O eq 'darwin' ? 78 : 38 }
+                sub EOPNOTSUPP () { $^O eq 'darwin' ? 102 : 95 }
+                1;
+                "#,
+                "<Errno.pm>",
+                SymId::MAIN,
+            );
+            let errno_pkg = vm.interner.intern("Errno");
+            register_native(vm, errno_pkg, "import", exporter_import, false);
+        }
+        "Perl::OSType" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package Perl::OSType;
+                our @EXPORT_OK = qw(os_type is_os_type);
+                sub os_type {
+                    my $os = shift // $^O;
+                    return 'Windows' if $os =~ /^(?:MSWin32|NetWare|symbian)$/i;
+                    return 'VMS' if $os =~ /^VMS$/i;
+                    return 'Unix';
+                }
+                sub is_os_type {
+                    my ($type, $os) = @_;
+                    return 0 unless defined $type;
+                    return os_type($os) eq $type ? 1 : 0;
+                }
+                1;
+                "#,
+                "<Perl/OSType.pm>",
+                SymId::MAIN,
+            );
+            let pkg = vm.interner.intern("Perl::OSType");
+            register_native(vm, pkg, "import", exporter_import, false);
+        }
+        "experimental" => {
+            let _ = vm.run_source_in_file(
+                "package experimental; sub import { 1 } sub unimport { 1 } 1;",
+                "<experimental.pm>",
+                SymId::MAIN,
+            );
+        }
+        "vmsish" => {
+            let _ = vm.run_source_in_file(
+                "package vmsish; sub import { 1 } sub unimport { 1 } 1;",
+                "<vmsish.pm>",
+                SymId::MAIN,
+            );
+        }
+        "NEXT" => {
+            let _ = vm.run_source_in_file("package NEXT; 1;", "<NEXT.pm>", SymId::MAIN);
+        }
+        _ => {}
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmResult<String> {
+    let mut out = String::new();
+    let mut idx = 0usize;
+
+    // 1. Optional leading scalar ref `\$prefix`
+    if let Some(&first) = ret_items.get(idx) {
+        if let Some(tid) = first.as_ref_target(&vm.heap) {
+            match vm.heap.get(tid) {
+                Some(HeapObj::ScalarCell(_)) => {
+                    let v = vm.read_cell_maybe_tied(tid)?;
+                    out.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+                    vm.heap.release(v);
+                    idx += 1;
+                }
+                Some(HeapObj::Str(s)) => {
+                    out.push_str(s);
+                    idx += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Optional filehandle (`IoObj`, `Glob` with `io`, or ref to `Glob`/`IoObj`)
+    let mut fh_lines: Option<Vec<String>> = None;
+    if let Some(&item) = ret_items.get(idx) {
+        let io_id_opt = item.as_heap().and_then(|id| match vm.heap.get(id) {
+            Some(HeapObj::Io(_)) => Some(id),
+            Some(HeapObj::Glob(g)) => g.io,
+            Some(HeapObj::Ref(tid)) => match vm.heap.get(*tid) {
+                Some(HeapObj::Io(_)) => Some(*tid),
+                Some(HeapObj::Glob(g)) => g.io,
+                _ => None,
+            },
+            _ => None,
+        });
+        if let Some(io_id) = io_id_opt {
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let got = match vm.heap.get_mut(io_id) {
+                    Some(HeapObj::Io(io)) => io.read_line_into(&mut line).unwrap_or(false),
+                    _ => false,
+                };
+                if got {
+                    lines.push(line);
+                } else {
+                    break;
+                }
+            }
+            fh_lines = Some(lines);
+            idx += 1;
+        }
+    }
+
+    // 3. Optional generator or filter coderef (`Closure`, optionally followed by `$state`)
+    if let Some(&item) = ret_items.get(idx) {
+        let is_code = item
+            .as_heap()
+            .and_then(|id| vm.heap.get(id))
+            .is_some_and(|o| matches!(o, HeapObj::Closure { .. }));
+        if is_code {
+            let topic_sym = vm.interner.intern("_");
+            let state_opt = ret_items.get(idx + 1).copied();
+            let saved_topic = vm.get_global_scalar(SymId::MAIN, topic_sym);
+            vm.heap.retain(saved_topic);
+            if let Some(lines) = fh_lines.take() {
+                // Filter coderef: called once per line with line in `$_`
+                for line in lines {
+                    let lv = vm.heap.alloc_str(line);
+                    vm.set_global_scalar(SymId::MAIN, topic_sym, lv);
+                    vm.heap.release(lv);
+                    let mut call_args = vec![item];
+                    if let Some(st) = state_opt {
+                        vm.heap.retain(st);
+                        call_args.push(st);
+                    }
+                    vm.heap.retain(item);
+                    let res = vm.call_value(item, call_args, Context::Scalar);
+                    let rv = match res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
+                            vm.heap.release(saved_topic);
+                            return Err(e);
+                        }
+                    };
+                    let keep = rv.is_truthy(&vm.heap);
+                    vm.heap.release(rv);
+                    if keep {
+                        let cur = vm.get_global_scalar(SymId::MAIN, topic_sym);
+                        out.push_str(&cur.to_perl_string(&vm.heap, &vm.interner));
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                // Generator coderef: repeatedly populates `$_` and returns truthy until EOF
+                for _ in 0..100_000 {
+                    let empty = vm.heap.alloc_str(String::new());
+                    vm.set_global_scalar(SymId::MAIN, topic_sym, empty);
+                    vm.heap.release(empty);
+                    let mut call_args = vec![item];
+                    if let Some(st) = state_opt {
+                        vm.heap.retain(st);
+                        call_args.push(st);
+                    }
+                    vm.heap.retain(item);
+                    let res = vm.call_value(item, call_args, Context::Scalar);
+                    let rv = match res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
+                            vm.heap.release(saved_topic);
+                            return Err(e);
+                        }
+                    };
+                    let keep = rv.is_truthy(&vm.heap);
+                    vm.heap.release(rv);
+                    if !keep {
+                        break;
+                    }
+                    let cur = vm.get_global_scalar(SymId::MAIN, topic_sym);
+                    if cur.is_defined(&vm.heap) {
+                        out.push_str(&cur.to_perl_string(&vm.heap, &vm.interner));
+                    }
+                }
+            }
+            vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
+            vm.heap.release(saved_topic);
+            return Ok(out);
+        }
+    }
+
+    if let Some(lines) = fh_lines {
+        for l in lines {
+            out.push_str(&l);
+        }
+    } else if out.is_empty() && idx < ret_items.len() {
+        // Fallback: plain string source
+        if ret_items[idx].is_defined(&vm.heap) {
+            out.push_str(&ret_items[idx].to_perl_string(&vm.heap, &vm.interner));
+        }
+    }
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
 fn register_native_module(vm: &mut Vm, name: &str) -> bool {
     let pkg = vm.interner.intern(name);
-    match name {
+    let matched = match name {
         "Exporter" => {
             register_native(vm, pkg, "import", exporter_import, false);
             true
@@ -913,12 +1262,21 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("LOCK_EX", 2),
                 ("LOCK_NB", 4),
                 ("LOCK_UN", 8),
+                ("S_IFMT", 0o170000),
+                ("S_IFIFO", 0o010000),
+                ("S_IFCHR", 0o020000),
+                ("S_IFDIR", 0o040000),
+                ("S_IFBLK", 0o060000),
+                ("S_IFREG", 0o100000),
+                ("S_IFLNK", 0o120000),
+                ("S_IFSOCK", 0o140000),
             ];
             for (cname, cval) in consts {
                 register_const(vm, pkg, cname, Value::from_i48_unchecked(cval as i64), true);
             }
             register_export_tag(vm, pkg, "flock", &["LOCK_SH", "LOCK_EX", "LOCK_NB", "LOCK_UN"]);
             register_export_tag(vm, pkg, "seek", &["SEEK_SET", "SEEK_CUR", "SEEK_END"]);
+            register_export_tag(vm, pkg, "mode", &["S_IFMT", "S_IFIFO", "S_IFCHR", "S_IFDIR", "S_IFBLK", "S_IFREG", "S_IFLNK", "S_IFSOCK"]);
             true
         }
         "Socket" => {
@@ -1463,6 +1821,21 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "eq_set", tm_eq_set, true);
             true
         }
+        "Unicode::UCD" => {
+            register_native(vm, pkg, "UnicodeVersion", ucd_unicode_version, false);
+            register_native(vm, pkg, "prop_invmap", ucd_prop_invmap, false);
+            register_native(vm, pkg, "all_casefolds", ucd_all_casefolds, false);
+            let max_cp_sym = vm.interner.intern("MAX_CP");
+            vm.set_global_scalar(pkg, max_cp_sym, Value::from_i48_unchecked(0x10FFFF));
+            let ok_id = vm.get_global_array(pkg, SymId::EXPORT_OK);
+            for nm in ["UnicodeVersion", "prop_invmap", "all_casefolds"] {
+                let sv = vm.heap.alloc_str(nm.to_owned());
+                if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(ok_id) {
+                    arr.push(sv);
+                }
+            }
+            true
+        }
         "Encode" => {
             register_native(vm, pkg, "decode", encode_decode, true);
             register_native(vm, pkg, "encode", encode_encode, true);
@@ -1474,7 +1847,14 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         _ => false,
+    };
+    if matched {
+        let import_sym = vm.interner.intern("import");
+        if vm.find_sub_in_pkg(pkg, import_sym).is_none() {
+            register_native(vm, pkg, "import", exporter_import, false);
+        }
     }
+    matched
 }
 
 // =========================================================================
@@ -4614,4 +4994,153 @@ fn encode_utf8_off(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         vm.heap.release(nv);
     }
     Ok(if was_utf8 { Value::ONE } else { Value::FALSE })
+}
+
+pub(crate) fn titlecase_char_string(c: char) -> String {
+    match c {
+        '\u{01C4}' | '\u{01C5}' | '\u{01C6}' => "\u{01C5}".to_owned(),
+        '\u{01C7}' | '\u{01C8}' | '\u{01C9}' => "\u{01C8}".to_owned(),
+        '\u{01CA}' | '\u{01CB}' | '\u{01CC}' => "\u{01CB}".to_owned(),
+        '\u{01F1}' | '\u{01F2}' | '\u{01F3}' => "\u{01F2}".to_owned(),
+        _ => c.to_uppercase().to_string(),
+    }
+}
+
+fn ucd_unicode_version(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(vm.heap.alloc_str("15.1.0".to_owned()))
+}
+
+fn ucd_prop_invmap(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let prop = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let mode = match prop.to_ascii_lowercase().replace(['_', '-', ' '], "").as_str() {
+        "lowercasemapping" | "lc" => 0u8,
+        "uppercasemapping" | "uc" => 1u8,
+        "titlecasemapping" | "tc" => 2u8,
+        "casefolding" | "cf" => 3u8,
+        _ => return Ok(Value::UNDEF),
+    };
+
+    let mut invlist: Vec<Value> = Vec::with_capacity(2048);
+    let mut invmap: Vec<Value> = Vec::with_capacity(2048);
+    // Track open range: None = default(0), Some(delta) = simple single-char delta
+    let mut cur_kind: Option<Option<i64>> = None; // None = not started; Some(None) = default(0); Some(Some(delta)) = simple delta
+
+    for cp in 0u32..=0x10FFFF {
+        let mapped: Option<Vec<u32>> = if let Some(ch) = char::from_u32(cp) {
+            let out_chars: Vec<u32> = match mode {
+                0 => ch.to_lowercase().map(|c| c as u32).collect(),
+                1 => ch.to_uppercase().map(|c| c as u32).collect(),
+                2 => titlecase_char_string(ch).chars().map(|c| c as u32).collect(),
+                _ => {
+                    // Full case folding: `ß` -> "ss", etc., falling back to lowercase
+                    match ch {
+                        '\u{00DF}' => vec![b's' as u32, b's' as u32],
+                        '\u{1E9E}' => vec![b's' as u32, b's' as u32],
+                        _ => ch.to_lowercase().map(|c| c as u32).collect(),
+                    }
+                }
+            };
+            if out_chars.len() == 1 && out_chars[0] == cp {
+                None
+            } else {
+                Some(out_chars)
+            }
+        } else {
+            None
+        };
+
+        match mapped {
+            None => {
+                if cur_kind != Some(None) {
+                    invlist.push(Value::from_i48_unchecked(cp as i64));
+                    invmap.push(Value::ZERO);
+                    cur_kind = Some(None);
+                }
+            }
+            Some(ref v) if v.len() == 1 => {
+                let delta = (v[0] as i64) - (cp as i64);
+                if cur_kind != Some(Some(delta)) {
+                    invlist.push(Value::from_i48_unchecked(cp as i64));
+                    invmap.push(Value::from_i48_unchecked(v[0] as i64));
+                    cur_kind = Some(Some(delta));
+                }
+            }
+            Some(v) => {
+                invlist.push(Value::from_i48_unchecked(cp as i64));
+                let arr_vals: Vec<Value> = v
+                    .into_iter()
+                    .map(|c| Value::from_i48_unchecked(c as i64))
+                    .collect();
+                let aid = vm.heap.alloc(HeapObj::Array(arr_vals));
+                let aref = vm.heap.alloc_ref(aid);
+                vm.heap.release_id(aid);
+                invmap.push(aref);
+                cur_kind = None; // Multi-char mapping is always a 1-element range
+            }
+        }
+    }
+    invlist.push(Value::from_i48_unchecked(0x110000));
+    invmap.push(Value::ZERO);
+
+    let il_id = vm.heap.alloc(HeapObj::Array(invlist));
+    let il_ref = vm.heap.alloc_ref(il_id);
+    vm.heap.release_id(il_id);
+
+    let im_id = vm.heap.alloc(HeapObj::Array(invmap));
+    let im_ref = vm.heap.alloc_ref(im_id);
+    vm.heap.release_id(im_id);
+
+    let fmt_v = vm.heap.alloc_str("a".to_owned());
+    let def_v = Value::ZERO;
+
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        vm.list_buf.extend_from_slice(&[il_ref, im_ref, fmt_v, def_v]);
+        vm.list_written = true;
+        Ok(Value::from_i48_unchecked(4))
+    } else {
+        vm.heap.release(il_ref);
+        vm.heap.release(im_ref);
+        vm.heap.release(fmt_v);
+        Ok(Value::from_i48_unchecked(4))
+    }
+}
+
+fn ucd_all_casefolds(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let mut top = crate::gc::PerlHash::new();
+    for cp in 0u32..=0x10FFFF {
+        let Some(ch) = char::from_u32(cp) else { continue };
+        let folded: Vec<u32> = match ch {
+            '\u{00DF}' | '\u{1E9E}' => vec![b's' as u32, b's' as u32],
+            _ => ch.to_lowercase().map(|c| c as u32).collect(),
+        };
+        if folded.len() == 1 && folded[0] == cp {
+            continue;
+        }
+        let mut entry = crate::gc::PerlHash::new();
+        let code_hex = format!("{:04X}", cp);
+        let full_hex = folded
+            .iter()
+            .map(|c| format!("{:04X}", c))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let status = if folded.len() > 1 { "F" } else { "C" };
+        let simple_hex = if folded.len() == 1 { full_hex.clone() } else { String::new() };
+        entry.insert("code".to_owned(), vm.heap.alloc_str(code_hex));
+        entry.insert("status".to_owned(), vm.heap.alloc_str(status.to_owned()));
+        entry.insert("mapping".to_owned(), vm.heap.alloc_str(full_hex.clone()));
+        entry.insert("full".to_owned(), vm.heap.alloc_str(full_hex));
+        entry.insert("simple".to_owned(), vm.heap.alloc_str(simple_hex));
+        let ehid = vm.heap.alloc(HeapObj::Hash(entry));
+        let eref = vm.heap.alloc_ref(ehid);
+        vm.heap.release_id(ehid);
+        top.insert(cp.to_string(), eref);
+    }
+    let hid = vm.heap.alloc(HeapObj::Hash(top));
+    let rv = vm.heap.alloc_ref(hid);
+    vm.heap.release_id(hid);
+    Ok(rv)
 }

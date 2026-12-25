@@ -25,6 +25,8 @@ pub struct RunConfig {
     pub preload_mods: Vec<(String, Option<String>)>,
     pub warnings: bool,
     pub taint_mode: i8,
+    pub unicode_flags: Option<u32>,
+    pub unicode_raw: Option<String>,
     pub check_only: bool,
     pub switch_vars: bool,
     pub enable_features: bool,
@@ -182,7 +184,14 @@ impl RunConfig {
                         }
                     }
                     'U' | 'f' | 'S' => {}
-                    'C' | 'd' | 'D' => break,
+                    'C' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        let mask = parse_unicode_switch(&rest)?;
+                        cfg.unicode_flags = Some(mask);
+                        cfg.unicode_raw = Some(format!("C{}", rest));
+                        break;
+                    }
+                    'd' | 'D' => break,
                     other => {
                         return Err(format!("Unrecognized switch: -{}", other));
                     }
@@ -202,15 +211,15 @@ impl RunConfig {
         Ok(cfg)
     }
 
-    fn apply_shebang_switches(&mut self, first_line: &str) {
+    fn apply_shebang_switches(&mut self, first_line: &str, script_name: &str) -> Result<(), String> {
         let rest = first_line.trim_start_matches("#!").trim();
         // Only parse shebang switches if the interpreter contains "perl" (classic Perl 5 rule)
         let mut parts = rest.split_whitespace();
         let Some(interp) = parts.next() else {
-            return;
+            return Ok(());
         };
         if !interp.contains("perl") {
-            return;
+            return Ok(());
         }
         let mut sw_args: Vec<String> = Vec::new();
         for tok in parts {
@@ -225,23 +234,41 @@ impl RunConfig {
             }
         }
         if sw_args.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(sb) = RunConfig::parse(&sw_args) {
-            if sb.loop_n { self.loop_n = true; }
-            if sb.loop_p { self.loop_p = true; }
-            if sb.autosplit { self.autosplit = true; }
-            if sb.field_sep.is_some() && self.field_sep.is_none() { self.field_sep = sb.field_sep; }
-            if sb.line_end { self.line_end = true; }
-            if sb.irs_override.is_some() && self.irs_override.is_none() { self.irs_override = sb.irs_override; }
-            if sb.inplace_ext.is_some() && self.inplace_ext.is_none() { self.inplace_ext = sb.inplace_ext; }
-            if sb.warnings { self.warnings = true; }
-            if sb.taint_mode != 0 && self.taint_mode == 0 { self.taint_mode = sb.taint_mode; }
-            if sb.switch_vars { self.switch_vars = true; }
-            if sb.enable_features { self.enable_features = true; }
-            self.inc_dirs.extend(sb.inc_dirs);
-            self.preload_mods.extend(sb.preload_mods);
+        match RunConfig::parse(&sw_args) {
+            Ok(sb) => {
+                if let Some(sb_u) = sb.unicode_flags {
+                    let cli_u = self.unicode_flags.unwrap_or(0);
+                    if sb_u != cli_u {
+                        let raw = sb.unicode_raw.as_deref().unwrap_or("C");
+                        return Err(format!(
+                            "Too late for \"-{}\" option at {} line 1.",
+                            raw, script_name
+                        ));
+                    }
+                }
+                if sb.loop_n { self.loop_n = true; }
+                if sb.loop_p { self.loop_p = true; }
+                if sb.autosplit { self.autosplit = true; }
+                if sb.field_sep.is_some() && self.field_sep.is_none() { self.field_sep = sb.field_sep; }
+                if sb.line_end { self.line_end = true; }
+                if sb.irs_override.is_some() && self.irs_override.is_none() { self.irs_override = sb.irs_override; }
+                if sb.inplace_ext.is_some() && self.inplace_ext.is_none() { self.inplace_ext = sb.inplace_ext; }
+                if sb.warnings { self.warnings = true; }
+                if sb.taint_mode != 0 && self.taint_mode == 0 { self.taint_mode = sb.taint_mode; }
+                if sb.switch_vars { self.switch_vars = true; }
+                if sb.enable_features { self.enable_features = true; }
+                self.inc_dirs.extend(sb.inc_dirs);
+                self.preload_mods.extend(sb.preload_mods);
+            }
+            Err(e) => {
+                if e.contains("for -C option") {
+                    return Err(e);
+                }
+            }
         }
+        Ok(())
     }
 
     pub fn build_source(&mut self) -> Result<(String, String), String> {
@@ -250,7 +277,18 @@ impl RunConfig {
 
     fn build_source_with_stdin(&mut self, stdin_override: Option<&[u8]>) -> Result<(String, String), String> {
         let (mut body, name) = if !self.eval_exprs.is_empty() {
-            (self.eval_exprs.join(";\n"), "-e".to_owned())
+            let mut joined = String::new();
+            for (idx, expr) in self.eval_exprs.iter().enumerate() {
+                if idx > 0 {
+                    if self.eval_exprs[idx - 1].starts_with("#!") {
+                        joined.push('\n');
+                    } else {
+                        joined.push_str(";\n");
+                    }
+                }
+                joined.push_str(expr);
+            }
+            (joined, "-e".to_owned())
         } else if let Some(ref p) = self.script_path {
             if p == "-" {
                 if let Some(bytes) = stdin_override {
@@ -310,11 +348,11 @@ impl RunConfig {
         if body.starts_with("#!") {
             if let Some(nl) = body.find('\n') {
                 let first_line = body[..nl].to_owned();
-                self.apply_shebang_switches(&first_line);
+                self.apply_shebang_switches(&first_line, &name)?;
                 body = body[nl..].to_owned();
             } else {
                 let first_line = body.clone();
-                self.apply_shebang_switches(&first_line);
+                self.apply_shebang_switches(&first_line, &name)?;
                 body.clear();
             }
         }
@@ -419,6 +457,39 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         taint_sym,
         crate::value::Value::from_i48_unchecked(cfg.taint_mode as i64),
     );
+    let uni_mask = cfg.unicode_flags.unwrap_or(0);
+    vm.unicode_flags = uni_mask;
+    vm.main_file_name = cfg.script_path.clone().unwrap_or_else(|| "-e".to_owned());
+    let uni_sym = vm.interner.intern("^UNICODE");
+    vm.set_global_scalar(
+        SymId::MAIN,
+        uni_sym,
+        crate::value::Value::from_i48_unchecked(uni_mask as i64),
+    );
+    if (uni_mask & 1) != 0 {
+        let sym = vm.interner.intern("STDIN");
+        if let Some(io_id) = vm.get_std_io(sym) {
+            if let Some(crate::gc::HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+                io.utf8_layer = true;
+            }
+        }
+    }
+    if (uni_mask & 2) != 0 {
+        let sym = vm.interner.intern("STDOUT");
+        if let Some(io_id) = vm.get_std_io(sym) {
+            if let Some(crate::gc::HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+                io.utf8_layer = true;
+            }
+        }
+    }
+    if (uni_mask & 4) != 0 {
+        let sym = vm.interner.intern("STDERR");
+        if let Some(io_id) = vm.get_std_io(sym) {
+            if let Some(crate::gc::HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+                io.utf8_layer = true;
+            }
+        }
+    }
 
     if cfg.enable_features {
         vm.initial_current_sub = true;
@@ -833,4 +904,37 @@ pub fn execute_cli(args: &[String]) -> i32 {
     // skip tearing down heap/interner allocations after END + DESTROY + IO flush completed.
     std::mem::forget(vm);
     code
+}
+
+fn parse_unicode_switch(rest: &str) -> Result<u32, String> {
+    if rest.is_empty() {
+        return Ok(31); // I|O|E|i|o (classic Perl 5 bare `-C`)
+    }
+    if rest.chars().all(|c| c.is_ascii_digit()) {
+        if rest.len() > 1 && rest.starts_with('0') {
+            return Err(format!("Invalid number '{}' for -C option.", rest));
+        }
+        return rest
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid number '{}' for -C option.", rest));
+    }
+    let mut mask: u32 = 0;
+    for ch in rest.chars() {
+        match ch {
+            'I' => mask |= 1,
+            'O' => mask |= 2,
+            'E' => mask |= 4,
+            'S' => mask |= 7,
+            'i' => mask |= 8,
+            'o' => mask |= 16,
+            'D' => mask |= 24,
+            'A' => mask |= 32,
+            'L' => mask |= 64,
+            'a' => mask |= 256,
+            other => {
+                return Err(format!("Unknown Unicode option letter '{}'\n", other));
+            }
+        }
+    }
+    Ok(mask)
 }

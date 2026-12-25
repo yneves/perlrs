@@ -1461,10 +1461,23 @@ impl Lexer {
                         }
                     }
                     // Hexadecimal floating-point literal: `0x1.fp-2`, `0x0p0`, `0x1.0P+4`
-                    let is_hex_frac = self.peek() == Some('.')
-                        && self.peek_at(1) != Some('.')
-                        && self.peek_at(1).map(|c| c.is_ascii_hexdigit() || c == 'p' || c == 'P').unwrap_or(false);
-                    if is_hex_frac || matches!(self.peek(), Some('p' | 'P')) {
+                    // Per Perl 5 grammar, a `p`/`P` exponent is REQUIRED for a hex float;
+                    // without `p`/`P`, `0xc.3` is `0xc . 3` (string concatenation `"123"`).
+                    let has_hex_exp = {
+                        let mut k = 0usize;
+                        if self.peek_at(k) == Some('.') && self.peek_at(k + 1) != Some('.') {
+                            k += 1;
+                            while let Some(c) = self.peek_at(k) {
+                                if c.is_ascii_hexdigit() || c == '_' {
+                                    k += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        matches!(self.peek_at(k), Some('p' | 'P'))
+                    };
+                    if has_hex_exp {
                         let mut frac = String::new();
                         if self.peek() == Some('.') {
                             self.bump();
@@ -1478,6 +1491,9 @@ impl Lexer {
                                     break;
                                 }
                             }
+                        }
+                        if hex.is_empty() && frac.is_empty() {
+                            return Err(format!("Missing hexadecimal digits in floating point literal at line {}", self.line));
                         }
                         let mut exp: i32 = 0;
                         if matches!(self.peek(), Some('p' | 'P')) {
@@ -1502,7 +1518,10 @@ impl Lexer {
                                     break;
                                 }
                             }
-                            let e_abs = exp_str.parse::<i32>().unwrap_or(0);
+                            if exp_str.is_empty() {
+                                return Err(format!("Missing exponent in hexadecimal floating point literal at line {}", self.line));
+                            }
+                            let e_abs = exp_str.parse::<i32>().unwrap_or(i32::MAX / 2);
                             exp = if neg_exp { -e_abs } else { e_abs };
                         }
                         let mut val = 0.0f64;
@@ -1514,8 +1533,21 @@ impl Lexer {
                             val += (ch.to_digit(16).unwrap_or(0) as f64) * scale;
                             scale /= 16.0;
                         }
-                        let fval = if val == 0.0 { 0.0 } else { val * 2.0f64.powi(exp) };
+                        let fval = if val == 0.0 {
+                            0.0
+                        } else if exp > 1024 {
+                            f64::INFINITY
+                        } else if exp < -1075 {
+                            0.0
+                        } else {
+                            val * 2.0f64.powi(exp)
+                        };
                         return Ok(TokenKind::Float(fval));
+                    }
+                    if hex.is_empty() {
+                        if self.peek() == Some('.') {
+                            return Err(format!("Bareword found where operator expected at line {}", self.line));
+                        }
                     }
                     let val = i64::from_str_radix(&hex, 16)
                         .or_else(|_| u64::from_str_radix(&hex, 16).map(|u| u as i64))

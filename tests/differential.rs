@@ -2803,3 +2803,147 @@ fn diff_round7_wave7b_parity_fixes() {
         "#,
     );
 }
+
+#[test]
+fn round8_verifier_gaps_and_parity() {
+    assert_matches_perl(
+        "round8_verifier_gaps_and_parity",
+        r#"
+            use strict;
+            use warnings;
+
+            # GAP-18: Native module Exporter::import + Errno constants
+            require Errno;
+            import Errno qw(EACCES EISDIR);
+            my $errno_ok = (EACCES() > 0 && EISDIR() > 0 && EACCES() != EISDIR()) ? 1 : 0;
+
+            # GAP-19: (?{...}) alternation under /g, lookahead context, and branch-2 backrefs
+            my ($g1, $g2) = (0, 0);
+            my @gm = ("ab ab" =~ /(a)(?{ $g1++ })|(b)(?{ $g2++ })/g);
+            my $gm_s = join(",", map { defined($_) ? $_ : "U" } @gm);
+            my $la = 0;
+            "ab" =~ /a(?=b)(?{ $la = 1 })|a(?{ $la = 2 })/;
+            my $br = 0;
+            my $cap2 = "";
+            if ("bb" =~ /(a)\1(?{ $br = 1 })|(b)\2(?{ $br = 2; $cap2 = $2 })/) {
+                $br += 0;
+            }
+
+            # GAP-20: %! live refresh (copy/values/each) + SvREADONLY hash elem + no warnings 'redefine' vs prototype
+            $! = EACCES();
+            my %ecopy = %!;
+            my @nz = grep { $ecopy{$_} } keys %ecopy;
+            my $vc = scalar(grep { $_ } values %!);
+            my $ec = 0;
+            while (my ($k, $v) = each %!) { $ec++ if $v; }
+            my $errno_hash = join(":", (grep { $_ eq "EACCES" } @nz) ? "EACCES" : "NONE", $vc, $ec);
+
+            my %ro = (a => 1);
+            Internals::SvREADONLY($ro{a}, 1);
+            my $ro1 = eval { sub { $_[0] = 99 }->($ro{a}); "OK" } // ($@ =~ /Modification of a read-only/ ? "RO" : "ERR");
+            my $ro2 = eval { sub { $_[0]++ }->($ro{a}); "OK" } // ($@ =~ /Modification of a read-only/ ? "RO" : "ERR");
+
+            my $pw = "";
+            {
+                local $SIG{__WARN__} = sub { $pw .= $_[0] };
+                no warnings 'redefine';
+                eval 'sub r8_p ($) { 1 } sub r8_p ($$) { 2 }';
+            }
+            my $proto_warn = ($pw =~ /Prototype mismatch/ && $pw !~ /redefined/) ? 1 : 0;
+
+            # GAP-22 + UNK-01: f(undef) + eval + deterministic DESTROY + generation-guarded tied array slots
+            sub r8_sink { my $v = shift }
+            r8_sink(undef);
+            my $r8_e = eval "sub { 1 }";
+            my $td = 0;
+            {
+                package R8TieS;
+                sub TIESCALAR { bless { v => $_[1] }, $_[0] }
+                sub FETCH { $_[0]{v} }
+                sub STORE { $_[0]{v} = $_[1] }
+                package R8Obj;
+                sub DESTROY { $td++ }
+                package R8TieA;
+                sub TIEARRAY { bless [], $_[0] }
+                sub FETCHSIZE { die "stale_tie" }
+            }
+            my $d_in_loop = "";
+            for (0..1) {
+                $td = 0;
+                my $obj = bless {}, 'R8Obj';
+                undef $obj;
+                $d_in_loop .= $td;
+            }
+            {
+                tie my $ts, 'R8TieS', bless({}, 'R8Obj');
+                $ts = 42;
+            }
+            {
+                tie my @ta, 'R8TieA';
+                eval { my $n = scalar @ta; };
+            }
+            my $after_tie = sub { scalar(@_) }->(10, 20, 30);
+
+            # GAP-23: Non-constant empty-proto sub in `do {} until check` must not pre-call
+            my $n23 = 0;
+            sub r8_check () { ++$n23 >= 3 }
+            my $iters23 = 0;
+            do { $iters23++ } until r8_check;
+
+            # GAP-24: @INC array order & coderef hook returning scalar ref AND generator coderef
+            my $hook_called = 0;
+            {
+                local @INC = (@INC, sub {
+                    my ($self, $f) = @_;
+                    $hook_called++ if $f eq "strict.pm";
+                    if ($f eq "R8HookMod.pm") {
+                        my $src = "package R8HookMod; sub ans { 123 } 1;\n";
+                        return \$src;
+                    }
+                    if ($f eq "R8GenMod.pm") {
+                        my @lines = ("package R8GenMod;\n", "sub val { 456 }\n", "1;\n");
+                        return sub { $_ = shift @lines; defined $_ ? 1 : 0 };
+                    }
+                    return;
+                });
+                delete $INC{"strict.pm"};
+                require strict;
+                require R8HookMod;
+                require R8GenMod;
+            }
+            my $hook_ans = R8HookMod::ans() . ":" . R8GenMod::val();
+
+            # GAP-25: Block (`my $m = ...`) & `if` block match var localization including @-/@+/$+
+            "abcd" =~ /(b)(c)/;
+            my $m_before = join("|", $&, $+, "@-", "@+", "$1$2");
+            { my $m = ("xyz" =~ /(y)/); }
+            my $m_after_blk = join("|", $&, $+, "@-", "@+", "$1$2");
+            if (1) { "xyz" =~ /(z)/; }
+            my $m_after_if = join("|", $&, $+, "@-", "@+", "$1$2");
+
+            # Unicode multi-char casefold (/iu) + :const anon sub
+            my $ufold = join("",
+                ("\x{00DF}" =~ /^\x{0073}\x{0073}$/iu ? 1 : 0),
+                ("ss" =~ /^[\x{00DF}]$/iu ? 1 : 0),
+                ("\x{0130}" =~ /^\x{0069}\x{0307}$/iu ? 1 : 0),
+                ("k" =~ /^[\x{212A}]$/iu ? 1 : 0),
+            );
+            my $cv = 10;
+            no warnings 'experimental::const_attr';
+            my $csub = sub :const { $cv };
+            $cv = 99;
+            my $const_ans = $csub->();
+
+            print join(";",
+                "G18=$errno_ok",
+                "G19=$g1:$g2:$gm_s:$la:$br:$cap2",
+                "G20=$errno_hash:$ro1:$ro2:$proto_warn",
+                "G22=$d_in_loop:$td:$after_tie",
+                "G23=$iters23:$n23",
+                "G24=$hook_called:$hook_ans",
+                "G25=" . ($m_before eq $m_after_blk && $m_before eq $m_after_if ? $m_before : "DIFF"),
+                "W8B=$ufold:$const_ans",
+            ), "\n";
+        "#,
+    );
+}

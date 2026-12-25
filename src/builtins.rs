@@ -45,7 +45,11 @@ thread_local! {
 
 #[inline]
 pub(crate) fn set_os_errno(vm: &mut Vm, errno: i32) {
-    let msg = crate::platform::os_strerror(errno);
+    let msg = if errno == 0 {
+        String::new()
+    } else {
+        crate::platform::os_strerror(errno)
+    };
     let dv = vm.heap.alloc(HeapObj::DualVar {
         num: errno as f64,
         iv: Some(errno as i64),
@@ -116,6 +120,9 @@ pub(crate) fn latin1_utf8_into_raw(bytes: &[u8], out: &mut Vec<u8>) {
 
 #[inline]
 pub(crate) fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
+    if s.contains('\u{10FFFE}') {
+        return decode_extended_utf8_sentinels(s);
+    }
     if is_utf8 || s.is_ascii() {
         return s.as_bytes().to_vec();
     }
@@ -127,6 +134,62 @@ pub(crate) fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
         latin1_utf8_into_raw(bytes, &mut out);
         out
     }
+}
+
+fn encode_perl_ext_utf8(cp: u64, out: &mut Vec<u8>) {
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x200000 {
+        out.push((0xF0 | (cp >> 18)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x4000000 {
+        out.push((0xF8 | (cp >> 24)) as u8);
+        out.push((0x80 | ((cp >> 18) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x80000000 {
+        out.push((0xFC | (cp >> 30)) as u8);
+        out.push((0x80 | ((cp >> 24) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 18) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        out.push(0xFE);
+        for shift in [30u32, 24, 18, 12, 6, 0] {
+            out.push((0x80 | ((cp >> shift) & 0x3F)) as u8);
+        }
+    }
+}
+
+fn decode_extended_utf8_sentinels(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('\u{10FFFE}') {
+        out.extend_from_slice(&rest.as_bytes()[..pos]);
+        let after = &rest[pos + '\u{10FFFE}'.len_utf8()..];
+        if let Some(end) = after.find('\u{10FFFF}') {
+            if let Ok(cp) = u64::from_str_radix(&after[..end], 16) {
+                encode_perl_ext_utf8(cp, &mut out);
+                rest = &after[end + '\u{10FFFF}'.len_utf8()..];
+                continue;
+            }
+        }
+        out.extend_from_slice('\u{10FFFE}'.encode_utf8(&mut [0u8; 4]).as_bytes());
+        rest = after;
+    }
+    out.extend_from_slice(rest.as_bytes());
+    out
 }
 
 pub(crate) fn resolve_io_id_ext(vm: &Vm, v: Value) -> Option<GcId> {
@@ -438,6 +501,15 @@ fn format_bytes_for_io(vm: &Vm, fh_val: Option<Value>, text: &str, text_is_utf8:
     out
 }
 
+fn is_combining_mark(c: char) -> bool {
+    let cp = c as u32;
+    (0x0300..=0x036F).contains(&cp)
+        || (0x1AB0..=0x1AFF).contains(&cp)
+        || (0x1DC0..=0x1DFF).contains(&cp)
+        || (0x20D0..=0x20FF).contains(&cp)
+        || (0xFE20..=0xFE2F).contains(&cp)
+}
+
 pub fn call_builtin(
     vm: &mut Vm,
     id: BuiltinId,
@@ -480,8 +552,18 @@ pub fn call_builtin(
             }
             let mut out = String::new();
             let mut any_utf8 = false;
+            let warn_uninit = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
+                || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
             if args.is_empty() {
                 let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+                if !u.is_defined(&vm.heap) && warn_uninit {
+                    let msg = format!(
+                        "Use of uninitialized value $_ in print at {} line {}.\n",
+                        vm.current_file(),
+                        vm.current_line()
+                    );
+                    let _ = vm.emit_runtime_warning(msg);
+                }
                 if crate::stdlib::is_utf8_flagged(vm, u) {
                     any_utf8 = true;
                 }
@@ -490,6 +572,14 @@ pub fn call_builtin(
                 for (i, &a) in args.iter().enumerate() {
                     if i > 0 && !ofs.is_empty() {
                         out.push_str(&ofs);
+                    }
+                    if !a.is_defined(&vm.heap) && warn_uninit {
+                        let msg = format!(
+                            "Use of uninitialized value in print at {} line {}.\n",
+                            vm.current_file(),
+                            vm.current_line()
+                        );
+                        let _ = vm.emit_runtime_warning(msg);
                     }
                     if crate::stdlib::is_utf8_flagged(vm, a) {
                         any_utf8 = true;
@@ -516,8 +606,12 @@ pub fn call_builtin(
             } else {
                 None
             };
-            vm.write_to_handle(fwd_fh, &bytes)?;
-            Ok(Value::ONE)
+            let ok = vm.write_to_handle_checked(fwd_fh, &bytes)?;
+            if ok {
+                Ok(Value::ONE)
+            } else {
+                Ok(vm.heap.alloc_str_val(""))
+            }
         }
         BuiltinId::Bless => {
             let Some(&r) = args.first() else {
@@ -587,8 +681,12 @@ fn call_builtin_rest(
                     .map(Value::from_heap)
                     .unwrap_or(f)
             });
-            vm.write_to_handle(fwd_fh, &bytes)?;
-            Ok(Value::ONE)
+            let ok = vm.write_to_handle_checked(fwd_fh, &bytes)?;
+            if ok {
+                Ok(Value::ONE)
+            } else {
+                Ok(vm.heap.alloc_str_val(""))
+            }
         }
         BuiltinId::Sprintf => {
             if args.is_empty() {
@@ -668,23 +766,24 @@ fn call_builtin_rest(
                 #[cfg(all(unix, not(target_arch = "wasm32")))]
                 {
                     let cpid = child.id() as i32;
+                    let mut child_guard = std::mem::ManuallyDrop::new(child);
                     loop {
                         match crate::platform::os_waitpid(cpid, 0) {
                             Ok((_, raw)) => {
-                                std::mem::forget(child);
                                 vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(raw as i64));
                                 if raw != 0 {
+                                    set_os_errno(vm, 0);
                                     close_ok = false;
                                 }
                                 break;
                             }
                             Err(4) => {
-                                // EINTR: dispatch pending signal handlers (e.g. SIGALRM)
+                                // EINTR: dispatch pending signal handlers (e.g. SIGALRM) and retry waitpid!
                                 if vm.has_sig_handlers && crate::platform::has_pending_signals() {
-                                    let _ = std::mem::ManuallyDrop::new(child);
-                                    vm.dispatch_pending_signals()?;
-                                    // Unreached if handler died; if handler returned, cannot reuse child; wait again
-                                    break;
+                                    if let Err(e) = vm.dispatch_pending_signals() {
+                                        let _ = &mut child_guard;
+                                        return Err(e);
+                                    }
                                 }
                             }
                             Err(errno) => {
@@ -701,6 +800,7 @@ fn call_builtin_rest(
                         let raw = status.code().unwrap_or(0) << 8;
                         vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(raw as i64));
                         if raw != 0 {
+                            set_os_errno(vm, 0);
                             close_ok = false;
                         }
                     }
@@ -1154,6 +1254,28 @@ fn call_builtin_rest(
             if !v.is_defined(&vm.heap) {
                 return Ok(Value::UNDEF);
             }
+            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                if let Some(res) = vm.call_unary_overload(v, "\"\"") {
+                    let rv = res?;
+                    if !rv.is_defined(&vm.heap) {
+                        let warn_uninit = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
+                            || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
+                        if warn_uninit {
+                            let msg = format!(
+                                "Use of uninitialized value in length at {} line {}.\n",
+                                vm.current_file(),
+                                vm.current_line()
+                            );
+                            let _ = vm.emit_runtime_warning(msg);
+                        }
+                        return Ok(Value::ZERO);
+                    }
+                    let s = rv.to_perl_string(&vm.heap, &vm.interner);
+                    let len = if s.is_ascii() { s.len() as i64 } else { s.chars().count() as i64 };
+                    vm.heap.release(rv);
+                    return Ok(Value::from_i48_unchecked(len));
+                }
+            }
             if let Some(sid) = v.as_heap() {
                 if let Some(is_asc) = vm.heap.str_is_ascii(sid) {
                     if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
@@ -1587,8 +1709,33 @@ fn call_builtin_rest(
         }
         BuiltinId::Uc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            let s = v.to_perl_string(&vm.heap, &vm.interner).to_uppercase();
-            Ok(vm.heap.alloc_str(s))
+            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            let out = if s.contains('\u{0345}') {
+                // Greek YPOGEGRAMMENI (\x{345}) moves after following combining marks before uppercasing to \x{399}
+                let chars: Vec<char> = s.chars().collect();
+                let mut res = String::with_capacity(s.len() + 8);
+                let mut i = 0;
+                while i < chars.len() {
+                    if chars[i] == '\u{0345}' {
+                        let mut j = i + 1;
+                        while j < chars.len() && is_combining_mark(chars[j]) {
+                            res.push(chars[j]);
+                            j += 1;
+                        }
+                        res.push('\u{0399}');
+                        i = j;
+                    } else {
+                        for uc in chars[i].to_uppercase() {
+                            res.push(uc);
+                        }
+                        i += 1;
+                    }
+                }
+                res
+            } else {
+                s.to_uppercase()
+            };
+            Ok(vm.heap.alloc_str(out))
         }
         BuiltinId::Lcfirst => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
@@ -1606,17 +1753,24 @@ fn call_builtin_rest(
             let mut chars = s.chars();
             let out = match chars.next() {
                 None => String::new(),
-                Some(c) => c.to_uppercase().to_string() + chars.as_str(),
+                Some(c) => crate::stdlib::titlecase_char_string(c) + chars.as_str(),
             };
             Ok(vm.heap.alloc_str(out))
         }
         BuiltinId::Chr => {
-            let code = args
+            let v = args
                 .first()
                 .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
-                .to_i64(&vm.heap);
-            let u = code.max(0) as u64;
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            let fval = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                vm.overload_to_f64(v)?
+            } else {
+                v.to_f64(&vm.heap)
+            };
+            if fval < 0.0 || fval.is_nan() {
+                return Ok(vm.heap.alloc_str("\u{FFFD}".to_owned()));
+            }
+            let u = fval as u64;
             if let Some(ch) = u32::try_from(u).ok().and_then(char::from_u32) {
                 Ok(vm.heap.alloc_str(ch.to_string()))
             } else {
@@ -1758,7 +1912,7 @@ fn call_builtin_rest(
             // In-place array reversal `@a = reverse @a` (signaled via fh_val = Some(arr_container))
             if let Some(arr_v) = fh_val {
                 if let Some(aid) = arr_v.as_heap() {
-                    if let Some(&tie_obj) = vm.tied_arrays.get(&aid) {
+                    if let Some(tie_obj) = vm.tied_arrays.get_live(aid, &vm.heap) {
                         let len = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar)
                             .transpose()?
                             .map(|v| {
@@ -1903,7 +2057,23 @@ fn call_builtin_rest(
             if args.is_empty() {
                 return Ok(vm.heap.alloc_str(String::new()));
             }
-            let sep = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let sep = if !vm.overloads.is_empty() && vm.is_overloaded(args[0]) {
+                vm.overload_to_perl_string(args[0])?
+            } else {
+                if !args[0].is_defined(&vm.heap) {
+                    let warn_on = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
+                        || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
+                    if warn_on {
+                        let msg = format!(
+                            "Use of uninitialized value in join or string at {} line {}.\n",
+                            vm.current_file(),
+                            vm.current_line()
+                        );
+                        let _ = vm.emit_runtime_warning(msg);
+                    }
+                }
+                args[0].to_perl_string(&vm.heap, &vm.interner).into_owned()
+            };
             let elems = &args[1..];
             if elems.is_empty() {
                 return Ok(vm.heap.alloc_str(String::new()));
@@ -1921,11 +2091,37 @@ fn call_builtin_rest(
                 }
             }
             let mut out = String::with_capacity(est);
-            for (i, &v) in elems.iter().enumerate() {
+            let warn_uninit = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
+                || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
+            for (i, &raw_v) in elems.iter().enumerate() {
                 if i > 0 && !sep.is_empty() {
                     out.push_str(&sep);
                 }
-                if let Some((b, l)) = v.as_small_str() {
+                let mut owned_v = false;
+                let v = if let Some(cid) = raw_v.as_heap().filter(|&id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_)))) {
+                    owned_v = true;
+                    vm.read_cell_maybe_tied(cid)?
+                } else {
+                    raw_v
+                };
+                if !v.is_defined(&vm.heap) {
+                    if warn_uninit {
+                        let msg = format!(
+                            "Use of uninitialized value in join or string at {} line {}.\n",
+                            vm.current_file(),
+                            vm.current_line()
+                        );
+                        let _ = vm.emit_runtime_warning(msg);
+                    }
+                    if owned_v {
+                        vm.heap.release(v);
+                    }
+                    continue;
+                }
+                if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                    let s = vm.overload_to_perl_string(v)?;
+                    out.push_str(&s);
+                } else if let Some((b, l)) = v.as_small_str() {
                     out.push_str(unsafe { std::str::from_utf8_unchecked(&b[..l]) });
                 } else if let Some(n) = v.as_inline_int() {
                     if (0..10).contains(&n) {
@@ -1942,6 +2138,9 @@ fn call_builtin_rest(
                     }
                 } else {
                     out.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+                }
+                if owned_v {
+                    vm.heap.release(v);
                 }
             }
             Ok(vm.heap.alloc_str(out))
@@ -2453,7 +2652,7 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::UNDEF);
             };
-            if let Some(&tie_obj) = vm.tied_arrays.get(&arr_id) {
+            if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
                 let arr_len = match call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
                     Some(r) => r?.to_i64(&vm.heap).max(0) as usize,
                     None => 0,
@@ -2548,14 +2747,14 @@ fn call_builtin_rest(
         BuiltinId::Scalar => {
             if let Some(&v) = args.first() {
                 if let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
-                    if let Some(&tie_obj) = vm.tied_hashes.get(&id) {
+                    if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                         let scalar_sym = vm.interner.intern("SCALAR");
                         if let Some(res) = call_tied_method_opt(vm, tie_obj, scalar_sym, &[], Context::Scalar) {
                             return res;
                         }
                         return Ok(Value::ZERO);
                     }
-                    if let Some(&tie_obj) = vm.tied_arrays.get(&id) {
+                    if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                         if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
                             return res;
                         }
@@ -2589,7 +2788,8 @@ fn call_builtin_rest(
             if let Some(pkg) = vm.stash_hash_pkg(id) {
                 vm.sync_stash_hash(pkg, id);
             }
-            if let Some(&tie_obj) = vm.tied_hashes.get(&id) {
+            vm.refresh_errno_hash_if_needed(id);
+            if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 let mut key_vals = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
                     let mut cur = first_res?;
@@ -2612,7 +2812,7 @@ fn call_builtin_rest(
                 }
                 return Ok(Value::from_i48_unchecked(count));
             }
-            if let Some(&tie_obj) = vm.tied_arrays.get(&id) {
+            if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                 let sz = match call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
                     Some(r) => r?.to_i64(&vm.heap).max(0) as usize,
                     None => 0,
@@ -2661,7 +2861,8 @@ fn call_builtin_rest(
             if let Some(pkg) = vm.stash_hash_pkg(id) {
                 vm.sync_stash_hash(pkg, id);
             }
-            if let Some(&tie_obj) = vm.tied_hashes.get(&id) {
+            vm.refresh_errno_hash_if_needed(id);
+            if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 let mut val_list = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
                     let mut cur = first_res?;
@@ -2693,7 +2894,7 @@ fn call_builtin_rest(
                 }
                 return Ok(Value::from_i48_unchecked(count));
             }
-            if let Some(&tie_obj) = vm.tied_arrays.get(&id) {
+            if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                 let sz = match call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
                     Some(r) => r?.to_i64(&vm.heap).max(0) as usize,
                     None => 0,
@@ -2742,7 +2943,8 @@ fn call_builtin_rest(
             let Some(id) = h.as_ref_target(&vm.heap).or_else(|| h.as_heap()) else {
                 return Ok(Value::UNDEF);
             };
-            if let Some(&tie_obj) = vm.tied_hashes.get(&id) {
+            vm.refresh_errno_hash_if_needed(id);
+            if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 let started = vm.each_iters.contains_key(&id.0);
                 let key = if !started {
                     match call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
@@ -4142,13 +4344,13 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         TieTarget::Scalar(cid) => vm.set_tied_scalar(cid, obj),
         TieTarget::Array(aid) => {
             vm.heap.retain(obj);
-            if let Some(old) = vm.tied_arrays.insert(aid, obj) {
+            if let Some(old) = vm.tied_arrays.insert_live(aid, obj, &vm.heap) {
                 vm.heap.release(old);
             }
         }
         TieTarget::Hash(hid) => {
             vm.heap.retain(obj);
-            if let Some(old) = vm.tied_hashes.insert(hid, obj) {
+            if let Some(old) = vm.tied_hashes.insert_live(hid, obj, &vm.heap) {
                 vm.heap.release(old);
             }
         }
@@ -4182,8 +4384,8 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
             return Ok(Value::ONE);
         }
-        TieTarget::Array(aid) => vm.tied_arrays.remove(&aid),
-        TieTarget::Hash(hid) => vm.tied_hashes.remove(&hid),
+        TieTarget::Array(aid) => vm.tied_arrays.remove_live(aid),
+        TieTarget::Hash(hid) => vm.tied_hashes.remove_live(hid),
         TieTarget::Handle(io_id) => vm.tied_handles.remove(&io_id),
     };
     if let Some(old) = old_opt {
@@ -4205,9 +4407,9 @@ fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     };
     let obj_opt = match target {
         TieTarget::Scalar(cid) => vm.get_tied_scalar(cid),
-        TieTarget::Array(aid) => vm.tied_arrays.get(&aid).copied(),
+        TieTarget::Array(aid) => vm.tied_arrays.get_live(aid, &vm.heap),
         TieTarget::Hash(hid) => {
-            if let Some(&o) = vm.tied_hashes.get(&hid) {
+            if let Some(o) = vm.tied_hashes.get_live(hid, &vm.heap) {
                 Some(o)
             } else if vm.is_named_capture_hash(hid) {
                 let _ = crate::stdlib::require_module(vm, "Tie::Hash::NamedCapture");
@@ -4324,6 +4526,12 @@ fn builtin_pipe(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     match crate::platform::os_pipe() {
         Ok((rfd, wfd)) => {
+            let f_sym = vm.interner.intern("^F");
+            let max_fd = vm
+                .get_global_scalar(SymId::MAIN, f_sym)
+                .to_i64(&vm.heap) as i32;
+            let _ = crate::platform::os_set_cloexec(rfd, rfd > max_fd);
+            let _ = crate::platform::os_set_cloexec(wfd, wfd > max_fd);
             let r_id = vm.heap.alloc_io(IoObj::from_raw_fd(rfd, true, false));
             let w_id = vm.heap.alloc_io(IoObj::from_raw_fd(wfd, false, true));
             store_fh_arg(vm, args[0], r_id);
@@ -5787,7 +5995,13 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 #[cfg(all(unix, not(target_arch = "wasm32")))]
                 {
                     if fd_mode {
-                        res_io = Some(IoObj::from_raw_fd_borrowed(fd, readable, writable));
+                        match crate::platform::os_dup(fd) {
+                            Ok(probe_fd) => {
+                                let _ = crate::platform::os_close_fd(probe_fd);
+                                res_io = Some(IoObj::from_raw_fd_borrowed(fd, readable, writable));
+                            }
+                            Err(e) => err_no = e,
+                        }
                     } else {
                         match crate::platform::os_dup(fd) {
                             Ok(new_fd) => {
@@ -6038,6 +6252,16 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
             let _ = vm.emit_runtime_warning(wmsg);
             return Ok(Value::UNDEF);
+        }
+    } else if (vm.unicode_flags & 8) != 0 && base_mode == "<" {
+        if vm.current_file() == vm.main_file_name {
+            io_obj.utf8_layer = true;
+        } else {
+            io_obj.binmode = true;
+        }
+    } else if (vm.unicode_flags & 16) != 0 && (base_mode == ">" || base_mode == ">>") {
+        if vm.current_file() == vm.main_file_name {
+            io_obj.utf8_layer = true;
         }
     }
 
@@ -6334,6 +6558,9 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
             };
             if let Some(v) = w_val {
                 let w = v.to_i64(&vm.heap);
+                if w.unsigned_abs() > (i32::MAX as u64) / 2 {
+                    return Err("Integer overflow in format string for sprintf\n".to_owned());
+                }
                 if w < 0 {
                     left_align = true;
                     width = Some((-w) as usize);
@@ -6382,13 +6609,20 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
                     v
                 };
                 if let Some(v) = p_val {
-                    prec = Some(v.to_i64(&vm.heap).max(0) as usize);
+                    let pv = v.to_i64(&vm.heap);
+                    if pv > (i32::MAX as i64) / 2 {
+                        return Err("Integer overflow in format string for sprintf\n".to_owned());
+                    }
+                    prec = Some(pv.max(0) as usize);
                 }
             } else {
                 let mut p: usize = 0;
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     p = p.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
                     i += 1;
+                }
+                if p > (i32::MAX as usize) / 2 {
+                    return Err("Integer overflow in format string for sprintf\n".to_owned());
                 }
                 prec = Some(p);
             }
@@ -6495,7 +6729,10 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
             'f' => {
                 let f = val.to_f64(&vm.heap);
                 let p = prec.unwrap_or(6);
-                let sign = if f >= 0.0 {
+                if p > 1_000_000 {
+                    return Err("Numeric format result too large\n".to_owned());
+                }
+                let sign = if f >= 0.0 && !f.is_sign_negative() {
                     if plus_sign { "+" } else if space_sign { " " } else { "" }
                 } else {
                     ""
@@ -6505,7 +6742,10 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
             'e' | 'E' => {
                 let f = val.to_f64(&vm.heap);
                 let p = prec.unwrap_or(6);
-                let sign = if f >= 0.0 {
+                if p > 1_000_000 {
+                    return Err("Numeric format result too large\n".to_owned());
+                }
+                let sign = if f >= 0.0 && !f.is_sign_negative() {
                     if plus_sign { "+" } else if space_sign { " " } else { "" }
                 } else {
                     ""
@@ -6520,10 +6760,30 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
                     s
                 }
             }
+            'a' | 'A' => {
+                let f = val.to_f64(&vm.heap);
+                if let Some(p) = prec {
+                    if p > 1_000_000 {
+                        return Err("Numeric format result too large\n".to_owned());
+                    }
+                }
+                let s = format_hex_float(f, prec, alt_form, plus_sign, space_sign);
+                if spec == 'A' { s.to_uppercase() } else { s }
+            }
+            'p' => {
+                let addr: u64 = val
+                    .as_heap()
+                    .map(|id| (id.0 as u64 + 1) << 4)
+                    .unwrap_or_else(|| val.to_i64(&vm.heap) as u64);
+                format!("{:x}", addr)
+            }
             'g' | 'G' => {
                 let f = val.to_f64(&vm.heap);
                 let p = prec.unwrap_or(6).max(1);
-                let sign = if f >= 0.0 {
+                if p > 1_000_000 {
+                    return Err("Numeric format result too large\n".to_owned());
+                }
+                let sign = if f >= 0.0 && !f.is_sign_negative() {
                     if plus_sign { "+" } else if space_sign { " " } else { "" }
                 } else {
                     ""
@@ -6536,6 +6796,9 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
         };
 
         if let Some(w) = width {
+            if w > 10_000_000 {
+                return Err("Integer overflow in format string for sprintf\n".to_owned());
+            }
             let len = if raw.is_ascii() { raw.len() } else { raw.chars().count() };
             if len < w {
                 let pad_len = w - len;
@@ -6576,6 +6839,116 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
     }
 
     Ok(out)
+}
+
+fn format_hex_float(f: f64, prec: Option<usize>, alt_form: bool, plus_sign: bool, space_sign: bool) -> String {
+    let sign = if f.is_sign_negative() {
+        "-"
+    } else if plus_sign {
+        "+"
+    } else if space_sign {
+        " "
+    } else {
+        ""
+    };
+    if f.is_nan() {
+        return format!("{}NaN", if f.is_sign_negative() { "" } else { sign });
+    }
+    if f.is_infinite() {
+        return format!("{}Inf", sign);
+    }
+    let bits = f.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if raw_exp == 0 && frac == 0 {
+        if let Some(p) = prec {
+            if p == 0 {
+                return format!("{}0x0{}p+0", sign, if alt_form { "." } else { "" });
+            }
+            return format!("{}0x0.{}p+0", sign, "0".repeat(p));
+        }
+        return format!("{}0x0{}p+0", sign, if alt_form { "." } else { "" });
+    }
+    let (mut lead, mut exp, mut mant) = if raw_exp == 0 {
+        // Subnormal: normalize to 1.xxx or keep 0.xxx? Perl 5 normalizes IEEE-754 doubles to 0x1.xxxp-1022..
+        let lz = frac.leading_zeros() - 12; // 0..51
+        let shift = lz + 1;
+        let norm_frac = (frac << shift) & 0x000f_ffff_ffff_ffff;
+        (1u64, -1022 - (shift as i32), norm_frac)
+    } else {
+        (1u64, raw_exp - 1023, frac)
+    };
+    let mut digits = [0u8; 13];
+    for (k, d) in digits.iter_mut().enumerate() {
+        *d = ((mant >> (48 - k * 4)) & 0xf) as u8;
+    }
+    let _ = &mut mant;
+    if let Some(p) = prec {
+        if p < 13 {
+            // Round to nearest, ties to even at hex digit p
+            let next_nib = digits[p];
+            let tail_nonzero = digits[p + 1..].iter().any(|&d| d != 0);
+            let last_odd = if p == 0 { (lead & 1) != 0 } else { (digits[p - 1] & 1) != 0 };
+            let round_up = next_nib > 8 || (next_nib == 8 && (tail_nonzero || last_odd));
+            if round_up {
+                let mut carry = 1u8;
+                for idx in (0..p).rev() {
+                    let s = digits[idx] + carry;
+                    if s >= 16 {
+                        digits[idx] = s - 16;
+                        carry = 1;
+                    } else {
+                        digits[idx] = s;
+                        carry = 0;
+                        break;
+                    }
+                }
+                if carry != 0 {
+                    lead += 1;
+                    if lead >= 2 {
+                        lead = 1;
+                        exp += 1;
+                    }
+                }
+            }
+        }
+        if p == 0 {
+            return format!(
+                "{}0x{}{}p{:+}",
+                sign,
+                lead,
+                if alt_form { "." } else { "" },
+                exp
+            );
+        }
+        let mut frac_s = String::with_capacity(p);
+        for k in 0..p.min(13) {
+            frac_s.push(char::from_digit(digits[k] as u32, 16).unwrap());
+        }
+        for _ in 13..p {
+            frac_s.push('0');
+        }
+        return format!("{}0x{}.{}p{:+}", sign, lead, frac_s, exp);
+    }
+    let mut end = 13usize;
+    while end > 0 && digits[end - 1] == 0 {
+        end -= 1;
+    }
+    if end == 0 {
+        format!(
+            "{}0x{}{}p{:+}",
+            sign,
+            lead,
+            if alt_form { "." } else { "" },
+            exp
+        )
+    } else {
+        let frac_s: String = digits[..end]
+            .iter()
+            .map(|&d| char::from_digit(d as u32, 16).unwrap())
+            .collect();
+        format!("{}0x{}.{}p{:+}", sign, lead, frac_s, exp)
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -8026,7 +8399,7 @@ fn builtin_shmread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         Ok(bytes) => {
             if let Some(cid) = args[1].as_ref_target(&vm.heap).or_else(|| args[1].as_heap()) {
                 if matches!(vm.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
-                    if vm.tied_scalars.contains_key(&cid) {
+                    if vm.tied_scalars.contains_live(cid, &vm.heap) {
                         let old = vm.read_cell_maybe_tied(cid)?;
                         vm.heap.release(old);
                         let new_v = vm.heap.alloc_str(raw_bytes_to_perl_str(&bytes));
@@ -8288,7 +8661,7 @@ fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     vm.dbm_stores.insert(obj_id, db);
     let ref_id = vm.heap.alloc(HeapObj::Ref(obj_id));
     let obj_val = Value::from_heap(ref_id);
-    if let Some(old) = vm.tied_hashes.insert(hid, obj_val) {
+    if let Some(old) = vm.tied_hashes.insert_live(hid, obj_val, &vm.heap) {
         vm.heap.release(old);
     }
     Ok(Value::ONE)
