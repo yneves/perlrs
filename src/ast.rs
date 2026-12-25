@@ -329,6 +329,10 @@ pub enum ExprKind {
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
     },
+    TernaryChain {
+        branches: Vec<(Expr, Expr, u32)>,
+        else_expr: Box<Expr>,
+    },
     Index {
         target: Box<Expr>,
         index: Box<Expr>,

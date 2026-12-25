@@ -29,6 +29,7 @@ pub struct EvalLocalDesc {
     pub name: String,
     pub reg_or_upval: u16,
     pub is_upval: bool,
+    pub global_alias: Option<(SymId, SymId)>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

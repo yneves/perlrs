@@ -581,12 +581,23 @@ fn call_builtin_rest(
         }
         BuiltinId::Open => builtin_open(vm, &args),
         BuiltinId::Close => {
-            let Some(&fh) = args.first() else {
-                return Ok(Value::ZERO);
+            let io_id = if let Some(&fh) = args.first() {
+                let Some(id) = resolve_io_id_ext(vm, fh) else {
+                    set_os_errno(vm, 9);
+                    return Ok(Value::FALSE);
+                };
+                id
+            } else {
+                let Some(id) = vm.selected_fh.or_else(|| vm.get_std_io(SymId::STDOUT)) else {
+                    set_os_errno(vm, 9);
+                    return Ok(Value::FALSE);
+                };
+                id
             };
-            let Some(io_id) = resolve_io_id_ext(vm, fh) else {
-                return Ok(Value::ZERO);
-            };
+            if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
+                set_os_errno(vm, 9);
+                return Ok(Value::FALSE);
+            }
             PENDING_SOCKETS.with(|ps| ps.borrow_mut().remove(&io_id.0));
             if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
                 if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::CLOSE_METHOD, &[], Context::Scalar) {
@@ -828,32 +839,7 @@ fn call_builtin_rest(
             if args.len() == 4 {
                 return builtin_select4(vm, &args, ctx);
             }
-            let prev = vm.selected_fh;
-            if let Some(&fh) = args.first() {
-                if let Some(id) = resolve_io_id_ext(vm, fh) {
-                    vm.selected_fh = Some(id);
-                } else if fh.is_defined(&vm.heap) {
-                    let s = fh.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    if !s.is_empty() {
-                        let (pkg, sym) = split_pkg_sym(vm, &s);
-                        let _ = vm.get_or_create_glob(pkg, sym);
-                    }
-                }
-            }
-            if let Some(prev_id) = prev {
-                vm.heap.retain_id(prev_id);
-                Ok(Value::from_heap(prev_id))
-            } else {
-                let stdout_sym = vm.heap.alloc_str_slice("STDOUT");
-                let out_opt = resolve_io_id_ext(vm, stdout_sym);
-                vm.heap.release(stdout_sym);
-                if let Some(out_id) = out_opt {
-                    vm.heap.retain_id(out_id);
-                    Ok(Value::from_heap(out_id))
-                } else {
-                    Ok(vm.heap.alloc_str_slice("STDOUT"))
-                }
-            }
+            Ok(vm.exec_select1(args.first().copied()))
         }
         BuiltinId::Select4 => builtin_select4(vm, &args, ctx),
         BuiltinId::Getc => {
@@ -1547,8 +1533,12 @@ fn call_builtin_rest(
                 .copied()
                 .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
                 .to_i64(&vm.heap);
-            let ch = char::from_u32(code.max(0) as u32).unwrap_or('\0');
-            Ok(vm.heap.alloc_str(ch.to_string()))
+            let u = code.max(0) as u64;
+            if let Some(ch) = u32::try_from(u).ok().and_then(char::from_u32) {
+                Ok(vm.heap.alloc_str(ch.to_string()))
+            } else {
+                Ok(vm.heap.alloc_str(format!("\u{10FFFE}{:x}\u{10FFFF}", u)))
+            }
         }
         BuiltinId::Ord => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
@@ -1560,8 +1550,15 @@ fn call_builtin_rest(
                     return Ok(Value::from_i48_unchecked(b[0] as i64));
                 }
             }
-            let code = v
-                .to_perl_string(&vm.heap, &vm.interner)
+            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            if let Some(rest) = s.strip_prefix('\u{10FFFE}') {
+                if let Some(end) = rest.find('\u{10FFFF}') {
+                    if let Ok(cp) = u64::from_str_radix(&rest[..end], 16) {
+                        return Ok(Value::from_i64(cp as i64, &mut vm.heap));
+                    }
+                }
+            }
+            let code = s
                 .chars()
                 .next()
                 .map(|c| c as i64)
@@ -1675,6 +1672,106 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Reverse => {
+            // In-place array reversal `@a = reverse @a` (signaled via fh_val = Some(arr_container))
+            if let Some(arr_v) = fh_val {
+                if let Some(aid) = arr_v.as_heap() {
+                    if let Some(&tie_obj) = vm.tied_arrays.get(&aid) {
+                        let len = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar)
+                            .transpose()?
+                            .map(|v| {
+                                let n = v.to_i64(&vm.heap);
+                                vm.heap.release(v);
+                                n.max(0) as usize
+                            })
+                            .unwrap_or(0);
+                        for i in 0..(len / 2) {
+                            let j = len - 1 - i;
+                            let vi = Value::from_i48_unchecked(i as i64);
+                            let vj = Value::from_i48_unchecked(j as i64);
+                            let ex_i = call_tied_method_opt(vm, tie_obj, SymId::EXISTS_METHOD, &[vi], Context::Scalar)
+                                .transpose()?
+                                .map(|v| {
+                                    let t = v.is_truthy(&vm.heap);
+                                    vm.heap.release(v);
+                                    t
+                                })
+                                .unwrap_or(true);
+                            let ex_j = call_tied_method_opt(vm, tie_obj, SymId::EXISTS_METHOD, &[vj], Context::Scalar)
+                                .transpose()?
+                                .map(|v| {
+                                    let t = v.is_truthy(&vm.heap);
+                                    vm.heap.release(v);
+                                    t
+                                })
+                                .unwrap_or(true);
+                            let val_i = if ex_i {
+                                call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[vi], Context::Scalar)
+                                    .transpose()?
+                                    .unwrap_or(Value::UNDEF)
+                            } else {
+                                Value::UNDEF
+                            };
+                            let val_j = if ex_j {
+                                call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[vj], Context::Scalar)
+                                    .transpose()?
+                                    .unwrap_or(Value::UNDEF)
+                            } else {
+                                Value::UNDEF
+                            };
+                            if ex_j {
+                                if let Some(r) = call_tied_method_opt(vm, tie_obj, SymId::STORE, &[vi, val_j], Context::Void) {
+                                    let rv = r?;
+                                    vm.heap.release(rv);
+                                }
+                            } else if let Some(r) = call_tied_method_opt(vm, tie_obj, SymId::DELETE_METHOD, &[vi], Context::Void) {
+                                let rv = r?;
+                                vm.heap.release(rv);
+                            }
+                            if ex_i {
+                                if let Some(r) = call_tied_method_opt(vm, tie_obj, SymId::STORE, &[vj, val_i], Context::Void) {
+                                    let rv = r?;
+                                    vm.heap.release(rv);
+                                }
+                            } else if let Some(r) = call_tied_method_opt(vm, tie_obj, SymId::DELETE_METHOD, &[vj], Context::Void) {
+                                let rv = r?;
+                                vm.heap.release(rv);
+                            }
+                            vm.heap.release(val_i);
+                            vm.heap.release(val_j);
+                        }
+                        if ctx == Context::List {
+                            vm.list_buf.clear();
+                            for i in 0..len {
+                                let vi = Value::from_i48_unchecked(i as i64);
+                                let v = call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[vi], Context::Scalar)
+                                    .transpose()?
+                                    .unwrap_or(Value::UNDEF);
+                                vm.list_buf.push(v);
+                            }
+                        }
+                        return Ok(Value::from_i48_unchecked(len as i64));
+                    }
+                    let len = if let Some(HeapObj::Array(a)) = vm.heap.get_mut(aid) {
+                        a.reverse();
+                        a.len()
+                    } else {
+                        0
+                    };
+                    vm.reverse_deleted_array_slots(aid, len);
+                    if ctx == Context::List {
+                        vm.list_buf.clear();
+                        let elems: Vec<Value> = match vm.heap.get(aid) {
+                            Some(HeapObj::Array(a)) => a.clone(),
+                            _ => Vec::new(),
+                        };
+                        for v in elems {
+                            vm.heap.retain(v);
+                            vm.list_buf.push(v);
+                        }
+                    }
+                    return Ok(Value::from_i48_unchecked(len as i64));
+                }
+            }
             if ctx == Context::List {
                 vm.list_buf.clear();
                 for v in args.into_iter().rev() {
@@ -2877,9 +2974,13 @@ fn call_builtin_rest(
             } else {
                 for a in args {
                     let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    match fs::remove_file(&p) {
-                        Ok(()) => n += 1,
-                        Err(e) => set_os_errno(vm, e.raw_os_error().unwrap_or(2)),
+                    if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                        set_os_errno(vm, 21); // EISDIR
+                    } else {
+                        match fs::remove_file(&p) {
+                            Ok(()) => n += 1,
+                            Err(e) => set_os_errno(vm, e.raw_os_error().unwrap_or(2)),
+                        }
                     }
                 }
             }
@@ -2938,6 +3039,13 @@ fn call_builtin_rest(
             let mut n = 0i64;
             #[cfg(unix)]
             for a in &args[1..] {
+                if is_fh_value(vm, *a) {
+                    return Err(format!(
+                        "The fchmod function is unimplemented at {} line {}.\n",
+                        vm.current_file(),
+                        vm.current_line()
+                    ));
+                }
                 let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
                 if fs::set_permissions(&p, fs::Permissions::from_mode(_mode)).is_ok() {
                     n += 1;
@@ -3266,6 +3374,9 @@ fn call_builtin_ext(
                 .get(1)
                 .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
                 .unwrap_or_default();
+            if plain.chars().any(|c| (c as u32) > 0xFF) || salt.chars().any(|c| (c as u32) > 0xFF) {
+                return Err("Wide character in crypt\n".to_owned());
+            }
             Ok(vm.heap.alloc_str(crate::perlfunc_ext::perl_crypt(&plain, &salt)))
         }
         BuiltinId::Ioctl => builtin_ioctl(vm, &args),
@@ -3819,6 +3930,19 @@ fn builtin_waitpid(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 fn builtin_pipe(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
+    }
+    for &a in &args[..2] {
+        if let Some(id) = a.as_heap() {
+            if let Some(HeapObj::Ref(tid)) = vm.heap.get(id) {
+                if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(*tid) {
+                    if inner.is_defined(&vm.heap)
+                        && !matches!(inner.as_heap().and_then(|i| vm.heap.get(i)), Some(HeapObj::Io(_) | HeapObj::Glob(_)))
+                    {
+                        return Err("Not a GLOB reference\n".to_owned());
+                    }
+                }
+            }
+        }
     }
     match crate::platform::os_pipe() {
         Ok((rfd, wfd)) => {
@@ -7767,6 +7891,19 @@ pub(crate) fn dbm_untie(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
     Ok(Value::ONE)
 }
 
+fn is_fh_value(vm: &Vm, v: Value) -> bool {
+    let Some(id) = v.as_heap() else {
+        return false;
+    };
+    match vm.heap.get(id) {
+        Some(HeapObj::Io(_) | HeapObj::Glob(_)) => true,
+        Some(HeapObj::Ref(tid) | HeapObj::WeakRef(tid, _)) => {
+            matches!(vm.heap.get(*tid), Some(HeapObj::Io(_) | HeapObj::Glob(_)))
+        }
+        _ => false,
+    }
+}
+
 fn builtin_chown(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::ZERO);
@@ -7775,6 +7912,13 @@ fn builtin_chown(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let gid = args[1].to_i64(&vm.heap) as i32;
     let mut count = 0i64;
     for &p in &args[2..] {
+        if is_fh_value(vm, p) {
+            return Err(format!(
+                "The fchown function is unimplemented at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
         let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
         match crate::perlfunc_ext::os_chown(uid, gid, &path) {
             Ok(()) => count += 1,
@@ -7890,6 +8034,10 @@ fn builtin_truncate(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
         }
     }
+    if is_fh_value(vm, args[0]) {
+        set_os_errno(vm, 9);
+        return Ok(Value::FALSE);
+    }
     let path = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
     match crate::perlfunc_ext::os_truncate_path(&path, len as u64) {
         Ok(()) => Ok(Value::ONE),
@@ -7916,6 +8064,13 @@ fn builtin_utime(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     };
     let mut count = 0i64;
     for &p in &args[2..] {
+        if is_fh_value(vm, p) {
+            return Err(format!(
+                "The futimes function is unimplemented at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
         let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
         match crate::perlfunc_ext::os_utime(atime, mtime, &path) {
             Ok(()) => count += 1,

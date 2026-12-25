@@ -650,8 +650,11 @@ impl Parser {
                             }) {
                                 for (name, proto_opt) in crate::compiler::extract_file_sub_protos(&src) {
                                     self.declared_subs.insert(name.clone());
+                                    let fq = format!("main::{}", name);
+                                    self.declared_subs.insert(fq.clone());
                                     if let Some(proto) = proto_opt {
-                                        self.sub_protos.entry(name).or_insert(proto);
+                                        self.sub_protos.entry(name).or_insert_with(|| proto.clone());
+                                        self.sub_protos.entry(fq).or_insert(proto);
                                     }
                                 }
                             }
@@ -1657,7 +1660,7 @@ impl Parser {
                 continue;
             }
 
-            // Ternary `?:` (precedence 24, right-assoc)
+            // Ternary `?:` (precedence 24, right-assoc); parse deep right-nested chains iteratively
             if self.at(&TokenKind::Question) {
                 let (l_bp, _) = (25, 24);
                 if l_bp < min_bp {
@@ -1666,14 +1669,58 @@ impl Parser {
                 self.bump();
                 let then_expr = self.parse_expr(0)?;
                 self.expect(&TokenKind::Colon, "':'")?;
-                let else_expr = self.parse_expr(24)?;
-                lhs = Expr {
-                    kind: ExprKind::Ternary {
-                        cond: Box::new(lhs),
-                        then_expr: Box::new(then_expr),
-                        else_expr: Box::new(else_expr),
-                    },
-                    line,
+                let mut branches: Vec<(Expr, Expr, u32)> = vec![(lhs, then_expr, line)];
+                let mut open_parens: usize = 0;
+                let else_expr = loop {
+                    if branches.len() < 100_000 {
+                        let saved_pos = self.pos;
+                        let had_paren = if self.at(&TokenKind::LParen) {
+                            self.bump();
+                            true
+                        } else {
+                            false
+                        };
+                        let next_line = self.peek().line;
+                        if let Ok(next_cond) = self.parse_expr(26) {
+                            if self.at(&TokenKind::Question) {
+                                self.bump();
+                                let next_then = self.parse_expr(0)?;
+                                self.expect(&TokenKind::Colon, "':'")?;
+                                branches.push((next_cond, next_then, next_line));
+                                if had_paren {
+                                    open_parens += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        self.pos = saved_pos;
+                    }
+                    break self.parse_expr(24)?;
+                };
+                for _ in 0..open_parens {
+                    self.expect(&TokenKind::RParen, "')'")?;
+                }
+                lhs = if branches.len() <= 8 {
+                    let mut acc = else_expr;
+                    while let Some((c, t, l)) = branches.pop() {
+                        acc = Expr {
+                            kind: ExprKind::Ternary {
+                                cond: Box::new(c),
+                                then_expr: Box::new(t),
+                                else_expr: Box::new(acc),
+                            },
+                            line: l,
+                        };
+                    }
+                    acc
+                } else {
+                    Expr {
+                        kind: ExprKind::TernaryChain {
+                            branches,
+                            else_expr: Box::new(else_expr),
+                        },
+                        line,
+                    }
                 };
                 continue;
             }
@@ -1699,6 +1746,13 @@ impl Parser {
                         | TokenKind::AndAnd
                         | TokenKind::SlashSlash
                         | TokenKind::Eq
+                ) || matches!(
+                    &self.peek().kind,
+                    TokenKind::Ident(w)
+                        if matches!(
+                            w.as_str(),
+                            "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor"
+                        )
                 ) {
                     continue;
                 }
@@ -1724,7 +1778,7 @@ impl Parser {
             self.bump();
 
             if op == BinOp::Comma
-                && matches!(
+                && (matches!(
                     self.peek().kind,
                     TokenKind::RParen
                         | TokenKind::RBracket
@@ -1737,7 +1791,14 @@ impl Parser {
                         | TokenKind::AndAnd
                         | TokenKind::SlashSlash
                         | TokenKind::Eq
-                )
+                ) || matches!(
+                    &self.peek().kind,
+                    TokenKind::Ident(w)
+                        if matches!(
+                            w.as_str(),
+                            "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor"
+                        )
+                ))
             {
                 continue;
             }
@@ -3287,6 +3348,37 @@ impl Parser {
                             },
                             line,
                         };
+                    } else if self.at(&TokenKind::Arrow)
+                        && matches!(self.peek_at(1).kind, TokenKind::LBracket | TokenKind::LBrace)
+                    {
+                        self.bump();
+                        if self.at(&TokenKind::LBracket) {
+                            self.bump();
+                            let idx = self.parse_expr(0)?;
+                            self.expect(&TokenKind::RBracket, "']'")?;
+                            t = Expr {
+                                kind: ExprKind::Index {
+                                    target: Box::new(t),
+                                    index: Box::new(idx),
+                                    is_hash: false,
+                                    is_arrow: true,
+                                },
+                                line,
+                            };
+                        } else {
+                            self.bump();
+                            let key = self.parse_hash_key_expr()?;
+                            self.expect(&TokenKind::RBrace, "'}'")?;
+                            t = Expr {
+                                kind: ExprKind::Index {
+                                    target: Box::new(t),
+                                    index: Box::new(key),
+                                    is_hash: true,
+                                    is_arrow: true,
+                                },
+                                line,
+                            };
+                        }
                     } else {
                         break;
                     }
@@ -3598,15 +3690,69 @@ impl Parser {
                     (BlockOrExpr::Block(block), flatten_comma(list_expr))
                 } else if self.at(&TokenKind::LParen) {
                     self.bump();
-                    let first = self.parse_expr(16)?;
-                    self.eat(&TokenKind::Comma);
-                    let rest = if self.at(&TokenKind::RParen) {
-                        Vec::new()
+                    let inner_hashref = if self.at(&TokenKind::LBrace) {
+                        let mut d = 0usize;
+                        let mut k = self.pos;
+                        let mut close = None;
+                        while k < self.tokens.len() {
+                            match self.tokens[k].kind {
+                                TokenKind::LBrace => d += 1,
+                                TokenKind::RBrace => {
+                                    d = d.saturating_sub(1);
+                                    if d == 0 {
+                                        close = Some(k);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        close
+                            .and_then(|ci| self.tokens.get(ci + 1))
+                            .map(|t| {
+                                matches!(
+                                    t.kind,
+                                    TokenKind::Comma
+                                        | TokenKind::FatArrow
+                                        | TokenKind::Arrow
+                                        | TokenKind::LBracket
+                                        | TokenKind::LBrace
+                                        | TokenKind::Dot
+                                        | TokenKind::Plus
+                                        | TokenKind::Minus
+                                        | TokenKind::Star
+                                        | TokenKind::Slash
+                                        | TokenKind::EqEq
+                                        | TokenKind::BangEq
+                                        | TokenKind::MatchOp
+                                        | TokenKind::NotMatch
+                                )
+                            })
+                            .unwrap_or(false)
                     } else {
-                        flatten_comma(self.parse_expr(0)?)
+                        false
                     };
-                    self.expect(&TokenKind::RParen, "')'")?;
-                    (BlockOrExpr::Expr(Box::new(first)), rest)
+                    if self.at(&TokenKind::LBrace) && !inner_hashref {
+                        let block = self.parse_block()?;
+                        let rest = if self.at(&TokenKind::RParen) {
+                            Vec::new()
+                        } else {
+                            flatten_comma(self.parse_expr(0)?)
+                        };
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        (BlockOrExpr::Block(block), rest)
+                    } else {
+                        let first = self.parse_expr(16)?;
+                        self.eat(&TokenKind::Comma);
+                        let rest = if self.at(&TokenKind::RParen) {
+                            Vec::new()
+                        } else {
+                            flatten_comma(self.parse_expr(0)?)
+                        };
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        (BlockOrExpr::Expr(Box::new(first)), rest)
+                    }
                 } else {
                     let first = self.parse_expr(16)?;
                     if !self.eat(&TokenKind::Comma) {

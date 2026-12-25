@@ -251,8 +251,20 @@ fn load_module_slow(
                         package version;
                         sub parse { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
                         sub new { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
+                        sub declare { my ($c, $v) = @_; bless { v => "$v" }, ref($c) || $c }
+                        sub qv { my $v = @_ > 1 ? $_[1] : $_[0]; bless { v => "$v" }, 'version' }
                         sub numify { $_[0]->{v} }
                         sub stringify { $_[0]->{v} }
+                        sub is_strict {
+                            my $v = @_ > 1 ? $_[1] : $_[0];
+                            return 0 unless defined $v;
+                            return ($v =~ /\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\z/ || $v =~ /\Av(?:0|[1-9][0-9]*)(?:\.[0-9]{1,3}){2,}\z/) ? 1 : 0;
+                        }
+                        sub is_lax {
+                            my $v = @_ > 1 ? $_[1] : $_[0];
+                            return 0 unless defined $v;
+                            return ($v =~ /\A[0-9]+(?:\.[0-9]*)?(?:_[0-9]+)?\z/ || $v =~ /\A\.[0-9]+(?:_[0-9]+)?\z/ || $v =~ /\Av?[0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?\z/) ? 1 : 0;
+                        }
                         1;
                         "#,
                         "<version.pm>",
@@ -864,10 +876,15 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "catdir", fs_catfile, false);
             register_native(vm, pkg, "curdir", fs_curdir, false);
             register_native(vm, pkg, "updir", fs_updir, false);
+            register_native(vm, pkg, "rootdir", fs_rootdir, false);
             register_native(vm, pkg, "devnull", fs_devnull, false);
             register_native(vm, pkg, "file_name_is_absolute", fs_is_abs, false);
             register_native(vm, pkg, "splitpath", fs_splitpath, false);
             register_native(vm, pkg, "catpath", fs_catpath, false);
+            register_native(vm, pkg, "splitdir", fs_splitdir, false);
+            register_native(vm, pkg, "canonpath", fs_canonpath, false);
+            register_native(vm, pkg, "rel2abs", fs_rel2abs, false);
+            register_native(vm, pkg, "abs2rel", fs_abs2rel, false);
             true
         }
         "File::Spec::Functions" => {
@@ -875,10 +892,15 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "catdir", fs_catfile, true);
             register_native(vm, pkg, "curdir", fs_curdir, true);
             register_native(vm, pkg, "updir", fs_updir, true);
+            register_native(vm, pkg, "rootdir", fs_rootdir, true);
             register_native(vm, pkg, "devnull", fs_devnull, true);
             register_native(vm, pkg, "file_name_is_absolute", fs_is_abs, true);
             register_native(vm, pkg, "splitpath", fs_splitpath, true);
             register_native(vm, pkg, "catpath", fs_catpath, true);
+            register_native(vm, pkg, "splitdir", fs_splitdir, true);
+            register_native(vm, pkg, "canonpath", fs_canonpath, true);
+            register_native(vm, pkg, "rel2abs", fs_rel2abs, true);
+            register_native(vm, pkg, "abs2rel", fs_abs2rel, true);
             true
         }
         "File::Path" => {
@@ -888,7 +910,10 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
         }
         "Cwd" => {
             register_native(vm, pkg, "getcwd", cwd_getcwd, true);
+            register_native(vm, pkg, "cwd", cwd_getcwd, true);
+            register_native(vm, pkg, "fastgetcwd", cwd_getcwd, true);
             register_native(vm, pkg, "abs_path", cwd_abs_path, true);
+            register_native(vm, pkg, "realpath", cwd_abs_path, true);
             true
         }
         "Data::Dumper" => {
@@ -957,6 +982,8 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("d_telldir", "define"),
                 ("d_seekdir", "define"),
                 ("d_fchdir", "define"),
+                ("d_crypt", "define"),
+                ("d_getcwd", "define"),
                 ("i_pwd", "define"),
                 ("ivsize", "8"),
                 ("uvsize", "8"),
@@ -2060,6 +2087,146 @@ fn fs_catpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     Ok(vm.heap.alloc_str(out))
 }
 
+fn fs_rootdir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(vm.heap.alloc_str_slice("/"))
+}
+
+fn fs_splitdir(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let idx = if args
+        .first()
+        .is_some_and(|v| v.to_perl_string(&vm.heap, &vm.interner) == "File::Spec")
+    {
+        1
+    } else {
+        0
+    };
+    let s = args
+        .get(idx)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let parts: Vec<&str> = if s.is_empty() { Vec::new() } else { s.split('/').collect() };
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        for p in &parts {
+            let sv = vm.heap.alloc_str((*p).to_owned());
+            vm.list_buf.push(sv);
+        }
+    }
+    Ok(Value::from_i48_unchecked(parts.len() as i64))
+}
+
+fn fs_canonpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let idx = if args
+        .first()
+        .is_some_and(|v| v.to_perl_string(&vm.heap, &vm.interner) == "File::Spec")
+    {
+        1
+    } else {
+        0
+    };
+    let s = args
+        .get(idx)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    if s.is_empty() {
+        return Ok(vm.heap.alloc_str(String::new()));
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for ch in s.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    Ok(vm.heap.alloc_str(out))
+}
+
+fn fs_rel2abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let idx = if args
+        .first()
+        .is_some_and(|v| v.to_perl_string(&vm.heap, &vm.interner) == "File::Spec")
+    {
+        1
+    } else {
+        0
+    };
+    let path = args
+        .get(idx)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    if path.starts_with('/') {
+        return Ok(vm.heap.alloc_str(path));
+    }
+    let base = if let Some(b) = args.get(idx + 1) {
+        if b.is_undef() {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_owned())
+        } else {
+            b.to_perl_string(&vm.heap, &vm.interner).into_owned()
+        }
+    } else {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_owned())
+    };
+    let joined = if path.is_empty() || path == "." {
+        base
+    } else if base.ends_with('/') {
+        format!("{}{}", base, path)
+    } else {
+        format!("{}/{}", base, path)
+    };
+    Ok(vm.heap.alloc_str(joined))
+}
+
+fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let idx = if args
+        .first()
+        .is_some_and(|v| v.to_perl_string(&vm.heap, &vm.interner) == "File::Spec")
+    {
+        1
+    } else {
+        0
+    };
+    let path = args
+        .get(idx)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let base = if let Some(b) = args.get(idx + 1) {
+        if b.is_undef() {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_owned())
+        } else {
+            b.to_perl_string(&vm.heap, &vm.interner).into_owned()
+        }
+    } else {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_owned())
+    };
+    let p_clean = path.trim_end_matches('/');
+    let b_clean = base.trim_end_matches('/');
+    let out = if p_clean == b_clean {
+        ".".to_owned()
+    } else if let Some(rest) = p_clean.strip_prefix(&format!("{}/", b_clean)) {
+        rest.to_owned()
+    } else {
+        path
+    };
+    Ok(vm.heap.alloc_str(out))
+}
+
 fn config_non_bincompat(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     if ctx == Context::List {
         vm.list_buf.clear();
@@ -2241,16 +2408,27 @@ fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     }
 }
 
+fn utf8_cell_target(vm: &Vm, v: Value) -> Option<GcId> {
+    let id = v.as_heap()?;
+    match vm.heap.get(id) {
+        Some(HeapObj::ScalarCell(_)) => Some(id),
+        Some(HeapObj::LvalueElem { container, is_hash: false, .. })
+            if matches!(vm.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+        {
+            Some(*container)
+        }
+        _ => None,
+    }
+}
+
 fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let s = utf8_cell_str(vm, v)?;
     let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
-    if let Some(id) = v.as_heap() {
-        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
-            let nv = vm.heap.alloc_str(encoded);
-            vm.write_cell_maybe_tied(id, nv)?;
-            vm.heap.release(nv);
-        }
+    if let Some(id) = utf8_cell_target(vm, v) {
+        let nv = vm.heap.alloc_str(encoded);
+        vm.write_cell_maybe_tied(id, nv)?;
+        vm.heap.release(nv);
     }
     Ok(Value::UNDEF)
 }
@@ -2269,19 +2447,17 @@ fn utf8_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     match String::from_utf8(bytes) {
         Ok(decoded) => {
             let non_ascii = !decoded.is_ascii();
-            if let Some(id) = v.as_heap() {
-                if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
-                    let nv = if non_ascii {
-                        let sid = vm.heap.alloc(HeapObj::Str(decoded));
-                        let val = Value::from_heap(sid);
-                        mark_utf8_str_val(vm, val);
-                        val
-                    } else {
-                        vm.heap.alloc_str(decoded)
-                    };
-                    vm.write_cell_maybe_tied(id, nv)?;
-                    vm.heap.release(nv);
-                }
+            if let Some(id) = utf8_cell_target(vm, v) {
+                let nv = if non_ascii {
+                    let sid = vm.heap.alloc(HeapObj::Str(decoded));
+                    let val = Value::from_heap(sid);
+                    mark_utf8_str_val(vm, val);
+                    val
+                } else {
+                    vm.heap.alloc_str(decoded)
+                };
+                vm.write_cell_maybe_tied(id, nv)?;
+                vm.heap.release(nv);
             }
             Ok(Value::ONE)
         }
