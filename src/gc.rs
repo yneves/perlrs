@@ -138,6 +138,8 @@ pub struct IoObj {
     pub raw_is_ascii: bool,
     pub is_eof_reached: bool,
     read_chunk_cap: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub pending_perms: Option<std::fs::Permissions>,
 }
 
 impl Drop for IoObj {
@@ -172,6 +174,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -192,6 +196,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -212,6 +218,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -235,6 +243,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -261,6 +271,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -281,6 +293,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -312,6 +326,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -342,6 +358,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -363,6 +381,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -384,6 +404,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -405,6 +427,8 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
@@ -503,6 +527,14 @@ impl IoObj {
         }
         match old {
             IoInner::InMemoryWrite(buf, Some(cell_id)) => Some((cell_id, buf)),
+            IoInner::File(file) => {
+                drop(file);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(perms) = self.pending_perms.take() {
+                    let _ = std::fs::set_permissions(&self.name, perms);
+                }
+                None
+            }
             IoInner::PipeRead(pipe, Some(mut child)) => {
                 drop(pipe);
                 let _ = child.wait();
@@ -3320,7 +3352,8 @@ impl HeapObj {
             HeapObj::Glob(_) => "GLOB",
             HeapObj::Io(_) => "IO",
             HeapObj::Regex(_) => "Regexp",
-            HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. } => "SCALAR",
+            HeapObj::LvalueElem { .. } => "SCALAR",
+            HeapObj::LvalueSubstr { .. } => "LVALUE",
         }
     }
 }
@@ -3763,6 +3796,14 @@ impl Heap {
     }
 
     #[inline]
+    pub fn gen_of(&self, id: GcId) -> u32 {
+        self.slots
+            .get(id.0 as usize)
+            .and_then(|s| s.as_ref().map(|slot| slot.header.gen))
+            .unwrap_or(0)
+    }
+
+    #[inline]
     pub fn get(&self, id: GcId) -> Option<&HeapObj> {
         self.slots
             .get(id.0 as usize)
@@ -3850,7 +3891,10 @@ impl Heap {
         };
         let blen = bytes.len();
         if st == 1 {
-            let bs = start_c.min(blen);
+            if start_c > blen {
+                return None;
+            }
+            let bs = start_c;
             let be = match len_c {
                 Some(l) => bs.saturating_add(l).min(blen),
                 None => blen,
@@ -3873,6 +3917,9 @@ impl Heap {
             while cur_c < start_c && cur_b < blen {
                 cur_b += 1 + ((bytes[cur_b] >> 7) as usize);
                 cur_c += 1;
+            }
+            if cur_c < start_c {
+                return None;
             }
             let bs = cur_b.min(blen);
             let be = match len_c {
@@ -3905,6 +3952,9 @@ impl Heap {
             while cur_c < start_c && cur_b < blen {
                 cur_b += utf8_width(bytes[cur_b]);
                 cur_c += 1;
+            }
+            if cur_c < start_c {
+                return None;
             }
             let bs = cur_b.min(blen);
             let be = match len_c {
@@ -3997,7 +4047,18 @@ impl Heap {
 
     #[inline]
     pub fn reftype_str(&self, id: GcId) -> &'static str {
-        self.get(id).map(|o| o.reftype_str()).unwrap_or("SCALAR")
+        match self.get(id) {
+            Some(HeapObj::ScalarCell(inner)) => {
+                if let Some(inner_id) = inner.as_heap() {
+                    if matches!(self.get(inner_id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _))) {
+                        return "REF";
+                    }
+                }
+                "SCALAR"
+            }
+            Some(o) => o.reftype_str(),
+            None => "SCALAR",
+        }
     }
 
     #[inline]

@@ -1029,6 +1029,12 @@ impl Parser {
             }
         }
         // Forward declaration `sub foo;`
+        if let Some(pos) = name.rfind("::") {
+            let p = name[..pos].trim_end_matches("::");
+            if !p.is_empty() {
+                self.declared_packages.insert(p.to_owned());
+            }
+        }
         self.declared_subs.insert(name.clone());
         if let Some(short) = name.strip_prefix("main::") {
             self.declared_subs.insert(short.to_owned());
@@ -3496,6 +3502,12 @@ impl Parser {
                         proto = post;
                     }
                 }
+                if !self.at(&TokenKind::LBrace) {
+                    return Err(format!(
+                        "Illegal declaration of anonymous subroutine at - line {}.\n",
+                        line
+                    ));
+                }
                 let body = self.parse_block()?;
                 Ok(Expr {
                     kind: ExprKind::AnonSub { proto, body },
@@ -4638,13 +4650,21 @@ fn has_var_interp(s: &str) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
+            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'Q' | b'U' | b'L' | b'u' | b'l' | b'N') {
+                return true;
+            }
             i += 2;
             continue;
         }
         if (bytes[i] == b'$' || bytes[i] == b'@') && i + 1 < bytes.len() {
             let next = bytes[i + 1];
             // Don't treat regex end anchor `$` followed by `)`, `|`, `/`, etc. as interpolation
-            if next.is_ascii_alphabetic() || next == b'_' || next == b'{' {
+            if next.is_ascii_alphabetic()
+                || next == b'_'
+                || next == b'{'
+                || (next == b':' && i + 2 < bytes.len() && bytes[i + 2] == b':')
+                || (bytes[i] == b'$' && matches!(next, b'^' | b'$' | b'#'))
+            {
                 return true;
             }
         }

@@ -943,6 +943,38 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
         }
         "Data::Dumper" => {
             register_native(vm, pkg, "Dumper", dd_dumper, true);
+            let _ = vm.run_source_in_file(
+                r#"
+                package Data::Dumper;
+                sub new {
+                    my ($c, $vals, $names) = @_;
+                    bless { vals => $vals || [], names => $names || [], useqq => 0, terse => 0 }, ref($c) || $c;
+                }
+                sub Useqq { my $s = shift; $s->{useqq} = $_[0] if @_; $s }
+                sub Terse { my $s = shift; $s->{terse} = $_[0] if @_; $s }
+                sub Indent { my $s = shift; $s->{indent} = $_[0] if @_; $s }
+                sub Sortkeys { my $s = shift; $s->{sortkeys} = $_[0] if @_; $s }
+                sub Purity { my $s = shift; $s->{purity} = $_[0] if @_; $s }
+                sub Quotekeys { my $s = shift; $s->{quotekeys} = $_[0] if @_; $s }
+                sub Dump {
+                    my $s = shift;
+                    my $vals = $s->{vals} || [];
+                    my $names = $s->{names} || [];
+                    my $out = '';
+                    for (my $i = 0; $i < @$vals; $i++) {
+                        my $d = Data::Dumper::Dumper($vals->[$i]);
+                        if (defined $names->[$i] && length $names->[$i]) {
+                            $d =~ s/^\$VAR1 = /\$$names->[$i] = /;
+                        }
+                        $out .= $d;
+                    }
+                    $out;
+                }
+                1;
+                "#,
+                "<Data/Dumper.pm>",
+                SymId::MAIN,
+            );
             true
         }
         "utf8" => {
@@ -1158,6 +1190,9 @@ fn su_read_slot(vm: &Vm, v: Value) -> Value {
                     _ => Value::UNDEF,
                 }
             } else {
+                if matches!(vm.heap.get(container), Some(HeapObj::ScalarCell(_))) {
+                    return vm.heap.cell_get(container);
+                }
                 let mut idx = key.to_i64(&vm.heap);
                 match vm.heap.get(container) {
                     Some(HeapObj::Array(arr)) => {
@@ -1203,6 +1238,10 @@ fn su_write_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
                     vm.heap.release(ov);
                 }
             } else {
+                if matches!(vm.heap.get(container), Some(HeapObj::ScalarCell(_))) {
+                    vm.heap.cell_set(container, new_val);
+                    return;
+                }
                 let mut idx = key.to_i64(&vm.heap);
                 vm.heap.retain(new_val);
                 let old = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(container) {
@@ -1239,6 +1278,8 @@ pub fn native_wants_lvalue(f: NativeFn) -> bool {
     p == (su_weaken as NativeFn) as usize
         || p == (su_isweak as NativeFn) as usize
         || p == (su_unweaken as NativeFn) as usize
+        || p == (encode_utf8_on as NativeFn) as usize
+        || p == (encode_utf8_off as NativeFn) as usize
 }
 
 fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -3931,6 +3972,8 @@ fn tm_eq_set(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     Ok(Value::from_bool(ok))
 }
 
+#[cold]
+#[inline(never)]
 fn encode_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let enc = args
         .first()
@@ -3953,11 +3996,17 @@ fn encode_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     } else {
         s
     };
-    let rv = vm.heap.alloc_str(out);
+    let sid = vm.heap.alloc(HeapObj::Str(out));
+    if let Some(slot) = vm.heap.slot_mut(sid) {
+        slot.header.ascii_state = 2;
+    }
+    let rv = Value::from_heap(sid);
     mark_utf8_str_val(vm, rv);
     Ok(rv)
 }
 
+#[cold]
+#[inline(never)]
 fn encode_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let enc = args
         .first()
@@ -4003,12 +4052,76 @@ fn encode_is_utf8(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     Ok(Value::from_bool(is_utf8_flagged(vm, v)))
 }
 
+#[cold]
+#[inline(never)]
 fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    mark_utf8_str_val(vm, v);
+    if !v.is_defined(&vm.heap) {
+        return Ok(Value::FALSE);
+    }
+    let cur = su_read_slot(vm, v);
+    if !cur.is_defined(&vm.heap) {
+        return Ok(Value::FALSE);
+    }
+    let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let sid = vm.heap.alloc(HeapObj::Str(s));
+    if let Some(slot) = vm.heap.slot_mut(sid) {
+        slot.header.ascii_state = 2;
+    }
+    let nv = Value::from_heap(sid);
+    mark_utf8_str_val(vm, nv);
+    if let Some(cid) = utf8_cell_target(vm, v) {
+        vm.write_cell_maybe_tied(cid, nv)?;
+        vm.heap.release(nv);
+    } else if v.as_heap().and_then(|id| vm.heap.get(id)).is_some_and(|o| matches!(o, HeapObj::LvalueElem { .. })) {
+        su_write_slot(vm, v, nv);
+        vm.heap.release(nv);
+    } else {
+        vm.heap.release(nv);
+        mark_utf8_str_val(vm, cur);
+    }
     Ok(Value::ONE)
 }
 
-fn encode_utf8_off(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+#[cold]
+#[inline(never)]
+fn encode_utf8_off(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    if !v.is_defined(&vm.heap) {
+        return Ok(Value::FALSE);
+    }
+    let cur = su_read_slot(vm, v);
+    if !cur.is_defined(&vm.heap) {
+        return Ok(Value::FALSE);
+    }
+    let was_utf8 = is_utf8_flagged(vm, cur);
+    if let Some(id) = cur.as_heap() {
+        let vm_addr = vm as *const Vm as usize;
+        let gen = vm.heap.slot_gen(id);
+        UTF8_FLAGGED.with(|set| {
+            set.borrow_mut().remove(&(vm_addr, id.0, gen));
+        });
+    }
+    let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    // Turning off UTF-8 flag exposes raw UTF-8 octets as Latin-1 code points when wide/utf8-flagged
+    let off_str = if was_utf8 && !s.is_ascii() {
+        s.as_bytes().iter().map(|&b| b as char).collect::<String>()
+    } else {
+        s
+    };
+    let sid = vm.heap.alloc(HeapObj::Str(off_str));
+    if let Some(slot) = vm.heap.slot_mut(sid) {
+        slot.header.ascii_state = 4;
+    }
+    let nv = Value::from_heap(sid);
+    if let Some(cid) = utf8_cell_target(vm, v) {
+        vm.write_cell_maybe_tied(cid, nv)?;
+        vm.heap.release(nv);
+    } else if v.as_heap().and_then(|id| vm.heap.get(id)).is_some_and(|o| matches!(o, HeapObj::LvalueElem { .. })) {
+        su_write_slot(vm, v, nv);
+        vm.heap.release(nv);
+    } else {
+        vm.heap.release(nv);
+    }
     Ok(Value::FALSE)
 }

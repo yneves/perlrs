@@ -312,6 +312,7 @@ pub struct Compiler<'a> {
     current_file: String,
     state_counter: u32,
     sub_protos: FxHashMap<(SymId, SymId), String>,
+    scalar_const_subs: FxHashSet<(SymId, SymId)>,
     global_mentions: FxHashMap<(SymId, SymId), GlobalMentionInfo>,
     global_mention_order: Vec<(SymId, SymId)>,
     seen_mention_nodes: FxHashSet<usize>,
@@ -345,6 +346,7 @@ impl<'a> Compiler<'a> {
             current_file: file_name.to_owned(),
             state_counter: 0,
             sub_protos: FxHashMap::default(),
+            scalar_const_subs: FxHashSet::default(),
             global_mentions: FxHashMap::default(),
             global_mention_order: Vec::new(),
             seen_mention_nodes: FxHashSet::default(),
@@ -1069,9 +1071,21 @@ impl<'a> Compiler<'a> {
     fn register_use_imports(&mut self, module: &str, args: Option<&Expr>) {
         let pkg = self.cur().package;
         if module == "constant" {
+            let is_scalar_const_rhs = |e: &Expr| -> bool {
+                !matches!(
+                    e.kind,
+                    ExprKind::List(_)
+                        | ExprKind::Qw(_)
+                        | ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
+                        | ExprKind::Slice { .. }
+                        | ExprKind::Call { .. }
+                        | ExprKind::Binary { op: BinOp::Comma | BinOp::Range | BinOp::Range3, .. }
+                )
+            };
             if let Some(arg_expr) = args {
                 match &arg_expr.kind {
-                    ExprKind::Binary { op: BinOp::Comma, .. } => {
+                    ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
+                        let single_pair = matches!(lhs.kind, ExprKind::Str(_) | ExprKind::Bareword(_));
                         let mut cur = arg_expr;
                         while let ExprKind::Binary { op: BinOp::Comma, lhs, .. } = &cur.kind {
                             cur = lhs;
@@ -1080,14 +1094,24 @@ impl<'a> Compiler<'a> {
                             self.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
                             let sym = self.interner.intern(cname);
                             self.sub_protos.insert((pkg, sym), String::new());
+                            if single_pair && is_scalar_const_rhs(rhs) {
+                                self.scalar_const_subs.insert((pkg, sym));
+                            } else {
+                                self.scalar_const_subs.remove(&(pkg, sym));
+                            }
                         }
                     }
                     ExprKind::HashRef(items) => {
-                        for k in items.iter().step_by(2) {
-                            if let ExprKind::Str(cname) | ExprKind::Bareword(cname) = &k.kind {
+                        for pair in items.chunks(2) {
+                            if let Some(Expr { kind: ExprKind::Str(cname) | ExprKind::Bareword(cname), .. }) = pair.first() {
                                 self.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
                                 let sym = self.interner.intern(cname);
                                 self.sub_protos.insert((pkg, sym), String::new());
+                                if pair.get(1).is_some_and(is_scalar_const_rhs) {
+                                    self.scalar_const_subs.insert((pkg, sym));
+                                } else {
+                                    self.scalar_const_subs.remove(&(pkg, sym));
+                                }
                             }
                         }
                     }
@@ -1524,7 +1548,8 @@ impl<'a> Compiler<'a> {
                         StmtKind::Expr(e)
                             if matches!(e.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_))
                     );
-                let fid = self.compile_sub_body(short, pkg, body, false)?;
+                let cur_pkg = self.cur().package;
+                let fid = self.compile_sub_body_in_pkg(short, pkg, cur_pkg, body, false)?;
                 self.subs[fid as usize].proto = proto.clone();
                 if is_const {
                     self.subs[fid as usize].is_const_sub = true;
@@ -1819,7 +1844,23 @@ impl<'a> Compiler<'a> {
         body: &[Stmt],
         is_anon: bool,
     ) -> Result<u32, String> {
-        let fid = self.alloc_sub(name, pkg, true);
+        self.compile_sub_body_in_pkg(name, pkg, pkg, body, is_anon)
+    }
+
+    fn compile_sub_body_in_pkg(
+        &mut self,
+        name: SymId,
+        sub_pkg: SymId,
+        lex_pkg: SymId,
+        body: &[Stmt],
+        is_anon: bool,
+    ) -> Result<u32, String> {
+        let fid = self.alloc_sub(name, sub_pkg, true);
+        if lex_pkg != sub_pkg {
+            self.cur().package = lex_pkg;
+            let l0 = body.first().map(|s| s.line).unwrap_or(0);
+            self.cur().sub.emit(Op::SetPackage { pkg: lex_pkg }, l0);
+        }
         self.cur().closure_state_binds = self.pending_closure_state_binds.take().unwrap_or_default();
         self.cur().captured_names = collect_captured_in_stmts(body);
         let dst = self.cur().alloc_reg();
@@ -3135,7 +3176,8 @@ impl<'a> Compiler<'a> {
                     }
                     ExprKind::Call { callee, args: sargs, filehandle: None }
                         if matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
-                            && (sargs.len() == 2 || sargs.len() == 3) =>
+                            && (sargs.len() == 2 || sargs.len() == 3)
+                            && is_mutable_substr_target(&sargs[0]) =>
                     {
                         let lr = self.cur().alloc_reg();
                         let tr = self.cur().alloc_reg();
@@ -3204,9 +3246,9 @@ impl<'a> Compiler<'a> {
                 }
                 _ => None,
             };
-            // Fast path: `for (const_sub)` (e.g. `use constant roref => \2; for (roref) { ... }`) aliases $_ to a read-only cell
+            // Fast path: `for (SCALAR_CONST)` (e.g. `use constant roref => \2; for (roref) { ... }`) aliases $_ to a read-only cell
             let cur_pkg = self.cur().package;
-            let extract_const_sub = |e: &Expr, interner: &mut Interner, protos: &FxHashMap<(SymId, SymId), String>| -> Option<String> {
+            let extract_const_sub = |e: &Expr, interner: &mut Interner, scalar_consts: &FxHashSet<(SymId, SymId)>| -> Option<String> {
                 let w = match &e.kind {
                     ExprKind::Bareword(w) => w.as_str(),
                     ExprKind::Call { callee, args, filehandle: None } if args.is_empty() => {
@@ -3215,7 +3257,7 @@ impl<'a> Compiler<'a> {
                     _ => return None,
                 };
                 let sym = interner.intern(w);
-                if protos.get(&(cur_pkg, sym)).map(|p| p.is_empty()).unwrap_or(false) {
+                if scalar_consts.contains(&(cur_pkg, sym)) {
                     Some(w.to_owned())
                 } else {
                     None
@@ -3223,9 +3265,9 @@ impl<'a> Compiler<'a> {
             };
             let single_const_sub = match &list.kind {
                 ExprKind::List(items) if items.len() == 1 => {
-                    extract_const_sub(&items[0], self.interner, &self.sub_protos)
+                    extract_const_sub(&items[0], self.interner, &self.scalar_const_subs)
                 }
-                _ => extract_const_sub(list, self.interner, &self.sub_protos),
+                _ => extract_const_sub(list, self.interner, &self.scalar_const_subs),
             };
             if let (Some((lpkg, lsym)), Some(ref cname)) = (loop_global_target, single_const_sub) {
                 if let Some(top) = self.cur().scope_stack.last_mut() {
@@ -3293,14 +3335,16 @@ impl<'a> Compiler<'a> {
             let single_substr = match &list.kind {
                 ExprKind::Call { callee, args: sargs, filehandle: None }
                     if matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
-                        && (sargs.len() == 2 || sargs.len() == 3) =>
+                        && (sargs.len() == 2 || sargs.len() == 3)
+                        && is_mutable_substr_target(&sargs[0]) =>
                 {
                     Some(sargs.as_slice())
                 }
                 ExprKind::List(items) if items.len() == 1 => match &items[0].kind {
                     ExprKind::Call { callee, args: sargs, filehandle: None }
                         if matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
-                            && (sargs.len() == 2 || sargs.len() == 3) =>
+                            && (sargs.len() == 2 || sargs.len() == 3)
+                            && is_mutable_substr_target(&sargs[0]) =>
                     {
                         Some(sargs.as_slice())
                     }
@@ -3546,6 +3590,7 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
 
+        let list_has_substr = expr_has_mutable_substr(list);
         let list_arr = self.cur().alloc_reg();
         let alias_arr_reg = if let Some((sig, cname, ptr_id)) = direct_foreach {
             if sig == VarSigil::Array {
@@ -3556,7 +3601,11 @@ impl<'a> Compiler<'a> {
             None
         } else {
             self.cur().sub.emit(Op::ClearList, line);
-            self.compile_list_expr(list)?;
+            if list_has_substr {
+                self.compile_foreach_substr_list(list, line)?;
+            } else {
+                self.compile_list_expr(list)?;
+            }
             self.cur().sub.emit(Op::NewArrayFromList { dst: list_arr }, line);
 
             // If iterating a bare array variable `@ary` or `reverse @ary`, retain a handle so loop-var mutations write back.
@@ -3668,13 +3717,70 @@ impl<'a> Compiler<'a> {
             (Some(v_expr @ Expr { kind: ExprKind::Var { sigil: VarSigil::Scalar, name }, .. }), _) => {
                 let res = self.resolve_and_record(v_expr as *const Expr as usize, VarSigil::Scalar, name, line);
                 if let VarResolution::Global(pkg, sym) = res {
+                    if list_has_substr {
+                        if let Some(top) = self.cur().scope_stack.last_mut() {
+                            if !top.has_local_mark {
+                                top.has_local_mark = true;
+                                self.cur().sub.emit(Op::PushLocalMark, line);
+                            }
+                        }
+                        self.cur().sub.emit(
+                            Op::SaveLocalGlobal {
+                                sigil: GlobalSigil::Glob,
+                                pkg,
+                                name: sym,
+                            },
+                            line,
+                        );
+                    } else {
+                        let sr = self.cur().alloc_reg();
+                        self.cur().sub.emit(
+                            Op::LoadGlobal {
+                                dst: sr,
+                                sigil: GlobalSigil::Scalar,
+                                pkg,
+                                name: sym,
+                            },
+                            line,
+                        );
+                        saved_global_reg = Some((res.clone(), sr));
+                        self.cur().sub.emit(
+                            Op::SaveLocalGlobal {
+                                sigil: GlobalSigil::Scalar,
+                                pkg,
+                                name: sym,
+                            },
+                            line,
+                        );
+                    }
+                }
+                Some((0, false, Some(res)))
+            }
+            (None, _) => {
+                let res = VarResolution::Global(SymId::MAIN, SymId::UNDERSCORE);
+                if list_has_substr {
+                    if let Some(top) = self.cur().scope_stack.last_mut() {
+                        if !top.has_local_mark {
+                            top.has_local_mark = true;
+                            self.cur().sub.emit(Op::PushLocalMark, line);
+                        }
+                    }
+                    self.cur().sub.emit(
+                        Op::SaveLocalGlobal {
+                            sigil: GlobalSigil::Glob,
+                            pkg: SymId::MAIN,
+                            name: SymId::UNDERSCORE,
+                        },
+                        line,
+                    );
+                } else {
                     let sr = self.cur().alloc_reg();
                     self.cur().sub.emit(
                         Op::LoadGlobal {
                             dst: sr,
                             sigil: GlobalSigil::Scalar,
-                            pkg,
-                            name: sym,
+                            pkg: SymId::MAIN,
+                            name: SymId::UNDERSCORE,
                         },
                         line,
                     );
@@ -3682,35 +3788,12 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.emit(
                         Op::SaveLocalGlobal {
                             sigil: GlobalSigil::Scalar,
-                            pkg,
-                            name: sym,
+                            pkg: SymId::MAIN,
+                            name: SymId::UNDERSCORE,
                         },
                         line,
                     );
                 }
-                Some((0, false, Some(res)))
-            }
-            (None, _) => {
-                let res = VarResolution::Global(SymId::MAIN, SymId::UNDERSCORE);
-                let sr = self.cur().alloc_reg();
-                self.cur().sub.emit(
-                    Op::LoadGlobal {
-                        dst: sr,
-                        sigil: GlobalSigil::Scalar,
-                        pkg: SymId::MAIN,
-                        name: SymId::UNDERSCORE,
-                    },
-                    line,
-                );
-                saved_global_reg = Some((res.clone(), sr));
-                self.cur().sub.emit(
-                    Op::SaveLocalGlobal {
-                        sigil: GlobalSigil::Scalar,
-                        pkg: SymId::MAIN,
-                        name: SymId::UNDERSCORE,
-                    },
-                    line,
-                );
                 Some((0, false, Some(res)))
             }
             _ => None,
@@ -3784,7 +3867,26 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.emit(Op::Move { dst: *lr, src: item_reg }, line);
                 }
                 Some((_, _, Some(res))) => {
-                    self.emit_store_var(res.clone(), item_reg, line);
+                    if list_has_substr {
+                        if let VarResolution::Global(pkg, sym) = res {
+                            let ref_r = self.cur().alloc_reg();
+                            self.cur().sub.emit(Op::MakeRef { dst: ref_r, src: item_reg }, line);
+                            self.cur().sub.emit(
+                                Op::StoreGlobal {
+                                    sigil: GlobalSigil::Glob,
+                                    pkg: *pkg,
+                                    name: *sym,
+                                    src: ref_r,
+                                },
+                                line,
+                            );
+                            self.cur().free_to(ref_r);
+                        } else {
+                            self.emit_store_var(res.clone(), item_reg, line);
+                        }
+                    } else {
+                        self.emit_store_var(res.clone(), item_reg, line);
+                    }
                 }
                 None => {}
             }
@@ -4208,6 +4310,15 @@ impl<'a> Compiler<'a> {
                 self.compile_expr(first, Context::Scalar, r)?;
                 self.cur().sub.emit(Op::ClearList, line);
                 self.cur().sub.emit(Op::PushList { src: r }, line);
+                if !matches!(
+                    first.kind,
+                    ExprKind::Int(_)
+                        | ExprKind::Float(_)
+                        | ExprKind::Str(_)
+                        | ExprKind::Undef
+                ) {
+                    self.cur().sub.emit(Op::ClearReg { reg: r }, line);
+                }
                 self.cur().free_to(r);
                 for a in rest {
                     self.compile_list_expr(a)?;
@@ -4220,6 +4331,126 @@ impl<'a> Compiler<'a> {
             self.compile_list_expr(a)?;
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_foreach_substr_list(&mut self, list: &Expr, line: u32) -> Result<(), String> {
+        let mut flat_list_items: Vec<&Expr> = Vec::new();
+        flatten_comma_refs(list, &mut flat_list_items);
+        for it in &flat_list_items {
+            if let ExprKind::Call { callee, args: sargs, filehandle: None } = &it.kind {
+                if matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
+                    && (sargs.len() == 2 || sargs.len() == 3)
+                    && is_mutable_substr_target(&sargs[0])
+                {
+                    let mark = self.cur().next_reg;
+                    let tr = self.cur().alloc_reg();
+                    self.compile_lvalue_cell_to_reg(&sargs[0], tr, line)?;
+                    let off_r = self.cur().alloc_reg();
+                    self.compile_expr(&sargs[1], Context::Scalar, off_r)?;
+                    let len_r = if sargs.len() == 3 {
+                        let lr = self.cur().alloc_reg();
+                        self.compile_expr(&sargs[2], Context::Scalar, lr)?;
+                        lr
+                    } else {
+                        u16::MAX
+                    };
+                    let lv_r = self.cur().alloc_reg();
+                    self.cur().sub.emit(
+                        Op::MakeLvalueSubstr { dst: lv_r, target: tr, off: off_r, len: len_r },
+                        line,
+                    );
+                    self.cur().sub.emit(Op::PushList { src: lv_r }, line);
+                    self.cur().free_to(mark);
+                    continue;
+                }
+            }
+            self.compile_list_expr(it)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_undef_code_deref(&mut self, operand: &Expr, dst: Reg, line: u32) -> Result<(), String> {
+        let cr = self.cur().alloc_reg();
+        self.compile_expr(operand, Context::Scalar, cr)?;
+        let ur = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::LoadUndef { dst: ur }, line);
+        self.cur().sub.emit(
+            Op::IndexSet {
+                target: cr,
+                key: ur,
+                val: ur,
+                is_hash: false,
+            },
+            line,
+        );
+        self.cur().free_to(cr);
+        self.cur().sub.emit(Op::LoadUndef { dst }, line);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_ref_lock(&mut self, arg: &Expr, dst: Reg, line: u32) -> Result<(), String> {
+        let inner_ref = Expr {
+            kind: ExprKind::Unary {
+                op: UnOp::Ref,
+                operand: Box::new(arg.clone()),
+            },
+            line,
+        };
+        self.compile_expr(&inner_ref, Context::Scalar, dst)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_ref_args_elem(&mut self, index: &Expr, dst: Reg, line: u32) -> Result<(), String> {
+        let mark = self.cur().next_reg;
+        let ar = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::LoadArgsArray { dst: ar }, line);
+        let kr = self.cur().alloc_reg();
+        self.compile_expr(index, Context::Scalar, kr)?;
+        self.cur().sub.emit(Op::MakeElemRef { dst, target: ar, key: kr, is_hash: false }, line);
+        self.cur().free_to(mark);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_lock_call(&mut self, arg: &Expr, dst: Reg, line: u32) -> Result<(), String> {
+        match &arg.kind {
+            ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash | VarSigil::Code, .. } => {
+                let ref_expr = Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::Ref,
+                        operand: Box::new(arg.clone()),
+                    },
+                    line,
+                };
+                self.compile_expr(&ref_expr, Context::Scalar, dst)
+            }
+            ExprKind::Deref { sigil: sig @ (VarSigil::Array | VarSigil::Hash | VarSigil::Code), operand } => {
+                let r = self.cur().alloc_reg();
+                self.compile_expr(operand, Context::Scalar, r)?;
+                let gs = match sig {
+                    VarSigil::Array => GlobalSigil::Array,
+                    VarSigil::Hash => GlobalSigil::Hash,
+                    _ => GlobalSigil::Code,
+                };
+                self.cur().sub.emit(Op::Deref { dst: r, src: r, sigil: gs }, line);
+                if *sig == VarSigil::Code {
+                    self.cur().sub.emit(Op::Move { dst, src: r }, line);
+                } else {
+                    self.cur().sub.emit(Op::MakeRef { dst, src: r }, line);
+                }
+                self.cur().free_to(r);
+                Ok(())
+            }
+            _ => self.compile_expr(arg, Context::Scalar, dst),
+        }
     }
 
     fn compile_slice_target(
@@ -4525,6 +4756,9 @@ impl<'a> Compiler<'a> {
                         self.cur().sub.emit(Op::AssignListToHash { dst: hr }, line);
                         self.cur().free_to(hr);
                         self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                    }
+                    ExprKind::Deref { sigil: VarSigil::Code, operand } => {
+                        self.compile_undef_code_deref(operand, dst, line)?;
                     }
                     _ => {
                         self.cur().sub.emit(Op::LoadUndef { dst }, line);
@@ -6387,7 +6621,12 @@ impl<'a> Compiler<'a> {
             UnOp::Neg => {
                 let r = self.cur().alloc_reg();
                 self.compile_expr(operand, Context::Scalar, r)?;
-                self.cur().sub.emit(Op::Neg { dst, src: r }, line);
+                let op = if self.cur().integer_mode {
+                    Op::NegInt { dst, src: r }
+                } else {
+                    Op::Neg { dst, src: r }
+                };
+                self.cur().sub.emit(op, line);
                 self.cur().free_to(r);
             }
             UnOp::Pos => {
@@ -6581,7 +6820,11 @@ impl<'a> Compiler<'a> {
                     {
                         let mark = self.cur().next_reg;
                         let tr = self.cur().alloc_reg();
-                        self.compile_lvalue_cell_to_reg(&args[0], tr, line)?;
+                        if is_mutable_substr_target(&args[0]) {
+                            self.compile_lvalue_cell_to_reg(&args[0], tr, line)?;
+                        } else {
+                            self.compile_expr(&args[0], Context::Scalar, tr)?;
+                        }
                         let off_r = self.cur().alloc_reg();
                         self.compile_expr(&args[1], Context::Scalar, off_r)?;
                         let len_r = if args.len() == 3 {
@@ -6598,6 +6841,17 @@ impl<'a> Compiler<'a> {
                         );
                         self.cur().sub.emit(Op::MakeRef { dst, src: lv_r }, line);
                         self.cur().free_to(mark);
+                    }
+                    ExprKind::Call { callee, args, filehandle: None }
+                        if matches!(&callee.kind, ExprKind::Bareword(w) if w == "lock")
+                            && args.len() == 1 =>
+                    {
+                        self.compile_ref_lock(&args[0], dst, line)?;
+                    }
+                    ExprKind::Index { target, index, is_hash: false, is_arrow: false }
+                        if matches!(&target.kind, ExprKind::Var { name, .. } if name == "_") =>
+                    {
+                        self.compile_ref_args_elem(index, dst, line)?;
                     }
                     _ => {
                         let r = self.cur().alloc_reg();
@@ -7583,13 +7837,13 @@ impl<'a> Compiler<'a> {
                 b,
                 list_ctx: ctx == Context::List && matches!(lhs.kind, ExprKind::List(_)),
             },
-            BinOp::NumEq => Op::NumEq { dst, a, b },
-            BinOp::NumNe => Op::NumNe { dst, a, b },
-            BinOp::NumLt => Op::NumLt { dst, a, b },
-            BinOp::NumLe => Op::NumLe { dst, a, b },
-            BinOp::NumGt => Op::NumGt { dst, a, b },
-            BinOp::NumGe => Op::NumGe { dst, a, b },
-            BinOp::NumCmp => Op::NumCmp { dst, a, b },
+            BinOp::NumEq => if self.cur().integer_mode { Op::IntCmp { dst, a, b, kind: 0 } } else { Op::NumEq { dst, a, b } },
+            BinOp::NumNe => if self.cur().integer_mode { Op::IntCmp { dst, a, b, kind: 1 } } else { Op::NumNe { dst, a, b } },
+            BinOp::NumLt => if self.cur().integer_mode { Op::IntCmp { dst, a, b, kind: 2 } } else { Op::NumLt { dst, a, b } },
+            BinOp::NumLe => if self.cur().integer_mode { Op::IntCmp { dst, a, b, kind: 3 } } else { Op::NumLe { dst, a, b } },
+            BinOp::NumGt => if self.cur().integer_mode { Op::IntCmp { dst, a, b, kind: 4 } } else { Op::NumGt { dst, a, b } },
+            BinOp::NumGe => if self.cur().integer_mode { Op::IntCmp { dst, a, b, kind: 5 } } else { Op::NumGe { dst, a, b } },
+            BinOp::NumCmp => if self.cur().integer_mode { Op::IntCmp { dst, a, b, kind: 6 } } else { Op::NumCmp { dst, a, b } },
             BinOp::StrEq => {
                 if self.cur().bytes_mode {
                     Op::StrEqBytes { dst, a, b }
@@ -10280,6 +10534,10 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
+                // `lock(@arr | %hash | &sub | $scalar)` returns ref to container/code or the scalar itself
+                if bid == BuiltinId::Lock && args.len() == 1 {
+                    return self.compile_lock_call(&args[0], dst, line);
+                }
                 // Container/lvalue-first builtins must pass the raw container/cell handle
                 // instead of flattening @a/%h into their elements!
                 let first_is_container = matches!(
@@ -10637,8 +10895,21 @@ impl<'a> Compiler<'a> {
                             self.compile_list_expr(first)?;
                         }
                     }
-                    for a in &args[1..] {
-                        self.compile_list_expr(a)?;
+                    if bid == BuiltinId::Splice {
+                        for (idx, a) in args[1..].iter().enumerate() {
+                            if idx < 2 {
+                                let r = self.cur().alloc_reg();
+                                self.compile_expr(a, Context::Scalar, r)?;
+                                self.cur().sub.emit(Op::PushList { src: r }, line);
+                                self.cur().free_to(r);
+                            } else {
+                                self.compile_list_expr(a)?;
+                            }
+                        }
+                    } else {
+                        for a in &args[1..] {
+                            self.compile_list_expr(a)?;
+                        }
                     }
                 } else if first_two_cells && args.len() >= 2 {
                     self.cur().sub.emit(Op::ClearList, line);
@@ -11155,7 +11426,8 @@ impl<'a> Compiler<'a> {
             ExprKind::Index { target, .. } => matches!(target.kind, ExprKind::Var { .. }),
             ExprKind::Call { callee, args: sargs, filehandle: None }
                 if matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
-                    && (sargs.len() == 2 || sargs.len() == 3) =>
+                    && (sargs.len() == 2 || sargs.len() == 3)
+                    && is_mutable_substr_target(&sargs[0]) =>
             {
                 true
             }
@@ -11173,6 +11445,7 @@ impl<'a> Compiler<'a> {
             if let ExprKind::Call { callee, args: sargs, filehandle: None } = &a.kind {
                 if matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
                     && (sargs.len() == 2 || sargs.len() == 3)
+                    && is_mutable_substr_target(&sargs[0])
                 {
                     let mark = self.cur().next_reg;
                     let tr = self.cur().alloc_reg();
@@ -12375,8 +12648,25 @@ fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>
             if let Some(cb) = continue_block { for st in cb { scan_stmt_for_closures(st, captured); } }
         }
         StmtKind::Foreach { var, decl, list, body, continue_block, .. } => {
+            let mut list_has_substr = false;
+            let mut flat_items: Vec<&Expr> = Vec::new();
+            flatten_comma_refs(list, &mut flat_items);
+            for it in &flat_items {
+                if let ExprKind::Call { callee, args: sargs, filehandle: None } = &it.kind {
+                    if matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
+                        && (sargs.len() == 2 || sargs.len() == 3)
+                        && is_mutable_substr_target(&sargs[0])
+                    {
+                        list_has_substr = true;
+                        mark_scalar_cell_lvalue(&sargs[0], captured);
+                    }
+                }
+            }
             if *decl == Some(DeclKind::My) {
                 if let Some(Expr { kind: ExprKind::Var { sigil: VarSigil::Scalar, name: lvn }, .. }) = var.as_deref() {
+                    if list_has_substr {
+                        captured.insert((VarSigil::Scalar, lvn.clone()));
+                    }
                     let single_item = match &list.kind {
                         ExprKind::List(items) if items.len() == 1 => &items[0],
                         _ => list.as_ref(),
@@ -12541,10 +12831,18 @@ fn scan_expr_for_closures(
                 captured.insert((*sigil, name.clone()));
             }
         }
-        // `\$x` or `\my $x` takes a reference to a scalar variable, so box `$x` in a cell too!
+        // `\$x` or `\my $x` or `\substr($x, ...)` takes a reference to a scalar variable, so box `$x` in a cell too!
         ExprKind::Unary { op: UnOp::Ref, operand } => {
             if !inside {
                 mark_scalar_cell_lvalue(operand, captured);
+                if let ExprKind::Call { callee, args: sargs, filehandle: None } = &operand.kind {
+                    if matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
+                        && (sargs.len() == 2 || sargs.len() == 3)
+                        && is_mutable_substr_target(&sargs[0])
+                    {
+                        mark_scalar_cell_lvalue(&sargs[0], captured);
+                    }
+                }
             }
             scan_expr_for_closures(operand, inside, use_bound, bound, captured);
         }
@@ -12596,6 +12894,10 @@ fn scan_expr_for_closures(
                             | "utf8::downgrade"
                             | "utf8::encode"
                             | "utf8::decode"
+                            | "Encode::_utf8_on"
+                            | "Encode::_utf8_off"
+                            | "_utf8_on"
+                            | "_utf8_off"
                             | "weaken"
                             | "Scalar::Util::weaken"
                             | "unweaken"
@@ -12603,6 +12905,30 @@ fn scan_expr_for_closures(
                     ) {
                         if let Some(a0) = args.first() {
                             mark_scalar_cell_lvalue(a0, captured);
+                        }
+                    }
+                }
+                let is_readonly_builtin = matches!(
+                    &callee.kind,
+                    ExprKind::Bareword(w)
+                        if matches!(
+                            w.as_str(),
+                            "print" | "say" | "printf" | "sprintf" | "length" | "ord" | "chr"
+                                | "index" | "rindex" | "lc" | "uc" | "lcfirst" | "ucfirst" | "fc"
+                                | "hex" | "oct" | "abs" | "int" | "sqrt" | "join" | "split"
+                                | "pack" | "unpack" | "quotemeta" | "substr" | "push" | "unshift"
+                                | "warn" | "die" | "defined" | "ref" | "scalar" | "reverse"
+                        )
+                );
+                if !is_readonly_builtin {
+                    for a in args {
+                        if let ExprKind::Call { callee: sc, args: sargs, filehandle: None } = &a.kind {
+                            if matches!(&sc.kind, ExprKind::Bareword(w) if w == "substr")
+                                && (sargs.len() == 2 || sargs.len() == 3)
+                                && is_mutable_substr_target(&sargs[0])
+                            {
+                                mark_scalar_cell_lvalue(&sargs[0], captured);
+                            }
                         }
                     }
                 }
@@ -13228,6 +13554,12 @@ fn stmt_is_list_capable(s: &Stmt) -> bool {
         StmtKind::Expr(e) => expr_is_list_capable(e),
         StmtKind::Block(bs) | StmtKind::Package { block: Some(bs), .. } => stmts_is_list_capable(bs),
         StmtKind::Labeled { stmt, .. } => stmt_is_list_capable(stmt),
+        StmtKind::If { then_block, elsifs, else_block, .. }
+        | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
+            stmts_is_list_capable(then_block)
+                || elsifs.iter().any(|(_, b)| stmts_is_list_capable(b))
+                || else_block.as_ref().is_some_and(|b| stmts_is_list_capable(b))
+        }
         _ => false,
     }
 }
@@ -13236,16 +13568,49 @@ fn stmts_is_list_capable(stmts: &[Stmt]) -> bool {
     stmts.last().map(stmt_is_list_capable).unwrap_or(false)
 }
 
-fn is_list_repeat_lhs(lhs: &Expr) -> bool {
+#[cold]
+#[inline(never)]
+fn expr_has_mutable_substr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
+            expr_has_mutable_substr(lhs) || expr_has_mutable_substr(rhs)
+        }
+        ExprKind::List(items) => items.iter().any(expr_has_mutable_substr),
+        ExprKind::Call { callee, args, filehandle: None } => {
+            matches!(&callee.kind, ExprKind::Bareword(w) if w == "substr")
+                && (args.len() == 2 || args.len() == 3)
+                && is_mutable_substr_target(&args[0])
+        }
+        _ => false,
+    }
+}
+
+fn flatten_comma_refs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match &e.kind {
+        ExprKind::List(items) => {
+            for it in items {
+                flatten_comma_refs(it, out);
+            }
+        }
+        ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
+            flatten_comma_refs(lhs, out);
+            flatten_comma_refs(rhs, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+fn is_mutable_substr_target(e: &Expr) -> bool {
     matches!(
-        lhs.kind,
-        ExprKind::List(_)
-            | ExprKind::Qw(_)
-            | ExprKind::Binary { op: BinOp::Comma | BinOp::Range | BinOp::Range3, .. }
-            | ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
-            | ExprKind::Slice { .. }
-            | ExprKind::Deref { sigil: VarSigil::Array | VarSigil::Hash, .. }
+        &e.kind,
+        ExprKind::Var { sigil: VarSigil::Scalar, .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
     )
+}
+
+fn is_list_repeat_lhs(lhs: &Expr) -> bool {
+    matches!(lhs.kind, ExprKind::List(_) | ExprKind::Qw(_))
 }
 
 fn is_list_like_lvalue(e: &Expr) -> bool {
@@ -14181,12 +14546,15 @@ fn ops_may_leave_heap_in_reg(ops: &[Op], reg: Reg) -> bool {
             | Op::NewHashRef1 { dst, .. }
             | Op::NewHashRef2 { dst, .. }
             | Op::MakeRef { dst, .. }
+            | Op::MakeElemRef { dst, .. }
             | Op::MakeLvalueSubstr { dst, .. }
             | Op::AddInt { dst, .. }
             | Op::SubInt { dst, .. }
             | Op::MulInt { dst, .. }
             | Op::DivInt { dst, .. }
             | Op::ModInt { dst, .. }
+            | Op::NegInt { dst, .. }
+            | Op::IntCmp { dst, .. }
             | Op::BitAndInt { dst, .. }
             | Op::BitOrInt { dst, .. }
             | Op::BitXorInt { dst, .. }

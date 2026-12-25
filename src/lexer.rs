@@ -1741,8 +1741,8 @@ impl Lexer {
                 while self.peek() == Some(':') && self.peek_at(1) == Some(':') {
                     self.bump();
                     self.bump();
+                    s.push_str("::");
                 }
-                s.push_str("::");
             } else if ch == '\''
                 && self
                     .peek_at(1)

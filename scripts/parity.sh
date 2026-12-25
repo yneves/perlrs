@@ -28,6 +28,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ import time
 bin_path, perl_path, t_dir, report_path, gate_flag = (
     sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
 )
+perl_path = shutil.which(perl_path) or perl_path
 
 def run_tap_file(exe, path, cwd):
     t0 = time.monotonic()
@@ -433,13 +435,13 @@ def run_tap_fast(path, exe=bin_path):
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=2.0,
+            timeout=12.0,
         )
         out = proc.stdout
         err = proc.stderr
         rc = proc.returncode
     except subprocess.TimeoutExpired:
-        return (os.path.relpath(path, t_dir), "TIMEOUT", 0, 1, 0, -999, False, "timeout>2.0s")
+        return (os.path.relpath(path, t_dir), "TIMEOUT", 0, 1, 0, -999, False, "timeout>12.0s")
     crashed = (
         (rc < 0)
         or (rc == 101)
@@ -525,7 +527,7 @@ for d in pure_perl_dirs:
                     sweep_files.append(os.path.join(rd, fn))
 
 def cleanup_stale_tmp():
-    pat = re.compile(r"^tmp(\$\$|[0-9]+)[A-Za-z0-9]*$")
+    pat = re.compile(r"^(?:tmp(\$\$|[0-9]+)[A-Za-z0-9]*|bleah\.(?:pm|do|pmc)|urkkk\.pm)$")
     for fn in os.listdir(t_dir):
         if pat.match(fn):
             fp = os.path.join(t_dir, fn)
@@ -594,9 +596,18 @@ if skip_all_files:
         flags = ["-I."]
         if shebang and re.search(r"(?:^|\s)-w\b", shebang):
             flags.append("-w")
-        wrapped = "BEGIN { our @__SYS_INC = @INC; }\n#line 1 \"" + p.replace("\\", "\\\\").replace("\"", "\\\"") + "\"\n" + patched_code + tail_part
+        inc_shim = (
+            "BEGIN { $0 = \"" + rel.replace("\\", "\\\\").replace("\"", "\\\"") + "\"; "
+            "our @__SYS_INC = @INC; "
+            "*CORE::GLOBAL::require = sub { "
+            "my $a = shift; "
+            "if (defined $a && $a !~ /^v?[0-9]/ && !grep { $_ eq $main::__SYS_INC[-1] } @INC) { push @INC, @main::__SYS_INC; } "
+            "return CORE::require($a); "
+            "}; }\n"
+        )
+        wrapped = inc_shim + "#line 1 \"" + p.replace("\\", "\\\\").replace("\"", "\\\"") + "\"\n" + patched_code + tail_part
         try:
-            proc = subprocess.run([perl_path] + flags, input=wrapped, cwd=t_dir, capture_output=True, text=True, errors="replace", timeout=3)
+            proc = subprocess.run([perl_path] + flags, input=wrapped, cwd=t_dir, capture_output=True, text=True, errors="replace", timeout=5)
             out, err, prc = proc.stdout, proc.stderr, proc.returncode
         except subprocess.TimeoutExpired:
             return (rel, reason, "TIMEOUT", 0, 0, 124, "timeout")

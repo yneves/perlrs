@@ -2387,3 +2387,63 @@ fn diff_lvalue_substr_typed_my_and_lvalue_ternary() {
         "#,
     );
 }
+
+#[test]
+fn diff_round4_lvalue_substr_const_integer_encode_ref() {
+    // Deliberately contains NO `eval` string in main so lexical cell-boxing is genuinely tested!
+    assert_matches_perl(
+        "round4_lvalue_substr_const_integer_encode_ref",
+        r#"
+            use strict;
+            use warnings;
+            use Encode;
+            use Scalar::Util;
+            sub g1 { my ($x) = @_; return "($x)" }
+            sub g2 { my $x = shift; return "[$x]" }
+            sub g3 { my @a = @_; return "<@a>" }
+            sub g4 { return "{$_[0]}" }
+            sub g5 { my $r = \$_[0]; $$r = "XY"; }
+            my $s = "abcdef";
+            my $r1 = g1(substr($s, 1, 3)) . g2(substr($s, 2, 2)) . g3(substr($s, 0, 2), substr($s, 4, 2)) . g4(substr($s, 1, 2));
+            my $r_lit = g1(substr("hello", 1, 3));
+            g5(substr($s, 1, 2));
+            my $a = "hello"; my $b = "world";
+            for (substr($a, 1, 2)) { $_ = "AA"; }
+            for my $x (substr($b, 1, 2)) { $x = "BB"; }
+            my $c = "12345"; my $d = "67890";
+            for (substr($c, 1, 2), substr($d, 1, 2)) { $_ = "Z"; }
+            my $oob = substr($a, 99, 2);
+            my $oob_ref = \substr($a, 99, 2);
+            my $oob_v = defined($$oob_ref) ? "DEF" : "UNDEF";
+            use constant LIST => (10, 20, 30);
+            sub nums () { (10, 20, 30) }
+            sub none () { () }
+            my $g = 42;
+            sub getg () { $g }
+            use constant ROREF => \2;
+            my @fl; for (LIST) { push @fl, $_; }
+            my @fn; for (nums) { push @fn, $_; }
+            my @f0; for (none) { push @f0, $_; }
+            my @fg; for (getg) { push @fg, $_; $_ = 99; }
+            my $ro_val = 0; for (ROREF) { $ro_val = $$_; }
+            my $int_res = do {
+                use integer;
+                my $m = -9223372036854775808;
+                join("|", -$m, (1.1 == 1.9 ? 1 : 0), (1.9 <=> 1.1), (1.1 < 1.9 ? 1 : 0))
+            };
+            my $es = "abc";
+            Encode::_utf8_on($es);
+            my $u1 = Encode::is_utf8($es) ? 1 : 0;
+            Encode::_utf8_off($es);
+            my $u2 = Encode::is_utf8($es) ? 1 : 0;
+            my $u3 = Encode::is_utf8(Encode::decode("iso-8859-1", "\xe9")) ? 1 : 0;
+            my $ref_isa = UNIVERSAL::isa(\\1, "REF") ? 1 : 0;
+            my Scalar::Util $typed_u;
+            BEGIN { $BeginPkgR4::v = 1 }
+            my BeginPkgR4 $typed_b;
+            sub EarlierSubPkgR4::foo {}
+            my EarlierSubPkgR4 $typed_s;
+            print "$r1|$r_lit|$s|$a|$b|$c|$d|", (defined($oob)?"D":"U"), "|$oob_v|@fl|@fn|", scalar(@f0), "|@fg:$g:$ro_val|$int_res|$u1$u2$u3|$ref_isa\n";
+        "#,
+    );
+}

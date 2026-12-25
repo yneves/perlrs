@@ -469,6 +469,7 @@ pub enum RegexBackend {
         class1: Box<[bool; 256]>,
         sep: Box<[u8]>,
         class2: Box<[bool; 256]>,
+        anchored_g: bool,
         fallback: std::cell::RefCell<Option<Box<regex::Regex>>>,
     },
     /// Tier 1 (ASCII fast path): Linear-time byte DFA/NFA (`unicode(false)`) for `\G`-anchored
@@ -1016,7 +1017,12 @@ fn extract_two_class_capture(pattern: &str, flags: RegexFlags) -> Option<RegexBa
     {
         return None;
     }
-    let bytes = pattern.as_bytes();
+    let (anchored_g, pat) = if let Some(rest) = pattern.strip_prefix(r"\G") {
+        (true, rest)
+    } else {
+        (false, pattern)
+    };
+    let bytes = pat.as_bytes();
     if bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
         return None;
     }
@@ -1059,6 +1065,7 @@ fn extract_two_class_capture(pattern: &str, flags: RegexFlags) -> Option<RegexBa
         class1,
         sep: sep.to_vec().into_boxed_slice(),
         class2,
+        anchored_g,
         fallback: std::cell::RefCell::new(None),
     })
 }
@@ -1294,6 +1301,8 @@ fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
     ))
 }
 
+#[cold]
+#[inline(never)]
 fn extract_non_greedy_delimited(
     pattern: &str,
     flags: RegexFlags,
@@ -1446,6 +1455,8 @@ fn parse_literal_alts(s: &str) -> Option<Vec<Box<[u8]>>> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn extract_alt_repeat(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -1567,6 +1578,8 @@ pub fn match_signed_int_bytes(
 /// Compile `\G<rest>` into a Tier-1 `\A(?:<rest>)` byte DFA (`unicode(false)`) when `<rest>`
 /// has no context-before-`start_byte` assertions (`^`, `\A`, `\b`, `\B`, `\G`, `\K`, lookarounds,
 /// backrefs) and no top-level unparenthesized `|`.
+#[cold]
+#[inline(never)]
 fn try_compile_anchored_g_bytes(
     pattern: &str,
     flags: RegexFlags,
@@ -2219,6 +2232,22 @@ fn extract_anchored_token(
             ));
         }
     }
+    if !skip_ws {
+        if let Some(lit) = unescape_literal_bytes(rest) {
+            if !lit.is_empty() {
+                return Some((
+                    RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                        skip_ws: false,
+                        kind: AnchoredTokenKind::LiteralAlt {
+                            alts: vec![lit],
+                            capture: false,
+                        },
+                    }),
+                    Vec::new(),
+                ));
+            }
+        }
+    }
 
     // Check `\G(?:\s*)(<c1>+)(<c2>+)` (e.g. `\G([a-z]+)(\d+)`)
     let bytes = rest.as_bytes();
@@ -2693,6 +2722,8 @@ fn parse_lexer_branch(branch: &[u8], cap_counter: &mut usize) -> Option<LexerBra
     }
 }
 
+#[cold]
+#[inline(never)]
 fn try_compile_multi_branch_lexer(
     pattern: &str,
     skip_ws: bool,
@@ -5540,11 +5571,15 @@ impl CompiledRegex {
                 class1,
                 sep,
                 class2,
+                anchored_g,
                 fallback,
             } => {
                 if text.is_ascii() {
                     let (full, c1, c2) =
                         match_two_class_at(text.as_bytes(), start_byte, class1, sep, class2)?;
+                    if *anchored_g && full.0 != start_byte {
+                        return None;
+                    }
                     Some(MatchResult {
                         full_span: full,
                         captures: vec![Some(c1), Some(c2)],
@@ -5553,11 +5588,15 @@ impl CompiledRegex {
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
                     let re = fb_ref.get_or_insert_with(|| {
-                        let (norm, _, _, _, _) = normalize_perl_regex(&self.pattern, self.flags);
+                        let raw = self.pattern.strip_prefix(r"\G").unwrap_or(&self.pattern);
+                        let (norm, _, _, _, _) = normalize_perl_regex(raw, self.flags);
                         Box::new(regex::Regex::new(&norm).expect("TwoClassCapture fallback regex"))
                     });
                     let caps = re.captures_at(text, start_byte)?;
                     let m0 = caps.get(0)?;
+                    if *anchored_g && m0.start() != start_byte {
+                        return None;
+                    }
                     let captures = (1..caps.len())
                         .map(|i| caps.get(i).map(|m| (m.start(), m.end())))
                         .collect();

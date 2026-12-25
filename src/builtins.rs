@@ -527,6 +527,13 @@ pub fn call_builtin(
                 return Err("Can't bless non-reference value".to_owned());
             };
             let pkg_sym = if let Some(&p) = args.get(1) {
+                if p.as_blessable_or_target(&vm.heap).is_some() {
+                    return Err(format!(
+                        "Attempt to bless into a reference at {} line {}.\n",
+                        vm.current_file(),
+                        vm.current_line()
+                    ));
+                }
                 let ps = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
                 vm.interner.intern(&ps)
             } else {
@@ -1200,6 +1207,9 @@ fn call_builtin_rest(
                     let s = s_cow.as_ref();
                     if arg0_ascii.unwrap_or_else(|| s.is_ascii()) {
                         let total = s.len() as i64;
+                        if offset_arg > total || (offset_arg < 0 && total + offset_arg < 0) {
+                            return Ok(Value::UNDEF);
+                        }
                         let start = if offset_arg < 0 {
                             (total + offset_arg).max(0) as usize
                         } else {
@@ -1218,6 +1228,9 @@ fn call_builtin_rest(
                         slice.to_owned()
                     } else {
                         let total = s.chars().count() as i64;
+                        if offset_arg > total || (offset_arg < 0 && total + offset_arg < 0) {
+                            return Ok(Value::UNDEF);
+                        }
                         let start_c = if offset_arg < 0 {
                             (total + offset_arg).max(0) as usize
                         } else {
@@ -2287,7 +2300,7 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
-            if args.len() > 1 && vm.readonly_ids.contains(&arr_id) {
+            if args.len() > 1 && vm.is_readonly(arr_id) {
                 return Err(format!(
                     "Modification of a read-only value attempted at {} line {}.\n",
                     vm.current_file(),
@@ -2316,7 +2329,7 @@ fn call_builtin_rest(
             let Some(id) = arr_id else {
                 return Ok(Value::UNDEF);
             };
-            if vm.readonly_ids.contains(&id) {
+            if vm.is_readonly(id) {
                 return Err(format!(
                     "Modification of a read-only value attempted at {} line {}.\n",
                     vm.current_file(),
@@ -2328,16 +2341,10 @@ fn call_builtin_rest(
             } else {
                 None
             };
-            let popped = popped.map(|v| {
-                if v.as_heap().is_some_and(|eid| matches!(vm.heap.get(eid), Some(HeapObj::LvalueElem { .. }))) {
-                    let dv = vm.deref_lvalue_elem(v);
-                    vm.heap.retain(dv);
-                    vm.heap.release(v);
-                    dv
-                } else {
-                    v
-                }
-            });
+            let popped = match popped {
+                Some(v) => Some(vm.deref_lvalue_consume(v)?),
+                None => None,
+            };
             Ok(popped.unwrap_or(Value::UNDEF))
         }
         BuiltinId::Shift => {
@@ -2360,16 +2367,10 @@ fn call_builtin_rest(
             } else {
                 None
             };
-            let shifted = shifted.map(|v| {
-                if v.as_heap().is_some_and(|eid| matches!(vm.heap.get(eid), Some(HeapObj::LvalueElem { .. }))) {
-                    let dv = vm.deref_lvalue_elem(v);
-                    vm.heap.retain(dv);
-                    vm.heap.release(v);
-                    dv
-                } else {
-                    v
-                }
-            });
+            let shifted = match shifted {
+                Some(v) => Some(vm.deref_lvalue_consume(v)?),
+                None => None,
+            };
             Ok(shifted.unwrap_or(Value::UNDEF))
         }
         BuiltinId::Unshift => {
@@ -2379,7 +2380,7 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
-            if vm.readonly_ids.contains(&arr_id) {
+            if vm.is_readonly(arr_id) {
                 return Err("Modification of a read-only value attempted\n".to_owned());
             }
             for &v in &args[1..] {
@@ -2438,6 +2439,14 @@ fn call_builtin_rest(
                 }
                 return Ok(Value::UNDEF);
             }
+            if vm.is_readonly(arr_id) {
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+            vm.bump_if_isa_array(arr_id);
             let arr_len = match vm.heap.get(arr_id) {
                 Some(HeapObj::Array(arr)) => arr.len(),
                 _ => 0,
@@ -3017,6 +3026,7 @@ fn call_builtin_rest(
                 c.args(&rest);
                 c
             };
+            vm.apply_perl_env(&mut command);
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             let code: i32 = match command.spawn() {
                 Ok(child) => {
@@ -4562,7 +4572,7 @@ fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
             return Ok(());
         }
         let is_writable = match arg.as_heap() {
-            Some(id) if !vm.readonly_ids.contains(&id) => {
+            Some(id) if !vm.is_readonly(id) => {
                 matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. }))
             }
             _ => false,
