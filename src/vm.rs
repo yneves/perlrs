@@ -976,6 +976,7 @@ pub struct Vm {
     isa_array_mask: u64,
     deleted_array_slots: FxHashMap<GcId, FxHashSet<usize>>,
     pub readonly_ids: FxHashMap<GcId, u32>,
+    readonly_hash_keys: FxHashSet<(GcId, u32, String)>,
     sv_yes_cell: Option<GcId>,
     sv_no_cell: Option<GcId>,
     sv_undef_cell: Option<GcId>,
@@ -1105,6 +1106,7 @@ impl Vm {
             isa_array_mask: 0,
             deleted_array_slots: FxHashMap::default(),
             readonly_ids: FxHashMap::default(),
+            readonly_hash_keys: FxHashSet::default(),
             sv_yes_cell: None,
             sv_no_cell: None,
             sv_undef_cell: None,
@@ -1521,11 +1523,14 @@ impl Vm {
             }
             crate::stdlib::mark_utf8_str_val(self, v);
         }
-        for (spkg, sname, fid) in compiled.named_subs {
-            if fid == u32::MAX {
-                self.declare_perl_sub_stub(spkg, sname);
-            } else {
-                self.set_perl_sub(spkg, sname, fid + offset);
+        let mut named_subs = compiled.named_subs;
+        for (spkg, sname, fid, bidx, sline) in named_subs.iter().copied() {
+            if bidx == 0 {
+                if fid == u32::MAX {
+                    self.declare_perl_sub_stub(spkg, sname);
+                } else {
+                    self.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                }
             }
         }
         if let Some(data) = compiled.data_section {
@@ -1537,10 +1542,20 @@ impl Vm {
         }
         if !compiled.begin_ids.is_empty() {
             self.set_global_phase("START");
-            for bid in compiled.begin_ids {
+            for (i, bid) in compiled.begin_ids.into_iter().enumerate() {
                 self.exec_func(bid + offset, Vec::new(), Vec::new(), Context::Void)?;
+                for (spkg, sname, fid, bidx, sline) in named_subs.iter().copied() {
+                    if bidx == i + 1 {
+                        if fid == u32::MAX {
+                            self.declare_perl_sub_stub(spkg, sname);
+                        } else {
+                            self.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                        }
+                    }
+                }
             }
         }
+        named_subs.clear();
         Ok(())
     }
 
@@ -1668,7 +1683,7 @@ impl Vm {
             crate::stdlib::mark_utf8_str_val(self, v);
         }
 
-        // Install named subs (tracking pkgs that did NOT exist before this file so later `sub Pkg::foo` doesn't satisfy an earlier `my Pkg $x`)
+        // Install named subs in declaration order relative to BEGIN blocks
         let mut file_only_sub_counts: FxHashMap<SymId, usize> = FxHashMap::default();
         let check_typed = !compiled.typed_my_classes.is_empty();
         let pre_existing_pkgs: FxHashSet<SymId> = if check_typed {
@@ -1676,14 +1691,17 @@ impl Vm {
         } else {
             FxHashSet::default()
         };
-        for (spkg, sname, fid) in compiled.named_subs {
-            if fid == u32::MAX {
-                self.declare_perl_sub_stub(spkg, sname);
-            } else {
-                self.set_perl_sub(spkg, sname, fid + offset);
-            }
-            if check_typed && !pre_existing_pkgs.contains(&spkg) {
-                *file_only_sub_counts.entry(spkg).or_insert(0) += 1;
+        let named_subs = compiled.named_subs;
+        for &(spkg, sname, fid, bidx, sline) in &named_subs {
+            if bidx == 0 {
+                if fid == u32::MAX {
+                    self.declare_perl_sub_stub(spkg, sname);
+                } else {
+                    self.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                }
+                if check_typed && !pre_existing_pkgs.contains(&spkg) {
+                    *file_only_sub_counts.entry(spkg).or_insert(0) += 1;
+                }
             }
         }
         if let Some(data) = compiled.data_section {
@@ -1694,7 +1712,7 @@ impl Vm {
             self.set_glob_io(SymId::MAIN, SymId::DATA, io_id);
         }
 
-        // Run BEGIN (START) in FIFO, validating typed `my Class $x` in declaration order relative to BEGIN/use
+        // Run BEGIN (START) in FIFO, installing subsequent named_subs & validating typed `my Class $x` in declaration order
         if check_typed {
             self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(0), pkg, &file_only_sub_counts)?;
         }
@@ -1703,8 +1721,29 @@ impl Vm {
             self.set_global_phase("START");
             for (i, bid) in compiled.begin_ids.into_iter().enumerate() {
                 self.exec_func(bid + offset, Vec::new(), Vec::new(), Context::Void)?;
+                for &(spkg, sname, fid, bidx, sline) in &named_subs {
+                    if bidx == i + 1 {
+                        if fid == u32::MAX {
+                            self.declare_perl_sub_stub(spkg, sname);
+                        } else {
+                            self.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                        }
+                        if check_typed && !pre_existing_pkgs.contains(&spkg) {
+                            *file_only_sub_counts.entry(spkg).or_insert(0) += 1;
+                        }
+                    }
+                }
                 if check_typed {
                     self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(i + 1), pkg, &file_only_sub_counts)?;
+                }
+            }
+        }
+        for &(spkg, sname, fid, bidx, sline) in &named_subs {
+            if bidx > num_begins {
+                if fid == u32::MAX {
+                    self.declare_perl_sub_stub(spkg, sname);
+                } else {
+                    self.set_perl_sub_at(spkg, sname, fid + offset, sline);
                 }
             }
         }
@@ -1852,14 +1891,17 @@ impl Vm {
         } else {
             FxHashSet::default()
         };
-        for (spkg, sname, fid) in compiled.named_subs {
-            if fid == u32::MAX {
-                self.declare_perl_sub_stub(spkg, sname);
-            } else {
-                self.set_perl_sub(spkg, sname, fid + offset);
-            }
-            if check_typed && !pre_existing_pkgs.contains(&spkg) {
-                *file_only_sub_counts.entry(spkg).or_insert(0) += 1;
+        let named_subs = compiled.named_subs;
+        for &(spkg, sname, fid, bidx, sline) in &named_subs {
+            if bidx == 0 {
+                if fid == u32::MAX {
+                    self.declare_perl_sub_stub(spkg, sname);
+                } else {
+                    self.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                }
+                if check_typed && !pre_existing_pkgs.contains(&spkg) {
+                    *file_only_sub_counts.entry(spkg).or_insert(0) += 1;
+                }
             }
         }
         if check_typed {
@@ -1868,8 +1910,29 @@ impl Vm {
         let num_begins = compiled.begin_ids.len();
         for (i, bid) in compiled.begin_ids.into_iter().enumerate() {
             self.exec_func(bid + offset, Vec::new(), Vec::new(), Context::Void)?;
+            for &(spkg, sname, fid, bidx, sline) in &named_subs {
+                if bidx == i + 1 {
+                    if fid == u32::MAX {
+                        self.declare_perl_sub_stub(spkg, sname);
+                    } else {
+                        self.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                    }
+                    if check_typed && !pre_existing_pkgs.contains(&spkg) {
+                        *file_only_sub_counts.entry(spkg).or_insert(0) += 1;
+                    }
+                }
+            }
             if check_typed {
                 self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(i + 1), pkg, &file_only_sub_counts)?;
+            }
+        }
+        for &(spkg, sname, fid, bidx, sline) in &named_subs {
+            if bidx > num_begins {
+                if fid == u32::MAX {
+                    self.declare_perl_sub_stub(spkg, sname);
+                } else {
+                    self.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                }
             }
         }
         if check_typed {
@@ -2211,7 +2274,53 @@ impl Vm {
                 }
             }
         }
+        if pkg == SymId::MAIN && name == SymId::OS_ERR {
+            self.ensure_errno_hash_populated(hid);
+        }
         hid
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_errno_hash_populated(&mut self, hid: GcId) {
+        let is_empty = match self.heap.get(hid) {
+            Some(HeapObj::Hash(m)) => m.is_empty(),
+            _ => false,
+        };
+        if !is_empty {
+            return;
+        }
+        let _ = crate::stdlib::require_module(self, "Errno");
+        let cur_err = self.get_global_scalar(SymId::MAIN, SymId::OS_ERR).to_i64(&self.heap);
+        let eagain = if cfg!(target_os = "macos") { 35 } else { 11 };
+        let enosys = if cfg!(target_os = "macos") { 78 } else { 38 };
+        let pairs: [(&str, i64); 21] = [
+            ("EPERM", 1), ("ENOENT", 2), ("EINTR", 4), ("EIO", 5), ("EBADF", 9),
+            ("ECHILD", 10), ("EAGAIN", eagain), ("ENOMEM", 12), ("EACCES", 13),
+            ("EBUSY", 16), ("EEXIST", 17), ("ENOTDIR", 20), ("EISDIR", 21),
+            ("EINVAL", 22), ("EMFILE", 24), ("ENOSPC", 28), ("EROFS", 30),
+            ("EPIPE", 32), ("ERANGE", 34), ("ENOSYS", enosys), ("EWOULDBLOCK", eagain),
+        ];
+        if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
+            for (k, code) in pairs {
+                let v = if cur_err == code { Value::ONE } else { Value::ZERO };
+                m.insert(k.to_owned(), v);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn die_exit_code(&self) -> i32 {
+        let bang = (self.get_global_scalar(SymId::MAIN, SymId::OS_ERR).to_i64(&self.heap) & 0xff) as i32;
+        if bang != 0 {
+            return bang;
+        }
+        let query = ((self.get_global_scalar(SymId::MAIN, SymId::CHILD_ERR).to_i64(&self.heap) >> 8) & 0xff) as i32;
+        if query != 0 {
+            return query;
+        }
+        255
     }
 
     fn sync_stash_hash(&mut self, pkg: SymId, hid: GcId) {
@@ -2340,6 +2449,25 @@ impl Vm {
             }
             return Ok(());
         };
+        let alias_opt = match sig_name {
+            "IOT" => Some("ABRT"),
+            "ABRT" => Some("IOT"),
+            "CLD" => Some("CHLD"),
+            "CHLD" => Some("CLD"),
+            _ => None,
+        };
+        if let Some(alias) = alias_opt {
+            if self.sig_hash_id != GcId(u32::MAX) {
+                self.heap.retain(val);
+                if let Some(HeapObj::Hash(m)) = self.heap.get_mut(self.sig_hash_id) {
+                    if let Some(old) = m.insert(alias.to_owned(), val) {
+                        self.heap.release(old);
+                    }
+                } else {
+                    self.heap.release(val);
+                }
+            }
+        }
         if !val.is_defined(&self.heap) {
             let _ = crate::platform::os_install_sig_handler(sig_num, false, true);
             return Ok(());
@@ -2739,6 +2867,78 @@ impl Vm {
     }
 
     pub fn set_perl_sub(&mut self, pkg: SymId, name: SymId, func_id: u32) {
+        self.set_perl_sub_at(pkg, name, func_id, 0);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn warn_perl_redefine_if_needed(&mut self, pkg: SymId, name: SymId, func_id: u32, line: u32) {
+        let old_code = self
+            .stashes
+            .get(&(pkg, name))
+            .and_then(|&gid| match self.heap.get(gid) {
+                Some(HeapObj::Glob(g)) => g.code,
+                _ => None,
+            });
+        let Some(old_val) = old_code else {
+            return;
+        };
+        let old_fid_opt = old_val.as_heap().and_then(|cid| match self.heap.get(cid) {
+            Some(HeapObj::Closure { func_id: ofid, .. }) if (*ofid & 0x8000_0000) == 0 && *ofid != u32::MAX => {
+                Some(*ofid as usize)
+            }
+            _ => None,
+        });
+        let was_const = self.const_subs.contains(&(pkg, name))
+            || old_fid_opt.and_then(|of| self.subs.get(of)).is_some_and(|s| s.is_const_sub);
+        let old_proto = old_fid_opt.and_then(|of| self.subs.get(of)).and_then(|s| s.proto.clone());
+        let new_proto = self.subs.get(func_id as usize).and_then(|s| s.proto.clone());
+        let sub_file = self
+            .subs
+            .get(func_id as usize)
+            .map(|s| self.interner.resolve(s.file).to_owned())
+            .unwrap_or_else(|| self.current_file());
+        let eff_line = if line != 0 { line } else { self.current_line() };
+        let pkg_s = self.interner.resolve(pkg).to_owned();
+        let name_s = self.interner.resolve(name).to_owned();
+        let frame_redef = self
+            .frames
+            .last()
+            .is_some_and(|f| (f.warnings_mask & warn_flags::REDEFINE) != 0);
+        let sub_redef = self
+            .subs
+            .get(func_id as usize)
+            .is_some_and(|s| s.uses_warnings && (s.warnings_mask & warn_flags::REDEFINE) != 0);
+        let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
+        let proto_on = was_const || warn_flag || frame_redef || sub_redef;
+        if old_proto != new_proto && proto_on {
+            let old_fmt = match old_proto {
+                Some(ref p) => format!(" ({})", p),
+                None => ": none".to_owned(),
+            };
+            let new_fmt = match new_proto {
+                Some(ref p) => format!("({})", p),
+                None => "none".to_owned(),
+            };
+            let msg = format!(
+                "Prototype mismatch: sub {}::{}{} vs {} at {} line {}.\n",
+                pkg_s, name_s, old_fmt, new_fmt, sub_file, eff_line
+            );
+            let _ = self.emit_runtime_warning(msg);
+        }
+        if was_const {
+            let msg = format!("Constant subroutine {} redefined at {} line {}.\n", name_s, sub_file, eff_line);
+            let _ = self.emit_runtime_warning(msg);
+        } else if old_fid_opt.is_some() && (warn_flag || frame_redef || sub_redef) {
+            let msg = format!("Subroutine {} redefined at {} line {}.\n", name_s, sub_file, eff_line);
+            let _ = self.emit_runtime_warning(msg);
+        }
+    }
+
+    pub fn set_perl_sub_at(&mut self, pkg: SymId, name: SymId, func_id: u32, line: u32) {
+        if self.stashes.contains_key(&(pkg, name)) {
+            self.warn_perl_redefine_if_needed(pkg, name, func_id, line);
+        }
         if self.subs.get(func_id as usize).map(|s| s.is_const_sub).unwrap_or(false) {
             self.const_subs.insert((pkg, name));
         } else {
@@ -3271,6 +3471,14 @@ impl Vm {
         self.frames
             .last()
             .map(|f| (f.warnings_mask & warn_flags::UNICODE_STRINGS) != 0)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn cur_use_locale(&self) -> bool {
+        self.frames
+            .last()
+            .map(|f| (f.warnings_mask & warn_flags::LOCALE) != 0)
             .unwrap_or(false)
     }
 
@@ -4560,28 +4768,93 @@ impl Vm {
         }
         self.register_native_sub(int_pkg, sv_ro, |vm, args, _ctx| {
             let Some(&target) = args.first() else {
-                return Ok(Value::FALSE);
+                return Err(format!(
+                    "Usage: Internals::SvREADONLY(SCALAR[, ON]) at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
             };
-            let id_opt = target.as_ref_target(&vm.heap).or_else(|| target.as_heap());
-            if let Some(id) = id_opt {
-                if let Some(&flag) = args.get(1) {
-                    vm.set_readonly(id, flag.is_truthy(&vm.heap));
-                }
-                return Ok(if vm.is_readonly(id) { Value::ONE } else { Value::FALSE });
+            if args.len() > 2 || target.as_ref_target(&vm.heap).is_none() {
+                return Err(format!(
+                    "Usage: Internals::SvREADONLY(SCALAR[, ON]) at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
             }
-            Ok(Value::FALSE)
+            let id = target.as_ref_target(&vm.heap).unwrap();
+            let lv_hash_key = match vm.heap.get(id) {
+                Some(HeapObj::LvalueElem { container, key, is_hash: true }) => {
+                    let c = *container;
+                    let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    Some((c, vm.heap.gen_of(c), ks))
+                }
+                _ => None,
+            };
+            if let Some((c, g, ks)) = lv_hash_key {
+                if let Some(&flag) = args.get(1) {
+                    if flag.is_truthy(&vm.heap) {
+                        vm.readonly_hash_keys.insert((c, g, ks.clone()));
+                    } else {
+                        vm.readonly_hash_keys.remove(&(c, g, ks.clone()));
+                    }
+                }
+                return Ok(if vm.readonly_hash_keys.contains(&(c, g, ks)) {
+                    Value::ONE
+                } else {
+                    Value::FALSE
+                });
+            }
+            if let Some(&flag) = args.get(1) {
+                let want_ro = flag.is_truthy(&vm.heap);
+                let is_const_singleton = Some(id) == vm.sv_undef_cell
+                    || Some(id) == vm.sv_yes_cell
+                    || Some(id) == vm.sv_no_cell;
+                if !is_const_singleton || want_ro {
+                    vm.set_readonly(id, want_ro);
+                }
+            }
+            Ok(if vm.is_readonly(id) { Value::ONE } else { Value::FALSE })
         });
         let sv_rc = self.interner.intern("SvREFCNT");
         self.register_native_sub(int_pkg, sv_rc, |vm, args, _ctx| {
             let Some(&target) = args.first() else {
-                return Ok(Value::ZERO);
+                return Err(format!(
+                    "Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT]) at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
             };
-            let id_opt = target.as_ref_target(&vm.heap).or_else(|| target.as_heap());
-            if let Some(id) = id_opt {
-                let rc = vm.heap.rc_of(id) as i64;
-                return Ok(Value::from_i48_unchecked(rc.max(1)));
+            let Some(id) = target.as_blessable_or_target(&vm.heap) else {
+                return Err(format!(
+                    "Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT]) at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            };
+            if args.len() > 2 {
+                return Err(format!(
+                    "Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT]) at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
             }
-            Ok(Value::ONE)
+            let rc = vm.heap.rc_of(id) as i64;
+            Ok(Value::from_i48_unchecked(rc.max(1)))
+        });
+        let hv_cp = self.interner.intern("hv_clear_placeholders");
+        self.register_native_sub(int_pkg, hv_cp, |vm, args, _ctx| {
+            let is_hash_ref = args.len() == 1
+                && args[0]
+                    .as_ref_target(&vm.heap)
+                    .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Hash(_))));
+            if !is_hash_ref {
+                return Err(format!(
+                    "Usage: Internals::hv_clear_placeholders(hv) at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+            Ok(Value::UNDEF)
         });
         let gcwd = self.interner.intern("getcwd");
         self.register_native_sub(int_pkg, gcwd, |vm, _args, _ctx| {
@@ -4768,6 +5041,7 @@ impl Vm {
                             }
                             _ => self.heap.alloc_ref(pending.id),
                         };
+                        let mut dying_wm = self.frames.last().map(|f| f.warnings_mask).unwrap_or(warn_flags::NONE);
                         let res = match callee {
                             DestroyCallee::Perl { fid, code_cid, .. } => {
                                 let upvals = if code_cid == GcId(0) {
@@ -4792,6 +5066,9 @@ impl Vm {
                                         }
                                         let r = self.run_loop(stop);
                                         if r.is_err() {
+                                            if let Some(top) = self.frames.last() {
+                                                dying_wm = top.warnings_mask;
+                                            }
                                             while self.frames.len() > stop {
                                                 self.pop_frame();
                                             }
@@ -4810,18 +5087,23 @@ impl Vm {
                             DestroyCallee::Value(code_val) => self.call_value(code_val, vec![obj_ref], Context::Void),
                         };
                         if let Err(e) = res {
+                            let had_die_obj = self.pending_die_obj.is_some();
                             if let Some(obj) = self.pending_die_obj.take() {
                                 self.heap.release(obj);
                             }
-                            let msg = format!(
-                                "\t(in cleanup) {}",
-                                if e.ends_with('\n') {
-                                    e
+                            let misc_on = (dying_wm & warn_flags::MISC) != 0
+                                || ((dying_wm & warn_flags::MISC_OFF) == 0
+                                    && self
+                                        .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
+                                        .is_truthy(&self.heap));
+                            if misc_on {
+                                let msg = if had_die_obj || e.ends_with('\n') {
+                                    format!("\t(in cleanup) {}", e)
                                 } else {
-                                    format!("{}\n", e)
-                                }
-                            );
-                            let _ = self.write_stderr(msg.as_bytes());
+                                    format!("\t(in cleanup) {}\n", e)
+                                };
+                                let _ = self.emit_runtime_warning(msg);
+                            }
                         }
                     }
                 }
@@ -6511,7 +6793,7 @@ impl Vm {
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
                 let has_named_captures = self.plus_hash_id != GcId(u32::MAX) || self.minus_hash_id != GcId(u32::MAX);
-                let has_stash_hashes = !self.stash_hashes.is_empty() || has_named_captures;
+                let has_stash_hashes = !self.stash_hashes.is_empty() || has_named_captures || !self.readonly_hash_keys.is_empty();
                 let has_sig_handlers = self.has_sig_handlers;
                 let has_arg_lvalue_writer = self.has_arg_lvalue_writer;
                 let try_stack = &self.try_stack;
@@ -9580,12 +9862,17 @@ impl Vm {
                             let a0 = list_buf[0];
                             let res_opt = if let Some(target) = a0.as_blessable_or_target(heap) {
                                 if heap.blessed(target).is_none() {
-                                    Value::from_small_str(heap.reftype_str(target))
+                                    let rt = if a0.deref_cell(heap).as_heap() == Some(target)
+                                        && matches!(heap.get(target), Some(HeapObj::Io(_)))
+                                    {
+                                        "GLOB"
+                                    } else {
+                                        heap.reftype_str(target)
+                                    };
+                                    Value::from_small_str(rt)
                                 } else {
                                     None
                                 }
-                            } else if a0.as_heap().is_some_and(|id| matches!(heap.get(id), Some(HeapObj::Io(_)))) {
-                                Value::from_small_str("GLOB")
                             } else {
                                 Value::from_small_str("")
                             };
@@ -9751,11 +10038,13 @@ impl Vm {
                             let out_opt = if let Some(target) = av.as_blessable_or_target(heap) {
                                 if heap.blessed(target).is_some() {
                                     None
+                                } else if av.deref_cell(heap).as_heap() == Some(target)
+                                    && matches!(heap.get(target), Some(HeapObj::Io(_)))
+                                {
+                                    Some(Value::from_small_str("GLOB").unwrap())
                                 } else {
                                     Some(heap.alloc_str_val(heap.reftype_str(target)))
                                 }
-                            } else if av.as_heap().is_some_and(|id| matches!(heap.get(id), Some(HeapObj::Io(_)))) {
-                                Some(Value::from_small_str("GLOB").unwrap())
                             } else {
                                 Some(Value::from_small_str("").unwrap())
                             };
@@ -11143,7 +11432,12 @@ impl Vm {
                                         self.find_sub_in_pkg(pkg, name).unwrap_or(Value::UNDEF)
                                     }
                                 }
-                                GlobalSigil::Glob => Value::from_heap(self.get_or_create_glob(pkg, name)),
+                                GlobalSigil::Glob => {
+                                    if pkg == SymId::MAIN && name == SymId::OS_ERR {
+                                        let _ = self.get_global_hash(SymId::MAIN, SymId::OS_ERR);
+                                    }
+                                    Value::from_heap(self.get_or_create_glob(pkg, name))
+                                }
                                 GlobalSigil::Scalar => unreachable!(),
                             };
                             self.set_reg(base, dst, v);
@@ -11199,7 +11493,12 @@ impl Vm {
                                     stub
                                 }
                             }
-                            _ => self.get_or_create_glob(pkg, name),
+                            _ => {
+                                if pkg == SymId::MAIN && name == SymId::OS_ERR {
+                                    let _ = self.get_global_hash(SymId::MAIN, SymId::OS_ERR);
+                                }
+                                self.get_or_create_glob(pkg, name)
+                            }
                         };
                         self.set_reg(base, dst, Value::from_heap(id));
                     }
@@ -15955,7 +16254,19 @@ impl Vm {
                         let _ = self.sync_sig_entry(k_ref, Value::UNDEF);
                     }
                     let mut saved_detached: Option<Vec<(String, SymId, GcId)>> = None;
-                    if let Some(stash_pkg) = self.stash_hash_pkg(id) {
+                    if !self.readonly_hash_keys.is_empty()
+                    && self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), k_ref.to_owned()))
+                {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    return Err(format!(
+                        "Modification of a read-only value attempted at {} line {}.\n",
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
+                if let Some(stash_pkg) = self.stash_hash_pkg(id) {
                         let child_pkg_opt = if let Some(sub_pkg) = k_ref.strip_suffix("::") {
                             Some(if stash_pkg == SymId::MAIN {
                                 sub_pkg.to_owned()
@@ -16253,13 +16564,13 @@ impl Vm {
             self.frames[target_fi].ip = target_ip as usize;
             return Ok(true);
         }
-        let lbl_name = if label == SymId::EMPTY {
-            String::new()
-        } else {
-            format!(" \"{}\"", self.interner.resolve(label))
-        };
         let kw = match kind { 0 => "last", 1 => "next", _ => "redo" };
-        Err(format!("Label not found for \"{}\"{} at {} line {}.\n", kw, lbl_name, self.current_file(), self.current_line()))
+        let msg = if label == SymId::EMPTY {
+            format!("Label not found for \"{}\" at {} line {}.\n", kw, self.current_file(), self.current_line())
+        } else {
+            format!("Label not found for \"{} {}\" at {} line {}.\n", kw, self.interner.resolve(label), self.current_file(), self.current_line())
+        };
+        Err(msg)
     }
 
     #[inline(never)]
@@ -17819,6 +18130,18 @@ impl Vm {
                     owned = kv.to_perl_string(&self.heap, &self.interner).into_owned();
                     owned.as_str()
                 };
+                if !self.readonly_hash_keys.is_empty()
+                    && self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), k_ref.to_owned()))
+                {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    return Err(format!(
+                        "Modification of a read-only value attempted at {} line {}.\n",
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
                 if let Some(stash_pkg) = self.stash_hash_pkg(id) {
                     self.write_stash_hash_entry(stash_pkg, k_ref, vv);
                     if let Some(ov) = ov_opt { self.heap.release(ov); }
@@ -19146,16 +19469,20 @@ impl Vm {
         env_idx: u16,
         is_bytes: bool,
     ) -> VmResult<()> {
-        let mut code = self.regs[base + src as usize].to_perl_string(&self.heap, &self.interner).into_owned();
+        let src_val = self.regs[base + src as usize];
+        let mut code = src_val.to_perl_string(&self.heap, &self.interner).into_owned();
         if is_bytes {
             if code.chars().any(|c| (c as u32) > 0xFF) {
                 return Err("Wide character in eval \"string\"\n".to_owned());
             }
-            if code.contains("use utf8") {
-                let raw_bytes: Vec<u8> = code.chars().map(|c| c as u8).collect();
-                if let Ok(decoded) = String::from_utf8(raw_bytes) {
-                    code = decoded;
-                }
+        }
+        if (is_bytes || !crate::stdlib::is_utf8_flagged(self, src_val))
+            && code.contains("use utf8")
+            && code.chars().all(|c| (c as u32) <= 0xFF)
+        {
+            let raw_bytes: Vec<u8> = code.chars().map(|c| c as u8).collect();
+            if let Ok(decoded) = String::from_utf8(raw_bytes) {
+                code = decoded;
             }
         }
         let pkg = self.frames[fidx].package;
@@ -19228,7 +19555,7 @@ impl Vm {
                 match eval_res {
                     Ok(v) => self.set_reg_owned(base, dst, v),
                     Err(e) => {
-                        if e.starts_with("\x00EXIT:") {
+                        if e.starts_with("\x00EXIT:") || e.starts_with("\x00LOOPCTL:") {
                             return Err(e);
                         }
                         if let Some(obj) = self.pending_die_obj.take() {
@@ -19850,6 +20177,11 @@ impl Vm {
         let rf = cnt_v.to_f64(&self.heap);
         let n = if !rf.is_finite() {
             0usize
+        } else if rf > 16_777_216.0 {
+            for it in items {
+                self.heap.release(it);
+            }
+            return Err("Out of memory during list repeat".to_owned());
         } else {
             let raw_n = cnt_v.to_i64(&self.heap);
             if raw_n < 0 {
@@ -20160,6 +20492,19 @@ impl Vm {
                 let k_owned = self.subs[fid].const_strs[key_idx as usize].clone();
                 self.write_stash_hash_entry(stash_pkg, &k_owned, vv);
             } else {
+                if !self.readonly_hash_keys.is_empty() {
+                    let ks = self.subs[fid].const_strs[key_idx as usize].clone();
+                    if self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), ks)) {
+                        if let Some(ov) = ov_opt {
+                            self.heap.release(ov);
+                        }
+                        return Err(format!(
+                            "Modification of a read-only value attempted at {} line {}.\n",
+                            self.current_file(),
+                            self.current_line()
+                        ));
+                    }
+                }
                 if id == self.sig_hash_id {
                     let ks = self.subs[fid].const_strs[key_idx as usize].clone();
                     self.sync_sig_entry(&ks, vv)?;

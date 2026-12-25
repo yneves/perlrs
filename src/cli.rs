@@ -684,7 +684,7 @@ pub fn execute_captured(
                 } else {
                     format!("{}\n", e)
                 });
-                vm.requested_exit.unwrap_or(255)
+                vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }
         }
     };
@@ -823,7 +823,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
                 code_str.parse().unwrap_or(0)
             } else {
                 eprint!("{}", if e.ends_with('\n') { e } else { format!("{}\n", e) });
-                vm.requested_exit.unwrap_or(255)
+                vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }
         }
     };

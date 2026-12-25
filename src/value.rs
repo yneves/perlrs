@@ -21,7 +21,7 @@ const TAG_HEAP: u64 = 0x7FFE_0000_0000_0000;
 /// top 16 bits = `0xFFF8 + len` (`len` in `0..=6`), low 48 bits = up to 6 UTF-8 bytes little-endian.
 /// Zero collision with IEEE-754 floats (`-Inf` is `0xFFF0_...`, NaNs canonicalized to `0x7FF8_...`).
 const TAG_SSTR_BASE: u64 = 0xFFF8_0000_0000_0000;
-pub(crate) const TAG_SSTR_TOP_BASE: u64 = 0xFFF8;
+pub const TAG_SSTR_TOP_BASE: u64 = 0xFFF8;
 
 const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -557,7 +557,7 @@ impl Value {
         match heap.get(id)? {
             HeapObj::Ref(t) => Some(*t),
             HeapObj::WeakRef(t, gen) if heap.is_alive_gen(*t, *gen) => Some(*t),
-            HeapObj::Closure { .. } | HeapObj::Regex(_) => Some(id),
+            HeapObj::Closure { .. } | HeapObj::Regex(_) | HeapObj::Io(_) => Some(id),
             HeapObj::ScalarCell(inner) => inner.as_blessable_or_target(heap),
             _ => None,
         }

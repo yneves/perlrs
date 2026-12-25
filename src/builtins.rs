@@ -613,11 +613,13 @@ fn call_builtin_rest(
                 };
                 id
             };
+            if PENDING_SOCKETS.with(|ps| ps.borrow_mut().remove(&io_id.0)).is_some() {
+                return Ok(Value::ONE);
+            }
             if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
                 set_os_errno(vm, 9);
                 return Ok(Value::FALSE);
             }
-            PENDING_SOCKETS.with(|ps| ps.borrow_mut().remove(&io_id.0));
             if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
                 if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::CLOSE_METHOD, &[], Context::Scalar) {
                     return res;
@@ -2126,10 +2128,19 @@ fn call_builtin_rest(
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let is_utf8 = crate::stdlib::is_utf8_flagged(vm, v);
             let use_unicode = is_utf8 || vm.cur_unicode_strings();
+            let in_locale = vm.cur_use_locale();
             let s = v.to_perl_string(&vm.heap, &vm.interner);
             let mut out = String::with_capacity(s.len());
             for c in s.chars() {
-                let is_word = if use_unicode {
+                let is_word = if in_locale {
+                    if c.is_ascii() {
+                        c.is_ascii_alphanumeric() || c == '_'
+                    } else if (c as u32) <= 0xFF {
+                        false
+                    } else {
+                        c.is_alphanumeric() || c == '_'
+                    }
+                } else if use_unicode {
                     c.is_alphanumeric() || c == '_'
                 } else {
                     c.is_ascii_alphanumeric() || c == '_'
@@ -2903,15 +2914,16 @@ fn call_builtin_rest(
             let Some(&v) = args.first() else {
                 return Ok(empty_sstr);
             };
-            if v.as_heap().is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Io(_)))) {
-                return Ok(vm.heap.alloc_str_val("GLOB"));
-            }
             let Some(target) = v.as_blessable_or_target(&vm.heap) else {
                 return Ok(empty_sstr);
             };
             if let Some(pkg) = vm.heap.blessed(target) {
                 let name = vm.interner.resolve(pkg);
                 Ok(vm.heap.alloc_str_val(name))
+            } else if v.deref_cell(&vm.heap).as_heap() == Some(target)
+                && matches!(vm.heap.get(target), Some(HeapObj::Io(_)))
+            {
+                Ok(vm.heap.alloc_str_val("GLOB"))
             } else {
                 Ok(vm.heap.alloc_str_val(vm.heap.reftype_str(target)))
             }
@@ -3461,13 +3473,18 @@ fn call_builtin_rest(
             let Some(io_id) = resolve_io_id_ext(vm, fh) else {
                 return Ok(Value::UNDEF);
             };
-            let fd_opt = match vm.heap.get(io_id) {
-                Some(HeapObj::Io(io)) => io.fileno(),
-                _ => None,
+            let (fd_opt, is_dir) = match vm.heap.get(io_id) {
+                Some(HeapObj::Io(io)) => (io.fileno(), matches!(io.inner, IoInner::DirRead(_, _))),
+                _ => (None, false),
             };
             match fd_opt {
                 Some(fd) => Ok(Value::from_i48_unchecked(fd as i64)),
-                None => Ok(Value::UNDEF),
+                None => {
+                    if is_dir {
+                        set_os_errno(vm, if cfg!(target_os = "macos") { 78 } else { 38 });
+                    }
+                    Ok(Value::UNDEF)
+                }
             }
         }
         BuiltinId::Flock => {
@@ -5282,6 +5299,9 @@ fn builtin_send(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
     };
+    if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer) {
+        return Err("send() on :utf8 handles is not supported\n".to_owned());
+    }
     let is_u = crate::stdlib::is_utf8_flagged(vm, args[1]);
     let s = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
     let bytes = perl_str_to_raw_bytes(&s, is_u);
@@ -5320,6 +5340,9 @@ fn builtin_recv(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
     };
+    if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer) {
+        return Err("recv() on :utf8 handles is not supported\n".to_owned());
+    }
     let len = args[2].to_i64(&vm.heap).max(0) as usize;
     let flags = args[3].to_i64(&vm.heap) as i32;
     let mut buf = vec![0u8; len];
@@ -8022,6 +8045,31 @@ fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         set_os_errno(vm, 22);
         return Ok(Value::FALSE);
+    }
+    let anydbm_pkg = vm.interner.intern("AnyDBM_File");
+    let has_anydbm_stash =
+        vm.has_inc("AnyDBM_File.pm") && vm.get_global_array_opt(anydbm_pkg, SymId::ISA).is_some();
+    if !has_anydbm_stash {
+        if let Err(_) = crate::stdlib::require_module(vm, "AnyDBM_File") {
+            return Err(format!(
+                "No dbm on this machine at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
+    }
+    if let Some(v) = args.get(2) {
+        if !v.is_defined(&vm.heap) {
+            let warn_on = vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
+            if warn_on {
+                let msg = format!(
+                    "Use of uninitialized value in dbmopen at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                );
+                let _ = vm.emit_runtime_warning(msg);
+            }
+        }
     }
     vm.ensure_dbm_tie_registered();
     let Some(TieTarget::Hash(hid)) = resolve_tie_target(vm, args[0], false) else {

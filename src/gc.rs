@@ -1602,7 +1602,7 @@ pub type MedKey = [u64; 2];
 
 /// Branchless overlapping fixed-width copy for `len <= 24` (avoids `bl _memcpy` in hot loops).
 #[inline(always)]
-pub(crate) unsafe fn copy_short_bytes_le24(src: *const u8, dst: *mut u8, len: usize) {
+pub unsafe fn copy_short_bytes_le24(src: *const u8, dst: *mut u8, len: usize) {
     if len >= 16 {
         let a = std::ptr::read_unaligned(src as *const u64);
         let b = std::ptr::read_unaligned(src.add(8) as *const u64);

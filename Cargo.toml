@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/*"]
+
 [package]
 name = "perlrs"
 version = "0.4.0"
@@ -21,6 +24,9 @@ path = "src/main.rs"
 
 [dependencies]
 perlrs-frontend = { path = "crates/perlrs-frontend" }
+perlrs-sys = { path = "crates/perlrs-sys" }
+perlrs-core = { path = "crates/perlrs-core" }
+perlrs-compiler = { path = "crates/perlrs-compiler" }
 regex = "1"
 fancy-regex = "0.14"
 rustc-hash = "2"
@@ -34,6 +40,15 @@ strip = "symbols"
 panic = "abort"
 
 [profile.release.package.perlrs-frontend]
+opt-level = "z"
+
+[profile.release.package.perlrs-sys]
+opt-level = "z"
+
+[profile.release.package.perlrs-compiler]
+opt-level = "z"
+
+[profile.release.package.perlrs-regex-vm]
 opt-level = "z"
 
 [profile.release.package.regex-syntax]

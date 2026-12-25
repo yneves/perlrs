@@ -190,6 +190,23 @@ fn load_module_slow(
             vm.set_inc(&inc_key, pv);
             vm.heap.release(pv);
             vm.run_source_in_file(&code, &path, SymId::MAIN)?;
+        } else if mod_name == "AnyDBM_File"
+            && vm
+                .get_global_array_opt(SymId::MAIN, SymId::INC)
+                .and_then(|id| match vm.heap.get(id) {
+                    Some(HeapObj::Array(a)) => Some(!a.is_empty()),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        {
+            let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
+            vm.set_inc(&inc_key, val);
+            vm.heap.release(val);
+            let _ = vm.run_source_in_file(
+                "package AnyDBM_File; our @ISA = ('PerlRS::DBM'); 1;",
+                "<AnyDBM_File.pm>",
+                SymId::MAIN,
+            );
         } else if matches!(
             mod_name,
             "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
@@ -481,10 +498,27 @@ fn find_in_inc(vm: &Vm, rel: &str) -> Option<String> {
             .collect(),
         _ => Vec::new(),
     };
+    let pmc_rel = if rel.ends_with(".pm") {
+        Some(format!("{}c", rel))
+    } else {
+        None
+    };
     for d in dirs {
-        let candidate = Path::new(&d).join(rel);
+        let base = if d.len() > 1 { d.trim_end_matches('/') } else { d.as_str() };
+        if let Some(ref pmc) = pmc_rel {
+            let cand_pmc = Path::new(base).join(pmc);
+            if cand_pmc.is_file() {
+                return Some(cand_pmc.to_string_lossy().into_owned());
+            }
+        }
+        let candidate = Path::new(base).join(rel);
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(ref pmc) = pmc_rel {
+        if Path::new(pmc).is_file() {
+            return Some(pmc.clone());
         }
     }
     if Path::new(rel).is_file() {
@@ -698,17 +732,32 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 sub opened { my ($fh) = @_; defined fileno($fh) }
                 package IO::File;
                 our @ISA = ('IO::Handle');
+                sub _norm_mode {
+                    my $m = shift;
+                    return '<' unless defined $m;
+                    my %cm = (
+                        'r' => '<', 'rb' => '<', 'w' => '>', 'wb' => '>',
+                        'a' => '>>', 'ab' => '>>', 'r+' => '+<', 'r+b' => '+<', 'rb+' => '+<',
+                        'w+' => '+>', 'w+b' => '+>', 'wb+' => '+>', 'a+' => '+>>', 'a+b' => '+>>', 'ab+' => '+>>',
+                    );
+                    return $cm{$m} if exists $cm{$m};
+                    if ($m =~ /^\d+$/) {
+                        my $acc = $m & 3;
+                        return $acc == 0 ? '<' : ($acc == 1 ? '>' : '+<');
+                    }
+                    return $m;
+                }
                 sub new {
                     my $c = shift;
                     my $fh;
-                    if (@_ >= 2) { open($fh, $_[1], $_[0]) or return undef; }
+                    if (@_ >= 2) { my $m = _norm_mode($_[1]); open($fh, $m, $_[0]) or return undef; }
                     elsif (@_ == 1) { open($fh, $_[0]) or return undef; }
                     else { return $c->SUPER::new(); }
                     return bless $fh, $c;
                 }
                 sub open {
                     my $self = shift;
-                    if (@_ >= 2) { return open($self, $_[1], $_[0]); }
+                    if (@_ >= 2) { my $m = _norm_mode($_[1]); return open($self, $m, $_[0]); }
                     return open($self, $_[0]);
                 }
                 package FileHandle;
@@ -737,8 +786,8 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 sub DELETE { _usage('DELETE', '$key') if @_ != 2; die "Modification of a read-only value attempted\n"; }
                 sub CLEAR { _usage('CLEAR', '') if @_ != 1; die "Modification of a read-only value attempted\n"; }
                 sub EXISTS { _usage('EXISTS', '$key') if @_ != 2; return undef unless defined $_[0]; return exists $+{$_[1]}; }
-                sub FIRSTKEY { _usage('FIRSTKEY', '') if @_ != 1; return undef unless defined $_[0]; my @k = keys %+; return $k[0]; }
-                sub NEXTKEY { _usage('NEXTKEY', '$lastkey') if @_ != 2; return undef unless defined $_[0]; return undef; }
+                sub FIRSTKEY { _usage('FIRSTKEY', '') if @_ != 1; return undef unless defined $_[0]; my $all = ref($_[0]) eq 'HASH' && $_[0]->{all}; my @k = $all ? keys %- : keys %+; return $k[0]; }
+                sub NEXTKEY { _usage('NEXTKEY', '$lastkey') if @_ != 2; return undef unless defined $_[0]; my $all = ref($_[0]) eq 'HASH' && $_[0]->{all}; my @k = $all ? keys %- : keys %+; for (my $i = 0; $i < @k; $i++) { return $k[$i + 1] if $k[$i] eq $_[1]; } return undef; }
                 sub SCALAR { _usage('SCALAR', '') if @_ != 1; return undef unless defined $_[0]; return scalar %+; }
                 1;
                 "#,
@@ -1128,6 +1177,10 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("d_fcntl", "define"),
                 ("d_flock", "define"),
                 ("d_socket", "define"),
+                ("d_getpbyname", "define"),
+                ("d_setlocale", "define"),
+                ("d_strtod", "define"),
+                ("nv_preserves_uv_bits", "53"),
                 ("d_truncate", "define"),
                 ("d_chown", "define"),
                 ("d_link", "define"),
@@ -1161,8 +1214,8 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("byteorder", "12345678"),
                 ("version", "5.34.1"),
                 ("extensions", "Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket"),
-                ("sig_name", "ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM"),
-                ("sig_num", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"),
+                ("sig_name", "ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT"),
+                ("sig_num", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6"),
             ];
             for (k, v) in pairs {
                 let val = vm.heap.alloc_str_slice(v);
@@ -4245,11 +4298,11 @@ fn hash_util_noop(_vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     if !v.is_defined(&vm.heap) {
-        return Ok(Value::FALSE);
+        return Ok(Value::UNDEF);
     }
     let cur = su_read_slot(vm, v);
     if !cur.is_defined(&vm.heap) {
-        return Ok(Value::FALSE);
+        return Ok(Value::UNDEF);
     }
     let was_utf8 = is_utf8_flagged(vm, cur);
     let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -4278,7 +4331,7 @@ fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
         vm.heap.release(nv);
         mark_utf8_str_val(vm, cur);
     }
-    Ok(Value::from_bool(was_utf8))
+    Ok(if was_utf8 { Value::ONE } else { Value::FALSE })
 }
 
 #[cold]
@@ -4286,11 +4339,11 @@ fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 fn encode_utf8_off(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     if !v.is_defined(&vm.heap) {
-        return Ok(Value::FALSE);
+        return Ok(Value::UNDEF);
     }
     let cur = su_read_slot(vm, v);
     if !cur.is_defined(&vm.heap) {
-        return Ok(Value::FALSE);
+        return Ok(Value::UNDEF);
     }
     let was_utf8 = is_utf8_flagged(vm, cur);
     if let Some(id) = cur.as_heap() {
@@ -4321,5 +4374,5 @@ fn encode_utf8_off(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     } else {
         vm.heap.release(nv);
     }
-    Ok(Value::from_bool(was_utf8))
+    Ok(if was_utf8 { Value::ONE } else { Value::FALSE })
 }

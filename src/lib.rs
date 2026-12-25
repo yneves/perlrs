@@ -1,18 +1,10 @@
-pub use perlrs_frontend::ast;
+pub use perlrs_compiler::compiler;
+pub use perlrs_core::{bytecode, gc, intern, jit, regex_engine, value};
+pub use perlrs_frontend::{ast, lexer, parser};
+pub use perlrs_sys::{perlfunc_ext, platform};
 pub mod builtins;
-pub mod bytecode;
 pub mod cli;
-pub mod compiler;
-pub mod gc;
-pub mod intern;
-pub mod jit;
-pub use perlrs_frontend::lexer;
-pub use perlrs_frontend::parser;
-pub mod perlfunc_ext;
-pub mod platform;
-pub mod regex_engine;
 pub mod stdlib;
-pub mod value;
 pub mod vm;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;

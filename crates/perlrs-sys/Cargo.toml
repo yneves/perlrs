@@ -1,0 +1,6 @@
+[package]
+name = "perlrs-sys"
+version = "0.4.0"
+edition = "2021"
+description = "OS syscall and extended perlfunc backend for perlrs"
+license = "MIT"

@@ -1,0 +1,15 @@
+[package]
+name = "perlrs-core"
+version = "0.4.0"
+edition = "2021"
+description = "Core runtime types, GC, regex engine, bytecode, and JIT for perlrs"
+license = "MIT"
+
+[dependencies]
+perlrs-frontend = { path = "../perlrs-frontend" }
+perlrs-sys = { path = "../perlrs-sys" }
+perlrs-regex-vm = { path = "../perlrs-regex-vm" }
+regex = "1"
+fancy-regex = "0.14"
+rustc-hash = "2"
+memchr = "2"

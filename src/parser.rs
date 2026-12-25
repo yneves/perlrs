@@ -76,6 +76,16 @@ impl Parser {
                 declared_subs.insert(s.to_owned());
             }
         }
+        if source.contains("Internals::") {
+            for s in [
+                "Internals::SvREADONLY",
+                "Internals::SvREFCNT",
+                "Internals::hv_clear_placeholders",
+                "Internals::getcwd",
+            ] {
+                declared_subs.insert(s.to_owned());
+            }
+        }
         for s in extra_subs {
             declared_subs.insert(s.clone());
         }
@@ -4665,14 +4675,96 @@ pub fn extract_prefix_code_eval(pattern: &str) -> Option<(&str, &str)> {
     if prefix.contains("(?{") || prefix.contains("(??{") {
         return None;
     }
+    // Reject if prefix contains top-level unparenthesized alternation `|`
+    // (e.g. `/a|b(?{ ... })/` where `a` must NOT trigger the code block).
+    let bytes = prefix.as_bytes();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class => depth += 1,
+            b')' if !in_class => depth = depth.saturating_sub(1),
+            b'|' if !in_class && depth == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 || in_class {
+        return None;
+    }
     Some((prefix, code))
+}
+
+/// Split a static regex containing trailing `(?{...})` along top-level `|` branches when
+/// every branch is either plain, pure `(?{...})`, or `<prefix>(?{...})` (so e.g.
+/// `/a|b(?{ $hit = 1 })/` tries `a` first and only runs `$hit = 1` if branch `b` matches,
+/// while mid-pattern `a(?{...})b` remains rejected per security invariants).
+pub fn extract_alt_code_eval(pattern: &str) -> Option<Vec<(String, Option<String>)>> {
+    if !pattern.contains("(?{") || pattern.contains("(??{") {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut pdepth = 0usize;
+    let mut in_class = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class => pdepth += 1,
+            b')' if !in_class => pdepth = pdepth.saturating_sub(1),
+            b'|' if !in_class && pdepth == 0 => {
+                parts.push(&pattern[seg_start..i]);
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if pdepth != 0 || in_class || parts.is_empty() {
+        return None;
+    }
+    parts.push(&pattern[seg_start..]);
+    let mut out = Vec::with_capacity(parts.len());
+    for p in parts {
+        if !p.contains("(?{") {
+            out.push((p.to_owned(), None));
+        } else if let Some(code) = extract_pure_code_eval(p) {
+            out.push((String::new(), Some(code.to_owned())));
+        } else if let Some((prefix, code)) = extract_prefix_code_eval(p) {
+            out.push((prefix.to_owned(), Some(code.to_owned())));
+        } else {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn make_regex_lit(pattern: String, interpolate: bool, flags: String) -> Result<RegexLit, String> {
     let interp_parts = if extract_pure_code_eval(&pattern).is_some()
-        || extract_prefix_code_eval(&pattern).is_some()
+        || extract_alt_code_eval(&pattern).is_some()
     {
         None
+    } else if let Some((prefix, _)) = extract_prefix_code_eval(&pattern) {
+        if interpolate && has_var_interp(prefix) {
+            let raw = crate::lexer::tokenize_interp_regex(prefix);
+            Some(convert_raw_interp_regex(raw)?)
+        } else {
+            None
+        }
     } else if interpolate && has_var_interp(&pattern) {
         let raw = crate::lexer::tokenize_interp_regex(&pattern);
         Some(convert_raw_interp_regex(raw)?)

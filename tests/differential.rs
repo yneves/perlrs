@@ -2515,3 +2515,107 @@ fn diff_round5_verifier_gaps_and_wave_fixes() {
         "#,
     );
 }
+
+#[test]
+fn diff_round6_verifier_gaps_and_parity_fixes() {
+    // Eval-free test covering GAP-14, GAP-15 (legal forms), GAP-16, GAP-12 (Encode exact), and GAP-17
+    assert_matches_perl(
+        "round6_verifier_gaps_eval_free",
+        r#"
+            use Encode ();
+            use IO::File;
+            use feature 'state';
+
+            # GAP-14: push @arr with list-capable ||/&& and my @b
+            my @p1; push @p1, (0 || (10, 20));
+            my @src = (1, 2, 3);
+            my @p2; push @p2, (1 && @src);
+            my @p3; push @p3, my @empty_b;
+
+            # GAP-15: legal my $x = 1 if 0, state $x if 0, 0 && (my $x = 1)
+            my $m1 = 1 if 0;
+            my ($m2) = (2) if 0;
+            state $st1 if 0;
+            state $st2 = 3 if 0;
+            my $sc_my = (0 && (my $m3 = 4));
+
+            # GAP-16: (?{...}) with alternation, list-context captures, and $var interpolation
+            my $hit1 = 0;
+            "a" =~ /a|b(?{ $hit1 = 1 })/;
+            my $c2 = 0;
+            my @m_list = ("ab" =~ /(a)(?{ $c2++ })/);
+            my $pat = "ab";
+            my $hit3 = 0;
+            "ab" =~ /$pat(?{ $hit3 = 1 })/;
+
+            # GAP-12: Encode::_utf8_on/_utf8_off exact string/definedness parity (no ? 1 : 0)
+            my $u;
+            my $ru1 = Encode::_utf8_on($u);
+            my $ru2 = Encode::_utf8_off($u);
+            my $eb = "\xc3\xa9";
+            my $e1 = Encode::_utf8_on($eb);
+            my $e2 = Encode::_utf8_on($eb);
+            my $e3 = Encode::_utf8_off($eb);
+            my $e4 = Encode::_utf8_off($eb);
+            my $enc_str = join(",",
+                defined($ru1) ? "D:$ru1" : "U",
+                defined($ru2) ? "D:$ru2" : "U",
+                defined($e1) ? "D:$e1" : "U",
+                defined($e2) ? "D:$e2" : "U",
+                defined($e3) ? "D:$e3" : "U",
+                defined($e4) ? "D:$e4" : "U",
+                length($eb),
+            );
+
+            # GAP-17: list-assign repeat slurpy targets, IO::File C-mode, NamedCapture NEXTKEY, \$a[0] & mixed foreach
+            my (@sl_a, %sl_h);
+            ((undef) x 2, @sl_a) = (1..5);
+            ((undef) x 1, %sl_h) = (0, a => 1, b => 2);
+            my $iof = IO::File->new("/etc/hosts", "r");
+            my $hdr = defined($iof) ? <$iof> : undef;
+            my $io_ok = (defined($iof) && ref($iof) eq "IO::File" && defined($hdr) && length($hdr) > 0) ? 1 : 0;
+            close($iof) if defined $iof;
+            "xy" =~ /(?<k1>x)(?<k2>y)/;
+            my @nc_keys = sort keys %+;
+            sub mut6 { $_[0] = "ZZ"; }
+            my @ga = ("abcdef", "ghijkl");
+            my $gr = \$ga[0];
+            mut6(substr($$gr, 1, 2));
+            my $gc = "12345";
+            for my $x ($ga[1], substr($gc, 1, 2)) { $x .= "!"; }
+            my @gb = ("p", "q");
+            my $gd = "abcd";
+            for my $x (@gb, substr($gd, 1, 2)) { $x .= "+"; }
+
+            print join("|",
+                "@p1", "@p2", scalar(@p3),
+                defined($m1) ? $m1 : "U", defined($m2) ? $m2 : "U",
+                defined($st1) ? $st1 : "U", defined($st2) ? $st2 : "U",
+                $sc_my,
+                "$hit1:@m_list:$c2:$hit3",
+                $enc_str,
+                "@sl_a", "$sl_h{a},$sl_h{b}", $io_ok, "@nc_keys",
+                $ga[0], $ga[1], $gc, "@gb", $gd,
+            ), "\n";
+        "#,
+    );
+
+    // GAP-15 illegal my-in-false-conditional + GAP-17 lexical-capturing use overload typed-my sync
+    assert_matches_perl(
+        "round6_compile_checks",
+        r#"
+            eval q{ my $x if 0; };
+            my $e1 = $@ =~ /This use of my\(\) in false conditional is no longer allowed/ ? "ERR" : "OK";
+            eval q{
+                package OvSyncR6;
+                my $cap = 1;
+                use overload '""' => sub { $cap };
+                package main;
+                my LateOvR6 $x;
+                BEGIN { $LateOvR6::v = 1 }
+            };
+            my $e2 = $@ =~ /No such class LateOvR6/ ? "ERR" : "OK";
+            print "$e1|$e2\n";
+        "#,
+    );
+}

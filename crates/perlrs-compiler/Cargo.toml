@@ -1,0 +1,11 @@
+[package]
+name = "perlrs-compiler"
+version = "0.4.0"
+edition = "2021"
+description = "Perl 5 bytecode compiler for perlrs"
+license = "MIT"
+
+[dependencies]
+perlrs-frontend = { path = "../perlrs-frontend" }
+perlrs-core = { path = "../perlrs-core" }
+rustc-hash = "2"
