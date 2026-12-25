@@ -57,7 +57,9 @@ pub mod warn_flags {
     pub const ILLEGALPROTO: u32 = 1 << 10;
     pub const TAINT: u32 = 1 << 11;
     pub const TAINT_OFF: u32 = 1 << 12;
-    pub const ALL: u32 = 0xFFFF_FFFF;
+    pub const UNICODE_STRINGS: u32 = 1 << 13;
+    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS;
+    pub const ALL: u32 = 0xFFFF_FFFF & !SPECIAL_BITS;
 
     #[inline]
     pub fn from_category(cat: &str) -> u32 {

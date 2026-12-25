@@ -2,6 +2,36 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::ast::*;
 use crate::lexer::{Lexer, RawInterpPart, Token, TokenKind};
 
+pub fn extract_file_sub_protos(src: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("sub ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let name_end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            continue;
+        }
+        let name = &rest[..name_end];
+        let after = rest[name_end..].trim_start();
+        let mut proto_opt = None;
+        if let Some(p_rest) = after.strip_prefix('(') {
+            if let Some(close) = p_rest.find(')') {
+                let proto = p_rest[..close].trim();
+                if proto.bytes().all(|b| matches!(b, b'$' | b'@' | b'%' | b'&' | b'*' | b';' | b'\\' | b'[' | b']' | b'+' | b'_' | b' ')) {
+                    proto_opt = Some(proto.to_owned());
+                }
+            }
+        }
+        out.push((name.to_owned(), proto_opt));
+    }
+    out
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -12,7 +42,8 @@ pub struct Parser {
     expr_depth: usize,
     feature_evalbytes: bool,
     declared_packages: FxHashSet<String>,
-    typed_my_classes: Vec<(String, String, u32)>,
+    typed_my_classes: Vec<(String, String, u32, usize)>,
+    begin_count: usize,
 }
 
 impl Parser {
@@ -59,6 +90,7 @@ impl Parser {
             feature_evalbytes: false,
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
+            begin_count: 0,
         };
         let stmts = parser.parse_stmts(false)?;
         Ok(Program {
@@ -81,6 +113,7 @@ impl Parser {
             feature_evalbytes: false,
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
+            begin_count: 0,
         };
         let expr = parser.parse_expr(0)?;
         if !parser.at(&TokenKind::Eof) {
@@ -659,7 +692,7 @@ impl Parser {
                             if let Ok(src) = std::fs::read_to_string(&path).or_else(|_| {
                                 std::fs::read_to_string(format!("t/{}", path.trim_start_matches("./")))
                             }) {
-                                for (name, proto_opt) in crate::compiler::extract_file_sub_protos(&src) {
+                                for (name, proto_opt) in extract_file_sub_protos(&src) {
                                     self.declared_subs.insert(name.clone());
                                     let fq = format!("main::{}", name);
                                     self.declared_subs.insert(fq.clone());
@@ -688,6 +721,9 @@ impl Parser {
                         }
                     }
                 }
+            }
+            if phase == "BEGIN" || phase == "UNITCHECK" {
+                self.begin_count += 1;
             }
             return Ok(Stmt {
                 kind: StmtKind::PhaseBlock { phase, body },
@@ -1195,6 +1231,9 @@ impl Parser {
             _ => None,
         };
         self.declared_packages.insert(name.trim_end_matches("::").to_owned());
+        if version.is_some() {
+            self.begin_count += 1;
+        }
         let block = if self.at(&TokenKind::LBrace) {
             let saved_pkg = std::mem::replace(&mut self.current_package, name.clone());
             let b = self.parse_block();
@@ -1224,16 +1263,22 @@ impl Parser {
         let module = match self.peek().kind.clone() {
             TokenKind::Ident(s) => {
                 self.bump();
-                // Check `use v5.34;` / `use v5.22;`
+                // Check `use v5.34;` / `use v5.5.640;`
                 if s.starts_with('v') && s[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
                     let mut full = s.clone();
                     while self.eat(&TokenKind::Dot) {
-                        if let TokenKind::Int(n) = self.peek().kind {
-                            self.bump();
-                            full.push('.');
-                            full.push_str(&n.to_string());
-                        } else {
-                            break;
+                        match self.peek().kind {
+                            TokenKind::Int(n) => {
+                                self.bump();
+                                full.push('.');
+                                full.push_str(&n.to_string());
+                            }
+                            TokenKind::Float(f) => {
+                                self.bump();
+                                full.push('.');
+                                full.push_str(&f.to_string());
+                            }
+                            _ => break,
                         }
                     }
                     version = Some(full.clone());
@@ -1249,13 +1294,43 @@ impl Parser {
             }
             TokenKind::Float(f) => {
                 self.bump();
-                let v = f.to_string();
+                let mut v = f.to_string();
+                while self.eat(&TokenKind::Dot) {
+                    match self.peek().kind {
+                        TokenKind::Int(n) => {
+                            self.bump();
+                            v.push('.');
+                            v.push_str(&n.to_string());
+                        }
+                        TokenKind::Float(f2) => {
+                            self.bump();
+                            v.push('.');
+                            v.push_str(&f2.to_string());
+                        }
+                        _ => break,
+                    }
+                }
                 version = Some(v.clone());
                 v
             }
             TokenKind::Int(i) => {
                 self.bump();
-                let v = i.to_string();
+                let mut v = i.to_string();
+                while self.eat(&TokenKind::Dot) {
+                    match self.peek().kind {
+                        TokenKind::Int(n) => {
+                            self.bump();
+                            v.push('.');
+                            v.push_str(&n.to_string());
+                        }
+                        TokenKind::Float(f2) => {
+                            self.bump();
+                            v.push('.');
+                            v.push_str(&f2.to_string());
+                        }
+                        _ => break,
+                    }
+                }
                 version = Some(v.clone());
                 v
             }
@@ -1271,6 +1346,9 @@ impl Parser {
         } else {
             Some(self.parse_expr(0)?)
         };
+        if version.is_none() || args.is_some() {
+            self.begin_count += 1;
+        }
         if !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
             self.eat(&TokenKind::Semi);
         }
@@ -3392,6 +3470,7 @@ impl Parser {
                                     class_name,
                                     self.current_package.clone(),
                                     line,
+                                    self.begin_count,
                                 ));
                             }
                         }
@@ -4572,8 +4651,27 @@ pub fn extract_pure_code_eval(pattern: &str) -> Option<&str> {
     None
 }
 
+pub fn extract_prefix_code_eval(pattern: &str) -> Option<(&str, &str)> {
+    let trimmed = pattern.trim();
+    if !trimmed.ends_with("})") {
+        return None;
+    }
+    let start = trimmed.find("(?{")?;
+    if start == 0 {
+        return None;
+    }
+    let prefix = &trimmed[..start];
+    let code = extract_pure_code_eval(&trimmed[start..])?;
+    if prefix.contains("(?{") || prefix.contains("(??{") {
+        return None;
+    }
+    Some((prefix, code))
+}
+
 fn make_regex_lit(pattern: String, interpolate: bool, flags: String) -> Result<RegexLit, String> {
-    let interp_parts = if extract_pure_code_eval(&pattern).is_some() {
+    let interp_parts = if extract_pure_code_eval(&pattern).is_some()
+        || extract_prefix_code_eval(&pattern).is_some()
+    {
         None
     } else if interpolate && has_var_interp(&pattern) {
         let raw = crate::lexer::tokenize_interp_regex(&pattern);

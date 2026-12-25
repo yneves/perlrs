@@ -333,7 +333,7 @@ fn load_module_slow(
                 _ => {}
             }
         } else {
-            return Err(format!("Can't locate {} in @INC", inc_key));
+            return Err(format_cant_locate_error(vm, &inc_key));
         }
     }
 
@@ -466,6 +466,10 @@ fn load_module_slow(
     }
 
     Ok(())
+}
+
+pub(crate) fn find_file_in_inc(vm: &Vm, rel: &str) -> Option<String> {
+    find_in_inc(vm, rel)
 }
 
 fn find_in_inc(vm: &Vm, rel: &str) -> Option<String> {
@@ -645,6 +649,102 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
         }
         "re" => {
             register_native(vm, pkg, "is_regexp", re_is_regexp, false);
+            true
+        }
+        "Hash::Util" => {
+            register_native(vm, pkg, "bucket_ratio", hash_util_bucket_ratio, false);
+            register_native(vm, pkg, "num_buckets", hash_util_num_buckets, false);
+            register_native(vm, pkg, "lock_keys", hash_util_noop, false);
+            register_native(vm, pkg, "unlock_keys", hash_util_noop, false);
+            register_native(vm, pkg, "lock_hash", hash_util_noop, false);
+            register_native(vm, pkg, "unlock_hash", hash_util_noop, false);
+            let _ = vm.run_source_in_file(
+                r#"
+                package Hash::Util;
+                our @EXPORT_OK = qw(bucket_ratio num_buckets lock_keys unlock_keys lock_hash unlock_hash);
+                1;
+                "#,
+                "<Hash/Util.pm>",
+                SymId::MAIN,
+            );
+            true
+        }
+        "IO::Handle" | "IO::File" | "FileHandle" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package IO::Handle;
+                sub new { my $c = shift; my $fh; open($fh, '<', \my $s); bless $fh, $c }
+                sub autoflush {
+                    my $fh = shift;
+                    my $old = select($fh);
+                    my $prev = $|;
+                    $| = @_ ? ($_[0] ? 1 : 0) : 1;
+                    select($old);
+                    return $prev;
+                }
+                sub flush { my $fh = shift; my $old = select($fh); local $| = 1; select($old); 1 }
+                sub print { my $fh = shift; print $fh @_ }
+                sub printf { my $fh = shift; printf $fh @_ }
+                sub say { my $fh = shift; print $fh @_, "\n" }
+                sub printflush { my $fh = shift; my $old = select($fh); local $| = 1; my $r = print $fh @_; select($old); $r }
+                sub getline { my $fh = shift; scalar <$fh> }
+                sub getlines { my $fh = shift; <$fh> }
+                sub seek { my ($fh, $pos, $whence) = @_; seek($fh, $pos, $whence) }
+                sub tell { my ($fh) = @_; tell($fh) }
+                sub eof { my ($fh) = @_; eof($fh) }
+                sub close { my ($fh) = @_; close($fh) }
+                sub fileno { my ($fh) = @_; fileno($fh) }
+                sub binmode { my $fh = shift; @_ ? binmode($fh, $_[0]) : binmode($fh) }
+                sub opened { my ($fh) = @_; defined fileno($fh) }
+                package IO::File;
+                our @ISA = ('IO::Handle');
+                sub new {
+                    my $c = shift;
+                    my $fh;
+                    if (@_ >= 2) { open($fh, $_[1], $_[0]) or return undef; }
+                    elsif (@_ == 1) { open($fh, $_[0]) or return undef; }
+                    else { return $c->SUPER::new(); }
+                    return bless $fh, $c;
+                }
+                sub open {
+                    my $self = shift;
+                    if (@_ >= 2) { return open($self, $_[1], $_[0]); }
+                    return open($self, $_[0]);
+                }
+                package FileHandle;
+                our @ISA = ('IO::File');
+                1;
+                "#,
+                "<IO/File.pm>",
+                SymId::MAIN,
+            );
+            for m in ["IO/Handle.pm", "IO/File.pm", "FileHandle.pm"] {
+                if !vm.has_inc(m) {
+                    let v = vm.heap.alloc_str(format!("<native:{}>", m));
+                    vm.set_inc(m, v);
+                    vm.heap.release(v);
+                }
+            }
+            true
+        }
+        "Tie::Hash::NamedCapture" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package Tie::Hash::NamedCapture;
+                sub _usage { my ($m, $s) = @_; die "Usage: Tie::Hash::NamedCapture::$m($s)\n"; }
+                sub FETCH { _usage('FETCH', '$key') if @_ != 2; return undef unless defined $_[0]; my $all = ref($_[0]) eq 'HASH' && $_[0]->{all}; return $all ? $-{$_[1]} : $+{$_[1]}; }
+                sub STORE { _usage('STORE', '$key, $value') if @_ != 3; die "Modification of a read-only value attempted\n"; }
+                sub DELETE { _usage('DELETE', '$key') if @_ != 2; die "Modification of a read-only value attempted\n"; }
+                sub CLEAR { _usage('CLEAR', '') if @_ != 1; die "Modification of a read-only value attempted\n"; }
+                sub EXISTS { _usage('EXISTS', '$key') if @_ != 2; return undef unless defined $_[0]; return exists $+{$_[1]}; }
+                sub FIRSTKEY { _usage('FIRSTKEY', '') if @_ != 1; return undef unless defined $_[0]; my @k = keys %+; return $k[0]; }
+                sub NEXTKEY { _usage('NEXTKEY', '$lastkey') if @_ != 2; return undef unless defined $_[0]; return undef; }
+                sub SCALAR { _usage('SCALAR', '') if @_ != 1; return undef unless defined $_[0]; return scalar %+; }
+                1;
+                "#,
+                "<Tie/Hash/NamedCapture.pm>",
+                SymId::MAIN,
+            );
             true
         }
         "Scalar::Util" => {
@@ -4054,6 +4154,94 @@ fn encode_is_utf8(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 
 #[cold]
 #[inline(never)]
+pub(crate) fn format_cant_locate_error(vm: &Vm, inc_key: &str) -> String {
+    let mut inc_list = String::new();
+    if let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) {
+        if let Some(HeapObj::Array(arr)) = vm.heap.get(inc_id) {
+            for (idx, v) in arr.iter().enumerate() {
+                if idx > 0 {
+                    inc_list.push(' ');
+                }
+                inc_list.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+            }
+        }
+    }
+    let hint = if let Some(stem) = inc_key.strip_suffix(".pm") {
+        let parts: Vec<&str> = stem.split('/').collect();
+        let valid_mod = !parts.is_empty()
+            && parts.iter().all(|seg| {
+                let mut chs = seg.chars();
+                match chs.next() {
+                    Some(c) if c == '_' || c.is_alphabetic() => {
+                        chs.all(|c2| c2 == '_' || c2.is_alphanumeric())
+                    }
+                    _ => false,
+                }
+            })
+            || (parts.len() > 1
+                && parts[0].chars().next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                && parts[0].chars().all(|c| c == '_' || c.is_alphanumeric())
+                && parts[1..].iter().all(|seg| {
+                    !seg.is_empty() && seg.chars().all(|c| c == '_' || c.is_alphanumeric())
+                }));
+        if valid_mod {
+            format!(" (you may need to install the {} module)", parts.join("::"))
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "Can't locate {} in @INC{} (@INC contains: {}) at {} line {}.\n",
+        inc_key,
+        hint,
+        inc_list,
+        vm.current_file(),
+        vm.current_line()
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_bucket_ratio(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(vm.heap.alloc_str("0/0".to_owned()));
+    };
+    let hid = v.as_ref_target(&vm.heap).or_else(|| v.as_heap());
+    if let Some(id) = hid {
+        if let Some(HeapObj::Hash(m)) = vm.heap.get(id) {
+            let (used, total) = m.bucket_stats();
+            return Ok(vm.heap.alloc_str(format!("{}/{}", used, total)));
+        }
+    }
+    Ok(vm.heap.alloc_str("0/0".to_owned()))
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_num_buckets(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(Value::ZERO);
+    };
+    let hid = v.as_ref_target(&vm.heap).or_else(|| v.as_heap());
+    if let Some(id) = hid {
+        if let Some(HeapObj::Hash(m)) = vm.heap.get(id) {
+            let (_, total) = m.bucket_stats();
+            return Ok(Value::from_i48_unchecked(total.max(8) as i64));
+        }
+    }
+    Ok(Value::from_i48_unchecked(8))
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_noop(_vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(args.first().copied().unwrap_or(Value::UNDEF))
+}
+
+#[cold]
+#[inline(never)]
 fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     if !v.is_defined(&vm.heap) {
@@ -4063,8 +4251,18 @@ fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     if !cur.is_defined(&vm.heap) {
         return Ok(Value::FALSE);
     }
+    let was_utf8 = is_utf8_flagged(vm, cur);
     let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let sid = vm.heap.alloc(HeapObj::Str(s));
+    let on_str = if !was_utf8 && !s.is_ascii() {
+        let raw = perl_str_to_raw_bytes(&s, false);
+        match String::from_utf8(raw) {
+            Ok(decoded) => decoded,
+            Err(_) => s,
+        }
+    } else {
+        s
+    };
+    let sid = vm.heap.alloc(HeapObj::Str(on_str));
     if let Some(slot) = vm.heap.slot_mut(sid) {
         slot.header.ascii_state = 2;
     }
@@ -4080,7 +4278,7 @@ fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
         vm.heap.release(nv);
         mark_utf8_str_val(vm, cur);
     }
-    Ok(Value::ONE)
+    Ok(Value::from_bool(was_utf8))
 }
 
 #[cold]
@@ -4123,5 +4321,5 @@ fn encode_utf8_off(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     } else {
         vm.heap.release(nv);
     }
-    Ok(Value::FALSE)
+    Ok(Value::from_bool(was_utf8))
 }

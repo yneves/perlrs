@@ -49,7 +49,15 @@ version = "0.4.0"
 dependencies = [
  "fancy-regex",
  "memchr",
+ "perlrs-frontend",
  "regex",
+ "rustc-hash",
+]
+
+[[package]]
+name = "perlrs-frontend"
+version = "0.4.0"
+dependencies = [
  "rustc-hash",
 ]
 

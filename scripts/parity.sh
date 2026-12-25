@@ -597,6 +597,7 @@ if skip_all_files:
         if shebang and re.search(r"(?:^|\s)-w\b", shebang):
             flags.append("-w")
         inc_shim = (
+            "#line 1 \"" + p.replace("\\", "\\\\").replace("\"", "\\\"") + "\"\n"
             "BEGIN { $0 = \"" + rel.replace("\\", "\\\\").replace("\"", "\\\"") + "\"; "
             "our @__SYS_INC = @INC; "
             "*CORE::GLOBAL::require = sub { "
@@ -650,9 +651,9 @@ def classify_timeout(rel):
     if re.search(r"\bsleep\s+[1-9]", src):
         return "sleep_exceeds_budget"
     if "fresh_perl" in src or "runperl" in src or "waitpid" in rel:
-        return "subprocess_exceeds_2s_budget"
+        return "subprocess_exceeds_12s_budget"
     if "test.pl" in src:
-        return "heavy_test_pl_exceeds_2s_budget"
+        return "heavy_test_pl_exceeds_12s_budget"
     return "unknown"
 
 t_full_sweep = {

@@ -20,6 +20,7 @@ name = "perlrs"
 path = "src/main.rs"
 
 [dependencies]
+perlrs-frontend = { path = "crates/perlrs-frontend" }
 regex = "1"
 fancy-regex = "0.14"
 rustc-hash = "2"
@@ -31,6 +32,9 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[profile.release.package.perlrs-frontend]
+opt-level = "z"
 
 [profile.release.package.regex-syntax]
 opt-level = "z"

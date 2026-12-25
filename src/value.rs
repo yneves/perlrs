@@ -491,7 +491,11 @@ impl Value {
                 Some(HeapObj::Ref(target)) => Cow::Owned(format_ref(*target, heap, interner)),
                 Some(HeapObj::WeakRef(target, gen)) => {
                     if heap.is_alive_gen(*target, *gen) {
-                        Cow::Owned(format_ref(*target, heap, interner))
+                        if let Some(HeapObj::Regex(rx)) = heap.get(*target) {
+                            Cow::Owned(rx.to_perl_string())
+                        } else {
+                            Cow::Owned(format_ref(*target, heap, interner))
+                        }
                     } else {
                         Cow::Borrowed("")
                     }

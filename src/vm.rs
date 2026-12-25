@@ -60,6 +60,7 @@ struct CachedMethod {
 
 enum LocalUndo {
     GlobalScalar { pkg: SymId, name: SymId, old: Value },
+    InputLineNo { old_val: Value, old_io: Option<GcId> },
     GlobalGlob {
         pkg: SymId,
         name: SymId,
@@ -876,6 +877,8 @@ pub struct Vm {
     detached_stashes: FxHashMap<GcId, Vec<(String, SymId, GcId)>>,
     stash_alias_groups: Vec<Vec<String>>,
     sig_hash_id: GcId,
+    plus_hash_id: GcId,
+    minus_hash_id: GcId,
     a_cell: GcId,
     b_cell: GcId,
     irs_cell: GcId,
@@ -937,6 +940,7 @@ pub struct Vm {
     end_ids: Vec<u32>,
     data_io: Option<GcId>,
     pub selected_fh: Option<GcId>,
+    pub last_read_io: Option<GcId>,
     pub selected_fh_ret: Option<Value>,
     pub capture_stdout: Option<Vec<u8>>,
     pub capture_stderr: Option<Vec<u8>>,
@@ -1002,6 +1006,8 @@ impl Vm {
             detached_stashes: FxHashMap::default(),
             stash_alias_groups: Vec::new(),
             sig_hash_id: GcId(u32::MAX),
+            plus_hash_id: GcId(u32::MAX),
+            minus_hash_id: GcId(u32::MAX),
             a_cell: GcId(u32::MAX),
             b_cell: GcId(u32::MAX),
             irs_cell: GcId(0),
@@ -1063,6 +1069,7 @@ impl Vm {
             end_ids: Vec::new(),
             data_io: None,
             selected_fh: None,
+            last_read_io: None,
             selected_fh_ret: None,
             capture_stdout: None,
             capture_stderr: None,
@@ -1539,13 +1546,19 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn validate_typed_my_classes(
+    fn validate_typed_my_classes_at(
         &mut self,
-        classes: &[(String, String, u32)],
+        classes: &[(String, String, u32, usize)],
+        target_begin_idx: Option<usize>,
         fallback_pkg: SymId,
         file_only_sub_counts: &FxHashMap<SymId, usize>,
     ) -> VmResult<()> {
-        for (raw_cls, cur_pkg_str, line) in classes {
+        for (raw_cls, cur_pkg_str, line, bidx) in classes {
+            if let Some(tb) = target_begin_idx {
+                if *bidx != tb {
+                    continue;
+                }
+            }
             let mut cls = raw_cls.as_str();
             if cls == "__PACKAGE__" {
                 continue;
@@ -1658,18 +1671,18 @@ impl Vm {
         // Install named subs (tracking pkgs that did NOT exist before this file so later `sub Pkg::foo` doesn't satisfy an earlier `my Pkg $x`)
         let mut file_only_sub_counts: FxHashMap<SymId, usize> = FxHashMap::default();
         let check_typed = !compiled.typed_my_classes.is_empty();
+        let pre_existing_pkgs: FxHashSet<SymId> = if check_typed {
+            self.stashes.keys().map(|&(p, _)| p).collect()
+        } else {
+            FxHashSet::default()
+        };
         for (spkg, sname, fid) in compiled.named_subs {
-            let pre_existed = if check_typed {
-                self.stashes.keys().any(|&(p, _)| p == spkg)
-            } else {
-                true
-            };
             if fid == u32::MAX {
                 self.declare_perl_sub_stub(spkg, sname);
             } else {
                 self.set_perl_sub(spkg, sname, fid + offset);
             }
-            if check_typed && !pre_existed {
+            if check_typed && !pre_existing_pkgs.contains(&spkg) {
                 *file_only_sub_counts.entry(spkg).or_insert(0) += 1;
             }
         }
@@ -1681,15 +1694,31 @@ impl Vm {
             self.set_glob_io(SymId::MAIN, SymId::DATA, io_id);
         }
 
-        // Run BEGIN (START) in FIFO, validate typed `my Class $x` after BEGIN/use, then install mentioned_globals
-        if !compiled.begin_ids.is_empty() {
+        // Run BEGIN (START) in FIFO, validating typed `my Class $x` in declaration order relative to BEGIN/use
+        if check_typed {
+            self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(0), pkg, &file_only_sub_counts)?;
+        }
+        let num_begins = compiled.begin_ids.len();
+        if num_begins > 0 {
             self.set_global_phase("START");
-            for bid in compiled.begin_ids {
+            for (i, bid) in compiled.begin_ids.into_iter().enumerate() {
                 self.exec_func(bid + offset, Vec::new(), Vec::new(), Context::Void)?;
+                if check_typed {
+                    self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(i + 1), pkg, &file_only_sub_counts)?;
+                }
             }
         }
         if check_typed {
-            self.validate_typed_my_classes(&compiled.typed_my_classes, pkg, &file_only_sub_counts)?;
+            for (raw_cls, cur_pkg_str, line, bidx) in &compiled.typed_my_classes {
+                if *bidx > num_begins {
+                    self.validate_typed_my_classes_at(
+                        &[(raw_cls.clone(), cur_pkg_str.clone(), *line, *bidx)],
+                        None,
+                        pkg,
+                        &file_only_sub_counts,
+                    )?;
+                }
+            }
         }
         for (gpkg, gname) in compiled.mentioned_globals {
             if gpkg != SymId::MAIN {
@@ -1818,26 +1847,42 @@ impl Vm {
         }
         let mut file_only_sub_counts: FxHashMap<SymId, usize> = FxHashMap::default();
         let check_typed = !compiled.typed_my_classes.is_empty();
+        let pre_existing_pkgs: FxHashSet<SymId> = if check_typed {
+            self.stashes.keys().map(|&(p, _)| p).collect()
+        } else {
+            FxHashSet::default()
+        };
         for (spkg, sname, fid) in compiled.named_subs {
-            let pre_existed = if check_typed {
-                self.stashes.keys().any(|&(p, _)| p == spkg)
-            } else {
-                true
-            };
             if fid == u32::MAX {
                 self.declare_perl_sub_stub(spkg, sname);
             } else {
                 self.set_perl_sub(spkg, sname, fid + offset);
             }
-            if check_typed && !pre_existed {
+            if check_typed && !pre_existing_pkgs.contains(&spkg) {
                 *file_only_sub_counts.entry(spkg).or_insert(0) += 1;
             }
         }
-        for bid in compiled.begin_ids {
+        if check_typed {
+            self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(0), pkg, &file_only_sub_counts)?;
+        }
+        let num_begins = compiled.begin_ids.len();
+        for (i, bid) in compiled.begin_ids.into_iter().enumerate() {
             self.exec_func(bid + offset, Vec::new(), Vec::new(), Context::Void)?;
+            if check_typed {
+                self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(i + 1), pkg, &file_only_sub_counts)?;
+            }
         }
         if check_typed {
-            self.validate_typed_my_classes(&compiled.typed_my_classes, pkg, &file_only_sub_counts)?;
+            for (raw_cls, cur_pkg_str, line, bidx) in &compiled.typed_my_classes {
+                if *bidx > num_begins {
+                    self.validate_typed_my_classes_at(
+                        &[(raw_cls.clone(), cur_pkg_str.clone(), *line, *bidx)],
+                        None,
+                        pkg,
+                        &file_only_sub_counts,
+                    )?;
+                }
+            }
         }
         for eid in compiled.end_ids {
             self.end_ids.push(eid + offset);
@@ -1903,6 +1948,7 @@ impl Vm {
                     "~" => Value::from_small_str("STDOUT").unwrap(),
                     "=" => Value::from_i48_unchecked(60),
                     "%" => Value::ZERO,
+                    "^SAFE_LOCALES" => Value::ONE,
                     _ => Value::UNDEF,
                 },
             }
@@ -2131,6 +2177,11 @@ impl Vm {
             let gen = self.heap.slot_gen(hid);
         self.stash_hashes.insert(hid, (pkg, gen));
             self.sync_stash_hash(pkg, hid);
+        }
+        if pkg == SymId::MAIN && name == SymId::PLUS {
+            self.plus_hash_id = hid;
+        } else if pkg == SymId::MAIN && name == SymId::MINUS {
+            self.minus_hash_id = hid;
         }
         if pkg == SymId::MAIN && name == SymId::SIG {
             self.sig_hash_id = hid;
@@ -2703,7 +2754,38 @@ impl Vm {
         self.heap.release_id(cid);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn warn_native_redefine_if_needed(&mut self, pkg: SymId, name: SymId) {
+        let had_sub = self
+            .stashes
+            .get(&(pkg, name))
+            .and_then(|&gid| match self.heap.get(gid) {
+                Some(HeapObj::Glob(g)) => g.code,
+                _ => None,
+            })
+            .is_some();
+        if had_sub {
+            let fidx = self.frames.len() - 1;
+            let warn_on = (self.frames[fidx].warnings_mask & warn_flags::REDEFINE) != 0
+                || self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
+            if warn_on {
+                let msg = format!(
+                    "Subroutine {}::{} redefined at {} line {}.\n",
+                    self.interner.resolve(pkg),
+                    self.interner.resolve(name),
+                    self.current_file(),
+                    self.current_line()
+                );
+                let _ = self.emit_runtime_warning(msg);
+            }
+        }
+    }
+
     pub fn register_native_sub(&mut self, pkg: SymId, name: SymId, f: NativeFn) {
+        if !self.frames.is_empty() {
+            self.warn_native_redefine_if_needed(pkg, name);
+        }
         if crate::stdlib::native_wants_lvalue(f) {
             self.has_arg_lvalue_writer = true;
         }
@@ -3182,6 +3264,19 @@ impl Vm {
         let v = self.heap.cell_get(cid);
         self.heap.retain(v);
         Ok(v)
+    }
+
+    #[inline]
+    pub(crate) fn cur_unicode_strings(&self) -> bool {
+        self.frames
+            .last()
+            .map(|f| (f.warnings_mask & warn_flags::UNICODE_STRINGS) != 0)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn is_named_capture_hash(&self, id: GcId) -> bool {
+        id == self.plus_hash_id || id == self.minus_hash_id
     }
 
     #[inline]
@@ -4449,6 +4544,10 @@ impl Vm {
             self.ensure_universal_loaded();
         } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "Internals" {
             self.ensure_internals_loaded(pkg);
+        } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "DynaLoader" {
+            self.ensure_dynaloader_loaded(pkg);
+        } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "Tie::Hash::NamedCapture" {
+            let _ = crate::stdlib::require_module(self, "Tie::Hash::NamedCapture");
         }
     }
 
@@ -4491,6 +4590,16 @@ impl Vm {
                 Err(_) => Ok(Value::UNDEF),
             }
         });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_dynaloader_loaded(&mut self, dl_pkg: SymId) {
+        let boot_sym = self.interner.intern("boot_DynaLoader");
+        if self.find_sub_in_pkg(dl_pkg, boot_sym).is_some() {
+            return;
+        }
+        self.register_native_sub(dl_pkg, boot_sym, |_vm, _args, _ctx| Ok(Value::ONE));
     }
 
     pub fn call_named_sub(&mut self, pkg: SymId, name: SymId, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
@@ -4966,6 +5075,11 @@ impl Vm {
                 LocalUndo::GlobalScalar { pkg, name, old } => {
                     self.set_global_scalar(pkg, name, old);
                     self.heap.release(old);
+                }
+                LocalUndo::InputLineNo { old_val, old_io } => {
+                    self.set_global_scalar(SymId::MAIN, SymId::INPUT_LINE_NO, old_val);
+                    self.last_read_io = old_io;
+                    self.heap.release(old_val);
                 }
                 LocalUndo::GlobalGlob {
                     pkg,
@@ -6396,7 +6510,8 @@ impl Vm {
                 let has_lvalue_substr = self.has_lvalue_substr;
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
-                let has_stash_hashes = !self.stash_hashes.is_empty();
+                let has_named_captures = self.plus_hash_id != GcId(u32::MAX) || self.minus_hash_id != GcId(u32::MAX);
+                let has_stash_hashes = !self.stash_hashes.is_empty() || has_named_captures;
                 let has_sig_handlers = self.has_sig_handlers;
                 let has_arg_lvalue_writer = self.has_arg_lvalue_writer;
                 let try_stack = &self.try_stack;
@@ -9959,7 +10074,7 @@ impl Vm {
                             break Some(cur_op);
                         }
                         Op::AssignListToArray { dst } => {
-                            if has_tied_containers || has_overloads || has_lvalue_substr {
+                            if has_tied_containers || has_overloads || has_lvalue_substr || !self.each_iters.is_empty() {
                                 break Some(cur_op);
                             }
                             list_written_out = false;
@@ -10873,7 +10988,12 @@ impl Vm {
                     }
                     Op::NewCell { dst, init } => {
                         let iv = self.regs[base + init as usize];
-                        if iv.as_heap().is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::LvalueSubstr { .. }))) {
+                        if iv.as_heap().is_some_and(|id| {
+                            matches!(
+                                self.heap.get(id),
+                                Some(HeapObj::LvalueSubstr { .. } | HeapObj::LvalueElem { .. })
+                            )
+                        }) {
                             self.set_reg(base, dst, iv);
                         } else {
                             let cid = self.heap.alloc_cell(iv);
@@ -11015,7 +11135,14 @@ impl Vm {
                             let v = match sigil {
                                 GlobalSigil::Array => Value::from_heap(self.get_global_array(pkg, name)),
                                 GlobalSigil::Hash => Value::from_heap(self.get_global_hash(pkg, name)),
-                                GlobalSigil::Code => self.find_sub_in_pkg(pkg, name).unwrap_or(Value::UNDEF),
+                                GlobalSigil::Code => {
+                                    if let Some(cv) = self.find_sub_in_pkg(pkg, name) {
+                                        cv
+                                    } else {
+                                        self.ensure_builtin_pkg_loaded(pkg);
+                                        self.find_sub_in_pkg(pkg, name).unwrap_or(Value::UNDEF)
+                                    }
+                                }
                                 GlobalSigil::Glob => Value::from_heap(self.get_or_create_glob(pkg, name)),
                                 GlobalSigil::Scalar => unreachable!(),
                             };
@@ -11081,7 +11208,14 @@ impl Vm {
                             GlobalSigil::Scalar => {
                                 let old = self.get_global_scalar(pkg, name);
                                 self.heap.retain(old);
-                                self.local_undo.push(LocalUndo::GlobalScalar { pkg, name, old });
+                                if pkg == SymId::MAIN && name == SymId::INPUT_LINE_NO {
+                                    self.local_undo.push(LocalUndo::InputLineNo {
+                                        old_val: old,
+                                        old_io: self.last_read_io,
+                                    });
+                                } else {
+                                    self.local_undo.push(LocalUndo::GlobalScalar { pkg, name, old });
+                                }
                             }
                             GlobalSigil::Glob => {
                                 for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
@@ -11898,7 +12032,12 @@ impl Vm {
                         }
                         let ov_opt = self.resolve_overload_container(tv, is_hash)?;
                         let tgt = ov_opt.unwrap_or(tv);
-                        let tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
+                        let raw_tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
+                        let tid = if is_hash {
+                            self.resolve_sym_hash_target(tgt, raw_tid)
+                        } else {
+                            raw_tid
+                        };
                         if let Some(id) = tid {
                             if is_hash {
                                 if let Some(&tie_obj) = self.tied_hashes.get(&id) {
@@ -12978,7 +13117,12 @@ impl Vm {
                                 None
                             }
                         };
-                        let tid = if let Some(id) = tv.as_heap() {
+                        let tid = if let Some(raw_id) = tv.as_heap() {
+                            let id = match self.heap.get(raw_id) {
+                                Some(HeapObj::Ref(inner)) => *inner,
+                                Some(HeapObj::WeakRef(inner, gen)) if self.heap.is_alive_gen(*inner, *gen) => *inner,
+                                _ => raw_id,
+                            };
                             self.heap.retain_id(id);
                             id
                         } else {
@@ -13744,6 +13888,14 @@ impl Vm {
                     Op::CallBuiltin { dst, id, fh_reg, ctx } => {
                         let bid = BuiltinId::from_u16(id).unwrap();
                         let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
+                        if bid == BuiltinId::Bless
+                            && fh_reg == u16::MAX
+                            && (1..=2).contains(&self.list_buf.len())
+                            && self.overloads.is_empty()
+                        {
+                            self.exec_fast_bless_op(base, dst, eff_ctx)?;
+                            return Ok(());
+                        }
                         if bid == BuiltinId::Substr
                             && (2..=4).contains(&self.list_buf.len())
                             && self.overloads.is_empty()
@@ -14923,6 +15075,19 @@ impl Vm {
         let tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
         let mut out_vals = Vec::with_capacity(indices.len() * if is_kv { 2 } else { 1 });
         if let Some(id) = tid {
+            if is_hash && self.is_named_capture_hash(id) {
+                for idx_v in indices {
+                    self.heap.release(idx_v);
+                }
+                if let Some(ov) = ov_opt {
+                    self.heap.release(ov);
+                }
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
             let mut any_array_deleted = false;
             for idx_v in indices {
                 if is_hash {
@@ -15040,6 +15205,13 @@ impl Vm {
         if sigil == GlobalSigil::Scalar {
             if pkg == SymId::MAIN && name == SymId::IRS {
                 self.validate_irs(v)?;
+            } else if pkg == SymId::MAIN && name == SymId::INPUT_LINE_NO {
+                if let Some(io_id) = self.last_read_io {
+                    let ln = v.to_i64(&self.heap).max(0) as u64;
+                    if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
+                        io.lineno = ln;
+                    }
+                }
             }
             let cid = self.ensure_global_scalar_cell(pkg, name);
             self.invalidate_pos_cell(cid);
@@ -15137,6 +15309,9 @@ impl Vm {
             }
         });
         if let Some(id) = resolved_id {
+            if !self.each_iters.is_empty() {
+                self.each_iters.remove(&id.0);
+            }
             if let Some(&tie_obj) = self.tied_arrays.get(&id) {
                 if let Some(res) = self.call_tied_container_method(tie_obj, SymId::CLEAR_METHOD, &[], Context::Void) {
                     let r = res?;
@@ -15226,6 +15401,16 @@ impl Vm {
             }
         });
         if let Some(id) = resolved_id {
+            if self.is_named_capture_hash(id) {
+                for v in items {
+                    self.heap.release(v);
+                }
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
             if !matches!(self.heap.get(id), Some(HeapObj::Hash(_))) {
                 for v in items {
                     self.heap.release(v);
@@ -15679,7 +15864,7 @@ impl Vm {
             }
         }
         let pv = self.regs[base + pat_reg as usize];
-        let rx = if let Some(id) = pv.as_heap().filter(|id| matches!(self.heap.get(*id), Some(HeapObj::Regex(_)))) {
+        let rx = if let Some(id) = pv.as_blessable_or_target(&self.heap).filter(|id| matches!(self.heap.get(*id), Some(HeapObj::Regex(_)))) {
             let r = match self.heap.get(id) {
                 Some(HeapObj::Regex(r)) => Rc::clone(r),
                 _ => unreachable!(),
@@ -15741,6 +15926,16 @@ impl Vm {
         };
         let removed = if let Some(id) = tid {
             if is_hash {
+                if self.is_named_capture_hash(id) {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    return Err(format!(
+                        "Modification of a read-only value attempted at {} line {}.\n",
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
                 if let Some(&tie_obj) = self.tied_hashes.get(&id) {
                     match self.call_tied_container_method(tie_obj, SymId::DELETE_METHOD, &[kv], Context::Scalar) {
                         Some(res) => res?,
@@ -16067,6 +16262,85 @@ impl Vm {
         Err(format!("Label not found for \"{}\"{} at {} line {}.\n", kw, lbl_name, self.current_file(), self.current_line()))
     }
 
+    #[inline(never)]
+    fn exec_fast_bless_op(&mut self, base: usize, dst: Reg, eff_ctx: Context) -> VmResult<()> {
+        let r = self.list_buf[0];
+        let p_opt = self.list_buf.get(1).copied();
+        let Some(target) = r.as_blessable_or_target(&self.heap) else {
+            for v in self.list_buf.drain(..) {
+                self.heap.release(v);
+            }
+            return Err("Can't bless non-reference value".to_owned());
+        };
+        let pkg_sym = if let Some(p) = p_opt {
+            if p.as_blessable_or_target(&self.heap).is_some() {
+                for v in self.list_buf.drain(..) {
+                    self.heap.release(v);
+                }
+                return Err(format!(
+                    "Attempt to bless into a reference at {} line {}.\n",
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
+            let ps = p.to_perl_string(&self.heap, &self.interner).into_owned();
+            self.interner.intern(&ps)
+        } else {
+            self.current_package()
+        };
+        self.heap.set_blessed(target, Some(pkg_sym));
+        self.heap.retain(r);
+        for v in self.list_buf.drain(..) {
+            self.heap.release(v);
+        }
+        if eff_ctx == Context::List {
+            self.heap.retain(r);
+            self.list_buf.push(r);
+            self.list_written = true;
+        }
+        self.set_reg_owned(base, dst, r);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_unblessed_ref_method_pkg(&mut self, tid: GcId, method_name_str: &str) -> VmResult<SymId> {
+        match self.heap.get(tid) {
+            Some(HeapObj::Regex(_)) => Ok(self.interner.intern("Regexp")),
+            Some(HeapObj::Io(_) | HeapObj::Glob(_)) => {
+                let _ = crate::stdlib::require_module(self, "IO::File");
+                Ok(self.interner.intern("IO::File"))
+            }
+            _ => Err(format!("Can't call method \"{}\" on unblessed reference", method_name_str)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_nonref_method_pkg(&mut self, inv: Value, method: SymId, super_call: bool) -> SymId {
+        if let Some(hid) = inv.deref_cell(&self.heap).as_heap().filter(|id| {
+            matches!(self.heap.get(*id), Some(HeapObj::Io(_) | HeapObj::Glob(_)))
+        }) {
+            if let Some(p) = self.heap.blessed(hid) {
+                return p;
+            }
+            let _ = crate::stdlib::require_module(self, "IO::File");
+            return self.interner.intern("IO::File");
+        }
+        let s = inv.to_perl_string(&self.heap, &self.interner).into_owned();
+        let sym = self.interner.intern(&s);
+        let cur_pkg = self.current_package();
+        let has_io = matches!(s.as_str(), "STDIN" | "STDOUT" | "STDERR")
+            || self.stashes.get(&(cur_pkg, sym)).and_then(|&gid| match self.heap.get(gid) { Some(HeapObj::Glob(g)) => g.io, _ => None }).is_some()
+            || self.stashes.get(&(SymId::MAIN, sym)).and_then(|&gid| match self.heap.get(gid) { Some(HeapObj::Glob(g)) => g.io, _ => None }).is_some();
+        if has_io && self.lookup_method(sym, method, super_call).is_none() {
+            let _ = crate::stdlib::require_module(self, "IO::File");
+            self.interner.intern("IO::File")
+        } else {
+            sym
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn exec_call_method_op(
@@ -16244,16 +16518,13 @@ impl Vm {
             }
         }
         let pkg = if let Some(tid) = inv.as_blessable_or_target(&self.heap) {
-            match self.heap.blessed(tid) {
-                Some(p) => p,
-                None if matches!(self.heap.get(tid), Some(HeapObj::Regex(_))) => {
-                    self.interner.intern("Regexp")
-                }
-                None => return Err(format!("Can't call method \"{}\" on unblessed reference", method_name_str)),
+            if let Some(p) = self.heap.blessed(tid) {
+                p
+            } else {
+                self.resolve_unblessed_ref_method_pkg(tid, &method_name_str)?
             }
         } else {
-            let s = inv.to_perl_string(&self.heap, &self.interner).into_owned();
-            self.interner.intern(&s)
+            self.resolve_nonref_method_pkg(inv, method, super_call)
         };
         let qualified_parts = if !super_call {
             method_name_str.rfind("::").map(|pos| {
@@ -17057,6 +17328,7 @@ impl Vm {
                     self.list_buf = lines;
                     self.set_reg_owned(base, dst, Value::from_i48_unchecked(n));
                 } else {
+                    self.last_read_io = Some(io_id);
                     let (next_res, lineno) = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
                         let l = if let Some(nb) = fixed_bytes {
                             io.read_n_bytes(nb)
@@ -17507,9 +17779,29 @@ impl Vm {
         let tgt = ov_opt.unwrap_or(tv);
         let tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
         if let Some(id) = tid {
+            if self.is_named_capture_hash(id) {
+                if let Some(ov) = ov_opt {
+                    self.heap.release(ov);
+                }
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
             if matches!(self.heap.get(id), Some(HeapObj::ScalarCell(_))) {
                 self.heap.cell_set(id, vv);
             } else if is_hash {
+                if self.is_named_capture_hash(id) {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    return Err(format!(
+                        "Modification of a read-only value attempted at {} line {}.\n",
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
                 if let Some(&tie_obj) = self.tied_hashes.get(&id) {
                     if let Some(res) = self.call_tied_container_method(tie_obj, SymId::STORE, &[kv, vv], Context::Void) {
                         let r = res?;
@@ -19141,13 +19433,30 @@ impl Vm {
             self.set_inc(&spec, pv);
             self.heap.release(pv);
             self.set_reg_owned(base, dst, v);
-        } else {
-            let mod_name = if is_bareword {
-                spec
+        } else if !is_bareword {
+            // Non-bareword string require (e.g. `require $file` or `require 'No/Such.pm'`):
+            // try native module only when `.pm`, else search @INC for literal filename `spec`.
+            if let Some(stem) = spec.strip_suffix(".pm") {
+                let mod_name = stem.replace('/', "::");
+                stdlib::require_module(self, &mod_name)?;
+                self.set_reg_owned(base, dst, Value::ONE);
+            } else if let Some(path) = stdlib::find_file_in_inc(self, &spec) {
+                if self.has_inc(&spec) {
+                    self.set_reg_owned(base, dst, Value::ONE);
+                } else {
+                    let src = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Can't read {}: {}", path, e))?;
+                    let pv = self.heap.alloc_str(path.clone());
+                    self.set_inc(&spec, pv);
+                    self.heap.release(pv);
+                    let v = self.run_source_in_file(&src, &path, self.frames[fidx].package)?;
+                    self.set_reg_owned(base, dst, v);
+                }
             } else {
-                spec.trim_end_matches(".pm").replace('/', "::")
-            };
-            stdlib::require_module(self, &mod_name)?;
+                return Err(stdlib::format_cant_locate_error(self, &spec));
+            }
+        } else {
+            stdlib::require_module(self, &spec)?;
             self.set_reg_owned(base, dst, Value::ONE);
         }
         Ok(())
@@ -19282,12 +19591,14 @@ impl Vm {
             format!("{}{}", path, ext)
         };
         if std::fs::rename(path, &bak_path).is_ok() {
+            #[cfg(not(target_arch = "wasm32"))]
             let orig_perms = std::fs::metadata(&bak_path).ok().map(|m| m.permissions());
             if let (Ok(in_f), Ok(out_f)) = (std::fs::File::open(&bak_path), std::fs::File::create(path)) {
                 if no_backup {
                     let _ = std::fs::remove_file(&bak_path);
                 }
                 let in_id = self.heap.alloc(HeapObj::Io(Box::new(IoObj::from_file(in_f, path.to_owned(), "<".to_owned()))));
+                #[allow(unused_mut)]
                 let mut out_io = IoObj::from_file(out_f, path.to_owned(), ">".to_owned());
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -19482,29 +19793,48 @@ impl Vm {
                 }
             }
         } else {
-            let sa = a.to_perl_string(&self.heap, &self.interner).into_owned();
-            let sb = b.to_perl_string(&self.heap, &self.interner).into_owned();
-            if !sa.is_empty() && sa.bytes().all(|c| c.is_ascii_alphanumeric()) && !sb.is_empty() {
-                let mut cur = sa;
-                let mut guard = 0usize;
-                while cur.len() <= sb.len() && guard < 100_000 {
-                    let sv = self.heap.alloc_str(cur.clone());
-                    self.list_buf.push(sv);
-                    if cur == sb {
-                        break;
-                    }
-                    match perl_str_inc(&cur) {
-                        Some(next) if next.len() <= sb.len() => cur = next,
-                        _ => break,
-                    }
-                    guard += 1;
-                }
-            } else {
-                let ia = a.to_i64(&self.heap);
-                let ib = b.to_i64(&self.heap);
+            let a_is_lead_zero_str = a.as_exact_int(&self.heap).is_none()
+                && !a.is_float()
+                && {
+                    let s = a.to_perl_string(&self.heap, &self.interner);
+                    s.len() > 1 && s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit())
+                };
+            let both_numeric = !a_is_lead_zero_str
+                && (a.is_float() || a.as_exact_int(&self.heap).is_some() || a.looks_like_number(&self.heap))
+                && (b.is_float() || b.as_exact_int(&self.heap).is_some() || b.looks_like_number(&self.heap));
+            if both_numeric {
+                let ia = a.to_f64(&self.heap).trunc() as i64;
+                let ib = b.to_f64(&self.heap).trunc() as i64;
                 if ia <= ib {
                     for n in ia..=ib {
                         self.list_buf.push(Value::from_i64(n, &mut self.heap));
+                    }
+                }
+            } else {
+                let sa = a.to_perl_string(&self.heap, &self.interner).into_owned();
+                let sb = b.to_perl_string(&self.heap, &self.interner).into_owned();
+                if !sa.is_empty() && sa.bytes().all(|c| c.is_ascii_alphanumeric()) && !sb.is_empty() {
+                    let mut cur = sa;
+                    let mut guard = 0usize;
+                    while cur.len() <= sb.len() && guard < 100_000 {
+                        let sv = self.heap.alloc_str(cur.clone());
+                        self.list_buf.push(sv);
+                        if cur == sb {
+                            break;
+                        }
+                        match perl_str_inc(&cur) {
+                            Some(next) if next.len() <= sb.len() => cur = next,
+                            _ => break,
+                        }
+                        guard += 1;
+                    }
+                } else {
+                    let ia = a.to_i64(&self.heap);
+                    let ib = b.to_i64(&self.heap);
+                    if ia <= ib {
+                        for n in ia..=ib {
+                            self.list_buf.push(Value::from_i64(n, &mut self.heap));
+                        }
                     }
                 }
             }
@@ -19641,7 +19971,8 @@ impl Vm {
         }
         let ov_opt = self.resolve_overload_container(tv, true)?;
         let tgt = ov_opt.unwrap_or(tv);
-        let tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
+        let raw_tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
+        let tid = self.resolve_sym_hash_target(tgt, raw_tid);
         if let Some(id) = tid {
             if let Some(&tie_obj) = self.tied_hashes.get(&id) {
                 let kv = self.subs[fid].const_str_vals[key_idx as usize];
@@ -19709,6 +20040,16 @@ impl Vm {
         let tgt = ov_opt.unwrap_or(tv);
         let tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
         if let Some(id) = tid {
+            if self.is_named_capture_hash(id) {
+                if let Some(ov) = ov_opt {
+                    self.heap.release(ov);
+                }
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
             if matches!(self.heap.get(id), Some(HeapObj::ScalarCell(_))) {
                 self.heap.cell_set(id, vv);
             } else if let Some(&tie_obj) = self.tied_arrays.get(&id) {
@@ -19795,8 +20136,19 @@ impl Vm {
         }
         let ov_opt = self.resolve_overload_container(tv, true)?;
         let tgt = ov_opt.unwrap_or(tv);
-        let tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
+        let raw_tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
+        let tid = self.resolve_sym_hash_target(tgt, raw_tid);
         if let Some(id) = tid {
+            if self.is_named_capture_hash(id) {
+                if let Some(ov) = ov_opt {
+                    self.heap.release(ov);
+                }
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
             if matches!(self.heap.get(id), Some(HeapObj::ScalarCell(_))) {
                 self.heap.cell_set(id, vv);
             } else if let Some(&tie_obj) = self.tied_hashes.get(&id) {

@@ -883,7 +883,12 @@ impl IoObj {
 
     /// Buffered Perl `seek`: repositions stream and clears PerlIO EOF state on success.
     pub fn seek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
-        let off = self.sysseek(pos, whence)?;
+        let adj_pos = if whence == 1 {
+            pos.saturating_sub(self.buffered_len() as i64)
+        } else {
+            pos
+        };
+        let off = self.sysseek(adj_pos, whence)?;
         self.eof = false;
         self.is_eof_reached = false;
         Ok(off)
@@ -1259,13 +1264,9 @@ impl IoObj {
     }
 
     #[inline]
-    fn record_chunk_fill(&mut self, n: usize, chunk_size: usize) {
-        if !matches!(self.inner, IoInner::InMemoryRead(_)) {
-            if n == chunk_size && chunk_size < 16384 {
-                self.read_chunk_cap = (chunk_size * 2).min(16384);
-            } else if self.read_chunk_cap == 0 {
-                self.read_chunk_cap = 8192;
-            }
+    fn record_chunk_fill(&mut self, _n: usize, _chunk_size: usize) {
+        if !matches!(self.inner, IoInner::InMemoryRead(_)) && self.read_chunk_cap == 0 {
+            self.read_chunk_cap = 8192;
         }
     }
 
@@ -2386,6 +2387,29 @@ impl PerlHash {
         PerlHash::Small {
             entries: [(Value::UNDEF, Value::UNDEF); 4],
             len: 0,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn bucket_stats(&self) -> (usize, usize) {
+        match self {
+            PerlHash::Small { len, .. } => {
+                let l = *len as usize;
+                if l == 0 { (0, 0) } else { (l.min(8), 8) }
+            }
+            PerlHash::SmallKeys(m) => {
+                let total = m.slots.len().max(8);
+                (m.len.min(total), total)
+            }
+            PerlHash::MedKeys(m) => {
+                let total = m.slots.len().max(8);
+                (m.len.min(total), total)
+            }
+            PerlHash::Map(m) => {
+                let total = m.slots.len().max(8);
+                (m.len.min(total), total)
+            }
         }
     }
 

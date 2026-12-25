@@ -1221,7 +1221,10 @@ fn unescape_literal_str(pattern: &str) -> Option<String> {
                         out.push(ch);
                         i = i + 3 + rel + 1;
                         continue;
-                    } else if i + 3 < bytes.len() {
+                    } else if i + 3 < bytes.len()
+                        && bytes[i + 2].is_ascii_hexdigit()
+                        && bytes[i + 3].is_ascii_hexdigit()
+                    {
                         let hex = &pattern[i + 2..i + 4];
                         let cp = u32::from_str_radix(hex, 16).ok()?;
                         let ch = char::from_u32(cp)?;
@@ -6393,9 +6396,15 @@ fn normalize_perl_regex(
                 let next = bytes[i + 1];
                 match next {
                     b'c' if i + 2 < bytes.len() => {
-                        let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
-                        out.push_str(&format!("\\x{{{:02X}}}", ctrl));
-                        i += 3;
+                        if bytes[i + 2].is_ascii() {
+                            let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
+                            out.push_str(&format!("\\x{{{:02X}}}", ctrl));
+                            i += 3;
+                        } else {
+                            let ch = pattern[i + 2..].chars().next().unwrap();
+                            out.push(ch);
+                            i += 2 + ch.len_utf8();
+                        }
                         class_start = false;
                         continue;
                     }
@@ -6662,9 +6671,15 @@ fn normalize_perl_regex(
                 // Perl \cX control character
                 b'c' if i + 2 < bytes.len() => {
                     last_atom_start = out.len();
-                    let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
-                    out.push_str(&format!("\\x{{{:02X}}}", ctrl));
-                    i += 3;
+                    if bytes[i + 2].is_ascii() {
+                        let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
+                        out.push_str(&format!("\\x{{{:02X}}}", ctrl));
+                        i += 3;
+                    } else {
+                        let ch = pattern[i + 2..].chars().next().unwrap();
+                        out.push(ch);
+                        i += 2 + ch.len_utf8();
+                    }
                     continue;
                 }
                 // Perl \b{gcb|wb|sb|lb} / \B{...} boundary assertions

@@ -430,6 +430,8 @@ impl Lexer {
         s
     }
 
+    #[cold]
+    #[inline(never)]
     fn collect_heredocs(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut self.pending_heredocs);
         for hd in pending {
@@ -526,6 +528,8 @@ impl Lexer {
         self.collected_heredoc_raw[idx] = (body, interp);
     }
 
+    #[cold]
+    #[inline(never)]
     fn resolve_inline_heredoc_in_line(&mut self, line_str: &str) -> String {
         let Some(at_pos) = line_str.find("@{[") else {
             return line_str.to_owned();
@@ -579,6 +583,8 @@ impl Lexer {
         out
     }
 
+    #[cold]
+    #[inline(never)]
     fn extract_heredocs_from_subst_eval(&mut self, replace: &str) -> String {
         let chars: Vec<char> = replace.chars().collect();
         let mut out = String::with_capacity(replace.len());
@@ -2174,6 +2180,8 @@ impl Lexer {
         self.chars.get(i + offset).copied()
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_quotelike(&mut self, op: &str) -> Result<TokenKind, String> {
         if self.peek().map(|c| c.is_ascii_whitespace()).unwrap_or(false) {
             self.skip_ws_and_comments_no_heredoc();
@@ -2378,6 +2386,8 @@ impl Lexer {
         ))
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_delimited_regex_body(
         &mut self,
         open: char,
@@ -2542,6 +2552,8 @@ impl Lexer {
         ) || matches!(self.chars.get(i), Some(c) if c.is_ascii_alphabetic() || *c == '_')
     }
 
+    #[cold]
+    #[inline(never)]
     fn maybe_lex_radix_float(&mut self, radix: u32, int_digits: &str) -> Option<f64> {
         let is_digit = |c: char| c.to_digit(radix).is_some();
         let is_frac = self.peek() == Some('.')
@@ -2666,6 +2678,8 @@ impl Lexer {
         false
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_heredoc_header(&mut self) -> Result<String, String> {
         self.bump(); // <
         self.bump(); // <
@@ -2750,6 +2764,8 @@ impl Lexer {
         false
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_diamond(&mut self) -> Result<String, String> {
         self.bump(); // <
         let mut inner = String::new();
@@ -3622,36 +3638,54 @@ fn resolve_multiline_heredocs_in_str(s: &str) -> String {
 }
 
 /// Apply Perl `\u`, `\l`, `\U...\E`, `\L...\E`, `\Q...\E` case modes to a sequence of evaluated pieces.
+#[cold]
+#[inline(never)]
 pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
     let mut out = String::new();
-    let mut upper_all = false;
-    let mut lower_all = false;
-    let mut quote_meta = false;
+    // Perl maintains a stack of `\Q` and case-span (`\U`/`\L`) scopes; `\E` pops only the innermost frame,
+    // while `\U` replaces an active `\L` (and vice versa) on the same case-span tier.
+    let mut stack: Vec<CaseMode> = Vec::new();
     let mut upper_next = false;
     let mut lower_next = false;
 
     for (mode, text) in parts {
         if let Some(m) = mode {
             match m {
-                CaseMode::UpperNext => upper_next = true,
-                CaseMode::LowerNext => lower_next = true,
-                CaseMode::UpperAll => {
-                    upper_all = true;
-                    lower_all = false;
+                CaseMode::UpperNext => {
+                    upper_next = true;
+                    lower_next = false;
                 }
-                CaseMode::LowerAll => {
-                    lower_all = true;
-                    upper_all = false;
+                CaseMode::LowerNext => {
+                    lower_next = true;
+                    upper_next = false;
                 }
-                CaseMode::QuoteMeta => quote_meta = true,
+                CaseMode::UpperAll | CaseMode::LowerAll => {
+                    if let Some(pos) = stack
+                        .iter()
+                        .rposition(|x| matches!(x, CaseMode::UpperAll | CaseMode::LowerAll))
+                    {
+                        stack[pos] = m;
+                    } else {
+                        stack.push(m);
+                    }
+                }
+                CaseMode::QuoteMeta => {
+                    stack.push(CaseMode::QuoteMeta);
+                }
                 CaseMode::End => {
-                    upper_all = false;
-                    lower_all = false;
-                    quote_meta = false;
+                    upper_next = false;
+                    lower_next = false;
+                    stack.pop();
                 }
             }
             continue;
         }
+        let quote_meta = stack.iter().any(|x| matches!(x, CaseMode::QuoteMeta));
+        let case_span = stack
+            .iter()
+            .rev()
+            .find(|x| matches!(x, CaseMode::UpperAll | CaseMode::LowerAll))
+            .copied();
         for ch in text.chars() {
             let mut c_str = if upper_next {
                 upper_next = false;
@@ -3659,9 +3693,9 @@ pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
             } else if lower_next {
                 lower_next = false;
                 ch.to_lowercase().to_string()
-            } else if upper_all {
+            } else if matches!(case_span, Some(CaseMode::UpperAll)) {
                 ch.to_uppercase().to_string()
-            } else if lower_all {
+            } else if matches!(case_span, Some(CaseMode::LowerAll)) {
                 ch.to_lowercase().to_string()
             } else {
                 ch.to_string()

@@ -547,6 +547,7 @@ pub fn call_builtin(
     }
 }
 
+#[cold]
 #[inline(never)]
 fn call_builtin_rest(
     vm: &mut Vm,
@@ -808,10 +809,24 @@ fn call_builtin_rest(
             Ok(Value::from_bool(ok))
         }
         BuiltinId::Tell => {
-            let Some(fh) = args.first().copied() else {
-                return Ok(Value::from_i48_unchecked(-1));
+            let io_id_opt = if let Some(fh) = args.first().copied() {
+                let resolved = resolve_io_id_ext(vm, fh);
+                if let Some(id) = resolved {
+                    if let Some(HeapObj::Io(io)) = vm.heap.get(id) {
+                        if !matches!(io.inner, IoInner::Closed) {
+                            let ln = io.lineno;
+                            vm.last_read_io = Some(id);
+                            let lno = Value::from_i64(ln as i64, &mut vm.heap);
+                            vm.set_global_scalar(SymId::MAIN, SymId::INPUT_LINE_NO, lno);
+                            vm.heap.release(lno);
+                        }
+                    }
+                }
+                resolved
+            } else {
+                vm.last_read_io
             };
-            let Some(io_id) = resolve_io_id_ext(vm, fh) else {
+            let Some(io_id) = io_id_opt else {
                 return Ok(Value::from_i48_unchecked(-1));
             };
             let pos = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
@@ -822,10 +837,12 @@ fn call_builtin_rest(
             Ok(Value::from_i64(pos, &mut vm.heap))
         }
         BuiltinId::Eof => {
-            let Some(fh) = args.first().copied() else {
-                return Ok(Value::ONE);
+            let io_id_opt = if let Some(fh) = args.first().copied() {
+                resolve_io_id_ext(vm, fh)
+            } else {
+                vm.last_read_io
             };
-            let Some(io_id) = resolve_io_id_ext(vm, fh) else {
+            let Some(io_id) = io_id_opt else {
                 return Ok(Value::ONE);
             };
             let eof = match vm.heap.get_mut(io_id) {
@@ -2107,15 +2124,26 @@ fn call_builtin_rest(
         }
         BuiltinId::Quotemeta => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            let is_utf8 = crate::stdlib::is_utf8_flagged(vm, v);
+            let use_unicode = is_utf8 || vm.cur_unicode_strings();
             let s = v.to_perl_string(&vm.heap, &vm.interner);
             let mut out = String::with_capacity(s.len());
             for c in s.chars() {
-                if !c.is_ascii_alphanumeric() && c != '_' {
+                let is_word = if use_unicode {
+                    c.is_alphanumeric() || c == '_'
+                } else {
+                    c.is_ascii_alphanumeric() || c == '_'
+                };
+                if !is_word {
                     out.push('\\');
                 }
                 out.push(c);
             }
-            Ok(vm.heap.alloc_str(out))
+            let r = vm.heap.alloc_str(out);
+            if is_utf8 {
+                crate::stdlib::mark_utf8_str_val(vm, r);
+            }
+            Ok(r)
         }
         BuiltinId::Pack => {
             if args.is_empty() {
@@ -4047,7 +4075,24 @@ fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let obj_opt = match target {
         TieTarget::Scalar(cid) => vm.get_tied_scalar(cid),
         TieTarget::Array(aid) => vm.tied_arrays.get(&aid).copied(),
-        TieTarget::Hash(hid) => vm.tied_hashes.get(&hid).copied(),
+        TieTarget::Hash(hid) => {
+            if let Some(&o) = vm.tied_hashes.get(&hid) {
+                Some(o)
+            } else if vm.is_named_capture_hash(hid) {
+                let _ = crate::stdlib::require_module(vm, "Tie::Hash::NamedCapture");
+                let is_all = vm.get_global_hash_opt(SymId::MAIN, SymId::MINUS) == Some(hid);
+                let mut h = crate::gc::PerlHash::new();
+                h.insert("all".to_owned(), Value::from_bool(is_all));
+                let obj_id = vm.heap.alloc(HeapObj::Hash(h));
+                let pkg_sym = vm.interner.intern("Tie::Hash::NamedCapture");
+                vm.heap.set_blessed(obj_id, Some(pkg_sym));
+                let rv = vm.heap.alloc_ref(obj_id);
+                vm.heap.release_id(obj_id);
+                return Ok(rv);
+            } else {
+                None
+            }
+        }
         TieTarget::Handle(io_id) => vm.tied_handles.get(&io_id).copied(),
     };
     if let Some(obj) = obj_opt {
@@ -5436,6 +5481,8 @@ pub fn perl_vec_set(s: &mut String, off: usize, bits: usize, val: u64) {
     *s = raw_bytes_to_perl_str(&bytes);
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::ZERO);
@@ -5681,6 +5728,33 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 .into_owned();
             IoObj::from_in_memory_read(perl_str_to_raw_bytes(&content, false))
         }
+    } else if args.len() >= 3 && !target_val.is_defined(&vm.heap) {
+        // 3-arg `open my $fh, "+>"/"+<"/"+>>", undef` -> anonymous unlinked temporary file
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        if base_mode == "+>>" || base_mode == ">>" {
+            opts.append(true);
+        }
+        let pid = std::process::id();
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut opened = None;
+        let tmp_dir = std::env::temp_dir();
+        for _ in 0..32 {
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = tmp_dir.join(format!("perlrs_anon_{}_{}.tmp", pid, seq));
+            if let Ok(f) = opts.open(&p) {
+                let _ = std::fs::remove_file(&p);
+                opened = Some(IoObj::from_file(f, String::new(), base_mode.to_owned()));
+                break;
+            }
+        }
+        match opened {
+            Some(io) => io,
+            None => {
+                set_os_errno(vm, 2);
+                return Ok(Value::UNDEF);
+            }
+        }
     } else {
         let target = target_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
         if base_mode == "-|" {
@@ -5765,7 +5839,10 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             let file_res = match base_mode {
                 "<" => File::open(&target),
                 ">" => OpenOptions::new().write(true).create(true).truncate(true).open(&target),
-                ">>" => OpenOptions::new().write(true).create(true).append(true).open(&target),
+                ">>" => OpenOptions::new().write(true).create(true).append(true).open(&target).map(|mut f| {
+                    let _ = std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0));
+                    f
+                }),
                 "+<" => OpenOptions::new().read(true).write(true).open(&target),
                 "+>" => OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&target),
                 "+>>" => OpenOptions::new().read(true).write(true).create(true).append(true).open(&target),

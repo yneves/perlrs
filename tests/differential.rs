@@ -2447,3 +2447,71 @@ fn diff_round4_lvalue_substr_const_integer_encode_ref() {
         "#,
     );
 }
+
+#[test]
+fn diff_round5_verifier_gaps_and_wave_fixes() {
+    // Deliberately eval-free in main to verify lexical cell-boxing for LvalueSubstr targets!
+    assert_matches_perl(
+        "round5_lvalue_substr_const_encode_lock",
+        r#"
+            use strict;
+            use warnings;
+            use Encode;
+            sub mut_sub { $_[0] = "ZZ"; }
+            package R5M;
+            sub mut_m { $_[1] = "XX"; }
+            package main;
+            my @arr = ("abcdef", "abcdef");
+            mut_sub(substr($arr[0], 1, 2));
+            for (substr($arr[1], 1, 2)) { $_ = "YY"; }
+            my %h = (k => "abcdef");
+            mut_sub(substr($h{k}, 1, 2));
+            my $sv = "abcdef";
+            my $sr = \$sv;
+            mut_sub(substr($$sr, 1, 2));
+            my $ms = "abcdef";
+            R5M->mut_m(substr($ms, 1, 2));
+            my $v = "hi";
+            my $c = "12345";
+            for my $x ($v, substr($c, 1, 2)) { $x .= "!"; }
+            use constant C_DO => do { (10, 20, 30) };
+            use constant C_TERN => (1 ? (4, 5, 6) : (7, 8));
+            use constant C_MAP => map { $_ * 2 } (1, 2, 3);
+            my (@cd, @ct, @cm);
+            for (C_DO) { push @cd, $_; }
+            for (C_TERN) { push @ct, $_; }
+            for (C_MAP) { push @cm, $_; }
+            my $eb = "\xc3\xa9";
+            my $r1 = Encode::_utf8_on($eb) ? 1 : 0;
+            my $l1 = length($eb);
+            my $o1 = ord($eb);
+            my $r2 = Encode::_utf8_on($eb) ? 1 : 0;
+            my $r3 = Encode::_utf8_off($eb) ? 1 : 0;
+            my $l2 = length($eb);
+            my $r4 = Encode::_utf8_off($eb) ? 1 : 0;
+            my @la = (1, 2);
+            my %lh = (a => 1);
+            sub lf { 1 }
+            my $lr1 = ref(lock(@la));
+            my ($ra, $rh, $rc) = (lock(@la), lock(%lh), lock(&lf));
+            my @sc1 = (0 || (10, 20));
+            my @sc2 = ("ok" || (10, 20));
+            print join("|", @arr, $h{k}, $sv, $ms, $v, $c, "@cd", "@ct", "@cm", "$r1$r2$r3$r4:$l1:$o1:$l2", $lr1, ref($ra), ref($rh), ref($rc), "@sc1", "@sc2"), "\n";
+        "#,
+    );
+    // Typed-my declaration-order checks (in separate test so eval does not affect lexical boxing above)
+    assert_matches_perl(
+        "round5_typed_my_decl_order",
+        r#"
+            eval q{ my LaterTwoR5 $x; sub LaterTwoR5::a {} sub LaterTwoR5::b {} };
+            my $e1 = $@ =~ /No such class LaterTwoR5/ ? "ERR" : "OK";
+            eval q{ my LaterBeginR5 $x; BEGIN { $LaterBeginR5::v = 1 } };
+            my $e2 = $@ =~ /No such class LaterBeginR5/ ? "ERR" : "OK";
+            eval q{ my LaterUseR5 $x; use Scalar::Util; };
+            my $e3 = $@ =~ /No such class LaterUseR5/ ? "ERR" : "OK";
+            eval q{ my Scalar::Util $x; use Scalar::Util; };
+            my $e4 = $@ =~ /No such class Scalar::Util/ ? "ERR" : "OK";
+            print "$e1|$e2|$e3|$e4\n";
+        "#,
+    );
+}
