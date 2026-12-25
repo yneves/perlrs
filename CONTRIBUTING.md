@@ -19,7 +19,7 @@ RUSTFLAGS="-D warnings" cargo test -- --test-threads=4
 RUSTFLAGS="-D warnings" ./scripts/build-wasm.sh
 node scripts/verify-wasm.mjs
 
-# Performance gate (42 benchmarks, >= 2x faster & strictly lighter RSS vs perl)
+# Performance gate (50 benchmarks, >= 2x faster & strictly lighter RSS vs perl)
 bash benchmarks/bench.sh --assert-2x
 PERLRS_NO_JIT=1 bash benchmarks/bench.sh --assert-2x
 

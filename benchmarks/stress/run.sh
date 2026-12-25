@@ -396,7 +396,7 @@ if not filt or "12_cli" in filt or "cli" in filt:
         shutil.rmtree(tmp_r, ignore_errors=True)
 
 mode = "NO_JIT" if no_jit else "JIT"
-print(f"=== perlrs ({mode}) vs perl {perl_ver} — Hairy Stress Suite ===")
+print(f"=== perlrs ({mode}) vs perl {perl_ver} — Differential Stress Suite ===")
 print(f"{'CASE':<34} {'STAT':<15} {'RC':<6} {'PERL(s)':>8} {'RS(s)':>8} {'SPD':>7} {'PERL_MB':>8} {'RS_MB':>8} {'MEM':>7}")
 print("-" * 111)
 for e in results:

@@ -36,7 +36,7 @@ jobs:
         run: cargo build --release
 
   wasm:
-    name: WebAssembly (build + 25 one-liners)
+    name: WebAssembly (build + 50 one-liners)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -50,7 +50,7 @@ jobs:
           node-version: 22
       - name: Build perlrs.wasm
         run: ./scripts/build-wasm.sh
-      - name: Verify all 25 one-liners + clock + disasm in Node.js
+      - name: Verify all 50 one-liners + clock + disasm in Node.js
         run: node scripts/verify-wasm.mjs
 
   windows-check:

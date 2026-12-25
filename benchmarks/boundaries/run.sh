@@ -6,7 +6,7 @@ BIN="$ROOT/target/release/perlrs"
 PERL="${PERL:-perl}"
 TIMEOUT_S="8.0"
 MAX_RSS_MB="1024.0"
-JSON_OUT="/tmp/perlrs-boundary-gauntlet.json"
+JSON_OUT="/tmp/perlrs-boundary-report.json"
 NO_JIT=0
 FILTER=""
 
@@ -147,7 +147,7 @@ def run_guarded(exe, script, env=None):
 
 rows = []
 mode = "NO_JIT" if no_jit else "JIT"
-print(f"=== Boundary Gauntlet: perlrs ({mode}) vs classic perl {perl_ver} ===")
+print(f"=== Boundary Stress Suite: perlrs ({mode}) vs classic perl {perl_ver} ===")
 print(f"Guardrails (identical for both): timeout={timeout_s:.1f}s | live_rss_cap={max_rss_mb:.0f} MB\n")
 print(f"{'STAGE':<34} {'PERL_ST':<8} {'PERL_T':>8} {'PERL_MB':>9} | {'RS_ST':<7} {'RS_T':>8} {'RS_MB':>8} | {'SPD':>8} {'MEM':>8} {'VERDICT'}")
 print("-" * 124)
