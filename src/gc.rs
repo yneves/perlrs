@@ -1878,6 +1878,29 @@ impl SmallKeyMap {
         self.slots.iter().filter(|e| !e.0.is_undef()).map(|e| e.1)
     }
 
+    #[cold]
+    #[inline(never)]
+    pub fn pop_any_from(&mut self, cursor: &mut usize) -> Option<Value> {
+        if self.len == 0 {
+            return None;
+        }
+        let n = self.slots.len();
+        if *cursor >= n {
+            *cursor = 0;
+        }
+        for _ in 0..2 {
+            while *cursor < n {
+                let k = self.slots[*cursor].0;
+                if !k.is_undef() {
+                    return self.remove(&k);
+                }
+                *cursor += 1;
+            }
+            *cursor = 0;
+        }
+        None
+    }
+
     pub fn into_values(self) -> Vec<Value> {
         let mut out = Vec::with_capacity(self.len);
         for e in self.slots {
@@ -2192,6 +2215,29 @@ impl MedKeyMap {
     #[inline]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| e.key[0] != 0).map(|e| e.val)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn pop_any_from(&mut self, cursor: &mut usize) -> Option<Value> {
+        if self.len == 0 {
+            return None;
+        }
+        let n = self.slots.len();
+        if *cursor >= n {
+            *cursor = 0;
+        }
+        for _ in 0..2 {
+            while *cursor < n {
+                let k = self.slots[*cursor].key;
+                if k[0] != 0 {
+                    return self.remove(k);
+                }
+                *cursor += 1;
+            }
+            *cursor = 0;
+        }
+        None
     }
 
     pub fn into_values(self) -> Vec<Value> {
@@ -2637,6 +2683,29 @@ impl ArenaStrMap {
     #[inline]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| e.hash32 != 0).map(|e| e.val)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn pop_any_from(&mut self, cursor: &mut usize) -> Option<Value> {
+        if self.len == 0 {
+            return None;
+        }
+        let n = self.slots.len();
+        if *cursor >= n {
+            *cursor = 0;
+        }
+        for _ in 0..2 {
+            while *cursor < n {
+                if self.slots[*cursor].hash32 != 0 {
+                    let k = unsafe { arena_entry_parts(&self.arena, self.slots[*cursor].off).0 }.to_owned();
+                    return self.remove(&k);
+                }
+                *cursor += 1;
+            }
+            *cursor = 0;
+        }
+        None
     }
 
     pub fn into_values(self) -> Vec<Value> {
@@ -3341,6 +3410,37 @@ impl PerlHash {
                 mm.remove(mk)
             }
             PerlHash::Map(m) => m.remove(key),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn has_any_heap_value(&self) -> bool {
+        match self {
+            PerlHash::Small { entries, len } => entries[..(*len as usize)].iter().any(|e| e.1.is_heap()),
+            PerlHash::SmallKeys(sm) => sm.values().any(|v| v.is_heap()),
+            PerlHash::MedKeys(mm) => mm.values().any(|v| v.is_heap()),
+            PerlHash::Map(m) => m.values().any(|v| v.is_heap()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn pop_any_from(&mut self, cursor: &mut usize) -> Option<Value> {
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                if n == 0 {
+                    return None;
+                }
+                let old = entries[n - 1].1;
+                entries[n - 1] = (Value::UNDEF, Value::UNDEF);
+                *len = (n - 1) as u8;
+                Some(old)
+            }
+            PerlHash::SmallKeys(sm) => sm.pop_any_from(cursor),
+            PerlHash::MedKeys(mm) => mm.pop_any_from(cursor),
+            PerlHash::Map(m) => m.pop_any_from(cursor),
         }
     }
 
@@ -4386,6 +4486,9 @@ impl Heap {
                     if matches!(self.get(inner_id), Some(HeapObj::Glob(_))) {
                         return "GLOB";
                     }
+                    if matches!(self.get(inner_id), Some(HeapObj::Regex(_))) {
+                        return "REGEXP";
+                    }
                 }
                 "SCALAR"
             }
@@ -4397,6 +4500,25 @@ impl Heap {
     #[inline]
     pub fn rc_of(&self, id: GcId) -> u32 {
         self.slot(id).map(|s| s.header.rc).unwrap_or(0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn effective_refcnt(&self, id: GcId) -> u32 {
+        let base_rc = self.rc_of(id);
+        let mut wrappers: u32 = 0;
+        let mut wrapper_rc_sum: u32 = 0;
+        for slot_opt in &self.slots {
+            if let Some(slot) = slot_opt {
+                if let HeapObj::Ref(tid) = slot.obj {
+                    if tid == id && slot.header.rc > 0 {
+                        wrappers = wrappers.saturating_add(1);
+                        wrapper_rc_sum = wrapper_rc_sum.saturating_add(slot.header.rc);
+                    }
+                }
+            }
+        }
+        base_rc.saturating_sub(wrappers).saturating_add(wrapper_rc_sum)
     }
 
     /// Account for string capacity growth when mutating a `HeapObj::Str` in place.

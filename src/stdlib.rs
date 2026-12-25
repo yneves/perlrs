@@ -114,9 +114,14 @@ fn load_module_inner(
 ) -> VmResult<()> {
     let inc_is_default = vm
         .get_global_array_opt(SymId::MAIN, SymId::INC)
-        .and_then(|id| match vm.heap.get(id) {
-            Some(HeapObj::Array(a)) => Some(a.len() <= 1),
-            _ => None,
+        .and_then(|id| {
+            if vm.tied_arrays.contains_live(id, &vm.heap) {
+                return Some(false);
+            }
+            match vm.heap.get(id) {
+                Some(HeapObj::Array(a)) => Some(a.len() <= 1),
+                _ => None,
+            }
         })
         .unwrap_or(true);
     if !negated
@@ -137,6 +142,7 @@ fn load_module_inner(
                 register_native(vm, pkg, "import", warnings_noop, false);
                 register_native(vm, pkg, "unimport", warnings_noop, false);
                 register_native(vm, pkg, "enabled", warnings_enabled, false);
+                register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
                 register_native(vm, pkg, "warn", warnings_warn, false);
                 register_native(vm, pkg, "warnif", warnings_warnif, false);
             } else if mod_name == "utf8" {
@@ -205,36 +211,26 @@ fn load_module_slow(
 
     if !already_loaded {
         // Walk `@INC` in exact array order per Perl 5 `require` semantics:
-        // - Leading coderef hooks (`unshift @INC, sub { ... }`) run BEFORE stdlib/dir entries.
-        // - Trailing coderef hooks (`push @INC, sub { ... }`) only run if earlier entries did not resolve.
-        // - Returned filehandles, scalar refs, or generator coderefs are read and executed!
-        let inc_entries: Vec<Value> = if let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) {
-            match vm.heap.get(inc_id) {
-                Some(HeapObj::Array(arr)) => arr.clone(),
-                _ => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
-        for &v in &inc_entries {
-            vm.heap.retain(v);
-        }
+        // - Supports tied `@INC` (FETCHSIZE/FETCH) and tied scalar elements inside `@INC`.
+        // - Supports CODEREF, unblessed ARRAYREF (`[$code, @args]`), and blessed object (`->INC`).
+        // - Non-searchable paths (`/`, `./`, `../`) skip dir searches and still consult `@INC` hooks.
+        // - Sets `$INC{$inc_key} = $hook` unless the hook already populated `$INC{$inc_key}`.
+        let is_non_searchable = inc_key.starts_with('/')
+            || inc_key.starts_with("./")
+            || inc_key.starts_with("../");
+        let inc_entries = read_inc_array(vm)?;
         let mut loaded = false;
-        let mut tried_native = false;
-        for entry in &inc_entries {
-            let is_closure = entry
-                .as_heap()
-                .and_then(|id| vm.heap.get(id))
-                .is_some_and(|o| matches!(o, HeapObj::Closure { .. }));
-            if is_closure {
-                let hook = *entry;
+        let mut tried_native = is_non_searchable;
+        for &entry in &inc_entries {
+            if let Some(hook_call) = resolve_inc_hook(vm, entry) {
                 let fname_v = vm.heap.alloc_str(inc_key.clone());
                 let prev_hook = vm.in_inc_hook;
                 vm.in_inc_hook = true;
                 let saved_list = std::mem::take(&mut vm.list_buf);
                 let saved_lw = vm.list_written;
-                vm.heap.retain(hook);
-                let res = vm.call_value(hook, vec![hook, fname_v], Context::List);
+                vm.heap.retain(hook_call.callee);
+                vm.heap.retain(entry);
+                let res = vm.call_value(hook_call.callee, vec![entry, fname_v], Context::List);
                 let mut ret_items = std::mem::take(&mut vm.list_buf);
                 let lw = vm.list_written;
                 vm.list_buf = saved_list;
@@ -257,8 +253,8 @@ fn load_module_slow(
                 } else {
                     vm.heap.release(rv);
                 }
-                let has_defined = ret_items.iter().any(|v| v.is_defined(&vm.heap));
-                if has_defined {
+                let has_valid_hook_return = inc_hook_return_is_valid(vm, &ret_items);
+                if has_valid_hook_return {
                     let src_res = read_inc_hook_source(vm, &ret_items, &inc_key);
                     for it in ret_items {
                         vm.heap.release(it);
@@ -273,11 +269,13 @@ fn load_module_slow(
                         }
                     };
                     if !vm.has_inc(&inc_key) {
-                        let val = vm.heap.alloc_str(format!("<hook:{}>", inc_key));
-                        vm.set_inc(&inc_key, val);
-                        vm.heap.release(val);
+                        vm.heap.retain(entry);
+                        vm.set_inc(&inc_key, entry);
+                        vm.heap.release(entry);
                     }
+                    let saved_hints = vm.save_and_clear_live_hints();
                     let run_res = vm.run_source_in_file(&src, &inc_key, SymId::MAIN);
+                    vm.restore_and_release_live_hints(saved_hints);
                     for &v in &inc_entries {
                         vm.heap.release(v);
                     }
@@ -305,6 +303,9 @@ fn load_module_slow(
                     loaded = true;
                     break;
                 }
+            }
+            if is_non_searchable || !entry.is_defined(&vm.heap) {
+                continue;
             }
             let dir = entry.to_perl_string(&vm.heap, &vm.interner).into_owned();
             if !dir.is_empty() {
@@ -371,7 +372,7 @@ fn load_module_slow(
                     loaded = true;
                 }
             }
-            if !loaded && register_builtin_pragma_module(vm, mod_name, &inc_key) {
+            if !loaded && !is_non_searchable && register_builtin_pragma_module(vm, mod_name, &inc_key) {
                 loaded = true;
             }
             if !loaded && mod_name == "AnyDBM_File" && !inc_entries.is_empty() {
@@ -386,7 +387,7 @@ fn load_module_slow(
                 loaded = true;
             }
             if !loaded {
-                return Err(format_cant_locate_error(vm, &inc_key));
+                return Err(format_cant_locate_error_mut(vm, &inc_key));
             }
         }
     }
@@ -409,6 +410,10 @@ fn load_module_slow(
                 return Ok(());
             }
             "base" | "parent" => {
+                let mod_sym = vm.interner.intern(mod_name);
+                if vm.find_sub_in_pkg(mod_sym, SymId::IMPORT).is_none() {
+                    register_native(vm, mod_sym, "import", base_or_parent_import, false);
+                }
                 let isa_id = vm.get_global_array(caller_pkg, SymId::ISA);
                 for a in import_args {
                     let s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -529,7 +534,8 @@ fn load_module_slow(
                     let mod_val = vm.heap.alloc_str(mod_name.to_owned());
                     call_args.push(mod_val);
                     call_args.extend(import_args);
-                    let _ = vm.call_named_sub(mod_sym, SymId::IMPORT, call_args, Context::Void);
+                    let rv = vm.call_named_sub(mod_sym, SymId::IMPORT, call_args, Context::Void)?;
+                    vm.heap.release(rv);
                 } else if mod_name == "Exporter" {
                     // Nothing on bare use Exporter
                 } else {
@@ -544,7 +550,8 @@ fn load_module_slow(
         let mod_sym = vm.interner.intern(mod_name);
         if vm.find_sub_in_pkg(mod_sym, SymId::IMPORT).is_some() {
             let mod_val = vm.heap.alloc_str(mod_name.to_owned());
-            let _ = vm.call_named_sub(mod_sym, SymId::IMPORT, vec![mod_val], Context::Void);
+            let rv = vm.call_named_sub(mod_sym, SymId::IMPORT, vec![mod_val], Context::Void)?;
+            vm.heap.release(rv);
         } else {
             export_symbols(vm, mod_sym, caller_pkg, &[]);
         }
@@ -730,7 +737,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
             | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
             | "locale" | "charnames" | "less" | "sigtrap" | "fields"
-            | "attributes" | "encoding" | "Tie::Array" | "Tie::Hash" | "Tie::Scalar"
+            | "attributes" | "encoding"
+            | "Tie::Array" | "Tie::StdArray"
+            | "Tie::Hash" | "Tie::StdHash" | "Tie::ExtraHash"
+            | "Tie::Scalar" | "Tie::StdScalar"
+            | "Tie::Handle" | "Tie::StdHandle"
             | "version" | "PerlIO" | "Errno" | "NEXT" | "vmsish" | "experimental"
             | "Perl::OSType"
     ) {
@@ -740,10 +751,84 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
     vm.set_inc(inc_key, val);
     vm.heap.release(val);
     match mod_name {
-        "Tie::Array" => {
+        "base" | "parent" => {
+            let pkg = vm.interner.intern(mod_name);
+            register_native(vm, pkg, "import", base_or_parent_import, false);
+        }
+        "Tie::Array" | "Tie::StdArray" => {
             let _ = vm.run_source_in_file(
                 r#"
                 package Tie::Array;
+                sub TIEARRAY { my $c = shift; bless [], $c }
+                sub FETCHSIZE { scalar @{$_[0]} }
+                sub STORESIZE { $#{$_[0]} = $_[1] - 1 }
+                sub STORE { $_[0]->[$_[1]] = $_[2] }
+                sub FETCH { $_[0]->[$_[1]] }
+                sub CLEAR { $_[0]->STORESIZE(0) }
+                sub POP {
+                    my $self = shift;
+                    my $newsize = $self->FETCHSIZE - 1;
+                    return undef if $newsize < 0;
+                    my $val = $self->FETCH($newsize);
+                    $self->STORESIZE($newsize);
+                    return $val;
+                }
+                sub PUSH {
+                    my $o = shift;
+                    my $i = $o->FETCHSIZE;
+                    $o->STORE($i++, shift) while @_;
+                    return $i;
+                }
+                sub SHIFT {
+                    my $self = shift;
+                    my $s = $self->FETCHSIZE;
+                    return undef unless $s;
+                    my $val = $self->FETCH(0);
+                    for (my $i = 1; $i < $s; $i++) {
+                        $self->STORE($i - 1, $self->FETCH($i));
+                    }
+                    $self->STORESIZE($s - 1);
+                    return $val;
+                }
+                sub UNSHIFT {
+                    my $o = shift;
+                    my $n = scalar @_;
+                    my $s = $o->FETCHSIZE;
+                    for (my $i = $s - 1; $i >= 0; $i--) {
+                        $o->STORE($i + $n, $o->FETCH($i));
+                    }
+                    for (my $i = 0; $i < $n; $i++) {
+                        $o->STORE($i, $_[$i]);
+                    }
+                    return $s + $n;
+                }
+                sub EXISTS { exists $_[0]->[$_[1]] }
+                sub DELETE { delete $_[0]->[$_[1]] }
+                sub EXTEND {}
+                sub SPLICE {
+                    my $o = shift;
+                    my $sz = $o->FETCHSIZE;
+                    my $off = @_ ? shift : 0;
+                    $off += $sz if $off < 0;
+                    my $len = @_ ? shift : $sz - $off;
+                    $len = $sz - $off + $len if $len < 0;
+                    my @res;
+                    for (my $i = 0; $i < $len && $off + $i < $sz; $i++) {
+                        push @res, $o->FETCH($off + $i);
+                    }
+                    my @tail;
+                    for (my $i = $off + $len; $i < $sz; $i++) {
+                        push @tail, $o->FETCH($i);
+                    }
+                    my $pos = $off;
+                    for my $v (@_, @tail) {
+                        $o->STORE($pos++, $v);
+                    }
+                    $o->STORESIZE($pos);
+                    return wantarray ? @res : $res[-1];
+                }
+                package Tie::StdArray;
+                our @ISA = ('Tie::Array');
                 sub TIEARRAY { my $c = shift; bless [], $c }
                 sub FETCHSIZE { scalar @{$_[0]} }
                 sub STORESIZE { $#{$_[0]} = $_[1] - 1 }
@@ -757,16 +842,14 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 sub EXISTS { exists $_[0]->[$_[1]] }
                 sub DELETE { delete $_[0]->[$_[1]] }
                 sub EXTEND {}
-                sub SPLICE { my $o = shift; my $off = shift // 0; my $len = shift // (@$o - $off); splice @$o, $off, $len, @_ }
-                package Tie::StdArray;
-                our @ISA = ('Tie::Array');
+                sub SPLICE { my $o = shift; my $off = @_ ? shift : 0; my $len = @_ ? shift : (@$o - $off); splice @$o, $off, $len, @_ }
                 1;
                 "#,
                 "<Tie/Array.pm>",
                 SymId::MAIN,
             );
         }
-        "Tie::Hash" => {
+        "Tie::Hash" | "Tie::StdHash" | "Tie::ExtraHash" => {
             let _ = vm.run_source_in_file(
                 r#"
                 package Tie::Hash;
@@ -781,13 +864,24 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 sub SCALAR { scalar %{$_[0]} }
                 package Tie::StdHash;
                 our @ISA = ('Tie::Hash');
+                package Tie::ExtraHash;
+                our @ISA = ('Tie::Hash');
+                sub TIEHASH { my $c = shift; my $s = [{}, @_]; bless $s, $c }
+                sub STORE { $_[0][0]{$_[1]} = $_[2] }
+                sub FETCH { $_[0][0]{$_[1]} }
+                sub FIRSTKEY { my $a = scalar keys %{$_[0][0]}; each %{$_[0][0]} }
+                sub NEXTKEY { each %{$_[0][0]} }
+                sub EXISTS { exists $_[0][0]{$_[1]} }
+                sub DELETE { delete $_[0][0]{$_[1]} }
+                sub CLEAR { %{$_[0][0]} = () }
+                sub SCALAR { scalar %{$_[0][0]} }
                 1;
                 "#,
                 "<Tie/Hash.pm>",
                 SymId::MAIN,
             );
         }
-        "Tie::Scalar" => {
+        "Tie::Scalar" | "Tie::StdScalar" => {
             let _ = vm.run_source_in_file(
                 r#"
                 package Tie::Scalar;
@@ -799,6 +893,81 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 1;
                 "#,
                 "<Tie/Scalar.pm>",
+                SymId::MAIN,
+            );
+        }
+        "Tie::Handle" | "Tie::StdHandle" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package Tie::Handle;
+                sub TIEHANDLE {
+                    my $c = shift;
+                    my $self = $c->new(@_);
+                    return $self;
+                }
+                sub new {
+                    my $pkg = shift;
+                    $pkg->TIEHANDLE(@_);
+                }
+                sub PRINT {
+                    my $self = shift;
+                    if ($self->can('WRITE') != \&WRITE) {
+                        my $buf = join(defined $, ? $, : '', @_);
+                        $buf .= $\ if defined $\;
+                        return $self->WRITE($buf, length($buf), 0);
+                    }
+                    return undef;
+                }
+                sub PRINTF {
+                    my $self = shift;
+                    my $fmt = shift;
+                    return $self->PRINT(sprintf($fmt, @_));
+                }
+                sub READLINE { undef }
+                sub GETC {
+                    my $self = shift;
+                    my $buf;
+                    return $buf if $self->READ($buf, 1);
+                    return undef;
+                }
+                sub READ { undef }
+                sub WRITE { undef }
+                sub EOF { 1 }
+                sub TELL { -1 }
+                sub SEEK { 0 }
+                sub FILENO { undef }
+                sub CLOSE { 1 }
+                sub BINMODE { 1 }
+                sub OPEN { 1 }
+                package Tie::StdHandle;
+                our @ISA = ('Tie::Handle');
+                use Symbol ();
+                sub TIEHANDLE {
+                    my $class = shift;
+                    my $fh = Symbol::gensym();
+                    my $self = bless $fh, $class;
+                    $self->OPEN(@_) if @_;
+                    return $self;
+                }
+                sub OPEN {
+                    my $self = shift;
+                    return open($self, @_);
+                }
+                sub EOF { eof($_[0]) }
+                sub TELL { tell($_[0]) }
+                sub FILENO { fileno($_[0]) }
+                sub SEEK { my $self = shift; seek($self, $_[0], $_[1]) }
+                sub CLOSE { close($_[0]) }
+                sub BINMODE { my $self = shift; @_ ? binmode($self, $_[0]) : binmode($self) }
+                sub WRITE { my $self = shift; my $len = $_[1]; my $off = $_[2] // 0; syswrite($self, $_[0], $len, $off) }
+                sub PRINT { my $self = shift; print $self @_ }
+                sub PRINTF { my $self = shift; printf $self @_ }
+                sub READ { my $self = shift; my $len = $_[1]; my $off = $_[2] // 0; read($self, $_[0], $len, $off) }
+                sub READLINE { my $self = shift; wantarray ? <$self> : scalar <$self> }
+                sub GETC { getc($_[0]) }
+                1;
+                "#,
+                "<Tie/Handle.pm>",
                 SymId::MAIN,
             );
         }
@@ -1025,11 +1194,13 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                             return Err(e);
                         }
                     };
-                    let keep = rv.is_truthy(&vm.heap);
+                    let keep = !rv.is_defined(&vm.heap) || rv.is_truthy(&vm.heap);
                     vm.heap.release(rv);
                     if keep {
                         let cur = vm.get_global_scalar(SymId::MAIN, topic_sym);
-                        out.push_str(&cur.to_perl_string(&vm.heap, &vm.interner));
+                        if cur.is_defined(&vm.heap) {
+                            out.push_str(&cur.to_perl_string(&vm.heap, &vm.interner));
+                        }
                     } else {
                         break;
                     }
@@ -1128,7 +1299,36 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "gensym", sym_gensym, true);
             register_native(vm, pkg, "ungensym", warnings_noop, true);
             register_native(vm, pkg, "qualify", sym_qualify, true);
-            register_native(vm, pkg, "qualify_to_ref", sym_gensym, true);
+            register_native(vm, pkg, "qualify_to_ref", sym_qualify_to_ref, true);
+            register_native(vm, pkg, "geniosym", sym_geniosym, false);
+            register_native(vm, pkg, "delete_package", sym_delete_package, false);
+            let _ = vm.run_source_in_file(
+                r#"
+                package Symbol;
+                our @EXPORT_OK = qw(delete_package geniosym);
+                1;
+                "#,
+                "<Symbol.pm>",
+                SymId::MAIN,
+            );
+            register_native(vm, pkg, "import", exporter_import, false);
+            true
+        }
+        "UNIVERSAL" => {
+            register_native(vm, pkg, "import", universal_import, false);
+            register_native(vm, pkg, "VERSION", universal_version, false);
+            true
+        }
+        "B" => {
+            register_b_module(vm, pkg);
+            true
+        }
+        "Filter::Util::Call" => {
+            register_native(vm, pkg, "filter_add", filter_util_add, true);
+            register_native(vm, pkg, "filter_del", filter_util_del, true);
+            register_native(vm, pkg, "filter_read", filter_util_read, true);
+            register_native(vm, pkg, "filter_read_exact", filter_util_read_exact, true);
+            register_native(vm, pkg, "import", exporter_import, false);
             true
         }
         "re" => {
@@ -1774,84 +1974,88 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 "windows" => "MSWin32",
                 other => other,
             };
-            let pairs = [
-                ("osname", osname),
-                ("archname", std::env::consts::ARCH),
-                ("myuname", osname),
-                ("osvers", "20.0.0"),
-                ("path_sep", ":"),
-                ("exe_ext", ""),
-                ("_exe", ""),
-                ("ccflags", ""),
-                ("useperlio", "define"),
-                ("useithreads", ""),
-                ("use64bitint", "define"),
-                ("use64bitall", "define"),
-                ("d_quad", "define"),
-                ("d_double_style_ieee", "define"),
-                ("d_double_has_inf", "define"),
-                ("d_double_has_nan", "define"),
-                ("d_symlink", "define"),
-                ("d_readlink", "define"),
-                ("d_fork", "define"),
-                ("d_pipe", "define"),
-                ("d_waitpid", "define"),
-                ("d_getppid", "define"),
-                ("d_getpgrp", "define"),
-                ("d_setpgrp", "define"),
-                ("d_killpg", "define"),
-                ("d_alarm", "define"),
-                ("d_select", "define"),
-                ("d_fcntl", "define"),
-                ("d_flock", "define"),
-                ("d_socket", "define"),
-                ("d_getpbyname", "define"),
-                ("d_setlocale", "define"),
-                ("d_msg", "define"),
-                ("d_sem", "define"),
-                ("d_shm", "define"),
-                ("d_strtod", "define"),
-                ("nv_preserves_uv_bits", "53"),
-                ("d_truncate", "define"),
-                ("d_chown", "define"),
-                ("d_link", "define"),
-                ("d_umask", "define"),
-                ("d_times", "define"),
-                ("d_utime", "define"),
-                ("d_getgr", "define"),
-                ("d_getpw", "define"),
-                ("d_telldir", "define"),
-                ("d_seekdir", "define"),
-                ("d_fchdir", "define"),
-                ("d_crypt", "define"),
-                ("d_getcwd", "define"),
-                ("d_sem", "define"),
-                ("d_semctl_semid_ds", "define"),
-                ("d_msg", "define"),
-                ("d_shm", "define"),
-                ("i_pwd", "define"),
-                ("ivsize", "8"),
-                ("uvsize", "8"),
-                ("longsize", "8"),
-                ("intsize", "4"),
-                ("shortsize", "2"),
-                ("doublesize", "8"),
-                ("lseeksize", "8"),
-                ("nvsize", "8"),
-                ("ptrsize", "8"),
-                ("ivtype", "long"),
-                ("uvtype", "unsigned long"),
-                ("nvtype", "double"),
-                ("byteorder", "12345678"),
-                ("version", "5.34.1"),
-                ("extensions", "Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV Devel/Peek"),
-                ("sig_name", "ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT"),
-                ("sig_num", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6"),
-            ];
-            for (k, v) in pairs {
+            const CFG_KV: &str = "\
+osvers=20.0.0\n\
+path_sep=:\n\
+exe_ext=\n\
+_exe=\n\
+ccflags=\n\
+useperlio=define\n\
+useithreads=\n\
+use64bitint=define\n\
+use64bitall=define\n\
+d_quad=define\n\
+d_double_style_ieee=define\n\
+d_double_has_inf=define\n\
+d_double_has_nan=define\n\
+d_symlink=define\n\
+d_readlink=define\n\
+d_fork=define\n\
+d_pipe=define\n\
+d_waitpid=define\n\
+d_getppid=define\n\
+d_getpgrp=define\n\
+d_setpgrp=define\n\
+d_killpg=define\n\
+d_alarm=define\n\
+d_select=define\n\
+d_fcntl=define\n\
+d_flock=define\n\
+d_socket=define\n\
+d_getpbyname=define\n\
+d_setlocale=define\n\
+d_msg=define\n\
+d_sem=define\n\
+d_shm=define\n\
+d_strtod=define\n\
+nv_preserves_uv_bits=53\n\
+d_truncate=define\n\
+d_chown=define\n\
+d_link=define\n\
+d_umask=define\n\
+d_times=define\n\
+d_utime=define\n\
+d_getgr=define\n\
+d_getpw=define\n\
+d_telldir=define\n\
+d_seekdir=define\n\
+d_fchdir=define\n\
+d_crypt=define\n\
+d_getcwd=define\n\
+d_semctl_semid_ds=define\n\
+i_pwd=define\n\
+ivsize=8\n\
+uvsize=8\n\
+longsize=8\n\
+intsize=4\n\
+shortsize=2\n\
+doublesize=8\n\
+lseeksize=8\n\
+nvsize=8\n\
+ptrsize=8\n\
+sizesize=8\n\
+PERL_VERSION=34\n\
+PERL_SUBVERSION=1\n\
+ivtype=long\n\
+uvtype=unsigned long\n\
+nvtype=double\n\
+byteorder=12345678\n\
+version=5.34.1\n\
+extensions=B Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV Devel/Peek Filter/Util/Call\n\
+sig_name=ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT\n\
+sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
+            for (k, v) in [("osname", osname), ("archname", std::env::consts::ARCH), ("myuname", osname)] {
                 let val = vm.heap.alloc_str_slice(v);
                 if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
                     m.insert(k.to_owned(), val);
+                }
+            }
+            for line in CFG_KV.split('\n') {
+                if let Some((k, v)) = line.split_once('=') {
+                    let val = vm.heap.alloc_str_slice(v);
+                    if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                        m.insert(k.to_owned(), val);
+                    }
                 }
             }
             register_native(vm, pkg, "import", config_import, false);
@@ -3929,18 +4133,99 @@ fn bytes_rindex(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     }
 }
 
+#[cold]
+#[inline(never)]
 fn sym_gensym(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let seq = GENSYM_SEQ.fetch_add(1, Ordering::Relaxed);
     let pkg = vm.interner.intern("Symbol");
     let name = vm.interner.intern(&format!("GEN{}", seq));
+    let io_id = vm.heap.alloc_io(IoObj::from_in_memory_read(Vec::new()));
     let gid = vm.heap.alloc(HeapObj::Glob(GlobObj {
         package: pkg,
         name,
+        io: Some(io_id),
         ..Default::default()
     }));
     let r = vm.heap.alloc_ref(gid);
     vm.heap.release_id(gid);
     Ok(r)
+}
+
+#[cold]
+#[inline(never)]
+fn sym_geniosym(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let io_id = vm.heap.alloc_io(IoObj::from_in_memory_read(Vec::new()));
+    let io_pkg = vm.interner.intern("IO::Handle");
+    vm.heap.set_blessed(io_id, Some(io_pkg));
+    let r = vm.heap.alloc_ref(io_id);
+    vm.heap.release_id(io_id);
+    Ok(r)
+}
+
+#[cold]
+#[inline(never)]
+fn sym_qualify_to_ref(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&first) = args.first() else {
+        return Ok(Value::UNDEF);
+    };
+    if let Some(tid) = first.as_ref_target(&vm.heap) {
+        if matches!(vm.heap.get(tid), Some(HeapObj::Glob(_) | HeapObj::Io(_))) {
+            vm.heap.retain(first);
+            return Ok(first);
+        }
+    }
+    if first
+        .as_heap()
+        .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Glob(_) | HeapObj::Io(_))))
+    {
+        if let Some(id) = first.as_heap() {
+            return Ok(vm.heap.alloc_ref(id));
+        }
+    }
+    let name = first.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let (pkg_name, sym_name) = if let Some(idx) = name.rfind("::") {
+        let p = &name[..idx];
+        let s = &name[idx + 2..];
+        (if p.is_empty() { "main".to_owned() } else { p.to_owned() }, s.to_owned())
+    } else {
+        let pkg = args
+            .get(1)
+            .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+            .unwrap_or_else(|| vm.interner.resolve(vm.caller_package()).to_owned());
+        (pkg, name)
+    };
+    let pkg_sym = vm.interner.intern(&pkg_name);
+    let sym = vm.interner.intern(&sym_name);
+    let gid = vm.get_or_create_glob(pkg_sym, sym);
+    Ok(vm.heap.alloc_ref(gid))
+}
+
+#[cold]
+#[inline(never)]
+fn sym_delete_package(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let pkg_raw = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let pkg_clean = pkg_raw.trim_end_matches("::");
+    if pkg_clean.is_empty() || pkg_clean == "main" {
+        return Ok(Value::UNDEF);
+    }
+    let stash_name = format!("{}::", pkg_clean);
+    let stash_sym = vm.interner.intern(&stash_name);
+    if let Some(hid) = vm.get_global_hash_opt(SymId::MAIN, stash_sym) {
+        let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+            Some(std::mem::replace(m, PerlHash::new()))
+        } else {
+            None
+        };
+        if let Some(m) = old {
+            for v in m.into_values_vec() {
+                vm.heap.release(v);
+            }
+        }
+    }
+    Ok(Value::ONE)
 }
 
 fn sym_qualify(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -5461,4 +5746,1009 @@ fn ucd_all_casefolds(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<
     let rv = vm.heap.alloc_ref(hid);
     vm.heap.release_id(hid);
     Ok(rv)
+}
+
+// =========================================================================
+// @INC Tied / Hook Resolution Helpers
+// =========================================================================
+
+struct IncHookCall {
+    callee: Value,
+}
+
+#[cold]
+#[inline(never)]
+fn call_tied_inc_method(
+    vm: &mut Vm,
+    tie_obj: Value,
+    method: &str,
+    extra: &[Value],
+) -> VmResult<Option<Value>> {
+    let Some(tid) = tie_obj.as_blessable_or_target(&vm.heap) else {
+        return Ok(None);
+    };
+    let Some(pkg) = vm.heap.blessed(tid) else {
+        return Ok(None);
+    };
+    let msym = vm.interner.intern(method);
+    let mro = vm.linear_isa(pkg);
+    let Some(code) = mro.iter().find_map(|&c| vm.find_sub_in_pkg(c, msym)) else {
+        return Ok(None);
+    };
+    let mut call_args = Vec::with_capacity(1 + extra.len());
+    vm.heap.retain(tie_obj);
+    call_args.push(tie_obj);
+    for &a in extra {
+        vm.heap.retain(a);
+        call_args.push(a);
+    }
+    let saved_list = std::mem::take(&mut vm.list_buf);
+    let saved_lw = vm.list_written;
+    let res = vm.call_value(code, call_args, Context::Scalar);
+    for v in vm.list_buf.drain(..) {
+        vm.heap.release(v);
+    }
+    vm.list_buf = saved_list;
+    vm.list_written = saved_lw;
+    Ok(Some(res?))
+}
+
+#[cold]
+#[inline(never)]
+fn read_inc_array(vm: &mut Vm) -> VmResult<Vec<Value>> {
+    let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) else {
+        return Ok(Vec::new());
+    };
+    if let Some(tie_obj) = vm.tied_arrays.get_live(inc_id, &vm.heap) {
+        vm.heap.retain(tie_obj);
+        let sz_res = call_tied_inc_method(vm, tie_obj, "FETCHSIZE", &[]);
+        let sz = match sz_res {
+            Ok(Some(v)) => {
+                let n = v.to_i64(&vm.heap).max(0) as usize;
+                vm.heap.release(v);
+                n
+            }
+            Ok(None) => 0,
+            Err(e) => {
+                vm.heap.release(tie_obj);
+                return Err(e);
+            }
+        };
+        let mut out = Vec::with_capacity(sz);
+        for i in 0..sz {
+            let idx_v = Value::from_i48_unchecked(i as i64);
+            match call_tied_inc_method(vm, tie_obj, "FETCH", &[idx_v]) {
+                Ok(Some(val)) => out.push(val),
+                Ok(None) => out.push(Value::UNDEF),
+                Err(e) => {
+                    for v in out {
+                        vm.heap.release(v);
+                    }
+                    vm.heap.release(tie_obj);
+                    return Err(e);
+                }
+            }
+        }
+        vm.heap.release(tie_obj);
+        return Ok(out);
+    }
+    let raw: Vec<Value> = match vm.heap.get(inc_id) {
+        Some(HeapObj::Array(arr)) => arr.clone(),
+        _ => return Ok(Vec::new()),
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for v in raw {
+        if let Some(cid) = v.as_heap() {
+            if matches!(vm.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
+                match vm.read_cell_maybe_tied(cid) {
+                    Ok(rv) => {
+                        out.push(rv);
+                        continue;
+                    }
+                    Err(e) => {
+                        for ov in out {
+                            vm.heap.release(ov);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        vm.heap.retain(v);
+        out.push(v);
+    }
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_inc_hook(vm: &mut Vm, entry: Value) -> Option<IncHookCall> {
+    let id = entry.as_heap()?;
+    match vm.heap.get(id) {
+        Some(HeapObj::Closure { .. }) => Some(IncHookCall { callee: entry }),
+        Some(HeapObj::Ref(tid)) => {
+            let tid = *tid;
+            if let Some(pkg) = vm.heap.blessed(tid) {
+                let inc_sym = vm.interner.intern("INC");
+                let mro = vm.linear_isa(pkg);
+                let code = mro.iter().find_map(|&c| vm.find_sub_in_pkg(c, inc_sym))?;
+                return Some(IncHookCall { callee: code });
+            }
+            if let Some(HeapObj::Array(arr)) = vm.heap.get(tid) {
+                if let Some(&first) = arr.first() {
+                    if first
+                        .as_heap()
+                        .and_then(|fid| vm.heap.get(fid))
+                        .is_some_and(|o| matches!(o, HeapObj::Closure { .. }))
+                    {
+                        return Some(IncHookCall { callee: first });
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn inc_hook_return_is_valid(vm: &Vm, ret_items: &[Value]) -> bool {
+    let Some(&first) = ret_items.first() else {
+        return false;
+    };
+    if !first.is_defined(&vm.heap) {
+        return false;
+    }
+    // Check if the first return item is a scalar ref, filehandle/glob, or coderef.
+    // A plain false scalar (like `!1` or `""` or `0`) means "decline to load".
+    let Some(id) = first.as_heap() else {
+        return false;
+    };
+    match vm.heap.get(id) {
+        Some(HeapObj::Closure { .. } | HeapObj::Io(_) | HeapObj::Glob(_)) => true,
+        Some(HeapObj::Ref(tid)) => matches!(
+            vm.heap.get(*tid),
+            Some(
+                HeapObj::ScalarCell(_)
+                    | HeapObj::Str(_)
+                    | HeapObj::Io(_)
+                    | HeapObj::Glob(_)
+                    | HeapObj::Closure { .. }
+            )
+        ),
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn format_cant_locate_error_mut(vm: &mut Vm, inc_key: &str) -> String {
+    let entries = read_inc_array(vm).unwrap_or_default();
+    let mut inc_list = String::new();
+    for (idx, &v) in entries.iter().enumerate() {
+        if idx > 0 {
+            inc_list.push(' ');
+        }
+        inc_list.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+    }
+    for v in entries {
+        vm.heap.release(v);
+    }
+    let hint = if let Some(stem) = inc_key.strip_suffix(".pm") {
+        let parts: Vec<&str> = stem.split('/').collect();
+        let valid_mod = !parts.is_empty()
+            && parts.iter().all(|seg| {
+                let mut chs = seg.chars();
+                match chs.next() {
+                    Some(c) if c == '_' || c.is_alphabetic() => {
+                        chs.all(|c2| c2 == '_' || c2.is_alphanumeric())
+                    }
+                    _ => false,
+                }
+            })
+            || (parts.len() > 1
+                && parts[0].chars().next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                && parts[0].chars().all(|c| c == '_' || c.is_alphanumeric())
+                && parts[1..].iter().all(|seg| {
+                    !seg.is_empty() && seg.chars().all(|c| c == '_' || c.is_alphanumeric())
+                }));
+        if valid_mod {
+            format!(" (you may need to install the {} module)", parts.join("::"))
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "Can't locate {} in @INC{} (@INC contains: {}) at {} line {}.\n",
+        inc_key,
+        hint,
+        inc_list,
+        vm.current_file(),
+        vm.current_line()
+    )
+}
+
+// =========================================================================
+// base / parent runtime import
+// =========================================================================
+
+#[cold]
+#[inline(never)]
+fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let caller_pkg = vm.caller_package();
+    let isa_id = vm.get_global_array(caller_pkg, SymId::ISA);
+    for a in args.into_iter().skip(1) {
+        let s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if s == "-norequire" || s.is_empty() {
+            continue;
+        }
+        let _ = load_module(vm, &s, false, None, caller_pkg);
+        let sv = vm.heap.alloc_str(s);
+        if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(isa_id) {
+            arr.push(sv);
+        }
+    }
+    vm.bump_isa_epoch();
+    Ok(Value::ONE)
+}
+
+// =========================================================================
+// UNIVERSAL (import + VERSION)
+// =========================================================================
+
+#[cold]
+#[inline(never)]
+fn universal_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if args.len() > 1 {
+        return Err(format!(
+            "UNIVERSAL does not export anything at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        ));
+    }
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_perl_version_tuple(raw: &str) -> Result<Vec<i64>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("Invalid version format (empty)"));
+    }
+    // Check for v-string or dotted-decimal (v1.2.3 or 1.2.3)
+    let stripped = s.strip_prefix('v').or_else(|| s.strip_prefix('V'));
+    let dot_count = s.chars().filter(|&c| c == '.').count();
+    if stripped.is_some() || dot_count >= 2 {
+        let body = stripped.unwrap_or(s);
+        if body.is_empty() {
+            return Err(format!("Invalid version format (non-numeric data)"));
+        }
+        let mut parts = Vec::new();
+        for seg in body.split('.') {
+            let clean: String = seg.chars().filter(|&c| c != '_').collect();
+            if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!("Invalid version format (non-numeric data)"));
+            }
+            let n = clean
+                .parse::<i64>()
+                .map_err(|_| "Invalid version format (overflow)".to_owned())?;
+            parts.push(n);
+        }
+        return Ok(parts);
+    }
+    // Numeric decimal version (e.g. 2.718, 1.005, 5.034001, 2, .5)
+    let clean: String = s.chars().filter(|&c| c != '_').collect();
+    if clean.is_empty() {
+        return Err("Invalid version format (non-numeric data)".to_owned());
+    }
+    let mut iter = clean.split('.');
+    let int_part = iter.next().unwrap_or("");
+    let frac_part = iter.next();
+    if iter.next().is_some() {
+        return Err("Invalid version format (non-numeric data)".to_owned());
+    }
+    if (int_part.is_empty() && frac_part.map_or(true, |f| f.is_empty()))
+        || !int_part.chars().all(|c| c.is_ascii_digit())
+        || frac_part.is_some_and(|f| !f.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err("Invalid version format (non-numeric data)".to_owned());
+    }
+    let major = if int_part.is_empty() {
+        0
+    } else {
+        int_part
+            .parse::<i64>()
+            .map_err(|_| "Invalid version format (overflow)".to_owned())?
+    };
+    let mut parts = vec![major];
+    if let Some(frac) = frac_part {
+        if !frac.is_empty() {
+            // Perl 5 groups decimal version fractional digits in 3-digit chunks, right-padded with 0
+            let bytes = frac.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let mut val = 0i64;
+                for j in 0..3 {
+                    val *= 10;
+                    if i + j < bytes.len() {
+                        val += (bytes[i + j] - b'0') as i64;
+                    }
+                }
+                parts.push(val);
+                i += 3;
+            }
+        }
+    }
+    Ok(parts)
+}
+
+#[cold]
+#[inline(never)]
+fn compare_version_tuples(a: &[i64], b: &[i64]) -> std::cmp::Ordering {
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let va = a.get(i).copied().unwrap_or(0);
+        let vb = b.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn universal_version(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&inv) = args.first() else {
+        return Ok(Value::UNDEF);
+    };
+    let pkg_name = if let Some(tid) = inv.as_blessable_or_target(&vm.heap) {
+        match vm.heap.blessed(tid) {
+            Some(p) => vm.interner.resolve(p).to_owned(),
+            None => {
+                return Err(format!(
+                    "Can't call method \"VERSION\" on unblessed reference at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+        }
+    } else {
+        let raw = inv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        raw.strip_prefix("main::").unwrap_or(&raw).to_owned()
+    };
+    let pkg_sym = vm.interner.intern(&pkg_name);
+    let ver_sym = vm.interner.intern("VERSION");
+    let cur_ver = vm.get_global_scalar(pkg_sym, ver_sym);
+
+    if let Some(&req_val) = args.get(1) {
+        if req_val.is_defined(&vm.heap) {
+            let req_str = req_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let req_tup = parse_perl_version_tuple(&req_str).map_err(|e| {
+                format!("{} at {} line {}.\n", e, vm.current_file(), vm.current_line())
+            })?;
+            if !cur_ver.is_defined(&vm.heap) {
+                return Err(format!(
+                    "{} does not define ${}::VERSION--version check failed at {} line {}.\n",
+                    pkg_name,
+                    pkg_name,
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+            let cur_str = cur_ver.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let cur_tup = parse_perl_version_tuple(&cur_str).map_err(|e| {
+                format!("{} at {} line {}.\n", e, vm.current_file(), vm.current_line())
+            })?;
+            if compare_version_tuples(&cur_tup, &req_tup) == std::cmp::Ordering::Less {
+                return Err(format!(
+                    "{} version {} required--this is only version {} at {} line {}.\n",
+                    pkg_name,
+                    req_str,
+                    cur_str,
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+        }
+    }
+    vm.heap.retain(cur_ver);
+    Ok(cur_ver)
+}
+
+// =========================================================================
+// B Introspection Module (B::svref_2object, B::GV, B::CV, B::HV, B::SV, ...)
+// =========================================================================
+
+const B_GVF_IMPORTED_SV: i64 = 0x10;
+const B_GVF_IMPORTED_AV: i64 = 0x20;
+const B_GVF_IMPORTED_HV: i64 = 0x40;
+const B_GVF_IMPORTED_CV: i64 = 0x80;
+const B_GVF_IMPORTED: i64 = 0xf0;
+
+const B_CVF_METHOD: i64 = 0x0004;
+const B_CVF_ANON: i64 = 0x0008;
+const B_CVF_CLONE: i64 = 0x0010;
+const B_CVF_CLONED: i64 = 0x0020;
+const B_CVF_CONST: i64 = 0x0040;
+const B_CVF_LVALUE: i64 = 0x0080;
+const B_CVF_ISXSUB: i64 = 0x0400;
+
+#[cold]
+#[inline(never)]
+fn register_b_module(vm: &mut Vm, pkg: SymId) {
+    register_native(vm, pkg, "svref_2object", b_svref_2object, false);
+    register_native(vm, pkg, "class", b_class, false);
+    register_native(vm, pkg, "sv_undef", b_sv_undef, false);
+    register_native(vm, pkg, "sv_yes", b_sv_undef, false);
+    register_native(vm, pkg, "sv_no", b_sv_undef, false);
+    register_native(vm, pkg, "walkoptree", b_walkoptree, false);
+    register_native(vm, pkg, "import", exporter_import, false);
+
+    let consts = [
+        ("GVf_IMPORTED_SV", B_GVF_IMPORTED_SV),
+        ("GVf_IMPORTED_AV", B_GVF_IMPORTED_AV),
+        ("GVf_IMPORTED_HV", B_GVF_IMPORTED_HV),
+        ("GVf_IMPORTED_CV", B_GVF_IMPORTED_CV),
+        ("GVf_IMPORTED", B_GVF_IMPORTED),
+        ("CVf_METHOD", B_CVF_METHOD),
+        ("CVf_ANON", B_CVF_ANON),
+        ("CVf_CLONE", B_CVF_CLONE),
+        ("CVf_CLONED", B_CVF_CLONED),
+        ("CVf_CONST", B_CVF_CONST),
+        ("CVf_LVALUE", B_CVF_LVALUE),
+        ("CVf_ISXSUB", B_CVF_ISXSUB),
+    ];
+    for (cname, cval) in consts {
+        register_const(vm, pkg, cname, Value::from_i48_unchecked(cval), false);
+    }
+
+    let b_sv_pkg = vm.interner.intern("B::SV");
+    register_native(vm, b_sv_pkg, "REFCNT", b_sv_refcnt, false);
+    register_native(vm, b_sv_pkg, "FLAGS", b_sv_flags, false);
+
+    let b_gv_pkg = vm.interner.intern("B::GV");
+    register_native(vm, b_gv_pkg, "GvFLAGS", b_gv_flags, false);
+    register_native(vm, b_gv_pkg, "NAME", b_gv_name, false);
+    register_native(vm, b_gv_pkg, "SAFENAME", b_gv_name, false);
+    register_native(vm, b_gv_pkg, "STASH", b_gv_stash, false);
+    register_native(vm, b_gv_pkg, "CV", b_gv_cv, false);
+    register_native(vm, b_gv_pkg, "EGV", b_gv_egv, false);
+    register_native(vm, b_gv_pkg, "isGV_with_GP", b_gv_is_gp, false);
+
+    let b_cv_pkg = vm.interner.intern("B::CV");
+    register_native(vm, b_cv_pkg, "GV", b_cv_gv, false);
+    register_native(vm, b_cv_pkg, "CvFLAGS", b_cv_flags, false);
+    register_native(vm, b_cv_pkg, "STASH", b_cv_stash, false);
+    register_native(vm, b_cv_pkg, "FILE", b_cv_file, false);
+    register_native(vm, b_cv_pkg, "ROOT", b_cv_root, false);
+
+    let b_hv_pkg = vm.interner.intern("B::HV");
+    register_native(vm, b_hv_pkg, "NAME", b_hv_name, false);
+
+    let _ = vm.run_source_in_file(
+        r#"
+        package B;
+        our @EXPORT_OK = qw(
+            svref_2object class sv_undef sv_yes sv_no walkoptree
+            GVf_IMPORTED_SV GVf_IMPORTED_AV GVf_IMPORTED_HV GVf_IMPORTED_CV GVf_IMPORTED
+            CVf_METHOD CVf_ANON CVf_CLONE CVf_CLONED CVf_CONST CVf_LVALUE CVf_ISXSUB
+        );
+        package B::OBJECT;
+        package B::SV;      our @ISA = ('B::OBJECT');
+        package B::NULL;    our @ISA = ('B::SV');
+        package B::SPECIAL; our @ISA = ('B::SV');
+        package B::IV;      our @ISA = ('B::SV');
+        package B::NV;      our @ISA = ('B::SV');
+        package B::PV;      our @ISA = ('B::SV');
+        package B::RV;      our @ISA = ('B::SV');
+        package B::PVIV;    our @ISA = ('B::IV', 'B::PV');
+        package B::PVNV;    our @ISA = ('B::NV', 'B::PVIV');
+        package B::PVMG;    our @ISA = ('B::PVNV');
+        package B::GV;      our @ISA = ('B::PVMG');
+        package B::CV;      our @ISA = ('B::PVMG');
+        package B::HV;      our @ISA = ('B::PVMG');
+        package B::AV;      our @ISA = ('B::PVMG');
+        package B::IO;      our @ISA = ('B::PVMG');
+        package B::REGEXP;  our @ISA = ('B::PVMG');
+        package B::OP;      our @ISA = ('B::OBJECT');
+        sub name { 'null' }
+        sub first { bless {}, 'B::NULL' }
+        sub next { bless {}, 'B::NULL' }
+        sub sibling { bless {}, 'B::NULL' }
+        1;
+        "#,
+        "<B.pm>",
+        SymId::MAIN,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn b_make_blessed_hash(vm: &mut Vm, class_name: &str, fields: &[(&str, Value)]) -> Value {
+    let mut h = PerlHash::new();
+    for &(k, v) in fields {
+        h.insert(k.to_owned(), v);
+    }
+    let hid = vm.heap.alloc(HeapObj::Hash(h));
+    let cls = vm.interner.intern(class_name);
+    vm.heap.set_blessed(hid, Some(cls));
+    let rv = vm.heap.alloc_ref(hid);
+    vm.heap.release_id(hid);
+    rv
+}
+
+#[cold]
+#[inline(never)]
+fn b_self_field(vm: &Vm, self_val: Value, key: &str) -> Option<Value> {
+    let hid = self_val.as_ref_target(&vm.heap)?;
+    match vm.heap.get(hid) {
+        Some(HeapObj::Hash(m)) => m.get(key).copied(),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn b_make_special(vm: &mut Vm) -> Value {
+    b_make_blessed_hash(vm, "B::SPECIAL", &[])
+}
+
+#[cold]
+#[inline(never)]
+fn b_make_hv(vm: &mut Vm, stash_name: &str) -> Value {
+    let nv = vm.heap.alloc_str(stash_name.to_owned());
+    b_make_blessed_hash(vm, "B::HV", &[("_name", nv)])
+}
+
+#[cold]
+#[inline(never)]
+fn b_make_gv(vm: &mut Vm, pkg_name: &str, glob_name: &str, gid_opt: Option<GcId>) -> Value {
+    let pv = vm.heap.alloc_str(pkg_name.to_owned());
+    let nv = vm.heap.alloc_str(glob_name.to_owned());
+    let gv = Value::from_i48_unchecked(gid_opt.map(|g| g.0 as i64).unwrap_or(-1));
+    b_make_blessed_hash(vm, "B::GV", &[("_pkg", pv), ("_name", nv), ("_gid", gv)])
+}
+
+#[cold]
+#[inline(never)]
+fn b_make_cv(vm: &mut Vm, cid: GcId, func_id: u32, closure_pkg: SymId) -> Value {
+    let (pkg_sym, sub_name, file_name, is_const, is_xsub) =
+        if func_id == u32::MAX {
+            (closure_pkg, String::new(), vm.current_file(), false, false)
+        } else if (func_id & 0x8000_0000) != 0 {
+            (closure_pkg, String::new(), String::new(), false, true)
+        } else if let Some(cs) = vm.subs.get(func_id as usize) {
+            let ns = vm.interner.resolve(cs.name).to_owned();
+            let fs = vm.interner.resolve(cs.file).to_owned();
+            (cs.package, ns, fs, cs.is_const_sub, false)
+        } else {
+            (closure_pkg, String::new(), String::new(), false, false)
+        };
+    let pkg_str = vm.interner.resolve(pkg_sym).to_owned();
+    let pv = vm.heap.alloc_str(pkg_str);
+    let nv = vm.heap.alloc_str(sub_name);
+    let fv = vm.heap.alloc_str(file_name);
+    b_make_blessed_hash(
+        vm,
+        "B::CV",
+        &[
+            ("_cid", Value::from_i48_unchecked(cid.0 as i64)),
+            ("_fid", Value::from_i48_unchecked(func_id as i64)),
+            ("_pkg", pv),
+            ("_name", nv),
+            ("_file", fv),
+            ("_const", Value::from_i48_unchecked(if is_const { 1 } else { 0 })),
+            ("_xsub", Value::from_i48_unchecked(if is_xsub { 1 } else { 0 })),
+        ],
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn b_cv_state(vm: &mut Vm, self_val: Value) -> (String, String, bool, bool) {
+    let pkg_str = b_self_field(vm, self_val, "_pkg")
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_else(|| "main".to_owned());
+    let name_str = b_self_field(vm, self_val, "_name")
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let cid_i64 = b_self_field(vm, self_val, "_cid")
+        .map(|v| v.to_i64(&vm.heap))
+        .unwrap_or(-1);
+    let pkg_sym = vm.interner.intern(&pkg_str);
+    let stash_anon = vm.is_stash_anonymized(pkg_sym);
+    let is_intrinsically_anon = name_str.is_empty()
+        || name_str == "__ANON__"
+        || name_str.starts_with("__ANON__");
+    if is_intrinsically_anon {
+        return (pkg_str, "__ANON__".to_owned(), true, stash_anon);
+    }
+    let name_sym = vm.interner.intern(&name_str);
+    let attached = !stash_anon
+        && vm.find_sub_in_pkg(pkg_sym, name_sym).is_some_and(|live| {
+            live.as_heap().is_some_and(|lid| lid.0 as i64 == cid_i64)
+        });
+    if attached {
+        (pkg_str, name_str, false, false)
+    } else {
+        (pkg_str, "__ANON__".to_owned(), true, stash_anon)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn b_svref_2object(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(b_make_special(vm));
+    };
+    if let Some(id) = v.as_heap() {
+        match vm.heap.get(id) {
+            Some(HeapObj::Closure { func_id, package, .. }) => {
+                let (fid, pkg) = (*func_id, *package);
+                return Ok(b_make_cv(vm, id, fid, pkg));
+            }
+            Some(HeapObj::Glob(g)) => {
+                let pkg_str = vm.interner.resolve(g.package).to_owned();
+                let name_str = vm.interner.resolve(g.name).to_owned();
+                return Ok(b_make_gv(vm, &pkg_str, &name_str, Some(id)));
+            }
+            Some(HeapObj::Ref(tid)) => {
+                let tid = *tid;
+                match vm.heap.get(tid) {
+                    Some(HeapObj::Glob(g)) => {
+                        let pkg_str = vm.interner.resolve(g.package).to_owned();
+                        let name_str = vm.interner.resolve(g.name).to_owned();
+                        return Ok(b_make_gv(vm, &pkg_str, &name_str, Some(tid)));
+                    }
+                    Some(HeapObj::Closure { func_id, package, .. }) => {
+                        let (fid, pkg) = (*func_id, *package);
+                        return Ok(b_make_cv(vm, tid, fid, pkg));
+                    }
+                    Some(HeapObj::Hash(_)) => {
+                        let sname = vm
+                            .stash_hash_pkg(tid)
+                            .map(|p| {
+                                if vm.is_stash_anonymized(p) {
+                                    "__ANON__".to_owned()
+                                } else {
+                                    vm.interner.resolve(p).to_owned()
+                                }
+                            })
+                            .unwrap_or_default();
+                        return Ok(b_make_hv(vm, &sname));
+                    }
+                    Some(HeapObj::Array(_)) => {
+                        return Ok(b_make_blessed_hash(
+                            vm,
+                            "B::AV",
+                            &[("_id", Value::from_i48_unchecked(tid.0 as i64))],
+                        ));
+                    }
+                    Some(HeapObj::Io(_)) => {
+                        return Ok(b_make_blessed_hash(
+                            vm,
+                            "B::IO",
+                            &[("_id", Value::from_i48_unchecked(tid.0 as i64))],
+                        ));
+                    }
+                    Some(HeapObj::Regex(_)) => {
+                        return Ok(b_make_blessed_hash(
+                            vm,
+                            "B::REGEXP",
+                            &[("_id", Value::from_i48_unchecked(tid.0 as i64))],
+                        ));
+                    }
+                    Some(HeapObj::ScalarCell(inner)) => {
+                        let inner = *inner;
+                        if let Some(inner_id) = inner.as_heap() {
+                            match vm.heap.get(inner_id) {
+                                Some(HeapObj::Glob(g)) => {
+                                    let pkg_str = vm.interner.resolve(g.package).to_owned();
+                                    let name_str = vm.interner.resolve(g.name).to_owned();
+                                    return Ok(b_make_gv(vm, &pkg_str, &name_str, Some(inner_id)));
+                                }
+                                Some(HeapObj::Closure { func_id, package, .. }) => {
+                                    let (fid, pkg) = (*func_id, *package);
+                                    return Ok(b_make_cv(vm, inner_id, fid, pkg));
+                                }
+                                Some(HeapObj::Io(_)) => {
+                                    return Ok(b_make_blessed_hash(
+                                        vm,
+                                        "B::IO",
+                                        &[("_id", Value::from_i48_unchecked(inner_id.0 as i64))],
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        let cls = if inner.as_exact_int(&vm.heap).is_some() {
+                            "B::IV"
+                        } else if inner.is_float() {
+                            "B::NV"
+                        } else if inner.as_ref_target(&vm.heap).is_some() {
+                            "B::RV"
+                        } else if inner.is_defined(&vm.heap) {
+                            "B::PV"
+                        } else {
+                            "B::NULL"
+                        };
+                        return Ok(b_make_blessed_hash(
+                            vm,
+                            cls,
+                            &[("_id", Value::from_i48_unchecked(tid.0 as i64))],
+                        ));
+                    }
+                    Some(HeapObj::Str(_)) => {
+                        return Ok(b_make_blessed_hash(
+                            vm,
+                            "B::PV",
+                            &[("_id", Value::from_i48_unchecked(tid.0 as i64))],
+                        ));
+                    }
+                    _ => {
+                        return Ok(b_make_blessed_hash(
+                            vm,
+                            "B::SV",
+                            &[("_id", Value::from_i48_unchecked(tid.0 as i64))],
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(b_make_blessed_hash(vm, "B::SV", &[]))
+}
+
+#[cold]
+#[inline(never)]
+fn b_gv_flags(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(Value::ZERO);
+    };
+    let pkg_str = b_self_field(vm, self_val, "_pkg")
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let name_str = b_self_field(vm, self_val, "_name")
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let pkg_sym = vm.interner.intern(&pkg_str);
+    let name_sym = vm.interner.intern(&name_str);
+    let mut flags = 0i64;
+    if vm.imported_cvs.contains(&(pkg_sym, name_sym)) {
+        flags |= B_GVF_IMPORTED_CV;
+    }
+    Ok(Value::from_i48_unchecked(flags))
+}
+
+#[cold]
+#[inline(never)]
+fn b_gv_name(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(vm.heap.alloc_str_val(""));
+    };
+    let s = b_self_field(vm, self_val, "_name")
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(vm.heap.alloc_str(s))
+}
+
+#[cold]
+#[inline(never)]
+fn b_gv_stash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(b_make_special(vm));
+    };
+    let pkg_str = b_self_field(vm, self_val, "_pkg")
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_else(|| "__ANON__".to_owned());
+    let pkg_sym = vm.interner.intern(&pkg_str);
+    if vm.is_stash_anonymized(pkg_sym) {
+        return Ok(b_make_hv(vm, "__ANON__"));
+    }
+    Ok(b_make_hv(vm, &pkg_str))
+}
+
+#[cold]
+#[inline(never)]
+fn b_gv_cv(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(b_make_special(vm));
+    };
+    let gid_i64 = b_self_field(vm, self_val, "_gid")
+        .map(|v| v.to_i64(&vm.heap))
+        .unwrap_or(-1);
+    if gid_i64 >= 0 {
+        if let Some(HeapObj::Glob(g)) = vm.heap.get(GcId(gid_i64 as u32)) {
+            if let Some(cv) = g.code {
+                if let Some(cid) = cv.as_heap() {
+                    if let Some(HeapObj::Closure { func_id, package, .. }) = vm.heap.get(cid) {
+                        let (fid, pkg) = (*func_id, *package);
+                        return Ok(b_make_cv(vm, cid, fid, pkg));
+                    }
+                }
+            }
+        }
+    }
+    Ok(b_make_special(vm))
+}
+
+#[cold]
+#[inline(never)]
+fn b_gv_egv(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    vm.heap.retain(v);
+    Ok(v)
+}
+
+#[cold]
+#[inline(never)]
+fn b_gv_is_gp(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn b_cv_gv(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(b_make_special(vm));
+    };
+    let (pkg_str, gv_name, is_anon, stash_anon) = b_cv_state(vm, self_val);
+    let stash_name = if stash_anon {
+        "__ANON__".to_owned()
+    } else {
+        pkg_str
+    };
+    let final_name = if is_anon { "__ANON__".to_owned() } else { gv_name };
+    Ok(b_make_gv(vm, &stash_name, &final_name, None))
+}
+
+#[cold]
+#[inline(never)]
+fn b_cv_flags(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(Value::ZERO);
+    };
+    let (_, _, is_anon, _) = b_cv_state(vm, self_val);
+    let mut flags = 0i64;
+    if is_anon {
+        flags |= B_CVF_ANON;
+    }
+    if b_self_field(vm, self_val, "_const").map_or(false, |v| v.to_i64(&vm.heap) != 0) {
+        flags |= B_CVF_CONST;
+    }
+    if b_self_field(vm, self_val, "_xsub").map_or(false, |v| v.to_i64(&vm.heap) != 0) {
+        flags |= B_CVF_ISXSUB;
+    }
+    Ok(Value::from_i48_unchecked(flags))
+}
+
+#[cold]
+#[inline(never)]
+fn b_cv_stash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(b_make_special(vm));
+    };
+    let (pkg_str, _, _, stash_anon) = b_cv_state(vm, self_val);
+    if stash_anon {
+        return Ok(b_make_special(vm));
+    }
+    Ok(b_make_hv(vm, &pkg_str))
+}
+
+#[cold]
+#[inline(never)]
+fn b_cv_file(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(vm.heap.alloc_str_val(""));
+    };
+    let f = b_self_field(vm, self_val, "_file")
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(vm.heap.alloc_str(f))
+}
+
+#[cold]
+#[inline(never)]
+fn b_cv_root(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(b_make_blessed_hash(vm, "B::OP", &[]))
+}
+
+#[cold]
+#[inline(never)]
+fn b_hv_name(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(vm.heap.alloc_str_val(""));
+    };
+    let s = b_self_field(vm, self_val, "_name")
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(vm.heap.alloc_str(s))
+}
+
+#[cold]
+#[inline(never)]
+fn b_sv_refcnt(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&self_val) = args.first() else {
+        return Ok(Value::ONE);
+    };
+    if let Some(id_v) = b_self_field(vm, self_val, "_id")
+        .or_else(|| b_self_field(vm, self_val, "_cid"))
+        .or_else(|| b_self_field(vm, self_val, "_gid"))
+    {
+        let raw = id_v.to_i64(&vm.heap);
+        if raw >= 0 {
+            if let Some(slot) = vm.heap.slot(GcId(raw as u32)) {
+                return Ok(Value::from_i48_unchecked(slot.header.rc as i64));
+            }
+        }
+    }
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn b_sv_flags(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ZERO)
+}
+
+#[cold]
+#[inline(never)]
+fn b_class(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(vm.heap.alloc_str_val(""));
+    };
+    let name = v
+        .as_blessable_or_target(&vm.heap)
+        .and_then(|tid| vm.heap.blessed(tid))
+        .map(|p| vm.interner.resolve(p).to_owned())
+        .unwrap_or_default();
+    let short = name.rsplit("::").next().unwrap_or(&name);
+    Ok(vm.heap.alloc_str(short.to_owned()))
+}
+
+#[cold]
+#[inline(never)]
+fn b_sv_undef(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(b_make_special(vm))
+}
+
+#[cold]
+#[inline(never)]
+fn b_walkoptree(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::UNDEF)
+}
+
+// =========================================================================
+// Filter::Util::Call (source filter interface)
+// =========================================================================
+
+#[cold]
+#[inline(never)]
+fn filter_util_add(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn filter_util_del(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn filter_util_read(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ZERO)
+}
+
+#[cold]
+#[inline(never)]
+fn filter_util_read_exact(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ZERO)
 }

@@ -3389,3 +3389,67 @@ fn wave2_round1_gap36_40_and_parity() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round2_verifier_gaps_and_parity() {
+    assert_matches_perl(
+        "wave2_round2_verifier_gaps_and_parity",
+        r#"
+            use strict 'refs';
+            # GAP-05: strict 'refs' on direct @$n/%$n/*$n/$$u and inside string eval
+            my $n = "foo";
+            my @sr;
+            for my $code (
+                'my @x = @$n',
+                'my %x = %$n',
+                'my $x = *$n',
+                'my $u; my $x = $$u',
+                'eval q($$n); die $@ if $@',
+                'eval q(@$n); die $@ if $@',
+                'eval q(%$n); die $@ if $@',
+                'eval q(*$n); die $@ if $@',
+                'eval q($n->[0]); die $@ if $@',
+                'eval q($n->{a}); die $@ if $@',
+            ) {
+                eval $code;
+                push @sr, ($@ ? "E" : "O");
+            }
+
+            # GAP-06: :lvalue subs returning substr() and vec()
+            my $s = "hello";
+            sub lvs :lvalue { substr($s, 1, 3) }
+            my $s_before = lvs();
+            lvs() = "XYZ";
+            my $v = "";
+            sub lvv :lvalue { vec($v, 0, 8) }
+            lvv() = 65;
+            my $v_after = lvv();
+
+            # GAP-07: localtime with UTC / EST TZ
+            my $utc_s = do { local $ENV{TZ} = "UTC"; scalar localtime(0) };
+
+            # local *_ + multi-dim hash key $; + caller deleted sub & bare &sub hasargs
+            $_ = "outer";
+            my $y_cnt = do { local *_; $_ = "foo"; scalar(3 =~ (1 ? y/fo// : /bar/)) };
+            my %mh;
+            $mh{"a", "b"} = 42;
+            my $mh_ok = exists($mh{"a\034b"}) ? $mh{"a\034b"} : 0;
+
+            my @ci;
+            sub w2r2_leaf { @ci = caller(1) }
+            sub w2r2_call { w2r2_leaf() }
+            w2r2_call();
+            my $ha1 = $ci[4] ? 1 : 0;
+            &w2r2_call;
+            my $ha0 = $ci[4] ? 1 : 0;
+
+            print join("|",
+                "SR=" . join("", @sr),
+                "LV=$s_before:$s:$v:$v_after",
+                "TZ=$utc_s",
+                "YM=$y_cnt:$_:$mh_ok",
+                "HA=$ha1:$ha0",
+            ), "\n";
+        "#,
+    );
+}

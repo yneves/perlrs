@@ -34,10 +34,22 @@ struct Latin1CacheSlot {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Default)]
+struct LastStatCache {
+    valid: bool,
+    was_lstat: bool,
+    errno: i32,
+    fields: [i64; 13],
+    last_path: Option<String>,
+    last_io_id: Option<GcId>,
+}
+
 thread_local! {
     static FORKED_PIPE_PIDS: RefCell<FxHashMap<u32, i32>> = RefCell::new(FxHashMap::default());
     static PENDING_SOCKETS: RefCell<FxHashMap<u32, PendingSocket>> = RefCell::new(FxHashMap::default());
     static SYSREAD_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 16384]);
+    static LAST_STAT: RefCell<LastStatCache> = RefCell::new(LastStatCache::default());
+    static DIR_PATHS: RefCell<FxHashMap<u32, String>> = RefCell::new(FxHashMap::default());
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     static LATIN1_SYSWRITE_CACHE: RefCell<([Option<Latin1CacheSlot>; 4], usize)> =
         const { RefCell::new(([None, None, None, None], 0)) };
@@ -593,10 +605,6 @@ pub fn call_builtin(
                 let mut out = String::new();
                 let mut all_ascii = true;
                 for &a in &args {
-                    if crate::stdlib::is_utf8_flagged(vm, a) {
-                        all_ascii = false;
-                        break;
-                    }
                     let s = a.to_perl_string(&vm.heap, &vm.interner);
                     if !s.is_ascii() {
                         all_ascii = false;
@@ -632,6 +640,45 @@ pub fn call_builtin(
                 }
             }
             builtin_bless_slow(vm, &args)
+        }
+        BuiltinId::Shift => {
+            let arr_id = if let Some(&a) = args.first() {
+                vm.resolve_array_id(a)
+            } else if vm.is_top_level_frame() {
+                Some(vm.get_global_array(SymId::MAIN, SymId::ARGV))
+            } else {
+                Some(vm.current_args_array())
+            };
+            let Some(id) = arr_id else {
+                return Ok(Value::UNDEF);
+            };
+            let shifted = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(id) {
+                if arr.is_empty() {
+                    None
+                } else {
+                    Some(arr.remove(0))
+                }
+            } else {
+                None
+            };
+            let shifted = match shifted {
+                Some(v) => Some(vm.deref_lvalue_consume(v)?),
+                None => None,
+            };
+            Ok(shifted.unwrap_or(Value::UNDEF))
+        }
+        BuiltinId::Keys if ctx != Context::List && vm.tied_hashes.is_empty() && vm.each_iters.is_empty() => {
+            if let Some(&h) = args.first() {
+                if let Some(hid) = h.as_ref_target(&vm.heap).or_else(|| h.as_heap()) {
+                    if vm.stash_hash_pkg(hid).is_none() {
+                        vm.refresh_errno_hash_if_needed(hid);
+                        if let Some(HeapObj::Hash(m)) = vm.heap.get(hid) {
+                            return Ok(Value::from_i48_unchecked(m.len() as i64));
+                        }
+                    }
+                }
+            }
+            call_builtin_rest(vm, id, args, fh_val, ctx)
         }
         _ => call_builtin_rest(vm, id, args, fh_val, ctx),
     }
@@ -818,7 +865,7 @@ fn call_builtin_rest(
     ctx: Context,
 ) -> VmResult<Value> {
     match id {
-        BuiltinId::Print | BuiltinId::Say | BuiltinId::Bless => unreachable!(),
+        BuiltinId::Print | BuiltinId::Say | BuiltinId::Bless | BuiltinId::Shift => unreachable!(),
         BuiltinId::Printf => {
             if args.is_empty() {
                 return Ok(Value::ZERO);
@@ -829,7 +876,7 @@ fn call_builtin_rest(
                         return res;
                     }
                     let fmt = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    let formatted = perl_sprintf(vm, &fmt, &args[1..])?;
+                    let formatted = perl_sprintf_op(vm, "printf", &fmt, &args[1..])?;
                     let sv = vm.heap.alloc_str(formatted);
                     let res = call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, &[sv], Context::Scalar);
                     vm.heap.release(sv);
@@ -840,7 +887,7 @@ fn call_builtin_rest(
                 }
             }
             let fmt = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let formatted = perl_sprintf(vm, &fmt, &args[1..])?;
+            let formatted = perl_sprintf_op(vm, "printf", &fmt, &args[1..])?;
             let any_utf8 = args.iter().any(|&a| crate::stdlib::is_utf8_flagged(vm, a));
             let bytes = format_bytes_for_io(vm, fh_val, &formatted, any_utf8);
             let fwd_fh = fh_val.map(|f| {
@@ -860,7 +907,7 @@ fn call_builtin_rest(
                 return Ok(vm.heap.alloc_str(String::new()));
             }
             let fmt = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let formatted = perl_sprintf(vm, &fmt, &args[1..])?;
+            let formatted = perl_sprintf_op(vm, "sprintf", &fmt, &args[1..])?;
             Ok(vm.heap.alloc_str(formatted))
         }
         BuiltinId::Open => builtin_open(vm, &args),
@@ -1006,17 +1053,50 @@ fn call_builtin_rest(
             if args.len() < 3 {
                 return Ok(Value::UNDEF);
             }
-            let len = args[2].to_i64(&vm.heap).max(0) as usize;
+            let raw_len = args[2].to_i64(&vm.heap);
+            if raw_len < 0 {
+                return Err(format!(
+                    "Negative length at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+            let len = raw_len as usize;
+            let pre_offset: Option<(String, bool, usize)> = if args.len() >= 4 {
+                let off = args[3].to_i64(&vm.heap);
+                let cur_val = read_scalar_arg(vm, args[1]);
+                let cur_is_utf8 = crate::stdlib::is_utf8_flagged(vm, cur_val);
+                let cur = cur_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let cur_char_len = cur.chars().count();
+                let start = if off < 0 {
+                    let s = cur_char_len as i64 + off;
+                    if s < 0 {
+                        return Err(format!(
+                            "Offset outside string at {} line {}.\n",
+                            vm.current_file(),
+                            vm.current_line()
+                        ));
+                    }
+                    s as usize
+                } else {
+                    off as usize
+                };
+                Some((cur, cur_is_utf8, start))
+            } else {
+                None
+            };
             let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
                 set_os_errno(vm, 9);
                 return Ok(Value::UNDEF);
             };
-            let (is_bin, is_utf8) = if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
-                (io.binmode && !io.utf8_layer, io.utf8_layer)
+            let is_utf8 = if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+                io.utf8_layer
             } else {
                 return Ok(Value::UNDEF);
             };
-            let (text, n, valid_utf8) = if is_utf8 {
+            let (text, n, valid_utf8) = if len == 0 {
+                (String::new(), 0, true)
+            } else if is_utf8 {
                 let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                     io.read_n_utf8_chars(len)
                 } else {
@@ -1049,33 +1129,42 @@ fn call_builtin_rest(
                     }
                 };
                 let n = bytes.len();
-                let valid = std::str::from_utf8(&bytes).is_ok();
-                let t = if is_bin || !valid {
-                    raw_bytes_to_perl_str(&bytes)
-                } else {
+                let t = if bytes.is_ascii() {
+                    // SAFETY: all bytes are ASCII (valid UTF-8)
                     unsafe { String::from_utf8_unchecked(bytes) }
+                } else {
+                    raw_bytes_to_perl_str(&bytes)
                 };
-                (t, n, valid)
+                (t, n, true)
             };
             let mark_utf8 = is_utf8 && !text.is_ascii() && valid_utf8;
-            let s = if args.len() >= 4 {
-                let off = args[3].to_i64(&vm.heap);
-                let cur = read_scalar_arg(vm, args[1])
-                    .to_perl_string(&vm.heap, &vm.interner)
-                    .into_owned();
-                let mut cur_bytes = perl_str_to_raw_bytes(&cur, false);
-                let new_bytes = perl_str_to_raw_bytes(&text, is_utf8);
-                let start = if off < 0 {
-                    (cur_bytes.len() as i64 + off).max(0) as usize
+            let s = if let Some((cur, cur_is_utf8, start_char)) = pre_offset {
+                let cur_char_len = cur.chars().count();
+                let mut out = String::with_capacity(cur.len() + text.len());
+                if start_char >= cur_char_len {
+                    out.push_str(&cur);
+                    for _ in cur_char_len..start_char {
+                        out.push('\0');
+                    }
                 } else {
-                    off as usize
-                };
-                if start > cur_bytes.len() {
-                    cur_bytes.resize(start, 0);
+                    let byte_end = cur
+                        .char_indices()
+                        .nth(start_char)
+                        .map(|(bi, _)| bi)
+                        .unwrap_or(cur.len());
+                    out.push_str(&cur[..byte_end]);
                 }
-                cur_bytes.truncate(start);
-                cur_bytes.extend_from_slice(&new_bytes);
-                vm.heap.alloc_str(raw_bytes_to_perl_str(&cur_bytes))
+                out.push_str(&text);
+                let res_utf8 =
+                    cur_is_utf8 || mark_utf8 || out.chars().any(|c| (c as u32) > 0xFF);
+                if res_utf8 {
+                    let sid = vm.heap.alloc(HeapObj::Str(out));
+                    let val = Value::from_heap(sid);
+                    crate::stdlib::mark_utf8_str_val(vm, val);
+                    val
+                } else {
+                    vm.heap.alloc_str(out)
+                }
             } else if mark_utf8 {
                 let sid = vm.heap.alloc(HeapObj::Str(text));
                 let val = Value::from_heap(sid);
@@ -2551,7 +2640,7 @@ fn call_builtin_rest(
                         } else {
                             text.split_whitespace().map(|s| s.to_owned()).collect()
                         }
-                    } else if let Some(id) = pv.as_heap().filter(|id| matches!(vm.heap.get(*id), Some(HeapObj::Regex(_)))) {
+                    } else if let Some(id) = pv.as_blessable_or_target(&vm.heap).filter(|id| matches!(vm.heap.get(*id), Some(HeapObj::Regex(_)))) {
                         let rx = match vm.heap.get(id) {
                             Some(HeapObj::Regex(r)) => r.clone(),
                             _ => unreachable!(),
@@ -2846,32 +2935,6 @@ fn call_builtin_rest(
                 None => None,
             };
             Ok(popped.unwrap_or(Value::UNDEF))
-        }
-        BuiltinId::Shift => {
-            let arr_id = if let Some(&a) = args.first() {
-                vm.resolve_array_id(a)
-            } else if vm.is_top_level_frame() {
-                Some(vm.get_global_array(SymId::MAIN, SymId::ARGV))
-            } else {
-                Some(vm.current_args_array())
-            };
-            let Some(id) = arr_id else {
-                return Ok(Value::UNDEF);
-            };
-            let shifted = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(id) {
-                if arr.is_empty() {
-                    None
-                } else {
-                    Some(arr.remove(0))
-                }
-            } else {
-                None
-            };
-            let shifted = match shifted {
-                Some(v) => Some(vm.deref_lvalue_consume(v)?),
-                None => None,
-            };
-            Ok(shifted.unwrap_or(Value::UNDEF))
         }
         BuiltinId::Unshift => {
             if args.is_empty() {
@@ -3669,60 +3732,7 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Stat | BuiltinId::Lstat => {
-            let Some(p) = args.first() else {
-                return Ok(Value::UNDEF);
-            };
-            let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let meta = if id == BuiltinId::Lstat {
-                fs::symlink_metadata(&path)
-            } else {
-                fs::metadata(&path)
-            };
-            match meta {
-                Ok(m) => {
-                    #[cfg(unix)]
-                    let fields = [
-                        m.dev() as i64,
-                        m.ino() as i64,
-                        m.mode() as i64,
-                        m.nlink() as i64,
-                        m.uid() as i64,
-                        m.gid() as i64,
-                        m.rdev() as i64,
-                        m.size() as i64,
-                        m.atime(),
-                        m.mtime(),
-                        m.ctime(),
-                        m.blksize() as i64,
-                        m.blocks() as i64,
-                    ];
-                    #[cfg(not(unix))]
-                    let fields = [
-                        0i64,
-                        0,
-                        if m.is_dir() { 0o040755 } else { 0o100644 },
-                        1,
-                        0,
-                        0,
-                        0,
-                        m.len() as i64,
-                        0,
-                        0,
-                        0,
-                        4096,
-                        (m.len() as i64 + 511) / 512,
-                    ];
-                    vm.list_buf.clear();
-                    for f in fields {
-                        vm.list_buf.push(Value::from_i64(f, &mut vm.heap));
-                    }
-                    Ok(Value::from_i48_unchecked(13))
-                }
-                Err(_) => {
-                    vm.list_buf.clear();
-                    Ok(Value::UNDEF)
-                }
-            }
+            builtin_stat_or_lstat(vm, id == BuiltinId::Lstat, args.first().copied(), ctx)
         }
         BuiltinId::Unlink => {
             if vm.taint_mode != 0 {
@@ -3788,14 +3798,7 @@ fn call_builtin_rest(
                 }
             }
         }
-        BuiltinId::Chdir => {
-            let path = args
-                .first()
-                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                .or_else(|| std::env::var("HOME").ok())
-                .unwrap_or_else(|| "/".to_owned());
-            Ok(Value::from_bool(std::env::set_current_dir(&path).is_ok()))
-        }
+        BuiltinId::Chdir => builtin_chdir(vm, &args),
         BuiltinId::Chmod => {
             if args.len() < 2 {
                 return Ok(Value::ZERO);
@@ -3821,19 +3824,29 @@ fn call_builtin_rest(
         }
         BuiltinId::Opendir => {
             if args.len() < 2 {
-                return Ok(Value::ZERO);
+                return Ok(Value::FALSE);
             }
             let dir = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
             let mut entries = vec![".".to_owned(), "..".to_owned()];
-            let Ok(rd) = fs::read_dir(&dir) else {
-                return Ok(Value::ZERO);
+            let rd = match fs::read_dir(&dir) {
+                Ok(r) => r,
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(2));
+                    return Ok(Value::FALSE);
+                }
             };
             for ent in rd.flatten() {
                 entries.push(ent.file_name().to_string_lossy().into_owned());
             }
+            let abs_dir = fs::canonicalize(&dir)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(dir);
             let mut io = IoObj::from_in_memory_read(Vec::new());
             io.inner = IoInner::DirRead(entries, 0);
             let io_id = vm.heap.alloc(HeapObj::Io(Box::new(io)));
+            DIR_PATHS.with(|m| {
+                m.borrow_mut().insert(io_id.0, abs_dir);
+            });
             store_fh_arg(vm, args[0], io_id);
             vm.heap.release_id(io_id);
             Ok(Value::ONE)
@@ -3886,7 +3899,26 @@ fn call_builtin_rest(
                 }
             }
         }
-        BuiltinId::Closedir => Ok(Value::ONE),
+        BuiltinId::Closedir => {
+            if let Some(&dh) = args.first() {
+                if let Some(io_id) = resolve_io_id_ext(vm, dh) {
+                    DIR_PATHS.with(|m| {
+                        m.borrow_mut().remove(&io_id.0);
+                    });
+                    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+                        if matches!(io.inner, IoInner::Closed) {
+                            set_os_errno(vm, 9);
+                            return Ok(Value::FALSE);
+                        }
+                        io.inner = IoInner::Closed;
+                        return Ok(Value::ONE);
+                    }
+                }
+                set_os_errno(vm, 9);
+                return Ok(Value::FALSE);
+            }
+            Ok(Value::ONE)
+        }
         BuiltinId::Glob => {
             let pat = args
                 .first()
@@ -3924,47 +3956,7 @@ fn call_builtin_rest(
         BuiltinId::Pos => {
             Ok(Value::from_i48_unchecked(vm.last_match_pos as i64))
         }
-        BuiltinId::Vec => {
-            if args.len() < 3 {
-                return Ok(Value::ZERO);
-            }
-            let off_i = args[1].to_i64(&vm.heap);
-            let bits_i = args[2].to_i64(&vm.heap);
-            let bits = match bits_i {
-                1 | 2 | 4 | 8 | 16 | 32 | 64 => bits_i as usize,
-                _ => return Err(format!("Illegal number of bits in vec: {}", bits_i)),
-            };
-            if off_i < 0 {
-                if args.len() >= 4 {
-                    return Err("Negative offset to vec in lvalue context".to_owned());
-                }
-                return Ok(Value::ZERO);
-            }
-            let off = off_i as usize;
-            if args.len() < 4 {
-                let sv = read_scalar_arg(vm, args[0]);
-                let s = sv.to_perl_string(&vm.heap, &vm.interner);
-                let res = perl_vec_get(&s, off, bits);
-                return Ok(Value::from_i128(res as i128, &mut vm.heap));
-            }
-            let mut s = read_scalar_arg(vm, args[0])
-                .to_perl_string(&vm.heap, &vm.interner)
-                .into_owned();
-            let val = args[3]
-                .as_exact_i128(&vm.heap)
-                .map(|v| v as u64)
-                .unwrap_or_else(|| args[3].to_i64(&vm.heap) as u64);
-            perl_vec_set(&mut s, off, bits, val);
-            let nv = vm.heap.alloc_str(s);
-            store_scalar_arg(vm, args[0], nv);
-            vm.heap.release(nv);
-            let masked = if bits == 64 {
-                val
-            } else {
-                val & ((1u64 << bits) - 1)
-            };
-            Ok(Value::from_i128(masked as i128, &mut vm.heap))
-        }
+        BuiltinId::Vec => builtin_vec(vm, &args),
         BuiltinId::Tie => builtin_tie(vm, &args),
         BuiltinId::Untie => builtin_untie(vm, &args),
         BuiltinId::Tied => builtin_tied(vm, &args),
@@ -4940,11 +4932,74 @@ fn builtin_sysopen(vm: &mut Vm, _args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+fn resolve_syswrite_offset(vm: &Vm, raw_len: usize, req_off: Option<i64>) -> VmResult<usize> {
+    match req_off {
+        None => Ok(0),
+        Some(o) if o < 0 => {
+            let pos = raw_len as i64 + o;
+            if pos < 0 {
+                Err(format!(
+                    "Offset outside string at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ))
+            } else {
+                Ok(pos as usize)
+            }
+        }
+        Some(o) => {
+            let ou = o as usize;
+            if ou > raw_len {
+                Err(format!(
+                    "Offset outside string at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ))
+            } else {
+                Ok(ou)
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::UNDEF);
     }
-    let len = args[2].to_i64(&vm.heap).max(0) as usize;
+    let raw_len = args[2].to_i64(&vm.heap);
+    if raw_len < 0 {
+        return Err(format!(
+            "Negative length at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        ));
+    }
+    let len = raw_len as usize;
+    let pre_offset: Option<(Vec<u8>, usize)> = if args.len() >= 4 {
+        let off = args[3].to_i64(&vm.heap);
+        let cur = read_scalar_arg(vm, args[1])
+            .to_perl_string(&vm.heap, &vm.interner)
+            .into_owned();
+        let cur_bytes = perl_str_to_raw_bytes(&cur, false);
+        let start = if off < 0 {
+            let s = cur_bytes.len() as i64 + off;
+            if s < 0 {
+                return Err(format!(
+                    "Offset outside string at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+            s as usize
+        } else {
+            off as usize
+        };
+        Some((cur_bytes, start))
+    } else {
+        None
+    };
     let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
@@ -4967,17 +5022,7 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             return Ok(Value::UNDEF);
         };
         let bytes = &scratch[..n];
-        let s = if args.len() >= 4 {
-            let off = args[3].to_i64(&vm.heap);
-            let cur = read_scalar_arg(vm, args[1])
-                .to_perl_string(&vm.heap, &vm.interner)
-                .into_owned();
-            let mut cur_bytes = perl_str_to_raw_bytes(&cur, false);
-            let start = if off < 0 {
-                (cur_bytes.len() as i64 + off).max(0) as usize
-            } else {
-                off as usize
-            };
+        let s = if let Some((mut cur_bytes, start)) = pre_offset {
             if start > cur_bytes.len() {
                 cur_bytes.resize(start, 0);
             }
@@ -5009,10 +5054,19 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     };
     let sv = read_scalar_arg(vm, args[1]);
     let req_off = args.get(3).map(|ov| ov.to_i64(&vm.heap));
-    let req_len = args
-        .get(2)
-        .filter(|v| v.is_defined(&vm.heap))
-        .map(|lv| lv.to_i64(&vm.heap).max(0) as usize);
+    let req_len = if let Some(lv) = args.get(2).filter(|v| v.is_defined(&vm.heap)) {
+        let raw_len = lv.to_i64(&vm.heap);
+        if raw_len < 0 {
+            return Err(format!(
+                "Negative length at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
+        Some(raw_len as usize)
+    } else {
+        None
+    };
 
     // Zero-copy, zero-allocation fast path for Unix FD-backed I/O (TcpStream, UnixStream, File, RawFd):
     // check `is_ascii()` FIRST (skipping expensive TLS + char-by-char `is_utf8_flagged` scan!).
@@ -5039,10 +5093,10 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     if direct {
                         if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
                             let raw = s.as_bytes();
-                            let offset = match req_off {
-                                Some(o) if o < 0 => (raw.len() as i64 + o).max(0) as usize,
-                                Some(o) => (o as usize).min(raw.len()),
-                                None => 0,
+                            let offset = if req_off.is_none() || req_off == Some(0) {
+                                0
+                            } else {
+                                resolve_syswrite_offset(vm, raw.len(), req_off)?
                             };
                             let avail = &raw[offset..];
                             let slice = match req_len {
@@ -5064,7 +5118,7 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         let vm_addr = vm as *const Vm as usize;
                         let gen = vm.heap.slot_gen(sid);
                         let mut mark_cached = false;
-                        let res = if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
+                        let res: Option<VmResult<Result<usize, i32>>> = if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
                             let src_bytes = s.as_bytes();
                             LATIN1_SYSWRITE_CACHE.with(|cell| {
                                 let mut guard = cell.borrow_mut();
@@ -5096,17 +5150,20 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                                     slot_idx
                                 };
                                 let raw = slots[idx].as_ref().unwrap().bytes.as_slice();
-                                let offset = match req_off {
-                                    Some(o) if o < 0 => (raw.len() as i64 + o).max(0) as usize,
-                                    Some(o) => (o as usize).min(raw.len()),
-                                    None => 0,
+                                let offset = if req_off.is_none() || req_off == Some(0) {
+                                    0
+                                } else {
+                                    match resolve_syswrite_offset(vm, raw.len(), req_off) {
+                                        Ok(o) => o,
+                                        Err(e) => return Some(Err(e)),
+                                    }
                                 };
                                 let avail = &raw[offset..];
                                 let slice = match req_len {
                                     Some(len) => &avail[..avail.len().min(len)],
                                     None => avail,
                                 };
-                                Some(crate::platform::os_write_fd(fd, slice))
+                                Some(Ok(crate::platform::os_write_fd(fd, slice)))
                             })
                         } else {
                             None
@@ -5115,7 +5172,7 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                             vm.heap.mark_str_latin1_cached(sid);
                         }
                         if let Some(wr) = res {
-                            return match wr {
+                            return match wr? {
                                 Ok(n) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
                                 Err(errno) => {
                                     set_os_errno(vm, errno);
@@ -5132,10 +5189,10 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let is_u = crate::stdlib::is_utf8_flagged(vm, sv);
     let s = sv.to_perl_string(&vm.heap, &vm.interner).into_owned();
     let raw = perl_str_to_raw_bytes(&s, is_u);
-    let offset = match req_off {
-        Some(o) if o < 0 => (raw.len() as i64 + o).max(0) as usize,
-        Some(o) => (o as usize).min(raw.len()),
-        None => 0,
+    let offset = if req_off.is_none() || req_off == Some(0) {
+        0
+    } else {
+        resolve_syswrite_offset(vm, raw.len(), req_off)?
     };
     let avail = &raw[offset..];
     let slice = match req_len {
@@ -6639,6 +6696,567 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+fn is_underscore_handle(vm: &Vm, v: Value) -> bool {
+    if let Some((b, l)) = v.as_small_str() {
+        return l == 1 && b[0] == b'_';
+    }
+    if let Some(id) = v.as_heap() {
+        match vm.heap.get(id) {
+            Some(HeapObj::Glob(g)) => return g.name == SymId::UNDERSCORE,
+            Some(HeapObj::Ref(tid)) => {
+                if let Some(HeapObj::Glob(g)) = vm.heap.get(*tid) {
+                    return g.name == SymId::UNDERSCORE;
+                }
+            }
+            Some(HeapObj::ScalarCell(inner)) => return is_underscore_handle(vm, *inner),
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn is_explicit_fh_arg(vm: &Vm, v: Value) -> bool {
+    let Some(id) = v.as_heap() else {
+        return false;
+    };
+    match vm.heap.get(id) {
+        Some(HeapObj::Io(_) | HeapObj::Glob(_)) => true,
+        Some(HeapObj::Ref(tid) | HeapObj::WeakRef(tid, _)) => {
+            matches!(vm.heap.get(*tid), Some(HeapObj::Io(_) | HeapObj::Glob(_)))
+        }
+        Some(HeapObj::ScalarCell(inner)) => is_explicit_fh_arg(vm, *inner),
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn is_unopened_bareword_fh(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('.') || name.contains('\0') {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    bytes[0].is_ascii_uppercase()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+#[cold]
+#[inline(never)]
+fn stat_metadata_to_fields(m: &fs::Metadata) -> [i64; 13] {
+    #[cfg(unix)]
+    {
+        [
+            m.dev() as i64,
+            m.ino() as i64,
+            m.mode() as i64,
+            m.nlink() as i64,
+            m.uid() as i64,
+            m.gid() as i64,
+            m.rdev() as i64,
+            m.size() as i64,
+            m.atime(),
+            m.mtime(),
+            m.ctime(),
+            m.blksize() as i64,
+            m.blocks() as i64,
+        ]
+    }
+    #[cfg(not(unix))]
+    {
+        [
+            0i64,
+            0,
+            if m.is_dir() { 0o040755 } else { 0o100644 },
+            1,
+            0,
+            0,
+            0,
+            m.len() as i64,
+            0,
+            0,
+            0,
+            4096,
+            (m.len() as i64 + 511) / 512,
+        ]
+    }
+}
+
+enum StatOutcome {
+    Ok {
+        fields: [i64; 13],
+        path: Option<String>,
+        io_id: Option<GcId>,
+    },
+    Croak(String),
+    Err(i32),
+}
+
+#[cold]
+#[inline(never)]
+fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> StatOutcome {
+    if is_underscore_handle(vm, operand) {
+        let cached = LAST_STAT.with(|c| c.borrow().clone());
+        if is_lstat && cached.valid && !cached.was_lstat {
+            return StatOutcome::Croak(format!(
+                "The stat preceding lstat() wasn't an lstat at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
+        if !cached.valid {
+            let eno = if is_tb && cached.errno != 0 {
+                cached.errno
+            } else {
+                9
+            };
+            return StatOutcome::Err(eno);
+        }
+        return StatOutcome::Ok {
+            fields: cached.fields,
+            path: cached.last_path,
+            io_id: cached.last_io_id,
+        };
+    }
+
+    let explicit_fh = is_explicit_fh_arg(vm, operand);
+    if let Some(io_id) = resolve_io_id_ext(vm, operand) {
+        let meta_res: Result<fs::Metadata, i32> = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => match &io.inner {
+                IoInner::Closed => Err(9),
+                IoInner::DirRead(_, _) => {
+                    let dir_path = DIR_PATHS.with(|m| m.borrow().get(&io_id.0).cloned());
+                    match dir_path {
+                        Some(p) => fs::metadata(&p)
+                            .map_err(|e| e.raw_os_error().unwrap_or(9)),
+                        None => Err(9),
+                    }
+                }
+                _ => {
+                    #[cfg(all(unix, not(target_arch = "wasm32")))]
+                    {
+                        if let Some(fd) = io.fileno().filter(|&fd| fd >= 0) {
+                            use std::os::unix::io::FromRawFd;
+                            let f = unsafe { fs::File::from_raw_fd(fd) };
+                            let m = f.metadata().map_err(|e| e.raw_os_error().unwrap_or(9));
+                            std::mem::forget(f);
+                            m
+                        } else {
+                            Err(9)
+                        }
+                    }
+                    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+                    {
+                        Err(9)
+                    }
+                }
+            },
+            _ => Err(9),
+        };
+        return match meta_res {
+            Ok(m) => {
+                let fields = stat_metadata_to_fields(&m);
+                LAST_STAT.with(|c| {
+                    *c.borrow_mut() = LastStatCache {
+                        valid: true,
+                        was_lstat: false,
+                        errno: 0,
+                        fields,
+                        last_path: None,
+                        last_io_id: Some(io_id),
+                    };
+                });
+                StatOutcome::Ok {
+                    fields,
+                    path: None,
+                    io_id: Some(io_id),
+                }
+            }
+            Err(eno) => {
+                LAST_STAT.with(|c| {
+                    *c.borrow_mut() = LastStatCache {
+                        valid: false,
+                        was_lstat: false,
+                        errno: eno,
+                        fields: [0; 13],
+                        last_path: None,
+                        last_io_id: None,
+                    };
+                });
+                StatOutcome::Err(eno)
+            }
+        };
+    }
+
+    if explicit_fh {
+        LAST_STAT.with(|c| {
+            *c.borrow_mut() = LastStatCache {
+                valid: false,
+                was_lstat: false,
+                errno: 9,
+                fields: [0; 13],
+                last_path: None,
+                last_io_id: None,
+            };
+        });
+        return StatOutcome::Err(9);
+    }
+
+    let path = operand.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    if path.contains('\0') {
+        LAST_STAT.with(|c| {
+            *c.borrow_mut() = LastStatCache {
+                valid: false,
+                was_lstat: is_lstat,
+                errno: 2,
+                fields: [0; 13],
+                last_path: Some(path),
+                last_io_id: None,
+            };
+        });
+        return StatOutcome::Err(2);
+    }
+
+    let meta = if is_lstat {
+        fs::symlink_metadata(&path)
+    } else {
+        fs::metadata(&path)
+    };
+    match meta {
+        Ok(m) => {
+            let fields = stat_metadata_to_fields(&m);
+            LAST_STAT.with(|c| {
+                *c.borrow_mut() = LastStatCache {
+                    valid: true,
+                    was_lstat: is_lstat,
+                    errno: 0,
+                    fields,
+                    last_path: Some(path.clone()),
+                    last_io_id: None,
+                };
+            });
+            StatOutcome::Ok {
+                fields,
+                path: Some(path),
+                io_id: None,
+            }
+        }
+        Err(e) => {
+            let eno = if is_unopened_bareword_fh(&path) {
+                9
+            } else {
+                e.raw_os_error().unwrap_or(2)
+            };
+            LAST_STAT.with(|c| {
+                *c.borrow_mut() = LastStatCache {
+                    valid: false,
+                    was_lstat: is_lstat,
+                    errno: eno,
+                    fields: [0; 13],
+                    last_path: Some(path),
+                    last_io_id: None,
+                };
+            });
+            StatOutcome::Err(eno)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn builtin_stat_or_lstat(
+    vm: &mut Vm,
+    is_lstat: bool,
+    arg_opt: Option<Value>,
+    ctx: Context,
+) -> VmResult<Value> {
+    let operand = arg_opt
+        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+    match do_stat_resolve(vm, operand, is_lstat, false) {
+        StatOutcome::Ok { fields, .. } => {
+            vm.list_buf.clear();
+            for f in fields {
+                vm.list_buf.push(Value::from_i64(f, &mut vm.heap));
+            }
+            if ctx == Context::List {
+                Ok(Value::from_i48_unchecked(13))
+            } else {
+                Ok(Value::ONE)
+            }
+        }
+        StatOutcome::Croak(msg) => Err(msg),
+        StatOutcome::Err(eno) => {
+            set_os_errno(vm, eno);
+            vm.list_buf.clear();
+            if ctx == Context::List {
+                Ok(Value::ZERO)
+            } else {
+                Ok(Value::FALSE)
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let Some(&arg) = args.first() else {
+        let path = std::env::var("HOME")
+            .or_else(|_| std::env::var("LOGDIR"))
+            .unwrap_or_else(|_| "/".to_owned());
+        return match std::env::set_current_dir(&path) {
+            Ok(()) => Ok(Value::ONE),
+            Err(e) => {
+                set_os_errno(vm, e.raw_os_error().unwrap_or(2));
+                Ok(Value::FALSE)
+            }
+        };
+    };
+    let explicit_fh = is_explicit_fh_arg(vm, arg);
+    if let Some(io_id) = resolve_io_id_ext(vm, arg) {
+        let (is_closed, is_dir, fd_opt) = match vm.heap.get(io_id) {
+            Some(HeapObj::Io(io)) => (
+                matches!(io.inner, IoInner::Closed),
+                matches!(io.inner, IoInner::DirRead(_, _)),
+                io.fileno(),
+            ),
+            _ => (true, false, None),
+        };
+        if is_closed {
+            set_os_errno(vm, 9);
+            let name = arg.to_perl_string(&vm.heap, &vm.interner);
+            let w = format!(
+                "chdir() on closed filehandle {} at {} line {}.\n",
+                name,
+                vm.current_file(),
+                vm.current_line()
+            );
+            let _ = vm.emit_runtime_warning(w);
+            return Ok(Value::FALSE);
+        }
+        if is_dir {
+            let dir_path = DIR_PATHS.with(|m| m.borrow().get(&io_id.0).cloned());
+            if let Some(p) = dir_path {
+                return match std::env::set_current_dir(&p) {
+                    Ok(()) => Ok(Value::ONE),
+                    Err(e) => {
+                        set_os_errno(vm, e.raw_os_error().unwrap_or(9));
+                        Ok(Value::FALSE)
+                    }
+                };
+            }
+            set_os_errno(vm, 9);
+            return Ok(Value::FALSE);
+        }
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let Some(fd) = fd_opt.filter(|&fd| fd >= 0) {
+            extern "C" {
+                fn fchdir(fd: i32) -> i32;
+            }
+            let rc = unsafe { fchdir(fd) };
+            if rc == 0 {
+                return Ok(Value::ONE);
+            }
+            set_os_errno(vm, crate::platform::os_last_errno());
+            return Ok(Value::FALSE);
+        }
+        let _ = fd_opt;
+        set_os_errno(vm, 9);
+        return Ok(Value::FALSE);
+    }
+    if explicit_fh {
+        set_os_errno(vm, 9);
+        let name = arg.to_perl_string(&vm.heap, &vm.interner);
+        let w = format!(
+            "chdir() on unopened filehandle {} at {} line {}.\n",
+            name,
+            vm.current_file(),
+            vm.current_line()
+        );
+        let _ = vm.emit_runtime_warning(w);
+        return Ok(Value::FALSE);
+    }
+    let path = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    if is_unopened_bareword_fh(&path) && !std::path::Path::new(&path).exists() {
+        set_os_errno(vm, 9);
+        let w = format!(
+            "chdir() on unopened filehandle {} at {} line {}.\n",
+            path,
+            vm.current_file(),
+            vm.current_line()
+        );
+        let _ = vm.emit_runtime_warning(w);
+        return Ok(Value::FALSE);
+    }
+    match std::env::set_current_dir(&path) {
+        Ok(()) => Ok(Value::ONE),
+        Err(e) => {
+            set_os_errno(vm, e.raw_os_error().unwrap_or(2));
+            Ok(Value::FALSE)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    if args.len() < 3 {
+        return Ok(Value::ZERO);
+    }
+    let bits_i = args[2].to_i64(&vm.heap);
+    let bits = match bits_i {
+        1 | 2 | 4 | 8 | 16 | 32 | 64 => bits_i as usize,
+        _ => {
+            return Err(format!(
+                "Illegal number of bits in vec: {} at {} line {}.\n",
+                bits_i,
+                vm.current_file(),
+                vm.current_line()
+            ))
+        }
+    };
+    let is_lval = args.len() >= 4;
+    // Parse offset accurately preserving unsigned UV / huge float values (RT #130915)
+    let off_opt: Result<Option<usize>, String> = if let Some(iv) = args[1].as_exact_i128(&vm.heap) {
+        if iv < 0 {
+            if is_lval {
+                Err(format!(
+                    "Negative offset to vec in lvalue context at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ))
+            } else {
+                Ok(None)
+            }
+        } else {
+            let u = iv as u128;
+            let bytes_needed = if bits < 8 {
+                u.checked_mul(bits as u128).map(|b| b / 8 + 1)
+            } else {
+                let nb = (bits / 8) as u128;
+                u.checked_mul(nb).and_then(|b| b.checked_add(nb))
+            };
+            let max_alloc: u128 = 1u128 << 48;
+            match bytes_needed {
+                Some(bn) if bn <= max_alloc && u <= (usize::MAX as u128) => Ok(Some(u as usize)),
+                _ => {
+                    if is_lval {
+                        Err("Out of memory!\n".to_owned())
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    } else {
+        let fv = args[1].to_f64(&vm.heap);
+        if fv < 0.0 {
+            if is_lval {
+                Err(format!(
+                    "Negative offset to vec in lvalue context at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ))
+            } else {
+                Ok(None)
+            }
+        } else if !fv.is_finite() || fv >= (1u64 << 48) as f64 {
+            if is_lval {
+                Err("Out of memory!\n".to_owned())
+            } else {
+                Ok(None)
+            }
+        } else {
+            let u = fv as u128;
+            let bytes_needed = if bits < 8 {
+                u.checked_mul(bits as u128).map(|b| b / 8 + 1)
+            } else {
+                let nb = (bits / 8) as u128;
+                u.checked_mul(nb).and_then(|b| b.checked_add(nb))
+            };
+            let max_alloc: u128 = 1u128 << 48;
+            match bytes_needed {
+                Some(bn) if bn <= max_alloc => Ok(Some(u as usize)),
+                _ => {
+                    if is_lval {
+                        Err("Out of memory!\n".to_owned())
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    };
+    let off = match off_opt? {
+        Some(o) => o,
+        None => return Ok(Value::ZERO),
+    };
+    if !is_lval {
+        let sv = read_scalar_arg(vm, args[0]);
+        let s = sv.to_perl_string(&vm.heap, &vm.interner);
+        if !s.is_ascii() && s.chars().any(|c| (c as u32) > 0xFF) {
+            return Err(format!(
+                "Use of strings with code points over 0xFF as arguments to vec is forbidden at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
+        let res = perl_vec_get(&s, off, bits);
+        return Ok(Value::from_i128(res as i128, &mut vm.heap));
+    }
+    let readonly = if let Some(target) = args[0].as_ref_target(&vm.heap) {
+        if matches!(vm.heap.get(target), Some(HeapObj::ScalarCell(_))) {
+            vm.is_readonly(target)
+        } else {
+            true
+        }
+    } else if let Some(id) = args[0].as_heap() {
+        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
+            vm.is_readonly(id)
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+    if readonly {
+        return Err(format!(
+            "Modification of a read-only value attempted at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        ));
+    }
+    let mut s = read_scalar_arg(vm, args[0])
+        .to_perl_string(&vm.heap, &vm.interner)
+        .into_owned();
+    if !s.is_ascii() && s.chars().any(|c| (c as u32) > 0xFF) {
+        return Err(format!(
+            "Use of strings with code points over 0xFF as arguments to vec is forbidden at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        ));
+    }
+    let val = args[3]
+        .as_exact_i128(&vm.heap)
+        .map(|v| v as u64)
+        .unwrap_or_else(|| args[3].to_i64(&vm.heap) as u64);
+    perl_vec_set(&mut s, off, bits, val);
+    let nv = vm.heap.alloc_str(s);
+    store_scalar_arg(vm, args[0], nv);
+    vm.heap.release(nv);
+    let masked = if bits == 64 {
+        val
+    } else {
+        val & ((1u64 << bits) - 1)
+    };
+    Ok(Value::from_i128(masked as i128, &mut vm.heap))
+}
+
+#[cold]
+#[inline(never)]
 pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
     if flag == 't' {
         #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -6646,139 +7264,136 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
             extern "C" {
                 fn isatty(fd: i32) -> i32;
             }
-            if let Some(io_id) = resolve_io_id_ext(vm, operand) {
+            let io_id_opt = if is_underscore_handle(vm, operand) {
+                LAST_STAT.with(|c| {
+                    let b = c.borrow();
+                    if b.valid { b.last_io_id } else { None }
+                })
+            } else if operand.is_undef() {
+                vm.get_std_io(SymId::STDIN)
+            } else {
+                resolve_io_id_ext(vm, operand)
+            };
+            if let Some(io_id) = io_id_opt {
+                if !is_underscore_handle(vm, operand) {
+                    let _ = do_stat_resolve(vm, Value::from_heap(io_id), false, false);
+                }
                 if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
-                    if let Some(fd) = io.fileno() {
+                    if let Some(fd) = io.fileno().filter(|&fd| fd >= 0) {
                         let is_tty = unsafe { isatty(fd) != 0 };
-                        return if is_tty { Value::ONE } else { vm.heap.alloc_str(String::new()) };
+                        return if is_tty {
+                            Value::ONE
+                        } else {
+                            vm.heap.alloc_str(String::new())
+                        };
                     }
                 }
             }
-            return vm.heap.alloc_str(String::new());
+            set_os_errno(vm, 9);
+            return Value::UNDEF;
         }
         #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
         {
-            return vm.heap.alloc_str(String::new());
+            set_os_errno(vm, 9);
+            return Value::UNDEF;
         }
     }
-    let handle_meta: Option<fs::Metadata> = if let Some(io_id) = resolve_io_id_ext(vm, operand) {
-        if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
-            #[cfg(all(unix, not(target_arch = "wasm32")))]
-            {
-                if let Some(fd) = io.fileno() {
-                    use std::os::unix::io::FromRawFd;
-                    let f = unsafe { fs::File::from_raw_fd(fd) };
-                    let m = f.metadata().ok();
-                    std::mem::forget(f);
-                    m
-                } else {
-                    None
-                }
-            }
-            #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
-            {
-                let _ = io;
-                None
-            }
-        } else {
-            None
+
+    let is_lstat = flag == 'l';
+    let is_tb = flag == 'T' || flag == 'B';
+    let used_underscore = is_underscore_handle(vm, operand);
+    let (fields, path_opt, io_id_opt) = match do_stat_resolve(vm, operand, is_lstat, is_tb) {
+        StatOutcome::Ok {
+            fields,
+            path,
+            io_id,
+        } => (fields, path, io_id),
+        StatOutcome::Croak(_) => {
+            set_os_errno(vm, 9);
+            return Value::UNDEF;
         }
-    } else {
-        None
+        StatOutcome::Err(eno) => {
+            set_os_errno(vm, eno);
+            return Value::UNDEF;
+        }
     };
-    let path = operand.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let meta = if let Some(m) = handle_meta {
-        Ok(m)
-    } else if flag == 'l' {
-        fs::symlink_metadata(&path)
-    } else {
-        fs::metadata(&path)
-    };
-    let Ok(m) = meta else {
-        return match flag {
-            'e' | 'f' | 'd' | 'r' | 'w' | 'x' | 'l' | 'z' | 's' => vm.heap.alloc_str(String::new()),
-            _ => Value::UNDEF,
-        };
-    };
+
+    let mode = fields[2] as u32;
+    let uid = fields[4] as u32;
+    let size = fields[7];
+    let atime = fields[8];
+    let mtime = fields[9];
+    let ctime = fields[10];
+    let ftype = mode & 0o170000;
+
     match flag {
         'e' => Value::ONE,
-        'f' => if m.is_file() { Value::ONE } else { vm.heap.alloc_str(String::new()) },
-        'd' => if m.is_dir() { Value::ONE } else { vm.heap.alloc_str(String::new()) },
-        'l' => if m.file_type().is_symlink() { Value::ONE } else { vm.heap.alloc_str(String::new()) },
-        'z' => if m.len() == 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
-        's' => Value::from_i64(m.len() as i64, &mut vm.heap),
-        'r' => {
+        'f' => if ftype == 0o100000 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
+        'd' => if ftype == 0o040000 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
+        'l' => if ftype == 0o120000 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
+        'z' => if size == 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) },
+        's' => Value::from_i64(size, &mut vm.heap),
+        'r' | 'R' => {
             #[cfg(unix)]
             {
-                if m.permissions().mode() & 0o444 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+                if mode & 0o444 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
             }
             #[cfg(not(unix))]
             {
                 Value::ONE
             }
         }
-        'w' => {
+        'w' | 'W' => {
             #[cfg(unix)]
             {
-                if m.permissions().mode() & 0o222 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+                if mode & 0o222 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
             }
             #[cfg(not(unix))]
             {
-                if !m.permissions().readonly() { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+                Value::ONE
             }
         }
-        'x' => {
+        'x' | 'X' => {
             #[cfg(unix)]
             {
-                if m.permissions().mode() & 0o111 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
+                if mode & 0o111 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
             }
             #[cfg(not(unix))]
             {
                 vm.heap.alloc_str(String::new())
             }
         }
-        'M' => {
+        'M' | 'A' | 'C' => {
             #[cfg(unix)]
             {
-                let now = crate::platform::unix_time_secs_f64();
-                Value::from_f64((now - m.mtime() as f64) / 86400.0)
+                let basetime_sym = vm.interner.intern("^T");
+                let bt = vm.get_global_scalar(SymId::MAIN, basetime_sym).to_f64(&vm.heap);
+                let now = if bt > 0.0 {
+                    bt
+                } else {
+                    crate::platform::unix_time_secs_f64()
+                };
+                let ts = match flag {
+                    'M' => mtime,
+                    'A' => atime,
+                    _ => ctime,
+                };
+                Value::from_f64((now - ts as f64) / 86400.0)
             }
             #[cfg(not(unix))]
             {
-                Value::ZERO
-            }
-        }
-        'A' => {
-            #[cfg(unix)]
-            {
-                let now = crate::platform::unix_time_secs_f64();
-                Value::from_f64((now - m.atime() as f64) / 86400.0)
-            }
-            #[cfg(not(unix))]
-            {
-                Value::ZERO
-            }
-        }
-        'C' => {
-            #[cfg(unix)]
-            {
-                let now = crate::platform::unix_time_secs_f64();
-                Value::from_f64((now - m.ctime() as f64) / 86400.0)
-            }
-            #[cfg(not(unix))]
-            {
+                let _ = (atime, mtime, ctime);
                 Value::ZERO
             }
         }
         'p' | 'S' | 'b' | 'c' | 'u' | 'g' | 'k' => {
             #[cfg(unix)]
             {
-                let mode = m.mode();
                 let hit = match flag {
-                    'p' => (mode & 0o170000) == 0o010000,
-                    'S' => (mode & 0o170000) == 0o140000,
-                    'b' => (mode & 0o170000) == 0o060000,
-                    'c' => (mode & 0o170000) == 0o020000,
+                    'p' => ftype == 0o010000,
+                    'S' => ftype == 0o140000,
+                    'b' => ftype == 0o060000,
+                    'c' => ftype == 0o020000,
                     'u' => (mode & 0o4000) != 0,
                     'g' => (mode & 0o2000) != 0,
                     'k' => (mode & 0o1000) != 0,
@@ -6799,7 +7414,7 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
                 } else {
                     crate::platform::os_getuid()
                 };
-                if m.uid() == target_uid {
+                if uid == target_uid {
                     Value::ONE
                 } else {
                     vm.heap.alloc_str(String::new())
@@ -6807,23 +7422,82 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
             }
             #[cfg(not(unix))]
             {
+                let _ = uid;
                 Value::ONE
             }
         }
         'T' | 'B' => {
-            let is_bin = if m.is_dir() {
-                true
+            if ftype == 0o040000 {
+                // Directory is -B and not -T
+                return if flag == 'B' { Value::ONE } else { vm.heap.alloc_str(String::new()) };
+            }
+            let sample_res: Result<Vec<u8>, i32> = if let Some(io_id) = io_id_opt {
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                {
+                    extern "C" {
+                        fn pread(fd: i32, buf: *mut u8, count: usize, offset: i64) -> isize;
+                    }
+                    let (fd_opt, pos_opt) = match vm.heap.get_mut(io_id) {
+                        Some(HeapObj::Io(io)) => (io.fileno().filter(|&fd| fd >= 0), io.tell_pos().ok()),
+                        _ => (None, None),
+                    };
+                    if let (Some(fd), Some(pos)) = (fd_opt, pos_opt) {
+                        let mut buf = [0u8; 512];
+                        let n = unsafe { pread(fd, buf.as_mut_ptr(), buf.len(), pos as i64) };
+                        if n >= 0 {
+                            Ok(buf[..n as usize].to_vec())
+                        } else {
+                            // Non-seekable fd (e.g. /dev/null or pipe)
+                            Ok(Vec::new())
+                        }
+                    } else {
+                        Err(9)
+                    }
+                }
+                #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+                {
+                    let _ = io_id;
+                    Err(9)
+                }
+            } else if let Some(ref p) = path_opt {
+                use std::io::Read;
+                match File::open(p) {
+                    Ok(mut f) => {
+                        if used_underscore {
+                            // Opening target via -T _ / -B _ switches stat cache away from lstat
+                            LAST_STAT.with(|c| {
+                                c.borrow_mut().was_lstat = false;
+                            });
+                        }
+                        let mut buf = [0u8; 512];
+                        match f.read(&mut buf) {
+                            Ok(n) => Ok(buf[..n].to_vec()),
+                            Err(e) => Err(e.raw_os_error().unwrap_or(5)),
+                        }
+                    }
+                    Err(e) => Err(e.raw_os_error().unwrap_or(13)),
+                }
             } else {
-                fs::read(&path)
-                    .map(|bytes| {
-                        let sample = &bytes[..bytes.len().min(512)];
-                        sample.contains(&0)
-                            || (sample.len() > 0
-                                && sample.iter().filter(|&&b| b < 7 || (b > 13 && b < 32)).count() * 3
-                                    > sample.len())
-                    })
-                    .unwrap_or(false)
+                Ok(Vec::new())
             };
+            let sample = match sample_res {
+                Ok(b) => b,
+                Err(eno) => {
+                    set_os_errno(vm, eno);
+                    return Value::UNDEF;
+                }
+            };
+            if sample.is_empty() {
+                // Empty file, EOF on handle, or /dev/null is BOTH -T and -B
+                return Value::ONE;
+            }
+            let is_bin = sample.contains(&0)
+                || sample
+                    .iter()
+                    .filter(|&&b| b < 7 || (b > 13 && b < 32) || b == 127)
+                    .count()
+                    * 3
+                    > sample.len();
             let hit = if flag == 'B' { is_bin } else { !is_bin };
             if hit { Value::ONE } else { vm.heap.alloc_str(String::new()) }
         }
@@ -6831,26 +7505,193 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
     }
 }
 
-/// Full classic Perl `sprintf` formatting (`%s`, `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%b`, `%f`, `%e`, `%E`, `%g`, `%G`, `%c`, `%n`, `%vd`, `%%`, POSIX `%N$` and `*N$`).
+#[cold]
+#[inline(never)]
+fn format_perl_g(f: f64, prec: usize, uppercase: bool, alt_form: bool, plus_sign: bool, space_sign: bool) -> String {
+    let p = prec.max(1);
+    let sign = if f.is_sign_negative() {
+        "-"
+    } else if plus_sign {
+        "+"
+    } else if space_sign {
+        " "
+    } else {
+        ""
+    };
+    if f.is_nan() {
+        return format!("{}NaN", if f.is_sign_negative() { "" } else { sign });
+    }
+    if f.is_infinite() {
+        return format!("{}Inf", sign);
+    }
+    let af = f.abs();
+    let exp_str = format!("{:.prec$e}", af, prec = p - 1);
+    let (mant_part, exp_val): (&str, i32) = if let Some(ep) = exp_str.find('e') {
+        (&exp_str[..ep], exp_str[ep + 1..].parse().unwrap_or(0))
+    } else {
+        (exp_str.as_str(), 0)
+    };
+    if exp_val < -4 || exp_val >= (p as i32) {
+        let mut mant = mant_part.to_owned();
+        if !alt_form && mant.contains('.') {
+            while mant.ends_with('0') {
+                mant.pop();
+            }
+            if mant.ends_with('.') {
+                mant.pop();
+            }
+        }
+        let e_ch = if uppercase { 'E' } else { 'e' };
+        format!("{}{}{}{:+03}", sign, mant, e_ch, exp_val)
+    } else {
+        let frac_digits = ((p as i32) - 1 - exp_val).max(0) as usize;
+        let mut s = format!("{:.prec$}", af, prec = frac_digits);
+        if !alt_form && s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.pop();
+            }
+        }
+        format!("{}{}", sign, s)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_checked_fmt_u64(bytes: &[u8], i: &mut usize) -> Result<Option<u64>, ()> {
+    let start = *i;
+    let mut val: u64 = 0;
+    let mut overflow = false;
+    while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+        let d = (bytes[*i] - b'0') as u64;
+        match val.checked_mul(10).and_then(|v| v.checked_add(d)) {
+            Some(nv) => val = nv,
+            None => overflow = true,
+        }
+        *i += 1;
+    }
+    if *i == start {
+        return Ok(None);
+    }
+    if overflow || val > (i32::MAX as u64) {
+        return Err(());
+    }
+    Ok(Some(val))
+}
+
+#[cold]
+#[inline(never)]
+fn format_padded_item(
+    raw: &str,
+    spec: char,
+    width: Option<usize>,
+    left_align: bool,
+    zero_pad: bool,
+    out: &mut String,
+) {
+    if let Some(w) = width {
+        let len = if raw.is_ascii() { raw.len() } else { raw.chars().count() };
+        if len < w {
+            let pad_len = w - len;
+            if left_align {
+                out.push_str(raw);
+                for _ in 0..pad_len {
+                    out.push(' ');
+                }
+            } else if zero_pad && !matches!(spec, 's' | 'c') {
+                let prefix_len = if raw.starts_with("-0x")
+                    || raw.starts_with("+0x")
+                    || raw.starts_with(" 0x")
+                    || raw.starts_with("-0X")
+                    || raw.starts_with("+0X")
+                    || raw.starts_with(" 0X")
+                    || raw.starts_with("-0b")
+                    || raw.starts_with("+0b")
+                    || raw.starts_with(" 0b")
+                    || raw.starts_with("-0B")
+                    || raw.starts_with("+0B")
+                    || raw.starts_with(" 0B")
+                {
+                    3
+                } else if raw.starts_with("0x")
+                    || raw.starts_with("0X")
+                    || raw.starts_with("0b")
+                    || raw.starts_with("0B")
+                {
+                    2
+                } else if raw.starts_with('-') || raw.starts_with('+') || raw.starts_with(' ') {
+                    1
+                } else {
+                    0
+                };
+                if prefix_len > 0 {
+                    out.push_str(&raw[..prefix_len]);
+                    for _ in 0..pad_len {
+                        out.push('0');
+                    }
+                    out.push_str(&raw[prefix_len..]);
+                } else {
+                    for _ in 0..pad_len {
+                        out.push('0');
+                    }
+                    out.push_str(raw);
+                }
+            } else {
+                for _ in 0..pad_len {
+                    out.push(' ');
+                }
+                out.push_str(raw);
+            }
+            return;
+        }
+    }
+    out.push_str(raw);
+}
+
+/// Full classic Perl `sprintf` formatting (`%s`, `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%b`, `%B`, `%f`, `%F`, `%e`, `%E`, `%g`, `%G`, `%a`, `%A`, `%c`, `%n`, `%vd`, `%%`, POSIX `%N$` and `*N$`).
 #[cold]
 #[inline(never)]
 pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
+    perl_sprintf_op(vm, "sprintf", fmt, args)
+}
+
+#[cold]
+#[inline(never)]
+fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmResult<String> {
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut i = 0usize;
     let mut arg_idx = 0usize;
+    let mut max_used: usize = 0;
+    let mut any_invalid = false;
+    let mut used_explicit_pos = false;
+    let warn_on = vm.caller_warnings_mask(0) != 0;
+
+    let overflow_err = |vm: &Vm| -> String {
+        format!(
+            "Integer overflow in format string for {} at {} line {}.\n",
+            op_name,
+            vm.current_file(),
+            vm.current_line()
+        )
+    };
 
     while i < bytes.len() {
         if let Some(rel) = memchr::memchr(b'%', &bytes[i..]) {
             if rel > 0 {
                 out.push_str(&fmt[i..i + rel]);
             }
-            i += rel + 1;
+            i += rel;
         } else {
             out.push_str(&fmt[i..]);
             break;
         }
+        let spec_start = i;
+        i += 1; // skip '%'
         if i >= bytes.len() {
+            out.push('%');
             break;
         }
         if bytes[i] == b'%' {
@@ -6863,16 +7704,16 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
         let mut explicit_arg_idx: Option<usize> = None;
         {
             let mut j = i;
-            let mut n: usize = 0;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                n = n.saturating_mul(10).saturating_add((bytes[j] - b'0') as usize);
-                j += 1;
-            }
+            let num_res = parse_checked_fmt_u64(bytes, &mut j);
             if j > i && j < bytes.len() && bytes[j] == b'$' {
-                if n >= 1 {
-                    explicit_arg_idx = Some(n - 1);
+                match num_res {
+                    Ok(Some(n)) if n >= 1 => {
+                        explicit_arg_idx = Some((n - 1) as usize);
+                        used_explicit_pos = true;
+                        i = j + 1;
+                    }
+                    _ => return Err(overflow_err(vm)),
                 }
-                i = j + 1;
             }
         }
 
@@ -6893,53 +7734,78 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
             i += 1;
         }
 
+        // Check if `*` here is actually `*v` or `*N$v` (vector separator, NOT field width)
+        let is_star_v = |pos: usize| -> bool {
+            if pos >= bytes.len() || bytes[pos] != b'*' {
+                return false;
+            }
+            let mut k = pos + 1;
+            if k < bytes.len() && bytes[k] == b'v' {
+                return true;
+            }
+            let dstart = k;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            k > dstart && k + 1 < bytes.len() && bytes[k] == b'$' && bytes[k + 1] == b'v'
+        };
+
         let mut width: Option<usize> = None;
-        if i < bytes.len() && bytes[i] == b'*' {
+        if i < bytes.len() && bytes[i] == b'*' && !is_star_v(i) {
             i += 1;
             let mut w_pos: Option<usize> = None;
             let mut j = i;
-            let mut n: usize = 0;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                n = n.saturating_mul(10).saturating_add((bytes[j] - b'0') as usize);
-                j += 1;
-            }
+            let num_res = parse_checked_fmt_u64(bytes, &mut j);
             if j > i && j < bytes.len() && bytes[j] == b'$' {
-                if n >= 1 {
-                    w_pos = Some(n - 1);
+                match num_res {
+                    Ok(Some(n)) if n >= 1 => {
+                        w_pos = Some((n - 1) as usize);
+                        used_explicit_pos = true;
+                        i = j + 1;
+                    }
+                    _ => return Err(overflow_err(vm)),
                 }
-                i = j + 1;
             }
-            let w_val = if let Some(pi) = w_pos {
-                args.get(pi).copied()
+            let idx = if let Some(pi) = w_pos {
+                pi
             } else {
-                let v = args.get(arg_idx).copied();
+                let c = arg_idx;
                 arg_idx += 1;
-                v
+                c
             };
-            if let Some(v) = w_val {
-                let w = v.to_i64(&vm.heap);
-                if w.unsigned_abs() > (i32::MAX as u64) / 2 {
-                    return Err("Integer overflow in format string for sprintf\n".to_owned());
+            max_used = max_used.max(idx + 1);
+            if let Some(&v) = args.get(idx) {
+                let w128 = v
+                    .as_exact_i128(&vm.heap)
+                    .unwrap_or_else(|| v.to_i64(&vm.heap) as i128);
+                if w128 > (i32::MAX as i128) || w128 < -(i32::MAX as i128) {
+                    return Err(overflow_err(vm));
                 }
-                if w < 0 {
+                if w128 < 0 {
                     left_align = true;
-                    width = Some((-w) as usize);
+                    width = Some((-w128) as usize);
                 } else {
+                    width = Some(w128 as usize);
+                }
+            } else if warn_on {
+                let msg = format!(
+                    "Missing argument in {} at {} line {}.\n",
+                    op_name,
+                    vm.current_file(),
+                    vm.current_line()
+                );
+                let _ = vm.emit_runtime_warning(msg);
+            }
+        } else if i < bytes.len() && bytes[i].is_ascii_digit() {
+            match parse_checked_fmt_u64(bytes, &mut i) {
+                Ok(Some(w)) => {
+                    if w > (i32::MAX as u64) / 2 {
+                        return Err(overflow_err(vm));
+                    }
                     width = Some(w as usize);
                 }
-            }
-        } else {
-            let start = i;
-            let mut w: usize = 0;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                w = w.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
-                i += 1;
-            }
-            if i > start {
-                if w > (i32::MAX as usize) / 2 {
-                    return Err("Integer overflow in format string for sprintf\n".to_owned());
-                }
-                width = Some(w);
+                Ok(None) => {}
+                Err(()) => return Err(overflow_err(vm)),
             }
         }
 
@@ -6950,50 +7816,86 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
                 i += 1;
                 let mut p_pos: Option<usize> = None;
                 let mut j = i;
-                let mut n: usize = 0;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    n = n.saturating_mul(10).saturating_add((bytes[j] - b'0') as usize);
-                    j += 1;
-                }
+                let num_res = parse_checked_fmt_u64(bytes, &mut j);
                 if j > i && j < bytes.len() && bytes[j] == b'$' {
-                    if n >= 1 {
-                        p_pos = Some(n - 1);
+                    match num_res {
+                        Ok(Some(n)) if n >= 1 => {
+                            p_pos = Some((n - 1) as usize);
+                            used_explicit_pos = true;
+                            i = j + 1;
+                        }
+                        _ => return Err(overflow_err(vm)),
                     }
-                    i = j + 1;
                 }
-                let p_val = if let Some(pi) = p_pos {
-                    args.get(pi).copied()
+                let idx = if let Some(pi) = p_pos {
+                    pi
                 } else {
-                    let v = args.get(arg_idx).copied();
+                    let c = arg_idx;
                     arg_idx += 1;
-                    v
+                    c
                 };
-                if let Some(v) = p_val {
-                    let pv = v.to_i64(&vm.heap);
-                    if pv > (i32::MAX as i64) / 2 {
-                        return Err("Integer overflow in format string for sprintf\n".to_owned());
+                max_used = max_used.max(idx + 1);
+                if let Some(&v) = args.get(idx) {
+                    let p128 = v
+                        .as_exact_i128(&vm.heap)
+                        .unwrap_or_else(|| v.to_i64(&vm.heap) as i128);
+                    if p128 > (i32::MAX as i128) || p128 < -(i32::MAX as i128) {
+                        return Err(overflow_err(vm));
                     }
-                    prec = Some(pv.max(0) as usize);
+                    if p128 >= 0 {
+                        prec = Some(p128 as usize);
+                    }
+                } else if warn_on {
+                    let msg = format!(
+                        "Missing argument in {} at {} line {}.\n",
+                        op_name,
+                        vm.current_file(),
+                        vm.current_line()
+                    );
+                    let _ = vm.emit_runtime_warning(msg);
                 }
             } else {
-                let mut p: usize = 0;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    p = p.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
-                    i += 1;
+                match parse_checked_fmt_u64(bytes, &mut i) {
+                    Ok(Some(p)) => {
+                        if p > (i32::MAX as u64) / 2 {
+                            return Err(overflow_err(vm));
+                        }
+                        prec = Some(p as usize);
+                    }
+                    Ok(None) => {
+                        prec = Some(0);
+                    }
+                    Err(()) => return Err(overflow_err(vm)),
                 }
-                if p > (i32::MAX as usize) / 2 {
-                    return Err("Integer overflow in format string for sprintf\n".to_owned());
-                }
-                prec = Some(p);
             }
         }
 
-        // Vector flag `v` or `*v`
+        // Vector flag `v`, `*v`, or `*N$v`
         let mut vec_sep: Option<String> = None;
-        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'v' {
-            i += 2;
-            let sep_v = args.get(arg_idx).copied().unwrap_or(Value::UNDEF);
-            arg_idx += 1;
+        if is_star_v(i) {
+            i += 1; // skip '*'
+            let mut s_pos: Option<usize> = None;
+            let mut j = i;
+            let num_res = parse_checked_fmt_u64(bytes, &mut j);
+            if j > i && j < bytes.len() && bytes[j] == b'$' {
+                match num_res {
+                    Ok(Some(n)) if n >= 1 => {
+                        s_pos = Some((n - 1) as usize);
+                        i = j + 1;
+                    }
+                    _ => return Err(overflow_err(vm)),
+                }
+            }
+            i += 1; // skip 'v'
+            let idx = if let Some(pi) = s_pos {
+                pi
+            } else {
+                let c = arg_idx;
+                arg_idx += 1;
+                c
+            };
+            max_used = max_used.max(idx + 1);
+            let sep_v = args.get(idx).copied().unwrap_or(Value::UNDEF);
             vec_sep = Some(sep_v.to_perl_string(&vm.heap, &vm.interner).into_owned());
         } else if i < bytes.len() && bytes[i] == b'v' {
             i += 1;
@@ -7005,42 +7907,95 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
             i += 1;
         }
         if i >= bytes.len() {
+            out.push_str(&fmt[spec_start..]);
             break;
         }
         let spec = fmt[i..].chars().next().unwrap();
         i += spec.len_utf8();
 
-        let val = if let Some(pos) = explicit_arg_idx {
-            args.get(pos).copied().unwrap_or(Value::UNDEF)
-        } else {
-            let v = args.get(arg_idx).copied().unwrap_or(Value::UNDEF);
-            arg_idx += 1;
-            v
-        };
-
-        if let Some(sep) = vec_sep {
-            let vs = val.to_perl_string(&vm.heap, &vm.interner);
-            let mut parts = Vec::new();
-            for ch in vs.chars() {
-                let code = ch as u32;
-                let item = match spec {
-                    'x' => format!("{:x}", code),
-                    'X' => format!("{:X}", code),
-                    'o' => format!("{:o}", code),
-                    'b' => format!("{:b}", code),
-                    _ => format!("{}", code),
-                };
-                parts.push(item);
+        let is_valid_spec = matches!(
+            spec,
+            's' | 'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'b' | 'B' | 'c' | 'f' | 'F' | 'e' | 'E'
+                | 'g' | 'G' | 'a' | 'A' | 'p' | 'n' | 'D' | 'U' | 'O'
+        );
+        if !is_valid_spec {
+            any_invalid = true;
+            if warn_on {
+                let msg = format!(
+                    "Invalid conversion in {}: \"{}\" at {} line {}.\n",
+                    op_name,
+                    &fmt[spec_start..i],
+                    vm.current_file(),
+                    vm.current_line()
+                );
+                let _ = vm.emit_runtime_warning(msg);
             }
-            out.push_str(&parts.join(&sep));
+            out.push_str(&fmt[spec_start..i]);
             continue;
         }
 
+        let target_idx = if let Some(pos) = explicit_arg_idx {
+            pos
+        } else {
+            let c = arg_idx;
+            arg_idx += 1;
+            c
+        };
+        max_used = max_used.max(target_idx + 1);
+        let val_opt = args.get(target_idx).copied();
+
         if spec == 'n' {
+            let Some(val) = val_opt else {
+                return Err(format!(
+                    "Missing argument for %n in {} at {} line {}.\n",
+                    op_name,
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            };
             let count = out.chars().count() as i64;
             let cv = Value::from_i64(count, &mut vm.heap);
             vm.write_lvalue_target(val, cv)?;
             vm.heap.release(cv);
+            continue;
+        }
+
+        let val = match val_opt {
+            Some(v) => v,
+            None => {
+                if warn_on {
+                    let msg = format!(
+                        "Missing argument in {} at {} line {}.\n",
+                        op_name,
+                        vm.current_file(),
+                        vm.current_line()
+                    );
+                    let _ = vm.emit_runtime_warning(msg);
+                }
+                Value::UNDEF
+            }
+        };
+
+        if let Some(sep) = vec_sep {
+            let vs = val.to_perl_string(&vm.heap, &vm.interner);
+            let mut first = true;
+            for ch in vs.chars() {
+                if !first {
+                    out.push_str(&sep);
+                }
+                first = false;
+                let code = ch as u32;
+                let item = match spec {
+                    'x' => if alt_form && code != 0 { format!("0x{:x}", code) } else { format!("{:x}", code) },
+                    'X' => if alt_form && code != 0 { format!("0X{:X}", code) } else { format!("{:X}", code) },
+                    'o' | 'O' => if alt_form && code != 0 { format!("0{:o}", code) } else { format!("{:o}", code) },
+                    'b' => if alt_form && code != 0 { format!("0b{:b}", code) } else { format!("{:b}", code) },
+                    'B' => if alt_form && code != 0 { format!("0B{:b}", code) } else { format!("{:b}", code) },
+                    'c' => ch.to_string(),
+                    _ => format!("{}", code),
+                };
+                format_padded_item(&item, spec, width, left_align, zero_pad, &mut out);
+            }
             continue;
         }
 
@@ -7056,7 +8011,7 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
                 }
                 s
             }
-            'd' | 'i' => {
+            'd' | 'i' | 'D' => {
                 let n = val.to_i64(&vm.heap);
                 if n >= 0 {
                     let sign = if plus_sign { "+" } else if space_sign { " " } else { "" };
@@ -7065,7 +8020,7 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
                     n.to_string()
                 }
             }
-            'u' => val.to_u64(&vm.heap).to_string(),
+            'u' | 'U' => val.to_u64(&vm.heap).to_string(),
             'x' => {
                 let n = val.to_u64(&vm.heap);
                 if alt_form && n != 0 { format!("0x{:x}", n) } else { format!("{:x}", n) }
@@ -7074,7 +8029,7 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
                 let n = val.to_u64(&vm.heap);
                 if alt_form && n != 0 { format!("0X{:X}", n) } else { format!("{:X}", n) }
             }
-            'o' => {
+            'o' | 'O' => {
                 let n = val.to_u64(&vm.heap);
                 if alt_form && n != 0 { format!("0{:o}", n) } else { format!("{:o}", n) }
             }
@@ -7082,11 +8037,15 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
                 let n = val.to_u64(&vm.heap);
                 if alt_form && n != 0 { format!("0b{:b}", n) } else { format!("{:b}", n) }
             }
+            'B' => {
+                let n = val.to_u64(&vm.heap);
+                if alt_form && n != 0 { format!("0B{:b}", n) } else { format!("{:b}", n) }
+            }
             'c' => {
                 let code = val.to_i64(&vm.heap) as u32;
                 char::from_u32(code).map(|c| c.to_string()).unwrap_or_default()
             }
-            'f' => {
+            'f' | 'F' => {
                 let f = val.to_f64(&vm.heap);
                 let p = prec.unwrap_or(6);
                 if p > 1_000_000 {
@@ -7139,63 +8098,31 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
             }
             'g' | 'G' => {
                 let f = val.to_f64(&vm.heap);
-                let p = prec.unwrap_or(6).max(1);
+                let p = prec.unwrap_or(6);
                 if p > 1_000_000 {
                     return Err("Numeric format result too large\n".to_owned());
                 }
-                let sign = if f >= 0.0 && !f.is_sign_negative() {
-                    if plus_sign { "+" } else if space_sign { " " } else { "" }
-                } else {
-                    ""
-                };
-                let _ = p;
-                let s = format!("{}{}", sign, crate::value::format_perl_float(f));
-                if spec == 'G' { s.to_uppercase() } else { s }
+                format_perl_g(f, p, spec == 'G', alt_form, plus_sign, space_sign)
             }
-            other => format!("%{}", other),
+            _ => unreachable!(),
         };
 
         if let Some(w) = width {
             if w > 10_000_000 {
-                return Err("Integer overflow in format string for sprintf\n".to_owned());
-            }
-            let len = if raw.is_ascii() { raw.len() } else { raw.chars().count() };
-            if len < w {
-                let pad_len = w - len;
-                if left_align {
-                    out.push_str(&raw);
-                    for _ in 0..pad_len {
-                        out.push(' ');
-                    }
-                } else if zero_pad && !matches!(spec, 's' | 'c') {
-                    if let Some(prefix) = if raw.starts_with('-') || raw.starts_with('+') || raw.starts_with(' ') {
-                        Some(&raw[..1])
-                    } else if raw.starts_with("0x") || raw.starts_with("0X") || raw.starts_with("0b") {
-                        Some(&raw[..2])
-                    } else {
-                        None
-                    } {
-                        out.push_str(prefix);
-                        for _ in 0..pad_len {
-                            out.push('0');
-                        }
-                        out.push_str(&raw[prefix.len()..]);
-                    } else {
-                        for _ in 0..pad_len {
-                            out.push('0');
-                        }
-                        out.push_str(&raw);
-                    }
-                } else {
-                    for _ in 0..pad_len {
-                        out.push(' ');
-                    }
-                    out.push_str(&raw);
-                }
-                continue;
+                return Err(overflow_err(vm));
             }
         }
-        out.push_str(&raw);
+        format_padded_item(&raw, spec, width, left_align, zero_pad, &mut out);
+    }
+
+    if warn_on && !any_invalid && !used_explicit_pos && max_used < args.len() {
+        let msg = format!(
+            "Redundant argument in {} at {} line {}.\n",
+            op_name,
+            vm.current_file(),
+            vm.current_line()
+        );
+        let _ = vm.emit_runtime_warning(msg);
     }
 
     Ok(out)

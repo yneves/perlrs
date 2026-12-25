@@ -265,6 +265,55 @@ fn parse_mini_prop_name(prop: &str) -> Option<MiniPropKind> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn simple_casefold_non_ascii(ch: char) -> char {
+    let cp = ch as u32;
+    match cp {
+        0x00B5 => '\u{03BC}',
+        0x017F => 's',
+        0x0345 => '\u{03B9}',
+        0x03C2 => '\u{03C3}',
+        0x03D0 => '\u{03B2}',
+        0x03D1 | 0x03F4 => '\u{03B8}',
+        0x03D5 => '\u{03C6}',
+        0x03D6 => '\u{03C0}',
+        0x03F0 => '\u{03BA}',
+        0x03F1 => '\u{03C1}',
+        0x03F5 => '\u{03B5}',
+        0x13F8..=0x13FD => char::from_u32(cp - 8).unwrap_or(ch),
+        0x1C80 => '\u{0432}',
+        0x1C81 => '\u{0434}',
+        0x1C82 => '\u{043E}',
+        0x1C83 => '\u{0441}',
+        0x1C84 | 0x1C85 => '\u{0442}',
+        0x1C86 => '\u{044A}',
+        0x1C87 => '\u{0463}',
+        0x1C88 => '\u{A64B}',
+        0x1E9B => '\u{1E61}',
+        0x1E9E => '\u{00DF}',
+        0x1FBE => '\u{03B9}',
+        0x1FD3 => '\u{0390}',
+        0x1FE3 => '\u{03B0}',
+        0x2126 => '\u{03C9}',
+        0x212A => 'k',
+        0x212B => '\u{00E5}',
+        0xFB06 => '\u{FB05}',
+        0xAB70..=0xABBF => char::from_u32(cp - 0xAB70 + 0x13A0).unwrap_or(ch),
+        // U+0130 has no 1-to-1 simple casefold (only F -> i + U+0307)
+        0x0130 => '\u{0130}',
+        _ => {
+            let mut it = ch.to_lowercase();
+            let first = it.next().unwrap_or(ch);
+            if it.next().is_some() {
+                ch
+            } else {
+                first
+            }
+        }
+    }
+}
+
 #[inline]
 fn chars_eq_ci(a: char, b: char, ascii_aa: bool) -> bool {
     if a == b {
@@ -276,16 +325,17 @@ fn chars_eq_ci(a: char, b: char, ascii_aa: bool) -> bool {
     if ascii_aa && (a.is_ascii() != b.is_ascii()) {
         return false;
     }
-    if !ascii_aa {
-        if ((a == 's' || a == 'S') && b == '\u{017F}')
-            || ((b == 's' || b == 'S') && a == '\u{017F}')
-            || ((a == 'k' || a == 'K') && b == '\u{212A}')
-            || ((b == 'k' || b == 'K') && a == '\u{212A}')
-        {
-            return true;
-        }
-    }
-    a.to_lowercase().eq(b.to_lowercase())
+    let fa = if a.is_ascii() {
+        a.to_ascii_lowercase()
+    } else {
+        simple_casefold_non_ascii(a)
+    };
+    let fb = if b.is_ascii() {
+        b.to_ascii_lowercase()
+    } else {
+        simple_casefold_non_ascii(b)
+    };
+    fa == fb
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -355,11 +405,17 @@ impl MiniClass {
                 ascii_fold || {
                     let lc = ch.to_lowercase().next().unwrap_or(ch) as u32;
                     let uc = ch.to_uppercase().next().unwrap_or(ch) as u32;
+                    let scf = simple_casefold_non_ascii(ch) as u32;
                     let peers = simple_casefold_peers(cp);
                     self.ranges.iter().any(|&(lo, hi)| {
                         (lc >= lo && lc <= hi)
                             || (uc >= lo && uc <= hi)
+                            || (scf >= lo && scf <= hi)
                             || peers.iter().any(|&p| p >= lo && p <= hi)
+                            || (lo == hi
+                                && char::from_u32(lo)
+                                    .map(|c| simple_casefold_non_ascii(c) as u32 == scf)
+                                    .unwrap_or(false))
                     })
                 }
             } else {
@@ -369,6 +425,583 @@ impl MiniClass {
         };
         hit != self.neg
     }
+}
+
+#[cold]
+#[inline(never)]
+fn full_casefold_char(ch: char, out: &mut Vec<char>) {
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+        return;
+    }
+    match ch as u32 {
+        0x00DF | 0x1E9E => out.extend_from_slice(&['s', 's']),
+        0x0130 => out.extend_from_slice(&['i', '\u{0307}']),
+        0x0149 => out.extend_from_slice(&['\u{02BC}', 'n']),
+        0x01F0 => out.extend_from_slice(&['j', '\u{030C}']),
+        0x0390 | 0x1FD3 => out.extend_from_slice(&['\u{03B9}', '\u{0308}', '\u{0301}']),
+        0x03B0 | 0x1FE3 => out.extend_from_slice(&['\u{03C5}', '\u{0308}', '\u{0301}']),
+        0x0587 => out.extend_from_slice(&['\u{0565}', '\u{0582}']),
+        0x1E96 => out.extend_from_slice(&['h', '\u{0331}']),
+        0x1E97 => out.extend_from_slice(&['t', '\u{0308}']),
+        0x1E98 => out.extend_from_slice(&['w', '\u{030A}']),
+        0x1E99 => out.extend_from_slice(&['y', '\u{030A}']),
+        0x1E9A => out.extend_from_slice(&['a', '\u{02BE}']),
+        0x1F50 => out.extend_from_slice(&['\u{03C5}', '\u{0313}']),
+        0x1F52 => out.extend_from_slice(&['\u{03C5}', '\u{0313}', '\u{0300}']),
+        0x1F54 => out.extend_from_slice(&['\u{03C5}', '\u{0313}', '\u{0301}']),
+        0x1F56 => out.extend_from_slice(&['\u{03C5}', '\u{0313}', '\u{0342}']),
+        0x1F80..=0x1F87 => {
+            out.push(char::from_u32(0x1F00 + (ch as u32 - 0x1F80)).unwrap());
+            out.push('\u{03B9}');
+        }
+        0x1F88..=0x1F8F => {
+            out.push(char::from_u32(0x1F00 + (ch as u32 - 0x1F88)).unwrap());
+            out.push('\u{03B9}');
+        }
+        0x1F90..=0x1F97 => {
+            out.push(char::from_u32(0x1F20 + (ch as u32 - 0x1F90)).unwrap());
+            out.push('\u{03B9}');
+        }
+        0x1F98..=0x1F9F => {
+            out.push(char::from_u32(0x1F20 + (ch as u32 - 0x1F98)).unwrap());
+            out.push('\u{03B9}');
+        }
+        0x1FA0..=0x1FA7 => {
+            out.push(char::from_u32(0x1F60 + (ch as u32 - 0x1FA0)).unwrap());
+            out.push('\u{03B9}');
+        }
+        0x1FA8..=0x1FAF => {
+            out.push(char::from_u32(0x1F60 + (ch as u32 - 0x1FA8)).unwrap());
+            out.push('\u{03B9}');
+        }
+        0x1FB2 => out.extend_from_slice(&['\u{1F70}', '\u{03B9}']),
+        0x1FB3 | 0x1FBC => out.extend_from_slice(&['\u{03B1}', '\u{03B9}']),
+        0x1FB4 => out.extend_from_slice(&['\u{03AC}', '\u{03B9}']),
+        0x1FB6 => out.extend_from_slice(&['\u{03B1}', '\u{0342}']),
+        0x1FB7 => out.extend_from_slice(&['\u{03B1}', '\u{0342}', '\u{03B9}']),
+        0x1FC2 => out.extend_from_slice(&['\u{1F74}', '\u{03B9}']),
+        0x1FC3 | 0x1FCC => out.extend_from_slice(&['\u{03B7}', '\u{03B9}']),
+        0x1FC4 => out.extend_from_slice(&['\u{03AE}', '\u{03B9}']),
+        0x1FC6 => out.extend_from_slice(&['\u{03B7}', '\u{0342}']),
+        0x1FC7 => out.extend_from_slice(&['\u{03B7}', '\u{0342}', '\u{03B9}']),
+        0x1FD2 => out.extend_from_slice(&['\u{03B9}', '\u{0308}', '\u{0300}']),
+        0x1FD6 => out.extend_from_slice(&['\u{03B9}', '\u{0342}']),
+        0x1FD7 => out.extend_from_slice(&['\u{03B9}', '\u{0308}', '\u{0342}']),
+        0x1FE2 => out.extend_from_slice(&['\u{03C5}', '\u{0308}', '\u{0300}']),
+        0x1FE4 => out.extend_from_slice(&['\u{03C1}', '\u{0313}']),
+        0x1FE6 => out.extend_from_slice(&['\u{03C5}', '\u{0342}']),
+        0x1FE7 => out.extend_from_slice(&['\u{03C5}', '\u{0308}', '\u{0342}']),
+        0x1FF2 => out.extend_from_slice(&['\u{1F7C}', '\u{03B9}']),
+        0x1FF3 | 0x1FFC => out.extend_from_slice(&['\u{03C9}', '\u{03B9}']),
+        0x1FF4 => out.extend_from_slice(&['\u{03CE}', '\u{03B9}']),
+        0x1FF6 => out.extend_from_slice(&['\u{03C9}', '\u{0342}']),
+        0x1FF7 => out.extend_from_slice(&['\u{03C9}', '\u{0342}', '\u{03B9}']),
+        0xFB00 => out.extend_from_slice(&['f', 'f']),
+        0xFB01 => out.extend_from_slice(&['f', 'i']),
+        0xFB02 => out.extend_from_slice(&['f', 'l']),
+        0xFB03 => out.extend_from_slice(&['f', 'f', 'i']),
+        0xFB04 => out.extend_from_slice(&['f', 'f', 'l']),
+        0xFB05 | 0xFB06 => out.extend_from_slice(&['s', 't']),
+        0xFB13 => out.extend_from_slice(&['\u{0574}', '\u{0576}']),
+        0xFB14 => out.extend_from_slice(&['\u{0574}', '\u{0565}']),
+        0xFB15 => out.extend_from_slice(&['\u{0574}', '\u{056B}']),
+        0xFB16 => out.extend_from_slice(&['\u{057E}', '\u{0576}']),
+        0xFB17 => out.extend_from_slice(&['\u{0574}', '\u{056D}']),
+        _ => out.push(simple_casefold_non_ascii(ch)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+        return;
+    }
+    match ch as u32 {
+        // Under /aa, ASCII characters never fold to non-ASCII, so non-ASCII ligatures
+        // that fold to ASCII stay non-ASCII (except ß/ẞ <-> ſſ and ﬅ <-> ﬆ).
+        0x00DF | 0x1E9E => out.extend_from_slice(&['\u{017F}', '\u{017F}']),
+        0x017F => out.push('\u{017F}'),
+        0x212A => out.push('\u{212A}'),
+        0x0130 | 0x0149 | 0x01F0 | 0x1E96..=0x1E9A | 0xFB00..=0xFB04 => out.push(ch),
+        0xFB05 | 0xFB06 => out.push('\u{FB05}'),
+        _ => full_casefold_char(ch, out),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn match_backref_ci_full(text: &str, pos: usize, sub: &str, ascii_aa: bool) -> Option<usize> {
+    let mut sub_folded: Vec<char> = Vec::with_capacity(sub.len());
+    for sc in sub.chars() {
+        if ascii_aa {
+            full_casefold_char_aa(sc, &mut sub_folded);
+        } else {
+            full_casefold_char(sc, &mut sub_folded);
+        }
+    }
+    let mut cur = pos;
+    let mut idx = 0usize;
+    let mut tc_buf: Vec<char> = Vec::with_capacity(4);
+    while idx < sub_folded.len() {
+        let tc = text[cur..].chars().next()?;
+        tc_buf.clear();
+        if ascii_aa {
+            full_casefold_char_aa(tc, &mut tc_buf);
+        } else {
+            full_casefold_char(tc, &mut tc_buf);
+        }
+        if idx + tc_buf.len() > sub_folded.len()
+            || sub_folded[idx..idx + tc_buf.len()] != tc_buf[..]
+        {
+            return None;
+        }
+        idx += tc_buf.len();
+        cur += tc.len_utf8();
+    }
+    Some(cur)
+}
+
+#[cold]
+#[inline(never)]
+fn multifold_peer_for_cp(cp: u32) -> Option<&'static str> {
+    match cp {
+        0x00DF => Some("\u{1E9E}"),
+        0x1E9E => Some("\u{00DF}"),
+        0x0390 => Some("\u{1FD3}"),
+        0x1FD3 => Some("\u{0390}"),
+        0x03B0 => Some("\u{1FE3}"),
+        0x1FE3 => Some("\u{03B0}"),
+        0xFB05 => Some("\u{FB06}"),
+        0xFB06 => Some("\u{FB05}"),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn multifold_expansion_for_cp_aa(cp: u32) -> Option<(&'static str, &'static str)> {
+    match cp {
+        0x00DF | 0x1E9E => Some(("\u{017F}\u{017F}", "(?:\u{017F}\u{017F}|\u{00DF}|\u{1E9E})")),
+        0xFB05 | 0xFB06 => Some(("", "(?:\u{FB05}|\u{FB06})")),
+        0x0130 | 0x0149 | 0x01F0 | 0x1E96..=0x1E9A | 0xFB00..=0xFB04 => None,
+        _ => multifold_expansion_for_cp(cp),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
+    match cp {
+        0x00DF | 0x1E9E => Some(("ss", "(?:ss|\u{00DF}|\u{1E9E})")),
+        0x0130 => Some(("i\u{0307}", "(?:i\u{0307}|\u{0130})")),
+        0x0149 => Some(("\u{02BC}n", "(?:\u{02BC}n|\u{0149})")),
+        0x01F0 => Some(("j\u{030C}", "(?:j\u{030C}|\u{01F0})")),
+        0x0390 | 0x1FD3 => Some(("\u{03B9}\u{0308}\u{0301}", "(?:\u{03B9}\u{0308}\u{0301}|\u{0390}|\u{1FD3})")),
+        0x03B0 | 0x1FE3 => Some(("\u{03C5}\u{0308}\u{0301}", "(?:\u{03C5}\u{0308}\u{0301}|\u{03B0}|\u{1FE3})")),
+        0x0587 => Some(("\u{0565}\u{0582}", "(?:\u{0565}\u{0582}|\u{0587})")),
+        0x1E96 => Some(("h\u{0331}", "(?:h\u{0331}|\u{1E96})")),
+        0x1E97 => Some(("t\u{0308}", "(?:t\u{0308}|\u{1E97})")),
+        0x1E98 => Some(("w\u{030A}", "(?:w\u{030A}|\u{1E98})")),
+        0x1E99 => Some(("y\u{030A}", "(?:y\u{030A}|\u{1E99})")),
+        0x1E9A => Some(("a\u{02BE}", "(?:a\u{02BE}|\u{1E9A})")),
+        0x1F50 => Some(("\u{03C5}\u{0313}", "(?:\u{03C5}\u{0313}|\u{1F50})")),
+        0x1F52 => Some(("\u{03C5}\u{0313}\u{0300}|\u{1F50}\u{0300}", "(?:\u{03C5}\u{0313}\u{0300}|\u{1F50}\u{0300}|\u{1F52})")),
+        0x1F54 => Some(("\u{03C5}\u{0313}\u{0301}|\u{1F50}\u{0301}", "(?:\u{03C5}\u{0313}\u{0301}|\u{1F50}\u{0301}|\u{1F54})")),
+        0x1F56 => Some(("\u{03C5}\u{0313}\u{0342}|\u{1F50}\u{0342}", "(?:\u{03C5}\u{0313}\u{0342}|\u{1F50}\u{0342}|\u{1F56})")),
+        0x1F80 | 0x1F88 => Some(("\u{1F00}\u{03B9}", "(?:\u{1F00}\u{03B9}|\u{1F80}|\u{1F88})")),
+        0x1F81 | 0x1F89 => Some(("\u{1F01}\u{03B9}", "(?:\u{1F01}\u{03B9}|\u{1F81}|\u{1F89})")),
+        0x1F82 | 0x1F8A => Some(("\u{1F02}\u{03B9}", "(?:\u{1F02}\u{03B9}|\u{1F82}|\u{1F8A})")),
+        0x1F83 | 0x1F8B => Some(("\u{1F03}\u{03B9}", "(?:\u{1F03}\u{03B9}|\u{1F83}|\u{1F8B})")),
+        0x1F84 | 0x1F8C => Some(("\u{1F04}\u{03B9}", "(?:\u{1F04}\u{03B9}|\u{1F84}|\u{1F8C})")),
+        0x1F85 | 0x1F8D => Some(("\u{1F05}\u{03B9}", "(?:\u{1F05}\u{03B9}|\u{1F85}|\u{1F8D})")),
+        0x1F86 | 0x1F8E => Some(("\u{1F06}\u{03B9}", "(?:\u{1F06}\u{03B9}|\u{1F86}|\u{1F8E})")),
+        0x1F87 | 0x1F8F => Some(("\u{1F07}\u{03B9}", "(?:\u{1F07}\u{03B9}|\u{1F87}|\u{1F8F})")),
+        0x1F90 | 0x1F98 => Some(("\u{1F20}\u{03B9}", "(?:\u{1F20}\u{03B9}|\u{1F90}|\u{1F98})")),
+        0x1F91 | 0x1F99 => Some(("\u{1F21}\u{03B9}", "(?:\u{1F21}\u{03B9}|\u{1F91}|\u{1F99})")),
+        0x1F92 | 0x1F9A => Some(("\u{1F22}\u{03B9}", "(?:\u{1F22}\u{03B9}|\u{1F92}|\u{1F9A})")),
+        0x1F93 | 0x1F9B => Some(("\u{1F23}\u{03B9}", "(?:\u{1F23}\u{03B9}|\u{1F93}|\u{1F9B})")),
+        0x1F94 | 0x1F9C => Some(("\u{1F24}\u{03B9}", "(?:\u{1F24}\u{03B9}|\u{1F94}|\u{1F9C})")),
+        0x1F95 | 0x1F9D => Some(("\u{1F25}\u{03B9}", "(?:\u{1F25}\u{03B9}|\u{1F95}|\u{1F9D})")),
+        0x1F96 | 0x1F9E => Some(("\u{1F26}\u{03B9}", "(?:\u{1F26}\u{03B9}|\u{1F96}|\u{1F9E})")),
+        0x1F97 | 0x1F9F => Some(("\u{1F27}\u{03B9}", "(?:\u{1F27}\u{03B9}|\u{1F97}|\u{1F9F})")),
+        0x1FA0 | 0x1FA8 => Some(("\u{1F60}\u{03B9}", "(?:\u{1F60}\u{03B9}|\u{1FA0}|\u{1FA8})")),
+        0x1FA1 | 0x1FA9 => Some(("\u{1F61}\u{03B9}", "(?:\u{1F61}\u{03B9}|\u{1FA1}|\u{1FA9})")),
+        0x1FA2 | 0x1FAA => Some(("\u{1F62}\u{03B9}", "(?:\u{1F62}\u{03B9}|\u{1FA2}|\u{1FAA})")),
+        0x1FA3 | 0x1FAB => Some(("\u{1F63}\u{03B9}", "(?:\u{1F63}\u{03B9}|\u{1FA3}|\u{1FAB})")),
+        0x1FA4 | 0x1FAC => Some(("\u{1F64}\u{03B9}", "(?:\u{1F64}\u{03B9}|\u{1FA4}|\u{1FAC})")),
+        0x1FA5 | 0x1FAD => Some(("\u{1F65}\u{03B9}", "(?:\u{1F65}\u{03B9}|\u{1FA5}|\u{1FAD})")),
+        0x1FA6 | 0x1FAE => Some(("\u{1F66}\u{03B9}", "(?:\u{1F66}\u{03B9}|\u{1FA6}|\u{1FAE})")),
+        0x1FA7 | 0x1FAF => Some(("\u{1F67}\u{03B9}", "(?:\u{1F67}\u{03B9}|\u{1FA7}|\u{1FAF})")),
+        0x1FB2 => Some(("\u{1F70}\u{03B9}", "(?:\u{1F70}\u{03B9}|\u{1FB2})")),
+        0x1FB3 | 0x1FBC => Some(("\u{03B1}\u{03B9}", "(?:\u{03B1}\u{03B9}|\u{1FB3}|\u{1FBC})")),
+        0x1FB4 => Some(("\u{03AC}\u{03B9}", "(?:\u{03AC}\u{03B9}|\u{1FB4})")),
+        0x1FB6 => Some(("\u{03B1}\u{0342}", "(?:\u{03B1}\u{0342}|\u{1FB6})")),
+        0x1FB7 => Some(("\u{03B1}\u{0342}\u{03B9}|\u{1FB6}\u{03B9}", "(?:\u{03B1}\u{0342}\u{03B9}|\u{1FB6}\u{03B9}|\u{1FB7})")),
+        0x1FC2 => Some(("\u{1F74}\u{03B9}", "(?:\u{1F74}\u{03B9}|\u{1FC2})")),
+        0x1FC3 | 0x1FCC => Some(("\u{03B7}\u{03B9}", "(?:\u{03B7}\u{03B9}|\u{1FC3}|\u{1FCC})")),
+        0x1FC4 => Some(("\u{03AE}\u{03B9}", "(?:\u{03AE}\u{03B9}|\u{1FC4})")),
+        0x1FC6 => Some(("\u{03B7}\u{0342}", "(?:\u{03B7}\u{0342}|\u{1FC6})")),
+        0x1FC7 => Some(("\u{03B7}\u{0342}\u{03B9}|\u{1FC6}\u{03B9}", "(?:\u{03B7}\u{0342}\u{03B9}|\u{1FC6}\u{03B9}|\u{1FC7})")),
+        0x1FD2 => Some(("\u{03B9}\u{0308}\u{0300}", "(?:\u{03B9}\u{0308}\u{0300}|\u{1FD2})")),
+        0x1FD6 => Some(("\u{03B9}\u{0342}", "(?:\u{03B9}\u{0342}|\u{1FD6})")),
+        0x1FD7 => Some(("\u{03B9}\u{0308}\u{0342}", "(?:\u{03B9}\u{0308}\u{0342}|\u{1FD7})")),
+        0x1FE2 => Some(("\u{03C5}\u{0308}\u{0300}", "(?:\u{03C5}\u{0308}\u{0300}|\u{1FE2})")),
+        0x1FE4 => Some(("\u{03C1}\u{0313}", "(?:\u{03C1}\u{0313}|\u{1FE4})")),
+        0x1FE6 => Some(("\u{03C5}\u{0342}", "(?:\u{03C5}\u{0342}|\u{1FE6})")),
+        0x1FE7 => Some(("\u{03C5}\u{0308}\u{0342}", "(?:\u{03C5}\u{0308}\u{0342}|\u{1FE7})")),
+        0x1FF2 => Some(("\u{1F7C}\u{03B9}", "(?:\u{1F7C}\u{03B9}|\u{1FF2})")),
+        0x1FF3 | 0x1FFC => Some(("\u{03C9}\u{03B9}", "(?:\u{03C9}\u{03B9}|\u{1FF3}|\u{1FFC})")),
+        0x1FF4 => Some(("\u{03CE}\u{03B9}", "(?:\u{03CE}\u{03B9}|\u{1FF4})")),
+        0x1FF6 => Some(("\u{03C9}\u{0342}", "(?:\u{03C9}\u{0342}|\u{1FF6})")),
+        0x1FF7 => Some(("\u{03C9}\u{0342}\u{03B9}|\u{1FF6}\u{03B9}", "(?:\u{03C9}\u{0342}\u{03B9}|\u{1FF6}\u{03B9}|\u{1FF7})")),
+        0xFB00 => Some(("ff", "(?:ff|\u{FB00})")),
+        0xFB01 => Some(("fi", "(?:fi|\u{FB01})")),
+        0xFB02 => Some(("fl", "(?:fl|\u{FB02})")),
+        0xFB03 => Some(("ffi|\u{FB00}i|f\u{FB01}", "(?:ffi|\u{FB00}i|f\u{FB01}|\u{FB03})")),
+        0xFB04 => Some(("ffl|\u{FB00}l|f\u{FB02}", "(?:ffl|\u{FB00}l|f\u{FB02}|\u{FB04})")),
+        0xFB05 | 0xFB06 => Some(("st", "(?:st|\u{FB05}|\u{FB06})")),
+        0xFB13 => Some(("\u{0574}\u{0576}", "(?:\u{0574}\u{0576}|\u{FB13})")),
+        0xFB14 => Some(("\u{0574}\u{0565}", "(?:\u{0574}\u{0565}|\u{FB14})")),
+        0xFB15 => Some(("\u{0574}\u{056B}", "(?:\u{0574}\u{056B}|\u{FB15})")),
+        0xFB16 => Some(("\u{057E}\u{0576}", "(?:\u{057E}\u{0576}|\u{FB16})")),
+        0xFB17 => Some(("\u{0574}\u{056D}", "(?:\u{0574}\u{056D}|\u{FB17})")),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
+    let bytes = pattern.as_bytes();
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'\\' {
+        if bytes.get(i + 1) == Some(&b'x') {
+            if bytes.get(i + 2) == Some(&b'{') {
+                let rel = pattern[i + 3..].find('}')?;
+                let end = i + 3 + rel + 1;
+                let cleaned: String = pattern[i + 3..i + 3 + rel]
+                    .chars()
+                    .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                    .collect();
+                let cp = u32::from_str_radix(&cleaned, 16).ok()?;
+                return Some((cp, end));
+            } else if i + 3 < bytes.len()
+                && bytes[i + 2].is_ascii_hexdigit()
+                && bytes[i + 3].is_ascii_hexdigit()
+            {
+                let cp = u32::from_str_radix(&pattern[i + 2..i + 4], 16).ok()?;
+                return Some((cp, i + 4));
+            }
+        }
+        return None;
+    }
+    if is_regex_meta(bytes[i]) {
+        return None;
+    }
+    let ch = pattern[i..].chars().next()?;
+    Some((ch as u32, i + ch.len_utf8()))
+}
+
+#[cold]
+#[inline(never)]
+fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static str> {
+    let f = |cp: u32| -> u32 {
+        char::from_u32(cp)
+            .map(|c| {
+                if c.is_ascii() {
+                    c.to_ascii_lowercase() as u32
+                } else {
+                    simple_casefold_non_ascii(c) as u32
+                }
+            })
+            .unwrap_or(cp)
+    };
+    let a = f(c1);
+    let b = f(c2);
+    if let Some(c3v) = c3 {
+        let c = f(c3v);
+        return match (a, b, c) {
+            (0x0066, 0x0066, 0x0069) => Some("(?:ffi|\u{FB00}i|f\u{FB01}|\u{FB03})"),
+            (0x0066, 0x0066, 0x006C) => Some("(?:ffl|\u{FB00}l|f\u{FB02}|\u{FB04})"),
+            (0x03B1, 0x0342, 0x03B9) => Some("(?:\u{03B1}\u{0342}\u{03B9}|\u{1FB6}\u{03B9}|\u{1FB7})"),
+            (0x03B7, 0x0342, 0x03B9) => Some("(?:\u{03B7}\u{0342}\u{03B9}|\u{1FC6}\u{03B9}|\u{1FC7})"),
+            (0x03B9, 0x0308, 0x0300) => Some("(?:\u{03B9}\u{0308}\u{0300}|\u{1FD2})"),
+            (0x03B9, 0x0308, 0x0301) => Some("(?:\u{03B9}\u{0308}\u{0301}|\u{0390}|\u{1FD3})"),
+            (0x03B9, 0x0308, 0x0342) => Some("(?:\u{03B9}\u{0308}\u{0342}|\u{1FD7})"),
+            (0x03C5, 0x0308, 0x0300) => Some("(?:\u{03C5}\u{0308}\u{0300}|\u{1FE2})"),
+            (0x03C5, 0x0308, 0x0301) => Some("(?:\u{03C5}\u{0308}\u{0301}|\u{03B0}|\u{1FE3})"),
+            (0x03C5, 0x0308, 0x0342) => Some("(?:\u{03C5}\u{0308}\u{0342}|\u{1FE7})"),
+            (0x03C5, 0x0313, 0x0300) => Some("(?:\u{03C5}\u{0313}\u{0300}|\u{1F50}\u{0300}|\u{1F52})"),
+            (0x03C5, 0x0313, 0x0301) => Some("(?:\u{03C5}\u{0313}\u{0301}|\u{1F50}\u{0301}|\u{1F54})"),
+            (0x03C5, 0x0313, 0x0342) => Some("(?:\u{03C5}\u{0313}\u{0342}|\u{1F50}\u{0342}|\u{1F56})"),
+            (0x03C9, 0x0342, 0x03B9) => Some("(?:\u{03C9}\u{0342}\u{03B9}|\u{1FF6}\u{03B9}|\u{1FF7})"),
+            _ => None,
+        };
+    }
+    match (a, b) {
+        (0x0061, 0x02BE) => Some("(?:a\u{02BE}|\u{1E9A})"),
+        (0x0066, 0x0066) => Some("(?:ff|\u{FB00})"),
+        (0x0066, 0x0069) => Some("(?:fi|\u{FB01})"),
+        (0x0066, 0x006C) => Some("(?:fl|\u{FB02})"),
+        (0x0068, 0x0331) => Some("(?:h\u{0331}|\u{1E96})"),
+        (0x0069, 0x0307) => Some("(?:i\u{0307}|\u{0130})"),
+        (0x006A, 0x030C) => Some("(?:j\u{030C}|\u{01F0})"),
+        (0x0073, 0x0073) => Some("(?:ss|\u{00DF}|\u{1E9E})"),
+        (0x0073, 0x0074) => Some("(?:st|\u{FB05}|\u{FB06})"),
+        (0x0074, 0x0308) => Some("(?:t\u{0308}|\u{1E97})"),
+        (0x0077, 0x030A) => Some("(?:w\u{030A}|\u{1E98})"),
+        (0x0079, 0x030A) => Some("(?:y\u{030A}|\u{1E99})"),
+        (0x02BC, 0x006E) => Some("(?:\u{02BC}n|\u{0149})"),
+        (0x03AC, 0x03B9) => Some("(?:\u{03AC}\u{03B9}|\u{1FB4})"),
+        (0x03AE, 0x03B9) => Some("(?:\u{03AE}\u{03B9}|\u{1FC4})"),
+        (0x03B1, 0x0342) => Some("(?:\u{03B1}\u{0342}|\u{1FB6})"),
+        (0x03B1, 0x03B9) => Some("(?:\u{03B1}\u{03B9}|\u{1FB3}|\u{1FBC})"),
+        (0x03B7, 0x0342) => Some("(?:\u{03B7}\u{0342}|\u{1FC6})"),
+        (0x03B7, 0x03B9) => Some("(?:\u{03B7}\u{03B9}|\u{1FC3}|\u{1FCC})"),
+        (0x03B9, 0x0342) => Some("(?:\u{03B9}\u{0342}|\u{1FD6})"),
+        (0x03C1, 0x0313) => Some("(?:\u{03C1}\u{0313}|\u{1FE4})"),
+        (0x03C5, 0x0313) => Some("(?:\u{03C5}\u{0313}|\u{1F50})"),
+        (0x03C5, 0x0342) => Some("(?:\u{03C5}\u{0342}|\u{1FE6})"),
+        (0x03C9, 0x0342) => Some("(?:\u{03C9}\u{0342}|\u{1FF6})"),
+        (0x03C9, 0x03B9) => Some("(?:\u{03C9}\u{03B9}|\u{1FF3}|\u{1FFC})"),
+        (0x03CE, 0x03B9) => Some("(?:\u{03CE}\u{03B9}|\u{1FF4})"),
+        (0x0565, 0x0582) => Some("(?:\u{0565}\u{0582}|\u{0587})"),
+        (0x0574, 0x0565) => Some("(?:\u{0574}\u{0565}|\u{FB14})"),
+        (0x0574, 0x056B) => Some("(?:\u{0574}\u{056B}|\u{FB15})"),
+        (0x0574, 0x056D) => Some("(?:\u{0574}\u{056D}|\u{FB17})"),
+        (0x0574, 0x0576) => Some("(?:\u{0574}\u{0576}|\u{FB13})"),
+        (0x057E, 0x0576) => Some("(?:\u{057E}\u{0576}|\u{FB16})"),
+        (0x1F00, 0x03B9) => Some("(?:\u{1F00}\u{03B9}|\u{1F80}|\u{1F88})"),
+        (0x1F01, 0x03B9) => Some("(?:\u{1F01}\u{03B9}|\u{1F81}|\u{1F89})"),
+        (0x1F02, 0x03B9) => Some("(?:\u{1F02}\u{03B9}|\u{1F82}|\u{1F8A})"),
+        (0x1F03, 0x03B9) => Some("(?:\u{1F03}\u{03B9}|\u{1F83}|\u{1F8B})"),
+        (0x1F04, 0x03B9) => Some("(?:\u{1F04}\u{03B9}|\u{1F84}|\u{1F8C})"),
+        (0x1F05, 0x03B9) => Some("(?:\u{1F05}\u{03B9}|\u{1F85}|\u{1F8D})"),
+        (0x1F06, 0x03B9) => Some("(?:\u{1F06}\u{03B9}|\u{1F86}|\u{1F8E})"),
+        (0x1F07, 0x03B9) => Some("(?:\u{1F07}\u{03B9}|\u{1F87}|\u{1F8F})"),
+        (0x1F20, 0x03B9) => Some("(?:\u{1F20}\u{03B9}|\u{1F90}|\u{1F98})"),
+        (0x1F21, 0x03B9) => Some("(?:\u{1F21}\u{03B9}|\u{1F91}|\u{1F99})"),
+        (0x1F22, 0x03B9) => Some("(?:\u{1F22}\u{03B9}|\u{1F92}|\u{1F9A})"),
+        (0x1F23, 0x03B9) => Some("(?:\u{1F23}\u{03B9}|\u{1F93}|\u{1F9B})"),
+        (0x1F24, 0x03B9) => Some("(?:\u{1F24}\u{03B9}|\u{1F94}|\u{1F9C})"),
+        (0x1F25, 0x03B9) => Some("(?:\u{1F25}\u{03B9}|\u{1F95}|\u{1F9D})"),
+        (0x1F26, 0x03B9) => Some("(?:\u{1F26}\u{03B9}|\u{1F96}|\u{1F9E})"),
+        (0x1F27, 0x03B9) => Some("(?:\u{1F27}\u{03B9}|\u{1F97}|\u{1F9F})"),
+        (0x1F60, 0x03B9) => Some("(?:\u{1F60}\u{03B9}|\u{1FA0}|\u{1FA8})"),
+        (0x1F61, 0x03B9) => Some("(?:\u{1F61}\u{03B9}|\u{1FA1}|\u{1FA9})"),
+        (0x1F62, 0x03B9) => Some("(?:\u{1F62}\u{03B9}|\u{1FA2}|\u{1FAA})"),
+        (0x1F63, 0x03B9) => Some("(?:\u{1F63}\u{03B9}|\u{1FA3}|\u{1FAB})"),
+        (0x1F64, 0x03B9) => Some("(?:\u{1F64}\u{03B9}|\u{1FA4}|\u{1FAC})"),
+        (0x1F65, 0x03B9) => Some("(?:\u{1F65}\u{03B9}|\u{1FA5}|\u{1FAD})"),
+        (0x1F66, 0x03B9) => Some("(?:\u{1F66}\u{03B9}|\u{1FA6}|\u{1FAE})"),
+        (0x1F67, 0x03B9) => Some("(?:\u{1F67}\u{03B9}|\u{1FA7}|\u{1FAF})"),
+        (0x1F70, 0x03B9) => Some("(?:\u{1F70}\u{03B9}|\u{1FB2})"),
+        (0x1F74, 0x03B9) => Some("(?:\u{1F74}\u{03B9}|\u{1FC2})"),
+        (0x1F7C, 0x03B9) => Some("(?:\u{1F7C}\u{03B9}|\u{1FF2})"),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_expand_ci_multifold_seq(pattern: &str, i: usize, ascii_aa: bool) -> Option<(&'static str, usize)> {
+    let bytes = pattern.as_bytes();
+    let (c1, e1) = parse_pat_atom_cp(pattern, i)?;
+    if ascii_aa {
+        if let Some((c2, e2)) = parse_pat_atom_cp(pattern, e1) {
+            if c1 == 0x017F && c2 == 0x017F && !is_quantifier_byte(bytes.get(e2).copied()) {
+                return Some(("(?:\u{017F}\u{017F}|\u{00DF}|\u{1E9E})", e2));
+            }
+            if c1 >= 0x80 && c2 >= 0x80 {
+                if let Some((c3, e3)) = parse_pat_atom_cp(pattern, e2) {
+                    if c3 >= 0x80 && !is_quantifier_byte(bytes.get(e3).copied()) {
+                        if let Some(exp) = multifold_seq_expansion(c1, c2, Some(c3)) {
+                            return Some((exp, e3));
+                        }
+                    }
+                }
+                if !is_quantifier_byte(bytes.get(e2).copied()) {
+                    if let Some(exp) = multifold_seq_expansion(c1, c2, None) {
+                        return Some((exp, e2));
+                    }
+                }
+            }
+        }
+        if let Some((_, full)) = multifold_expansion_for_cp_aa(c1) {
+            return Some((full, e1));
+        }
+        return None;
+    }
+    if let Some((c2, e2)) = parse_pat_atom_cp(pattern, e1) {
+        if let Some((c3, e3)) = parse_pat_atom_cp(pattern, e2) {
+            if !is_quantifier_byte(bytes.get(e3).copied()) {
+                if let Some(exp) = multifold_seq_expansion(c1, c2, Some(c3)) {
+                    return Some((exp, e3));
+                }
+            }
+        }
+        if !is_quantifier_byte(bytes.get(e2).copied()) {
+            if let Some(exp) = multifold_seq_expansion(c1, c2, None) {
+                return Some((exp, e2));
+            }
+        }
+    }
+    if let Some((_, full)) = multifold_expansion_for_cp(c1) {
+        return Some((full, e1));
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn try_expand_ci_multifold_class(pattern: &str, start: usize, ascii_aa: bool) -> Option<(String, usize)> {
+    let bytes = pattern.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let negated = bytes.get(start + 1) == Some(&b'^');
+    let mut i = if negated { start + 2 } else { start + 1 };
+    let mut first = true;
+    let mut item_count = 0usize;
+    let mut single_cp: Option<u32> = None;
+    let mut extra_alts: Vec<&'static str> = Vec::new();
+    let mut added_peer = false;
+    let mut normalized_body = String::new();
+
+    while i < bytes.len() {
+        if bytes[i] == b']' && !first {
+            let end = i + 1;
+            if extra_alts.is_empty() && !added_peer {
+                return None;
+            }
+            if negated {
+                let mut out = String::with_capacity(normalized_body.len() + 4);
+                out.push_str("[^");
+                out.push_str(&normalized_body);
+                out.push(']');
+                return Some((out, end));
+            }
+            if item_count == 1 {
+                if let Some(cp) = single_cp {
+                    let exp = if ascii_aa {
+                        multifold_expansion_for_cp_aa(cp)
+                    } else {
+                        multifold_expansion_for_cp(cp)
+                    };
+                    if let Some((_, full)) = exp {
+                        return Some((full.to_owned(), end));
+                    }
+                }
+            }
+            if extra_alts.is_empty() {
+                let mut out = String::with_capacity(normalized_body.len() + 2);
+                out.push('[');
+                out.push_str(&normalized_body);
+                out.push(']');
+                return Some((out, end));
+            }
+            let mut out = String::with_capacity(normalized_body.len() + 24);
+            out.push_str("(?:");
+            for alt in &extra_alts {
+                out.push_str(alt);
+                out.push('|');
+            }
+            out.push('[');
+            out.push_str(&normalized_body);
+            out.push_str("])");
+            return Some((out, end));
+        }
+        first = false;
+        // Skip POSIX class [:...:]
+        if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b':') {
+            if let Some(rel) = pattern[i + 2..].find(":]") {
+                let end_posix = i + 2 + rel + 2;
+                normalized_body.push_str(&pattern[i..end_posix]);
+                item_count += 2;
+                i = end_posix;
+                continue;
+            }
+        }
+        let item_start = i;
+        let mut parsed_cp: Option<u32> = None;
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'x' && bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel_end) = pattern[i + 3..].find('}') {
+                    let close_brace = i + 3 + rel_end;
+                    let cleaned: String = pattern[i + 3..close_brace]
+                        .chars()
+                        .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                        .collect();
+                    if let Ok(cp) = u32::from_str_radix(&cleaned, 16) {
+                        parsed_cp = Some(cp);
+                        normalized_body.push_str("\\x{");
+                        normalized_body.push_str(&cleaned);
+                        normalized_body.push('}');
+                        i = close_brace + 1;
+                    } else {
+                        normalized_body.push_str(&pattern[i..close_brace + 1]);
+                        i = close_brace + 1;
+                    }
+                } else {
+                    return None;
+                }
+            } else if bytes[i + 1] == b'x'
+                && i + 3 < bytes.len()
+                && bytes[i + 2].is_ascii_hexdigit()
+                && bytes[i + 3].is_ascii_hexdigit()
+            {
+                if let Ok(cp) = u32::from_str_radix(&pattern[i + 2..i + 4], 16) {
+                    parsed_cp = Some(cp);
+                }
+                normalized_body.push_str(&pattern[i..i + 4]);
+                i += 4;
+            } else {
+                let ch = pattern[i + 1..].chars().next()?;
+                normalized_body.push_str(&pattern[i..i + 1 + ch.len_utf8()]);
+                i += 1 + ch.len_utf8();
+            }
+        } else {
+            let ch = pattern[i..].chars().next()?;
+            parsed_cp = Some(ch as u32);
+            normalized_body.push(ch);
+            i += ch.len_utf8();
+        }
+        // If this item is part of a range `a-b`, do not treat endpoints as standalone multi-char folds.
+        let body_start = if negated { start + 2 } else { start + 1 };
+        let is_range_start = bytes.get(i) == Some(&b'-') && bytes.get(i + 1) != Some(&b']');
+        let is_range_end =
+            item_start > body_start && bytes[item_start - 1] == b'-' && item_start - 1 > body_start;
+        item_count += 1;
+        if let Some(cp) = parsed_cp {
+            if !is_range_start && !is_range_end {
+                if let Some(peer) = multifold_peer_for_cp(cp) {
+                    normalized_body.push_str(peer);
+                    added_peer = true;
+                }
+                if !negated {
+                    let exp = if ascii_aa {
+                        multifold_expansion_for_cp_aa(cp)
+                    } else {
+                        multifold_expansion_for_cp(cp)
+                    };
+                    if let Some((alt, _)) = exp {
+                        if !alt.is_empty() && !extra_alts.contains(&alt) {
+                            extra_alts.push(alt);
+                        }
+                        if item_count == 1 {
+                            single_cp = Some(cp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cold]
@@ -2465,17 +3098,10 @@ impl MiniProg {
                             }
                             pos += sub.len();
                         } else {
-                            let mut cur = pos;
-                            for sc in sub.chars() {
-                                let Some(tc) = text[cur..].chars().next() else {
-                                    return MiniOutcome::Backtrack;
-                                };
-                                if !chars_eq_ci(tc, sc, *ascii_aa) {
-                                    return MiniOutcome::Backtrack;
-                                }
-                                cur += tc.len_utf8();
-                            }
-                            pos = cur;
+                            let Some(next_pos) = match_backref_ci_full(text, pos, sub, *ascii_aa) else {
+                                return MiniOutcome::Backtrack;
+                            };
+                            pos = next_pos;
                         }
                     } else {
                         if !hay[pos..].starts_with(sub.as_bytes()) {
@@ -3365,38 +3991,15 @@ pub fn normalize_perl_regex(
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
             last_atom_start = out.len();
-            // Single-element Unicode multi-char casefold class like `[\x{00DF}]`, `[\x{1E9E}]`, `[\x{0130}]`
-            if cur_i
-                && cur_charset != CharsetMode::AsciiAA
-                && ci_expand_count < 16
-                && bytes.get(i + 1) == Some(&b'\\')
-                && bytes.get(i + 2) == Some(&b'x')
-                && bytes.get(i + 3) == Some(&b'{')
-            {
-                if let Some(rel_end) = pattern[i + 4..].find('}') {
-                    let close_brace = i + 4 + rel_end;
-                    if bytes.get(close_brace + 1) == Some(&b']')
-                        && !is_quantifier_byte(bytes.get(close_brace + 2).copied())
-                    {
-                        let raw_hex = &pattern[i + 4..close_brace];
-                        let cleaned: String = raw_hex
-                            .chars()
-                            .filter(|c| !matches!(c, '_' | ' ' | '\t'))
-                            .collect();
-                        if let Ok(cp) = u32::from_str_radix(&cleaned, 16) {
-                            if cp == 0x00DF || cp == 0x1E9E {
-                                out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
-                                ci_expand_count += 1;
-                                i = close_brace + 2;
-                                continue;
-                            } else if cp == 0x0130 {
-                                out.push_str("(?:i\u{0307}|\u{0130})");
-                                ci_expand_count += 1;
-                                i = close_brace + 2;
-                                continue;
-                            }
-                        }
-                    }
+            // Positive or negated Unicode multi-char casefold class
+            if cur_i && ci_expand_count < 16 {
+                if let Some((expanded, end_pos)) =
+                    try_expand_ci_multifold_class(pattern, i, cur_charset == CharsetMode::AsciiAA)
+                {
+                    out.push_str(&expanded);
+                    ci_expand_count += 1;
+                    i = end_pos;
+                    continue;
                 }
             }
             in_char_class = true;
@@ -3569,6 +4172,16 @@ pub fn normalize_perl_regex(
                 // \x{...} (with optional `_` / whitespace inside) and \xNN
                 b'x' => {
                     last_atom_start = out.len();
+                    if cur_i && ci_expand_count < 16 {
+                        if let Some((exp, end_pos)) =
+                            try_expand_ci_multifold_seq(pattern, i, cur_charset == CharsetMode::AsciiAA)
+                        {
+                            out.push_str(exp);
+                            ci_expand_count += 1;
+                            i = end_pos;
+                            continue;
+                        }
+                    }
                     if bytes.get(i + 2) == Some(&b'{') {
                         if let Some(rel_end) = pattern[i + 3..].find('}') {
                             let raw_hex = &pattern[i + 3..i + 3 + rel_end];
@@ -3577,68 +4190,6 @@ pub fn normalize_perl_regex(
                                 .filter(|c| !matches!(c, '_' | ' ' | '\t'))
                                 .collect();
                             let end = i + 3 + rel_end + 1;
-                            if let Ok(cp) = u32::from_str_radix(&cleaned, 16) {
-                                if cur_i
-                                    && cur_charset != CharsetMode::AsciiAA
-                                    && ci_expand_count < 16
-                                {
-                                    if cp == 0x00DF || cp == 0x1E9E {
-                                        out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
-                                        ci_expand_count += 1;
-                                        i = end;
-                                        continue;
-                                    } else if cp == 0x0130 {
-                                        out.push_str("(?:i\u{0307}|\u{0130})");
-                                        ci_expand_count += 1;
-                                        i = end;
-                                        continue;
-                                    } else if (cp == 0x0073 || cp == 0x0053)
-                                        && bytes.get(end) == Some(&b'\\')
-                                        && bytes.get(end + 1) == Some(&b'x')
-                                        && bytes.get(end + 2) == Some(&b'{')
-                                    {
-                                        if let Some(rel2) = pattern[end + 3..].find('}') {
-                                            let end2 = end + 3 + rel2 + 1;
-                                            let c2: String = pattern[end + 3..end + 3 + rel2]
-                                                .chars()
-                                                .filter(|c| !matches!(c, '_' | ' ' | '\t'))
-                                                .collect();
-                                            if let Ok(cp2) = u32::from_str_radix(&c2, 16) {
-                                                if (cp2 == 0x0073 || cp2 == 0x0053)
-                                                    && !is_quantifier_byte(bytes.get(end2).copied())
-                                                {
-                                                    out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
-                                                    ci_expand_count += 1;
-                                                    i = end2;
-                                                    continue;
-                                                }
-                                            }
-                                        }
-                                    } else if (cp == 0x0069 || cp == 0x0049)
-                                        && bytes.get(end) == Some(&b'\\')
-                                        && bytes.get(end + 1) == Some(&b'x')
-                                        && bytes.get(end + 2) == Some(&b'{')
-                                    {
-                                        if let Some(rel2) = pattern[end + 3..].find('}') {
-                                            let end2 = end + 3 + rel2 + 1;
-                                            let c2: String = pattern[end + 3..end + 3 + rel2]
-                                                .chars()
-                                                .filter(|c| !matches!(c, '_' | ' ' | '\t'))
-                                                .collect();
-                                            if let Ok(cp2) = u32::from_str_radix(&c2, 16) {
-                                                if cp2 == 0x0307
-                                                    && !is_quantifier_byte(bytes.get(end2).copied())
-                                                {
-                                                    out.push_str("(?:i\u{0307}|\u{0130})");
-                                                    ci_expand_count += 1;
-                                                    i = end2;
-                                                    continue;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             out.push_str("\\x{");
                             out.push_str(&cleaned);
                             out.push('}');
@@ -3790,6 +4341,9 @@ pub fn normalize_perl_regex(
                 {
                     last_atom_start = out.len();
                     needs_fancy = true;
+                    if cur_i {
+                        needs_perl_vm = true;
+                    }
                     let close_ch = match bytes[i + 2] {
                         b'<' => '>',
                         b'\'' => '\'',
@@ -3838,7 +4392,7 @@ pub fn normalize_perl_regex(
                         needs_fancy = true;
                         let is_self_or_fwd = g > capture_count
                             || group_meta_stack.iter().any(|&(cg, _)| cg == g);
-                        if is_self_or_fwd || has_named_caps {
+                        if is_self_or_fwd || has_named_caps || cur_i {
                             needs_perl_vm = true;
                         }
                         out.push('\\');
@@ -4545,127 +5099,20 @@ pub fn normalize_perl_regex(
             }
         }
 
-        // Full multi-char Unicode casefolding under /i (e.g. `ß` <-> `ss`, `ﬁ` <-> `fi`)
-        if cur_i && cur_charset != CharsetMode::AsciiAA && ci_expand_count < 16 {
-            if i + 3 <= bytes.len()
-                && bytes[i..i + 3].eq_ignore_ascii_case(b"ffi")
-                && !is_quantifier_byte(bytes.get(i + 3).copied())
+        // Full multi-char Unicode casefolding under /i (e.g. `ß` <-> `ss`, `ﬁ` <-> `fi`, Greek/Armenian)
+        if cur_i && ci_expand_count < 16 {
+            if let Some((exp, end_pos)) =
+                try_expand_ci_multifold_seq(pattern, i, cur_charset == CharsetMode::AsciiAA)
             {
                 last_atom_start = out.len();
-                out.push_str("(?:ffi|\u{FB03})");
+                out.push_str(exp);
                 ci_expand_count += 1;
-                i += 3;
+                i = end_pos;
                 continue;
-            }
-            if i + 3 <= bytes.len()
-                && bytes[i..i + 3].eq_ignore_ascii_case(b"ffl")
-                && !is_quantifier_byte(bytes.get(i + 3).copied())
-            {
-                last_atom_start = out.len();
-                out.push_str("(?:ffl|\u{FB04})");
-                ci_expand_count += 1;
-                i += 3;
-                continue;
-            }
-            if i + 2 <= bytes.len() && !is_quantifier_byte(bytes.get(i + 2).copied()) {
-                let pair = &bytes[i..i + 2];
-                if pair.eq_ignore_ascii_case(b"ss") {
-                    last_atom_start = out.len();
-                    out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
-                    ci_expand_count += 1;
-                    i += 2;
-                    continue;
-                }
-                if pair.eq_ignore_ascii_case(b"fi") {
-                    last_atom_start = out.len();
-                    out.push_str("(?:fi|\u{FB01})");
-                    ci_expand_count += 1;
-                    i += 2;
-                    continue;
-                }
-                if pair.eq_ignore_ascii_case(b"fl") {
-                    last_atom_start = out.len();
-                    out.push_str("(?:fl|\u{FB02})");
-                    ci_expand_count += 1;
-                    i += 2;
-                    continue;
-                }
-                if pair.eq_ignore_ascii_case(b"ff") {
-                    last_atom_start = out.len();
-                    out.push_str("(?:ff|\u{FB00})");
-                    ci_expand_count += 1;
-                    i += 2;
-                    continue;
-                }
-                if pair.eq_ignore_ascii_case(b"st") {
-                    last_atom_start = out.len();
-                    out.push_str("(?:st|\u{FB05}|\u{FB06})");
-                    ci_expand_count += 1;
-                    i += 2;
-                    continue;
-                }
             }
         }
 
         let ch = pattern[i..].chars().next().unwrap();
-        if cur_i
-            && cur_charset != CharsetMode::AsciiAA
-            && ci_expand_count < 16
-            && !is_quantifier_byte(bytes.get(i + ch.len_utf8()).copied())
-        {
-            match ch {
-                '\u{00DF}' | '\u{1E9E}' => {
-                    last_atom_start = out.len();
-                    out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
-                    ci_expand_count += 1;
-                    i += ch.len_utf8();
-                    continue;
-                }
-                '\u{FB00}' => {
-                    last_atom_start = out.len();
-                    out.push_str("(?:ff|\u{FB00})");
-                    ci_expand_count += 1;
-                    i += ch.len_utf8();
-                    continue;
-                }
-                '\u{FB01}' => {
-                    last_atom_start = out.len();
-                    out.push_str("(?:fi|\u{FB01})");
-                    ci_expand_count += 1;
-                    i += ch.len_utf8();
-                    continue;
-                }
-                '\u{FB02}' => {
-                    last_atom_start = out.len();
-                    out.push_str("(?:fl|\u{FB02})");
-                    ci_expand_count += 1;
-                    i += ch.len_utf8();
-                    continue;
-                }
-                '\u{FB03}' => {
-                    last_atom_start = out.len();
-                    out.push_str("(?:ffi|\u{FB03})");
-                    ci_expand_count += 1;
-                    i += ch.len_utf8();
-                    continue;
-                }
-                '\u{FB04}' => {
-                    last_atom_start = out.len();
-                    out.push_str("(?:ffl|\u{FB04})");
-                    ci_expand_count += 1;
-                    i += ch.len_utf8();
-                    continue;
-                }
-                '\u{FB05}' | '\u{FB06}' => {
-                    last_atom_start = out.len();
-                    out.push_str("(?:st|\u{FB05}|\u{FB06})");
-                    ci_expand_count += 1;
-                    i += ch.len_utf8();
-                    continue;
-                }
-                _ => {}
-            }
-        }
         if !(cur_x && ch.is_ascii_whitespace()) {
             last_closed_cap = false;
             last_closed_had_opt_cap = false;

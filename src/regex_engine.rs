@@ -17,6 +17,8 @@ pub enum UnicodePropKind {
     Ll,
     Nd,
     Alphabetic,
+    Word,
+    Space,
 }
 
 pub struct AnchoredTokenSpec {
@@ -53,6 +55,8 @@ pub struct LexerBranch {
 pub enum AnchoredTokenKind {
     /// `\G\s*` — pure whitespace skip (used heavily by recursive-descent parsers like JSON/C/SQL)
     SkipWs,
+    /// `\G\s+` — one-or-more whitespace skip without DFA allocation
+    SkipWsOne,
     /// `\G(?:\s*)#.*$` (multiline or singleline)
     CommentLine { multiline: bool },
     /// `\G(?:\s*)([a-zA-Z_]\w*)`
@@ -382,6 +386,7 @@ pub enum RegexBackend {
     /// patterns (`\A(?:<rest>)` matched against `&text[start_byte..]`), with an optional sound
     /// 256-bit first-byte pre-filter (`first_bytes`), per-regex reusable capture locations,
     /// and lazy UTF-8 `regex::Regex` fallback on non-ASCII inputs.
+    AnchoredGMini(Box<MiniProg>),
     AnchoredGBytes {
         re: regex::bytes::Regex,
         first_bytes: Option<[u64; 4]>,
@@ -447,6 +452,8 @@ fn match_unicode_prop(ch: char, kind: UnicodePropKind) -> bool {
         UnicodePropKind::Ll => is_unicode_ll(ch),
         UnicodePropKind::Nd => is_unicode_nd(ch),
         UnicodePropKind::Alphabetic => ch.is_alphabetic(),
+        UnicodePropKind::Word => is_perl_word_char(ch),
+        UnicodePropKind::Space => is_perl_space_char(ch),
     }
 }
 
@@ -1078,7 +1085,7 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
 }
 
 fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBackend, Vec<Option<String>>)> {
-    if flags.case_insensitive || flags.multiline || flags.singleline || flags.extended {
+    if flags.case_insensitive || flags.multiline || flags.singleline || flags.extended || flags.ascii_aa || flags.no_capture {
         return None;
     }
     let (inner, capture) = if let Some(s) = pattern.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -1097,8 +1104,10 @@ fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
     let kind = match prop_s {
         r"\p{Lu}" => UnicodePropKind::Lu,
         r"\p{Ll}" => UnicodePropKind::Ll,
-        r"\p{Nd}" => UnicodePropKind::Nd,
+        r"\p{Nd}" | r"\d" => UnicodePropKind::Nd,
         r"\p{Alphabetic}" => UnicodePropKind::Alphabetic,
+        r"\w" => UnicodePropKind::Word,
+        r"\s" => UnicodePropKind::Space,
         _ => return None,
     };
     let caps = if capture { vec![None] } else { Vec::new() };
@@ -1486,6 +1495,26 @@ fn try_compile_anchored_g_bytes(
         return None;
     }
     let unicode_norm = format!(r"\A(?:{})", norm_rest);
+    if rest.len() <= 32 && !has_end_anchor && !rest.contains('|') {
+        if let Some(mini) = try_compile_mini(
+            &unicode_norm,
+            (
+                flags.case_insensitive,
+                flags.multiline,
+                flags.singleline,
+                flags.extended,
+                flags.is_ascii_aa(),
+            ),
+            true,
+        ) {
+            let capture_names = if perl_capture_names.len() == mini.num_caps {
+                perl_capture_names
+            } else {
+                vec![None; mini.num_caps]
+            };
+            return Some((RegexBackend::AnchoredGMini(Box::new(mini)), capture_names));
+        }
+    }
     let re = regex::bytes::RegexBuilder::new(&unicode_norm)
         .unicode(false)
         .dfa_size_limit(8 * 1024)
@@ -1779,6 +1808,15 @@ fn extract_anchored_token(
         }
     }
 
+    if after_g == r"\s+" {
+        return Some((
+            RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                skip_ws: true,
+                kind: AnchoredTokenKind::SkipWsOne,
+            }),
+            Vec::new(),
+        ));
+    }
     let (skip_ws, rest) = if let Some(r) = after_g.strip_prefix(r"\s*") {
         if r.is_empty() {
             return Some((
@@ -4210,7 +4248,7 @@ impl CompiledRegex {
                 | RegexBackend::BytesFast { .. }
                 | RegexBackend::AsciiFast { .. }
                 | RegexBackend::Fast(_)
-        ) || matches!(&self.backend, RegexBackend::Mini(m) if m.is_linear)
+        ) || matches!(&self.backend, RegexBackend::Mini(m) | RegexBackend::AnchoredGMini(m) if m.is_linear)
     }
 
     pub fn to_perl_string(&self) -> String {
@@ -4669,6 +4707,17 @@ impl CompiledRegex {
                         captures: Vec::new(),
                         named: Vec::new(),
                     }),
+                    AnchoredTokenKind::SkipWsOne => {
+                        if pos > start_byte {
+                            Some(MatchResult {
+                                full_span: (start_byte, pos),
+                                captures: Vec::new(),
+                                named: Vec::new(),
+                            })
+                        } else {
+                            None
+                        }
+                    }
                     AnchoredTokenKind::NumberDec { capture, signed } => {
                         let num_start = pos;
                         let mut p = pos;
@@ -5737,6 +5786,22 @@ impl CompiledRegex {
                         named: Vec::new(),
                     })
                 }
+            }
+            RegexBackend::AnchoredGMini(prog) => {
+                let mut m = prog.find_from(&text[start_byte..], 0, &self.capture_names)?;
+                m.full_span.0 += start_byte;
+                m.full_span.1 += start_byte;
+                for c in &mut m.captures {
+                    if let Some((s, e)) = c {
+                        *s += start_byte;
+                        *e += start_byte;
+                    }
+                }
+                Some(MatchResult {
+                    full_span: m.full_span,
+                    captures: m.captures,
+                    named: m.named,
+                })
             }
             RegexBackend::AnchoredGBytes {
                 re,

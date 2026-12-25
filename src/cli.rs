@@ -8,6 +8,25 @@ use crate::parser::Parser;
 use crate::stdlib;
 use crate::vm::Vm;
 
+#[derive(Clone, Debug)]
+pub struct PreloadMod {
+    pub mod_name: String,
+    pub negated: bool,
+    pub call_import: bool,
+    pub import_args: Option<String>,
+    pub raw_tail: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum DebuggerSpec {
+    Default,
+    Module {
+        mod_name: String,
+        negated: bool,
+        import_args: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RunConfig {
     pub eval_exprs: Vec<String>,
@@ -19,26 +38,43 @@ pub struct RunConfig {
     pub field_sep: Option<String>,
     pub line_end: bool,
     pub irs_override: Option<Option<String>>, // Some(None) => slurp (-0777)
+    pub ors_override: Option<Option<String>>, // $\ set by -l or -l<octal>
     pub inplace_ext: Option<String>,
     pub extract_script: Option<String>,
     pub inc_dirs: Vec<String>,
-    pub preload_mods: Vec<(String, Option<String>)>,
+    pub preload_mods: Vec<PreloadMod>,
+    pub debugger: Option<DebuggerSpec>,
     pub warnings: bool,
+    pub warnings_all: bool,
+    pub warnings_none: bool,
     pub taint_mode: i8,
     pub unicode_flags: Option<u32>,
     pub unicode_raw: Option<String>,
     pub check_only: bool,
     pub switch_vars: bool,
     pub enable_features: bool,
+    pub show_help: bool,
     pub show_version: bool,
     pub show_version_long: bool,
+    pub version_query: Option<String>,
     pub gc_stats: bool,
     pub disasm: bool,
+    pub perl5db_code: Option<String>,
 }
 
 impl RunConfig {
     pub fn parse(args: &[String]) -> Result<Self, String> {
+        Self::parse_inner(args, None, false, None)
+    }
+
+    fn parse_inner(
+        args: &[String],
+        initial_irs: Option<Option<String>>,
+        in_shebang: bool,
+        shebang_script: Option<&str>,
+    ) -> Result<Self, String> {
         let mut cfg = RunConfig::default();
+        cfg.irs_override = initial_irs;
         let mut i = 0;
 
         while i < args.len() {
@@ -47,12 +83,12 @@ impl RunConfig {
                 i += 1;
                 break;
             }
-            if arg == "--gc-stats" {
+            if !in_shebang && arg == "--gc-stats" {
                 cfg.gc_stats = true;
                 i += 1;
                 continue;
             }
-            if arg == "--disasm" {
+            if !in_shebang && arg == "--disasm" {
                 cfg.disasm = true;
                 i += 1;
                 continue;
@@ -64,9 +100,24 @@ impl RunConfig {
             let chars: Vec<char> = arg[1..].chars().collect();
             let mut j = 0;
             while j < chars.len() {
-                match chars[j] {
+                let sw = chars[j];
+                if in_shebang {
+                    let sname = shebang_script.unwrap_or("-e");
+                    if matches!(sw, 'e' | 'f' | 'x' | 'E' | 'S' | 'V') {
+                        return Err(format!(
+                            "Can't emulate -{} on #! line at {} line 1.",
+                            sw, sname
+                        ));
+                    }
+                    if matches!(sw, 'm' | 'M') {
+                        return Err(format!(
+                            "Too late for \"-{}\" option at {} line 1.",
+                            sw, sname
+                        ));
+                    }
+                }
+                match sw {
                     'e' | 'E' => {
-                        let sw = chars[j];
                         if sw == 'E' {
                             cfg.enable_features = true;
                         }
@@ -109,9 +160,68 @@ impl RunConfig {
                         cfg.field_sep = Some(sep);
                         break;
                     }
-                    'l' => cfg.line_end = true,
+                    'l' => {
+                        cfg.line_end = true;
+                        let mut k = j + 1;
+                        if k + 1 < chars.len()
+                            && chars[k] == '0'
+                            && (chars[k + 1] == 'x' || chars[k + 1] == 'X')
+                        {
+                            let mut h = k + 2;
+                            while h < chars.len() && chars[h].is_ascii_hexdigit() {
+                                h += 1;
+                            }
+                            let hex_str: String = chars[k + 2..h].iter().collect();
+                            if let Ok(code) = u32::from_str_radix(&hex_str, 16) {
+                                if let Some(ch) = char::from_u32(code) {
+                                    cfg.ors_override = Some(Some(ch.to_string()));
+                                }
+                            }
+                            j = h;
+                            continue;
+                        }
+                        while k < chars.len() && ('0'..='7').contains(&chars[k]) {
+                            k += 1;
+                        }
+                        if k > j + 1 {
+                            let oct_str: String = chars[j + 1..k].iter().collect();
+                            if let Ok(code) = u32::from_str_radix(&oct_str, 8) {
+                                if let Some(ch) = char::from_u32(code) {
+                                    cfg.ors_override = Some(Some(ch.to_string()));
+                                }
+                            }
+                            j = k;
+                            continue;
+                        }
+                        let current_irs = match &cfg.irs_override {
+                            None => Some("\n".to_owned()),
+                            Some(opt) => opt.clone(),
+                        };
+                        cfg.ors_override = Some(current_irs);
+                    }
                     '0' => {
                         let mut k = j + 1;
+                        if k + 1 < chars.len()
+                            && chars[k] == 'x'
+                            || (k < chars.len() && chars[k] == 'X')
+                        {
+                            let mut h = k + 1;
+                            while h < chars.len() && chars[h].is_ascii_hexdigit() {
+                                h += 1;
+                            }
+                            let hex_str: String = chars[k + 1..h].iter().collect();
+                            if let Ok(code) = u32::from_str_radix(&hex_str, 16) {
+                                if code == 0 {
+                                    cfg.irs_override = Some(Some(String::new()));
+                                } else if code >= 0o400 {
+                                    cfg.irs_override = Some(None);
+                                } else if let Some(ch) = char::from_u32(code) {
+                                    cfg.irs_override = Some(Some(ch.to_string()));
+                                }
+                            }
+                            j = h;
+                            continue;
+                        }
                         while k < chars.len() && ('0'..='7').contains(&chars[k]) {
                             k += 1;
                         }
@@ -155,22 +265,43 @@ impl RunConfig {
                         } else {
                             i += 1;
                             if i >= args.len() {
-                                return Err(format!("Missing argument to -{}", chars[j]));
+                                return Err(format!("Missing argument to -{}", sw));
                             }
                             args[i].clone()
                         };
-                        if let Some((m, imp)) = spec.split_once('=') {
-                            cfg.preload_mods.push((m.to_owned(), Some(imp.to_owned())));
-                        } else {
-                            cfg.preload_mods.push((spec, None));
+                        let pm = parse_module_switch(sw, &spec)?;
+                        cfg.preload_mods.push(pm);
+                        break;
+                    }
+                    'w' => {
+                        if !cfg.warnings_none {
+                            cfg.warnings = true;
+                        }
+                    }
+                    'W' => {
+                        cfg.warnings = true;
+                        cfg.warnings_all = true;
+                        cfg.warnings_none = false;
+                    }
+                    'X' => {
+                        cfg.warnings = false;
+                        cfg.warnings_all = false;
+                        cfg.warnings_none = true;
+                    }
+                    'c' => cfg.check_only = true,
+                    'h' | '?' => {
+                        cfg.show_help = true;
+                        break;
+                    }
+                    'v' => cfg.show_version = true,
+                    'V' => {
+                        cfg.show_version_long = true;
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if let Some(q) = rest.strip_prefix(':') {
+                            cfg.version_query = Some(q.to_owned());
                         }
                         break;
                     }
-                    'w' | 'W' => cfg.warnings = true,
-                    'X' => cfg.warnings = false,
-                    'c' => cfg.check_only = true,
-                    'v' => cfg.show_version = true,
-                    'V' => cfg.show_version_long = true,
                     's' => cfg.switch_vars = true,
                     'T' => cfg.taint_mode = 1,
                     'x' => {
@@ -191,9 +322,35 @@ impl RunConfig {
                         cfg.unicode_raw = Some(format!("C{}", rest));
                         break;
                     }
-                    'd' | 'D' => break,
+                    'd' => {
+                        let mut k = j + 1;
+                        if k < chars.len() && chars[k] == 't' {
+                            k += 1;
+                        }
+                        if k < chars.len() && chars[k] == ':' {
+                            let spec: String = chars[k + 1..].iter().collect();
+                            cfg.debugger = Some(parse_debugger_module(&spec));
+                            break;
+                        }
+                        if cfg.debugger.is_none() {
+                            cfg.debugger = Some(DebuggerSpec::Default);
+                        }
+                        j = k;
+                        continue;
+                    }
+                    'D' => break,
                     other => {
-                        return Err(format!("Unrecognized switch: -{}", other));
+                        if in_shebang {
+                            let sname = shebang_script.unwrap_or("-e");
+                            return Err(format!(
+                                "Unrecognized switch: -{}  (-h will show valid options) at {} line 1.",
+                                other, sname
+                            ));
+                        }
+                        return Err(format!(
+                            "Unrecognized switch: -{}  (-h will show valid options).",
+                            other
+                        ));
                     }
                 }
                 j += 1;
@@ -238,38 +395,69 @@ impl RunConfig {
         if sw_args.is_empty() {
             return Ok(());
         }
-        match RunConfig::parse(&sw_args) {
-            Ok(sb) => {
-                if let Some(sb_u) = sb.unicode_flags {
-                    let cli_u = self.unicode_flags.unwrap_or(0);
-                    if sb_u != cli_u {
-                        let raw = sb.unicode_raw.as_deref().unwrap_or("C");
-                        return Err(format!(
-                            "Too late for \"-{}\" option at {} line 1.",
-                            raw, script_name
-                        ));
-                    }
-                }
-                if sb.loop_n { self.loop_n = true; }
-                if sb.loop_p { self.loop_p = true; }
-                if sb.autosplit { self.autosplit = true; }
-                if sb.field_sep.is_some() && self.field_sep.is_none() { self.field_sep = sb.field_sep; }
-                if sb.line_end { self.line_end = true; }
-                if sb.irs_override.is_some() && self.irs_override.is_none() { self.irs_override = sb.irs_override; }
-                if sb.inplace_ext.is_some() && self.inplace_ext.is_none() { self.inplace_ext = sb.inplace_ext; }
-                if sb.warnings { self.warnings = true; }
-                if sb.taint_mode != 0 && self.taint_mode == 0 { self.taint_mode = sb.taint_mode; }
-                if sb.switch_vars { self.switch_vars = true; }
-                if sb.enable_features { self.enable_features = true; }
-                self.inc_dirs.extend(sb.inc_dirs);
-                self.preload_mods.extend(sb.preload_mods);
-            }
-            Err(e) => {
-                if e.contains("for -C option") {
-                    return Err(e);
-                }
+        let sb = RunConfig::parse_inner(
+            &sw_args,
+            self.irs_override.clone(),
+            true,
+            Some(script_name),
+        )?;
+        if let Some(sb_u) = sb.unicode_flags {
+            let cli_u = self.unicode_flags.unwrap_or(0);
+            if sb_u != cli_u {
+                let raw = sb.unicode_raw.as_deref().unwrap_or("C");
+                return Err(format!(
+                    "Too late for \"-{}\" option at {} line 1.",
+                    raw, script_name
+                ));
             }
         }
+        if sb.loop_n {
+            self.loop_n = true;
+        }
+        if sb.loop_p {
+            self.loop_p = true;
+        }
+        if sb.autosplit {
+            self.autosplit = true;
+        }
+        if sb.field_sep.is_some() && self.field_sep.is_none() {
+            self.field_sep = sb.field_sep;
+        }
+        if sb.line_end {
+            self.line_end = true;
+        }
+        if sb.ors_override.is_some() && self.ors_override.is_none() {
+            self.ors_override = sb.ors_override;
+        }
+        if sb.irs_override.is_some() && self.irs_override.is_none() {
+            self.irs_override = sb.irs_override;
+        }
+        if sb.inplace_ext.is_some() && self.inplace_ext.is_none() {
+            self.inplace_ext = sb.inplace_ext;
+        }
+        if sb.warnings_none {
+            self.warnings = false;
+            self.warnings_none = true;
+        } else if sb.warnings_all {
+            self.warnings = true;
+            self.warnings_all = true;
+        } else if sb.warnings && !self.warnings_none {
+            self.warnings = true;
+        }
+        if sb.taint_mode != 0 && self.taint_mode == 0 {
+            self.taint_mode = sb.taint_mode;
+        }
+        if sb.switch_vars {
+            self.switch_vars = true;
+        }
+        if sb.enable_features {
+            self.enable_features = true;
+        }
+        if sb.debugger.is_some() && self.debugger.is_none() {
+            self.debugger = sb.debugger;
+        }
+        self.inc_dirs.extend(sb.inc_dirs);
+        self.preload_mods.extend(sb.preload_mods);
         Ok(())
     }
 
@@ -277,20 +465,12 @@ impl RunConfig {
         self.build_source_with_stdin(None)
     }
 
-    fn build_source_with_stdin(&mut self, stdin_override: Option<&[u8]>) -> Result<(String, String), String> {
+    fn build_source_with_stdin(
+        &mut self,
+        stdin_override: Option<&[u8]>,
+    ) -> Result<(String, String), String> {
         let (mut body, name) = if !self.eval_exprs.is_empty() {
-            let mut joined = String::new();
-            for (idx, expr) in self.eval_exprs.iter().enumerate() {
-                if idx > 0 {
-                    if self.eval_exprs[idx - 1].starts_with("#!") {
-                        joined.push('\n');
-                    } else {
-                        joined.push_str(";\n");
-                    }
-                }
-                joined.push_str(expr);
-            }
-            (joined, "-e".to_owned())
+            (self.eval_exprs.join("\n"), "-e".to_owned())
         } else if let Some(ref p) = self.script_path {
             if p == "-" {
                 if let Some(bytes) = stdin_override {
@@ -309,17 +489,15 @@ impl RunConfig {
                 let s = crate::vm::decode_perl_source_bytes(&bytes);
                 (s, p.clone())
             }
+        } else if let Some(in_bytes) = stdin_override {
+            (crate::vm::decode_perl_source_bytes(in_bytes), "-".to_owned())
         } else {
-            if let Some(in_bytes) = stdin_override {
-                (crate::vm::decode_perl_source_bytes(in_bytes), "-".to_owned())
-            } else {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                std::io::stdin()
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| format!("Failed reading stdin: {}", e))?;
-                (crate::vm::decode_perl_source_bytes(&bytes), "-".to_owned())
-            }
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("Failed reading stdin: {}", e))?;
+            (crate::vm::decode_perl_source_bytes(&bytes), "-".to_owned())
         };
 
         // Handle `-x[dir]` script extraction: skip everything up to first `#!...perl` line
@@ -346,7 +524,7 @@ impl RunConfig {
             }
         }
 
-        // Parse and strip shebang line
+        // Parse and strip shebang line (preserving leading `\n` so line numbers stay exact)
         if body.starts_with("#!") {
             if let Some(nl) = body.find('\n') {
                 let first_line = body[..nl].to_owned();
@@ -361,11 +539,19 @@ impl RunConfig {
 
         // Wrap body in `-n` / `-p` / `-a` / `-l` loop if requested (preserving __DATA__/__END__)
         if self.loop_n || self.loop_p {
-            let (code_part, data_tail) = if let Some(pos) = body.find("\n__DATA__").or_else(|| body.find("\n__END__")) {
+            let (code_part, data_tail) = if let Some(pos) =
+                body.find("\n__DATA__").or_else(|| body.find("\n__END__"))
+            {
                 (&body[..pos], &body[pos..])
             } else {
                 (body.as_str(), "")
             };
+            let mut loop_prefix = String::new();
+            if self.inplace_ext.is_some() {
+                loop_prefix.push_str(
+                    "if (defined $^I && !@ARGV) { warn \"-i used with no filenames on the command line, reading from STDIN.\\n\"; }\n",
+                );
+            }
             let mut preamble = String::new();
             if self.line_end {
                 preamble.push_str("chomp;\n");
@@ -383,11 +569,547 @@ impl RunConfig {
             } else {
                 ""
             };
-            body = format!("while (<>) {{\n{}{}\n}}{}{}", preamble, code_part, cont, data_tail);
+            let escaped_name = escape_line_filename(&name);
+            body = format!(
+                "{}LINE: while (<>) {{\n{}#line 1 \"{}\"\n{}\n}}{}{}",
+                loop_prefix, preamble, escaped_name, code_part, cont, data_tail
+            );
+        }
+
+        // Prepend `-M`/`-m` and `-d` preamble statements (preserving line numbers via `#line`)
+        if !self.preload_mods.is_empty() || self.debugger.is_some() {
+            body = prepend_cli_preamble(self, &name, body);
         }
 
         Ok((body, name))
     }
+}
+
+#[cold]
+#[inline(never)]
+fn escape_line_filename(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cold]
+#[inline(never)]
+fn format_perl_import_list(args: &str) -> String {
+    let items: Vec<String> = args
+        .split(',')
+        .map(|part| {
+            let esc = part.replace('\\', "\\\\").replace('\'', "\\'");
+            format!("'{}'", esc)
+        })
+        .collect();
+    format!("({})", items.join(","))
+}
+
+#[cold]
+#[inline(never)]
+fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> String {
+    let mut pre = String::new();
+    for pm in &cfg.preload_mods {
+        let is_pragma = matches!(
+            pm.mod_name.as_str(),
+            "strict" | "warnings" | "utf8" | "integer" | "feature" | "mro" | "bytes" | "re"
+        );
+        if pm.negated {
+            if is_pragma {
+                if let Some(ref args) = pm.import_args {
+                    pre.push_str(&format!(
+                        "no {} {};\n",
+                        pm.mod_name,
+                        format_perl_import_list(args)
+                    ));
+                } else if let Some(ref tail) = pm.raw_tail {
+                    pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
+                } else if pm.call_import {
+                    pre.push_str(&format!("no {};\n", pm.mod_name));
+                } else {
+                    pre.push_str(&format!("no {} ();\n", pm.mod_name));
+                }
+            } else if !pm.call_import {
+                pre.push_str(&format!("BEGIN {{ require {}; }}\n", pm.mod_name));
+            } else if let Some(ref args) = pm.import_args {
+                pre.push_str(&format!(
+                    "BEGIN {{ require {}; {}->unimport{}; }}\n",
+                    pm.mod_name,
+                    pm.mod_name,
+                    format_perl_import_list(args)
+                ));
+            } else if let Some(ref tail) = pm.raw_tail {
+                pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
+            } else {
+                pre.push_str(&format!(
+                    "BEGIN {{ require {}; {}->unimport(); }}\n",
+                    pm.mod_name, pm.mod_name
+                ));
+            }
+        } else if let Some(ref args) = pm.import_args {
+            pre.push_str(&format!(
+                "use {} {};\n",
+                pm.mod_name,
+                format_perl_import_list(args)
+            ));
+        } else if let Some(ref tail) = pm.raw_tail {
+            pre.push_str(&format!("use {}{};\n", pm.mod_name, tail));
+        } else if pm.call_import {
+            pre.push_str(&format!("use {};\n", pm.mod_name));
+        } else {
+            pre.push_str(&format!("use {} ();\n", pm.mod_name));
+        }
+    }
+    if let Some(ref dbg) = cfg.debugger {
+        match dbg {
+            DebuggerSpec::Default => {
+                if let Some(ref code) = cfg.perl5db_code {
+                    pre.push_str("BEGIN {\n");
+                    pre.push_str(code);
+                    if !code.ends_with('\n') {
+                        pre.push('\n');
+                    }
+                    pre.push_str("}\n");
+                } else {
+                    pre.push_str("BEGIN { require 'perl5db.pl'; }\n");
+                }
+            }
+            DebuggerSpec::Module {
+                mod_name,
+                negated,
+                import_args,
+            } => {
+                if *negated {
+                    if let Some(args) = import_args {
+                        pre.push_str(&format!(
+                            "BEGIN {{ require {}; {}->unimport{}; }}\n",
+                            mod_name,
+                            mod_name,
+                            format_perl_import_list(args)
+                        ));
+                    } else {
+                        pre.push_str(&format!(
+                            "BEGIN {{ require {}; {}->unimport(); }}\n",
+                            mod_name, mod_name
+                        ));
+                    }
+                } else if let Some(args) = import_args {
+                    pre.push_str(&format!(
+                        "use {} {};BEGIN {{}}\n",
+                        mod_name,
+                        format_perl_import_list(args)
+                    ));
+                } else {
+                    // Matches Perl 5 `_<-e` line layout (`use Devel::Mod;BEGIN...`)
+                    pre.push_str(&format!("use {};BEGIN {{}}\n", mod_name));
+                }
+            }
+        }
+    }
+    let escaped_name = escape_line_filename(file_name);
+    format!("{}#line 1 \"{}\"\n{}", pre, escaped_name, body)
+}
+
+#[cold]
+#[inline(never)]
+fn is_valid_module_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes[0].is_ascii_digit() {
+        return bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b'.' || *b == b'_');
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            i += 1;
+        } else if bytes[i] == b':' {
+            if i + 2 >= bytes.len() || bytes[i + 1] != b':' {
+                return false;
+            }
+            i += 2;
+            if !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                return false;
+            }
+            i += 1;
+        } else if bytes[i] == b'\'' {
+            if i + 1 >= bytes.len() {
+                return false;
+            }
+            i += 1;
+            if !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                return false;
+            }
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn parse_module_switch(sw: char, spec: &str) -> Result<PreloadMod, String> {
+    let (negated, rest) = if let Some(r) = spec.strip_prefix('-') {
+        (true, r)
+    } else {
+        (false, spec)
+    };
+    if rest.is_empty() || rest.starts_with('=') || rest.starts_with(char::is_whitespace) {
+        return Err(format!("Module name required with -{} option", sw));
+    }
+    let eq_pos = rest.find('=');
+    let ws_pos = rest.find(char::is_whitespace);
+    let (mod_name, import_args, raw_tail) = match (eq_pos, ws_pos) {
+        (Some(ep), Some(wp)) if ep < wp => {
+            (&rest[..ep], Some(rest[ep + 1..].to_owned()), None)
+        }
+        (Some(ep), None) => (&rest[..ep], Some(rest[ep + 1..].to_owned()), None),
+        (_, Some(wp)) => (&rest[..wp], None, Some(rest[wp..].to_owned())),
+        (None, None) => (rest, None, None),
+    };
+    if !is_valid_module_name(mod_name) {
+        return Err(format!("Invalid module name {} with -{} option", mod_name, sw));
+    }
+    let call_import = sw == 'M' || import_args.is_some() || raw_tail.is_some();
+    Ok(PreloadMod {
+        mod_name: mod_name.to_owned(),
+        negated,
+        call_import,
+        import_args,
+        raw_tail,
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn parse_debugger_module(spec: &str) -> DebuggerSpec {
+    let (negated, rest) = if let Some(r) = spec.strip_prefix('-') {
+        (true, r)
+    } else {
+        (false, spec)
+    };
+    let (short_name, import_args) = if let Some((m, imp)) = rest.split_once('=') {
+        (m, Some(imp.to_owned()))
+    } else {
+        (rest, None)
+    };
+    DebuggerSpec::Module {
+        mod_name: format!("Devel::{}", short_name),
+        negated,
+        import_args,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
+    // 1. PERL_UNICODE (only if -C not specified on CLI and not taint mode)
+    if cfg.unicode_flags.is_none() && cfg.taint_mode <= 0 {
+        if let Ok(val) = std::env::var("PERL_UNICODE") {
+            let mask = parse_unicode_switch(&val)?;
+            cfg.unicode_flags = Some(mask);
+            cfg.unicode_raw = Some(format!("C{}", val));
+        }
+    }
+
+    // 2. PERL5OPT (ignored when -T taint mode is active on CLI)
+    if cfg.taint_mode <= 0 {
+        if let Ok(opt_str) = std::env::var("PERL5OPT") {
+            let trimmed = opt_str.trim();
+            if !trimmed.is_empty() {
+                if trimmed == "-T"
+                    || trimmed.starts_with("-T ")
+                    || trimmed.starts_with("-T\t")
+                {
+                    cfg.taint_mode = 1;
+                } else {
+                    let tokens: Vec<String> =
+                        trimmed.split_whitespace().map(|s| s.to_owned()).collect();
+                    validate_perl5opt_tokens(&tokens)?;
+                    let opt = RunConfig::parse(&tokens)?;
+                    if opt.warnings_none {
+                        cfg.warnings = false;
+                        cfg.warnings_none = true;
+                    } else if opt.warnings_all {
+                        cfg.warnings = true;
+                        cfg.warnings_all = true;
+                    } else if opt.warnings && !cfg.warnings_none {
+                        cfg.warnings = true;
+                    }
+                    if opt.taint_mode != 0 && cfg.taint_mode == 0 {
+                        cfg.taint_mode = opt.taint_mode;
+                    }
+                    if opt.unicode_flags.is_some() && cfg.unicode_flags.is_none() {
+                        cfg.unicode_flags = opt.unicode_flags;
+                        cfg.unicode_raw = opt.unicode_raw;
+                    }
+                    if opt.debugger.is_some() && cfg.debugger.is_none() {
+                        cfg.debugger = opt.debugger;
+                    }
+                    cfg.inc_dirs.extend(opt.inc_dirs);
+                    cfg.preload_mods.extend(opt.preload_mods);
+                }
+            }
+        }
+    }
+
+    // 3. PERL5LIB / PERLLIB (ignored under -T or -t)
+    if cfg.taint_mode == 0 {
+        let lib_env = match std::env::var("PERL5LIB") {
+            Ok(v) => Some(v),
+            Err(_) => std::env::var("PERLLIB").ok(),
+        };
+        if let Some(lib_str) = lib_env {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            for dir in lib_str.split(sep) {
+                if !dir.is_empty() {
+                    cfg.inc_dirs.push(dir.to_owned());
+                }
+            }
+        }
+    }
+
+    // 4. PERL5DB (when bare -d is active and not taint mode)
+    if cfg.taint_mode <= 0 {
+        if let Ok(code) = std::env::var("PERL5DB") {
+            if !code.is_empty() {
+                cfg.perl5db_code = Some(code);
+            }
+        }
+    }
+
+    // 5. PERL_HASH_SEED_DEBUG diagnostic output
+    if let Ok(dbg) = std::env::var("PERL_HASH_SEED_DEBUG") {
+        if !dbg.is_empty() && dbg != "0" {
+            emit_hash_seed_debug();
+        }
+    }
+
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn validate_perl5opt_tokens(tokens: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if !tok.starts_with('-') || tok == "-" {
+            return Err(format!("Illegal switch in PERL5OPT: {}", tok));
+        }
+        let chars: Vec<char> = tok[1..].chars().collect();
+        let mut j = 0;
+        while j < chars.len() {
+            let ch = chars[j];
+            match ch {
+                'C' | 'D' | 'I' | 'M' | 'm' => {
+                    if matches!(ch, 'I' | 'M' | 'm') && j + 1 >= chars.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                'd' => {
+                    let mut k = j + 1;
+                    if k < chars.len() && chars[k] == 't' {
+                        k += 1;
+                    }
+                    if k < chars.len() && chars[k] == ':' {
+                        break;
+                    }
+                    j = k;
+                    continue;
+                }
+                'U' | 'W' | 'X' | 't' | 'w' => {}
+                other => {
+                    return Err(format!("Illegal switch in PERL5OPT: -{}", other));
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn emit_hash_seed_debug() {
+    let raw_seed = std::env::var("PERL_HASH_SEED").ok();
+    let is_literal_zero = raw_seed.as_deref().map(|s| s.trim() == "0").unwrap_or(false);
+    let seed_hex = if let Some(ref raw) = raw_seed {
+        let s = raw.trim();
+        let hex_part = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        let mut digits: String = hex_part
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_lowercase())
+            .take(8)
+            .collect();
+        while digits.len() < 8 {
+            digits.push('0');
+        }
+        digits
+    } else {
+        let pid = std::process::id();
+        format!("{:08x}", pid.wrapping_mul(0x9e37_79b9) ^ 0x1234_abcd)
+    };
+    let perturb_mode: u8 = if let Ok(p) = std::env::var("PERL_PERTURB_KEYS") {
+        match p.trim() {
+            "0" | "NO" | "DISABLED" => 0,
+            "1" | "RANDOM" => 1,
+            "2" | "DETERMINISTIC" => 2,
+            _ => 2,
+        }
+    } else if raw_seed.is_some() {
+        if is_literal_zero { 0 } else { 2 }
+    } else {
+        1
+    };
+    let mode_name = match perturb_mode {
+        0 => "DISABLED",
+        1 => "RANDOM",
+        _ => "DETERMINISTIC",
+    };
+    eprintln!("HASH_FUNCTION = SIPHASH_1_3");
+    eprintln!("HASH_SEED = 0x{}", seed_hex);
+    eprintln!("PERTURB_KEYS = {} ({})", perturb_mode, mode_name);
+}
+
+#[cold]
+#[inline(never)]
+fn format_help_output() -> String {
+    concat!(
+        "\nUsage: ./perl [switches] [--] [programfile] [arguments]\n",
+        "  -0[octal/hexadecimal] specify record separator (\\0, if no argument)\n",
+        "  -a                    autosplit mode with -n or -p (splits $_ into @F)\n",
+        "  -C[number/list]       enables the listed Unicode features\n",
+        "  -c                    check syntax only (runs BEGIN and CHECK blocks)\n",
+        "  -d[t][:MOD]           run program under debugger or module Devel::MOD\n",
+        "  -D[number/letters]    set debugging flags (argument is a bit mask or alphabets)\n",
+        "  -e commandline        one line of program (several -e's allowed, omit programfile)\n",
+        "  -E commandline        like -e, but enables all optional features\n",
+        "  -f                    don't do $sitelib/sitecustomize.pl at startup\n",
+        "  -F/pattern/           split() pattern for -a switch (//'s are optional)\n",
+        "  -h                    print this help message\n",
+        "  -i[extension]         edit <> files in place (makes backup if extension supplied)\n",
+        "  -Idirectory           specify @INC/#include directory (several -I's allowed)\n",
+        "  -l[octnum]            enable line ending processing, specifies line terminator\n",
+        "  -[mM][-]module        execute \"use/no module...\" before executing program\n",
+        "  -n                    assume \"while (<>) { ... }\" loop around program\n",
+        "  -p                    assume loop like -n but print line also, like sed\n",
+        "  -s                    enable rudimentary parsing for switches after programfile\n",
+        "  -S                    look for programfile using PATH environment variable\n",
+        "  -t                    enable tainting warnings\n",
+        "  -T                    enable tainting checks\n",
+        "  -U                    allow unsafe operations\n",
+        "  -v                    print version, patchlevel and license\n",
+        "  -V[:variable]         print configuration summary (or a single Config.pm variable)\n",
+        "  -w                    enable many useful warnings\n",
+        "  -W                    enable all warnings\n",
+        "  -x[directory]         ignore text before #!perl line (optionally cd to directory)\n",
+        "  -X                    disable all warnings\n\n"
+    )
+    .to_owned()
+}
+
+#[cold]
+#[inline(never)]
+fn format_version_short() -> String {
+    format!(
+        "\nThis is perl 5, version 34, subversion 1 (v5.34.1) built for {}\n\
+         (perlrs {}, a Classic Perl 5 runtime written in pure Rust)\n\n\
+         Copyright 1987-2021, Larry Wall\n\n\
+         Perl may be copied only under the terms of either the Artistic License or the\n\
+         GNU General Public License, which may be found in the Perl 5 source kit.\n\n",
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
+    if let Some(pat) = query {
+        let mut vm = Vm::new();
+        vm.capture_stdout = Some(Vec::new());
+        vm.capture_stderr = Some(Vec::new());
+        let escaped = pat.replace('\\', "\\\\").replace('\'', "\\'");
+        let code = format!(
+            "use Config;\n\
+             my $pat = '{}';\n\
+             my @keys = sort grep {{ /^$pat$/ }} keys %Config::Config;\n\
+             if (@keys) {{\n\
+                 for my $k (@keys) {{\n\
+                     my $v = defined $Config::Config{{$k}} ? $Config::Config{{$k}} : 'undef';\n\
+                     print \"$k='$v';\\n\";\n\
+                 }}\n\
+             }} else {{\n\
+                 print \"$pat='UNKNOWN';\\n\";\n\
+             }}\n",
+            escaped
+        );
+        let _ = vm.run_source(&code, "-V");
+        return String::from_utf8_lossy(&vm.capture_stdout.take().unwrap_or_default()).into_owned();
+    }
+
+    let osname = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "MSWin32",
+        other => other,
+    };
+    let arch = std::env::consts::ARCH;
+    let mut out = format!(
+        "Summary of my perl5 (revision 5 version 34 subversion 1) configuration:\n\
+         \n\
+         \x20 Platform:\n\
+         \x20   osname={osname}\n\
+         \x20   osvers=20.0.0\n\
+         \x20   archname={arch}\n\
+         \x20   uname='{osname}'\n\
+         \x20   config_args=''\n\
+         \x20   hint=recommended\n\
+         \x20   useposix=true\n\
+         \x20   useperlio=define\n\
+         \x20   use64bitint=define\n\
+         \x20   use64bitall=define\n\
+         \x20 Compiler:\n\
+         \x20   cc='rustc'\n\
+         \x20   intsize=4\n\
+         \x20   longsize=8\n\
+         \x20   ptrsize=8\n\
+         \x20   doublesize=8\n\
+         \x20   byteorder=12345678\n\
+         \x20   ivtype='long'\n\
+         \x20   ivsize=8\n\
+         \x20   nvtype='double'\n\
+         \x20   nvsize=8\n\
+         \x20 Characteristics of this binary (from perlrs {pkg}):\n\
+         \x20   Compile-time options:\n\
+         \x20     USE_64_BIT_ALL\n\
+         \x20     USE_64_BIT_INT\n\
+         \x20     USE_LARGE_FILES\n\
+         \x20     USE_PERLIO\n\
+         \x20 Built under {osname}\n\
+         \x20 @INC:\n",
+        osname = osname,
+        arch = arch,
+        pkg = env!("CARGO_PKG_VERSION"),
+    );
+    for d in inc_dirs {
+        out.push_str(&format!("    {}\n", d));
+    }
+    out.push_str("    .\n");
+    out
 }
 
 fn format_check_error(err: &str, file_name: &str) -> String {
@@ -450,6 +1172,30 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         vm.prepend_inc(dir);
     }
 
+    // Populate $^V (v5.34.1) so `sprintf "%vd", $^V` works cleanly
+    let pv = vm.heap.alloc_str_slice("\x05\x22\x01");
+    vm.set_global_scalar(SymId::MAIN, SymId::PERL_V, pv);
+    vm.heap.release(pv);
+
+    // Sync `-i[ext]` into `$^I`
+    if let Some(ref ext) = cfg.inplace_ext {
+        vm.inplace_ext = Some(ext.clone());
+        let sym = vm.interner.intern("^I");
+        let v = vm.heap.alloc_str(ext.clone());
+        vm.set_global_scalar(SymId::MAIN, sym, v);
+        vm.heap.release(v);
+    }
+
+    // Initialize `$^P` when `-d` / `-d:Mod` is active
+    if cfg.debugger.is_some() {
+        let p_sym = vm.interner.intern("^P");
+        vm.set_global_scalar(
+            SymId::MAIN,
+            p_sym,
+            crate::value::Value::from_i48_unchecked(0x73f),
+        );
+    }
+
     let warn_val = crate::value::Value::from_i48_unchecked(if cfg.warnings { 1 } else { 0 });
     vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, warn_val);
     vm.taint_mode = cfg.taint_mode;
@@ -498,11 +1244,21 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         let _ = stdlib::load_module(vm, "feature", false, None, SymId::MAIN);
     }
 
-    if cfg.line_end {
+    if let Some(ref ors) = cfg.ors_override {
+        match ors {
+            None => vm.set_global_scalar(SymId::MAIN, SymId::ORS, crate::value::Value::UNDEF),
+            Some(s) => {
+                let sv = vm.heap.alloc_str(s.clone());
+                vm.set_global_scalar(SymId::MAIN, SymId::ORS, sv);
+                vm.heap.release(sv);
+            }
+        }
+    } else if cfg.line_end {
         let nl = vm.heap.alloc_str_slice("\n");
         vm.set_global_scalar(SymId::MAIN, SymId::ORS, nl);
         vm.heap.release(nl);
     }
+
     if let Some(ref irs) = cfg.irs_override {
         match irs {
             None => vm.set_global_scalar(SymId::MAIN, SymId::IRS, crate::value::Value::UNDEF),
@@ -513,9 +1269,14 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
             }
         }
     }
-    for (mod_name, imp) in &cfg.preload_mods {
-        if mod_name == "feature" {
-            let items: Vec<&str> = imp
+
+    for pm in &cfg.preload_mods {
+        if pm.negated {
+            continue;
+        }
+        if pm.mod_name == "feature" {
+            let items: Vec<&str> = pm
+                .import_args
                 .as_deref()
                 .map(|s| s.split(',').filter(|x| !x.is_empty()).collect())
                 .unwrap_or_default();
@@ -548,8 +1309,9 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
             }) {
                 vm.initial_bitwise = true;
             }
-        } else if mod_name == "mro" {
-            if imp
+        } else if pm.mod_name == "mro" {
+            if pm
+                .import_args
                 .as_deref()
                 .map(|s| s.split(',').any(|c| c == "c3"))
                 .unwrap_or(false)
@@ -557,15 +1319,20 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
                 vm.initial_mro_c3 = true;
             }
         }
-        let imp_args = imp.as_ref().map(|s| {
-            s.split(',')
-                .filter(|x| !x.is_empty())
-                .map(|x| vm.heap.alloc_str(x.to_owned()))
-                .collect::<Vec<_>>()
-        });
-        stdlib::load_module(vm, mod_name, false, imp_args, SymId::MAIN)?;
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn stderr_is_closed(vm: &Vm) -> bool {
+    let Some(io_id) = vm.get_std_io(SymId::STDERR) else {
+        return true;
+    };
+    matches!(
+        vm.heap.get(io_id),
+        Some(crate::gc::HeapObj::Io(io)) if matches!(io.inner, crate::gc::IoInner::Closed)
+    )
 }
 
 #[derive(Clone, Debug, Default)]
@@ -598,25 +1365,23 @@ pub fn execute_captured(
         }
     };
 
+    if cfg.show_help {
+        return CapturedRun {
+            stdout: format_help_output(),
+            exit_code: 0,
+            ..Default::default()
+        };
+    }
     if cfg.show_version {
         return CapturedRun {
-            stdout: format!(
-                "\nThis is perlrs {}, a Classic Perl 5 runtime written in pure Rust\n\
-                 (compatible with Perl 5 core semantics, Bacon-Rajan cycle collector, two-tier regex engine)\n\n",
-                env!("CARGO_PKG_VERSION")
-            ),
+            stdout: format_version_short(),
             exit_code: 0,
             ..Default::default()
         };
     }
     if cfg.show_version_long {
         return CapturedRun {
-            stdout: format!(
-                "Summary of perlrs {} (os={}, arch={})\n",
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            ),
+            stdout: format_version_long(cfg.version_query.as_deref(), &cfg.inc_dirs),
             exit_code: 0,
             ..Default::default()
         };
@@ -754,11 +1519,13 @@ pub fn execute_captured(
             if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
                 code_str.parse().unwrap_or(0)
             } else {
-                stderr.push_str(&if e.ends_with('\n') {
-                    e
-                } else {
-                    format!("{}\n", e)
-                });
+                if !stderr_is_closed(&vm) {
+                    stderr.push_str(&if e.ends_with('\n') {
+                        e
+                    } else {
+                        format!("{}\n", e)
+                    });
+                }
                 vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }
         }
@@ -782,21 +1549,21 @@ pub fn execute_cli(args: &[String]) -> i32 {
         }
     };
 
+    if let Err(e) = apply_env_to_config(&mut cfg) {
+        eprintln!("{}", e);
+        return 2;
+    }
+
+    if cfg.show_help {
+        print!("{}", format_help_output());
+        return 0;
+    }
     if cfg.show_version {
-        println!(
-            "\nThis is perlrs {}, a Classic Perl 5 runtime written in pure Rust\n\
-             (compatible with Perl 5 core semantics, Bacon-Rajan cycle collector, two-tier regex engine)\n",
-            env!("CARGO_PKG_VERSION")
-        );
+        print!("{}", format_version_short());
         return 0;
     }
     if cfg.show_version_long {
-        println!(
-            "Summary of perlrs {} (os={}, arch={})",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
+        print!("{}", format_version_long(cfg.version_query.as_deref(), &cfg.inc_dirs));
         return 0;
     }
 
@@ -848,7 +1615,9 @@ pub fn execute_cli(args: &[String]) -> i32 {
             if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
                 code_str.parse().unwrap_or(0)
             } else {
-                eprint!("{}", if e.ends_with('\n') { e } else { format!("{}\n", e) });
+                if !stderr_is_closed(&vm) {
+                    eprint!("{}", if e.ends_with('\n') { e } else { format!("{}\n", e) });
+                }
                 vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }
         }
@@ -893,12 +1662,6 @@ fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32
     let mut vm = Vm::new();
     vm.set_program_name(file_name);
     vm.inplace_ext = cfg.inplace_ext.clone();
-    if let Some(ref ext) = cfg.inplace_ext {
-        let sym = vm.interner.intern("^I");
-        let v = vm.heap.alloc_str(ext.clone());
-        vm.set_global_scalar(crate::intern::SymId::MAIN, sym, v);
-        vm.heap.release(v);
-    }
     if let Err(e) = apply_config_to_vm(&mut vm, cfg) {
         eprintln!("{}", e);
         return 2;

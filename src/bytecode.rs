@@ -562,6 +562,7 @@ pub enum Op {
     /// Assign `vm.list_buf` contents into array/hash container `dst`.
     AssignListToArray { dst: Reg },
     AssignListToHash { dst: Reg },
+    UndefHash { dst: Reg },
     /// Read item `idx` from `vm.list_buf` (or `undef` if out of bounds).
     ListBufGet { dst: Reg, idx: u16 },
     /// Read slice `vm.list_buf[from..]` into array container `dst`.

@@ -40,6 +40,7 @@ pub enum TokenKind {
 
     // Identifiers & Variables
     Ident(String),
+    PackageVersion(String),
     VarScalar(String),
     VarArray(String),
     VarHash(String),
@@ -153,6 +154,7 @@ struct PendingHeredoc {
     indented: bool, // <<~
     is_qx: bool,    // <<`CMD`
     placeholder_idx: usize,
+    start_line: u32,
 }
 
 pub struct Lexer {
@@ -240,6 +242,9 @@ impl Lexer {
         loop {
             let tok = self.next_token()?;
             let is_eof = tok.kind == TokenKind::Eof;
+            if is_eof && !self.pending_heredocs.is_empty() {
+                self.collect_heredocs()?;
+            }
             self.tokens.push(tok);
             if is_eof {
                 break;
@@ -319,7 +324,7 @@ impl Lexer {
                     TokenKind::Subst(st) => {
                         patch_str_placeholders(&mut st.replace);
                     }
-                    TokenKind::InterpStr(parts) => {
+                    TokenKind::InterpStr(parts) | TokenKind::Qx(parts) => {
                         for p in parts.iter_mut() {
                             match p {
                                 RawInterpPart::Lit(s) | RawInterpPart::ExprCode(s) => {
@@ -472,17 +477,19 @@ impl Lexer {
                         break;
                     }
                 }
+                if line_str.ends_with("\r\n") {
+                    line_str.pop();
+                    line_str.pop();
+                    line_str.push('\n');
+                }
                 let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
                 if hd.indented {
-                    let ws_len = trimmed.len()
-                        - trimmed
-                            .trim_start_matches(|c| c == ' ' || c == '\t')
-                            .len();
-                    let (ws, rest) = trimmed.split_at(ws_len);
-                    if rest == hd.delimiter && (!hd.delimiter.is_empty() || ws.is_empty()) {
-                        delim_indent = ws.to_owned();
-                        found_delim = true;
-                        break;
+                    if let Some(ws) = trimmed.strip_suffix(&hd.delimiter) {
+                        if ws.bytes().all(|b| b == b' ' || b == b'\t') {
+                            delim_indent = ws.to_owned();
+                            found_delim = true;
+                            break;
+                        }
                     }
                 } else if trimmed == hd.delimiter {
                     found_delim = true;
@@ -499,6 +506,17 @@ impl Lexer {
                     body.push_str(&line_str);
                 }
             }
+            if !found_delim {
+                // Blank-line terminator (`<<""` / `<<''`) accepts EOF immediately following a newline
+                if !hd.indented && hd.delimiter.is_empty() && body.ends_with('\n') {
+                    found_delim = true;
+                } else {
+                    return Err(format!(
+                        "Can't find string terminator \"{}\" anywhere before EOF at - line {}.\n",
+                        hd.delimiter, hd.start_line
+                    ));
+                }
+            }
             if hd.indented && found_delim && !delim_indent.is_empty() {
                 let mut stripped = String::with_capacity(body.len());
                 let mut line_idx = 0usize;
@@ -511,8 +529,8 @@ impl Lexer {
                         stripped.push_str(rest);
                     } else {
                         return Err(format!(
-                            "Indentation on line {} of here-doc doesn't match delimiter at line {}",
-                            line_idx, self.line
+                            "Indentation on line {} of here-doc doesn't match delimiter at - line {}.\n",
+                            line_idx, hd.start_line
                         ));
                     }
                 }
@@ -520,6 +538,12 @@ impl Lexer {
             }
             if hd.placeholder_idx == usize::MAX {
                 continue;
+            }
+            if hd.interpolate && has_final_unescaped_dollar(&body) {
+                return Err(format!(
+                    "Final $ should be \\$ or $name at - line {}.\n",
+                    hd.start_line
+                ));
             }
             let tok_kind = if hd.is_qx {
                 let parts = tokenize_interp_str(&body);
@@ -641,18 +665,28 @@ impl Lexer {
                     _ => (true, None),
                 };
                 let d_start = j;
-                while let Some(&c) = chars.get(j) {
-                    if c.is_ascii_alphanumeric() || c == '_' {
+                let delim_ok = if let Some(qc) = q {
+                    while let Some(&c) = chars.get(j) {
+                        if c == '\\' && j + 1 < chars.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if c == qc || c == '\n' {
+                            break;
+                        }
                         j += 1;
-                    } else {
-                        break;
                     }
-                }
-                let delim_ok = j > d_start
-                    && match q {
-                        Some(qc) => chars.get(j) == Some(&qc),
-                        None => true,
-                    };
+                    chars.get(j) == Some(&qc)
+                } else {
+                    while let Some(&c) = chars.get(j) {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    j > d_start
+                };
                 if delim_ok {
                     let delimiter: String = chars[d_start..j].iter().collect();
                     let placeholder_idx = self.next_heredoc_id;
@@ -663,6 +697,7 @@ impl Lexer {
                         indented,
                         is_qx: q == Some('`'),
                         placeholder_idx,
+                        start_line: self.line,
                     });
                     out.push_str(&format!("\x00HEREDOC:{}", placeholder_idx));
                     i = j + usize::from(q.is_some());
@@ -687,6 +722,42 @@ impl Lexer {
                 kind: TokenKind::LineFile(fname),
                 line,
             });
+        }
+        // Raw version token immediately after `package NAME` (e.g. `package Foo 1.23;`, `package Baz v1.2.3{}`)
+        if self.tokens.len() >= 2
+            && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::Ident(_))
+            && matches!(&self.tokens[self.tokens.len() - 2].kind, TokenKind::Ident(w) if w == "package")
+            && (self.tokens.len() == 2
+                || matches!(
+                    self.tokens[self.tokens.len() - 3].kind,
+                    TokenKind::Semi
+                        | TokenKind::LBrace
+                        | TokenKind::RBrace
+                        | TokenKind::Colon
+                        | TokenKind::LineFile(_)
+                ))
+        {
+            if let Some(ch) = self.peek() {
+                if !matches!(ch, ';' | '{' | '}' | ')' | ',' | '#')
+                    && !(ch == '=' && self.peek_at(1) == Some('>'))
+                {
+                    let vline = self.line;
+                    let mut raw = String::new();
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_whitespace() || matches!(c, ';' | '{' | '}' | ')' | ',' | '#') {
+                            break;
+                        }
+                        raw.push(c);
+                        self.bump();
+                    }
+                    self.expect_term = false;
+                    self.prev_word = None;
+                    return Ok(Token {
+                        kind: TokenKind::PackageVersion(raw),
+                        line: vline,
+                    });
+                }
+            }
         }
         let Some(ch) = self.peek() else {
             let eof_line = if line > 1 && self.chars.last() == Some(&'\n') {
@@ -946,6 +1017,7 @@ impl Lexer {
                             | TokenKind::Star
                     )
                 );
+                let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
                 self.bump();
                 self.prev_word = None;
                 if after_postfix_sigil {
@@ -953,7 +1025,7 @@ impl Lexer {
                     TokenKind::Star
                 } else if self.peek() == Some('*') {
                     self.bump();
-                    self.expect_term = true;
+                    self.expect_term = !after_arrow;
                     if self.peek() == Some('=') {
                         self.bump();
                         TokenKind::StarStarEq
@@ -1190,6 +1262,15 @@ impl Lexer {
                         self.expect_term = true;
                         TokenKind::Dollar
                     } else {
+                        if name.len() > 1
+                            && name.starts_with('0')
+                            && name.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return Err(format!(
+                                "Numeric variables with more than one digit may not start with '0' at - line {}.\n",
+                                line
+                            ));
+                        }
                         self.expect_term = false;
                         self.prev_was_indirect_var = prev_indirect_ok;
                         TokenKind::VarScalar(name)
@@ -1435,7 +1516,14 @@ impl Lexer {
                 self.expect_term = false;
                 self.prev_word = None;
                 if raw.contains('$') || raw.contains('@') || raw.contains('\\') {
-                    let parts = tokenize_interp_str(&raw);
+                    if has_final_unescaped_dollar(&raw) {
+                        return Err(format!(
+                            "Final $ should be \\$ or $name at - line {}.\n",
+                            line
+                        ));
+                    }
+                    let mut parts = tokenize_interp_str(&raw);
+                    self.extract_heredocs_in_interp_parts(&mut parts);
                     if parts.len() == 1 {
                         if let RawInterpPart::Lit(ref s) = parts[0] {
                             return Ok(Token {
@@ -1453,7 +1541,9 @@ impl Lexer {
                 let raw = self.read_delimited_raw('`', '`', true)?;
                 self.expect_term = false;
                 self.prev_word = None;
-                TokenKind::Qx(tokenize_interp_str(&raw))
+                let mut parts = tokenize_interp_str(&raw);
+                self.extract_heredocs_in_interp_parts(&mut parts);
+                TokenKind::Qx(parts)
             }
             '0'..='9' => {
                 let num = self.lex_number()?;
@@ -1473,9 +1563,15 @@ impl Lexer {
                     }
                     let before: String = self.chars[ls..self.pos].iter().collect();
                     let col = self.pos - ls + 1;
+                    let code = other as u32;
+                    let hex = if code > 0xFF {
+                        format!("\\x{{{:x}}}", code)
+                    } else {
+                        format!("\\x{:02X}", code)
+                    };
                     return Err(format!(
-                        "Unrecognized character \\x{:02X}; marked by <-- HERE after {}<-- HERE near column {} at line {}",
-                        other as u32, before, col, line
+                        "Unrecognized character {}; marked by <-- HERE after {}<-- HERE near column {} at - line {}.\n",
+                        hex, before, col, line
                     ));
                 }
                 return Err(format!("Unexpected character '{}' at line {}", other, line));
@@ -2441,11 +2537,20 @@ impl Lexer {
                 Ok(TokenKind::Str(s))
             }
             "qq" => {
+                let qq_line = self.line;
                 let raw = self.read_delimited_raw(open, close, true)?;
                 if open == ':' && self.peek().is_some_and(|c| self.is_ident_start(c)) {
                     return Err("Bareword found where operator expected".to_owned());
                 }
-                Ok(TokenKind::InterpStr(tokenize_interp_str(&raw)))
+                if has_final_unescaped_dollar(&raw) {
+                    return Err(format!(
+                        "Final $ should be \\$ or $name at - line {}.\n",
+                        qq_line
+                    ));
+                }
+                let mut parts = tokenize_interp_str(&raw);
+                self.extract_heredocs_in_interp_parts(&mut parts);
+                Ok(TokenKind::InterpStr(parts))
             }
             "qw" => {
                 let raw = self.read_delimited_raw(open, close, false)?;
@@ -2695,6 +2800,7 @@ impl Lexer {
                             indented,
                             is_qx: false,
                             placeholder_idx: usize::MAX,
+                            start_line: self.line,
                         },
                     ));
                 }
@@ -2924,6 +3030,7 @@ impl Lexer {
     #[cold]
     #[inline(never)]
     fn read_heredoc_header(&mut self) -> Result<String, String> {
+        let start_line = self.line;
         self.bump(); // <
         self.bump(); // <
         let mut indented = false;
@@ -2948,11 +3055,41 @@ impl Lexer {
                 is_qx = true;
             }
             let mut d = String::new();
+            let mut closed = false;
             while let Some(c) = self.bump() {
+                if c == '\\' {
+                    if let Some(esc) = self.bump() {
+                        if esc == q || esc == '\\' {
+                            d.push(esc);
+                        } else {
+                            d.push('\\');
+                            d.push(esc);
+                        }
+                        continue;
+                    } else {
+                        return Err(format!(
+                            "Unterminated delimiter for here document at - line {}.\n",
+                            start_line
+                        ));
+                    }
+                }
                 if c == q {
+                    closed = true;
                     break;
                 }
+                if c == '\n' {
+                    return Err(format!(
+                        "Unterminated delimiter for here document at - line {}.\n",
+                        start_line
+                    ));
+                }
                 d.push(c);
+            }
+            if !closed {
+                return Err(format!(
+                    "Unterminated delimiter for here document at - line {}.\n",
+                    start_line
+                ));
             }
             d
         } else if self.peek() == Some('\\') {
@@ -2989,8 +3126,21 @@ impl Lexer {
             indented,
             is_qx,
             placeholder_idx,
+            start_line,
         });
         Ok(format!("\x00HEREDOC:{}", placeholder_idx))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extract_heredocs_in_interp_parts(&mut self, parts: &mut [RawInterpPart]) {
+        for p in parts.iter_mut() {
+            if let RawInterpPart::ExprCode(code) = p {
+                if code.contains("<<") {
+                    *code = self.extract_heredocs_from_subst_eval(code);
+                }
+            }
+        }
     }
 
     fn looks_like_diamond(&self) -> bool {
@@ -4119,6 +4269,42 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
         "IDEOGRAPHIC SPACE" => '\u{3000}',
         "BOM" | "BYTE ORDER MARK" | "ZERO WIDTH NO-BREAK SPACE" => '\u{FEFF}',
         "REPLACEMENT CHARACTER" => '\u{FFFD}',
+        "DROMEDARY CAMEL" => '\u{1F42A}',
         _ => return None,
     })
+}
+
+#[cold]
+#[inline(never)]
+fn has_final_unescaped_dollar(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end == 0 || bytes[end - 1] != b'$' {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < end {
+        if bytes[i] == b'\\' {
+            if i + 2 < end && bytes[i + 1] == b'c' {
+                i += 3;
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+        if bytes[i] == b'$' {
+            if i + 1 == end {
+                return true;
+            }
+            if bytes[i + 1] == b'$' {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
 }
