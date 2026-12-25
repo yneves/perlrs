@@ -1247,7 +1247,11 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                         if !v.trim().is_empty() {
                             any_nonblank_field = true;
                         }
-                        rendered.push_str(&v);
+                        if let Some(stripped) = v.strip_suffix('\n') {
+                            rendered.push_str(stripped);
+                        } else {
+                            rendered.push_str(&v);
+                        }
                         val_idx += 1;
                         i += 2;
                         continue;

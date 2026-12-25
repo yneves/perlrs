@@ -1694,7 +1694,14 @@ impl Lexer {
                 s.push(ch);
                 self.bump();
             } else if ch == ':' && self.peek_at(1) == Some(':') {
-                if !allow_quotelike_apostrophe
+                let is_quotelike_ctx = !matches!(
+                    self.prev_word.as_deref(),
+                    Some("package" | "sub")
+                ) && !matches!(
+                    self.tokens.last().map(|t| &t.kind),
+                    Some(TokenKind::Arrow | TokenKind::Amp)
+                );
+                if (!allow_quotelike_apostrophe || is_quotelike_ctx)
                     && matches!(s.as_str(), "q" | "qq" | "qw" | "qx" | "m" | "qr" | "s" | "tr" | "y")
                 {
                     break;
@@ -1970,9 +1977,12 @@ impl Lexer {
 
             // Only treat bare `q`/`m`/etc. as quote-like if not preceded by `->`
             let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
-            // Also don't treat `sub s { ... }` as s///
-            let after_sub = matches!(self.prev_word.as_deref(), Some("sub"));
-            if is_quote_op && !after_arrow && !after_sub && !word.contains("::") {
+            // Also don't treat `sub s { ... }` or `package q;` as quote-like ops
+            let after_decl_kw = matches!(
+                self.prev_word.as_deref(),
+                Some("sub" | "package")
+            );
+            if is_quote_op && !after_arrow && !after_decl_kw && !word.contains("::") {
                 let kind = self.read_quotelike(&word)?;
                 self.expect_term = false;
                 self.prev_word = None;
@@ -2145,14 +2155,23 @@ impl Lexer {
         match op {
             "q" => {
                 let s = self.read_delimited_raw(open, close, false)?;
+                if open == ':' && self.peek().is_some_and(|c| self.is_ident_start(c)) {
+                    return Err("Bareword found where operator expected".to_owned());
+                }
                 Ok(TokenKind::Str(s))
             }
             "qq" => {
                 let raw = self.read_delimited_raw(open, close, true)?;
+                if open == ':' && self.peek().is_some_and(|c| self.is_ident_start(c)) {
+                    return Err("Bareword found where operator expected".to_owned());
+                }
                 Ok(TokenKind::InterpStr(tokenize_interp_str(&raw)))
             }
             "qw" => {
                 let raw = self.read_delimited_raw(open, close, false)?;
+                if open == ':' && self.peek().is_some_and(|c| self.is_ident_start(c)) {
+                    return Err("Bareword found where operator expected".to_owned());
+                }
                 let words: Vec<String> = raw
                     .split_whitespace()
                     .map(|w| w.to_owned())
@@ -2161,6 +2180,9 @@ impl Lexer {
             }
             "qx" => {
                 let raw = self.read_delimited_raw(open, close, interpolate)?;
+                if open == ':' && self.peek().is_some_and(|c| self.is_ident_start(c)) {
+                    return Err("Bareword found where operator expected".to_owned());
+                }
                 if interpolate {
                     Ok(TokenKind::Qx(tokenize_interp_str(&raw)))
                 } else {
@@ -2170,6 +2192,9 @@ impl Lexer {
             "m" => {
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
                 let flags = self.read_regex_flags();
+                if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'g' | b'c' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
+                    return Err(format!("Unknown regexp modifier in '{}'", flags));
+                }
                 Ok(TokenKind::Regex {
                     pattern,
                     interpolate,
@@ -2179,6 +2204,9 @@ impl Lexer {
             "qr" => {
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
                 let flags = self.read_regex_flags();
+                if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
+                    return Err(format!("Unknown regexp modifier in '{}'", flags));
+                }
                 Ok(TokenKind::Qr {
                     pattern,
                     interpolate,

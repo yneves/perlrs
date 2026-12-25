@@ -2278,3 +2278,27 @@ fn diff_attempt9_10_fast_paths_parity() {
         "#,
     );
 }
+
+#[test]
+fn diff_consecutive_match_offset_arrays_and_warn_reentrancy() {
+    assert_matches_perl(
+        "consecutive_match_offset_arrays_and_warn_reentrancy",
+        r#"
+            use strict;
+            use warnings;
+            "abc" =~ /(a)(b)(c)/;
+            my $p1 = join(",", @-) . "|" . join(",", @+);
+            "abcd" =~ /((a)(b)c)(d)/;
+            my $p2 = join(",", @-) . "|" . join(",", @+);
+            "zxy" =~ /(x)(y)/;
+            my $p3 = "$-[0]:$+[0]:$-[1]:$+[1]:$-[2]:$+[2]";
+            my $wcount = 0;
+            my $wlast = "";
+            {
+                local $SIG{__WARN__} = sub { $wcount++; $wlast = $_[0]; };
+                warn "first_warn\n";
+            }
+            print "$p1\n$p2\n$p3\nw=$wcount:$wlast";
+        "#,
+    );
+}

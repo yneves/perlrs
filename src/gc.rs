@@ -1194,8 +1194,8 @@ impl IoObj {
     #[inline]
     fn record_chunk_fill(&mut self, n: usize, chunk_size: usize) {
         if !matches!(self.inner, IoInner::InMemoryRead(_)) {
-            if n == chunk_size && chunk_size < 65536 {
-                self.read_chunk_cap = (chunk_size * 2).min(65536);
+            if n == chunk_size && chunk_size < 16384 {
+                self.read_chunk_cap = (chunk_size * 2).min(16384);
             } else if self.read_chunk_cap == 0 {
                 self.read_chunk_cap = 8192;
             }
@@ -3936,6 +3936,18 @@ impl Heap {
     pub fn set_blessed(&mut self, id: GcId, pkg: Option<SymId>) {
         if let Some(slot) = self.slot_mut(id) {
             slot.header.set_blessed(pkg);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn rebless_all(&mut self, from: SymId, to: SymId) {
+        for slot_opt in &mut self.slots {
+            if let Some(slot) = slot_opt {
+                if slot.header.blessed() == Some(from) {
+                    slot.header.set_blessed(Some(to));
+                }
+            }
         }
     }
 

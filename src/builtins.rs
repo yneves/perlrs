@@ -198,9 +198,9 @@ pub(crate) fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
                         }
                     }
                     Some(HeapObj::LvalueElem { .. }) => {
-                store_scalar_arg(vm, fh_arg, io_val);
-            }
-            Some(HeapObj::Glob(g)) => {
+                        write_lvalue_slot(vm, Value::from_heap(tid), io_val);
+                    }
+                    Some(HeapObj::Glob(g)) => {
                         let (p, n) = (g.package, g.name);
                         vm.set_glob_io(p, n, io_id);
                     }
@@ -208,7 +208,7 @@ pub(crate) fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
                 }
             }
             Some(HeapObj::LvalueElem { .. }) => {
-                store_scalar_arg(vm, fh_arg, io_val);
+                write_lvalue_slot(vm, fh_arg, io_val);
             }
             Some(HeapObj::Glob(g)) => {
                 let (p, n) = (g.package, g.name);
@@ -2019,6 +2019,8 @@ fn call_builtin_rest(
         BuiltinId::Pop => {
             let arr_id = if let Some(&a) = args.first() {
                 vm.resolve_array_id(a)
+            } else if vm.is_top_level_frame() {
+                Some(vm.get_global_array(SymId::MAIN, SymId::ARGV))
             } else {
                 Some(vm.current_args_array())
             };
@@ -2037,11 +2039,23 @@ fn call_builtin_rest(
             } else {
                 None
             };
+            let popped = popped.map(|v| {
+                if v.as_heap().is_some_and(|eid| matches!(vm.heap.get(eid), Some(HeapObj::LvalueElem { .. }))) {
+                    let dv = vm.deref_lvalue_elem(v);
+                    vm.heap.retain(dv);
+                    vm.heap.release(v);
+                    dv
+                } else {
+                    v
+                }
+            });
             Ok(popped.unwrap_or(Value::UNDEF))
         }
         BuiltinId::Shift => {
             let arr_id = if let Some(&a) = args.first() {
                 vm.resolve_array_id(a)
+            } else if vm.is_top_level_frame() {
+                Some(vm.get_global_array(SymId::MAIN, SymId::ARGV))
             } else {
                 Some(vm.current_args_array())
             };
@@ -2057,6 +2071,16 @@ fn call_builtin_rest(
             } else {
                 None
             };
+            let shifted = shifted.map(|v| {
+                if v.as_heap().is_some_and(|eid| matches!(vm.heap.get(eid), Some(HeapObj::LvalueElem { .. }))) {
+                    let dv = vm.deref_lvalue_elem(v);
+                    vm.heap.retain(dv);
+                    vm.heap.release(v);
+                    dv
+                } else {
+                    v
+                }
+            });
             Ok(shifted.unwrap_or(Value::UNDEF))
         }
         BuiltinId::Unshift => {
@@ -2688,6 +2712,7 @@ fn call_builtin_rest(
             if args.is_empty() {
                 return Ok(Value::ZERO);
             }
+            vm.heap.flush_all_io();
             let mut command = if args.len() == 1 {
                 let cmd = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
                 let mut c = Command::new("sh");
@@ -2754,6 +2779,7 @@ fn call_builtin_rest(
                 if args.is_empty() {
                     return Ok(Value::FALSE);
                 }
+                vm.heap.flush_all_io();
                 use std::os::unix::process::CommandExt;
                 let mut command = if args.len() == 1 {
                     let cmd = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -2836,12 +2862,25 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Unlink => {
+            if vm.taint_mode != 0 {
+                vm.check_taint_op("dependency in unlink")?;
+            }
             #[cfg_attr(not(unix), allow(unused_mut))]
             let mut n = 0i64;
-            for a in args {
-                let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                if fs::remove_file(&p).is_ok() {
-                    n += 1;
+            if args.is_empty() {
+                let us = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+                let p = us.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                match fs::remove_file(&p) {
+                    Ok(()) => n = 1,
+                    Err(e) => set_os_errno(vm, e.raw_os_error().unwrap_or(2)),
+                }
+            } else {
+                for a in args {
+                    let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    match fs::remove_file(&p) {
+                        Ok(()) => n += 1,
+                        Err(e) => set_os_errno(vm, e.raw_os_error().unwrap_or(2)),
+                    }
                 }
             }
             Ok(Value::from_i48_unchecked(n))
@@ -5218,10 +5257,16 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         }
                         _ => {}
                     }
+                    #[cfg(all(unix, not(target_arch = "wasm32")))]
+                    if let Some(fd) = src_io.fileno() {
+                        res_io = Some(IoObj::from_raw_fd_borrowed(fd, readable, writable));
+                    }
                 }
-                match src_io.dup_handle(readable, writable) {
-                    Ok(obj) => res_io = Some(obj),
-                    Err(e) => err_no = e.raw_os_error().unwrap_or(9),
+                if res_io.is_none() {
+                    match src_io.dup_handle(readable, writable) {
+                        Ok(obj) => res_io = Some(obj),
+                        Err(e) => err_no = e.raw_os_error().unwrap_or(9),
+                    }
                 }
             }
         } else {
@@ -5383,6 +5428,14 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             io.name = target;
             io
         } else {
+            if vm.taint_mode != 0 && base_mode.contains('>') {
+                if let Err(e) = vm.check_taint_op("dependency in open") {
+                    if target_owned {
+                        vm.heap.release(target_val);
+                    }
+                    return Err(e);
+                }
+            }
             let file_res = match base_mode {
                 "<" => File::open(&target),
                 ">" => OpenOptions::new().write(true).create(true).truncate(true).open(&target),
@@ -5419,8 +5472,56 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 }
 
 pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
+    if flag == 't' {
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        {
+            extern "C" {
+                fn isatty(fd: i32) -> i32;
+            }
+            if let Some(io_id) = resolve_io_id_ext(vm, operand) {
+                if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+                    if let Some(fd) = io.fileno() {
+                        let is_tty = unsafe { isatty(fd) != 0 };
+                        return if is_tty { Value::ONE } else { vm.heap.alloc_str(String::new()) };
+                    }
+                }
+            }
+            return vm.heap.alloc_str(String::new());
+        }
+        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+        {
+            return vm.heap.alloc_str(String::new());
+        }
+    }
+    let handle_meta: Option<fs::Metadata> = if let Some(io_id) = resolve_io_id_ext(vm, operand) {
+        if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            {
+                if let Some(fd) = io.fileno() {
+                    use std::os::unix::io::FromRawFd;
+                    let f = unsafe { fs::File::from_raw_fd(fd) };
+                    let m = f.metadata().ok();
+                    std::mem::forget(f);
+                    m
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+            {
+                let _ = io;
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let path = operand.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let meta = if flag == 'l' {
+    let meta = if let Some(m) = handle_meta {
+        Ok(m)
+    } else if flag == 'l' {
         fs::symlink_metadata(&path)
     } else {
         fs::metadata(&path)
@@ -7465,8 +7566,23 @@ fn builtin_write(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             v.to_perl_string(&vm.heap, &vm.interner).into_owned()
         }
     };
-    let (pkg, sym) = split_pkg_sym(vm, &fmt_name);
+    // Check explicit top-of-page format `$^` first if set to a custom name
     let cur_pkg = vm.current_package();
+    let caret = vm.interner.intern("^");
+    let top_v = vm.get_global_scalar(SymId::MAIN, caret);
+    if !top_v.is_undef() {
+        let top_name = top_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if !top_name.is_empty() && top_name != "STDOUT_TOP" && !top_name.ends_with("_TOP") {
+            let (tpkg, tsym) = split_pkg_sym(vm, &top_name);
+            let has_top = vm.formats.contains_key(&(tpkg, tsym))
+                || vm.formats.contains_key(&(cur_pkg, tsym))
+                || vm.formats.contains_key(&(SymId::MAIN, tsym));
+            if !has_top {
+                return Err(format!("Undefined top format \"{}\"", top_name));
+            }
+        }
+    }
+    let (pkg, sym) = split_pkg_sym(vm, &fmt_name);
     let closure_opt = vm
         .formats
         .get(&(pkg, sym))

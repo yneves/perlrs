@@ -53,6 +53,9 @@ pub mod warn_flags {
     pub const IO: u32 = 1 << 7;
     pub const SYNTAX: u32 = 1 << 8;
     pub const MISC: u32 = 1 << 9;
+    pub const ILLEGALPROTO: u32 = 1 << 10;
+    pub const TAINT: u32 = 1 << 11;
+    pub const TAINT_OFF: u32 = 1 << 12;
     pub const ALL: u32 = 0xFFFF_FFFF;
 
     #[inline]
@@ -67,7 +70,9 @@ pub mod warn_flags {
             "prototype" => PROTOTYPE,
             "void" => VOID,
             "io" => IO,
-            "syntax" => SYNTAX,
+            "syntax" => SYNTAX | ILLEGALPROTO,
+            "illegalproto" => ILLEGALPROTO,
+            "taint" => TAINT,
             "misc" => MISC,
             _ => 0,
         }
@@ -882,6 +887,7 @@ pub struct CompiledSub {
     pub uses_utf8: bool,
     pub uses_bytes: bool,
     pub default_package: SymId,
+    pub local_var_names: Option<Box<Vec<(Reg, String)>>>,
 }
 
 impl CompiledSub {
@@ -915,6 +921,7 @@ impl CompiledSub {
             uses_utf8: false,
             uses_bytes: false,
             default_package: package,
+            local_var_names: None,
         }
     }
 

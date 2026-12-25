@@ -24,7 +24,7 @@ pub struct RunConfig {
     pub inc_dirs: Vec<String>,
     pub preload_mods: Vec<(String, Option<String>)>,
     pub warnings: bool,
-    pub taint_mode: bool,
+    pub taint_mode: i8,
     pub check_only: bool,
     pub switch_vars: bool,
     pub enable_features: bool,
@@ -170,13 +170,18 @@ impl RunConfig {
                     'v' => cfg.show_version = true,
                     'V' => cfg.show_version_long = true,
                     's' => cfg.switch_vars = true,
-                    'T' => cfg.taint_mode = true,
+                    'T' => cfg.taint_mode = 1,
                     'x' => {
                         let rest: String = chars[j + 1..].iter().collect();
                         cfg.extract_script = Some(rest);
                         break;
                     }
-                    't' | 'U' | 'f' | 'S' => {}
+                    't' => {
+                        if cfg.taint_mode == 0 {
+                            cfg.taint_mode = -1;
+                        }
+                    }
+                    'U' | 'f' | 'S' => {}
                     'C' => break,
                     other => {
                         return Err(format!("Unrecognized switch: -{}", other));
@@ -231,7 +236,7 @@ impl RunConfig {
             if sb.irs_override.is_some() && self.irs_override.is_none() { self.irs_override = sb.irs_override; }
             if sb.inplace_ext.is_some() && self.inplace_ext.is_none() { self.inplace_ext = sb.inplace_ext; }
             if sb.warnings { self.warnings = true; }
-            if sb.taint_mode { self.taint_mode = true; }
+            if sb.taint_mode != 0 && self.taint_mode == 0 { self.taint_mode = sb.taint_mode; }
             if sb.switch_vars { self.switch_vars = true; }
             if sb.enable_features { self.enable_features = true; }
             self.inc_dirs.extend(sb.inc_dirs);
@@ -408,6 +413,12 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     let warn_val = crate::value::Value::from_i48_unchecked(if cfg.warnings { 1 } else { 0 });
     vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, warn_val);
     vm.taint_mode = cfg.taint_mode;
+    let taint_sym = vm.interner.intern("^TAINT");
+    vm.set_global_scalar(
+        SymId::MAIN,
+        taint_sym,
+        crate::value::Value::from_i48_unchecked(cfg.taint_mode as i64),
+    );
 
     if cfg.enable_features {
         let _ = stdlib::load_module(vm, "feature", false, None, SymId::MAIN);

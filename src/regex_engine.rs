@@ -21,6 +21,7 @@ pub struct RegexFlags {
     pub translit_squash: bool,  // /s for tr///
     pub extended_xx: bool,      // /xx
     pub ascii_aa: bool,         // /aa
+    pub no_capture: bool,       // /n
 }
 
 impl RegexFlags {
@@ -52,6 +53,7 @@ impl RegexFlags {
                 'r' => f.non_destructive = true,
                 'e' => f.eval_replace = true,
                 'd' => f.translit_del = true,
+                'n' => f.no_capture = true,
                 _ => {}
             }
         }
@@ -94,15 +96,24 @@ impl RegexFlags {
         out
     }
 
-    pub fn cache_key(&self) -> u8 {
-        (self.case_insensitive as u8)
-            | ((self.multiline as u8) << 1)
-            | ((self.singleline as u8) << 2)
-            | ((self.extended as u8) << 3)
-            | ((self.global as u8) << 4)
-            | ((self.is_ascii_aa() as u8) << 5)
-            | ((self.is_extended_xx() as u8) << 6)
-            | ((self.translit_del as u8) << 7)
+    pub fn perl_flag_string(&self) -> String {
+        let mut out = self.flag_string();
+        if self.no_capture {
+            out.push('n');
+        }
+        out
+    }
+
+    pub fn cache_key(&self) -> u16 {
+        (self.case_insensitive as u16)
+            | ((self.multiline as u16) << 1)
+            | ((self.singleline as u16) << 2)
+            | ((self.extended as u16) << 3)
+            | ((self.global as u16) << 4)
+            | ((self.is_ascii_aa() as u16) << 5)
+            | ((self.is_extended_xx() as u16) << 6)
+            | ((self.translit_del as u16) << 7)
+            | ((self.no_capture as u16) << 8)
     }
 }
 
@@ -4080,7 +4091,7 @@ impl CompiledRegex {
     }
 
     pub fn to_perl_string(&self) -> String {
-        let pos = self.flags.flag_string();
+        let pos = self.flags.perl_flag_string();
         if self.flags.extended && !self.pattern.ends_with('\n') {
             format!("(?^{}:{}\n)", pos, self.pattern)
         } else {
@@ -6255,6 +6266,7 @@ struct NormFlagFrame {
     s: bool,
     x: bool,
     xx: bool,
+    n: bool,
     charset: CharsetMode,
 }
 
@@ -6291,6 +6303,7 @@ fn normalize_perl_regex(
         s: flags.singleline,
         x: flags.extended,
         xx: flags.is_extended_xx(),
+        n: flags.no_capture,
         charset: init_charset,
     }];
     let mut group_start_stack: Vec<usize> = Vec::new();
@@ -6315,6 +6328,7 @@ fn normalize_perl_regex(
             s: false,
             x: false,
             xx: false,
+            n: false,
             charset: CharsetMode::Default,
         });
         let cur_i = cur.i;
@@ -7057,10 +7071,12 @@ fn normalize_perl_regex(
                             let mut on = String::new();
                             let mut a_cnt = 0u8;
                             let mut x_cnt = 0u8;
+                            let mut n_on = false;
                             let mut new_charset = CharsetMode::Default;
                             while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
                                 let ch = bytes[j] as char;
                                 match ch {
+                                    'n' => n_on = true,
                                     'i' | 'm' | 's' => {
                                         if !on.contains(ch) {
                                             on.push(ch);
@@ -7102,6 +7118,7 @@ fn normalize_perl_regex(
                                 s: on.contains('s'),
                                 x: on.contains('x'),
                                 xx: x_cnt >= 2,
+                                n: n_on,
                                 charset: new_charset,
                             };
                             if j < bytes.len() && bytes[j] == b':' {
@@ -7263,14 +7280,18 @@ fn normalize_perl_regex(
                             let mut valid = false;
                             let mut a_cnt = 0u8;
                             let mut x_cnt = 0u8;
+                            let mut n_opt: Option<bool> = None;
                             let mut new_charset = cur_charset;
                             while j < bytes.len() {
                                 let b = bytes[j];
                                 if b == b'-' && !in_off {
                                     in_off = true;
                                     j += 1;
-                                } else if matches!(b, b'i' | b'm' | b's' | b'x' | b'a' | b'd' | b'l' | b'u') {
+                                } else if matches!(b, b'i' | b'm' | b's' | b'x' | b'a' | b'd' | b'l' | b'u' | b'n') {
                                     match b {
+                                        b'n' => {
+                                            n_opt = Some(!in_off);
+                                        }
                                         b'i' | b'm' | b's' => {
                                             let ch = b as char;
                                             if in_off {
@@ -7320,6 +7341,9 @@ fn normalize_perl_regex(
                                 }
                                 let mut new_frame = cur;
                                 new_frame.charset = new_charset;
+                                if let Some(nv) = n_opt {
+                                    new_frame.n = nv;
+                                }
                                 if on.contains('i') {
                                     new_frame.i = true;
                                 } else if off.contains('i') {
@@ -7390,14 +7414,20 @@ fn normalize_perl_regex(
                 i += 2;
                 continue;
             }
-            // Plain capturing group `(`
+            // Plain capturing group `(` (becomes non-capturing under `/n` or `(?n:...)`)
             group_start_stack.push(out.len());
             last_atom_start = out.len();
-            capture_count += 1;
-            capture_names.push(None);
-            flag_stack.push(cur);
-            group_meta_stack.push((capture_count, false));
-            out.push('(');
+            if cur.n {
+                flag_stack.push(cur);
+                group_meta_stack.push((0, false));
+                out.push_str("(?:");
+            } else {
+                capture_count += 1;
+                capture_names.push(None);
+                flag_stack.push(cur);
+                group_meta_stack.push((capture_count, false));
+                out.push('(');
+            }
             i += 1;
             continue;
         }
@@ -7705,8 +7735,8 @@ fn normalize_perl_regex(
 
 /// Bounded LRU-ish FIFO regex cache so dynamic `/$var/` loops never leak memory.
 pub struct RegexCache {
-    map: FxHashMap<(String, u8), Rc<CompiledRegex>>,
-    order: VecDeque<(String, u8)>,
+    map: FxHashMap<(String, u16), Rc<CompiledRegex>>,
+    order: VecDeque<(String, u16)>,
     max_entries: usize,
 }
 

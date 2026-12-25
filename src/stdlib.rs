@@ -600,10 +600,10 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         "Symbol" => {
-            register_native(vm, pkg, "gensym", sym_gensym, false);
-            register_native(vm, pkg, "ungensym", warnings_noop, false);
-            register_native(vm, pkg, "qualify", sym_qualify, false);
-            register_native(vm, pkg, "qualify_to_ref", sym_gensym, false);
+            register_native(vm, pkg, "gensym", sym_gensym, true);
+            register_native(vm, pkg, "ungensym", warnings_noop, true);
+            register_native(vm, pkg, "qualify", sym_qualify, true);
+            register_native(vm, pkg, "qualify_to_ref", sym_gensym, true);
             true
         }
         "re" => {
@@ -864,6 +864,21 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "catdir", fs_catfile, false);
             register_native(vm, pkg, "curdir", fs_curdir, false);
             register_native(vm, pkg, "updir", fs_updir, false);
+            register_native(vm, pkg, "devnull", fs_devnull, false);
+            register_native(vm, pkg, "file_name_is_absolute", fs_is_abs, false);
+            register_native(vm, pkg, "splitpath", fs_splitpath, false);
+            register_native(vm, pkg, "catpath", fs_catpath, false);
+            true
+        }
+        "File::Spec::Functions" => {
+            register_native(vm, pkg, "catfile", fs_catfile, true);
+            register_native(vm, pkg, "catdir", fs_catfile, true);
+            register_native(vm, pkg, "curdir", fs_curdir, true);
+            register_native(vm, pkg, "updir", fs_updir, true);
+            register_native(vm, pkg, "devnull", fs_devnull, true);
+            register_native(vm, pkg, "file_name_is_absolute", fs_is_abs, true);
+            register_native(vm, pkg, "splitpath", fs_splitpath, true);
+            register_native(vm, pkg, "catpath", fs_catpath, true);
             true
         }
         "File::Path" => {
@@ -968,6 +983,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 }
             }
             register_native(vm, pkg, "import", config_import, false);
+            register_native(vm, pkg, "non_bincompat_options", config_non_bincompat, false);
             true
         }
         "Test::More" => {
@@ -1955,6 +1971,102 @@ fn fs_curdir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 
 fn fs_updir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     Ok(vm.heap.alloc_str_slice(".."))
+}
+
+fn fs_devnull(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(windows)]
+    let dn = "nul";
+    #[cfg(not(windows))]
+    let dn = "/dev/null";
+    Ok(vm.heap.alloc_str_slice(dn))
+}
+
+fn fs_is_abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let idx = if args
+        .first()
+        .is_some_and(|v| v.to_perl_string(&vm.heap, &vm.interner) == "File::Spec")
+    {
+        1
+    } else {
+        0
+    };
+    let s = args
+        .get(idx)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(if std::path::Path::new(&s).is_absolute() {
+        Value::ONE
+    } else {
+        Value::ZERO
+    })
+}
+
+fn fs_splitpath(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let idx = if args
+        .first()
+        .is_some_and(|v| v.to_perl_string(&vm.heap, &vm.interner) == "File::Spec")
+    {
+        1
+    } else {
+        0
+    };
+    let s = args
+        .get(idx)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let no_file = args.get(idx + 1).is_some_and(|v| v.is_truthy(&vm.heap));
+    let (dir, file) = if no_file {
+        (s, String::new())
+    } else if let Some(pos) = s.rfind('/') {
+        (s[..=pos].to_owned(), s[pos + 1..].to_owned())
+    } else {
+        (String::new(), s)
+    };
+    let v0 = vm.heap.alloc_str_slice("");
+    let v1 = vm.heap.alloc_str(dir);
+    let v2 = vm.heap.alloc_str(file);
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        vm.list_buf.push(v0);
+        vm.list_buf.push(v1);
+        vm.list_buf.push(v2);
+        Ok(Value::from_i48_unchecked(3))
+    } else {
+        vm.heap.release(v0);
+        vm.heap.release(v1);
+        Ok(v2)
+    }
+}
+
+fn fs_catpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let idx = if args
+        .first()
+        .is_some_and(|v| v.to_perl_string(&vm.heap, &vm.interner) == "File::Spec")
+    {
+        1
+    } else {
+        0
+    };
+    let vol = args.get(idx).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let dir = args.get(idx + 1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let file = args.get(idx + 2).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let mut out = String::new();
+    out.push_str(&vol);
+    out.push_str(&dir);
+    if !dir.is_empty() && !dir.ends_with('/') && !file.is_empty() {
+        out.push('/');
+    }
+    out.push_str(&file);
+    Ok(vm.heap.alloc_str(out))
+}
+
+fn config_non_bincompat(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        Ok(Value::ZERO)
+    } else {
+        Ok(Value::ZERO)
+    }
 }
 
 fn fp_make_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {

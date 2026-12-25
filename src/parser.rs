@@ -275,10 +275,37 @@ impl Parser {
         let Some(ci) = close_idx else {
             return false;
         };
+        let is_simple_pair_list = if !saw_fat_arrow && ci > self.pos + 1 {
+            let first_is_val = matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(
+                    TokenKind::Str(_)
+                        | TokenKind::InterpStr(_)
+                        | TokenKind::Int(_)
+                        | TokenKind::Float(_)
+                        | TokenKind::VarScalar(_)
+                )
+            );
+            let mut comma_count = 0usize;
+            let mut sub_depth = 0usize;
+            for k in (self.pos + 1)..ci {
+                match self.tokens[k].kind {
+                    TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => sub_depth += 1,
+                    TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                        sub_depth = sub_depth.saturating_sub(1);
+                    }
+                    TokenKind::Comma if sub_depth == 0 => comma_count += 1,
+                    _ => {}
+                }
+            }
+            first_is_val && comma_count >= 1
+        } else {
+            false
+        };
         match self.tokens.get(ci + 1).map(|t| &t.kind) {
             Some(TokenKind::Ident(w)) if w == "continue" => false,
             Some(TokenKind::Arrow) => true,
-            _ => saw_fat_arrow,
+            _ => saw_fat_arrow || is_simple_pair_list,
         }
     }
 
@@ -293,6 +320,9 @@ impl Parser {
         let res = (|| {
             self.expect(&TokenKind::LBrace, "'{'")?;
             let stmts = self.parse_stmts(true)?;
+            if self.at(&TokenKind::Eof) {
+                return Err(format!("Missing right curly or square bracket at line {}", self.line()));
+            }
             self.expect(&TokenKind::RBrace, "'}'")?;
             Ok(stmts)
         })();
@@ -2291,6 +2321,11 @@ impl Parser {
             }
             TokenKind::FileTest(flag) => {
                 self.bump();
+                let mut stacked = vec![flag];
+                while let TokenKind::FileTest(next_flag) = self.peek().kind {
+                    self.bump();
+                    stacked.push(next_flag);
+                }
                 let operand = if self.starts_term() {
                     self.parse_expr(45)?
                 } else {
@@ -2302,13 +2337,44 @@ impl Parser {
                         line,
                     }
                 };
-                Ok(Expr {
-                    kind: ExprKind::Unary {
-                        op: UnOp::FileTest(flag),
-                        operand: Box::new(operand),
-                    },
-                    line,
-                })
+                if stacked.len() == 1 {
+                    Ok(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::FileTest(stacked[0]),
+                            operand: Box::new(operand),
+                        },
+                        line,
+                    })
+                } else {
+                    // Stacked filetests `-a -b $x` evaluate right-to-left: `(-b $x) && (-a $x)`
+                    let mut flags_rev = stacked.into_iter().rev();
+                    let first_flag = flags_rev.next().unwrap();
+                    let mut acc = Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::FileTest(first_flag),
+                            operand: Box::new(operand.clone()),
+                        },
+                        line,
+                    };
+                    for f in flags_rev {
+                        let next_test = Expr {
+                            kind: ExprKind::Unary {
+                                op: UnOp::FileTest(f),
+                                operand: Box::new(operand.clone()),
+                            },
+                            line,
+                        };
+                        acc = Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::And,
+                                lhs: Box::new(acc),
+                                rhs: Box::new(next_test),
+                            },
+                            line,
+                        };
+                    }
+                    Ok(acc)
+                }
             }
             _ => self.parse_primary(),
         }
@@ -3543,7 +3609,13 @@ impl Parser {
                     (BlockOrExpr::Expr(Box::new(first)), rest)
                 } else {
                     let first = self.parse_expr(16)?;
-                    self.expect(&TokenKind::Comma, "','")?;
+                    if !self.eat(&TokenKind::Comma) {
+                        return Err(format!(
+                            "Missing comma after first argument to {} function at line {}",
+                            if is_map { "map" } else { "grep" },
+                            line
+                        ));
+                    }
                     let rest = flatten_comma(self.parse_expr(11)?);
                     (BlockOrExpr::Expr(Box::new(first)), rest)
                 };
@@ -4347,7 +4419,7 @@ fn is_bare_zero_arg_builtin(w: &str) -> bool {
             | "exp" | "log" | "quotemeta" | "getppid" | "done_testing"
             | "times" | "getlogin" | "getpgrp" | "setpgrp" | "chroot" | "write"
             | "reset" | "study" | "dump" | "readpipe" | "umask" | "readlink"
-            | "mkdir" | "rmdir" | "chdir"
+            | "mkdir" | "rmdir" | "chdir" | "unlink"
             | "getpwent" | "setpwent" | "endpwent"
             | "getgrent" | "setgrent" | "endgrent"
             | "gethostent" | "sethostent" | "endhostent"
