@@ -40,7 +40,7 @@ strip = "symbols"
 panic = "abort"
 
 [profile.release.package.perlrs-core]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.perlrs-frontend]
 opt-level = "z"

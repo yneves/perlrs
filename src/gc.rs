@@ -1241,6 +1241,7 @@ impl IoObj {
     pub fn read_record(&mut self, irs: Option<&str>) -> std::io::Result<Option<String>> {
         // Slurp mode ($/ = undef)
         if irs.is_none() {
+            let was_eof = self.eof || self.is_eof_reached;
             let mut all = Vec::new();
             if self.raw_pos < self.raw_buf.len() {
                 all.extend_from_slice(&self.raw_buf[self.raw_pos..]);
@@ -1256,7 +1257,7 @@ impl IoObj {
                 all.extend_from_slice(&chunk);
             }
             if all.is_empty() {
-                if !self.eof && !self.is_eof_reached && self.lineno == 0 {
+                if !was_eof && self.lineno == 0 {
                     self.lineno += 1;
                     self.eof = true;
                     self.is_eof_reached = true;
@@ -4251,6 +4252,12 @@ impl Heap {
             self.utf8_cursor = (id.0, sgen, cur_c, cur_b.min(blen));
             Some((bs, be))
         } else {
+            // Fall back to sentinel-aware substr when extended above-Unicode sentinels are present
+            if let Ok(s_utf8) = std::str::from_utf8(bytes) {
+                if s_utf8.contains("\u{10FFFE}\u{10FFFF}\u{10FFFE}") {
+                    return None;
+                }
+            }
             #[inline(always)]
             fn utf8_width(b: u8) -> usize {
                 if b < 0x80 {

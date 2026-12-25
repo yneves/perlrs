@@ -157,6 +157,28 @@ pub(crate) fn perl_str_char_len(s: &str) -> usize {
     count
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn perl_char_byte_offset(s: &str, char_idx: usize) -> usize {
+    if !s.contains(EXT_UTF8_PREFIX) {
+        return s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(s.len());
+    }
+    let mut count = 0usize;
+    let mut offset = 0usize;
+    while offset < s.len() && count < char_idx {
+        let rest = &s[offset..];
+        if let Some((_, byte_len)) = parse_ext_utf8_sentinel(rest) {
+            offset += byte_len;
+        } else if let Some(ch) = rest.chars().next() {
+            offset += ch.len_utf8();
+        } else {
+            break;
+        }
+        count += 1;
+    }
+    offset
+}
+
 #[inline]
 pub(crate) fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
     if s.contains(EXT_UTF8_PREFIX) {
@@ -520,7 +542,8 @@ fn format_bytes_for_io(vm: &Vm, fh_val: Option<Value>, text: &str, text_is_utf8:
         .unwrap_or((false, false, false));
     let mut out = if utf8_layer {
         text.as_bytes().to_vec()
-    } else if (binmode || !text_is_utf8) && text.chars().all(|c| (c as u32) <= 0xFF) {
+    } else if text.chars().all(|c| (c as u32) <= 0xFF) {
+        let _ = (binmode, text_is_utf8);
         text.chars().map(|c| c as u8).collect()
     } else {
         text.as_bytes().to_vec()
@@ -1445,7 +1468,12 @@ fn call_builtin_rest(
                         }
                         slice.to_owned()
                     } else {
-                        let total = s.chars().count() as i64;
+                        let has_ext = s.contains(EXT_UTF8_PREFIX);
+                        let total = if has_ext {
+                            perl_str_char_len(s) as i64
+                        } else {
+                            s.chars().count() as i64
+                        };
                         if offset_arg > total || (offset_arg < 0 && total + offset_arg < 0) {
                             return Ok(Value::UNDEF);
                         }
@@ -1460,9 +1488,15 @@ fn call_builtin_rest(
                             None => total as usize,
                         }
                         .max(start_c);
-                        let byte_start = s.char_indices().nth(start_c).map(|(b, _)| b).unwrap_or(s.len());
+                        let byte_start = if has_ext {
+                            perl_char_byte_offset(s, start_c)
+                        } else {
+                            s.char_indices().nth(start_c).map(|(b, _)| b).unwrap_or(s.len())
+                        };
                         let byte_end = if end_c == start_c {
                             byte_start
+                        } else if has_ext {
+                            byte_start + perl_char_byte_offset(&s[byte_start..], end_c - start_c)
                         } else {
                             s[byte_start..]
                                 .char_indices()
@@ -1585,7 +1619,12 @@ fn call_builtin_rest(
                 .max(start);
                 (start, end)
             } else {
-                let total = s.chars().count() as i64;
+                let has_ext = s.contains(EXT_UTF8_PREFIX);
+                let total = if has_ext {
+                    perl_str_char_len(&s) as i64
+                } else {
+                    s.chars().count() as i64
+                };
                 if offset_arg > total || (offset_arg < 0 && total + offset_arg < 0) {
                     return Err(format!(
                         "substr outside of string at {} line {}.\n",
@@ -1604,9 +1643,15 @@ fn call_builtin_rest(
                     None => total as usize,
                 }
                 .max(start_c);
-                let bs = s.char_indices().nth(start_c).map(|(b, _)| b).unwrap_or(s.len());
+                let bs = if has_ext {
+                    perl_char_byte_offset(&s, start_c)
+                } else {
+                    s.char_indices().nth(start_c).map(|(b, _)| b).unwrap_or(s.len())
+                };
                 let be = if end_c == start_c {
                     bs
+                } else if has_ext {
+                    bs + perl_char_byte_offset(&s[bs..], end_c - start_c)
                 } else {
                     s[bs..]
                         .char_indices()
@@ -1689,11 +1734,20 @@ fn call_builtin_rest(
                     None => Ok(Value::from_i48_unchecked(-1)),
                 };
             }
-            let byte_pos = hay.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(hay.len());
+            let has_ext = hay.contains(EXT_UTF8_PREFIX);
+            let byte_pos = if has_ext {
+                perl_char_byte_offset(hay, pos)
+            } else {
+                hay.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(hay.len())
+            };
             match hay[byte_pos..].find(needle) {
                 Some(rel) => {
                     let abs = byte_pos + rel;
-                    let char_idx = hay[..abs].chars().count() as i64;
+                    let char_idx = if has_ext {
+                        perl_str_char_len(&hay[..abs]) as i64
+                    } else {
+                        hay[..abs].chars().count() as i64
+                    };
                     Ok(Value::from_i48_unchecked(char_idx))
                 }
                 None => Ok(Value::from_i48_unchecked(-1)),
@@ -1747,18 +1801,31 @@ fn call_builtin_rest(
                     None => Ok(Value::from_i48_unchecked(-1)),
                 };
             }
+            let has_ext = hay.contains(EXT_UTF8_PREFIX);
             let search_end = if let Some(lc) = limit_chars {
-                let n_chars = needle.chars().count();
-                hay.char_indices()
-                    .nth(lc + n_chars)
-                    .map(|(b, _)| b)
-                    .unwrap_or(hay.len())
+                let n_chars = if needle.contains(EXT_UTF8_PREFIX) {
+                    perl_str_char_len(needle)
+                } else {
+                    needle.chars().count()
+                };
+                if has_ext {
+                    perl_char_byte_offset(hay, lc + n_chars)
+                } else {
+                    hay.char_indices()
+                        .nth(lc + n_chars)
+                        .map(|(b, _)| b)
+                        .unwrap_or(hay.len())
+                }
             } else {
                 hay.len()
             };
             match hay[..search_end].rfind(needle) {
                 Some(abs) => {
-                    let char_idx = hay[..abs].chars().count() as i64;
+                    let char_idx = if has_ext {
+                        perl_str_char_len(&hay[..abs]) as i64
+                    } else {
+                        hay[..abs].chars().count() as i64
+                    };
                     Ok(Value::from_i48_unchecked(char_idx))
                 }
                 None => Ok(Value::from_i48_unchecked(-1)),
@@ -4319,6 +4386,8 @@ enum TieTarget {
     Handle(GcId),
 }
 
+#[cold]
+#[inline(never)]
 fn resolve_tie_target(vm: &mut Vm, v: Value, create_handle_io: bool) -> Option<TieTarget> {
     if let Some((b, l)) = v.as_small_str() {
         let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -4697,6 +4766,8 @@ fn builtin_sysopen(vm: &mut Vm, _args: &[Value]) -> VmResult<Value> {
     Ok(Value::UNDEF)
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::UNDEF);
@@ -4754,6 +4825,8 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     })
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -5018,6 +5091,8 @@ fn extract_select_buf(vm: &Vm, arg: Value) -> SelectBuf {
     SelectBuf::Heap(perl_str_to_raw_bytes(&s, false))
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
     let check_select_writable = |vm: &Vm, arg: Value, buf: &SelectBuf| -> VmResult<()> {
         if buf.as_slice().is_empty() {
@@ -5238,6 +5313,8 @@ fn builtin_socket(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_bind(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -5355,6 +5432,8 @@ fn builtin_listen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_accept(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -5425,6 +5504,8 @@ fn builtin_accept(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_connect(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -6107,9 +6188,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         } else {
             let trimmed_m = mode.trim();
             let default_layer = if trimmed_m.starts_with('>') || trimmed_m.starts_with("+>") {
-                vm.open_out_layer.clone()
+                vm.current_frame_hint_str("open>").or_else(|| vm.open_out_layer.clone())
             } else if trimmed_m.starts_with('<') || trimmed_m.is_empty() {
-                vm.open_in_layer.clone()
+                vm.current_frame_hint_str("open<").or_else(|| vm.open_in_layer.clone())
             } else {
                 None
             };
@@ -6342,27 +6423,29 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             let _ = vm.emit_runtime_warning(wmsg);
             return Ok(Value::UNDEF);
         }
-    } else if base_mode == "<" && vm.open_in_layer.is_some() {
-        let dl = vm.open_in_layer.clone().unwrap();
-        if dl.contains("encoding(") {
-            crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+    } else if base_mode == "<" {
+        if let Some(dl) = vm.current_frame_hint_str("open<").or_else(|| vm.open_in_layer.clone()) {
+            if dl.contains("encoding(") {
+                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+            }
+            let _ = io_obj.binmode_layer(&dl);
+        } else if (vm.unicode_flags & 8) != 0 {
+            if vm.current_file() == vm.main_file_name {
+                io_obj.utf8_layer = true;
+            } else {
+                io_obj.binmode = true;
+            }
         }
-        let _ = io_obj.binmode_layer(&dl);
-    } else if (base_mode == ">" || base_mode == ">>") && vm.open_out_layer.is_some() {
-        let dl = vm.open_out_layer.clone().unwrap();
-        if dl.contains("encoding(") {
-            crate::stdlib::ensure_perlio_layer_nowarnings(vm);
-        }
-        let _ = io_obj.binmode_layer(&dl);
-    } else if (vm.unicode_flags & 8) != 0 && base_mode == "<" {
-        if vm.current_file() == vm.main_file_name {
-            io_obj.utf8_layer = true;
-        } else {
-            io_obj.binmode = true;
-        }
-    } else if (vm.unicode_flags & 16) != 0 && (base_mode == ">" || base_mode == ">>") {
-        if vm.current_file() == vm.main_file_name {
-            io_obj.utf8_layer = true;
+    } else if base_mode == ">" || base_mode == ">>" {
+        if let Some(dl) = vm.current_frame_hint_str("open>").or_else(|| vm.open_out_layer.clone()) {
+            if dl.contains("encoding(") {
+                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+            }
+            let _ = io_obj.binmode_layer(&dl);
+        } else if (vm.unicode_flags & 16) != 0 {
+            if vm.current_file() == vm.main_file_name {
+                io_obj.utf8_layer = true;
+            }
         }
     }
 
@@ -6382,6 +6465,8 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
     if flag == 't' {
         #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -6575,6 +6660,8 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
 }
 
 /// Full classic Perl `sprintf` formatting (`%s`, `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%b`, `%f`, `%e`, `%E`, `%g`, `%G`, `%c`, `%n`, `%vd`, `%%`, POSIX `%N$` and `*N$`).
+#[cold]
+#[inline(never)]
 pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len() + 16);
@@ -6942,6 +7029,8 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
     Ok(out)
 }
 
+#[cold]
+#[inline(never)]
 fn format_hex_float(f: f64, prec: Option<usize>, alt_form: bool, plus_sign: bool, space_sign: bool) -> String {
     let sign = if f.is_sign_negative() {
         "-"
@@ -7221,6 +7310,8 @@ fn promote_bytes_to_utf8_chars(out_bytes: &mut Vec<u8>, out_chars: &mut String, 
     }
 }
 
+#[cold]
+#[inline(never)]
 fn perl_pack_slice(
     vm: &Vm,
     chars: &[char],
@@ -7547,6 +7638,8 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
     out
 }
 
+#[cold]
+#[inline(never)]
 fn unpack_one_int(bytes: &[u8], pos: &mut usize, ch: char, endian: PackEndian) -> Option<i128> {
     match ch {
         'C' => {
@@ -7672,6 +7765,8 @@ fn unpack_one_int(bytes: &[u8], pos: &mut usize, ch: char, endian: PackEndian) -
     }
 }
 
+#[cold]
+#[inline(never)]
 fn perl_unpack_slice(
     vm: &mut Vm,
     chars: &[char],
@@ -7969,6 +8064,8 @@ fn perl_unpack_slice(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn simple_glob(pat: &str) -> Vec<String> {
     if pat == "~" || pat.starts_with("~/") {
         if let Ok(home) = std::env::var("HOME") {
@@ -8135,6 +8232,8 @@ fn builtin_times(vm: &mut Vm, ctx: Context) -> VmResult<Value> {
     Ok(Value::from_f64(u))
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_ioctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         set_os_errno(vm, 22);
@@ -8647,6 +8746,8 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::ONE)
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_write(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let fh_arg = args.first().copied();
     let fmt_name = if let Some(fh) = fh_arg {
@@ -8706,6 +8807,8 @@ fn builtin_write(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     res
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         set_os_errno(vm, 22);
@@ -8934,6 +9037,8 @@ fn builtin_chown(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::from_i64(count, &mut vm.heap))
 }
 
+#[cold]
+#[inline(never)]
 fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         set_os_errno(vm, 22);

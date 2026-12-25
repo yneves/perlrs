@@ -211,6 +211,8 @@ impl RunConfig {
         Ok(cfg)
     }
 
+    #[cold]
+    #[inline(never)]
     fn apply_shebang_switches(&mut self, first_line: &str, script_name: &str) -> Result<(), String> {
         let rest = first_line.trim_start_matches("#!").trim();
         // Only parse shebang switches if the interpreter contains "perl" (classic Perl 5 rule)
@@ -578,6 +580,8 @@ pub struct CapturedRun {
 
 /// Executes `perlrs` fully in-memory (no process exit, no host stdin/stdout/stderr),
 /// suitable for embedding and WebAssembly.
+#[cold]
+#[inline(never)]
 pub fn execute_captured(
     args: &[String],
     stdin: &[u8],
@@ -805,61 +809,11 @@ pub fn execute_cli(args: &[String]) -> i32 {
     };
 
     if cfg.disasm {
-        let prog = match Parser::parse_source(&source) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("{}", e);
-                return 2;
-            }
-        };
-        let mut interner = Interner::new();
-        let compiler = Compiler::new(&mut interner, &file_name);
-        match compiler.compile_program(&prog, SymId::MAIN) {
-            Ok(compiled) => {
-                for sub in &compiled.subs {
-                    print!("{}", disassemble(sub, &interner));
-                }
-                return 0;
-            }
-            Err(e) => {
-                eprintln!("{}", e);
-                return 2;
-            }
-        }
+        return execute_cli_disasm(&source, &file_name);
     }
 
     if cfg.check_only {
-        let mut vm = Vm::new();
-        vm.set_program_name(&file_name);
-        vm.inplace_ext = cfg.inplace_ext.clone();
-        if let Some(ref ext) = cfg.inplace_ext {
-            let sym = vm.interner.intern("^I");
-            let v = vm.heap.alloc_str(ext.clone());
-            vm.set_global_scalar(crate::intern::SymId::MAIN, sym, v);
-            vm.heap.release(v);
-        }
-
-        if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
-            eprintln!("{}", e);
-            return 2;
-        }
-
-        return match vm.check_syntax(&source, &file_name, cfg.warnings) {
-            Ok(()) => {
-                use std::io::Write;
-                let _ = std::io::stdout().flush();
-                eprintln!("{} syntax OK", file_name);
-                0
-            }
-            Err(e) => {
-                if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
-                    code_str.parse().unwrap_or(0)
-                } else {
-                    eprint!("{}", format_check_error(&e, &file_name));
-                    255
-                }
-            }
-        };
+        return execute_cli_check_only(&cfg, &source, &file_name);
     }
 
     let mut vm = Vm::new();
@@ -906,6 +860,68 @@ pub fn execute_cli(args: &[String]) -> i32 {
     code
 }
 
+#[cold]
+#[inline(never)]
+fn execute_cli_disasm(source: &str, file_name: &str) -> i32 {
+    let prog = match Parser::parse_source(source) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 2;
+        }
+    };
+    let mut interner = Interner::new();
+    let compiler = Compiler::new(&mut interner, file_name);
+    match compiler.compile_program(&prog, SymId::MAIN) {
+        Ok(compiled) => {
+            for sub in &compiled.subs {
+                print!("{}", disassemble(sub, &interner));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            2
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32 {
+    let mut vm = Vm::new();
+    vm.set_program_name(file_name);
+    vm.inplace_ext = cfg.inplace_ext.clone();
+    if let Some(ref ext) = cfg.inplace_ext {
+        let sym = vm.interner.intern("^I");
+        let v = vm.heap.alloc_str(ext.clone());
+        vm.set_global_scalar(crate::intern::SymId::MAIN, sym, v);
+        vm.heap.release(v);
+    }
+    if let Err(e) = apply_config_to_vm(&mut vm, cfg) {
+        eprintln!("{}", e);
+        return 2;
+    }
+    match vm.check_syntax(source, file_name, cfg.warnings) {
+        Ok(()) => {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            eprintln!("{} syntax OK", file_name);
+            0
+        }
+        Err(e) => {
+            if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
+                code_str.parse().unwrap_or(0)
+            } else {
+                eprint!("{}", format_check_error(&e, file_name));
+                255
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn parse_unicode_switch(rest: &str) -> Result<u32, String> {
     if rest.is_empty() {
         return Ok(31); // I|O|E|i|o (classic Perl 5 bare `-C`)

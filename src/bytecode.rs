@@ -65,10 +65,12 @@ pub mod warn_flags {
     pub const PROTOTYPE_OFF: u32 = 1 << 18;
     pub const CONST_ATTR_OFF: u32 = 1 << 19;
     pub const TRY_OFF: u32 = 1 << 20;
-    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF | TRY_OFF;
+    pub const STRICT_REFS: u32 = 1 << 21;
+    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF | TRY_OFF | STRICT_REFS;
     pub const ALL: u32 = 0xFFFF_FFFF & !SPECIAL_BITS;
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub fn from_category(cat: &str) -> u32 {
         match cat {
             "all" => ALL,
@@ -843,6 +845,12 @@ pub enum Op {
     SliceAssign { dst: Reg, target: Reg, keys_arr: Reg, is_hash: bool, ctx: Context },
     /// Delete slice `target[vm.list_buf]` (`delete @h{@k}` / `delete %h{@k}` / `delete @a[@i]`).
     SliceDelete { dst: Reg, target: Reg, is_hash: bool, is_kv: bool, ctx: Context },
+    /// Mark the immediately following sub/method call as expecting an lvalue return.
+    SetNextCallLvalue,
+    /// Load whether the current call frame expects an lvalue return (`true`/`false`).
+    LoadLvalueCtx { dst: Reg },
+    /// Push element references (`\$a[0], \$a[1], ...` or `\$h{$k}, ...`) for `\(@a)` / `\(values %h)`.
+    PushElemRefs { src: Reg, is_hash: bool },
     /// Repeat elements currently in `vm.list_buf` `count_reg` times (for `(@list) x $n`).
     RepeatList { dst: Reg, count_reg: Reg, ctx: Context },
     /// `goto &sub` / `goto &$ref` tail-call frame replacement preserving `@_`.
@@ -1972,6 +1980,8 @@ impl CompiledSub {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub fn disassemble(sub: &CompiledSub, interner: &Interner) -> String {
     let mut out = String::new();
     out.push_str(&format!(

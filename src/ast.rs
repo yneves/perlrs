@@ -163,6 +163,7 @@ pub struct Program {
     pub stmts: Vec<Stmt>,
     pub data_section: Option<String>,
     pub typed_my_classes: Vec<(String, String, u32, usize)>,
+    pub typed_field_checks: Vec<(String, String, String, u32, usize)>,
 }
 
 #[derive(Clone, Debug)]

@@ -497,9 +497,28 @@ fn load_module_slow(
                 }
                 return Ok(());
             }
+            "fields" => {
+                let fields_sym = vm.interner.intern("FIELDS");
+                let hid = vm.get_global_hash(caller_pkg, fields_sym);
+                let mut next_idx = match vm.heap.get(hid) {
+                    Some(HeapObj::Hash(m)) => m.len() as i64 + 1,
+                    _ => 1,
+                };
+                for arg in import_args {
+                    let fname = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let val = Value::from_i48_unchecked(next_idx);
+                    if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                        if m.get_str(&fname).is_none() {
+                            m.insert(fname, val);
+                            next_idx += 1;
+                        }
+                    }
+                }
+                return Ok(());
+            }
             "vars" | "strict" | "warnings" | "utf8" | "feature" | "integer" | "bytes"
                 | "PerlIO::scalar" | "locale" | "charnames" | "less" | "sigtrap"
-                | "fields" | "attributes" | "encoding" | "PerlIO" => {
+                | "attributes" | "encoding" | "PerlIO" => {
                 return Ok(());
             }
             _ => {
@@ -576,6 +595,8 @@ fn find_in_inc(vm: &Vm, rel: &str) -> Option<String> {
     None
 }
 
+#[cold]
+#[inline(never)]
 fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Value]) {
     let names: Vec<String> = if requested.is_empty() {
         if let Some(exp_id) = vm.get_global_array_opt(from_pkg, SymId::EXPORT) {
@@ -1957,6 +1978,8 @@ fn su_refaddr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     Ok(Value::from_i48_unchecked(t.0 as i64 + 0x1000_0000))
 }
 
+#[cold]
+#[inline(never)]
 fn su_read_slot(vm: &Vm, v: Value) -> Value {
     let Some(id) = v.as_heap() else {
         return v;
@@ -2003,6 +2026,8 @@ fn su_read_slot(vm: &Vm, v: Value) -> Value {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn su_write_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
     let Some(id) = slot_v.as_heap() else {
         return;
@@ -2556,6 +2581,8 @@ fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool
     }
 }
 
+#[cold]
+#[inline(never)]
 fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonical: bool, pretty: bool, depth: usize) {
     match vm.heap.get(id) {
         Some(HeapObj::Array(arr)) => {
@@ -3170,6 +3197,8 @@ fn dd_dumper(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     Ok(vm.heap.alloc_str(out))
 }
 
+#[cold]
+#[inline(never)]
 fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
     if v.is_undef() {
         out.push_str("undef");
@@ -3785,6 +3814,8 @@ fn bytes_length(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     Ok(Value::from_i48_unchecked(len))
 }
 
+#[cold]
+#[inline(never)]
 fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -4144,6 +4175,8 @@ fn wrap_blessed_io(vm: &mut Vm, pkg_name: &str, io: IoObj) -> Value {
     r
 }
 
+#[cold]
+#[inline(never)]
 fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -4245,6 +4278,8 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     }
 }
 
+#[cold]
+#[inline(never)]
 fn io_inet_accept(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -4364,6 +4399,8 @@ fn io_inet_connected(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
     Ok(if ok { Value::ONE } else { Value::UNDEF })
 }
 
+#[cold]
+#[inline(never)]
 fn io_unix_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
     {
@@ -4431,6 +4468,8 @@ fn io_unix_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     }
 }
 
+#[cold]
+#[inline(never)]
 fn io_unix_accept(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
     {
@@ -4746,19 +4785,47 @@ fn perlio_layer_nowarnings(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> Vm
 #[inline(never)]
 fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut i = 1usize;
+    let mut set_std = false;
+    let mut in_layer: Option<String> = None;
+    let mut out_layer: Option<String> = None;
     while i < args.len() {
         let key = args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
-        if matches!(key.as_str(), "IN" | "OUT" | "IO") && i + 1 < args.len() {
+        if key == ":std" {
+            set_std = true;
+            i += 1;
+        } else if matches!(key.as_str(), "IN" | "OUT" | "IO") && i + 1 < args.len() {
             let val = args[i + 1].to_perl_string(&vm.heap, &vm.interner).into_owned();
             if key == "IN" || key == "IO" {
-                vm.open_in_layer = Some(val.clone());
+                vm.set_live_hint_str("open<", Some(&val));
+                in_layer = Some(val.clone());
             }
             if key == "OUT" || key == "IO" {
-                vm.open_out_layer = Some(val);
+                vm.set_live_hint_str("open>", Some(&val));
+                out_layer = Some(val);
             }
             i += 2;
         } else {
             i += 1;
+        }
+    }
+    if set_std {
+        if let Some(ref l) = in_layer.or_else(|| vm.get_live_hint_str("open<")) {
+            let sym = vm.interner.intern("STDIN");
+            if let Some(id) = vm.get_std_io(sym) {
+                if let Some(HeapObj::Io(io)) = vm.heap.get_mut(id) {
+                    let _ = io.binmode_layer(l);
+                }
+            }
+        }
+        if let Some(ref l) = out_layer.or_else(|| vm.get_live_hint_str("open>")) {
+            for name in ["STDOUT", "STDERR"] {
+                let sym = vm.interner.intern(name);
+                if let Some(id) = vm.get_std_io(sym) {
+                    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(id) {
+                        let _ = io.binmode_layer(l);
+                    }
+                }
+            }
         }
     }
     Ok(Value::ONE)
@@ -4767,8 +4834,8 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
 #[cold]
 #[inline(never)]
 fn pragma_open_unimport(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    vm.open_in_layer = None;
-    vm.open_out_layer = None;
+    vm.set_live_hint_str("open<", None);
+    vm.set_live_hint_str("open>", None);
     Ok(Value::ONE)
 }
 
@@ -5259,6 +5326,8 @@ fn ucd_unicode_version(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResul
     Ok(vm.heap.alloc_str("15.1.0".to_owned()))
 }
 
+#[cold]
+#[inline(never)]
 fn ucd_prop_invmap(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     let prop = args
         .first()

@@ -3091,3 +3091,149 @@ fn round9_verifier_gaps_and_parity() {
         "#,
     );
 }
+
+#[test]
+fn round10_match_once_fast_path() {
+    // GAP-30: Standalone test WITHOUT $&/$+ so exec_fast MatchRegex and MatchRegexDyn stay active.
+    assert_matches_perl(
+        "round10_match_once_fast_path",
+        r#"
+            my $c1 = 0;
+            for (1..3) { $c1++ if "abc" =~ m?b?; }
+            reset;
+            for (1..2) { $c1++ if "abc" =~ m?b?; }
+
+            my $p = "b";
+            my $c2 = 0;
+            for (1..3) { $c2++ if "abc" =~ m?$p?; }
+            reset;
+            for (1..2) { $c2++ if "abc" =~ m?$p?; }
+
+            my @r1 = map { m?b? ? $_ : "-" } qw(a b b c);
+            my @r2 = map { m?$p? ? $_ : "-" } qw(a b b c);
+            print "$c1:$c2:", join(",", @r1), "|", join(",", @r2), "\n";
+        "#,
+    );
+}
+
+#[test]
+fn round10_verifier_gaps_and_parity() {
+    assert_matches_perl(
+        "round10_verifier_gaps_and_parity",
+        r#"
+            use feature 'try';
+            no warnings 'experimental::try';
+            use PerlIO;
+
+            # GAP-29: substr, index, rindex on above-Unicode chr(0x110000) sentinel spans
+            my $s29 = "a" . chr(0x110000) . "b";
+            my $g29 = join(":", length($s29), ord(substr($s29, 1, 1)), substr($s29, 2, 1), index($s29, "b"), rindex($s29, "b"));
+
+            # GAP-31: try/catch unwind on last/next/catch-last and return-in-eval without zombie catch
+            my $g31 = "";
+            eval { die "outer31\n" };
+            for (1..2) {
+                try { last if $_ == 1; } catch ($e) { $g31 .= "Z1:$e;"; }
+            }
+            my $at1 = $@; $at1 =~ s/\n//g;
+            for (1..2) {
+                try { next if $_ == 1; $g31 .= "N2;"; } catch ($e) { $g31 .= "Z2:$e;"; }
+            }
+            for (1..2) {
+                try { die "in_c\n" } catch ($e) { last; }
+            }
+            my $at2 = $@; $at2 =~ s/\n//g;
+            my $ev31 = eval { try { return 42 } catch ($e) { 99 } };
+            eval { die "after31\n" };
+            my $at3 = $@; $at3 =~ s/\n//g;
+            $g31 .= "$at1|$at2|$ev31|$at3";
+
+            # GAP-32: sub :lvalue explicit & implicit return in both lvalue & rvalue contexts
+            my ($lx, $ly) = (10, 20);
+            sub lv_exp :lvalue { return $lx; }
+            sub lv_imp :lvalue { $ly }
+            lv_exp() = 77;
+            lv_imp() = 88;
+            my $v1 = lv_exp();
+            my $v2 = lv_imp();
+            my $g32 = join(":", $lx, $v1, ref($v1), $ly, $v2, ref($v2));
+
+            # GAP-33: trailing SubDef compiled even after container tail return
+            sub f33 { my @a = (1, 2, 3); @a; sub helper33 { 99 } }
+            my $g33 = join(":", scalar(f33()), join(",", f33()), helper33());
+
+            # GAP-35: lexical use open, +(10,20,30) list assign, CFor cond regex, empty /dev/null slurp
+            my ($l_in, $l_out);
+            {
+                use open IN => ':utf8';
+                open my $f1, '<', '/dev/null' or die $!;
+                $l_in = grep { $_ eq 'utf8' } PerlIO::get_layers($f1);
+            }
+            open my $f2, '<', '/dev/null' or die $!;
+            $l_out = grep { $_ eq 'utf8' } PerlIO::get_layers($f2);
+            my @b35 = +(10, 20, 30);
+            "abcd" =~ /(b)(c)/;
+            for (my $i = 0; $i < 1 && "xyz" =~ /(y)/; $i++) {}
+            my $cfor1 = $1;
+            open my $fn, '<', '/dev/null' or die $!;
+            my ($sl1, $sl2);
+            { local $/; $sl1 = <$fn>; $sl2 = <$fn>; }
+            my $g35 = join(":", $l_in, $l_out, join(",", @b35), $cfor1, (defined($sl1) && $sl1 eq "" ? 1 : 0), (!defined($sl2) ? 1 : 0));
+
+            # Round 10 parity wave: symbolcache, uproto _, die/PROPAGATE, strict refs/vars, delete ref id, pos/lastidx lvalue
+            sub sc_rem { 23 }
+            sub sc_bnd { sc_rem() }
+            delete $main::{sc_rem};
+            my $sc_ok = sc_bnd() . ":" . (main->can('sc_rem') ? 1 : 0);
+
+            sub up_dbl (_) { $_[0] *= 2 }
+            $_ = 21;
+            up_dbl();
+            my $up_ok = $_;
+
+            {
+                package R10Err;
+                sub PROPAGATE { bless [ $_[0]->[0] + 1 ], 'R10Out' }
+            }
+            eval { eval { die bless [7], 'R10Err' }; die if $@; };
+            my $die_ok = ref($@) . ":" . $@->[0] . ":" . ($@->isa('ARRAY') ? 1 : 0);
+
+            eval 'use strict; $r10_undecl = 1;';
+            my $sv_ok = ($@ =~ /Global symbol "\$r10_undecl"/) ? 1 : 0;
+            eval 'use strict; my $p = pack("C @6 C", 1, 2); length($p)';
+            my $sv_num_ok = ($@ eq "") ? 1 : 0;
+            eval 'use strict; my @a = ("foo"); $a[0]{k} = 7;';
+            my $sr_ok = ($@ =~ /Can't use string/) ? 1 : 0;
+
+            my %dh = (bar => 33);
+            my ($da) = \(values %dh);
+            my $db = \$dh{bar};
+            my $dc = \delete $dh{bar};
+            my $del_ok = ($da == $db && $db == $dc && $$dc == 33) ? 1 : 0;
+
+            my ($px, $py) = (undef, " ");
+            for (pos $px || pos $py) { eval { $_++ }; }
+            my $or_ok = pos($py) // -1;
+
+            my @ra;
+            $#ra = 7;
+            for (($#ra) x 2) { $_ *= 2; }
+            my $rep_ok = $#ra;
+
+            print join(";",
+                "G29=$g29",
+                "G31=$g31",
+                "G32=$g32",
+                "G33=$g33",
+                "G35=$g35",
+                "SC=$sc_ok",
+                "UP=$up_ok",
+                "DIE=$die_ok",
+                "STR=$sv_ok:$sv_num_ok:$sr_ok",
+                "DEL=$del_ok",
+                "OR=$or_ok",
+                "REP=$rep_ok",
+            ), "\n";
+        "#,
+    );
+}

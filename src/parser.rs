@@ -45,12 +45,17 @@ pub struct Parser {
     feature_try: bool,
     declared_packages: FxHashSet<String>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
+    typed_var_types: FxHashMap<String, (String, usize)>,
     begin_count: usize,
 }
 
 impl Parser {
     pub fn parse_source(source: &str) -> Result<Program, String> {
         Self::parse_source_with_subs(source, &[])
+    }
+
+    pub fn parse_source_partial(source: &str) -> Result<Program, (String, Vec<Stmt>)> {
+        Self::parse_source_core(source, &[], false)
     }
 
     pub fn parse_source_with_subs(source: &str, extra_subs: &[String]) -> Result<Program, String> {
@@ -62,7 +67,17 @@ impl Parser {
         extra_subs: &[String],
         utf8_mode: bool,
     ) -> Result<Program, String> {
-        let (tokens, data_section) = Lexer::new_with_utf8(source, utf8_mode).tokenize_all()?;
+        Self::parse_source_core(source, extra_subs, utf8_mode).map_err(|(e, _)| e)
+    }
+
+    fn parse_source_core(
+        source: &str,
+        extra_subs: &[String],
+        utf8_mode: bool,
+    ) -> Result<Program, (String, Vec<Stmt>)> {
+        let (tokens, data_section) = Lexer::new_with_utf8(source, utf8_mode)
+            .tokenize_all()
+            .map_err(|e| (e, Vec::new()))?;
         let mut declared_subs = FxHashSet::default();
         if source.contains("utf8::") {
             for s in [
@@ -107,13 +122,29 @@ impl Parser {
             feature_try: false,
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
+            typed_var_types: FxHashMap::default(),
             begin_count: 0,
         };
-        let stmts = parser.parse_stmts(false)?;
+        let mut stmts = Vec::new();
+        while !parser.at(&TokenKind::Eof) {
+            if parser.eat(&TokenKind::Semi) {
+                continue;
+            }
+            match parser.parse_stmt() {
+                Ok(stmt) => stmts.push(stmt),
+                Err(e) => return Err((e, stmts)),
+            }
+        }
+        let typed_field_checks = if parser.typed_var_types.is_empty() {
+            Vec::new()
+        } else {
+            collect_typed_field_checks(&stmts, &parser.typed_var_types)
+        };
         Ok(Program {
             stmts,
             data_section: parser.data_section,
             typed_my_classes: parser.typed_my_classes,
+            typed_field_checks,
         })
     }
 
@@ -132,6 +163,7 @@ impl Parser {
             feature_try: false,
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
+            typed_var_types: FxHashMap::default(),
             begin_count: 0,
         };
         let expr = parser.parse_expr(0)?;
@@ -2594,6 +2626,26 @@ impl Parser {
             }
             TokenKind::Backslash => {
                 self.bump();
+                if self.at(&TokenKind::LParen) {
+                    self.bump();
+                    let items = if self.eat(&TokenKind::RParen) {
+                        Vec::new()
+                    } else {
+                        let inner = self.parse_expr(0)?;
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        flatten_comma(inner)
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::Ref,
+                            operand: Box::new(Expr {
+                                kind: ExprKind::List(items),
+                                line,
+                            }),
+                        },
+                        line,
+                    });
+                }
                 let operand = self.parse_expr(56)?;
                 Ok(Expr {
                     kind: ExprKind::Unary {
@@ -3568,6 +3620,7 @@ impl Parser {
                     self.bump();
                 }
                 // Typed lexical: `my Foo $obj`, `my Foo:: $obj`, `my __PACKAGE__ $obj`, `my Foo ($a, $b)`
+                let mut typed_decl_cls: Option<String> = None;
                 if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
                     if let TokenKind::Ident(class_name) = self.peek().kind.clone() {
                         let next_is_var = matches!(
@@ -3580,8 +3633,9 @@ impl Parser {
                         );
                         if next_is_var {
                             self.bump();
-                            let norm_cls = class_name.trim_end_matches("::");
-                            if !self.declared_packages.contains(norm_cls) {
+                            let norm_cls = class_name.trim_end_matches("::").to_owned();
+                            typed_decl_cls = Some(norm_cls.clone());
+                            if !self.declared_packages.contains(&norm_cls) {
                                 self.typed_my_classes.push((
                                     class_name,
                                     self.current_package.clone(),
@@ -3612,6 +3666,21 @@ impl Parser {
                 } else {
                     self.parse_primary()?
                 };
+                if let Some(cls) = typed_decl_cls {
+                    match &target.kind {
+                        ExprKind::Var { sigil: VarSigil::Scalar, name } => {
+                            self.typed_var_types.insert(name.clone(), (cls, self.begin_count));
+                        }
+                        ExprKind::List(items) => {
+                            for it in items {
+                                if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &it.kind {
+                                    self.typed_var_types.insert(name.clone(), (cls.clone(), self.begin_count));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 // Skip optional variable attributes like `my $x :shared` / `my $y :Attr(foo)`
                 let mut _dummy_proto = None;
                 self.skip_sub_attrs(&mut _dummy_proto);
@@ -4146,6 +4215,7 @@ impl Parser {
                 })
             }
             "sort" => {
+                let had_paren = self.eat(&TokenKind::LParen);
                 let cmp = if self.at(&TokenKind::LBrace) {
                     Some(SortCmp::Block(self.parse_block()?))
                 } else if let TokenKind::VarScalar(v) = self.peek().kind.clone() {
@@ -4180,7 +4250,15 @@ impl Parser {
                 } else {
                     None
                 };
-                let list = if self.at(&TokenKind::LParen) {
+                let list = if had_paren {
+                    if self.eat(&TokenKind::RParen) {
+                        Vec::new()
+                    } else {
+                        let inner = self.parse_expr(0)?;
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        flatten_comma(inner)
+                    }
+                } else if self.at(&TokenKind::LParen) {
                     self.parse_paren_args()?
                 } else if self.starts_list_arg() {
                     flatten_comma(self.parse_expr(11)?)
@@ -4373,6 +4451,26 @@ impl Parser {
                                 line,
                             }),
                             args: Vec::new(),
+                            filehandle: None,
+                        },
+                        line,
+                    });
+                }
+                // Unary-prototyped user subs `($)`, `(_)`, `(;$)`, `(;_)` take a single term arg
+                let is_unary_proto = self
+                    .sub_protos
+                    .get(&word)
+                    .map(|p| p.trim())
+                    .is_some_and(|p| matches!(p, "$" | "_" | ";$" | ";_"));
+                if is_unary_proto && self.starts_term() {
+                    let arg = self.parse_expr(45)?;
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(word),
+                                line,
+                            }),
+                            args: vec![arg],
                             filehandle: None,
                         },
                         line,
@@ -5210,4 +5308,160 @@ fn autoquote_fat_arrow_lhs(expr: &mut Expr) {
         }
         _ => {}
     }
+}
+
+#[cold]
+#[inline(never)]
+fn collect_typed_field_checks(
+    stmts: &[Stmt],
+    typed_vars: &FxHashMap<String, (String, usize)>,
+) -> Vec<(String, String, String, u32, usize)> {
+    fn extract_const_keys(e: &Expr, out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Str(s) | ExprKind::Bareword(s) => out.push(s.clone()),
+            ExprKind::Qw(ws) => out.extend(ws.iter().cloned()),
+            ExprKind::List(items) => {
+                for it in items {
+                    extract_const_keys(it, out);
+                }
+            }
+            ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
+                extract_const_keys(lhs, out);
+                extract_const_keys(rhs, out);
+            }
+            _ => {}
+        }
+    }
+    fn walk_expr(
+        e: &Expr,
+        typed_vars: &FxHashMap<String, (String, usize)>,
+        out: &mut Vec<(String, String, String, u32, usize)>,
+    ) {
+        match &e.kind {
+            ExprKind::Index { target, index, is_hash: true, is_arrow: true } => {
+                if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &target.kind {
+                    if let Some((cls, bidx)) = typed_vars.get(name) {
+                        let mut keys = Vec::new();
+                        extract_const_keys(index, &mut keys);
+                        for k in keys {
+                            out.push((cls.clone(), name.clone(), k, e.line, *bidx));
+                        }
+                    }
+                }
+                walk_expr(target, typed_vars, out);
+                walk_expr(index, typed_vars, out);
+            }
+            ExprKind::Slice { target, indices, is_hash: true, .. } => {
+                let var_name = match &target.kind {
+                    ExprKind::Deref { sigil: VarSigil::Hash, operand } => match &operand.kind {
+                        ExprKind::Var { sigil: VarSigil::Scalar, name } => Some(name.as_str()),
+                        _ => None,
+                    },
+                    ExprKind::Var { sigil: VarSigil::Scalar, name } => Some(name.as_str()),
+                    _ => None,
+                };
+                if let Some(vname) = var_name {
+                    if let Some((cls, bidx)) = typed_vars.get(vname) {
+                        let mut keys = Vec::new();
+                        extract_const_keys(indices, &mut keys);
+                        for k in keys {
+                            out.push((cls.clone(), vname.to_owned(), k, e.line, *bidx));
+                        }
+                    }
+                }
+                walk_expr(target, typed_vars, out);
+                walk_expr(indices, typed_vars, out);
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                walk_expr(lhs, typed_vars, out);
+                walk_expr(rhs, typed_vars, out);
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand, .. }
+            | ExprKind::Decl { target: operand, .. }
+            | ExprKind::UndefTarget(operand) => walk_expr(operand, typed_vars, out),
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                walk_expr(cond, typed_vars, out);
+                walk_expr(then_expr, typed_vars, out);
+                walk_expr(else_expr, typed_vars, out);
+            }
+            ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+                for it in items {
+                    walk_expr(it, typed_vars, out);
+                }
+            }
+            ExprKind::Call { callee, args, filehandle } => {
+                walk_expr(callee, typed_vars, out);
+                if let Some(fh) = filehandle {
+                    walk_expr(fh, typed_vars, out);
+                }
+                for a in args {
+                    walk_expr(a, typed_vars, out);
+                }
+            }
+            ExprKind::MethodCall { invocant, args, .. } => {
+                walk_expr(invocant, typed_vars, out);
+                for a in args {
+                    walk_expr(a, typed_vars, out);
+                }
+            }
+            ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) | ExprKind::AnonSub { body: bs, .. } => {
+                walk_stmts(bs, typed_vars, out);
+            }
+            ExprKind::Return(Some(v)) => walk_expr(v, typed_vars, out),
+            _ => {}
+        }
+    }
+    fn walk_stmts(
+        stmts: &[Stmt],
+        typed_vars: &FxHashMap<String, (String, usize)>,
+        out: &mut Vec<(String, String, String, u32, usize)>,
+    ) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Expr(e) => walk_expr(e, typed_vars, out),
+                StmtKind::Block(bs) | StmtKind::SubDef { body: bs, .. } | StmtKind::PhaseBlock { body: bs, .. } => {
+                    walk_stmts(bs, typed_vars, out);
+                }
+                StmtKind::Package { block: Some(bs), .. } => walk_stmts(bs, typed_vars, out),
+                StmtKind::If { cond, then_block, elsifs, else_block }
+                | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                    walk_expr(cond, typed_vars, out);
+                    walk_stmts(then_block, typed_vars, out);
+                    for (ec, eb) in elsifs {
+                        walk_expr(ec, typed_vars, out);
+                        walk_stmts(eb, typed_vars, out);
+                    }
+                    if let Some(eb) = else_block {
+                        walk_stmts(eb, typed_vars, out);
+                    }
+                }
+                StmtKind::While { cond, body, continue_block, .. } => {
+                    walk_expr(cond, typed_vars, out);
+                    walk_stmts(body, typed_vars, out);
+                    if let Some(cb) = continue_block {
+                        walk_stmts(cb, typed_vars, out);
+                    }
+                }
+                StmtKind::Foreach { list, body, continue_block, .. } => {
+                    walk_expr(list, typed_vars, out);
+                    walk_stmts(body, typed_vars, out);
+                    if let Some(cb) = continue_block {
+                        walk_stmts(cb, typed_vars, out);
+                    }
+                }
+                StmtKind::Modifier { stmt, expr, .. } => {
+                    walk_stmts(std::slice::from_ref(stmt.as_ref()), typed_vars, out);
+                    walk_expr(expr, typed_vars, out);
+                }
+                StmtKind::Labeled { stmt, .. } => {
+                    walk_stmts(std::slice::from_ref(stmt.as_ref()), typed_vars, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk_stmts(stmts, typed_vars, &mut out);
+    out
 }

@@ -671,9 +671,14 @@ impl Lexer {
             });
         }
         let Some(ch) = self.peek() else {
+            let eof_line = if line > 1 && self.chars.last() == Some(&'\n') {
+                line - 1
+            } else {
+                line
+            };
             return Ok(Token {
                 kind: TokenKind::Eof,
-                line,
+                line: eof_line,
             });
         };
 

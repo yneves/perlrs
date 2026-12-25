@@ -115,6 +115,8 @@ pub enum Utf8Fallback {
 }
 
 impl Utf8Fallback {
+    #[cold]
+    #[inline(never)]
     fn build(pat: &str) -> Self {
         let fast_res = match regex::RegexBuilder::new(pat)
             .dfa_size_limit(8 * 1024)
@@ -133,6 +135,7 @@ impl Utf8Fallback {
         if let Ok(re) = fancy_regex::RegexBuilder::new(pat)
             .backtrack_limit(1_000_000)
             .delegate_size_limit(10 * 1024 * 1024)
+            .delegate_dfa_size_limit(0)
             .build()
         {
             return Utf8Fallback::Fancy(Box::new(re));
@@ -245,6 +248,8 @@ pub enum RegexBackend {
     },
     /// Tier 0: Pure case-sensitive anchored prefix `^lit` (zero DFA compile).
     LiteralPrefix(Box<[u8]>),
+    /// Tier 0: Pure case-sensitive `\Glit` anchored at `start_byte` (zero DFA compile).
+    LiteralG(Box<[u8]>),
     /// Tier 0: Pure case-sensitive anchored suffix `lit$` (zero DFA compile).
     LiteralSuffix(Box<[u8]>),
     /// Tier 0.5: Pure-Rust Unicode property matcher `\p{Lu|Ll|Nd|Alphabetic}+?` (zero `regex` compile).
@@ -445,6 +450,8 @@ fn match_unicode_prop(ch: char, kind: UnicodePropKind) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn build_ascii_class_meta(inner: &[u8]) -> Option<(Box<[bool; 256]>, Option<u8>, bool)> {
     if inner.is_empty() {
         return None;
@@ -1548,6 +1555,8 @@ fn is_nullable_quantifier(bytes: &[u8], pos: usize) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn compute_first_bytes_rec(bytes: &[u8], ci: bool, depth: u8) -> Option<[u64; 4]> {
     if bytes.is_empty() || depth > 8 {
         return None;
@@ -1726,6 +1735,8 @@ fn compute_first_bytes_rec(bytes: &[u8], ci: bool, depth: u8) -> Option<[u64; 4]
     Some(total)
 }
 
+#[cold]
+#[inline(never)]
 fn extract_anchored_token(
     pattern: &str,
     flags: RegexFlags,
@@ -2191,6 +2202,8 @@ fn find_matching_paren(s: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+#[cold]
+#[inline(never)]
 fn parse_lexer_atoms(s: &[u8], consumed_prior: bool) -> Option<(Vec<LexerAtom>, bool)> {
     let mut atoms: Vec<LexerAtom> = Vec::new();
     let mut lit_buf: Vec<u8> = Vec::new();
@@ -2412,6 +2425,8 @@ fn atoms_first_bytes(atoms: &[LexerAtom], out: &mut [bool; 256]) -> bool {
     true // nullable
 }
 
+#[cold]
+#[inline(never)]
 fn parse_lexer_branch(branch: &[u8], cap_counter: &mut usize) -> Option<LexerBranch> {
     if branch.is_empty() {
         return None;
@@ -2731,6 +2746,8 @@ pub fn match_multi_branch_lexer(
     Ok(None)
 }
 
+#[cold]
+#[inline(never)]
 fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBackend, Vec<Option<String>>)> {
     if flags.multiline
         || flags.singleline
@@ -2960,6 +2977,11 @@ fn extract_anchored_literal(pattern: &str, flags: RegexFlags) -> Option<(u8, Box
             false
         }
     };
+    if let Some(rest) = pattern.strip_prefix(r"\G") {
+        if let Some(lit) = unescape_literal_bytes(rest) {
+            return Some((3, lit));
+        }
+    }
     if let Some(rest) = pattern.strip_prefix('^') {
         if has_unescaped_dollar(rest) {
             let inner = &rest[..rest.len() - 1];
@@ -3078,6 +3100,8 @@ fn rfind_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+#[cold]
+#[inline(never)]
 fn extract_lit_class_seq(
     pattern: &str,
     flags: RegexFlags,
@@ -3509,6 +3533,8 @@ fn strip_inline_preserve_flag(pattern: &str) -> (std::borrow::Cow<'_, str>, bool
 impl CompiledRegex {
     /// Compile a static (compile-time literal) regex, permitting `(?{ ... })` code blocks
     /// only when the entire pattern is a pure single balanced `(?{ ... })` wrapper.
+    #[cold]
+    #[inline(never)]
     pub fn compile_static(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
         if let Some(code) = crate::parser::extract_pure_code_eval(pattern) {
             return Ok(Self {
@@ -3550,6 +3576,8 @@ impl CompiledRegex {
         Self::compile(pattern, flags)
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn compile(pattern: &str, mut flags: RegexFlags) -> Result<Self, String> {
         if pattern.contains("(?{") || pattern.contains("(??{") {
             return Err("Dynamic regex code execution (?{...}) is disabled".to_owned());
@@ -3579,6 +3607,7 @@ impl CompiledRegex {
 
         if let Some((kind, lit)) = extract_anchored_literal(pattern, flags) {
             let backend = match kind {
+                3 => RegexBackend::LiteralG(lit),
                 2 => RegexBackend::ExactLiteral(lit),
                 1 => RegexBackend::LiteralPrefix(lit),
                 _ => RegexBackend::LiteralSuffix(lit),
@@ -4160,6 +4189,7 @@ impl CompiledRegex {
                 | RegexBackend::ExactLiteral(_)
                 | RegexBackend::SignedInt { .. }
                 | RegexBackend::LiteralPrefix(_)
+                | RegexBackend::LiteralG(_)
                 | RegexBackend::LiteralSuffix(_)
                 | RegexBackend::UnicodeProp { .. }
                 | RegexBackend::NonGreedyDelimited { .. }
@@ -4276,6 +4306,17 @@ impl CompiledRegex {
                     captures: Vec::new(),
                     named: Vec::new(),
                 })
+            }
+            RegexBackend::LiteralG(lit) => {
+                if text.as_bytes().get(start_byte..).is_some_and(|s| s.starts_with(lit)) {
+                    Some(MatchResult {
+                        full_span: (start_byte, start_byte + lit.len()),
+                        captures: Vec::new(),
+                        named: Vec::new(),
+                    })
+                } else {
+                    None
+                }
             }
             RegexBackend::LiteralPrefix(lit) => {
                 if start_byte == 0 && text.as_bytes().starts_with(lit) {
