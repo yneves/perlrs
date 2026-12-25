@@ -8130,6 +8130,8 @@ impl Vm {
                                 } else {
                                     None
                                 }
+                            } else if a0.as_heap().is_some_and(|id| matches!(heap.get(id), Some(HeapObj::Io(_)))) {
+                                Value::from_small_str("GLOB")
                             } else {
                                 Value::from_small_str("")
                             };
@@ -8298,6 +8300,8 @@ impl Vm {
                                 } else {
                                     Some(heap.alloc_str_val(heap.reftype_str(target)))
                                 }
+                            } else if av.as_heap().is_some_and(|id| matches!(heap.get(id), Some(HeapObj::Io(_)))) {
+                                Some(Value::from_small_str("GLOB").unwrap())
                             } else {
                                 Some(Value::from_small_str("").unwrap())
                             };
@@ -10868,23 +10872,22 @@ impl Vm {
                             && !self.is_overloaded(v)
                         {
                             let s = v.to_perl_string(&self.heap, &self.interner).into_owned();
-                            let trimmed = s.trim_start();
                             let is_num = v.looks_like_number(&self.heap);
                             let neg_str = if !is_num {
-                                if let Some(rest) = trimmed.strip_prefix('+') {
+                                if let Some(rest) = s.strip_prefix('+') {
                                     if rest.chars().next().map(|c| c.is_ascii_alphanumeric() || c == '_').unwrap_or(false) {
                                         Some(format!("-{}", rest))
                                     } else {
                                         None
                                     }
-                                } else if let Some(rest) = trimmed.strip_prefix('-') {
+                                } else if let Some(rest) = s.strip_prefix('-') {
                                     if rest.chars().next().map(|c| c.is_ascii_alphanumeric() || c == '_').unwrap_or(false) {
                                         Some(format!("+{}", rest))
                                     } else {
                                         None
                                     }
-                                } else if trimmed.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) {
-                                    Some(format!("-{}", trimmed))
+                                } else if s.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) {
+                                    Some(format!("-{}", s))
                                 } else {
                                     None
                                 }

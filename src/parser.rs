@@ -2883,7 +2883,8 @@ impl Parser {
                 self.expect(&TokenKind::RParen, "')'")?;
                 let items = flatten_comma(inner);
                 let force_list = matches!(self.peek().kind, TokenKind::Ident(ref w) if w == "x")
-                    || self.at(&TokenKind::LBracket);
+                    || self.at(&TokenKind::LBracket)
+                    || self.at(&TokenKind::Eq);
                 if items.len() == 1 && !force_list {
                     Ok(items.into_iter().next().unwrap())
                 } else {

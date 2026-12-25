@@ -4259,7 +4259,11 @@ impl<'a> Compiler<'a> {
                 let skip = self.cur().sub.emit(Op::JumpIfFalse { cond: c, target: 0 }, line);
                 self.cur().free_to(c);
                 if list_capable {
-                    self.compile_list_args(std::slice::from_ref(then_expr.as_ref()), line)?;
+                    if matches!(then_expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. }) {
+                        self.compile_expr(then_expr, Context::List, dst)?;
+                    } else {
+                        self.compile_list_args(std::slice::from_ref(then_expr.as_ref()), line)?;
+                    }
                 } else {
                     self.compile_expr(then_expr, branch_ctx, dst)?;
                 }
@@ -4267,7 +4271,11 @@ impl<'a> Compiler<'a> {
                 let else_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(skip, else_pc);
                 if list_capable {
-                    self.compile_list_args(std::slice::from_ref(else_expr.as_ref()), line)?;
+                    if matches!(else_expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. }) {
+                        self.compile_expr(else_expr, Context::List, dst)?;
+                    } else {
+                        self.compile_list_args(std::slice::from_ref(else_expr.as_ref()), line)?;
+                    }
                 } else {
                     self.compile_expr(else_expr, branch_ctx, dst)?;
                 }

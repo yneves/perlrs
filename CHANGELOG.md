@@ -5,7 +5,7 @@ All notable changes to `perlrs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-24
 
 ### Added
 - **Hardcore Zero-Dependency Pure-Perl Suite (`benchmarks/hardcore/run.sh`, 15 workloads):** Pure-Perl FIPS 180-4 SHA-256 + PoW, FIPS-197 AES-128-CTR, CHIP-8 CPU emulator, Forth compiler & VM, Chess 0x88 Perft(3), DPLL SAT solver, GF(256) Reed-Solomon 5-byte ECC, Order-16 B-Tree storage engine, BSP Dungeon + A* + LOS, 3D ASCII Donut Z-buffer rasterizer, Tarjan SCC + Edmonds-Karp Max-Flow, Thompson NFA regex engine, LZ77 hash-chain codec, Black-Scholes Greeks + PDE + Box-Muller Monte Carlo, and Pratt Compiler + Register Bytecode VM — **15/15 `EXACT` parity** (`1.45x` JIT / `1.53x` `--no-jit` geomean speedup, `1.06x` lighter RSS).

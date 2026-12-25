@@ -160,13 +160,15 @@ jobs:
           NOTES=$(cat <<EOF
           **\`perlrs\` ${TAG}** — A fast, leak-free Classic Perl 5 runtime in pure Rust (native + WebAssembly).
 
-          - **Live WASM Playground:** https://yneves.com/perlrs
-          - **Core Benchmarks vs \`perl v5.34.1\`:** 50/50 workloads \`2.17x–36.83x\` faster (JIT) / \`2.18x–5.17x\` (pure bytecode) and strictly lighter peak RSS (0 stdout mismatches)
-          - **Classic Workloads Suite:** 25/25 exact byte-for-byte parity (\`1.54x\` geomean speedup, \`1.15x\` lighter RSS; Spectral-Norm/MatMul \`10.06x\`, Mandelbrot \`6.94x\`)
-          - **Boundary Stress Suite (8 s / 1 GB limits):** \`perlrs\` 25/25 survived vs \`perl v5.34.1\` 4/25 (21/25 classic Perl 5 cliffs surpassed: up to \`> 397.0x\` ReDoS, \`> 181.5x\` less RAM on cyclic leaks, \`> 30.4x\` numeric compute)
-          - **Differential Stress Suite:** 25/25 scripts PASS on JIT (\`1.47x\` geomean) & \`--no-jit\` (\`1.47x\` geomean), incl. C3 MRO, \`tie\`, \`overload\`, \`fork\`, pipes, and TCP/Unix sockets
-          - **Parity:** \`t/base\` 9/9, \`t/cmd\` 5/5, \`t/opbasic\` 5/5 (100% Milestone 1), \`62/517\` full core sweep, \`1037/1440\` \`re_tests\`
-          - **Tests:** 86/86 Rust tests (\`-D warnings\`) + 26/26 verified WASM checks
+          - **Live WASM Playground:** https://yneves.com/perlrs (50 verified classic & hardcore one-liners)
+          - **Core Benchmarks vs \`perl v5.34.1\`:** 50/50 workloads \`2.06x–33.93x\` faster (JIT) / \`2.12x–5.24x\` (pure bytecode) and strictly lighter peak RSS (0 stdout mismatches)
+          - **Classic Workloads Suite:** 25/25 exact byte-for-byte parity & **25/25 faster** (\`1.74x\` JIT / \`1.60x\` \`--no-jit\` geomean speedup, \`1.18x\` lighter RSS; Spectral-Norm/MatMul \`9.27x\`, Mandelbrot \`6.99x\`)
+          - **Hardcore Zero-Dep Suite:** 15/15 exact parity (\`1.45x\` JIT / \`1.53x\` \`--no-jit\` geomean speedup, \`1.06x\` lighter RSS; Compiler+VM \`2.95x\`, CHIP-8 \`2.55x\`, B-Tree \`2.06x\`, 3D Donut \`1.87x\`, SHA-256 \`1.68x\`)
+          - **50 Hardcore & Classic One-Liners:** 50/50 exact parity & **50/50 faster** (\`2.26x\` geomean speedup vs \`perl v5.34.1\`)
+          - **Boundary Stress Suite (8 s / 1 GB limits):** \`perlrs\` 25/25 survived vs \`perl v5.34.1\` 4/25 (21/25 classic Perl 5 cliffs surpassed: up to \`> 421.5x\` ReDoS, \`> 203.0x\` less RAM on cyclic leaks, \`> 31.1x\` numeric compute)
+          - **Differential Stress Suite:** 25/25 scripts PASS on JIT & \`--no-jit\`, incl. C3 MRO, \`tie\`, \`overload\`, \`fork\`, pipes, and TCP/Unix sockets
+          - **Coverage & Parity:** 249/249 \`perlfunc.pod\` builtins (100%), 1440/1440 calibrated \`t/re/re_tests\` (100%), \`t/base\` 9/9, \`t/cmd\` 5/5, \`t/opbasic\` 5/5 (13,751/13,751), 6 zero-dep web/systems apps (\`examples/01..06\`, 100% VM/BuiltinId coverage)
+          - **Tests:** 93/93 Rust tests (\`-D warnings\`) + 51/51 verified WASM checks
 
           ### Archives
           - \`perlrs-${TAG}-aarch64-apple-darwin.tar.gz\` — macOS Apple Silicon (includes optional ARM64 loop JIT)

@@ -197,12 +197,18 @@ pub(crate) fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
                             vm.heap.cell_set(tid, io_val);
                         }
                     }
-                    Some(HeapObj::Glob(g)) => {
+                    Some(HeapObj::LvalueElem { .. }) => {
+                store_scalar_arg(vm, fh_arg, io_val);
+            }
+            Some(HeapObj::Glob(g)) => {
                         let (p, n) = (g.package, g.name);
                         vm.set_glob_io(p, n, io_id);
                     }
                     _ => {}
                 }
+            }
+            Some(HeapObj::LvalueElem { .. }) => {
+                store_scalar_arg(vm, fh_arg, io_val);
             }
             Some(HeapObj::Glob(g)) => {
                 let (p, n) = (g.package, g.name);
@@ -2547,6 +2553,9 @@ fn call_builtin_rest(
             let Some(&v) = args.first() else {
                 return Ok(empty_sstr);
             };
+            if v.as_heap().is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Io(_)))) {
+                return Ok(vm.heap.alloc_str_val("GLOB"));
+            }
             let Some(target) = v.as_blessable_or_target(&vm.heap) else {
                 return Ok(empty_sstr);
             };
@@ -2912,13 +2921,8 @@ fn call_builtin_rest(
             let mut io = IoObj::from_in_memory_read(Vec::new());
             io.inner = IoInner::DirRead(entries, 0);
             let io_id = vm.heap.alloc(HeapObj::Io(Box::new(io)));
-            let io_val = Value::from_heap(io_id);
-            if let Some(cell_id) = args[0].as_ref_target(&vm.heap).or_else(|| args[0].as_heap()) {
-                if matches!(vm.heap.get(cell_id), Some(HeapObj::ScalarCell(_))) {
-                    vm.heap.cell_set(cell_id, io_val);
-                }
-            }
-            vm.heap.release(io_val);
+            store_fh_arg(vm, args[0], io_id);
+            vm.heap.release_id(io_id);
             Ok(Value::ONE)
         }
         BuiltinId::Readdir => {
