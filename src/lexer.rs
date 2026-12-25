@@ -170,10 +170,12 @@ pub struct Lexer {
     prev_word: Option<String>,
     prev_was_indirect_var: bool,
     brace_is_stmt: Vec<bool>,
+    lex_sub_scopes: Vec<Vec<String>>,
     paren_is_cond: Vec<bool>,
     last_rparen_was_cond: bool,
     pending_line_file: Option<String>,
     utf8_mode: bool,
+    pub warnings: Vec<(u32, String)>,
 }
 
 impl Lexer {
@@ -201,10 +203,12 @@ impl Lexer {
             prev_word: None,
             prev_was_indirect_var: false,
             brace_is_stmt: Vec::new(),
+            lex_sub_scopes: vec![Vec::new()],
             paren_is_cond: Vec::new(),
             last_rparen_was_cond: false,
             pending_line_file: None,
             utf8_mode,
+            warnings: Vec::new(),
         }
     }
 
@@ -218,7 +222,21 @@ impl Lexer {
         c.is_ascii_alphanumeric() || c == '_' || (self.utf8_mode && c.is_alphanumeric())
     }
 
-    pub fn tokenize_all(mut self) -> Result<(Vec<Token>, Option<String>), String> {
+    #[inline]
+    fn is_lex_sub(&self, w: &str) -> bool {
+        self.lex_sub_scopes
+            .iter()
+            .any(|scope| scope.iter().any(|n| n == w))
+    }
+
+    pub fn tokenize_all(self) -> Result<(Vec<Token>, Option<String>), String> {
+        let (toks, data, _) = self.tokenize_all_with_warnings()?;
+        Ok((toks, data))
+    }
+
+    pub fn tokenize_all_with_warnings(
+        mut self,
+    ) -> Result<(Vec<Token>, Option<String>, Vec<(u32, String)>), String> {
         loop {
             let tok = self.next_token()?;
             let is_eof = tok.kind == TokenKind::Eof;
@@ -315,7 +333,7 @@ impl Lexer {
                 }
             }
         }
-        Ok((self.tokens, self.data_section))
+        Ok((self.tokens, self.data_section, self.warnings))
     }
 
     #[inline]
@@ -761,6 +779,7 @@ impl Lexer {
                 );
                 let is_stmt = self.last_rparen_was_cond || (!prev_tok_is_expr && !prev_word_is_expr);
                 self.brace_is_stmt.push(is_stmt);
+                self.lex_sub_scopes.push(Vec::new());
                 self.last_rparen_was_cond = false;
                 self.expect_term = true;
                 self.prev_word = None;
@@ -769,6 +788,9 @@ impl Lexer {
             '}' => {
                 self.bump();
                 let is_stmt = self.brace_is_stmt.pop().unwrap_or(false);
+                if self.lex_sub_scopes.len() > 1 {
+                    self.lex_sub_scopes.pop();
+                }
                 self.last_rparen_was_cond = false;
                 self.expect_term = is_stmt;
                 self.prev_word = None;
@@ -1470,17 +1492,22 @@ impl Lexer {
                     // without `p`/`P`, `0xc.3` is `0xc . 3` (string concatenation `"123"`).
                     let has_hex_exp = {
                         let mut k = 0usize;
+                        let mut has_frac_digit = false;
                         if self.peek_at(k) == Some('.') && self.peek_at(k + 1) != Some('.') {
                             k += 1;
                             while let Some(c) = self.peek_at(k) {
-                                if c.is_ascii_hexdigit() || c == '_' {
+                                if c.is_ascii_hexdigit() {
+                                    has_frac_digit = true;
+                                    k += 1;
+                                } else if c == '_' {
                                     k += 1;
                                 } else {
                                     break;
                                 }
                             }
                         }
-                        matches!(self.peek_at(k), Some('p' | 'P'))
+                        (!hex.is_empty() || has_frac_digit)
+                            && matches!(self.peek_at(k), Some('p' | 'P'))
                     };
                     if has_hex_exp {
                         let mut frac = String::new();
@@ -1538,7 +1565,13 @@ impl Lexer {
                         let mut guard = false;
                         let mut round_bit = false;
                         let mut extra_bits: u32 = 0;
-                        let mut feed_nibble = |nib: u32, is_frac: bool| {
+                        let mut mantissa_overflow = false;
+                        let mut feed_nibble = |nib: u32, is_frac: bool, is_last_frac_nib: bool| {
+                            let min_bit_i: u32 = if is_frac && is_last_frac_nib && nib != 0 {
+                                nib.trailing_zeros()
+                            } else {
+                                0
+                            };
                             for bit_i in (0..4).rev() {
                                 let bit = ((nib >> bit_i) & 1) as u64;
                                 if bits_used == 0 {
@@ -1563,6 +1596,9 @@ impl Lexer {
                                     if !is_frac {
                                         eff_exp += 1;
                                     }
+                                    if bit_i >= min_bit_i {
+                                        mantissa_overflow = true;
+                                    }
                                     if extra_bits == 0 {
                                         guard = bit != 0;
                                     } else if extra_bits == 1 {
@@ -1575,14 +1611,21 @@ impl Lexer {
                             }
                         };
                         for ch in hex.chars() {
-                            feed_nibble(ch.to_digit(16).unwrap_or(0), false);
+                            feed_nibble(ch.to_digit(16).unwrap_or(0), false, false);
                         }
-                        for ch in frac.chars() {
-                            feed_nibble(ch.to_digit(16).unwrap_or(0), true);
+                        let frac_len = frac.len();
+                        for (fi, ch) in frac.chars().enumerate() {
+                            feed_nibble(ch.to_digit(16).unwrap_or(0), true, fi + 1 == frac_len);
                         }
                         let fval = if bits_used == 0 {
                             0.0
                         } else {
+                            if mantissa_overflow {
+                                self.warnings.push((
+                                    self.line,
+                                    "Hexadecimal float: mantissa overflow".to_owned(),
+                                ));
+                            }
                             // Round to nearest even on 53-bit significand
                             if guard && (round_bit || sticky || (mant & 1) != 0) {
                                 mant += 1;
@@ -1594,7 +1637,27 @@ impl Lexer {
                             // Value = mant * 2^eff_exp where 2^(bits_used-1) <= mant < 2^bits_used
                             let top_exp = eff_exp + (bits_used as i64 - 1);
                             if top_exp > 1023 {
+                                self.warnings.push((
+                                    self.line,
+                                    "Hexadecimal float: exponent overflow".to_owned(),
+                                ));
                                 f64::INFINITY
+                            } else if exp < -1022 {
+                                self.warnings.push((
+                                    self.line,
+                                    "Hexadecimal float: exponent underflow".to_owned(),
+                                ));
+                                if top_exp < -1075 {
+                                    0.0
+                                } else {
+                                    let mut v = mant as f64;
+                                    let mut rem = eff_exp;
+                                    while rem < -512 {
+                                        v *= 2.0f64.powi(-512);
+                                        rem += 512;
+                                    }
+                                    v * 2.0f64.powi(rem as i32)
+                                }
                             } else if top_exp < -1075 {
                                 0.0
                             } else {
@@ -1617,6 +1680,21 @@ impl Lexer {
                     if hex.is_empty() {
                         if self.peek() == Some('.') {
                             return Err(format!("Bareword found where operator expected at line {}", self.line));
+                        }
+                        if matches!(self.peek(), Some('p' | 'P')) {
+                            let mut bad = String::new();
+                            while let Some(c) = self.peek() {
+                                if c.is_ascii_alphanumeric() || c == '_' {
+                                    bad.push(c);
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let l = self.line;
+                            return Err(format!(
+                                "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"0x{bad}\""
+                            ));
                         }
                     }
                     let val = i64::from_str_radix(&hex, 16)
@@ -1810,6 +1888,28 @@ impl Lexer {
                         break;
                     }
                 }
+            }
+        }
+
+        if !is_float && matches!(self.peek(), Some('p' | 'P')) {
+            let mut look = 1usize;
+            if matches!(self.peek_at(look), Some('+' | '-')) {
+                look += 1;
+            }
+            if self.peek_at(look).is_some_and(|c| c.is_ascii_digit()) {
+                let mut bad = String::new();
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        bad.push(c);
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let l = self.line;
+                return Err(format!(
+                    "\x01LEXWARN:{l}:Number found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"{buf}{bad}\""
+                ));
             }
         }
 
@@ -2126,7 +2226,25 @@ impl Lexer {
                 self.prev_word.as_deref(),
                 Some("sub" | "package")
             );
-            if is_quote_op && !after_arrow && !after_decl_kw && !word.contains("::") {
+            if self.prev_word.as_deref() == Some("sub")
+                && self.tokens.len() >= 2
+                && matches!(
+                    &self.tokens[self.tokens.len() - 2].kind,
+                    TokenKind::Ident(k) if matches!(k.as_str(), "my" | "state" | "our")
+                )
+            {
+                if let Some(top) = self.lex_sub_scopes.last_mut() {
+                    if !top.iter().any(|n| n == &word) {
+                        top.push(word.clone());
+                    }
+                }
+            }
+            if is_quote_op
+                && !after_arrow
+                && !after_decl_kw
+                && !word.contains("::")
+                && !self.is_lex_sub(&word)
+            {
                 let kind = self.read_quotelike(&word)?;
                 self.expect_term = false;
                 self.prev_word = None;
@@ -3212,17 +3330,25 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         && !trimmed.contains('{')
                         && !trimmed.contains(char::is_whitespace);
                     let is_simple_ident = trimmed == "$"
-                        || (!inner.contains('[')
-                            && !inner.contains('{')
-                            && !inner.contains('\\')
-                            && !inner.contains('#')
-                            && !inner.contains(char::is_whitespace)
-                            && !inner.contains(',')
-                            && !inner.contains(';')
-                            && !trimmed.starts_with('$')
-                            && !trimmed.starts_with('*')
-                            && !trimmed.starts_with('@')
-                            && !trimmed.starts_with('%'));
+                        || (!inner.is_empty()
+                            && (inner.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '\''
+                            }) || (inner.chars().count() == 1
+                                && !matches!(
+                                    inner.chars().next().unwrap(),
+                                    '{' | '}'
+                                        | '['
+                                        | ']'
+                                        | '\\'
+                                        | '#'
+                                        | '$'
+                                        | '*'
+                                        | '@'
+                                        | '%'
+                                        | ','
+                                        | ';'
+                                )
+                                && !inner.chars().next().unwrap().is_whitespace())));
                     if is_caret_scalar {
                         parts.push(RawInterpPart::VarScalar(trimmed.to_owned()));
                         i = end;
@@ -3656,6 +3782,8 @@ fn parse_line_directive(comment: &str) -> Option<(u32, Option<String>)> {
     Some((line_num, file))
 }
 
+#[cold]
+#[inline(never)]
 fn resolve_multiline_heredocs_in_str(s: &str) -> String {
     let lines: Vec<&str> = s.split_inclusive('\n').collect();
     if lines.is_empty() {
@@ -3825,6 +3953,8 @@ pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
     out
 }
 
+#[cold]
+#[inline(never)]
 fn lookup_unicode_char_name(name: &str) -> Option<char> {
     let up = name.trim().to_ascii_uppercase();
     // Single-letter ASCII names: LATIN CAPITAL LETTER X / LATIN SMALL LETTER X

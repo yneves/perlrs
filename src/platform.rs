@@ -1289,6 +1289,49 @@ mod posix_imp {
         }
         start.elapsed().as_secs_f64()
     }
+
+    #[repr(C)]
+    struct CTm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        tm_gmtoff: isize,
+        tm_zone: *const c_char,
+    }
+
+    extern "C" {
+        fn tzset();
+        fn localtime_r(timep: *const i64, result: *mut CTm) -> *mut CTm;
+    }
+
+    pub fn os_localtime_r(secs: i64) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
+        unsafe {
+            tzset();
+            let mut out = std::mem::zeroed::<CTm>();
+            let p = localtime_r(&secs as *const i64, &mut out as *mut CTm);
+            if p.is_null() {
+                None
+            } else {
+                Some((
+                    out.tm_sec as i64,
+                    out.tm_min as i64,
+                    out.tm_hour as i64,
+                    out.tm_mday as i64,
+                    out.tm_mon as i64,
+                    out.tm_year as i64,
+                    out.tm_wday as i64,
+                    out.tm_yday as i64,
+                    out.tm_isdst as i64,
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
@@ -1484,12 +1527,13 @@ mod posix_imp {
 
     pub fn os_getuid() -> u32 { 0 }
     pub fn os_geteuid() -> u32 { 0 }
+    pub fn os_localtime_r(_secs: i64) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> { None }
 }
 
 pub use posix_imp::{
     has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock, os_set_cloexec,
     os_flush_stdio,
-    os_fork, os_geteuid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_lseek_fd,
+    os_fork, os_geteuid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_localtime_r, os_lseek_fd,
     os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_last_errno,
     os_set_nonblock,
     os_setsockopt_int, os_shutdown_fd, os_sleep_interruptible, os_socketpair, os_strerror,

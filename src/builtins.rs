@@ -580,69 +580,83 @@ pub fn call_builtin(
     match id {
         BuiltinId::Print | BuiltinId::Say => {
             let add_nl = id == BuiltinId::Say;
-            let ofs = vm.get_global_scalar_str(SymId::MAIN, SymId::OFS);
-            let ors = vm.get_global_scalar_str(SymId::MAIN, SymId::ORS);
-            if let Some(io_id) = fh_val.and_then(|f| resolve_io_id_ext(vm, f)) {
-                if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
-                    let mut out = String::new();
-                    if args.is_empty() {
-                        let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-                        out.push_str(&u.to_perl_string(&vm.heap, &vm.interner));
-                    } else {
-                        for (i, a) in args.iter().enumerate() {
-                            if i > 0 && !ofs.is_empty() {
-                                out.push_str(&ofs);
-                            }
-                            out.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
-                        }
+            if fh_val.is_none()
+                && vm.selected_fh.is_none()
+                && vm.tied_handles.is_empty()
+                && !args.is_empty()
+                && (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) == 0
+                && !vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap)
+                && vm.get_global_scalar_str(SymId::MAIN, SymId::OFS).is_empty()
+                && vm.get_global_scalar_str(SymId::MAIN, SymId::ORS).is_empty()
+                && vm.unicode_flags == 0
+            {
+                let mut out = String::new();
+                let mut all_ascii = true;
+                for &a in &args {
+                    if crate::stdlib::is_utf8_flagged(vm, a) {
+                        all_ascii = false;
+                        break;
                     }
+                    let s = a.to_perl_string(&vm.heap, &vm.interner);
+                    if !s.is_ascii() {
+                        all_ascii = false;
+                        break;
+                    }
+                    out.push_str(&s);
+                }
+                if all_ascii {
                     if add_nl {
                         out.push('\n');
-                    } else if !ors.is_empty() {
-                        out.push_str(&ors);
                     }
-                    let sv = vm.heap.alloc_str(out);
-                    let res = call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, &[sv], Context::Scalar);
-                    vm.heap.release(sv);
-                    return match res {
-                        Some(r) => r,
-                        None => Ok(Value::ONE),
-                    };
+                    let ok = vm.write_to_handle_checked(None, out.as_bytes())?;
+                    return Ok(if ok { Value::ONE } else { vm.heap.alloc_str_val("") });
                 }
             }
+            builtin_print_slow(vm, add_nl, &args, fh_val)
+        }
+        BuiltinId::Bless => {
+            if let (Some(&r), Some(&p)) = (args.first(), args.get(1)) {
+                if let Some(target) = r.as_blessable_or_target(&vm.heap) {
+                    if vm.bless_fast_eligible()
+                        && !p.is_undef()
+                        && p.as_blessable_or_target(&vm.heap).is_none()
+                    {
+                        let ps = p.to_perl_string(&vm.heap, &vm.interner);
+                        if !ps.is_empty() {
+                            let sym = vm.interner.intern(&ps);
+                            vm.heap.set_blessed(target, Some(sym));
+                            vm.heap.retain(r);
+                            return Ok(r);
+                        }
+                    }
+                }
+            }
+            builtin_bless_slow(vm, &args)
+        }
+        _ => call_builtin_rest(vm, id, args, fh_val, ctx),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn builtin_print_slow(
+    vm: &mut Vm,
+    add_nl: bool,
+    args: &[Value],
+    fh_val: Option<Value>,
+) -> VmResult<Value> {
+    let ofs = vm.get_global_scalar_str(SymId::MAIN, SymId::OFS);
+    let ors = vm.get_global_scalar_str(SymId::MAIN, SymId::ORS);
+    if let Some(io_id) = fh_val.and_then(|f| resolve_io_id_ext(vm, f)) {
+        if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
             let mut out = String::new();
-            let mut any_utf8 = false;
-            let warn_uninit = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
-                || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
             if args.is_empty() {
                 let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-                if !u.is_defined(&vm.heap) && warn_uninit {
-                    let msg = format!(
-                        "Use of uninitialized value $_ in print at {} line {}.\n",
-                        vm.current_file(),
-                        vm.current_line()
-                    );
-                    let _ = vm.emit_runtime_warning(msg);
-                }
-                if crate::stdlib::is_utf8_flagged(vm, u) {
-                    any_utf8 = true;
-                }
                 out.push_str(&u.to_perl_string(&vm.heap, &vm.interner));
             } else {
-                for (i, &a) in args.iter().enumerate() {
+                for (i, a) in args.iter().enumerate() {
                     if i > 0 && !ofs.is_empty() {
                         out.push_str(&ofs);
-                    }
-                    if !a.is_defined(&vm.heap) && warn_uninit {
-                        let msg = format!(
-                            "Use of uninitialized value in print at {} line {}.\n",
-                            vm.current_file(),
-                            vm.current_line()
-                        );
-                        let _ = vm.emit_runtime_warning(msg);
-                    }
-                    if crate::stdlib::is_utf8_flagged(vm, a) {
-                        any_utf8 = true;
                     }
                     out.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
                 }
@@ -652,53 +666,145 @@ pub fn call_builtin(
             } else if !ors.is_empty() {
                 out.push_str(&ors);
             }
-            let bytes = format_bytes_for_io(vm, fh_val, &out, any_utf8);
-            let fwd_fh = if let Some(f) = fh_val {
-                let Some(io_id) = resolve_io_id_ext(vm, f) else {
-                    set_os_errno(vm, 9); // EBADF
-                    return Ok(vm.heap.alloc_str_val(""));
-                };
-                if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
-                    set_os_errno(vm, 9); // EBADF
-                    return Ok(vm.heap.alloc_str_val(""));
-                }
-                Some(Value::from_heap(io_id))
-            } else {
-                None
+            let sv = vm.heap.alloc_str(out);
+            let res = call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, &[sv], Context::Scalar);
+            vm.heap.release(sv);
+            return match res {
+                Some(r) => r,
+                None => Ok(Value::ONE),
             };
-            let ok = vm.write_to_handle_checked(fwd_fh, &bytes)?;
-            if ok {
-                Ok(Value::ONE)
-            } else {
-                Ok(vm.heap.alloc_str_val(""))
-            }
         }
-        BuiltinId::Bless => {
-            let Some(&r) = args.first() else {
-                return Err("Not enough arguments for bless".to_owned());
-            };
-            let Some(target) = r.as_blessable_or_target(&vm.heap) else {
-                return Err("Can't bless non-reference value".to_owned());
-            };
-            let pkg_sym = if let Some(&p) = args.get(1) {
-                if p.as_blessable_or_target(&vm.heap).is_some() {
-                    return Err(format!(
-                        "Attempt to bless into a reference at {} line {}.\n",
-                        vm.current_file(),
-                        vm.current_line()
-                    ));
-                }
-                let ps = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                vm.interner.intern(&ps)
-            } else {
-                vm.current_package()
-            };
-            vm.heap.set_blessed(target, Some(pkg_sym));
-            vm.heap.retain(r);
-            Ok(r)
-        }
-        _ => call_builtin_rest(vm, id, args, fh_val, ctx),
     }
+    let mut out = String::new();
+    let mut any_utf8 = false;
+    let warn_uninit = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
+        || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
+    if args.is_empty() {
+        let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+        if !u.is_defined(&vm.heap) && warn_uninit {
+            let msg = format!(
+                "Use of uninitialized value $_ in print at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            );
+            let _ = vm.emit_runtime_warning(msg);
+        }
+        if crate::stdlib::is_utf8_flagged(vm, u) {
+            any_utf8 = true;
+        }
+        out.push_str(&u.to_perl_string(&vm.heap, &vm.interner));
+    } else {
+        for (i, &a) in args.iter().enumerate() {
+            if i > 0 && !ofs.is_empty() {
+                out.push_str(&ofs);
+            }
+            if !a.is_defined(&vm.heap) && warn_uninit {
+                let msg = format!(
+                    "Use of uninitialized value in print at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                );
+                let _ = vm.emit_runtime_warning(msg);
+            }
+            if crate::stdlib::is_utf8_flagged(vm, a) {
+                any_utf8 = true;
+            }
+            out.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
+        }
+    }
+    if add_nl {
+        out.push('\n');
+    } else if !ors.is_empty() {
+        out.push_str(&ors);
+    }
+    let bytes = format_bytes_for_io(vm, fh_val, &out, any_utf8);
+    let fwd_fh = if let Some(f) = fh_val {
+        let Some(io_id) = resolve_io_id_ext(vm, f) else {
+            set_os_errno(vm, 9); // EBADF
+            return Ok(vm.heap.alloc_str_val(""));
+        };
+        if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
+            set_os_errno(vm, 9); // EBADF
+            return Ok(vm.heap.alloc_str_val(""));
+        }
+        Some(Value::from_heap(io_id))
+    } else {
+        None
+    };
+    let ok = vm.write_to_handle_checked(fwd_fh, &bytes)?;
+    if ok {
+        Ok(Value::ONE)
+    } else {
+        Ok(vm.heap.alloc_str_val(""))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn builtin_bless_slow(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let Some(&r) = args.first() else {
+        return Err("Not enough arguments for bless".to_owned());
+    };
+    let Some(target) = r.as_blessable_or_target(&vm.heap) else {
+        return Err("Can't bless non-reference value".to_owned());
+    };
+    if vm.is_readonly(target) {
+        return Err(format!(
+            "Modification of a read-only value attempted at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        ));
+    }
+    let pkg_sym = if let Some(&p) = args.get(1) {
+        let wmask = vm.caller_warnings_mask(0);
+        let ps = if p.is_undef() {
+            if (wmask & crate::bytecode::warn_flags::UNINITIALIZED) != 0 {
+                vm.emit_runtime_warning(format!(
+                    "Use of uninitialized value in bless at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ))?;
+            }
+            String::new()
+        } else if !vm.overloads.is_empty() && vm.is_overloaded(p) {
+            vm.overload_to_perl_string(p)?
+        } else if p.as_blessable_or_target(&vm.heap).is_some() {
+            return Err(format!(
+                "Attempt to bless into a reference at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        } else {
+            p.to_perl_string(&vm.heap, &vm.interner).into_owned()
+        };
+        let sym = if ps.is_empty() {
+            if (wmask & crate::bytecode::warn_flags::MISC) != 0 {
+                vm.emit_runtime_warning(format!(
+                    "Explicit blessing to '' (assuming package main) at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ))?;
+            }
+            SymId::MAIN
+        } else {
+            vm.interner.intern(&ps)
+        };
+        vm.un_anonymize_stash(sym);
+        sym
+    } else {
+        let cp = vm.current_package();
+        if vm.is_stash_anonymized(cp) {
+            return Err(format!(
+                "Attempt to bless into a freed package at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
+        cp
+    };
+    vm.heap.set_blessed(target, Some(pkg_sym));
+    vm.heap.retain(r);
+    Ok(r)
 }
 
 #[cold]
@@ -1833,7 +1939,12 @@ fn call_builtin_rest(
         }
         BuiltinId::Lc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            let s = v.to_perl_string(&vm.heap, &vm.interner).to_lowercase();
+            let raw = v.to_perl_string(&vm.heap, &vm.interner);
+            let s = if vm.cur_use_locale() && !crate::stdlib::is_utf8_flagged(vm, v) {
+                raw.to_ascii_lowercase()
+            } else {
+                raw.to_lowercase()
+            };
             Ok(vm.heap.alloc_str(s))
         }
         BuiltinId::Fc => {
@@ -1844,7 +1955,9 @@ fn call_builtin_rest(
         BuiltinId::Uc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            let out = if s.contains('\u{0345}') {
+            let out = if vm.cur_use_locale() && !crate::stdlib::is_utf8_flagged(vm, v) {
+                s.to_ascii_uppercase()
+            } else if s.contains('\u{0345}') {
                 // Greek YPOGEGRAMMENI (\x{345}) moves after following combining marks before uppercasing to \x{399}
                 let chars: Vec<char> = s.chars().collect();
                 let mut res = String::with_capacity(s.len() + 8);
@@ -3259,9 +3372,9 @@ fn call_builtin_rest(
         }
         BuiltinId::Ref => {
             let empty_sstr = Value::from_small_str("").unwrap();
-            let Some(&v) = args.first() else {
-                return Ok(empty_sstr);
-            };
+            let v = args.first().copied().unwrap_or_else(|| {
+                vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE)
+            });
             let Some(target) = v.as_blessable_or_target(&vm.heap) else {
                 return Ok(empty_sstr);
             };
@@ -3358,9 +3471,29 @@ fn call_builtin_rest(
             Ok(Value::from_i64(secs, &mut vm.heap))
         }
         BuiltinId::Localtime | BuiltinId::Gmtime => {
+            let fn_name = if id == BuiltinId::Localtime { "localtime" } else { "gmtime" };
             let ts = if let Some(v) = args.first() {
                 let f = v.to_f64(&vm.heap);
-                if !f.is_finite() || f.abs() > 67_768_036_191_676_799.0 {
+                const TIME_LOWER: f64 = -67_768_100_567_755_200.0;
+                const TIME_UPPER: f64 = 67_767_976_233_316_800.0;
+                if !f.is_finite() || f > TIME_UPPER || f < TIME_LOWER {
+                    let wmask = vm.caller_warnings_mask(0);
+                    if (wmask & (crate::bytecode::warn_flags::NUMERIC | crate::bytecode::warn_flags::MISC)) != 0 {
+                        let fstr = if f.is_finite() {
+                            format!("{:.0}", f)
+                        } else {
+                            v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                        };
+                        let dir = if f.is_nan() || f > TIME_UPPER { "too large" } else { "too small" };
+                        let file = vm.current_file();
+                        let line = vm.current_line();
+                        vm.emit_runtime_warning(format!(
+                            "{fn_name}({fstr}) {dir} at {file} line {line}.\n"
+                        ))?;
+                        vm.emit_runtime_warning(format!(
+                            "{fn_name}({fstr}) failed at {file} line {line}.\n"
+                        ))?;
+                    }
                     if ctx == Context::List {
                         vm.list_buf.clear();
                         return Ok(Value::ZERO);
@@ -3371,10 +3504,28 @@ fn call_builtin_rest(
             } else {
                 crate::platform::unix_time_secs()
             };
-            let (sec, min, hour, mday, mon, year, wday, yday) = epoch_to_tm(ts);
+            let (sec, min, hour, mday, mon, year, wday, yday, isdst) = if id == BuiltinId::Localtime {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let tz_opt = vm.get_env_var_opt("TZ");
+                    match tz_opt {
+                        Some(tz) => std::env::set_var("TZ", tz),
+                        None => std::env::remove_var("TZ"),
+                    }
+                }
+                if let Some(tm) = crate::platform::os_localtime_r(ts) {
+                    tm
+                } else {
+                    let (s, m, h, d, mo, y, wd, yd) = epoch_to_tm(ts);
+                    (s, m, h, d, mo, y, wd, yd, 0)
+                }
+            } else {
+                let (s, m, h, d, mo, y, wd, yd) = epoch_to_tm(ts);
+                (s, m, h, d, mo, y, wd, yd, 0)
+            };
             if ctx == Context::List {
                 vm.list_buf.clear();
-                for n in [sec, min, hour, mday, mon, year, wday, yday, 0] {
+                for n in [sec, min, hour, mday, mon, year, wday, yday, isdst] {
                     vm.list_buf.push(Value::from_i48_unchecked(n));
                 }
                 Ok(Value::from_i48_unchecked(9))
@@ -8143,7 +8294,8 @@ fn epoch_to_tm(secs: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
     let mday = doy - (153 * mp + 2) / 5 + 1;
     let mon = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if mon <= 2 { y + 1 } else { y };
-    let yday = doy;
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let yday = if mon >= 3 { doy + 59 + i64::from(is_leap) } else { doy - 306 };
     (sec, min, hour, mday, mon - 1, year - 1900, wday, yday)
 }
 

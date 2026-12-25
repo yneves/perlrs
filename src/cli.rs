@@ -817,6 +817,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
     }
 
     let mut vm = Vm::new();
+    vm.skip_exit_gc = !cfg.gc_stats;
     vm.set_program_name(&file_name);
     vm.inplace_ext = cfg.inplace_ext.clone();
 

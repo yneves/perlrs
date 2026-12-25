@@ -75,8 +75,8 @@ impl Parser {
         extra_subs: &[String],
         utf8_mode: bool,
     ) -> Result<Program, (String, Vec<Stmt>)> {
-        let (tokens, data_section) = Lexer::new_with_utf8(source, utf8_mode)
-            .tokenize_all()
+        let (tokens, data_section, lex_warnings) = Lexer::new_with_utf8(source, utf8_mode)
+            .tokenize_all_with_warnings()
             .map_err(|e| (e, Vec::new()))?;
         let mut declared_subs = FxHashSet::default();
         if source.contains("utf8::") {
@@ -145,6 +145,7 @@ impl Parser {
             data_section: parser.data_section,
             typed_my_classes: parser.typed_my_classes,
             typed_field_checks,
+            lex_warnings,
         })
     }
 
@@ -1190,20 +1191,33 @@ impl Parser {
                 self.declared_packages.insert(p.to_owned());
             }
         }
-        self.declared_subs.insert(name.clone());
-        if let Some(short) = name.strip_prefix("main::") {
-            self.declared_subs.insert(short.to_owned());
-        } else if !name.contains("::") && self.current_package != "main" {
+        if name.contains("::") {
+            self.declared_subs.insert(name.clone());
+            if let Some(short) = name.strip_prefix("main::") {
+                self.declared_subs.insert(short.to_owned());
+            }
+        } else if self.current_package == "main" {
+            self.declared_subs.insert(name.clone());
+            self.declared_subs.insert(format!("main::{}", name));
+        } else {
             self.declared_subs
                 .insert(format!("{}::{}", self.current_package, name));
         }
         if let Some(ref p) = proto {
-            self.sub_protos.insert(name.clone(), p.clone());
-            if let Some(short) = name.strip_prefix("main::") {
-                self.sub_protos.insert(short.to_owned(), p.clone());
-            } else if !name.contains("::") {
-                self.sub_protos
-                    .insert(format!("{}::{}", self.current_package, name), p.clone());
+            let clean_p = p.strip_prefix("\x01lvalue:").unwrap_or(p.as_str());
+            if !is_parser_signature_not_proto(clean_p) {
+                if name.contains("::") {
+                    self.sub_protos.insert(name.clone(), clean_p.to_owned());
+                    if let Some(short) = name.strip_prefix("main::") {
+                        self.sub_protos.insert(short.to_owned(), clean_p.to_owned());
+                    }
+                } else if self.current_package == "main" {
+                    self.sub_protos.insert(name.clone(), clean_p.to_owned());
+                    self.sub_protos.insert(format!("main::{}", name), clean_p.to_owned());
+                } else {
+                    self.sub_protos
+                        .insert(format!("{}::{}", self.current_package, name), clean_p.to_owned());
+                }
             }
         }
         if self.eat(&TokenKind::Semi) {
@@ -1259,6 +1273,8 @@ impl Parser {
         is_const
     }
 
+    #[cold]
+    #[inline(never)]
     fn maybe_parse_proto(&mut self) -> Option<String> {
         if !self.at(&TokenKind::LParen) {
             return None;
@@ -1283,9 +1299,13 @@ impl Parser {
                 TokenKind::At => proto.push('@'),
                 TokenKind::Percent => proto.push('%'),
                 TokenKind::Amp => proto.push('&'),
+                TokenKind::AndAnd => proto.push_str("&&"),
                 TokenKind::Star => proto.push('*'),
+                TokenKind::StarStar => proto.push_str("**"),
                 TokenKind::Backslash => proto.push('\\'),
                 TokenKind::Semi => proto.push(';'),
+                TokenKind::Comma => proto.push(','),
+                TokenKind::Eq => proto.push('='),
                 TokenKind::LBracket => proto.push('['),
                 TokenKind::RBracket => proto.push(']'),
                 TokenKind::Plus => proto.push('+'),
@@ -2429,6 +2449,13 @@ impl Parser {
         }
         // `$r->{key}`
         if self.eat(&TokenKind::LBrace) {
+            if matches!(
+                lhs.kind,
+                ExprKind::Var { sigil: VarSigil::Hash, .. }
+                    | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+            ) {
+                return Err(format!("Can't use a hash as a reference at line {}.\n", line));
+            }
             let key = self.parse_hash_key_expr()?;
             self.expect(&TokenKind::RBrace, "'}'")?;
             return Ok(Expr {
@@ -2627,6 +2654,7 @@ impl Parser {
             TokenKind::Backslash => {
                 self.bump();
                 if self.at(&TokenKind::LParen) {
+                    let saved = self.pos;
                     self.bump();
                     let items = if self.eat(&TokenKind::RParen) {
                         Vec::new()
@@ -2635,16 +2663,19 @@ impl Parser {
                         self.expect(&TokenKind::RParen, "')'")?;
                         flatten_comma(inner)
                     };
-                    return Ok(Expr {
-                        kind: ExprKind::Unary {
-                            op: UnOp::Ref,
-                            operand: Box::new(Expr {
-                                kind: ExprKind::List(items),
-                                line,
-                            }),
-                        },
-                        line,
-                    });
+                    if !matches!(self.peek().kind, TokenKind::LBracket | TokenKind::LBrace | TokenKind::Arrow) {
+                        return Ok(Expr {
+                            kind: ExprKind::Unary {
+                                op: UnOp::Ref,
+                                operand: Box::new(Expr {
+                                    kind: ExprKind::List(items),
+                                    line,
+                                }),
+                            },
+                            line,
+                        });
+                    }
+                    self.pos = saved;
                 }
                 let operand = self.parse_expr(56)?;
                 Ok(Expr {
@@ -3241,6 +3272,24 @@ impl Parser {
                         line,
                     });
                 }
+                if self.at(&TokenKind::LBrace)
+                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                    && matches!(self.peek_at(2).kind, TokenKind::RBrace)
+                {
+                    self.bump(); // {
+                    let name = match self.bump().kind {
+                        TokenKind::Ident(n) => n,
+                        _ => unreachable!(),
+                    };
+                    self.bump(); // }
+                    return Ok(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Array,
+                            name,
+                        },
+                        line,
+                    });
+                }
                 let operand = self.parse_deref_operand()?;
                 Ok(Expr {
                     kind: ExprKind::Deref {
@@ -3261,6 +3310,24 @@ impl Parser {
                     self.bump(); // ^
                     let name = match self.bump().kind {
                         TokenKind::Ident(n) => format!("^{}", n),
+                        _ => unreachable!(),
+                    };
+                    self.bump(); // }
+                    return Ok(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Hash,
+                            name,
+                        },
+                        line,
+                    });
+                }
+                if self.at(&TokenKind::LBrace)
+                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                    && matches!(self.peek_at(2).kind, TokenKind::RBrace)
+                {
+                    self.bump(); // {
+                    let name = match self.bump().kind {
+                        TokenKind::Ident(n) => n,
                         _ => unreachable!(),
                     };
                     self.bump(); // }
@@ -3375,6 +3442,8 @@ impl Parser {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_deref_operand(&mut self) -> Result<Expr, String> {
         let line = self.line();
         self.expr_depth += 1;
@@ -3684,34 +3753,68 @@ impl Parser {
                 // Skip optional variable attributes like `my $x :shared` / `my $y :Attr(foo)`
                 let mut _dummy_proto = None;
                 self.skip_sub_attrs(&mut _dummy_proto);
-                // Handle subscripting right after `local $h{k}` or `local $a[0]`
+                // Handle subscripting right after `local $h{k}`, `local $a[0]`, or `local %a[1,2]`
                 let mut t = target;
                 loop {
                     if self.at(&TokenKind::LBracket) {
                         self.bump();
                         let idx = self.parse_expr(0)?;
                         self.expect(&TokenKind::RBracket, "']'")?;
-                        t = Expr {
-                            kind: ExprKind::Index {
-                                target: Box::new(t),
-                                index: Box::new(idx),
-                                is_hash: false,
-                                is_arrow: false,
-                            },
-                            line,
+                        let is_kv = matches!(
+                            t.kind,
+                            ExprKind::Var { sigil: VarSigil::Hash, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+                        );
+                        t = if is_kv {
+                            Expr {
+                                kind: ExprKind::Slice {
+                                    target: Box::new(t),
+                                    indices: Box::new(idx),
+                                    is_hash: false,
+                                    is_kv: true,
+                                },
+                                line,
+                            }
+                        } else {
+                            Expr {
+                                kind: ExprKind::Index {
+                                    target: Box::new(t),
+                                    index: Box::new(idx),
+                                    is_hash: false,
+                                    is_arrow: false,
+                                },
+                                line,
+                            }
                         };
                     } else if self.at(&TokenKind::LBrace) {
                         self.bump();
                         let key = self.parse_hash_key_expr()?;
                         self.expect(&TokenKind::RBrace, "'}'")?;
-                        t = Expr {
-                            kind: ExprKind::Index {
-                                target: Box::new(t),
-                                index: Box::new(key),
-                                is_hash: true,
-                                is_arrow: false,
-                            },
-                            line,
+                        let is_kv = matches!(
+                            t.kind,
+                            ExprKind::Var { sigil: VarSigil::Hash, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+                        );
+                        t = if is_kv {
+                            Expr {
+                                kind: ExprKind::Slice {
+                                    target: Box::new(t),
+                                    indices: Box::new(key),
+                                    is_hash: true,
+                                    is_kv: true,
+                                },
+                                line,
+                            }
+                        } else {
+                            Expr {
+                                kind: ExprKind::Index {
+                                    target: Box::new(t),
+                                    index: Box::new(key),
+                                    is_hash: true,
+                                    is_arrow: false,
+                                },
+                                line,
+                            }
                         };
                     } else if self.at(&TokenKind::Arrow)
                         && matches!(self.peek_at(1).kind, TokenKind::LBracket | TokenKind::LBrace)
@@ -4442,7 +4545,7 @@ impl Parser {
                 }
                 // Strict 0-arg builtins or `()`-prototyped subs (never consume trailing `+ 1` etc.)
                 if is_zero_arg_builtin(&word)
-                    || self.sub_protos.get(&word).map(|p| p.as_str()) == Some("")
+                    || self.lookup_sub_proto(&word) == Some("")
                 {
                     return Ok(Expr {
                         kind: ExprKind::Call {
@@ -4458,8 +4561,7 @@ impl Parser {
                 }
                 // Unary-prototyped user subs `($)`, `(_)`, `(;$)`, `(;_)` take a single term arg
                 let is_unary_proto = self
-                    .sub_protos
-                    .get(&word)
+                    .lookup_sub_proto(&word)
                     .map(|p| p.trim())
                     .is_some_and(|p| matches!(p, "$" | "_" | ";$" | ";_"));
                 if is_unary_proto && self.starts_term() {
@@ -4477,7 +4579,7 @@ impl Parser {
                     });
                 }
                 // Check known builtins or declared user subs called without parens: `push @a, 1`, `_print "ok\n"`
-                if (is_unparen_list_op(&word) || self.declared_subs.contains(&word)) && self.starts_list_arg() {
+                if (is_unparen_list_op(&word) || self.is_declared_sub(&word)) && self.starts_list_arg() {
                     let args = flatten_comma(self.parse_expr(11)?);
                     return Ok(Expr {
                         kind: ExprKind::Call {
@@ -4505,7 +4607,7 @@ impl Parser {
                         line,
                     });
                 }
-                if (is_bare_zero_arg_builtin(&word) || self.declared_subs.contains(&word))
+                if (is_bare_zero_arg_builtin(&word) || self.is_declared_sub(&word))
                     && (!self.at(&TokenKind::FatArrow) || word.contains("::"))
                 {
                     return Ok(Expr {
@@ -4598,6 +4700,8 @@ impl Parser {
     }
 
     /// Detect `print $fh "hello"` or `print STDERR "err"` (where there is NO comma/operator after the handle).
+    #[cold]
+    #[inline(never)]
     fn try_parse_print_fh(&mut self) -> Option<Expr> {
         let line = self.line();
         match self.peek().kind.clone() {
@@ -4772,9 +4876,48 @@ impl Parser {
         }
     }
 
+    fn is_declared_sub(&self, word: &str) -> bool {
+        if word.contains("::") {
+            self.declared_subs.contains(word)
+        } else if self.current_package == "main" {
+            self.declared_subs.contains(word)
+        } else {
+            let fq = format!("{}::{}", self.current_package, word);
+            self.declared_subs.contains(&fq)
+        }
+    }
+
+    fn lookup_sub_proto(&self, word: &str) -> Option<&str> {
+        if word.contains("::") {
+            self.sub_protos.get(word).map(|s| s.as_str())
+        } else if self.current_package == "main" {
+            self.sub_protos.get(word).map(|s| s.as_str())
+        } else {
+            let fq = format!("{}::{}", self.current_package, word);
+            self.sub_protos.get(&fq).map(|s| s.as_str())
+        }
+    }
+
     fn starts_list_arg(&self) -> bool {
         self.starts_term()
     }
+}
+
+fn is_parser_signature_not_proto(p: &str) -> bool {
+    let bytes = p.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'=' || b == b',' {
+            return true;
+        }
+        if matches!(b, b'$' | b'@' | b'%') {
+            if let Some(&nb) = bytes.get(i + 1) {
+                if nb.is_ascii_alphabetic() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn flatten_comma(expr: Expr) -> Vec<Expr> {
@@ -5172,7 +5315,7 @@ fn is_unparen_list_op(w: &str) -> bool {
             | "chomp" | "chop" | "reverse" | "seek" | "read" | "atan2" | "vec" | "ok" | "is"
             | "isnt" | "like" | "unlike" | "cmp_ok" | "is_deeply" | "plan" | "diag" | "pass"
             | "fail" | "carp" | "croak" | "cluck" | "confess" | "done_testing"
-            | "tie" | "untie" | "tied" | "binmode" | "select"
+            | "tie" | "binmode" | "select"
             | "waitpid" | "pipe" | "kill" | "sysopen" | "sysread" | "syswrite" | "sysseek"
             | "socket" | "bind" | "listen" | "accept" | "connect" | "setsockopt"
             | "getsockopt" | "getsockname" | "getpeername" | "shutdown" | "send" | "recv"
@@ -5202,7 +5345,7 @@ fn is_unparen_unary_op(w: &str) -> bool {
             | "getpwnam" | "getpwuid" | "getgrnam" | "getgrgid"
             | "gethostbyname" | "sethostent" | "getnetbyname" | "setnetent"
             | "getprotobyname" | "getprotobynumber" | "setprotoent" | "setservent"
-            | "readlink" | "umask"
+            | "readlink" | "umask" | "tied" | "untie"
     )
 }
 

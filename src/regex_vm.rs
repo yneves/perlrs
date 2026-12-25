@@ -355,9 +355,12 @@ impl MiniClass {
                 ascii_fold || {
                     let lc = ch.to_lowercase().next().unwrap_or(ch) as u32;
                     let uc = ch.to_uppercase().next().unwrap_or(ch) as u32;
-                    self.ranges
-                        .iter()
-                        .any(|&(lo, hi)| (lc >= lo && lc <= hi) || (uc >= lo && uc <= hi))
+                    let peers = simple_casefold_peers(cp);
+                    self.ranges.iter().any(|&(lo, hi)| {
+                        (lc >= lo && lc <= hi)
+                            || (uc >= lo && uc <= hi)
+                            || peers.iter().any(|&p| p >= lo && p <= hi)
+                    })
                 }
             } else {
                 false
@@ -365,6 +368,40 @@ impl MiniClass {
             in_range || in_ci || self.atoms.iter().any(|a| a.matches_char(ch, self.ci))
         };
         hit != self.neg
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn simple_casefold_peers(cp: u32) -> &'static [u32] {
+    match cp {
+        0x00DF | 0x1E9E => &[0x00DF, 0x1E9E],
+        0x00C5 | 0x00E5 | 0x212B => &[0x00C5, 0x00E5, 0x212B],
+        0x00B5 | 0x039C | 0x03BC => &[0x00B5, 0x039C, 0x03BC],
+        0x0392 | 0x03B2 | 0x03D0 => &[0x0392, 0x03B2, 0x03D0],
+        0x0395 | 0x03B5 | 0x03F5 => &[0x0395, 0x03B5, 0x03F5],
+        0x0398 | 0x03B8 | 0x03D1 | 0x03F4 => &[0x0398, 0x03B8, 0x03D1, 0x03F4],
+        0x0399 | 0x03B9 | 0x1FBE => &[0x0399, 0x03B9, 0x1FBE],
+        0x039A | 0x03BA | 0x03F0 => &[0x039A, 0x03BA, 0x03F0],
+        0x03A0 | 0x03C0 | 0x03D6 => &[0x03A0, 0x03C0, 0x03D6],
+        0x03A1 | 0x03C1 | 0x03F1 => &[0x03A1, 0x03C1, 0x03F1],
+        0x03A3 | 0x03C2 | 0x03C3 => &[0x03A3, 0x03C2, 0x03C3],
+        0x03A6 | 0x03C6 | 0x03D5 => &[0x03A6, 0x03C6, 0x03D5],
+        0x03A9 | 0x03C9 | 0x2126 => &[0x03A9, 0x03C9, 0x2126],
+        0x01C4 | 0x01C5 | 0x01C6 => &[0x01C4, 0x01C5, 0x01C6],
+        0x01C7 | 0x01C8 | 0x01C9 => &[0x01C7, 0x01C8, 0x01C9],
+        0x01CA | 0x01CB | 0x01CC => &[0x01CA, 0x01CB, 0x01CC],
+        0x01F1 | 0x01F2 | 0x01F3 => &[0x01F1, 0x01F2, 0x01F3],
+        0x1E60 | 0x1E61 | 0x1E9B => &[0x1E60, 0x1E61, 0x1E9B],
+        0x1C80 | 0x0412 | 0x0432 => &[0x1C80, 0x0412, 0x0432],
+        0x1C81 | 0x0414 | 0x0434 => &[0x1C81, 0x0414, 0x0434],
+        0x1C82 | 0x041E | 0x043E => &[0x1C82, 0x041E, 0x043E],
+        0x1C83 | 0x0421 | 0x0441 => &[0x1C83, 0x0421, 0x0441],
+        0x1C84 | 0x1C85 | 0x0422 | 0x0442 => &[0x1C84, 0x1C85, 0x0422, 0x0442],
+        0x1C86 | 0x042A | 0x044A => &[0x1C86, 0x042A, 0x044A],
+        0x1C87 | 0x0462 | 0x0463 => &[0x1C87, 0x0462, 0x0463],
+        0x1C88 | 0xA64A | 0xA64B => &[0x1C88, 0xA64A, 0xA64B],
+        _ => &[],
     }
 }
 
@@ -2808,7 +2845,14 @@ impl RegexFlags {
     }
 
     pub fn perl_flag_string(&self) -> String {
-        let mut out = self.flag_string();
+        let mut out = String::new();
+        if self.is_ascii_aa() {
+            out.push_str("aa");
+        }
+        if self.preserve_match {
+            out.push('p');
+        }
+        out.push_str(&self.flag_string());
         if self.no_capture {
             out.push('n');
         }
@@ -3039,6 +3083,32 @@ struct NormFlagFrame {
 
 /// Normalize Perl regex syntax idioms to Rust `regex` / `fancy-regex` / `MiniProg` syntax,
 /// returning `(normalized_pattern, perl_capture_names, needs_fancy, needs_perl_vm, has_huge_quant)`.
+#[cold]
+#[inline(never)]
+fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
+    if after.starts_with("pla:") {
+        Some(("(?=", 4))
+    } else if after.starts_with("positive_lookahead:") {
+        Some(("(?=", 19))
+    } else if after.starts_with("nla:") {
+        Some(("(?!", 4))
+    } else if after.starts_with("negative_lookahead:") {
+        Some(("(?!", 19))
+    } else if after.starts_with("plb:") {
+        Some(("(?<=", 4))
+    } else if after.starts_with("positive_lookbehind:") {
+        Some(("(?<=", 20))
+    } else if after.starts_with("nlb:") {
+        Some(("(?<!", 4))
+    } else if after.starts_with("negative_lookbehind:") {
+        Some(("(?<!", 20))
+    } else if after.starts_with("atomic:") {
+        Some(("(?>", 7))
+    } else {
+        None
+    }
+}
+
 pub fn normalize_perl_regex(
     pattern: &str,
     flags: RegexFlags,
@@ -3821,8 +3891,19 @@ pub fn normalize_perl_regex(
         if bytes[i] == b'(' {
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
-            // Backtracking control verbs: `(*FAIL)`, `(*F)`, `(*ACCEPT)`, `(*PRUNE)`, `(*THEN)`, `(*SKIP)`, etc.
+            // Backtracking control verbs & Perl 5.28+ alphabetic assertions `(*pla:...)`, `(*nla:...)`, etc.
             if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                if let Some((repl, plen)) = match_alpha_assertion_prefix(&pattern[i + 2..]) {
+                    needs_fancy = true;
+                    needs_perl_vm = true;
+                    group_start_stack.push(out.len());
+                    last_atom_start = out.len();
+                    flag_stack.push(cur);
+                    group_meta_stack.push((0, false));
+                    out.push_str(repl);
+                    i += 2 + plen;
+                    continue;
+                }
                 if let Some(rel_end) = pattern[i + 2..].find(')') {
                     let end = i + 2 + rel_end + 1;
                     last_atom_start = out.len();
@@ -3860,8 +3941,8 @@ pub fn normalize_perl_regex(
                             last_atom_start = out.len();
                             flag_stack.push(cur);
                             group_meta_stack.push((0, false));
-                            if bytes.get(i + 3) == Some(&b'?') {
-                                // Assertion condition `(?(?=...)...)` — emit `(?` and let next iter parse `(?=...)`
+                            if bytes.get(i + 3) == Some(&b'?') || bytes.get(i + 3) == Some(&b'*') {
+                                // Assertion condition `(?(?=...)...)` or `(?(*pla:...)...)` — emit `(?` and let next iter parse assertion
                                 out.push_str("(?");
                                 i += 2;
                             } else if let Some(rel_end) = pattern[i + 3..].find(')') {

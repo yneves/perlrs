@@ -164,6 +164,7 @@ pub struct Program {
     pub data_section: Option<String>,
     pub typed_my_classes: Vec<(String, String, u32, usize)>,
     pub typed_field_checks: Vec<(String, String, String, u32, usize)>,
+    pub lex_warnings: Vec<(u32, String)>,
 }
 
 #[derive(Clone, Debug)]

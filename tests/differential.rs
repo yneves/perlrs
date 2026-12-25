@@ -3237,3 +3237,155 @@ fn round10_verifier_gaps_and_parity() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round1_gap36_40_and_parity() {
+    assert_matches_perl(
+        "wave2_round1_gap36_40_and_parity",
+        r#"
+            use strict;
+            use warnings;
+
+            # GAP-36: elem_ref_cells ABA safety on delete after freed LvalueElem slot reuse
+            my (%h1, %h2);
+            $h1{a} = "FROM_H1";
+            $h2{b} = "FROM_H2";
+            { my $r1 = \$h1{a}; }
+            my $r2 = \$h2{b};
+            delete $h1{a};
+            my $g36_before = "$$r2|$h2{b}";
+            $$r2 = "UPDATED";
+            my $g36 = "$g36_before|$$r2|$h2{b}";
+
+            # GAP-37: prototype Ref unwrapping +(%h), star2 (**&), tied unary precedence
+            sub g37_href (\%) { join(",", sort keys %{$_[0]}) }
+            my %h37 = (x => 1, y => 2);
+            my $g37_a = g37_href +(%h37);
+            sub g37_star2 (**&) { $_[2]->($_[0], $_[1]) }
+            my $g37_b = g37_star2(FOO, BAR, sub { "ok" });
+            sub g37_is ($$;$) { defined($_[0]) ? 0 : 1 }
+            sub g37_empty () { 99 }
+            my $sv37 = 1;
+            my $rv37 = \$sv37;
+            my $g37_c = g37_is tied $$rv37, undef, "msg";
+            my $g37_d = g37_empty + 1;
+
+            # GAP-38: local our $x = $x, \(my $lex) = \$a, s/${qr||}/baz/, ${*__}[0]
+            our $g38_rec = 10;
+            my $g38_a = do { local our $g38_rec = $g38_rec + 5; $g38_rec };
+            my $g38_b = do {
+                use feature 'refaliasing';
+                no warnings 'experimental::refaliasing';
+                our $pkg38 = 77;
+                \(my $lex38) = \$pkg38;
+                $lex38;
+            };
+            my $s38 = "abc";
+            $s38 =~ s/${qr||}/Z/;
+            sub g38_check ($$) { $_[0] // "U" }
+            my $g38_c = do {
+                no strict 'refs';
+                local *__ = [ "rough" ];
+                g38_check ${*__}[0], "x";
+            };
+            my $g38 = "$g38_a:$g38_rec:$g38_b:$s38:$g38_c";
+
+            # GAP-39: \(@a)[0] and ${(&$sub())[0]} postfix indexing
+            my @a39 = (10, 20);
+            my $r39 = \(@a39)[0];
+            my $sub39 = sub { return (11, 22) };
+            my $v39 = ${\(&$sub39())[0]};
+            my $g39 = "$$r39:$v39";
+
+            # GAP-40: :lvalue +=, ++, \lv(), for(lv()), chained, lv_arg($y), STRICT_REFS, post-BEGIN delete, io/utf8 getc
+            my $lx = 10;
+            sub lv40 :lvalue { $lx }
+            lv40() += 5;
+            lv40()++;
+            my $rlv = \lv40();
+            $$rlv = 100;
+            for (lv40()) { $_ = 42 }
+            sub lv40_chain :lvalue { lv40() }
+            lv40_chain() = 77;
+            my $ly = 10;
+            sub lv40_arg :lvalue { $_[0] }
+            lv40_arg($ly) = 99;
+            my $n40 = "g40_sym";
+            my $sr1 = eval { $$n40 = 1; 1 } ? 0 : 1;
+            my $sr2 = eval { $n40->[0] = 1; 1 } ? 0 : 1;
+            my $sr3 = eval { &$n40(); 1 } ? 0 : 1;
+            sub g40_del { 1 }
+            BEGIN { delete $main::{g40_del} }
+            sub g40_after { g40_del() }
+            my $bd = eval { g40_after(); 1 } ? 0 : 1;
+            my $buf40;
+            open my $fh40, "<:raw", \($buf40 = chr 255) or die $!;
+            my $ch40 = ord(getc $fh40);
+            my $g40 = "$lx:$ly:$sr1:$sr2:$sr3:$bd:$ch40";
+
+            # Wave 2 Round 1 parity unlocks: gmtime yday, bless, takeuchi, localref, kvaslice/kvhslice, hexfp, fold_grind_aa, alpha_assertions, bare ref
+            my @gm0 = gmtime(0);
+            my @gm_mar = gmtime(59 * 86400);
+            my @gm_leap = gmtime(365 * 86400 * 2 + 60 * 86400); # 1972-03-01 (leap)
+            my $t_ok = "$gm0[7]:$gm_mar[7]:$gm_leap[7]";
+
+            my @bw;
+            my $bl_ok;
+            {
+                local $SIG{__WARN__} = sub { push @bw, shift };
+                my $m1 = bless [], '';
+                my $m2 = bless [], undef;
+                $bl_ok = ref($m1) . ":" . ref($m2) . ":" . scalar(@bw);
+            }
+            sub tak { $_[1] < $_[0] ? tak(tak($_[0]-1,$_[1],$_[2]), tak($_[1]-1,$_[2],$_[0]), tak($_[2]-1,$_[0],$_[1])) : $_[2] }
+            my $tak_ok = tak(12, 6, 3);
+
+            our $lr_v = 1;
+            my $lr_in = do { no strict 'refs'; my $n = "lr_v"; local $$n; $lr_v = 7; $lr_v };
+            my $lr_err = eval { my $r = \$lr_v; local $$r; 1 } ? 0 : ($@ =~ /Can't localize through a reference/ ? 1 : 0);
+
+            my @kva = ('a'..'f');
+            my $kvs = scalar eval '%kva[1,2,3]';
+            my @kvr = \%kva[1,2];
+            my $kv_ref_bad = scalar(grep !ref, @kvr);
+            my $kv_ref_str = join(":", map { $$_ } @kvr);
+            my @kvi = (1, 3);
+            $_++ for %kva[@kvi];
+
+            my $aa_qr = qr/\x{004B}|q/iaa;
+            my $aa_hit = ("\x{00DF}" =~ qr/(?aa:[\x{1E9E}])/i) ? 1 : 0;
+            my $aa_miss = ("\x{212A}" !~ $aa_qr) ? 1 : 0;
+            my $alpha_ok = ("ab" =~ /^(*pla:a)ab$/ && "xbz" =~ /^((?(*pla:x)xb|ya)z)$/) ? 1 : 0;
+
+            # Stash undef container_ic4 invalidation + unopened glob readline warning
+            eval q{ package W2R1_Stash::Sub; sub x { 1 } };
+            undef *{W2R1_Stash::Sub::};
+            eval q{ package W2R1_Stash::Sub; sub x { 2 } };
+            undef %{W2R1_Stash::Sub::};
+            eval q{ package W2R1_Stash::Sub; sub x { 3 } };
+            %{W2R1_Stash::Sub::} = ();
+            my $rl_warn = "";
+            {
+                local $SIG{__WARN__} = sub { $rl_warn .= shift };
+                no warnings 'once';
+                *W2R1_RL_X = <W2R1_RL_Y>;
+            }
+            my $rl_ok = ($rl_warn =~ /readline\(\) on unopened filehandle W2R1_RL_Y/) ? 1 : 0;
+
+            print join(";",
+                "G36=$g36",
+                "G37=$g37_a:$g37_b:$g37_c:$g37_d",
+                "G38=$g38",
+                "G39=$g39",
+                "G40=$g40",
+                "TIME=$t_ok",
+                "BL=$bl_ok",
+                "TAK=$tak_ok",
+                "LR=$lr_in:$lr_v:$lr_err",
+                "KV=$kvs:$kv_ref_bad:$kv_ref_str:$kva[1]:$kva[3]",
+                "RE=$aa_hit:$aa_miss:$alpha_ok",
+                "RL=$rl_ok",
+            ), "\n";
+        "#,
+    );
+}
