@@ -148,6 +148,7 @@ fn load_module_inner(
                 register_native(vm, pkg, "downgrade", utf8_downgrade, false);
                 register_native(vm, pkg, "encode", utf8_encode, false);
                 register_native(vm, pkg, "decode", utf8_decode, false);
+                register_native(vm, pkg, "valid", utf8_valid, false);
             }
             let val = vm.heap.alloc_str(tag.to_owned());
             vm.set_inc(inc_key, val);
@@ -179,6 +180,39 @@ fn load_module_slow(
     let already_loaded = vm.has_inc(&inc_key);
 
     if !already_loaded {
+        // Check `@INC` coderef hooks (standard Perl 5 `unshift @INC, sub { ... }`)
+        if let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) {
+            let hooks: Vec<Value> = match vm.heap.get(inc_id) {
+                Some(HeapObj::Array(arr)) => arr
+                    .iter()
+                    .copied()
+                    .filter(|v| {
+                        v.as_heap()
+                            .and_then(|id| vm.heap.get(id))
+                            .is_some_and(|o| matches!(o, HeapObj::Closure { .. }))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for hook in hooks {
+                vm.heap.retain(hook);
+                let fname_v = vm.heap.alloc_str(inc_key.clone());
+                let prev_hook = vm.in_inc_hook;
+                vm.in_inc_hook = true;
+                let res = vm.call_value(hook, vec![hook, fname_v], Context::Scalar);
+                vm.in_inc_hook = prev_hook;
+                vm.heap.release(fname_v);
+                vm.heap.release(hook);
+                let rv = res?;
+                if rv.is_defined(&vm.heap) {
+                    vm.heap.release(rv);
+                    let val = vm.heap.alloc_str(format!("<hook:{}>", inc_key));
+                    vm.set_inc(&inc_key, val);
+                    vm.heap.release(val);
+                    return Ok(());
+                }
+            }
+        }
         if register_native_module(vm, mod_name) {
             let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
             vm.set_inc(&inc_key, val);
@@ -387,6 +421,18 @@ fn load_module_slow(
                 vm.bump_isa_epoch();
                 return Ok(());
             }
+            "if" => {
+                if import_args.len() >= 2 && import_args[0].is_truthy(&vm.heap) {
+                    let target = import_args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let rest = if import_args.len() > 2 {
+                        Some(import_args[2..].to_vec())
+                    } else {
+                        None
+                    };
+                    load_module(vm, &target, negated, rest, caller_pkg)?;
+                }
+                return Ok(());
+            }
             "constant" => {
                 if import_args.len() == 1 {
                     let hash_entries: Option<Vec<(String, Value)>> = import_args[0]
@@ -553,9 +599,18 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
             export_symbols(vm, from_pkg, to_pkg, &[]);
             continue;
         }
-        if short.starts_with(':') {
-            // Export tag from `%EXPORT_TAGS`
-            let tag = &short[1..];
+        let tag_opt = if let Some(t) = short.strip_prefix(':') {
+            Some(t)
+        } else if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
+            match vm.heap.get(tags_id) {
+                Some(HeapObj::Hash(m)) if m.get(short).is_some() => Some(short),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(tag) = tag_opt {
+            // Export tag from `%EXPORT_TAGS` (supports both `:tag` and bare POSIX `*_h` tags)
             if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
                 let tag_vals: Vec<String> = match vm.heap.get(tags_id) {
                     Some(HeapObj::Hash(m)) => {
@@ -649,6 +704,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "import", warnings_noop, false);
             register_native(vm, pkg, "unimport", warnings_noop, false);
             register_native(vm, pkg, "enabled", warnings_enabled, false);
+            register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native(vm, pkg, "warn", warnings_warn, false);
             register_native(vm, pkg, "warnif", warnings_warnif, false);
             true
@@ -743,7 +799,11 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                     return $cm{$m} if exists $cm{$m};
                     if ($m =~ /^\d+$/) {
                         my $acc = $m & 3;
-                        return $acc == 0 ? '<' : ($acc == 1 ? '>' : '+<');
+                        my $o_app = $^O eq 'darwin' ? 0x0008 : 0x0400;
+                        my $o_trn = $^O eq 'darwin' ? 0x0400 : 0x0200;
+                        if ($acc == 0) { return '<'; }
+                        if ($acc == 1) { return ($m & $o_app) ? '>>' : '>'; }
+                        return ($m & $o_app) ? '+>>' : (($m & $o_trn) ? '+>' : '+<');
                     }
                     return $m;
                 }
@@ -781,6 +841,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 r#"
                 package Tie::Hash::NamedCapture;
                 sub _usage { my ($m, $s) = @_; die "Usage: Tie::Hash::NamedCapture::$m($s)\n"; }
+                sub TIEHASH { my $c = shift; my %o = @_; bless \%o, $c }
                 sub FETCH { _usage('FETCH', '$key') if @_ != 2; return undef unless defined $_[0]; my $all = ref($_[0]) eq 'HASH' && $_[0]->{all}; return $all ? $-{$_[1]} : $+{$_[1]}; }
                 sub STORE { _usage('STORE', '$key, $value') if @_ != 3; die "Modification of a read-only value attempted\n"; }
                 sub DELETE { _usage('DELETE', '$key') if @_ != 2; die "Modification of a read-only value attempted\n"; }
@@ -924,6 +985,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         "POSIX" => {
+            register_native(vm, pkg, "import", exporter_import, false);
             register_native(vm, pkg, "floor", posix_floor, true);
             register_native(vm, pkg, "ceil", posix_ceil, true);
             register_native(vm, pkg, "WIFEXITED", posix_wifexited, true);
@@ -958,17 +1020,36 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("SIGUSR1", crate::platform::sig_name_to_num("USR1").unwrap_or(30)),
                 ("SIGUSR2", crate::platform::sig_name_to_num("USR2").unwrap_or(31)),
                 ("SIGKILL", crate::platform::sig_name_to_num("KILL").unwrap_or(9)),
+                ("EPERM", 1),
                 ("ENOENT", 2),
                 ("EINTR", 4),
+                ("EIO", 5),
+                ("EBADF", 9),
                 ("ECHILD", 10),
+                ("ENOMEM", 12),
                 ("EACCES", 13),
+                ("EBUSY", 16),
                 ("EEXIST", 17),
+                ("ENOTDIR", 20),
+                ("EISDIR", 21),
                 ("EINVAL", 22),
+                ("EMFILE", 24),
+                ("ENOSPC", 28),
+                ("EROFS", 30),
                 ("EPIPE", 32),
+                ("ERANGE", 34),
                 #[cfg(target_os = "macos")]
                 ("EAGAIN", 35),
+                #[cfg(target_os = "macos")]
+                ("EWOULDBLOCK", 35),
+                #[cfg(target_os = "macos")]
+                ("ENOSYS", 78),
                 #[cfg(not(target_os = "macos"))]
                 ("EAGAIN", 11),
+                #[cfg(not(target_os = "macos"))]
+                ("EWOULDBLOCK", 11),
+                #[cfg(not(target_os = "macos"))]
+                ("ENOSYS", 38),
                 ("LC_ALL", 0),
                 ("LC_COLLATE", 1),
                 ("LC_CTYPE", 2),
@@ -1008,7 +1089,11 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 vm,
                 pkg,
                 "errno_h",
-                &["ENOENT", "EINTR", "ECHILD", "EACCES", "EEXIST", "EINVAL", "EPIPE", "EAGAIN"],
+                &[
+                    "EPERM", "ENOENT", "EINTR", "EIO", "EBADF", "ECHILD", "ENOMEM", "EACCES",
+                    "EBUSY", "EEXIST", "ENOTDIR", "EISDIR", "EINVAL", "EMFILE", "ENOSPC",
+                    "EROFS", "EPIPE", "ERANGE", "EAGAIN", "EWOULDBLOCK", "ENOSYS",
+                ],
             );
             register_export_tag(
                 vm,
@@ -1018,6 +1103,15 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                     "O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND",
                     "O_NONBLOCK", "F_DUPFD", "F_GETFL", "F_SETFL", "SEEK_SET", "SEEK_CUR",
                     "SEEK_END",
+                ],
+            );
+            register_export_tag(
+                vm,
+                pkg,
+                "locale_h",
+                &[
+                    "setlocale", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MONETARY", "LC_NUMERIC",
+                    "LC_TIME",
                 ],
             );
             true
@@ -1078,8 +1172,11 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         "File::Path" => {
+            register_native(vm, pkg, "import", exporter_import, false);
             register_native(vm, pkg, "make_path", fp_make_path, false);
             register_native(vm, pkg, "remove_tree", fp_remove_tree, false);
+            register_native(vm, pkg, "mkpath", fp_make_path, true);
+            register_native(vm, pkg, "rmtree", fp_remove_tree, true);
             true
         }
         "Cwd" => {
@@ -1134,9 +1231,122 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "downgrade", utf8_downgrade, false);
             register_native(vm, pkg, "encode", utf8_encode, false);
             register_native(vm, pkg, "decode", utf8_decode, false);
+            register_native(vm, pkg, "valid", utf8_valid, false);
             true
         }
-        "Config" => {
+        "File::Copy" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package File::Copy;
+                our @EXPORT = qw(copy move);
+                our @EXPORT_OK = qw(cp mv copy move);
+                sub copy {
+                    my ($src, $dst) = @_;
+                    return 0 unless defined $src && defined $dst;
+                    if (-d $dst) {
+                        (my $base = $src) =~ s{^.*/}{};
+                        $dst = "$dst/$base";
+                    }
+                    open my $in, '<:raw', $src or return 0;
+                    open my $out, '>:raw', $dst or return 0;
+                    my $buf;
+                    while (my $n = read($in, $buf, 65536)) {
+                        print $out $buf or return 0;
+                    }
+                    close $out or return 0;
+                    close $in;
+                    return 1;
+                }
+                sub move {
+                    my ($src, $dst) = @_;
+                    return 0 unless defined $src && defined $dst;
+                    if (-d $dst) {
+                        (my $base = $src) =~ s{^.*/}{};
+                        $dst = "$dst/$base";
+                    }
+                    return 1 if rename($src, $dst);
+                    return 0 unless copy($src, $dst);
+                    unlink($src);
+                    return 1;
+                }
+                sub cp { goto &copy }
+                sub mv { goto &move }
+                1;
+                "#,
+                "<File/Copy.pm>",
+                SymId::MAIN,
+            );
+            register_native(vm, pkg, "import", exporter_import, false);
+            true
+        }
+        "deprecate" => {
+            let _ = vm.run_source_in_file(
+                r#"
+                package deprecate;
+                use Config;
+                our %Config;
+                no warnings 'once';
+                %Config = %Config::Config unless keys %Config;
+                sub import {
+                    my ($pkg, $mod_file, $mod_line) = caller(0);
+                    my ($call_file, $call_line) = ($mod_file, $mod_line);
+                    my $c = 1;
+                    my $warn_depth = 1;
+                    while (my @up = caller($c)) {
+                        if ($up[0] ne 'if' && $up[0] ne 'deprecate') {
+                            ($call_file, $call_line) = ($up[1], $up[2]);
+                            $warn_depth = $c;
+                            last;
+                        }
+                        $c++;
+                    }
+                    my $in_core = 0;
+                    for my $k (qw(privlibexp archlibexp)) {
+                        my $d = $deprecate::Config{$k};
+                        next unless defined $d && length $d;
+                        if (defined $mod_file && index($mod_file, $d) == 0) {
+                            $in_core = 1;
+                            last;
+                        }
+                    }
+                    return unless $in_core;
+                    return unless warnings::_enabled_at('deprecated', $warn_depth + 1);
+                    my $msg = "$pkg will be removed from the Perl core distribution in the next major release. Please install the separate $pkg package. It is being used at $call_file, line $call_line.\n";
+                    warn $msg;
+                }
+                1;
+                "#,
+                "<deprecate.pm>",
+                SymId::MAIN,
+            );
+            true
+        }
+        "IPC::SysV" => {
+            register_native(vm, pkg, "import", exporter_import, false);
+            #[cfg(target_os = "macos")]
+            let sysv_consts: [(&str, i64); 21] = [
+                ("IPC_PRIVATE", 0), ("IPC_CREAT", 512), ("IPC_EXCL", 1024), ("IPC_NOWAIT", 2048),
+                ("IPC_RMID", 0), ("IPC_SET", 1), ("IPC_STAT", 2),
+                ("S_IRUSR", 256), ("S_IWUSR", 128), ("S_IRWXU", 448),
+                ("SETVAL", 8), ("GETVAL", 5), ("SETALL", 9), ("GETALL", 6),
+                ("GETNCNT", 3), ("GETPID", 4), ("GETZCNT", 7),
+                ("ENOSPC", 28), ("ENOSYS", 78), ("ENOMEM", 12), ("EACCES", 13),
+            ];
+            #[cfg(not(target_os = "macos"))]
+            let sysv_consts: [(&str, i64); 21] = [
+                ("IPC_PRIVATE", 0), ("IPC_CREAT", 512), ("IPC_EXCL", 1024), ("IPC_NOWAIT", 2048),
+                ("IPC_RMID", 0), ("IPC_SET", 1), ("IPC_STAT", 2),
+                ("S_IRUSR", 256), ("S_IWUSR", 128), ("S_IRWXU", 448),
+                ("SETVAL", 16), ("GETVAL", 12), ("SETALL", 17), ("GETALL", 13),
+                ("GETNCNT", 14), ("GETPID", 11), ("GETZCNT", 15),
+                ("ENOSPC", 28), ("ENOSYS", 38), ("ENOMEM", 12), ("EACCES", 13),
+            ];
+            for (cname, cval) in sysv_consts {
+                register_const(vm, pkg, cname, Value::from_i48_unchecked(cval), true);
+            }
+            true
+        }
+        "Config" | "Config_heavy.pl" => {
             let cfg_hash = vm.get_global_hash(pkg, SymId::MAIN);
             let _ = cfg_hash;
             let cfg_sym = vm.interner.intern("Config");
@@ -1179,6 +1389,9 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("d_socket", "define"),
                 ("d_getpbyname", "define"),
                 ("d_setlocale", "define"),
+                ("d_msg", "define"),
+                ("d_sem", "define"),
+                ("d_shm", "define"),
                 ("d_strtod", "define"),
                 ("nv_preserves_uv_bits", "53"),
                 ("d_truncate", "define"),
@@ -1213,7 +1426,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 ("nvtype", "double"),
                 ("byteorder", "12345678"),
                 ("version", "5.34.1"),
-                ("extensions", "Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket"),
+                ("extensions", "Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV"),
                 ("sig_name", "ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT"),
                 ("sig_num", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6"),
             ];
@@ -1274,7 +1487,12 @@ fn exporter_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     }
     let from_name = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
     let from_pkg = vm.interner.intern(&from_name);
-    let to_pkg = vm.caller_package();
+    let cur_pkg = vm.current_package();
+    let to_pkg = if cur_pkg == from_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
     export_symbols(vm, from_pkg, to_pkg, &args[1..]);
     Ok(Value::ONE)
 }
@@ -2715,6 +2933,10 @@ fn utf8_true(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     })
 }
 
+fn utf8_valid(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    Ok(Value::ONE)
+}
+
 fn config_import(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let from_pkg = vm.interner.intern("Config");
     let to_pkg = vm.caller_package();
@@ -2925,8 +3147,25 @@ fn warnings_noop(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Val
     Ok(Value::ONE)
 }
 
-fn warnings_enabled(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Ok(Value::FALSE)
+fn warnings_enabled(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cat = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_else(|| "all".to_owned());
+    let bits = crate::bytecode::warn_flags::from_category(&cat);
+    let mask = vm.caller_warnings_mask(0);
+    Ok(if (mask & bits) != 0 { Value::ONE } else { Value::FALSE })
+}
+
+fn warnings_enabled_at(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cat = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_else(|| "all".to_owned());
+    let depth = args.get(1).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
+    let bits = crate::bytecode::warn_flags::from_category(&cat);
+    let mask = vm.caller_warnings_mask(depth);
+    Ok(if (mask & bits) != 0 { Value::ONE } else { Value::FALSE })
 }
 
 fn warnings_warn(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {

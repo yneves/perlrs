@@ -356,9 +356,11 @@ impl Lexer {
                     break;
                 }
             }
-            // Check POD at very start of file
-            if self.pos == 0 {
-                self.skip_pod_if_at_bol();
+            // Check POD at start of file or beginning of line
+            if self.pos == 0 || self.chars.get(self.pos - 1) == Some(&'\n') {
+                if self.skip_pod_if_at_bol() {
+                    continue;
+                }
             }
             // Skip `#` comment to end of line (and handle `# line N "file"` directives at BOL)
             if self.peek() == Some('#') {
@@ -386,7 +388,7 @@ impl Lexer {
         Ok(())
     }
 
-    fn skip_pod_if_at_bol(&mut self) {
+    fn skip_pod_if_at_bol(&mut self) -> bool {
         if self.peek() == Some('=') {
             if let Some(next) = self.peek_at(1) {
                 if next.is_ascii_alphabetic() {
@@ -410,10 +412,12 @@ impl Lexer {
                             }
                             self.bump();
                         }
+                        return true;
                     }
                 }
             }
         }
+        false
     }
 
     fn peek_word_from(&self, start: usize) -> String {
@@ -3049,7 +3053,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::UpperAll));
                 }
-                'L' => {
+                'L' | 'F' => {
                     if !lit.is_empty() {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
@@ -3779,7 +3783,67 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
         "DELETE" | "DEL" => '\u{007F}',
         "NEXT LINE" | "NEL" => '\u{0085}',
         "NO-BREAK SPACE" | "NBSP" => '\u{00A0}',
+        "LATIN CAPITAL LETTER A WITH GRAVE" => '\u{00C0}',
+        "LATIN CAPITAL LETTER A WITH ACUTE" => '\u{00C1}',
+        "LATIN CAPITAL LETTER A WITH CIRCUMFLEX" => '\u{00C2}',
+        "LATIN CAPITAL LETTER A WITH TILDE" => '\u{00C3}',
+        "LATIN CAPITAL LETTER A WITH DIAERESIS" => '\u{00C4}',
+        "LATIN CAPITAL LETTER A WITH RING ABOVE" => '\u{00C5}',
+        "LATIN CAPITAL LETTER AE" => '\u{00C6}',
+        "LATIN CAPITAL LETTER C WITH CEDILLA" => '\u{00C7}',
+        "LATIN CAPITAL LETTER E WITH GRAVE" => '\u{00C8}',
+        "LATIN CAPITAL LETTER E WITH ACUTE" => '\u{00C9}',
+        "LATIN CAPITAL LETTER E WITH CIRCUMFLEX" => '\u{00CA}',
+        "LATIN CAPITAL LETTER E WITH DIAERESIS" => '\u{00CB}',
+        "LATIN CAPITAL LETTER I WITH GRAVE" => '\u{00CC}',
+        "LATIN CAPITAL LETTER I WITH ACUTE" => '\u{00CD}',
+        "LATIN CAPITAL LETTER I WITH CIRCUMFLEX" => '\u{00CE}',
+        "LATIN CAPITAL LETTER I WITH DIAERESIS" => '\u{00CF}',
+        "LATIN CAPITAL LETTER ETH" => '\u{00D0}',
+        "LATIN CAPITAL LETTER N WITH TILDE" => '\u{00D1}',
+        "LATIN CAPITAL LETTER O WITH GRAVE" => '\u{00D2}',
+        "LATIN CAPITAL LETTER O WITH ACUTE" => '\u{00D3}',
+        "LATIN CAPITAL LETTER O WITH CIRCUMFLEX" => '\u{00D4}',
+        "LATIN CAPITAL LETTER O WITH TILDE" => '\u{00D5}',
+        "LATIN CAPITAL LETTER O WITH DIAERESIS" => '\u{00D6}',
+        "LATIN CAPITAL LETTER O WITH STROKE" => '\u{00D8}',
+        "LATIN CAPITAL LETTER U WITH GRAVE" => '\u{00D9}',
+        "LATIN CAPITAL LETTER U WITH ACUTE" => '\u{00DA}',
+        "LATIN CAPITAL LETTER U WITH CIRCUMFLEX" => '\u{00DB}',
+        "LATIN CAPITAL LETTER U WITH DIAERESIS" => '\u{00DC}',
+        "LATIN CAPITAL LETTER Y WITH ACUTE" => '\u{00DD}',
+        "LATIN CAPITAL LETTER THORN" => '\u{00DE}',
         "LATIN SMALL LETTER SHARP S" => '\u{00DF}',
+        "LATIN SMALL LETTER A WITH GRAVE" => '\u{00E0}',
+        "LATIN SMALL LETTER A WITH ACUTE" => '\u{00E1}',
+        "LATIN SMALL LETTER A WITH CIRCUMFLEX" => '\u{00E2}',
+        "LATIN SMALL LETTER A WITH TILDE" => '\u{00E3}',
+        "LATIN SMALL LETTER A WITH DIAERESIS" => '\u{00E4}',
+        "LATIN SMALL LETTER A WITH RING ABOVE" => '\u{00E5}',
+        "LATIN SMALL LETTER AE" => '\u{00E6}',
+        "LATIN SMALL LETTER C WITH CEDILLA" => '\u{00E7}',
+        "LATIN SMALL LETTER E WITH GRAVE" => '\u{00E8}',
+        "LATIN SMALL LETTER E WITH ACUTE" => '\u{00E9}',
+        "LATIN SMALL LETTER E WITH CIRCUMFLEX" => '\u{00EA}',
+        "LATIN SMALL LETTER E WITH DIAERESIS" => '\u{00EB}',
+        "LATIN SMALL LETTER I WITH GRAVE" => '\u{00EC}',
+        "LATIN SMALL LETTER I WITH ACUTE" => '\u{00ED}',
+        "LATIN SMALL LETTER I WITH CIRCUMFLEX" => '\u{00EE}',
+        "LATIN SMALL LETTER I WITH DIAERESIS" => '\u{00EF}',
+        "LATIN SMALL LETTER ETH" => '\u{00F0}',
+        "LATIN SMALL LETTER N WITH TILDE" => '\u{00F1}',
+        "LATIN SMALL LETTER O WITH GRAVE" => '\u{00F2}',
+        "LATIN SMALL LETTER O WITH ACUTE" => '\u{00F3}',
+        "LATIN SMALL LETTER O WITH CIRCUMFLEX" => '\u{00F4}',
+        "LATIN SMALL LETTER O WITH TILDE" => '\u{00F5}',
+        "LATIN SMALL LETTER O WITH DIAERESIS" => '\u{00F6}',
+        "LATIN SMALL LETTER O WITH STROKE" => '\u{00F8}',
+        "LATIN SMALL LETTER U WITH GRAVE" => '\u{00F9}',
+        "LATIN SMALL LETTER U WITH ACUTE" => '\u{00FA}',
+        "LATIN SMALL LETTER U WITH CIRCUMFLEX" => '\u{00FB}',
+        "LATIN SMALL LETTER U WITH DIAERESIS" => '\u{00FC}',
+        "LATIN SMALL LETTER Y WITH ACUTE" => '\u{00FD}',
+        "LATIN SMALL LETTER THORN" => '\u{00FE}',
         "LATIN CAPITAL LETTER SHARP S" => '\u{1E9E}',
         "LATIN SMALL LETTER Y WITH DIAERESIS" => '\u{00FF}',
         "LATIN CAPITAL LETTER Y WITH DIAERESIS" => '\u{0178}',

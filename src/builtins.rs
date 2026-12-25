@@ -758,12 +758,13 @@ fn call_builtin_rest(
                 }
             };
             let n = bytes.len();
-            let text = if is_bin || std::str::from_utf8(&bytes).is_err() {
+            let valid_utf8 = std::str::from_utf8(&bytes).is_ok();
+            let text = if is_bin || !valid_utf8 {
                 raw_bytes_to_perl_str(&bytes)
             } else {
                 unsafe { String::from_utf8_unchecked(bytes) }
             };
-            let mark_utf8 = is_utf8 && !text.is_ascii();
+            let mark_utf8 = is_utf8 && !text.is_ascii() && valid_utf8;
             let s = if args.len() >= 4 {
                 let off = args[3].to_i64(&vm.heap);
                 let cur = read_scalar_arg(vm, args[1])
@@ -865,11 +866,20 @@ fn call_builtin_rest(
                 .get(1)
                 .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
                 .unwrap_or_default();
-            if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-                io.binmode_layer(&layer);
-                Ok(Value::ONE)
+            let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+                Some(io.binmode_layer(&layer))
             } else {
-                Ok(Value::UNDEF)
+                None
+            };
+            match res {
+                Some(Ok(())) => Ok(Value::ONE),
+                Some(Err((eno, msg))) => {
+                    set_os_errno(vm, eno);
+                    let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                    let _ = vm.emit_runtime_warning(wmsg);
+                    Ok(Value::UNDEF)
+                }
+                None => Ok(Value::UNDEF),
             }
         }
         BuiltinId::Select => {
@@ -2576,6 +2586,9 @@ fn call_builtin_rest(
             if !vm.each_iters.is_empty() {
                 vm.each_iters.remove(&id.0);
             }
+            if let Some(pkg) = vm.stash_hash_pkg(id) {
+                vm.sync_stash_hash(pkg, id);
+            }
             if let Some(&tie_obj) = vm.tied_hashes.get(&id) {
                 let mut key_vals = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
@@ -2644,6 +2657,9 @@ fn call_builtin_rest(
             };
             if !vm.each_iters.is_empty() {
                 vm.each_iters.remove(&id.0);
+            }
+            if let Some(pkg) = vm.stash_hash_pkg(id) {
+                vm.sync_stash_hash(pkg, id);
             }
             if let Some(&tie_obj) = vm.tied_hashes.get(&id) {
                 let mut val_list = Vec::new();
@@ -3769,22 +3785,120 @@ fn call_builtin_ext(
             let id = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
             let semnum = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
             let cmd = args.get(2).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
-            let arg = args.get(3).map(|v| v.to_i64(&vm.heap) as usize).unwrap_or(0);
-            match crate::perlfunc_ext::os_semctl(id, semnum, cmd, arg) {
-                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
-                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
-                Err(e) => {
-                    set_os_errno(vm, e);
-                    Ok(Value::UNDEF)
+            #[cfg(target_os = "macos")]
+            const CMD_GETALL: i32 = 6;
+            #[cfg(not(target_os = "macos"))]
+            const CMD_GETALL: i32 = 13;
+            #[cfg(target_os = "macos")]
+            const CMD_SETALL: i32 = 9;
+            #[cfg(not(target_os = "macos"))]
+            const CMD_SETALL: i32 = 17;
+            const CMD_IPC_STAT: i32 = 2;
+            const CMD_IPC_SET: i32 = 1;
+            if cmd == CMD_SETALL || cmd == CMD_IPC_SET {
+                let arg_v = args.get(3).map(|&v| read_lvalue_slot(vm, v)).unwrap_or(Value::UNDEF);
+                let s = arg_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                if s.chars().any(|c| (c as u32) > 0xFF) {
+                    return Err(format!(
+                        "Wide character in semctl at {} line {}.\n",
+                        vm.current_file(),
+                        vm.current_line()
+                    ));
+                }
+                let mut raw = perl_str_to_raw_bytes(&s, false);
+                match crate::perlfunc_ext::os_semctl(id, semnum, cmd, raw.as_mut_ptr() as usize) {
+                    Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                    Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                    Err(e) => {
+                        set_os_errno(vm, e);
+                        Ok(Value::UNDEF)
+                    }
+                }
+            } else if cmd == CMD_GETALL || cmd == CMD_IPC_STAT {
+                let mut stat_buf = [0u8; 256];
+                if cmd == CMD_IPC_STAT {
+                    match crate::perlfunc_ext::os_semctl(id, semnum, cmd, stat_buf.as_mut_ptr() as usize) {
+                        Ok(rc) => {
+                            #[cfg(target_os = "macos")]
+                            let ds_len = 72usize;
+                            #[cfg(not(target_os = "macos"))]
+                            let ds_len = 104usize;
+                            if let Some(&a3) = args.get(3) {
+                                write_lvalue_cell_str(vm, a3, raw_bytes_to_perl_str(&stat_buf[..ds_len]));
+                            }
+                            if rc == 0 {
+                                Ok(vm.heap.alloc_str("0 but true".to_owned()))
+                            } else {
+                                Ok(Value::from_i64(rc as i64, &mut vm.heap))
+                            }
+                        }
+                        Err(e) => {
+                            set_os_errno(vm, e);
+                            Ok(Value::UNDEF)
+                        }
+                    }
+                } else {
+                    // Query nsems via IPC_STAT so GETALL returns exact `nsems * 2` bytes
+                    let nsems: usize = if crate::perlfunc_ext::os_semctl(id, 0, CMD_IPC_STAT, stat_buf.as_mut_ptr() as usize).is_ok() {
+                        #[cfg(target_os = "macos")]
+                        {
+                            u16::from_ne_bytes([stat_buf[28], stat_buf[29]]) as usize
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            u64::from_ne_bytes([
+                                stat_buf[64], stat_buf[65], stat_buf[66], stat_buf[67],
+                                stat_buf[68], stat_buf[69], stat_buf[70], stat_buf[71],
+                            ]) as usize
+                        }
+                    } else {
+                        64
+                    };
+                    let mut buf = vec![0u8; nsems.clamp(1, 65535) * 2];
+                    match crate::perlfunc_ext::os_semctl(id, semnum, cmd, buf.as_mut_ptr() as usize) {
+                        Ok(rc) => {
+                            if let Some(&a3) = args.get(3) {
+                                write_lvalue_cell_str(vm, a3, raw_bytes_to_perl_str(&buf));
+                            }
+                            if rc == 0 {
+                                Ok(vm.heap.alloc_str("0 but true".to_owned()))
+                            } else {
+                                Ok(Value::from_i64(rc as i64, &mut vm.heap))
+                            }
+                        }
+                        Err(e) => {
+                            set_os_errno(vm, e);
+                            Ok(Value::UNDEF)
+                        }
+                    }
+                }
+            } else {
+                let arg_v = args.get(3).map(|&v| read_lvalue_slot(vm, v)).unwrap_or(Value::UNDEF);
+                let arg = arg_v.to_i64(&vm.heap) as usize;
+                match crate::perlfunc_ext::os_semctl(id, semnum, cmd, arg) {
+                    Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                    Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                    Err(e) => {
+                        set_os_errno(vm, e);
+                        Ok(Value::UNDEF)
+                    }
                 }
             }
         }
         BuiltinId::Semop => {
             let id = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
-            let mut raw = args
+            let s = args
                 .get(1)
-                .map(|v| perl_str_to_raw_bytes(&v.to_perl_string(&vm.heap, &vm.interner), false))
+                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
                 .unwrap_or_default();
+            if s.chars().any(|c| (c as u32) > 0xFF) {
+                return Err(format!(
+                    "Wide character in semop at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+            let mut raw = perl_str_to_raw_bytes(&s, false);
             match crate::perlfunc_ext::os_semop(id, &mut raw) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -5699,10 +5813,15 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             return Ok(Value::UNDEF);
         };
         if let Some(rest_layer) = mode.split_once(':').map(|(_, r)| r) {
-            new_io.binmode_layer(rest_layer);
+            if let Err((eno, msg)) = new_io.binmode_layer(rest_layer) {
+                set_os_errno(vm, eno);
+                let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                let _ = vm.emit_runtime_warning(wmsg);
+                return Ok(Value::UNDEF);
+            }
         }
         if let Some(existing_id) = resolve_io_id_ext(vm, args[0]) {
-            let has_fd = matches!(vm.heap.get(existing_id), Some(HeapObj::Io(io)) if io.fileno().is_some());
+            let has_fd = matches!(vm.heap.get(existing_id), Some(HeapObj::Io(io)) if io.fileno().is_some_and(|fd| fd >= 0));
             if has_fd {
                 if let Some(HeapObj::Io(dst_io)) = vm.heap.get_mut(existing_id) {
                     if dst_io.dup2_from(&mut new_io).is_ok() {
@@ -5718,12 +5837,39 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 
     let mut pipe_child_pid: Option<u32> = None;
-    let io_obj = if let Some(cell_id) = target_val
+    let mut io_obj = if let Some(cell_id) = target_val
         .as_ref_target(&vm.heap)
         .filter(|&id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))))
     {
-        // In-memory scalar reference: `open my $fh, '<', \$str` or `'>', \$str`
-        if base_mode.starts_with('>') {
+        if vm.in_inc_hook && !vm.has_inc("PerlIO/scalar.pm") {
+            if target_owned {
+                vm.heap.release(target_val);
+            }
+            return Err(format!(
+                "Recursive call to Perl_load_module in PerlIO_find_layer at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
+        // In-memory scalar reference: `open my $fh, '<', \$str` / `'>'` / `'+<'` / `'+>'` / `'+>>'`
+        if matches!(base_mode, "+<" | "+>" | "+>>") {
+            let init_bytes = if base_mode == "+>" {
+                let empty = vm.heap.alloc_str(String::new());
+                vm.heap.cell_set(cell_id, empty);
+                vm.heap.release(empty);
+                Vec::new()
+            } else {
+                let existing = vm
+                    .heap
+                    .cell_get(cell_id)
+                    .to_perl_string(&vm.heap, &vm.interner)
+                    .into_owned();
+                perl_str_to_raw_bytes(&existing, false)
+            };
+            let pos = if base_mode == "+>>" { init_bytes.len() as u64 } else { 0 };
+            vm.heap.retain_id(cell_id);
+            IoObj::from_in_memory_rw(init_bytes, pos, Some(cell_id))
+        } else if base_mode.starts_with('>') {
             if base_mode == ">" {
                 let empty = vm.heap.alloc_str(String::new());
                 vm.heap.cell_set(cell_id, empty);
@@ -5872,7 +6018,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 _ => File::open(&target),
             };
             match file_res {
-                Ok(f) => IoObj::from_file(f, target, mode),
+                Ok(f) => IoObj::from_file(f, target, mode.clone()),
                 Err(e) => {
                     set_os_errno(vm, e.raw_os_error().unwrap_or(2));
                     if target_owned {
@@ -5885,6 +6031,14 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     };
     if target_owned {
         vm.heap.release(target_val);
+    }
+    if let Some((_, rest_layer)) = mode.split_once(':') {
+        if let Err((eno, msg)) = io_obj.binmode_layer(rest_layer) {
+            set_os_errno(vm, eno);
+            let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+            let _ = vm.emit_runtime_warning(wmsg);
+            return Ok(Value::UNDEF);
+        }
     }
 
     if let Some(fd) = io_obj.fileno() {
@@ -6456,8 +6610,9 @@ fn find_matching_paren(chars: &[char], open_pos: usize) -> usize {
     chars.len()
 }
 
-fn parse_endian_mods(chars: &[char], i: &mut usize) -> PackEndian {
+fn parse_pack_mods(chars: &[char], i: &mut usize) -> (PackEndian, bool) {
     let mut end = PackEndian::Native;
+    let mut bang = false;
     while *i < chars.len() {
         match chars[*i] {
             '>' => {
@@ -6469,12 +6624,17 @@ fn parse_endian_mods(chars: &[char], i: &mut usize) -> PackEndian {
                 *i += 1;
             }
             '!' => {
+                bang = true;
                 *i += 1;
             }
             _ => break,
         }
     }
-    end
+    (end, bang)
+}
+
+fn parse_endian_mods(chars: &[char], i: &mut usize) -> PackEndian {
+    parse_pack_mods(chars, i).0
 }
 
 fn parse_pack_count(chars: &[char], i: &mut usize) -> (bool, usize) {
@@ -6631,7 +6791,7 @@ fn perl_pack_slice(
             continue;
         }
 
-        let endian = parse_endian_mods(chars, &mut i);
+        let (endian, is_bang) = parse_pack_mods(chars, &mut i);
 
         // Check for counted prefix `TYPE/ITEM`
         if i < chars.len() && chars[i] == '/' {
@@ -6758,12 +6918,22 @@ fn perl_pack_slice(
             }
             'l' | 'L' | 'i' | 'I' => {
                 let limit = if star { args.len().saturating_sub(*ai) } else { count };
+                let use_native_long = is_bang && matches!(ch, 'l' | 'L') && std::mem::size_of::<std::os::raw::c_long>() == 8;
                 for _ in 0..limit {
-                    let v = pack_arg_i128(vm, args, ai) as u32;
-                    match endian {
-                        PackEndian::Big => target.extend_from_slice(&v.to_be_bytes()),
-                        PackEndian::Little => target.extend_from_slice(&v.to_le_bytes()),
-                        PackEndian::Native => target.extend_from_slice(&v.to_ne_bytes()),
+                    if use_native_long {
+                        let v = pack_arg_i128(vm, args, ai) as u64;
+                        match endian {
+                            PackEndian::Big => target.extend_from_slice(&v.to_be_bytes()),
+                            PackEndian::Little => target.extend_from_slice(&v.to_le_bytes()),
+                            PackEndian::Native => target.extend_from_slice(&v.to_ne_bytes()),
+                        }
+                    } else {
+                        let v = pack_arg_i128(vm, args, ai) as u32;
+                        match endian {
+                            PackEndian::Big => target.extend_from_slice(&v.to_be_bytes()),
+                            PackEndian::Little => target.extend_from_slice(&v.to_le_bytes()),
+                            PackEndian::Native => target.extend_from_slice(&v.to_ne_bytes()),
+                        }
                     }
                 }
             }
@@ -7136,7 +7306,7 @@ fn perl_unpack_slice(
             continue;
         }
 
-        let endian = parse_endian_mods(chars, &mut i);
+        let (endian, is_bang) = parse_pack_mods(chars, &mut i);
 
         // Counted prefix `TYPE/ITEM`
         if i < chars.len() && chars[i] == '/' {
@@ -7197,7 +7367,16 @@ fn perl_unpack_slice(
                 out.push(vm.heap.alloc_str(s));
             }
             'C' | 'c' | 'n' | 'N' | 'v' | 'V' | 's' | 'S' | 'l' | 'L' | 'i' | 'I' | 'q' | 'Q' | 'w' => {
-                let step = match ch {
+                let eff_ch = if is_bang && std::mem::size_of::<std::os::raw::c_long>() == 8 {
+                    match ch {
+                        'l' => 'q',
+                        'L' => 'Q',
+                        _ => ch,
+                    }
+                } else {
+                    ch
+                };
+                let step = match eff_ch {
                     'C' | 'c' | 'w' => 1,
                     'n' | 'v' | 's' | 'S' => 2,
                     'N' | 'V' | 'l' | 'L' | 'i' | 'I' => 4,
@@ -7210,7 +7389,7 @@ fn perl_unpack_slice(
                     count
                 };
                 for _ in 0..limit {
-                    let Some(v) = unpack_one_int(bytes, pos, ch, endian) else {
+                    let Some(v) = unpack_one_int(bytes, pos, eff_ch, endian) else {
                         break;
                     };
                     out.push(Value::from_i128(v, &mut vm.heap));
@@ -7845,6 +8024,18 @@ fn builtin_shmread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let size = size_i as usize;
     match crate::perlfunc_ext::os_shmread(id, pos, size) {
         Ok(bytes) => {
+            if let Some(cid) = args[1].as_ref_target(&vm.heap).or_else(|| args[1].as_heap()) {
+                if matches!(vm.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
+                    if vm.tied_scalars.contains_key(&cid) {
+                        let old = vm.read_cell_maybe_tied(cid)?;
+                        vm.heap.release(old);
+                        let new_v = vm.heap.alloc_str(raw_bytes_to_perl_str(&bytes));
+                        vm.write_cell_maybe_tied(cid, new_v)?;
+                        vm.heap.release(new_v);
+                        return Ok(Value::ONE);
+                    }
+                }
+            }
             write_lvalue_cell_str(vm, args[1], raw_bytes_to_perl_str(&bytes));
             Ok(Value::ONE)
         }

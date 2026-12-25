@@ -103,6 +103,7 @@ pub enum IoInner {
     PipeRead(ChildStdout, Option<Child>),
     InMemoryRead(Cursor<Vec<u8>>),
     InMemoryWrite(Vec<u8>, Option<GcId>), // optional target scalar cell to sync on write/close
+    InMemoryRw(Cursor<Vec<u8>>, Option<GcId>), // read-write in-memory scalar ref (`+<`/`+>`/`+>>`)
     DirRead(Vec<String>, usize),
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     RawFd {
@@ -298,6 +299,30 @@ impl IoObj {
         }
     }
 
+    pub fn from_in_memory_rw(data: Vec<u8>, pos: u64, target_cell: Option<GcId>) -> Self {
+        let mut cursor = Cursor::new(data);
+        cursor.set_position(pos);
+        Self {
+            inner: IoInner::InMemoryRw(cursor, target_cell),
+            lineno: 0,
+            eof: false,
+            autoflush: true,
+            binmode: false,
+            utf8_layer: false,
+            crlf_layer: false,
+            name: "<scalar>".to_owned(),
+            mode: "+<".to_owned(),
+            pushback: String::new(),
+            raw_buf: Vec::new(),
+            raw_pos: 0,
+            raw_is_ascii: false,
+            is_eof_reached: false,
+            read_chunk_cap: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
+        }
+    }
+
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     pub fn from_raw_fd(fd: i32, readable: bool, writable: bool) -> Self {
         let mode = match (readable, writable) {
@@ -432,40 +457,68 @@ impl IoObj {
         }
     }
 
-    pub fn binmode_layer(&mut self, layer: &str) {
+    pub fn binmode_layer(&mut self, layer: &str) -> Result<(), (i32, String)> {
         let trimmed = layer.trim();
         if trimmed.is_empty() {
             self.utf8_layer = false;
             self.crlf_layer = false;
             self.binmode = true;
-            return;
+            return Ok(());
         }
+        let mut saw_any = false;
+        let mut new_utf8 = self.utf8_layer;
+        let mut new_crlf = self.crlf_layer;
+        let mut new_binmode = self.binmode;
         for part in trimmed.split(':') {
             let p = part.trim();
             if p.is_empty() {
                 continue;
             }
+            saw_any = true;
+            let first = p.chars().next().unwrap_or('\0');
+            if !first.is_ascii_alphabetic() && first != '_' {
+                return Err((22, format!("Invalid argument in PerlIO layer \"{}\"", p)));
+            }
             if p.eq_ignore_ascii_case("utf8")
                 || p.eq_ignore_ascii_case("encoding(utf8)")
                 || p.eq_ignore_ascii_case("encoding(utf-8)")
             {
-                self.utf8_layer = true;
-                self.binmode = false;
+                new_utf8 = true;
+                new_binmode = false;
             } else if p.eq_ignore_ascii_case("crlf") {
-                self.crlf_layer = true;
-                self.binmode = false;
+                new_crlf = true;
+                new_binmode = false;
             } else if p.eq_ignore_ascii_case("raw") || p.eq_ignore_ascii_case("bytes") {
-                self.utf8_layer = false;
-                self.crlf_layer = false;
-                self.binmode = true;
+                new_utf8 = false;
+                new_crlf = false;
+                new_binmode = true;
             } else if p.eq_ignore_ascii_case("pop") {
-                if self.utf8_layer {
-                    self.utf8_layer = false;
-                } else if self.crlf_layer {
-                    self.crlf_layer = false;
+                if new_utf8 {
+                    new_utf8 = false;
+                } else if new_crlf {
+                    new_crlf = false;
                 }
+            } else if p.eq_ignore_ascii_case("unix")
+                || p.eq_ignore_ascii_case("stdio")
+                || p.eq_ignore_ascii_case("perlio")
+                || p.eq_ignore_ascii_case("mmap")
+                || p.eq_ignore_ascii_case("scalar")
+                || p.eq_ignore_ascii_case("win32")
+                || p.starts_with("encoding(")
+                || p.starts_with("via(")
+            {
+                // Valid standard PerlIO discipline
+            } else {
+                return Err((22, format!("Unknown PerlIO layer \"{}\"", p)));
             }
         }
+        if !saw_any && trimmed.starts_with(':') && trimmed.len() == 1 {
+            return Err((22, "Unknown PerlIO layer \"\"".to_owned()));
+        }
+        self.utf8_layer = new_utf8;
+        self.crlf_layer = new_crlf;
+        self.binmode = new_binmode;
+        Ok(())
     }
 
     pub fn fileno(&self) -> Option<i32> {
@@ -491,6 +544,7 @@ impl IoObj {
             IoInner::UnixListener(l) => Some(l.as_raw_fd()),
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             IoInner::UnixStream(s) => Some(s.as_raw_fd()),
+            IoInner::InMemoryRead(_) | IoInner::InMemoryWrite(_, _) | IoInner::InMemoryRw(_, _) => Some(-1),
             _ => None,
         }
     }
@@ -521,12 +575,13 @@ impl IoObj {
         let old = std::mem::replace(&mut self.inner, IoInner::Closed);
         if !matches!(
             old,
-            IoInner::Closed | IoInner::InMemoryRead(_) | IoInner::InMemoryWrite(_, _)
+            IoInner::Closed | IoInner::InMemoryRead(_) | IoInner::InMemoryWrite(_, _) | IoInner::InMemoryRw(_, _)
         ) {
             crate::platform::notify_fd_changed();
         }
         match old {
             IoInner::InMemoryWrite(buf, Some(cell_id)) => Some((cell_id, buf)),
+            IoInner::InMemoryRw(cursor, Some(cell_id)) => Some((cell_id, cursor.into_inner())),
             IoInner::File(file) => {
                 drop(file);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -606,6 +661,12 @@ impl IoObj {
         let _ = self.flush_write();
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         if let (Some(src_fd), Some(dst_fd)) = (src.fileno(), self.fileno()) {
+            if src_fd < 0 || dst_fd < 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "dup2 not supported on virtual handle",
+                ));
+            }
             if src_fd != dst_fd {
                 crate::platform::os_dup2(src_fd, dst_fd)
                     .map_err(std::io::Error::from_raw_os_error)?;
@@ -636,7 +697,7 @@ impl IoObj {
                 IoInner::File(f) => f.read(buf),
                 IoInner::ReadBuf(r) => r.read(buf),
                 IoInner::PipeRead(p, _) => p.read(buf),
-                IoInner::InMemoryRead(c) => c.read(buf),
+                IoInner::InMemoryRead(c) | IoInner::InMemoryRw(c, _) => c.read(buf),
                 #[cfg(all(unix, not(target_arch = "wasm32")))]
                 IoInner::RawFd {
                     fd,
@@ -669,7 +730,7 @@ impl IoObj {
             IoInner::File(f) => f.read(buf),
             IoInner::ReadBuf(r) => r.read(buf),
             IoInner::PipeRead(p, _) => p.read(buf),
-            IoInner::InMemoryRead(c) => c.read(buf),
+            IoInner::InMemoryRead(c) | IoInner::InMemoryRw(c, _) => c.read(buf),
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             IoInner::RawFd {
                 fd,
@@ -720,6 +781,10 @@ impl IoObj {
             }
             IoInner::InMemoryWrite(buf, _) => {
                 buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            IoInner::InMemoryRw(cursor, _) => {
+                cursor.write_all(data)?;
                 Ok(data.len())
             }
             #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -832,6 +897,10 @@ impl IoObj {
                 buf.extend_from_slice(data);
                 Ok(data.len())
             }
+            IoInner::InMemoryRw(cursor, _) => {
+                cursor.write_all(data)?;
+                Ok(data.len())
+            }
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             IoInner::RawFd {
                 fd,
@@ -868,7 +937,7 @@ impl IoObj {
         self.raw_is_ascii = false;
         match &mut self.inner {
             IoInner::File(f) => f.seek(sf),
-            IoInner::InMemoryRead(c) => c.seek(sf),
+            IoInner::InMemoryRead(c) | IoInner::InMemoryRw(c, _) => c.seek(sf),
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             IoInner::RawFd { fd, .. } => {
                 crate::platform::os_lseek_fd(*fd, pos, whence)
@@ -897,7 +966,7 @@ impl IoObj {
     pub fn tell_pos(&mut self) -> std::io::Result<u64> {
         let raw = match &mut self.inner {
             IoInner::File(f) => f.stream_position()?,
-            IoInner::InMemoryRead(c) => c.position(),
+            IoInner::InMemoryRead(c) | IoInner::InMemoryRw(c, _) => c.position(),
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             IoInner::RawFd { fd, .. } => crate::platform::os_lseek_fd(
                 *fd,
@@ -926,7 +995,7 @@ impl IoObj {
             return false;
         }
         match &self.inner {
-            IoInner::InMemoryRead(c) => {
+            IoInner::InMemoryRead(c) | IoInner::InMemoryRw(c, _) => {
                 if (c.position() as usize) >= c.get_ref().len() {
                     self.eof = true;
                     self.is_eof_reached = true;
@@ -955,9 +1024,81 @@ impl IoObj {
         }
     }
 
+    fn read_one_raw_byte(&mut self) -> std::io::Result<Option<u8>> {
+        if self.raw_pos < self.raw_buf.len() {
+            let b = self.raw_buf[self.raw_pos];
+            self.raw_pos += 1;
+            if self.raw_pos == self.raw_buf.len() {
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+            }
+            return Ok(Some(b));
+        }
+        if self.is_eof_reached {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; 4096];
+        let n = Self::read_inner_retry(&mut self.inner, &mut buf)?;
+        if n == 0 {
+            self.eof = true;
+            self.is_eof_reached = true;
+            return Ok(None);
+        }
+        let b = buf[0];
+        if n > 1 {
+            buf.truncate(n);
+            self.raw_is_ascii = buf[1..].is_ascii();
+            self.raw_buf = buf;
+            self.raw_pos = 1;
+        }
+        Ok(Some(b))
+    }
+
+    fn peek_one_raw_byte(&mut self) -> std::io::Result<Option<u8>> {
+        if self.raw_pos < self.raw_buf.len() {
+            return Ok(Some(self.raw_buf[self.raw_pos]));
+        }
+        if self.is_eof_reached {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; 4096];
+        let n = Self::read_inner_retry(&mut self.inner, &mut buf)?;
+        if n == 0 {
+            self.eof = true;
+            self.is_eof_reached = true;
+            return Ok(None);
+        }
+        buf.truncate(n);
+        let b = buf[0];
+        self.raw_is_ascii = buf.is_ascii();
+        self.raw_buf = buf;
+        self.raw_pos = 0;
+        Ok(Some(b))
+    }
+
     pub fn read_some(&mut self, max: usize) -> std::io::Result<Vec<u8>> {
         if max == 0 {
             return Ok(Vec::new());
+        }
+        if self.crlf_layer {
+            let mut out = Vec::with_capacity(max.min(4096));
+            while out.len() < max {
+                let Some(b) = self.read_one_raw_byte()? else {
+                    break;
+                };
+                if b == b'\r' {
+                    if self.peek_one_raw_byte()? == Some(b'\n') {
+                        let _ = self.read_one_raw_byte()?;
+                        out.push(b'\n');
+                    } else {
+                        out.push(b'\r');
+                    }
+                } else {
+                    out.push(b);
+                }
+            }
+            return Ok(out);
         }
         if self.raw_pos < self.raw_buf.len() {
             let avail = &self.raw_buf[self.raw_pos..];
@@ -1342,6 +1483,15 @@ impl IoObj {
             return Ok(None);
         }
         let mut out = Vec::with_capacity(max_bytes.min(65536));
+        if self.crlf_layer {
+            let out = self.read_some(max_bytes)?;
+            if out.is_empty() {
+                self.eof = true;
+                return Ok(None);
+            }
+            self.lineno += 1;
+            return Ok(Some(self.decode_bytes_vec(out)));
+        }
         while out.len() < max_bytes {
             if self.raw_pos < self.raw_buf.len() {
                 let avail = &self.raw_buf[self.raw_pos..];
@@ -3345,7 +3495,7 @@ impl HeapObj {
                 }
             }
             HeapObj::Io(io) => {
-                if let IoInner::InMemoryWrite(_, Some(id)) = io.inner {
+                if let IoInner::InMemoryWrite(_, Some(id)) | IoInner::InMemoryRw(_, Some(id)) = io.inner {
                     f(id);
                 }
             }
@@ -4076,6 +4226,9 @@ impl Heap {
                 if let Some(inner_id) = inner.as_heap() {
                     if matches!(self.get(inner_id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _))) {
                         return "REF";
+                    }
+                    if matches!(self.get(inner_id), Some(HeapObj::Glob(_))) {
+                        return "GLOB";
                     }
                 }
                 "SCALAR"

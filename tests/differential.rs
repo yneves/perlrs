@@ -2619,3 +2619,187 @@ fn diff_round6_verifier_gaps_and_parity_fixes() {
         "#,
     );
 }
+
+#[test]
+fn diff_round7_verifier_gaps_and_parity_fixes() {
+    // Eval-free test covering GAP-18, GAP-19, GAP-20, and GAP-21
+    assert_matches_perl(
+        "round7_verifier_gaps_eval_free",
+        r#"
+            use Encode ();
+            use Errno qw(ENOENT EACCES);
+            use Fcntl qw(O_RDWR O_CREAT O_TRUNC O_APPEND);
+            use IO::File;
+            use POSIX qw(locale_h);
+            use Tie::Hash::NamedCapture;
+
+            # GAP-18: POSIX locale_h bare tag import
+            my $loc_ok = (defined(&LC_ALL) && defined(&LC_CTYPE) && defined(&setlocale)) ? 1 : 0;
+
+            # GAP-19: (?{...}) leftmost-first alternation, unified captures, $var interp, empty-branch list ctx, /g list ctx
+            my ($r1, $r2, $r3, $r4, $r5) = (0, "", 0, 0, 0);
+            "ab" =~ /b(?{ $r1 = 1 })|a(?{ $r1 = 2 })/;
+            "b" =~ /(a)(?{ $r2 = "A:$1" })|(b)(?{ $r2 = "B:$2:" . (defined($1) ? $1 : "U") })/;
+            my $p = "b";
+            "b" =~ /a(?{ $r3 = 1 })|$p(?{ $r3 = 2 })/;
+            my @m4 = ("x" =~ /(?{ $r4 = 1 })|y(?{ $r4 = 2 })/);
+            my @m5 = ("aaa" =~ /(a)(?{ $r5++ })/g);
+
+            # GAP-20: live %! tracking $!
+            $! = ENOENT;
+            my $e_a = "$!{ENOENT},$!{EACCES}";
+            $! = EACCES;
+            my $e_b = "$!{ENOENT},$!{EACCES}";
+
+            # GAP-21: Tie::Hash::NamedCapture::TIEHASH, IO::File numeric O_TRUNC/O_APPEND, Encode::_utf8_on($$ref) small string
+            my %tied_nc;
+            tie %tied_nc, 'Tie::Hash::NamedCapture';
+            "hi" =~ /(?<greet>hi)/;
+            my $tnc_val = $tied_nc{greet} // "";
+            my $tmp = "/tmp/perlrs_r7_gap21_$$.txt";
+            my $fh1 = IO::File->new($tmp, O_RDWR | O_CREAT | O_TRUNC);
+            print $fh1 "hello\n";
+            close($fh1);
+            my $fh2 = IO::File->new($tmp, O_RDWR | O_APPEND);
+            print $fh2 "world\n";
+            close($fh2);
+            open(my $rfh, "<", $tmp);
+            local $/;
+            my $fcontent = <$rfh>;
+            close($rfh);
+            unlink $tmp;
+            $fcontent =~ s/\n/;/g;
+            my $s = "\xc3\xa9";
+            my $sr = \$s;
+            my $er = Encode::_utf8_on($$sr);
+            my $enc_ref_ok = (defined($er) ? "D:$er" : "U") . ":" . length($s);
+
+            print join("|",
+                $loc_ok,
+                "$r1;$r2;$r3;(@m4:$r4);(@m5:$r5)",
+                "$e_a/$e_b",
+                $tnc_val,
+                $fcontent,
+                $enc_ref_ok,
+            ), "\n";
+        "#,
+    );
+
+    // GAP-20 readonly hash keys (delete clears lock, ++/+= and alias write fail) + no warnings 'redefine'
+    assert_matches_perl(
+        "round7_gap20_readonly_and_redefine",
+        r#"
+            my %h = (a => 1, b => 2, c => 3);
+            Internals::SvREADONLY($h{a}, 1);
+            Internals::SvREADONLY($h{b}, 1);
+            Internals::SvREADONLY($h{c}, 1);
+            eval { $h{a}++ };
+            my $inc_err = $@ =~ /read-only/ ? "RO" : "OK";
+            eval { $h{b} += 5 };
+            my $add_err = $@ =~ /read-only/ ? "RO" : "OK";
+            eval { for my $v ($h{c}) { $v = 9; } };
+            my $for_err = $@ =~ /read-only/ ? "RO" : "OK";
+            delete $h{a};
+            $h{a} = 42;
+            my $del_ok = $h{a};
+
+            my $warns = "";
+            local $SIG{__WARN__} = sub { $warns .= $_[0] };
+            eval q{
+                use warnings;
+                sub r7_f () { 1 }
+                {
+                    no warnings 'redefine';
+                    sub r7_f () { 2 }
+                }
+            };
+            my $no_redef_ok = ($warns eq "" && r7_f() == 2) ? 1 : 0;
+            print "$inc_err|$add_err|$for_err|$del_ok|$no_redef_ok\n";
+        "#,
+    );
+}
+
+#[test]
+fn diff_round7_wave7b_parity_fixes() {
+    assert_matches_perl(
+        "round7_wave7b_core_parity",
+        r#"
+            use warnings 'deprecated';
+            use IPC::SysV qw(IPC_PRIVATE IPC_CREAT IPC_RMID);
+
+            # 1. Indirect-object POSIX locale_h import (loc_tools.pl pattern) + utf8::valid
+            eval { require POSIX; import POSIX 'locale_h'; };
+            my $loc_imp = (!$@ && defined(&setlocale) && defined(&LC_ALL) && utf8::valid("abc")) ? 1 : 0;
+
+            # 2. Keyword autoquoting before => (and/or/xor)
+            my %kw = (and => 1, or => 2, xor => 3);
+            my $kw_s = "$kw{and}:$kw{or}:$kw{xor}";
+
+            # 3. Foldcase \F in strings + pack/unpack l! native long size
+            my $fc = "\xC0\F0AB";
+            my $l_sz = length(pack("l!", 0x1F0));
+            my ($l_rt) = unpack("l!", pack("l!", 0x1F0));
+
+            # 4. In-memory read-write scalar handle (+<), fileno, seek, tell, ref(\$glob)
+            my $buf = "";
+            open(my $mfh, "+<", \$buf);
+            my $fn_def = defined(fileno($mfh)) ? 1 : 0;
+            print $mfh "ok\n";
+            seek($mfh, 0, 0);
+            my $ml = <$mfh>;
+            chomp($ml);
+            my $mt = tell($mfh);
+            close($mfh);
+            my $gcopy = *main::STDIN;
+            my $gref = ref(\$gcopy);
+
+            # 5. Match vars restored across bare block exit / redo / next / last + while return val
+            "abc" =~ /b/;
+            my $i = 0;
+            my $ok_match = 1;
+            WHILE7: while (1) {
+                $i++;
+                $ok_match = 0 unless ($` . $& . $') eq "abc";
+                {
+                    "end" =~ /end/;
+                    redo WHILE7 if $i == 1;
+                    next WHILE7 if $i == 2;
+                    last WHILE7 if $i == 4;
+                }
+            }
+            $ok_match = 0 unless ($` . $& . $') eq "abc";
+            my $wret = sub { my $x = 1; while ($x--) { 99; } }->();
+
+            # 6. foreach (@_) undef aliases \undef + warnings::enabled('deprecated') + exists/delete +(...)
+            my $u_alias = sub {
+                my $ok = 0;
+                foreach (@_) { $ok = (\$_) == (\undef) ? 1 : 0; }
+                $ok;
+            }->(undef);
+            my $w_dep = warnings::enabled('deprecated') ? 1 : 0;
+            my $hr = { a => { b => 77 } };
+            my $ex_p = exists(+($hr // 0)->{a}{b}) ? 1 : 0;
+            my $del_p = delete(+($hr // 0)->{a}{b});
+            my $ex_after = exists(+($hr // 0)->{a}{b}) ? 1 : 0;
+
+            # 7. PerlIO invalid layer sets $! and returns undef
+            my $w = "";
+            local $SIG{__WARN__} = sub { $w .= $_[0] };
+            open(my $bfh, "<", "/etc/hosts");
+            $! = 0;
+            my $bm_res = binmode($bfh, ":-)") ? 1 : 0;
+            my $bm_err = $! != 0 ? 1 : 0;
+            close($bfh);
+
+            print join("|",
+                $loc_imp,
+                $kw_s,
+                length($fc), unpack("H*", $fc), $l_sz, $l_rt,
+                "$fn_def:$ml:$mt:$gref",
+                "$ok_match:$wret",
+                "$u_alias:$w_dep:$ex_p:$del_p:$ex_after",
+                "$bm_res:$bm_err",
+            ), "\n";
+        "#,
+    );
+}

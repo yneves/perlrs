@@ -60,7 +60,9 @@ pub mod warn_flags {
     pub const UNICODE_STRINGS: u32 = 1 << 13;
     pub const MISC_OFF: u32 = 1 << 14;
     pub const LOCALE: u32 = 1 << 15;
-    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE;
+    pub const REDEFINE_OFF: u32 = 1 << 16;
+    pub const DEPRECATED: u32 = 1 << 17;
+    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF;
     pub const ALL: u32 = 0xFFFF_FFFF & !SPECIAL_BITS;
 
     #[inline]
@@ -79,6 +81,7 @@ pub mod warn_flags {
             "illegalproto" => ILLEGALPROTO,
             "taint" => TAINT,
             "misc" => MISC,
+            "deprecated" => DEPRECATED,
             _ => 0,
         }
     }

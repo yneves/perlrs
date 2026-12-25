@@ -1912,7 +1912,7 @@ impl Parser {
                         if matches!(
                             w.as_str(),
                             "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor"
-                        )
+                        ) && !matches!(self.peek_at(1).kind, TokenKind::FatArrow)
                 ) {
                     continue;
                 }
@@ -1957,7 +1957,7 @@ impl Parser {
                         if matches!(
                             w.as_str(),
                             "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor"
-                        )
+                        ) && !matches!(self.peek_at(1).kind, TokenKind::FatArrow)
                 ))
             {
                 continue;
@@ -2037,9 +2037,9 @@ impl Parser {
         let tok = &self.peek().kind;
         Some(match tok {
             // Loose logical words (lowest)
-            TokenKind::Ident(w) if w == "or" => (BinOp::Or, 3, 4),
-            TokenKind::Ident(w) if w == "xor" => (BinOp::LogXor, 5, 6),
-            TokenKind::Ident(w) if w == "and" => (BinOp::And, 7, 8),
+            TokenKind::Ident(w) if w == "or" && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) => (BinOp::Or, 3, 4),
+            TokenKind::Ident(w) if w == "xor" && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) => (BinOp::LogXor, 5, 6),
+            TokenKind::Ident(w) if w == "and" && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) => (BinOp::And, 7, 8),
             // Comma (list separator)
             TokenKind::Comma => (BinOp::Comma, 15, 16),
             // Assignment (right-assoc)
@@ -4590,7 +4590,7 @@ fn convert_raw_interp(raw_parts: Vec<RawInterpPart>) -> Result<Vec<InterpPart>, 
     Ok(out)
 }
 
-fn convert_raw_interp_regex(raw_parts: Vec<RawInterpPart>) -> Result<Vec<InterpPart>, String> {
+pub fn convert_raw_interp_regex(raw_parts: Vec<RawInterpPart>) -> Result<Vec<InterpPart>, String> {
     let mut out = Vec::with_capacity(raw_parts.len());
     for part in raw_parts {
         match part {
@@ -4754,10 +4754,20 @@ pub fn extract_alt_code_eval(pattern: &str) -> Option<Vec<(String, Option<String
 }
 
 fn make_regex_lit(pattern: String, interpolate: bool, flags: String) -> Result<RegexLit, String> {
-    let interp_parts = if extract_pure_code_eval(&pattern).is_some()
-        || extract_alt_code_eval(&pattern).is_some()
-    {
+    let interp_parts = if extract_pure_code_eval(&pattern).is_some() {
         None
+    } else if let Some(branches) = extract_alt_code_eval(&pattern) {
+        let combined = branches
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        if interpolate && has_var_interp(&combined) {
+            let raw = crate::lexer::tokenize_interp_regex(&combined);
+            Some(convert_raw_interp_regex(raw)?)
+        } else {
+            None
+        }
     } else if let Some((prefix, _)) = extract_prefix_code_eval(&pattern) {
         if interpolate && has_var_interp(prefix) {
             let raw = crate::lexer::tokenize_interp_regex(prefix);
@@ -4835,7 +4845,7 @@ fn make_subst_lit(
     })
 }
 
-fn has_var_interp(s: &str) -> bool {
+pub fn has_var_interp(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -4925,7 +4935,7 @@ fn is_unparen_list_op(w: &str) -> bool {
             | "shmget" | "shmctl" | "shmread" | "shmwrite"
             | "semget" | "semctl" | "semop"
             | "msgget" | "msgctl" | "msgsnd" | "msgrcv"
-            | "formline" | "dbmopen"
+            | "formline" | "dbmopen" | "opendir"
             | "chown" | "fcntl" | "link" | "symlink" | "truncate" | "utime"
     )
 }
@@ -4938,7 +4948,7 @@ fn is_unparen_unary_op(w: &str) -> bool {
             | "chr" | "ord" | "hex" | "oct" | "abs" | "int" | "sqrt" | "sin" | "cos"
             | "exp" | "log" | "rand" | "srand" | "quotemeta" | "close" | "tell" | "eof"
             | "exit" | "sleep" | "stat" | "lstat" | "chdir"
-            | "opendir" | "readdir" | "closedir" | "glob" | "localtime" | "gmtime"
+            | "readdir" | "closedir" | "glob" | "localtime" | "gmtime"
             | "caller" | "getc" | "alarm" | "fileno" | "prototype" | "pos"
             | "rewinddir" | "telldir" | "getpgrp" | "chroot" | "write" | "dbmclose"
             | "readpipe" | "reset" | "study" | "lock" | "dump"

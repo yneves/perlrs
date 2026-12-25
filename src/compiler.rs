@@ -1033,7 +1033,7 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         new_scope: bool,
     ) -> Result<(), String> {
-        self.compile_block_stmts_inner(stmts, ctx, dst, new_scope, None)
+        self.compile_block_stmts_inner(stmts, ctx, dst, new_scope, None, false)
     }
 
     fn compile_block_stmts_inner(
@@ -1043,6 +1043,7 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         new_scope: bool,
         deferred_last_my: Option<&str>,
+        localize_match: bool,
     ) -> Result<(), String> {
         let saved_bytes = self.cur().bytes_mode;
         let saved_integer = self.cur().integer_mode;
@@ -1050,7 +1051,9 @@ impl<'a> Compiler<'a> {
         let saved_current_sub = self.cur().current_sub_mode;
         if new_scope {
             self.push_scope();
-            if stmts_contain_local_in_scope(stmts) {
+            if stmts_contain_local_in_scope(stmts)
+                || (localize_match && self.cur().sub.uses_match_vars && stmts_contain_regex_in_scope(stmts))
+            {
                 let line = stmts.first().map(|s| s.line).unwrap_or(0);
                 self.cur().sub.emit(Op::PushLocalMark, line);
                 if let Some(top) = self.cur().scope_stack.last_mut() {
@@ -1288,7 +1291,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     None
                 };
-                self.compile_block_stmts_inner(stmts, ctx, dst, true, deferred_name)?;
+                self.compile_block_stmts_inner(stmts, ctx, dst, true, deferred_name, true)?;
                 let end = self.cur().sub.ops.len() as u32;
                 let lctx = self.cur().loops.pop().unwrap();
                 self.finish_loop(lctx, end, end);
@@ -1400,7 +1403,7 @@ impl<'a> Compiler<'a> {
                 continue_block,
                 negated,
                 label,
-            } => self.compile_while(cond, body, continue_block.as_deref(), *negated, label.clone(), line),
+            } => self.compile_while(cond, body, continue_block.as_deref(), *negated, label.clone(), ctx, dst, line),
             StmtKind::CFor {
                 init,
                 cond,
@@ -1516,6 +1519,42 @@ impl<'a> Compiler<'a> {
                             Stmt { kind: StmtKind::Expr(Expr { kind: ExprKind::DoBlock(_), .. }), .. }
                         );
                         if is_do {
+                            // Perl 5 constant-folding probe for `do { ... } until CONST` (e.g., overloaded bool constant `[perl #72406]`)
+                            let is_const_bareword = match &expr.kind {
+                                ExprKind::Bareword(w) => {
+                                    let pkg = self.cur().package;
+                                    let sym = self.interner.intern(w);
+                                    self.sub_protos.get(&(pkg, sym)).is_some_and(|p| p.is_empty())
+                                }
+                                ExprKind::Call { callee, args, filehandle: None } if args.is_empty() => {
+                                    if let ExprKind::Bareword(w) = &callee.kind {
+                                        let pkg = self.cur().package;
+                                        let sym = self.interner.intern(w);
+                                        self.sub_protos.get(&(pkg, sym)).is_some_and(|p| p.is_empty())
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if is_const_bareword {
+                                let probe_r = self.cur().alloc_reg();
+                                let try_op = self.cur().sub.emit(
+                                    Op::PushTry {
+                                        catch_target: 0,
+                                        dst: probe_r,
+                                    },
+                                    line,
+                                );
+                                self.compile_expr(expr, Context::Scalar, probe_r)?;
+                                let _j = self.cur().sub.emit(Op::JumpIfFalse { cond: probe_r, target: 0 }, line);
+                                let next_pc = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(_j, next_pc);
+                                self.cur().sub.emit(Op::PopTry, line);
+                                let after_probe = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(try_op, after_probe);
+                                self.cur().free_to(probe_r);
+                            }
                             let start = self.cur().sub.ops.len() as u32;
                             self.compile_stmt(inner, Context::Void, dst)?;
                             let c = self.cur().alloc_reg();
@@ -1732,6 +1771,9 @@ impl<'a> Compiler<'a> {
                                     if (mask & warn_flags::MISC) != 0 {
                                         self.cur().warnings_mask |= warn_flags::MISC_OFF;
                                     }
+                                    if (mask & warn_flags::REDEFINE) != 0 {
+                                        self.cur().warnings_mask |= warn_flags::REDEFINE_OFF;
+                                    }
                                 } else {
                                     self.cur().uses_warnings = true;
                                     self.cur().warnings_mask |= mask;
@@ -1741,13 +1783,16 @@ impl<'a> Compiler<'a> {
                                     if (mask & warn_flags::MISC) != 0 {
                                         self.cur().warnings_mask &= !warn_flags::MISC_OFF;
                                     }
+                                    if (mask & warn_flags::REDEFINE) != 0 {
+                                        self.cur().warnings_mask &= !warn_flags::REDEFINE_OFF;
+                                    }
                                 }
                             } else if *negated {
                                 self.cur().uses_warnings = false;
-                                self.cur().warnings_mask = (self.cur().warnings_mask & warn_flags::UNICODE_STRINGS) | warn_flags::TAINT_OFF | warn_flags::MISC_OFF;
+                                self.cur().warnings_mask = (self.cur().warnings_mask & (warn_flags::UNICODE_STRINGS | warn_flags::LOCALE)) | warn_flags::TAINT_OFF | warn_flags::MISC_OFF | warn_flags::REDEFINE_OFF;
                             } else {
                                 self.cur().uses_warnings = true;
-                                self.cur().warnings_mask = (self.cur().warnings_mask & warn_flags::UNICODE_STRINGS) | warn_flags::ALL;
+                                self.cur().warnings_mask = (self.cur().warnings_mask & (warn_flags::UNICODE_STRINGS | warn_flags::LOCALE)) | warn_flags::ALL;
                             }
                             let eff = if self.cur().uses_warnings {
                                 self.cur().warnings_mask
@@ -2079,6 +2124,8 @@ impl<'a> Compiler<'a> {
         continue_block: Option<&[Stmt]>,
         negated: bool,
         label: Option<String>,
+        ctx: Context,
+        dst: Reg,
         line: u32,
     ) -> Result<(), String> {
         let has_cond_decl = expr_has_my_decl(cond);
@@ -2148,7 +2195,7 @@ impl<'a> Compiler<'a> {
         }
 
         // Fast path: fused numeric compare-and-branch in `while ($a < $b)` / `for (;$i <= $n;)`
-        if !negated && !is_defins_assign {
+        if !negated && !is_defins_assign && ctx == Context::Void {
             if let Some(j) = self.try_emit_fused_num_branch(cond, line)? {
                 let exit_j = j;
                 let redo_target = self.cur().sub.ops.len() as u32;
@@ -2184,6 +2231,9 @@ impl<'a> Compiler<'a> {
         self.compile_expr(cond, Context::Scalar, c)?;
         if is_defins_assign {
             self.cur().sub.emit(Op::IsDefined { dst: c, src: c }, line);
+        }
+        if ctx != Context::Void {
+            self.cur().sub.emit(Op::Move { dst, src: c }, line);
         }
         let exit_j = if negated {
             self.cur().sub.emit(Op::JumpIfTrue { cond: c, target: 0 }, line)
@@ -3715,6 +3765,14 @@ impl<'a> Compiler<'a> {
         };
 
         let list_has_substr = expr_has_mutable_substr(list);
+        let list_is_bare_args = var.is_none()
+            && match &list.kind {
+                ExprKind::Var { sigil: VarSigil::Array, name } => name == "_",
+                ExprKind::List(items) if items.len() == 1 => {
+                    matches!(&items[0].kind, ExprKind::Var { sigil: VarSigil::Array, name } if name == "_")
+                }
+                _ => false,
+            };
         let list_arr = self.cur().alloc_reg();
         let alias_arr_reg = if let Some((sig, cname, ptr_id)) = direct_foreach {
             if sig == VarSigil::Array {
@@ -3722,6 +3780,9 @@ impl<'a> Compiler<'a> {
             } else {
                 self.emit_load_scalar_var(cname, list_arr, line);
             }
+            None
+        } else if list_is_bare_args {
+            self.emit_load_container(VarSigil::Array, "_", list_arr, line);
             None
         } else {
             self.cur().sub.emit(Op::ClearList, line);
@@ -3881,8 +3942,16 @@ impl<'a> Compiler<'a> {
                 Some((0, false, Some(res)))
             }
             (None, _) => {
-                let res = VarResolution::Global(SymId::MAIN, SymId::UNDERSCORE);
-                if list_has_substr {
+        let list_is_args_array = match &list.kind {
+            ExprKind::Var { sigil: VarSigil::Array, name } => name == "_",
+            ExprKind::List(items) if items.len() == 1 => {
+                matches!(&items[0].kind, ExprKind::Var { sigil: VarSigil::Array, name } if name == "_")
+            }
+            _ => false,
+        };
+        let alias_global_glob = list_has_substr || list_is_args_array;
+        let res = VarResolution::Global(SymId::MAIN, SymId::UNDERSCORE);
+                if alias_global_glob {
                     if let Some(top) = self.cur().scope_stack.last_mut() {
                         if !top.has_local_mark {
                             top.has_local_mark = true;
@@ -3991,10 +4060,22 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.emit(Op::Move { dst: *lr, src: item_reg }, line);
                 }
                 Some((_, _, Some(res))) => {
-                    if list_has_substr {
+                    let alias_global_glob = list_has_substr
+                        || match &list.kind {
+                            ExprKind::Var { sigil: VarSigil::Array, name } => name == "_",
+                            ExprKind::List(items) if items.len() == 1 => {
+                                matches!(&items[0].kind, ExprKind::Var { sigil: VarSigil::Array, name } if name == "_")
+                            }
+                            _ => false,
+                        };
+                    if alias_global_glob {
                         if let VarResolution::Global(pkg, sym) = res {
                             let ref_r = self.cur().alloc_reg();
-                            self.cur().sub.emit(Op::MakeRef { dst: ref_r, src: item_reg }, line);
+                            if list_has_substr {
+                                self.cur().sub.emit(Op::MakeRef { dst: ref_r, src: item_reg }, line);
+                            } else {
+                                self.cur().sub.emit(Op::MakeScalarRef { dst: ref_r, src: item_reg }, line);
+                            }
                             self.cur().sub.emit(
                                 Op::StoreGlobal {
                                     sigil: GlobalSigil::Glob,
@@ -10340,6 +10421,82 @@ impl<'a> Compiler<'a> {
                     } else {
                         self.emit_load_scalar_var("_", tr, line);
                     }
+                    if regex.flags.contains('g') && ctx == Context::List {
+                        // List-context `/g` with `(?{...})`: step one match at a time, collecting captures (or `$&`) and running `code` on each match.
+                        let num_caps = count_regex_capture_groups(&pat_str);
+                        if num_caps == 0 {
+                            self.cur().sub.uses_match_vars = true;
+                        }
+                        let acc = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::NewArray { dst: acc }, line);
+                        let mres = self.cur().alloc_reg();
+                        let loop_pc = self.cur().sub.ops.len() as u32;
+                        if let Some(parts) = &regex.interp_parts {
+                            let pr = self.cur().alloc_reg();
+                            self.compile_interp_str(parts, pr, line)?;
+                            let fidx = self.cur().sub.add_const_str(regex.flags.clone());
+                            self.cur().sub.emit(
+                                Op::MatchRegexDyn {
+                                    dst: mres,
+                                    target: tr,
+                                    pat_reg: pr,
+                                    flags_str: fidx,
+                                    negated: false,
+                                    ctx: Context::Scalar,
+                                },
+                                line,
+                            );
+                            self.cur().free_to(pr);
+                        } else {
+                            let rx_idx = self.cur().sub.add_regex_spec(pat_str, regex.flags.clone());
+                            self.cur().sub.emit(
+                                Op::MatchRegex {
+                                    dst: mres,
+                                    target: tr,
+                                    rx_idx,
+                                    negated: false,
+                                    ctx: Context::Scalar,
+                                },
+                                line,
+                            );
+                        }
+                        let done_j = self.cur().sub.emit(Op::JumpIfFalse { cond: mres, target: 0 }, line);
+                        let cap_r = self.cur().alloc_reg();
+                        if num_caps == 0 {
+                            self.cur().sub.emit(
+                                Op::LoadGlobal {
+                                    dst: cap_r,
+                                    sigil: GlobalSigil::Scalar,
+                                    pkg: SymId::MAIN,
+                                    name: SymId::AMP,
+                                },
+                                line,
+                            );
+                            self.cur().sub.emit(Op::ArrayPush { arr: acc, val: cap_r }, line);
+                        } else {
+                            for ci in 1..=num_caps {
+                                self.cur().sub.emit(Op::LoadCapture { dst: cap_r, idx: ci as u16 }, line);
+                                self.cur().sub.emit(Op::ArrayPush { arr: acc, val: cap_r }, line);
+                            }
+                        }
+                        self.cur().free_to(cap_r);
+                        let prog = crate::parser::Parser::parse_source(code)?;
+                        let tmp = self.cur().alloc_reg();
+                        self.compile_block_stmts(&prog.stmts, Context::Void, tmp, false)?;
+                        self.cur().free_to(tmp);
+                        self.cur().sub.emit(Op::Jump { target: loop_pc }, line);
+                        let end_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(done_j, end_pc);
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::ArrayToList { arr: acc }, line);
+                        self.cur().sub.emit(Op::ArrayLen { dst, arr: acc }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: acc }, line);
+                        if *negated {
+                            self.cur().sub.emit(Op::Not { dst, src: dst }, line);
+                        }
+                        self.cur().free_to(tr);
+                        return Ok(());
+                    }
                     if let Some(parts) = &regex.interp_parts {
                         let pr = self.cur().alloc_reg();
                         self.compile_interp_str(parts, pr, line)?;
@@ -10395,73 +10552,164 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(tr);
                     return Ok(());
                 }
-                if regex.interp_parts.is_none() {
-                    if let Some(branches) = crate::parser::extract_alt_code_eval(&regex.pattern) {
-                        let tr = self.cur().alloc_reg();
-                        if let Some(t) = target {
-                            self.compile_expr(t, Context::Scalar, tr)?;
+                if let Some(branches) = crate::parser::extract_alt_code_eval(&regex.pattern) {
+                    // Unified alternation with trailing `(?{...})`:
+                    // 1. Match the single combined stripped pattern (exact leftmost-first, unified capture numbering,
+                    //    `$var` interpolation, and list-context `(1)` on empty match).
+                    // 2. On match, identify the first winning branch against `$&` inside a `PushLocalMark`/`PopLocalMark`
+                    //    scope so `$1..$N`, `$&`, `$``, `$'` are preserved intact before executing the winning code block.
+                    self.cur().sub.uses_match_vars = true;
+                    let combined = branches
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    let tr = self.cur().alloc_reg();
+                    if let Some(t) = target {
+                        self.compile_expr(t, Context::Scalar, tr)?;
+                    } else {
+                        self.emit_load_scalar_var("_", tr, line);
+                    }
+                    if let Some(parts) = &regex.interp_parts {
+                        let pr = self.cur().alloc_reg();
+                        self.compile_interp_str(parts, pr, line)?;
+                        let fidx = self.cur().sub.add_const_str(regex.flags.clone());
+                        self.cur().sub.emit(
+                            Op::MatchRegexDyn {
+                                dst,
+                                target: tr,
+                                pat_reg: pr,
+                                flags_str: fidx,
+                                negated: false,
+                                ctx,
+                            },
+                            line,
+                        );
+                        self.cur().free_to(pr);
+                    } else {
+                        let rx_idx = self.cur().sub.add_regex_spec(combined, regex.flags.clone());
+                        self.cur().sub.emit(
+                            Op::MatchRegex {
+                                dst,
+                                target: tr,
+                                rx_idx,
+                                negated: false,
+                                ctx,
+                            },
+                            line,
+                        );
+                    }
+                    let skip_all_j = self.cur().sub.emit(Op::JumpIfFalse { cond: dst, target: 0 }, line);
+                    let saved_list = if ctx == Context::List {
+                        let sr = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::NewArrayFromList { dst: sr }, line);
+                        Some(sr)
+                    } else {
+                        None
+                    };
+                    let mreg = self.cur().alloc_reg();
+                    self.cur().sub.emit(
+                        Op::LoadGlobal {
+                            dst: mreg,
+                            sigil: GlobalSigil::Scalar,
+                            pkg: SymId::MAIN,
+                            name: SymId::AMP,
+                        },
+                        line,
+                    );
+                    let branch_flags: String = regex
+                        .flags
+                        .chars()
+                        .filter(|&c| c != 'g' && c != 'c')
+                        .collect();
+                    let chk_r = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::PushLocalMark, line);
+                    let mut done_jumps: Vec<usize> = Vec::new();
+                    for (bpat, bcode) in branches {
+                        if bpat.is_empty() {
+                            let empty_r = self.cur().alloc_reg();
+                            let eidx = self.cur().sub.add_const_str(String::new());
+                            self.cur().sub.emit(Op::LoadStr { dst: empty_r, idx: eidx }, line);
+                            self.cur().sub.emit(Op::StrEq { dst: chk_r, a: mreg, b: empty_r }, line);
+                            self.cur().free_to(empty_r);
                         } else {
-                            self.emit_load_scalar_var("_", tr, line);
-                        }
-                        let mut done_jumps: Vec<usize> = Vec::new();
-                        for (bpat, bcode) in branches {
-                            if bpat.is_empty() {
-                                let idx = self.cur().sub.add_const_val(Value::ONE);
-                                self.cur().sub.emit(Op::LoadConst { dst, idx }, line);
-                                if let Some(ref code) = bcode {
-                                    let prog = crate::parser::Parser::parse_source(code)?;
-                                    let tmp = self.cur().alloc_reg();
-                                    self.compile_block_stmts(&prog.stmts, Context::Void, tmp, false)?;
-                                    self.cur().free_to(tmp);
+                            let anchored_pat = format!(r"\A(?:{})\z", bpat);
+                            if regex.interp_parts.is_some() && crate::parser::has_var_interp(&bpat) {
+                                let raw = crate::lexer::tokenize_interp_regex(&anchored_pat);
+                                if let Ok(bparts) = crate::parser::convert_raw_interp_regex(raw) {
+                                    let pr = self.cur().alloc_reg();
+                                    self.compile_interp_str(&bparts, pr, line)?;
+                                    let fidx = self.cur().sub.add_const_str(branch_flags.clone());
+                                    self.cur().sub.emit(
+                                        Op::MatchRegexDyn {
+                                            dst: chk_r,
+                                            target: mreg,
+                                            pat_reg: pr,
+                                            flags_str: fidx,
+                                            negated: false,
+                                            ctx: Context::Scalar,
+                                        },
+                                        line,
+                                    );
+                                    self.cur().free_to(pr);
+                                } else {
+                                    let rx_idx = self.cur().sub.add_regex_spec(anchored_pat, branch_flags.clone());
+                                    self.cur().sub.emit(
+                                        Op::MatchRegex {
+                                            dst: chk_r,
+                                            target: mreg,
+                                            rx_idx,
+                                            negated: false,
+                                            ctx: Context::Scalar,
+                                        },
+                                        line,
+                                    );
                                 }
-                                done_jumps.push(self.cur().sub.emit(Op::Jump { target: 0 }, line));
                             } else {
-                                let rx_idx = self.cur().sub.add_regex_spec(bpat, regex.flags.clone());
+                                let rx_idx = self.cur().sub.add_regex_spec(anchored_pat, branch_flags.clone());
                                 self.cur().sub.emit(
                                     Op::MatchRegex {
-                                        dst,
-                                        target: tr,
+                                        dst: chk_r,
+                                        target: mreg,
                                         rx_idx,
                                         negated: false,
-                                        ctx,
+                                        ctx: Context::Scalar,
                                     },
                                     line,
                                 );
-                                let next_j = self.cur().sub.emit(Op::JumpIfFalse { cond: dst, target: 0 }, line);
-                                if let Some(ref code) = bcode {
-                                    let saved_list = if ctx == Context::List {
-                                        let sr = self.cur().alloc_reg();
-                                        self.cur().sub.emit(Op::NewArrayFromList { dst: sr }, line);
-                                        Some(sr)
-                                    } else {
-                                        None
-                                    };
-                                    let prog = crate::parser::Parser::parse_source(code)?;
-                                    let tmp = self.cur().alloc_reg();
-                                    self.compile_block_stmts(&prog.stmts, Context::Void, tmp, false)?;
-                                    self.cur().free_to(tmp);
-                                    if let Some(sr) = saved_list {
-                                        self.cur().sub.emit(Op::ClearList, line);
-                                        self.cur().sub.emit(Op::ArrayToList { arr: sr }, line);
-                                        self.cur().sub.emit(Op::ClearReg { reg: sr }, line);
-                                        self.cur().free_to(sr);
-                                    }
-                                }
-                                done_jumps.push(self.cur().sub.emit(Op::Jump { target: 0 }, line));
-                                let next_pc = self.cur().sub.ops.len() as u32;
-                                self.cur().sub.patch_jump(next_j, next_pc);
                             }
                         }
-                        let end_pc = self.cur().sub.ops.len() as u32;
-                        for j in done_jumps {
-                            self.cur().sub.patch_jump(j, end_pc);
+                        let next_j = self.cur().sub.emit(Op::JumpIfFalse { cond: chk_r, target: 0 }, line);
+                        self.cur().sub.emit(Op::PopLocalMark, line);
+                        if let Some(ref code) = bcode {
+                            let prog = crate::parser::Parser::parse_source(code)?;
+                            let tmp = self.cur().alloc_reg();
+                            self.compile_block_stmts(&prog.stmts, Context::Void, tmp, false)?;
+                            self.cur().free_to(tmp);
                         }
-                        if *negated {
-                            self.cur().sub.emit(Op::Not { dst, src: dst }, line);
-                        }
-                        self.cur().free_to(tr);
-                        return Ok(());
+                        done_jumps.push(self.cur().sub.emit(Op::Jump { target: 0 }, line));
+                        let next_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(next_j, next_pc);
                     }
+                    self.cur().sub.emit(Op::PopLocalMark, line);
+                    let done_branch_pc = self.cur().sub.ops.len() as u32;
+                    for j in done_jumps {
+                        self.cur().sub.patch_jump(j, done_branch_pc);
+                    }
+                    self.cur().free_to(mreg);
+                    if let Some(sr) = saved_list {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::ArrayToList { arr: sr }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: sr }, line);
+                        self.cur().free_to(sr);
+                    }
+                    let after_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(skip_all_j, after_pc);
+                    if *negated {
+                        self.cur().sub.emit(Op::Not { dst, src: dst }, line);
+                    }
+                    self.cur().free_to(tr);
+                    return Ok(());
                 }
                 if let Some(parts) = &regex.interp_parts {
                     let pr = self.cur().alloc_reg();
@@ -10888,8 +11136,12 @@ impl<'a> Compiler<'a> {
             }
             // Special handling for `exists $h{k}` / `exists &sub` / `delete $h{k}` / `delete @h{...}` / `delete %h{...}`!
             if (name == "exists" || name == "delete") && args.len() == 1 {
+                let mut target_arg = &args[0];
+                while let ExprKind::Unary { op: UnOp::Pos, operand } = &target_arg.kind {
+                    target_arg = operand;
+                }
                 if name == "exists" {
-                    match &args[0].kind {
+                    match &target_arg.kind {
                         ExprKind::Var { sigil: VarSigil::Code, name: sub_name } => {
                             let (pkg, sym) = if sub_name.contains("::") {
                                 self.split_qualified(sub_name)
@@ -10941,7 +11193,7 @@ impl<'a> Compiler<'a> {
                     index,
                     is_hash,
                     is_arrow,
-                } = &args[0].kind
+                } = &target_arg.kind
                 {
                     let tr = self.cur().alloc_reg();
                     if *is_arrow {
@@ -11281,6 +11533,7 @@ impl<'a> Compiler<'a> {
                     bid,
                     BuiltinId::Ioctl | BuiltinId::Fcntl | BuiltinId::Shmctl | BuiltinId::Msgctl
                 );
+                let fourth_is_cell = matches!(bid, BuiltinId::Semctl);
 
                 if is_scalar_op && args.len() > 1 {
                     for a in &args[..args.len() - 1] {
@@ -11805,6 +12058,19 @@ impl<'a> Compiler<'a> {
                     for a in &args[3..] {
                         self.compile_list_expr(a)?;
                     }
+                } else if fourth_is_cell && args.len() >= 4 {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.compile_list_expr(&args[0])?;
+                    self.compile_list_expr(&args[1])?;
+                    self.compile_list_expr(&args[2])?;
+                    if matches!(args[3].kind, ExprKind::Int(_) | ExprKind::Float(_)) {
+                        self.compile_list_expr(&args[3])?;
+                    } else {
+                        self.emit_lvalue_cell_arg(&args[3], line)?;
+                    }
+                    for a in &args[4..] {
+                        self.compile_list_expr(a)?;
+                    }
                 } else if bid == BuiltinId::Formline && !args.is_empty() {
                     self.cur().sub.emit(Op::ClearList, line);
                     self.compile_list_expr(&args[0])?;
@@ -11878,7 +12144,14 @@ impl<'a> Compiler<'a> {
             };
             if matches!(
                 name.as_str(),
-                "utf8::upgrade" | "utf8::downgrade" | "utf8::encode" | "utf8::decode"
+                "utf8::upgrade"
+                    | "utf8::downgrade"
+                    | "utf8::encode"
+                    | "utf8::decode"
+                    | "Encode::_utf8_on"
+                    | "Encode::_utf8_off"
+                    | "_utf8_on"
+                    | "_utf8_off"
             ) && !args.is_empty()
             {
                 self.cur().sub.emit(Op::ClearList, line);
@@ -12168,6 +12441,7 @@ impl<'a> Compiler<'a> {
                 self.resolve_var_target(VarSigil::Scalar, name),
                 VarResolution::Global(..) | VarResolution::Upvalue(_) | VarResolution::Local(_, true)
             ),
+            ExprKind::Undef => true,
             _ => false,
         });
         if !has_lvalue_elem {
@@ -12257,6 +12531,21 @@ impl<'a> Compiler<'a> {
                     }
                     continue;
                 }
+            }
+            if matches!(a.kind, ExprKind::Undef) {
+                let cr = self.cur().alloc_reg();
+                self.cur().sub.emit(Op::MakeConstRef { dst: cr, kind: 0 }, line);
+                self.cur().sub.emit(
+                    Op::PushLvalueElem {
+                        target: cr,
+                        key: Reg::MAX,
+                        is_hash: false,
+                        for_sub_call: true,
+                    },
+                    line,
+                );
+                self.cur().free_to(cr);
+                continue;
             }
             self.compile_list_expr(a)?;
         }
@@ -12452,6 +12741,21 @@ impl<'a> Compiler<'a> {
                         self.compile_list_expr(expr)?;
                     }
                 }
+                Ok(())
+            }
+            ExprKind::Deref { sigil: VarSigil::Scalar, operand } => {
+                let tr = self.cur().alloc_reg();
+                self.compile_expr(operand, Context::Scalar, tr)?;
+                self.cur().sub.emit(
+                    Op::PushLvalueElem {
+                        target: tr,
+                        key: Reg::MAX,
+                        is_hash: false,
+                        for_sub_call: false,
+                    },
+                    line,
+                );
+                self.cur().free_to(tr);
                 Ok(())
             }
             ExprKind::Index { target, index, is_hash, is_arrow } => {
@@ -13652,6 +13956,10 @@ fn scan_expr_for_closures(
                     } else if matches!(bname.as_str(), "ioctl" | "fcntl" | "shmctl" | "msgctl") {
                         if let Some(a2) = args.get(2) {
                             mark_scalar_cell_lvalue(a2, captured);
+                        }
+                    } else if bname == "semctl" {
+                        if let Some(a3) = args.get(3) {
+                            mark_scalar_cell_lvalue(a3, captured);
                         }
                     } else if bname == "formline" {
                         for a in args.iter().skip(1) {
@@ -15605,4 +15913,82 @@ fn stmt_has_top_my_decl(stmt: &Stmt) -> bool {
         StmtKind::Expr(e) => expr_has_top_my_decl(e),
         _ => false,
     }
+}
+
+fn expr_contains_regex(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Match { .. } | ExprKind::Subst { .. } => true,
+        ExprKind::Binary { lhs, rhs, .. } => expr_contains_regex(lhs) || expr_contains_regex(rhs),
+        ExprKind::Unary { operand, .. } => expr_contains_regex(operand),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_contains_regex(cond) || expr_contains_regex(then_expr) || expr_contains_regex(else_expr)
+        }
+        ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+            items.iter().any(expr_contains_regex)
+        }
+        ExprKind::Call { callee, args, .. } => {
+            expr_contains_regex(callee) || args.iter().any(expr_contains_regex)
+        }
+        ExprKind::MethodCall { invocant, args, .. } => {
+            expr_contains_regex(invocant) || args.iter().any(expr_contains_regex)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_contain_regex_in_scope(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Expr(e) => expr_contains_regex(e),
+        StmtKind::If { cond, .. } => expr_contains_regex(cond),
+        StmtKind::While { cond, .. } => expr_contains_regex(cond),
+        _ => false,
+    })
+}
+
+fn count_regex_capture_groups(pat: &str) -> usize {
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut count = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'^' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'?' {
+                if i + 2 < bytes.len()
+                    && ((bytes[i + 2] == b'<'
+                        && !(i + 3 < bytes.len() && (bytes[i + 3] == b'=' || bytes[i + 3] == b'!')))
+                        || bytes[i + 2] == b'\''
+                        || (bytes[i + 2] == b'P' && i + 3 < bytes.len() && bytes[i + 3] == b'<'))
+                {
+                    count += 1;
+                }
+            } else {
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    count
 }

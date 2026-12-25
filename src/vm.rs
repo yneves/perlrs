@@ -72,6 +72,13 @@ enum LocalUndo {
     GlobalHash { pkg: SymId, name: SymId, old_hid: Option<GcId> },
     HashElem { id: GcId, key: String, old: Option<Value> },
     ArrayElem { id: GcId, idx: usize, old: Option<Value>, orig_len: usize },
+    MatchState {
+        captures: CaptureBuf,
+        prematch: String,
+        match_str: String,
+        postmatch: String,
+        saved_mark_depth: usize,
+    },
 }
 
 struct CallFrame {
@@ -197,7 +204,7 @@ impl Default for CaptureSlot {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CaptureBuf {
     slots: Vec<CaptureSlot>,
     len: usize,
@@ -977,6 +984,8 @@ pub struct Vm {
     deleted_array_slots: FxHashMap<GcId, FxHashSet<usize>>,
     pub readonly_ids: FxHashMap<GcId, u32>,
     readonly_hash_keys: FxHashSet<(GcId, u32, String)>,
+    os_err_hash_id: GcId,
+    match_saved_depth: usize,
     sv_yes_cell: Option<GcId>,
     sv_no_cell: Option<GcId>,
     sv_undef_cell: Option<GcId>,
@@ -987,6 +996,7 @@ pub struct Vm {
     pub initial_bitwise: bool,
     pub initial_mro_c3: bool,
     has_lvalue_substr: bool,
+    pub(crate) in_inc_hook: bool,
 }
 
 impl Default for Vm {
@@ -1107,6 +1117,8 @@ impl Vm {
             deleted_array_slots: FxHashMap::default(),
             readonly_ids: FxHashMap::default(),
             readonly_hash_keys: FxHashSet::default(),
+            os_err_hash_id: GcId(u32::MAX),
+            match_saved_depth: 0,
             sv_yes_cell: None,
             sv_no_cell: None,
             sv_undef_cell: None,
@@ -1117,6 +1129,7 @@ impl Vm {
             initial_bitwise: false,
             initial_mro_c3: false,
             has_lvalue_substr: false,
+            in_inc_hook: false,
         };
         vm.init_globals();
         vm
@@ -1625,7 +1638,46 @@ impl Vm {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn populate_debug_source_lines(&mut self, name: &str, source: &str, is_eval: bool) {
+        let sym_name = format!("_<{}", name);
+        let sym = self.interner.intern(&sym_name);
+        let aid = self.get_global_array(SymId::MAIN, sym);
+        let mut lines: Vec<Value> = Vec::new();
+        lines.push(Value::UNDEF);
+        if is_eval {
+            for line in source.split('\n') {
+                let mut s = line.to_owned();
+                s.push('\n');
+                lines.push(self.heap.alloc_str(s));
+            }
+            if source.ends_with('\n') {
+                // `split('\n')` already added a trailing `""` -> `"\n"`, which is the `\n` line; append `";"`
+                lines.push(self.heap.alloc_str(";".to_owned()));
+            } else {
+                lines.push(self.heap.alloc_str("\n".to_owned()));
+                lines.push(self.heap.alloc_str(";".to_owned()));
+            }
+        } else {
+            for line in source.split_inclusive('\n') {
+                lines.push(self.heap.alloc_str(line.to_owned()));
+            }
+        }
+        if let Some(HeapObj::Array(arr)) = self.heap.get_mut(aid) {
+            let old = std::mem::replace(arr, lines);
+            for v in old {
+                self.heap.release(v);
+            }
+        }
+    }
+
     pub fn run_source_in_file(&mut self, source: &str, file_name: &str, pkg: SymId) -> VmResult<Value> {
+        let p_sym = self.interner.intern("^P");
+        let debug_flags = self.get_global_scalar(SymId::MAIN, p_sym).to_i64(&self.heap);
+        if (debug_flags & 0x02) != 0 && !file_name.starts_with('<') {
+            self.populate_debug_source_lines(file_name, source, false);
+        }
         let warn_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let compiled = {
             let prog = Parser::parse_source(source)?;
@@ -2283,6 +2335,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn ensure_errno_hash_populated(&mut self, hid: GcId) {
+        self.os_err_hash_id = hid;
         let is_empty = match self.heap.get(hid) {
             Some(HeapObj::Hash(m)) => m.is_empty(),
             _ => false,
@@ -2292,21 +2345,61 @@ impl Vm {
         }
         let _ = crate::stdlib::require_module(self, "Errno");
         let cur_err = self.get_global_scalar(SymId::MAIN, SymId::OS_ERR).to_i64(&self.heap);
-        let eagain = if cfg!(target_os = "macos") { 35 } else { 11 };
-        let enosys = if cfg!(target_os = "macos") { 78 } else { 38 };
-        let pairs: [(&str, i64); 21] = [
-            ("EPERM", 1), ("ENOENT", 2), ("EINTR", 4), ("EIO", 5), ("EBADF", 9),
-            ("ECHILD", 10), ("EAGAIN", eagain), ("ENOMEM", 12), ("EACCES", 13),
-            ("EBUSY", 16), ("EEXIST", 17), ("ENOTDIR", 20), ("EISDIR", 21),
-            ("EINVAL", 22), ("EMFILE", 24), ("ENOSPC", 28), ("EROFS", 30),
-            ("EPIPE", 32), ("ERANGE", 34), ("ENOSYS", enosys), ("EWOULDBLOCK", eagain),
-        ];
+        let pairs = Self::errno_table();
         if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
-            for (k, code) in pairs {
-                let v = if cur_err == code { Value::ONE } else { Value::ZERO };
+            for &(k, code) in pairs {
+                let v = if cur_err == code { Value::from_i48_unchecked(code) } else { Value::ZERO };
                 m.insert(k.to_owned(), v);
             }
         }
+    }
+
+    fn errno_table() -> &'static [(&'static str, i64)] {
+        #[cfg(target_os = "macos")]
+        {
+            &[
+                ("EPERM", 1), ("ENOENT", 2), ("ESRCH", 3), ("EINTR", 4), ("EIO", 5),
+                ("ENXIO", 6), ("E2BIG", 7), ("ENOEXEC", 8), ("EBADF", 9), ("ECHILD", 10),
+                ("ENOMEM", 12), ("EACCES", 13), ("EFAULT", 14), ("EBUSY", 16), ("EEXIST", 17),
+                ("EXDEV", 18), ("ENODEV", 19), ("ENOTDIR", 20), ("EISDIR", 21), ("EINVAL", 22),
+                ("ENFILE", 23), ("EMFILE", 24), ("ENOTTY", 25), ("EFBIG", 27), ("ENOSPC", 28),
+                ("ESPIPE", 29), ("EROFS", 30), ("EMLINK", 31), ("EPIPE", 32), ("EDOM", 33),
+                ("ERANGE", 34), ("EAGAIN", 35), ("EWOULDBLOCK", 35), ("EOPNOTSUPP", 102),
+                ("EADDRINUSE", 48), ("EADDRNOTAVAIL", 49), ("ECONNRESET", 54), ("ETIMEDOUT", 60),
+                ("ECONNREFUSED", 61), ("ELOOP", 62), ("ENAMETOOLONG", 63), ("ENOTEMPTY", 66),
+                ("ENOSYS", 78),
+            ]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &[
+                ("EPERM", 1), ("ENOENT", 2), ("ESRCH", 3), ("EINTR", 4), ("EIO", 5),
+                ("ENXIO", 6), ("E2BIG", 7), ("ENOEXEC", 8), ("EBADF", 9), ("ECHILD", 10),
+                ("EAGAIN", 11), ("EWOULDBLOCK", 11), ("ENOMEM", 12), ("EACCES", 13), ("EFAULT", 14),
+                ("EBUSY", 16), ("EEXIST", 17), ("EXDEV", 18), ("ENODEV", 19), ("ENOTDIR", 20),
+                ("EISDIR", 21), ("EINVAL", 22), ("ENFILE", 23), ("EMFILE", 24), ("ENOTTY", 25),
+                ("EFBIG", 27), ("ENOSPC", 28), ("ESPIPE", 29), ("EROFS", 30), ("EMLINK", 31),
+                ("EPIPE", 32), ("EDOM", 33), ("ERANGE", 34), ("ENAMETOOLONG", 36), ("ENOSYS", 38),
+                ("ENOTEMPTY", 39), ("ELOOP", 40), ("EOPNOTSUPP", 95), ("EADDRINUSE", 98),
+                ("EADDRNOTAVAIL", 99), ("ECONNRESET", 104), ("ETIMEDOUT", 110), ("ECONNREFUSED", 111),
+            ]
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_errno_hash_entry(&self, key: &str) -> Value {
+        let cur_err = self.get_global_scalar(SymId::MAIN, SymId::OS_ERR).to_i64(&self.heap);
+        for &(k, code) in Self::errno_table() {
+            if k == key {
+                return if cur_err == code {
+                    Value::from_i48_unchecked(code)
+                } else {
+                    Value::ZERO
+                };
+            }
+        }
+        Value::from_small_str("").unwrap()
     }
 
     #[cold]
@@ -2323,7 +2416,7 @@ impl Vm {
         255
     }
 
-    fn sync_stash_hash(&mut self, pkg: SymId, hid: GcId) {
+    pub(crate) fn sync_stash_hash(&mut self, pkg: SymId, hid: GcId) {
         let mut entries: Vec<(String, Value)> = Vec::new();
         let pkg_str = self.interner.resolve(pkg).to_owned();
         let pkg_prefix = format!("{}::", pkg_str);
@@ -2905,13 +2998,22 @@ impl Vm {
             .frames
             .last()
             .is_some_and(|f| (f.warnings_mask & warn_flags::REDEFINE) != 0);
+        let frame_redef_off = self
+            .frames
+            .last()
+            .is_some_and(|f| (f.warnings_mask & warn_flags::REDEFINE_OFF) != 0);
         let sub_redef = self
             .subs
             .get(func_id as usize)
             .is_some_and(|s| s.uses_warnings && (s.warnings_mask & warn_flags::REDEFINE) != 0);
+        let sub_redef_off = self
+            .subs
+            .get(func_id as usize)
+            .is_some_and(|s| (s.warnings_mask & warn_flags::REDEFINE_OFF) != 0);
+        let redef_off = frame_redef_off || sub_redef_off;
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let proto_on = was_const || warn_flag || frame_redef || sub_redef;
-        if old_proto != new_proto && proto_on {
+        if old_proto != new_proto && proto_on && !redef_off {
             let old_fmt = match old_proto {
                 Some(ref p) => format!(" ({})", p),
                 None => ": none".to_owned(),
@@ -2926,12 +3028,14 @@ impl Vm {
             );
             let _ = self.emit_runtime_warning(msg);
         }
-        if was_const {
-            let msg = format!("Constant subroutine {} redefined at {} line {}.\n", name_s, sub_file, eff_line);
-            let _ = self.emit_runtime_warning(msg);
-        } else if old_fid_opt.is_some() && (warn_flag || frame_redef || sub_redef) {
-            let msg = format!("Subroutine {} redefined at {} line {}.\n", name_s, sub_file, eff_line);
-            let _ = self.emit_runtime_warning(msg);
+        if !redef_off {
+            if was_const {
+                let msg = format!("Constant subroutine {} redefined at {} line {}.\n", name_s, sub_file, eff_line);
+                let _ = self.emit_runtime_warning(msg);
+            } else if old_fid_opt.is_some() && (warn_flag || frame_redef || sub_redef) {
+                let msg = format!("Subroutine {} redefined at {} line {}.\n", name_s, sub_file, eff_line);
+                let _ = self.emit_runtime_warning(msg);
+            }
         }
     }
 
@@ -3692,6 +3796,15 @@ impl Vm {
                     self.write_cell_maybe_tied(container, new_val)?;
                 } else if is_hash {
                     let ks = key.to_perl_string(&self.heap, &self.interner).into_owned();
+                    if !self.readonly_hash_keys.is_empty()
+                        && self.readonly_hash_keys.contains(&(container, self.heap.gen_of(container), ks.clone()))
+                    {
+                        return Err(format!(
+                            "Modification of a read-only value attempted at {} line {}.\n",
+                            self.current_file(),
+                            self.current_line()
+                        ));
+                    }
                     self.heap.retain(new_val);
                     if let Some(HeapObj::Hash(m)) = self.heap.get_mut(container) {
                         if let Some(old) = m.insert(ks, new_val) {
@@ -4234,6 +4347,18 @@ impl Vm {
         Some((self.interner.resolve(f.package).to_owned(), file, line))
     }
 
+    pub fn caller_warnings_mask(&self, depth: usize) -> u32 {
+        let Some(idx) = self.frames.len().checked_sub(1 + depth) else {
+            return 0;
+        };
+        let f = &self.frames[idx];
+        let mut mask = f.warnings_mask;
+        if self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap) {
+            mask |= warn_flags::ALL;
+        }
+        mask
+    }
+
     #[cold]
     #[inline(never)]
     fn populate_db_args(&mut self, depth: usize) {
@@ -4345,6 +4470,8 @@ impl Vm {
                         let _ = io.write_bytes(data);
                         if let IoInner::InMemoryWrite(ref buf, Some(cell_id)) = io.inner {
                             Some((cell_id, String::from_utf8_lossy(buf).into_owned()))
+                        } else if let IoInner::InMemoryRw(ref cursor, Some(cell_id)) = io.inner {
+                            Some((cell_id, String::from_utf8_lossy(cursor.get_ref()).into_owned()))
                         } else {
                             None
                         }
@@ -4899,12 +5026,31 @@ impl Vm {
     }
 
     pub fn call_value(&mut self, callee: Value, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-        let Some(cid) = callee.as_heap() else {
-            return Err("Not a CODE reference".to_owned());
-        };
-        let (func_id, upvalues) = match self.heap.get(cid) {
+        let (func_id, upvalues) = match callee.as_heap().and_then(|cid| self.heap.get(cid)) {
             Some(HeapObj::Closure { func_id, upvalues, .. }) => (*func_id, upvalues.clone()),
-            _ => return Err("Not a CODE reference".to_owned()),
+            _ => {
+                if !callee.is_undef() && callee.as_ref_target(&self.heap).is_none() {
+                    let raw_name = callee.to_perl_string(&self.heap, &self.interner).into_owned();
+                    if !raw_name.is_empty() {
+                        let normalized = raw_name.replace('\'', "::");
+                        let cur_pkg = self.current_package();
+                        let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
+                            let p = &normalized[..pos];
+                            let s = &normalized[pos + 2..];
+                            (
+                                if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) },
+                                self.interner.intern(s),
+                            )
+                        } else {
+                            (cur_pkg, self.interner.intern(&normalized))
+                        };
+                        if let Some(code_val) = self.find_sub_in_pkg(gpkg, gsym) {
+                            return self.call_value(code_val, args, ctx);
+                        }
+                    }
+                }
+                return Err("Not a CODE reference".to_owned());
+            }
         };
         if func_id == u32::MAX {
             return Err(format!(
@@ -5357,6 +5503,35 @@ impl Vm {
                 LocalUndo::GlobalScalar { pkg, name, old } => {
                     self.set_global_scalar(pkg, name, old);
                     self.heap.release(old);
+                }
+                LocalUndo::MatchState {
+                    captures,
+                    prematch,
+                    match_str,
+                    postmatch,
+                    saved_mark_depth,
+                } => {
+                    self.clear_pending_match_vars();
+                    self.last_captures = captures;
+                    self.last_prematch = prematch;
+                    self.last_match = match_str;
+                    self.last_postmatch = postmatch;
+                    self.match_saved_depth = saved_mark_depth;
+                    if self.uses_match_vars {
+                        let amp = self.heap.alloc_str(self.last_match.clone());
+                        self.set_global_scalar(SymId::MAIN, SymId::AMP, amp);
+                        self.heap.release(amp);
+                        let pre = self.heap.alloc_str(self.last_prematch.clone());
+                        self.set_global_scalar(SymId::MAIN, SymId::PREMATCH, pre);
+                        self.heap.release(pre);
+                        let post = self.heap.alloc_str(self.last_postmatch.clone());
+                        self.set_global_scalar(SymId::MAIN, SymId::POSTMATCH, post);
+                        self.heap.release(post);
+                        if let Some(lp) = self.last_captures.last_valid_val(&mut self.heap) {
+                            self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
+                            self.heap.release(lp);
+                        }
+                    }
                 }
                 LocalUndo::InputLineNo { old_val, old_io } => {
                     self.set_global_scalar(SymId::MAIN, SymId::INPUT_LINE_NO, old_val);
@@ -6793,7 +6968,10 @@ impl Vm {
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
                 let has_named_captures = self.plus_hash_id != GcId(u32::MAX) || self.minus_hash_id != GcId(u32::MAX);
-                let has_stash_hashes = !self.stash_hashes.is_empty() || has_named_captures || !self.readonly_hash_keys.is_empty();
+                let has_stash_hashes = !self.stash_hashes.is_empty()
+                    || has_named_captures
+                    || !self.readonly_hash_keys.is_empty()
+                    || self.os_err_hash_id != GcId(u32::MAX);
                 let has_sig_handlers = self.has_sig_handlers;
                 let has_arg_lvalue_writer = self.has_arg_lvalue_writer;
                 let try_stack = &self.try_stack;
@@ -7405,7 +7583,16 @@ impl Vm {
                         }
                         Op::MakeRef { dst, src } => {
                             let v = regs[src as usize];
-                            if let Some(tid) = v.as_heap() {
+                            if let Some(raw_tid) = v.as_heap() {
+                                let tid = match heap.get(raw_tid) {
+                                    Some(HeapObj::LvalueElem { container, key, is_hash: false })
+                                        if key.is_undef()
+                                            && matches!(heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+                                    {
+                                        *container
+                                    }
+                                    _ => raw_tid,
+                                };
                                 let rv = heap.alloc_ref(tid);
                                 let slot = &mut regs[dst as usize];
                                 let old_dst = *slot;
@@ -9077,7 +9264,7 @@ impl Vm {
                             break Some(cur_op);
                         }
                         Op::MatchRegex { dst, target, rx_idx, negated, ctx }
-                            if ctx != Context::List && !vm_uses_match_vars && !has_overloads =>
+                            if ctx != Context::List && !vm_uses_match_vars && !has_overloads && local_marks.is_empty() =>
                         {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
                                 if !rx.flags.global && !rx.flags.keep_pos {
@@ -11894,8 +12081,16 @@ impl Vm {
                     }
                     Op::MakeRef { dst, src } => {
                         let v = self.regs[base + src as usize];
-                        let tid = if let Some(id) = v.as_heap() {
-                            id
+                        let tid = if let Some(raw_id) = v.as_heap() {
+                            match self.heap.get(raw_id) {
+                                Some(HeapObj::LvalueElem { container, key, is_hash: false })
+                                    if key.is_undef()
+                                        && matches!(self.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+                                {
+                                    *container
+                                }
+                                _ => raw_id,
+                            }
                         } else {
                             self.heap.alloc_cell(v)
                         };
@@ -11910,10 +12105,27 @@ impl Vm {
                     }
                     Op::MakeScalarRef { dst, src } => {
                         let v = self.regs[base + src as usize];
-                        let cid = self.heap.alloc_cell(v);
-                        let rv = self.heap.alloc_ref(cid);
-                        self.heap.release_id(cid);
-                        self.set_reg_owned(base, dst, rv);
+                        let existing_target = v.as_heap().and_then(|id| match self.heap.get(id) {
+                            Some(HeapObj::LvalueElem { container, key, is_hash: false })
+                                if key.is_undef()
+                                    && matches!(self.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+                            {
+                                Some(*container)
+                            }
+                            Some(HeapObj::LvalueSubstr { .. } | HeapObj::ScalarCell(_)) => Some(id),
+                            _ => None,
+                        });
+                        if let Some(tid) = existing_target {
+                            let rv = self.heap.alloc_ref(tid);
+                            self.set_reg_owned(base, dst, rv);
+                        } else {
+                            let eff = self.deref_lvalue_owned(v)?;
+                            let cid = self.heap.alloc_cell(eff);
+                            self.heap.release(eff);
+                            let rv = self.heap.alloc_ref(cid);
+                            self.heap.release_id(cid);
+                            self.set_reg_owned(base, dst, rv);
+                        }
                     }
                     Op::Deref { dst, src, sigil } => {
                         self.exec_deref_op(fidx, base, dst, src, sigil)?;
@@ -12278,7 +12490,8 @@ impl Vm {
                         }
                         let ov_opt = self.resolve_overload_container(tv, false)?;
                         let tgt = ov_opt.unwrap_or(tv);
-                        let tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
+                        let raw_tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
+                        let tid = self.resolve_sym_array_target(tgt, raw_tid);
                         if let Some(id) = tid {
                             if let Some(&tie_obj) = self.tied_arrays.get(&id) {
                                 let iv = Value::from_i48_unchecked(idx as i64);
@@ -12335,7 +12548,7 @@ impl Vm {
                         let tid = if is_hash {
                             self.resolve_sym_hash_target(tgt, raw_tid)
                         } else {
-                            raw_tid
+                            self.resolve_sym_array_target(tgt, raw_tid)
                         };
                         if let Some(id) = tid {
                             if is_hash {
@@ -12378,6 +12591,13 @@ impl Vm {
                         }
                         let out = if let Some(id) = tid {
                             if is_hash {
+                                if id == self.os_err_hash_id {
+                                    let k = kv.to_perl_string(&self.heap, &self.interner);
+                                    let v = self.read_errno_hash_entry(&k);
+                                    self.set_reg_owned(base, dst, v);
+                                    if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                    return Ok(());
+                                }
                                 if let Some(pkg) = self.stash_hash_pkg(id) {
                                     self.sync_stash_hash(pkg, id);
                                 }
@@ -12466,7 +12686,7 @@ impl Vm {
                         self.exec_hash_set_const_op(base, target, key_idx, val)?;
                     }
                     Op::HashInc { target, key, delta, dst, is_post, want_val, magic_str } => {
-                        self.exec_hash_inc_op(base, target, key, delta, dst, is_post, want_val, magic_str);
+                        self.exec_hash_inc_op(base, target, key, delta, dst, is_post, want_val, magic_str)?;
                     }
                     Op::HashAddVal { target, key, rhs, dst, want_val } => {
                         let mut tv = self.regs[base + target as usize];
@@ -12486,6 +12706,15 @@ impl Vm {
                             return Ok(());
                         };
                         let key_s = kv.to_perl_string(&self.heap, &self.interner).into_owned();
+                        if !self.readonly_hash_keys.is_empty()
+                            && self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), key_s.clone()))
+                        {
+                            return Err(format!(
+                                "Modification of a read-only value attempted at {} line {}.\n",
+                                self.current_file(),
+                                self.current_line()
+                            ));
+                        }
                         let old_v = match self.heap.get(id) {
                             Some(HeapObj::Hash(m)) => m.get_str(&key_s).unwrap_or(Value::UNDEF),
                             _ => Value::UNDEF,
@@ -13452,7 +13681,11 @@ impl Vm {
                     Op::PushLvalueElem { target, key, is_hash, .. } => {
                         let mut tv = self.regs[base + target as usize];
                         if key == Reg::MAX {
-                            if let Some(cid) = tv.as_heap() {
+                            let cid_opt = tv.as_heap().map(|id| match self.heap.get(id) {
+                                Some(HeapObj::Ref(inner)) => *inner,
+                                _ => id,
+                            });
+                            if let Some(cid) = cid_opt {
                                 self.heap.retain_id(cid);
                                 let eid = self.heap.alloc(HeapObj::LvalueElem {
                                     container: cid,
@@ -14252,6 +14485,9 @@ impl Vm {
 
                     // Regex & transliteration
                     Op::MatchRegex { dst, target, rx_idx, negated, ctx } => {
+                        if !self.local_marks.is_empty() {
+                            self.save_match_state_for_scope();
+                        }
                         let rx = self.get_or_compile_sub_regex(fid, rx_idx)?;
                         if let RegexBackend::CodeEval { ref code } = rx.backend {
                             let code = code.clone();
@@ -14888,11 +15124,33 @@ impl Vm {
         self.set_match_offset_arrays(&starts, &ends);
     }
 
+    fn save_match_state_for_scope(&mut self) {
+        let depth = self.local_marks.len();
+        if depth == 0 || self.match_saved_depth >= depth {
+            return;
+        }
+        if self.pending_match_vars.is_some() {
+            self.flush_pending_match_vars();
+        }
+        let saved_mark_depth = self.match_saved_depth;
+        self.match_saved_depth = depth;
+        self.local_undo.push(LocalUndo::MatchState {
+            captures: self.last_captures.clone(),
+            prematch: self.last_prematch.clone(),
+            match_str: self.last_match.clone(),
+            postmatch: self.last_postmatch.clone(),
+            saved_mark_depth,
+        });
+    }
+
     fn apply_match_info(&mut self, info: MatchInfo) {
         self.apply_match_info_val(None, info);
     }
 
     fn apply_match_info_val(&mut self, text_val: Option<Value>, info: MatchInfo) {
+        if !self.local_marks.is_empty() {
+            self.save_match_state_for_scope();
+        }
         if let (Some(tv), Some((full_span, cap_spans))) = (text_val, info.lazy_span) {
             self.clear_pending_match_vars();
             if tv.is_heap() {
@@ -14935,6 +15193,9 @@ impl Vm {
     }
 
     fn record_match(&mut self, text: &str, m: &crate::regex_engine::MatchResult) {
+        if !self.local_marks.is_empty() {
+            self.save_match_state_for_scope();
+        }
         self.clear_pending_match_vars();
         if self.uses_match_vars {
             self.last_prematch = text[..m.full_span.0].to_owned();
@@ -15035,7 +15296,12 @@ impl Vm {
                     return (out, count);
                 }
             }
-            if let crate::regex_engine::RegexBackend::Fast(re) = &rx.backend {
+            let fast_re = match &rx.backend {
+                crate::regex_engine::RegexBackend::Fast(re) => Some(re),
+                crate::regex_engine::RegexBackend::AsciiFast { re, .. } if text.is_ascii() => Some(re),
+                _ => None,
+            };
+            if let Some(re) = fast_re {
                 let mut out = String::with_capacity(text.len());
                 let mut pos = 0usize;
                 let mut count = 0usize;
@@ -16129,13 +16395,14 @@ impl Vm {
             }
         } else if !v.is_undef() {
             let ns = v.to_perl_string(&self.heap, &self.interner).into_owned();
+            let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns };
             let cur_pkg = self.frames[fidx].package;
-            let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
-                let p = &ns[..pos];
-                let s = &ns[pos + 2..];
+            let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
+                let p = &normalized[..pos];
+                let s = &normalized[pos + 2..];
                 (if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) }, self.interner.intern(s))
             } else {
-                (cur_pkg, self.interner.intern(&ns))
+                (cur_pkg, self.interner.intern(&normalized))
             };
             let out = match sigil {
                 GlobalSigil::Array => Value::from_heap(self.get_global_array(gpkg, gsym)),
@@ -16182,6 +16449,29 @@ impl Vm {
             self.once_regex_cache.insert((fid, ip), Rc::clone(&rx));
         }
         Ok(rx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_sym_array_target(&mut self, tgt: Value, raw_tid: Option<GcId>) -> Option<GcId> {
+        let is_str = tgt.is_small_str()
+            || raw_tid
+                .and_then(|id| self.heap.get(id))
+                .map(|o| matches!(o, HeapObj::Str(_)))
+                .unwrap_or(false);
+        if !is_str {
+            return raw_tid;
+        }
+        let ns = tgt.to_perl_string(&self.heap, &self.interner).into_owned();
+        let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
+            let p = &ns[..pos];
+            let s = &ns[pos + 2..];
+            (if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) }, self.interner.intern(s))
+        } else {
+            let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
+            (cur_pkg, self.interner.intern(&ns))
+        };
+        Some(self.get_global_array(gpkg, gsym))
     }
 
     #[cold]
@@ -16254,19 +16544,10 @@ impl Vm {
                         let _ = self.sync_sig_entry(k_ref, Value::UNDEF);
                     }
                     let mut saved_detached: Option<Vec<(String, SymId, GcId)>> = None;
-                    if !self.readonly_hash_keys.is_empty()
-                    && self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), k_ref.to_owned()))
-                {
-                    if let Some(ov) = ov_opt {
-                        self.heap.release(ov);
+                    if !self.readonly_hash_keys.is_empty() {
+                        self.readonly_hash_keys.remove(&(id, self.heap.gen_of(id), k_ref.to_owned()));
                     }
-                    return Err(format!(
-                        "Modification of a read-only value attempted at {} line {}.\n",
-                        self.current_file(),
-                        self.current_line()
-                    ));
-                }
-                if let Some(stash_pkg) = self.stash_hash_pkg(id) {
+                    if let Some(stash_pkg) = self.stash_hash_pkg(id) {
                         let child_pkg_opt = if let Some(sub_pkg) = k_ref.strip_suffix("::") {
                             Some(if stash_pkg == SymId::MAIN {
                                 sub_pkg.to_owned()
@@ -17404,6 +17685,9 @@ impl Vm {
         ctx: Context,
     ) -> VmResult<()> {
         let rx = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
+        if !self.local_marks.is_empty() {
+            self.save_match_state_for_scope();
+        }
         let tv = self.regs[base + target as usize];
         let pos_info = if rx.flags.global || rx.flags.keep_pos || !self.pos_map.is_empty() {
             let cur_ip = ip.saturating_sub(1);
@@ -17733,6 +18017,9 @@ impl Vm {
         non_destructive: bool,
     ) -> VmResult<()> {
         let rx = self.get_or_compile_sub_regex(fid, rx_idx)?;
+        if !self.local_marks.is_empty() {
+            self.save_match_state_for_scope();
+        }
         let tv_in = self.regs[base + target as usize];
         let text = tv_in.to_perl_string(&self.heap, &self.interner).into_owned();
         let eval_fid = self.subs[fid].sub_protos[eval_sub_idx as usize];
@@ -18447,6 +18734,9 @@ impl Vm {
         non_destructive: bool,
     ) -> VmResult<()> {
         let rx = self.get_or_compile_sub_regex(fid, rx_idx)?;
+        if !self.local_marks.is_empty() {
+            self.save_match_state_for_scope();
+        }
         let tv_in = self.regs[base + target as usize];
         let rv_in = self.regs[base + repl_reg as usize];
         let text_owned: String;
@@ -19522,6 +19812,14 @@ impl Vm {
             }
         }
         let caller_utf8 = if is_bytes { false } else { self.subs[fid].uses_utf8 };
+        let p_sym = self.interner.intern("^P");
+        let debug_flags = self.get_global_scalar(SymId::MAIN, p_sym).to_i64(&self.heap);
+        let retain_eval_lines = (debug_flags & 0x02) != 0;
+        let eval_num_preview = self.eval_seq + 1;
+        if retain_eval_lines {
+            let ename = format!("(eval {})", eval_num_preview);
+            self.populate_debug_source_lines(&ename, &code, true);
+        }
         match self.compile_eval_str_with_env_utf8(&code, pkg, &env_names, caller_utf8) {
             Ok(eval_fid) => {
                 let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
@@ -20316,6 +20614,13 @@ impl Vm {
                 self.set_reg_owned(base, dst, out);
                 return Ok(());
             }
+            if id == self.os_err_hash_id {
+                let ks = &self.subs[fid].const_strs[key_idx as usize];
+                let v = self.read_errno_hash_entry(ks);
+                self.set_reg_owned(base, dst, v);
+                if let Some(ov) = ov_opt { self.heap.release(ov); }
+                return Ok(());
+            }
             if let Some(pkg) = self.stash_hash_pkg(id) {
                 self.sync_stash_hash(pkg, id);
             }
@@ -20552,7 +20857,7 @@ impl Vm {
         is_post: bool,
         want_val: bool,
         magic_str: bool,
-    ) {
+    ) -> VmResult<()> {
         let mut tv = self.regs[base + target as usize];
         if tv.is_undef() {
             let rv = self.heap.alloc_hash_ref(PerlHash::new());
@@ -20565,8 +20870,18 @@ impl Vm {
             if want_val {
                 self.set_reg_owned(base, dst, Value::from_i48_unchecked(delta as i64));
             }
-            return;
+            return Ok(());
         };
+        if !self.readonly_hash_keys.is_empty() {
+            let ks = kv.to_perl_string(&self.heap, &self.interner).into_owned();
+            if self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), ks)) {
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
+        }
         let fast_old = if kv.is_small_str() {
             match self.heap.get_mut(id) {
                 Some(HeapObj::Hash(m)) => m.try_inc_int(kv, None, delta as i64),
@@ -20606,7 +20921,7 @@ impl Vm {
                 };
                 self.set_reg(base, dst, rv);
             }
-            return;
+            return Ok(());
         }
         let k_owned = kv.to_perl_string(&self.heap, &self.interner).into_owned();
         let old_v = match self.heap.get(id) {
@@ -20643,6 +20958,7 @@ impl Vm {
         if let Some(ov) = prev {
             self.heap.release(ov);
         }
+        Ok(())
     }
 
     #[cold]
@@ -21766,7 +22082,10 @@ fn exec_match_scalar_borrowed(
                 }
             }
         }
-        crate::regex_engine::RegexBackend::Fast(re) => {
+        crate::regex_engine::RegexBackend::Fast(re)
+        | crate::regex_engine::RegexBackend::AsciiFast { re, .. }
+            if matches!(rx.backend, crate::regex_engine::RegexBackend::Fast(_)) || text.is_ascii() =>
+        {
             handled = true;
             let ncaps = re.captures_len();
             if ncaps == 1 && rx.capture_names.is_empty() {
@@ -22329,7 +22648,12 @@ fn exec_subst_pure(
                 return (out, count, info);
             }
         }
-        if let crate::regex_engine::RegexBackend::Fast(re) = &rx.backend {
+        let fast_re = match &rx.backend {
+            crate::regex_engine::RegexBackend::Fast(re) => Some(re),
+            crate::regex_engine::RegexBackend::AsciiFast { re, .. } if text.is_ascii() => Some(re),
+            _ => None,
+        };
+        if let Some(re) = fast_re {
             let mut pos = 0usize;
             let mut count = 0usize;
             let mut last_span: Option<(usize, usize)> = None;
@@ -22404,7 +22728,12 @@ fn exec_subst_pure(
     }
 
     // Fast zero-alloc capture-substitution path using pre-parsed ReplPart + reused CaptureLocations.
-    if let crate::regex_engine::RegexBackend::Fast(re) = &rx.backend {
+    let fast_cap_re = match &rx.backend {
+        crate::regex_engine::RegexBackend::Fast(re) => Some(re),
+        crate::regex_engine::RegexBackend::AsciiFast { re, .. } if text.is_ascii() => Some(re),
+        _ => None,
+    };
+    if let Some(re) = fast_cap_re {
         let parsed = parse_subst_repl(repl);
         let parts = parsed.as_slice();
         let mut locs_ref = rx.capture_locs.borrow_mut();
@@ -24369,7 +24698,10 @@ fn fast_push_lvalue_elem(
         return false;
     }
     if key == Reg::MAX {
-        let Some(cid) = tv.as_heap() else {
+        let Some(cid) = tv.as_heap().map(|id| match heap.get(id) {
+            Some(HeapObj::Ref(inner)) => *inner,
+            _ => id,
+        }) else {
             return false;
         };
         heap.retain_id(cid);
@@ -24802,7 +25134,7 @@ fn fast_match_regex_op(
                 None
             }
         }
-        RegexBackend::Fast(re) if !rx.flags.global => {
+        RegexBackend::Fast(re) | RegexBackend::AsciiFast { re, .. } if !rx.flags.global => {
             let tv = regs[target as usize];
             let mut sstr_buf = [0u8; 8];
             let s_opt = if let Some((b, l)) = tv.as_small_str() {
@@ -24816,7 +25148,7 @@ fn fast_match_regex_op(
             } else {
                 None
             };
-            if let Some(s) = s_opt {
+            if let Some(s) = s_opt.filter(|s| matches!(rx.backend, RegexBackend::Fast(_)) || s.is_ascii()) {
                 let ncaps = re.captures_len();
                 if ncaps == 1 {
                     let m = re.is_match(s);

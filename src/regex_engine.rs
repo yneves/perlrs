@@ -116,11 +116,18 @@ pub enum Utf8Fallback {
 
 impl Utf8Fallback {
     fn build(pat: &str) -> Self {
-        if let Ok(re) = regex::RegexBuilder::new(pat)
-            .dfa_size_limit(64 * 1024)
+        let fast_res = match regex::RegexBuilder::new(pat)
+            .dfa_size_limit(8 * 1024)
             .size_limit(10 * 1024 * 1024)
             .build()
         {
+            Err(regex::Error::CompiledTooBig(_)) => regex::RegexBuilder::new(pat)
+                .dfa_size_limit(32 * 1024)
+                .size_limit(10 * 1024 * 1024)
+                .build(),
+            other => other,
+        };
+        if let Ok(re) = fast_res {
             return Utf8Fallback::Fast(Box::new(re));
         }
         if let Ok(re) = fancy_regex::RegexBuilder::new(pat)
@@ -3724,6 +3731,46 @@ impl CompiledRegex {
 
         // Tier 1: Try linear-time `regex::Regex` first unless the pattern requires backtracking (`needs_fancy`) or Perl VM semantics (`needs_perl_vm`).
         if !needs_fancy && !needs_perl_vm {
+            // ASCII-first fast path: compile compact `unicode(false)` regex (~0.04ms, zero Unicode tables)
+            // for ASCII patterns with `/i` or shorthands (`\w`/`\d`/`\s`/`\b`), lazily upgrading on non-ASCII input.
+            let can_ascii_first = pattern.is_ascii()
+                && !normalized.contains(r"\p{")
+                && !normalized.contains(r"\P{")
+                && (flags.case_insensitive
+                    || normalized.contains(r"\w")
+                    || normalized.contains(r"\d")
+                    || normalized.contains(r"\s")
+                    || normalized.contains(r"\b"));
+            if can_ascii_first {
+                if let Ok(ascii_re) = regex::RegexBuilder::new(&normalized)
+                    .unicode(false)
+                    .dfa_size_limit(8 * 1024)
+                    .size_limit(64 * 1024)
+                    .build()
+                {
+                    let capture_names = if perl_capture_names.len() == ascii_re.captures_len().saturating_sub(1) {
+                        perl_capture_names
+                    } else {
+                        ascii_re
+                            .capture_names()
+                            .skip(1)
+                            .map(|n| n.map(|s| s.to_owned()))
+                            .collect()
+                    };
+                    return Ok(Self {
+                        pattern: pattern.to_owned(),
+                        flags,
+                        backend: RegexBackend::AsciiFast {
+                            re: ascii_re,
+                            unicode_norm: normalized.into_boxed_str(),
+                            fallback: std::cell::RefCell::new(None),
+                        },
+                        capture_names,
+                        literal_needle,
+                        capture_locs: std::cell::RefCell::new(None),
+                    });
+                }
+            }
             let tier1_res = match regex::RegexBuilder::new(&normalized)
                 .dfa_size_limit(8 * 1024)
                 .size_limit(64 * 1024)
