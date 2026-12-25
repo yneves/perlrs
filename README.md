@@ -7,7 +7,7 @@
 
 **`perlrs`** is a fast, leak-free Classic Perl 5 runtime, bytecode VM, optional macOS ARM64 loop JIT, and WebAssembly engine written from scratch in pure Rust.
 
-Try it directly in your browser (classic `perldoc` UI + 25 verified Perl one-liners): **[yneves.com/perlrs](https://yneves.com/perlrs)**
+Try it directly in your browser (classic `perldoc` UI + 50 verified Perl one-liners): **[yneves.com/perlrs](https://yneves.com/perlrs)**
 
 ## Install
 
@@ -34,9 +34,9 @@ Measured on macOS ARM64 (`benchmarks/bench.sh --assert-2x`, 1 warmup + 5 interle
 
 - **JIT enabled:** **`2.06x–33.93x` faster** and **strictly lighter RSS** (`50/50` passing)
 - **No-JIT (`PERLRS_NO_JIT=1`, pure bytecode VM):** **`2.12x–5.24x` faster** and **strictly lighter RSS** (`50/50` passing)
-- **Hairy stress suite (`benchmarks/stress/run.sh`, 25 workloads incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`, UTF-8, CLI):** **`25/25` PASS (JIT) & `25/25` PASS (`--no-jit`)**
-- **Iconic classic Perl benchmarks (`benchmarks/classics/run.sh`, 25 workloads: Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, Wolfenstein DDA, Sudoku, Connect-4, Aho-Corasick, Perl-to-C, Life, Brainfuck, BioPerl DNA, Apache logs, Markov, Markdown, JSON, SQL, LZW, Huffman, RSA/Sieve, Dijkstra, N-body, Lisp):** **`25/25` `stdout`+rc EXACT & `25/25` FASTER** (`1.74x` JIT / `1.60x` `--no-jit` geomean speedup, `1.18x` lighter geomean RSS; Mandelbrot **6.99x**, Spectral-Norm/MatMul **9.27x**)
-- **Boundary gauntlet (`benchmarks/boundaries/run.sh`, 25 escalating stages under 8 s / 1 GB RSS guardrails):** **`perlrs` 25/25 survived** vs **`perl v5.34.1` 4/25** (`21/25` classic Perl 5 cliffs broken: up to `> 421.5x` on ReDoS, up to `> 203.0x` less RAM on cyclic leaks, up to `> 31.1x` on Int/FP/Collatz/Nilakantha compute). Full tables in [`benchmarks/README.md`](benchmarks/README.md).
+- **Differential stress suite (`benchmarks/stress/run.sh`, 25 workloads incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`, UTF-8, CLI):** **`25/25` PASS (JIT) & `25/25` PASS (`--no-jit`)**
+- **Classic Perl 5 benchmarks (`benchmarks/classics/run.sh`, 25 workloads: Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, Wolfenstein DDA, Sudoku, Connect-4, Aho-Corasick, Perl-to-C, Life, Brainfuck, BioPerl DNA, Apache logs, Markov, Markdown, JSON, SQL, LZW, Huffman, RSA/Sieve, Dijkstra, N-body, Lisp):** **`25/25` `stdout`+rc EXACT & `25/25` FASTER** (`1.74x` JIT / `1.60x` `--no-jit` geomean speedup, `1.18x` lighter geomean RSS; Mandelbrot **6.99x**, Spectral-Norm/MatMul **9.27x**)
+- **Boundary stress suite (`benchmarks/boundaries/run.sh`, 25 escalating stages under 8 s / 1 GB RSS guardrails):** **`perlrs` 25/25 survived** vs **`perl v5.34.1` 4/25** (`21/25` classic Perl 5 runtime/memory cliffs surpassed: up to `> 421.5x` on ReDoS, up to `> 203.0x` less RAM on cyclic leaks, up to `> 31.1x` on Int/FP/Collatz/Nilakantha compute). Full tables in [`benchmarks/README.md`](benchmarks/README.md).
 
 | Workload | `perlrs` | `perl v5.34.1` | Speedup | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
@@ -64,11 +64,13 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 | --- | --- | --- |
 | Rust test suite (`unit`, `memory_leaks`, `security`, `differential`, `lib`) | **93/93 PASS** | 60 differential vs `perl v5.34.1`, 8 leak, 12 security (incl. fuzzer, SysV shm & msgrcv bounds), 9 unit, 4 lib (`-D warnings`) |
 | `perlfunc.pod` builtin coverage (`Perl/perl5 v5.34.1`) | **249/249 (100.0%)** | 186 callable `BuiltinId`s + 63 syntax/operator/dedicated-op entries incl. `__SUB__` (`0` missing) |
-| Zero-dep Y2K apps (`examples/01..06`, `examples/bench/run.sh --smoke`) | **14/14 PARITY OK** | 12/12 `--self-test` PASS (`perlrs` + `perl`); **166/166 (100%)** emittable VM ops & **187/187 (100%)** `BuiltinId`s |
-| Hairy stress suite (`benchmarks/stress/run.sh`, JIT & `--no-jit`) | **25/25 PASS** | 24 `.pl` scripts (incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`) + 14 CLI flag checks |
-| Iconic classic Perl benchmarks (`benchmarks/classics/run.sh`) | **25/25 `stdout`+rc EXACT** | Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, Wolf3D, Sudoku, Connect-4, Aho-Corasick, Perl-to-C, JSON, SQL, DNA, Lisp |
-| Boundary gauntlet (`benchmarks/boundaries/run.sh`) | **25/25 SURVIVED** | Classic `perl v5.34.1` survives 4/25 under identical 8 s / 1 GB RSS limits (21/25 cliffs broken) |
-| WASM one-liner verification (`scripts/verify-wasm.mjs`) | **26/26 PASS** | Clock import, `--with-disasm`, prime regex, and cycle GC verified |
+| Zero-dependency web applications (`examples/01..06`, `examples/bench/run.sh --smoke`) | **14/14 PARITY OK** | 12/12 `--self-test` PASS (`perlrs` + `perl`); **166/166 (100%)** emittable VM ops & **187/187 (100%)** `BuiltinId`s |
+| Differential stress suite (`benchmarks/stress/run.sh`, JIT & `--no-jit`) | **25/25 PASS** | 24 `.pl` scripts (incl. `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`) + 14 CLI flag checks |
+| Classic Perl 5 benchmarks (`benchmarks/classics/run.sh`) | **25/25 `stdout`+rc EXACT** | Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, Wolf3D, Sudoku, Connect-4, Aho-Corasick, Perl-to-C, JSON, SQL, DNA, Lisp |
+| Hardcore pure-Perl suite (`benchmarks/hardcore/run.sh`, JIT & `--no-jit`) | **15/15 EXACT** | **`1.45x` JIT / `1.53x` `--no-jit` geomean** (`1.06x` lighter RSS); SHA-256, AES-128-CTR, CHIP-8, Forth, Chess Perft(3), DPLL SAT, Reed-Solomon GF(256), B-Tree (`2.06x`), A* Dungeon, 3D Donut, Tarjan/MaxFlow, NFA, LZ77, PDE/MC, Compiler+VM (`2.95x`) |
+| 50 Hardcore & Classic One-Liners (`benchmarks/oneliners/run.sh`) | **50/50 EXACT** | **50/50 faster** (`2.26x` geomean vs `perl v5.34.1`); 3-SAT regex, `(?1)` balanced parens, 1-line Life/BF/Rule 110/8-Queens/Y-Combinator/Quine/JAPHs |
+| Boundary stress suite (`benchmarks/boundaries/run.sh`) | **25/25 SURVIVED** | Classic `perl v5.34.1` survives 4/25 under identical 8 s / 1 GB RSS limits (21/25 cliffs surpassed) |
+| WASM one-liner verification (`scripts/verify-wasm.mjs`) | **51/51 PASS** | All 50 one-liners + clock import & `--with-disasm` verified in `perlrs.wasm` |
 | Official `t/base` (`Perl/perl5 v5.34.1`) | **9/9 PASS** | `493 ok, 0 fail, 4 skip` (`base/lex.t` 120/120, `base/translate.t` 257/257) |
 | Official `t/cmd` (`Perl/perl5 v5.34.1`) | **5/5 PASS** | `87 ok, 0 fail` |
 | Official `t/opbasic` (`Perl/perl5 v5.34.1`) | **5/5 PASS** | `13,751 ok, 0 fail` |

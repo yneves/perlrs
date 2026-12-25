@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Verifies web/pkg/perlrs.wasm against all 25 one-liners in web/oneliners.js,
+// Verifies web/pkg/perlrs.wasm against all 50 one-liners in web/oneliners.js,
 // plus wall-clock time import (env.perlrs_now_ms) and --with-disasm output.
 
 import fs from 'node:fs';
@@ -59,6 +59,22 @@ for (const item of ONELINERS) {
   if (item.id === 'japh' && r.stdout !== 'Just another Perl hacker\n') {
     ok = false;
     console.error(`  japh mismatch: got ${JSON.stringify(r.stdout)}`);
+  }
+  if (item.id === 'quine' && r.stdout.trim() !== item.code) {
+    ok = false;
+    console.error(`  quine mismatch: got ${JSON.stringify(r.stdout.trim())}`);
+  }
+  if (item.id === 'bf-oneliner' && r.stdout !== 'PERL!\n') {
+    ok = false;
+    console.error(`  bf-oneliner mismatch: got ${JSON.stringify(r.stdout)}`);
+  }
+  if (item.id === 'nqueens-oneliner' && !r.stdout.startsWith('solutions=92\n')) {
+    ok = false;
+    console.error(`  nqueens-oneliner mismatch: got ${JSON.stringify(r.stdout.slice(0, 40))}`);
+  }
+  if (item.id === 'regex-3sat' && !r.stdout.startsWith('SAT: A=')) {
+    ok = false;
+    console.error(`  regex-3sat mismatch: got ${JSON.stringify(r.stdout)}`);
   }
   if ((item.id === 'gc-cycles' || item.id === 'gc-closures') && !(r.stats.cycles_collected > 0)) {
     ok = false;

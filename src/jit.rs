@@ -1919,6 +1919,9 @@ mod imp {
                         val,
                         is_hash: false,
                     } => {
+                        if key == u16::MAX {
+                            return None;
+                        }
                         add_arr(target, true)?;
                         let pk = add_reg(key)?;
                         let pv = add_reg(val)?;

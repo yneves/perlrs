@@ -19,6 +19,8 @@ pub struct RegexFlags {
     pub translit_comp: bool,    // /c for tr///
     pub translit_del: bool,     // /d for tr///
     pub translit_squash: bool,  // /s for tr///
+    pub extended_xx: bool,      // /xx
+    pub ascii_aa: bool,         // /aa
 }
 
 impl RegexFlags {
@@ -53,25 +55,23 @@ impl RegexFlags {
                 _ => {}
             }
         }
-        // Encode `/aa` and `/xx` without changing `RegexFlags` struct layout
-        // (disjoint from `/c` and `/s` via `!keep_pos` / `!singleline`).
-        if a_count >= 2 && !f.keep_pos {
-            f.translit_comp = true;
+        if a_count >= 2 {
+            f.ascii_aa = true;
         }
-        if x_count >= 2 && !f.singleline {
-            f.translit_squash = true;
+        if x_count >= 2 {
+            f.extended_xx = true;
         }
         f
     }
 
     #[inline]
     pub fn is_ascii_aa(&self) -> bool {
-        self.translit_comp && !self.keep_pos
+        self.ascii_aa
     }
 
     #[inline]
     pub fn is_extended_xx(&self) -> bool {
-        self.extended && self.translit_squash && !self.singleline
+        self.extended_xx
     }
 
     pub fn flag_string(&self) -> String {
@@ -87,6 +87,9 @@ impl RegexFlags {
         }
         if self.extended {
             out.push('x');
+            if self.is_extended_xx() {
+                out.push('x');
+            }
         }
         out
     }
@@ -764,7 +767,7 @@ fn build_ascii_class_meta(inner: &[u8]) -> Option<(Box<[bool; 256]>, Option<u8>,
                         }
                     }
                     BracketTok::Shorthand(b's') => {
-                        for &b in b" \t\n\r\x0c" {
+                        for &b in b" \t\n\r\x0b\x0c" {
                             cls[b as usize] = true;
                         }
                     }
@@ -6125,7 +6128,7 @@ fn expand_ascii_shorthands(norm: &str) -> Option<String> {
                 match bytes[i + 1] {
                     b'd' => out.push_str("0-9"),
                     b'w' => out.push_str("0-9A-Za-z_"),
-                    b's' => out.push_str("\\x20\\t\\n\\r\\x0c"),
+                    b's' => out.push_str("\\x20\\t\\n\\r\\x0b\\x0c"),
                     b'D' | b'W' | b'S' => return None,
                     other => {
                         out.push('\\');
@@ -6165,8 +6168,8 @@ fn expand_ascii_shorthands(norm: &str) -> Option<String> {
                 b'D' => out.push_str("[^0-9]"),
                 b'w' => out.push_str("[0-9A-Za-z_]"),
                 b'W' => out.push_str("[^0-9A-Za-z_]"),
-                b's' => out.push_str("[\\x20\\t\\n\\r\\x0c]"),
-                b'S' => out.push_str("[^\\x20\\t\\n\\r\\x0c]"),
+                b's' => out.push_str("[\\x20\\t\\n\\r\\x0b\\x0c]"),
+                b'S' => out.push_str("[^\\x20\\t\\n\\r\\x0b\\x0c]"),
                 other => {
                     out.push('\\');
                     out.push(other as char);

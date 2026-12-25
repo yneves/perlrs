@@ -233,8 +233,14 @@ impl IoObj {
     }
 
     pub fn from_in_memory_read(data: Vec<u8>) -> Self {
+        Self::from_in_memory_read_at(data, 0)
+    }
+
+    pub fn from_in_memory_read_at(data: Vec<u8>, pos: u64) -> Self {
+        let mut cursor = Cursor::new(data);
+        cursor.set_position(pos);
         Self {
-            inner: IoInner::InMemoryRead(Cursor::new(data)),
+            inner: IoInner::InMemoryRead(cursor),
             lineno: 0,
             eof: false,
             autoflush: false,
@@ -588,7 +594,12 @@ impl IoObj {
                 _ => return Ok(0),
             };
             match res {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    if crate::platform::has_pending_signals() {
+                        return Err(e);
+                    }
+                    continue;
+                }
                 other => return other,
             }
         }
@@ -3316,6 +3327,7 @@ pub struct Heap {
     gc_ext: Vec<GcId>,
     cycle_threshold: usize,
     dead_purple_hint: u32,
+    utf8_cursor: (u32, u32, usize, usize),
     pub has_any_destroy: bool,
     pub pending_destroys: Vec<PendingDestroy>,
     pub stats: GcStats,
@@ -3350,6 +3362,7 @@ impl Heap {
             gc_ext: Vec::new(),
             cycle_threshold: 8_192,
             dead_purple_hint: 0,
+            utf8_cursor: (u32::MAX, 0, 0, 0),
             has_any_destroy: false,
             pending_destroys: Vec::new(),
             stats: GcStats::default(),
@@ -3714,6 +3727,9 @@ impl Heap {
 
     #[inline]
     pub fn get_mut(&mut self, id: GcId) -> Option<&mut HeapObj> {
+        if self.utf8_cursor.0 == id.0 {
+            self.utf8_cursor.0 = u32::MAX;
+        }
         self.slots.get_mut(id.0 as usize).and_then(|s| {
             s.as_mut().map(|slot| {
                 slot.header.ascii_state = 0;
@@ -3729,12 +3745,139 @@ impl Heap {
 
     #[inline]
     pub fn slot_mut(&mut self, id: GcId) -> Option<&mut Slot> {
+        if self.utf8_cursor.0 == id.0 {
+            self.utf8_cursor.0 = u32::MAX;
+        }
         self.slots.get_mut(id.0 as usize).and_then(|s| {
             s.as_mut().map(|slot| {
                 slot.header.ascii_state = 0;
                 slot
             })
         })
+    }
+
+    /// Append `tail` in-place to a `HeapObj::Str` slot while preserving its cached `ascii_state`
+    /// (`1` stays `1` when appending ASCII onto an ASCII or empty string) and updating
+    /// `live_string_bytes`. Returns `Some(true)` if the resulting string is known ASCII.
+    #[inline]
+    pub fn append_str_in_place(&mut self, id: GcId, tail: &str) -> Option<bool> {
+        if self.utf8_cursor.0 == id.0 {
+            self.utf8_cursor.0 = u32::MAX;
+        }
+        let (oc, nc, is_ascii) = {
+            let slot = self.slots.get_mut(id.0 as usize)?.as_mut()?;
+            let prev = slot.header.ascii_state;
+            let HeapObj::Str(ref mut s) = slot.obj else {
+                return None;
+            };
+            let oc = s.capacity();
+            let was_empty = s.is_empty();
+            s.push_str(tail);
+            let nc = s.capacity();
+            let next_state = if prev == 1 || was_empty {
+                if tail.is_ascii() { 1 } else { 0 }
+            } else {
+                0
+            };
+            slot.header.ascii_state = next_state;
+            (oc, nc, next_state == 1)
+        };
+        if nc != oc {
+            self.update_str_bytes(oc, nc);
+        }
+        Some(is_ascii)
+    }
+
+    /// Compute UTF-8 `(byte_start, byte_end)` for non-negative `start_c` and optional non-negative
+    /// `len_c` on a `HeapObj::Str` slot without calling `s.chars().count()`, using a 1-slot
+    /// per-id invalidated cursor cache and branchless Latin-1 stepping (`ascii_state == 3 | 4`).
+    #[inline]
+    pub fn utf8_substr_range(
+        &mut self,
+        id: GcId,
+        start_c: usize,
+        len_c: Option<usize>,
+    ) -> Option<(usize, usize)> {
+        let st = self.str_encoding_state(id)?;
+        let sgen = self.slot_gen(id);
+        let bytes = match self.slots.get(id.0 as usize)?.as_ref()?.obj {
+            HeapObj::Str(ref s) => s.as_bytes(),
+            _ => return None,
+        };
+        let blen = bytes.len();
+        if st == 1 {
+            let bs = start_c.min(blen);
+            let be = match len_c {
+                Some(l) => bs.saturating_add(l).min(blen),
+                None => blen,
+            };
+            return Some((bs, be));
+        }
+
+        let (mut cur_c, mut cur_b) = if self.utf8_cursor.0 == id.0
+            && self.utf8_cursor.1 == sgen
+            && start_c >= self.utf8_cursor.2
+            && self.utf8_cursor.3 <= blen
+        {
+            (self.utf8_cursor.2, self.utf8_cursor.3)
+        } else {
+            (0usize, 0usize)
+        };
+
+        let is_latin1 = st == 3 || st == 4;
+        if is_latin1 {
+            while cur_c < start_c && cur_b < blen {
+                cur_b += 1 + ((bytes[cur_b] >> 7) as usize);
+                cur_c += 1;
+            }
+            let bs = cur_b.min(blen);
+            let be = match len_c {
+                None => blen,
+                Some(0) => bs,
+                Some(l) => {
+                    let target_c = cur_c.saturating_add(l);
+                    while cur_c < target_c && cur_b < blen {
+                        cur_b += 1 + ((bytes[cur_b] >> 7) as usize);
+                        cur_c += 1;
+                    }
+                    cur_b.min(blen)
+                }
+            };
+            self.utf8_cursor = (id.0, sgen, cur_c, cur_b.min(blen));
+            Some((bs, be))
+        } else {
+            #[inline(always)]
+            fn utf8_width(b: u8) -> usize {
+                if b < 0x80 {
+                    1
+                } else if b < 0xE0 {
+                    2
+                } else if b < 0xF0 {
+                    3
+                } else {
+                    4
+                }
+            }
+            while cur_c < start_c && cur_b < blen {
+                cur_b += utf8_width(bytes[cur_b]);
+                cur_c += 1;
+            }
+            let bs = cur_b.min(blen);
+            let be = match len_c {
+                None => blen,
+                Some(0) => bs,
+                Some(l) => {
+                    let target_c = cur_c.saturating_add(l);
+                    while cur_c < target_c && cur_b < blen {
+                        cur_b += utf8_width(bytes[cur_b]);
+                        cur_c += 1;
+                    }
+                    cur_b.min(blen)
+                }
+            };
+            self.utf8_cursor = (id.0, sgen, cur_c, cur_b.min(blen));
+            Some((bs, be))
+        }
     }
 
     /// O(1) cached encoding state for a `HeapObj::Str` slot:
@@ -4162,7 +4305,10 @@ impl Heap {
         let mut fast_collected = 0usize;
 
         // Fast 1-pass path: pure Ref -> (Hash|Array) -> ... -> Ref rings of any length
-        // where every ring node has rc == 1 and any extra heap child is an unblessed Str/BigInt leaf.
+        // and bounded small closed SCCs. Bail out to linear-time Bacon-Rajan after repeated
+        // misses so large live trees/DAGs never trigger O(V^2) repeated probes.
+        let mut ring_fails = 0usize;
+        let mut scc_fails = 0usize;
         for &id in &roots {
             let is_purple = match self.slots.get(id.0 as usize) {
                 Some(Some(s)) => s.header.color == GcColor::Purple,
@@ -4174,13 +4320,21 @@ impl Heap {
                 }
                 continue;
             }
-            if let Some(freed) = self.try_collect_ring(id) {
-                fast_collected += freed;
-                continue;
+            if ring_fails < 32 {
+                if let Some(freed) = self.try_collect_ring(id) {
+                    fast_collected += freed;
+                    ring_fails = 0;
+                    continue;
+                }
+                ring_fails += 1;
             }
-            if let Some(freed) = self.try_collect_closed_scc(id, &mut stack, &mut kids) {
-                fast_collected += freed;
-                continue;
+            if scc_fails < 16 {
+                if let Some(freed) = self.try_collect_closed_scc(id, &mut stack, &mut kids) {
+                    fast_collected += freed;
+                    scc_fails = 0;
+                    continue;
+                }
+                scc_fails += 1;
             }
             deferred_purple.push(id);
         }
@@ -4434,7 +4588,12 @@ impl Heap {
         stack.push(r0);
         let mut aborted = false;
 
+        const MAX_FAST_SCC_NODES: usize = 64;
         while let Some(u) = stack.pop() {
+            if comp.len() >= MAX_FAST_SCC_NODES {
+                aborted = true;
+                break;
+            }
             let fast_child: Option<GcId>;
             let mut has_kids_vec = false;
             let visit = match self.slots.get_mut(u.0 as usize) {

@@ -152,13 +152,51 @@ pub(crate) fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
     }
     if let Some(id) = fh_arg.as_heap() {
         match vm.heap.get(id) {
-            Some(HeapObj::ScalarCell(_)) => {
-                vm.heap.cell_set(id, io_val);
+            Some(HeapObj::ScalarCell(inner)) => {
+                let inner = *inner;
+                let sym_name = if inner.is_defined(&vm.heap)
+                    && inner.as_ref_target(&vm.heap).is_none()
+                    && !matches!(
+                        inner.as_heap().and_then(|hid| vm.heap.get(hid)),
+                        Some(HeapObj::Io(_) | HeapObj::Glob(_))
+                    )
+                {
+                    let s = inner.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    if !s.is_empty() { Some(s) } else { None }
+                } else {
+                    None
+                };
+                if let Some(name) = sym_name {
+                    let (pkg, sym) = split_pkg_sym(vm, &name);
+                    vm.set_glob_io(pkg, sym, io_id);
+                } else {
+                    vm.heap.cell_set(id, io_val);
+                }
             }
             Some(HeapObj::Ref(tid)) => {
                 let tid = *tid;
                 match vm.heap.get(tid) {
-                    Some(HeapObj::ScalarCell(_)) => vm.heap.cell_set(tid, io_val),
+                    Some(HeapObj::ScalarCell(inner)) => {
+                        let inner = *inner;
+                        let sym_name = if inner.is_defined(&vm.heap)
+                            && inner.as_ref_target(&vm.heap).is_none()
+                            && !matches!(
+                                inner.as_heap().and_then(|hid| vm.heap.get(hid)),
+                                Some(HeapObj::Io(_) | HeapObj::Glob(_))
+                            )
+                        {
+                            let s = inner.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                            if !s.is_empty() { Some(s) } else { None }
+                        } else {
+                            None
+                        };
+                        if let Some(name) = sym_name {
+                            let (pkg, sym) = split_pkg_sym(vm, &name);
+                            vm.set_glob_io(pkg, sym, io_id);
+                        } else {
+                            vm.heap.cell_set(tid, io_val);
+                        }
+                    }
                     Some(HeapObj::Glob(g)) => {
                         let (p, n) = (g.package, g.name);
                         vm.set_glob_io(p, n, io_id);
@@ -448,11 +486,19 @@ pub fn call_builtin(
                 out.push_str(&ors);
             }
             let bytes = format_bytes_for_io(vm, fh_val, &out, any_utf8);
-            let fwd_fh = fh_val.map(|f| {
-                resolve_io_id_ext(vm, f)
-                    .map(Value::from_heap)
-                    .unwrap_or(f)
-            });
+            let fwd_fh = if let Some(f) = fh_val {
+                let Some(io_id) = resolve_io_id_ext(vm, f) else {
+                    set_os_errno(vm, 9); // EBADF
+                    return Ok(vm.heap.alloc_str_val(""));
+                };
+                if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
+                    set_os_errno(vm, 9); // EBADF
+                    return Ok(vm.heap.alloc_str_val(""));
+                }
+                Some(Value::from_heap(io_id))
+            } else {
+                None
+            };
             vm.write_to_handle(fwd_fh, &bytes)?;
             Ok(Value::ONE)
         }
@@ -497,7 +543,7 @@ fn call_builtin_rest(
                         return res;
                     }
                     let fmt = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    let formatted = perl_sprintf(vm, &fmt, &args[1..]);
+                    let formatted = perl_sprintf(vm, &fmt, &args[1..])?;
                     let sv = vm.heap.alloc_str(formatted);
                     let res = call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, &[sv], Context::Scalar);
                     vm.heap.release(sv);
@@ -508,7 +554,7 @@ fn call_builtin_rest(
                 }
             }
             let fmt = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let formatted = perl_sprintf(vm, &fmt, &args[1..]);
+            let formatted = perl_sprintf(vm, &fmt, &args[1..])?;
             let any_utf8 = args.iter().any(|&a| crate::stdlib::is_utf8_flagged(vm, a));
             let bytes = format_bytes_for_io(vm, fh_val, &formatted, any_utf8);
             let fwd_fh = fh_val.map(|f| {
@@ -524,7 +570,7 @@ fn call_builtin_rest(
                 return Ok(vm.heap.alloc_str(String::new()));
             }
             let fmt = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let formatted = perl_sprintf(vm, &fmt, &args[1..]);
+            let formatted = perl_sprintf(vm, &fmt, &args[1..])?;
             Ok(vm.heap.alloc_str(formatted))
         }
         BuiltinId::Open => builtin_open(vm, &args),
@@ -545,8 +591,14 @@ fn call_builtin_rest(
             let forked_pid = FORKED_PIPE_PIDS.with(|fp| fp.borrow_mut().remove(&io_id.0));
             // Extract child process (if PipeRead/PipeWrite) before close_io so we can capture $?
             let mut pipe_child = None;
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            let mut is_stdin = false;
             if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 match &mut io.inner {
+                    #[cfg(all(unix, not(target_arch = "wasm32")))]
+                    IoInner::Stdin => {
+                        is_stdin = true;
+                    }
                     IoInner::PipeRead(_, ref mut c) => {
                         pipe_child = c.take();
                     }
@@ -555,6 +607,10 @@ fn call_builtin_rest(
                     }
                     _ => {}
                 }
+            }
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            if is_stdin && vm.capture_stdout.is_none() {
+                let _ = crate::platform::os_close_fd(0);
             }
             let sync = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 io.close_io()
@@ -569,12 +625,41 @@ fn call_builtin_rest(
                 vm.heap.release_id(cell_id);
             }
             let mut close_ok = true;
+            #[allow(unused_mut)]
             if let Some(mut child) = pipe_child {
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                {
+                    let cpid = child.id() as i32;
+                    loop {
+                        match crate::platform::os_waitpid(cpid, 0) {
+                            Ok((_, raw)) => {
+                                std::mem::forget(child);
+                                vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(raw as i64));
+                                if raw != 0 {
+                                    close_ok = false;
+                                }
+                                break;
+                            }
+                            Err(4) => {
+                                // EINTR: dispatch pending signal handlers (e.g. SIGALRM)
+                                if vm.has_sig_handlers && crate::platform::has_pending_signals() {
+                                    let _ = std::mem::ManuallyDrop::new(child);
+                                    vm.dispatch_pending_signals()?;
+                                    // Unreached if handler died; if handler returned, cannot reuse child; wait again
+                                    break;
+                                }
+                            }
+                            Err(errno) => {
+                                set_os_errno(vm, errno);
+                                close_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
                 match child.wait() {
                     Ok(status) => {
-                        #[cfg(unix)]
-                        let raw = status.into_raw();
-                        #[cfg(not(unix))]
                         let raw = status.code().unwrap_or(0) << 8;
                         vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(raw as i64));
                         if raw != 0 {
@@ -588,16 +673,25 @@ fn call_builtin_rest(
                 }
             }
             if let Some(cpid) = forked_pid {
-                match crate::platform::os_waitpid(cpid, 0) {
-                    Ok((_, status)) => {
-                        vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(status as i64));
-                        if status != 0 {
-                            close_ok = false;
+                loop {
+                    match crate::platform::os_waitpid(cpid, 0) {
+                        Ok((_, status)) => {
+                            vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(status as i64));
+                            if status != 0 {
+                                close_ok = false;
+                            }
+                            break;
                         }
-                    }
-                    Err(errno) => {
-                        set_os_errno(vm, errno);
-                        close_ok = false;
+                        Err(4) => {
+                            if vm.has_sig_handlers && crate::platform::has_pending_signals() {
+                                vm.dispatch_pending_signals()?;
+                            }
+                        }
+                        Err(errno) => {
+                            set_os_errno(vm, errno);
+                            close_ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -732,12 +826,27 @@ fn call_builtin_rest(
             if let Some(&fh) = args.first() {
                 if let Some(id) = resolve_io_id_ext(vm, fh) {
                     vm.selected_fh = Some(id);
+                } else if fh.is_defined(&vm.heap) {
+                    let s = fh.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    if !s.is_empty() {
+                        let (pkg, sym) = split_pkg_sym(vm, &s);
+                        let _ = vm.get_or_create_glob(pkg, sym);
+                    }
                 }
             }
             if let Some(prev_id) = prev {
+                vm.heap.retain_id(prev_id);
                 Ok(Value::from_heap(prev_id))
             } else {
-                Ok(vm.heap.alloc_str_slice("STDOUT"))
+                let stdout_sym = vm.heap.alloc_str_slice("STDOUT");
+                let out_opt = resolve_io_id_ext(vm, stdout_sym);
+                vm.heap.release(stdout_sym);
+                if let Some(out_id) = out_opt {
+                    vm.heap.retain_id(out_id);
+                    Ok(Value::from_heap(out_id))
+                } else {
+                    Ok(vm.heap.alloc_str_slice("STDOUT"))
+                }
             }
         }
         BuiltinId::Select4 => builtin_select4(vm, &args, ctx),
@@ -1028,11 +1137,55 @@ fn call_builtin_rest(
                 None
             };
             if args.len() < 4 {
-                let arg0_ascii = args[0]
-                    .as_heap()
-                    .and_then(|sid| vm.heap.str_is_ascii(sid));
+                let ov_str = if !vm.overloads.is_empty() && vm.is_overloaded(args[0]) {
+                    Some(vm.overload_to_perl_string(args[0])?)
+                } else {
+                    None
+                };
+                if ov_str.is_none() && offset_arg >= 0 && len_arg.map_or(true, |l| l >= 0) {
+                    let str_sid = args[0].as_heap().and_then(|id| match vm.heap.get(id) {
+                        Some(HeapObj::Str(_)) => Some(id),
+                        Some(HeapObj::ScalarCell(inner)) => inner
+                            .as_heap()
+                            .filter(|&sid| matches!(vm.heap.get(sid), Some(HeapObj::Str(_)))),
+                        _ => None,
+                    });
+                    if let Some(sid) = str_sid {
+                        if let Some((bs, be)) = vm.heap.utf8_substr_range(
+                            sid,
+                            offset_arg as usize,
+                            len_arg.map(|l| l as usize),
+                        ) {
+                            let owned_or_small = match vm.heap.get(sid) {
+                                Some(HeapObj::Str(s)) => {
+                                    let slice = &s[bs..be];
+                                    if let Some(ss) = Value::from_small_str(slice) {
+                                        return Ok(ss);
+                                    }
+                                    Some(slice.to_owned())
+                                }
+                                _ => None,
+                            };
+                            if let Some(owned) = owned_or_small {
+                                return Ok(vm.heap.alloc_str(owned));
+                            }
+                        }
+                    }
+                }
+                let arg0_ascii = if ov_str.is_some() {
+                    None
+                } else {
+                    args[0]
+                        .as_heap()
+                        .and_then(|sid| vm.heap.str_is_ascii(sid))
+                };
                 let owned_slice = {
-                    let s = args[0].to_perl_string(&vm.heap, &vm.interner);
+                    let s_cow = if let Some(ref ov) = ov_str {
+                        std::borrow::Cow::Borrowed(ov.as_str())
+                    } else {
+                        args[0].to_perl_string(&vm.heap, &vm.interner)
+                    };
+                    let s = s_cow.as_ref();
                     if arg0_ascii.unwrap_or_else(|| s.is_ascii()) {
                         let total = s.len() as i64;
                         let start = if offset_arg < 0 {
@@ -1415,10 +1568,42 @@ fn call_builtin_rest(
             if s.chars().any(|c| (c as u32) > 0xFF) {
                 return Err("Wide character in hex\n".to_owned());
             }
-            let s = s.trim();
-            let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-            let val = u64::from_str_radix(s, 16).unwrap_or(0) as i64;
-            Ok(Value::from_i64(val, &mut vm.heap))
+            let s = s.trim_start();
+            let rest = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .or_else(|| s.strip_prefix('x'))
+                .or_else(|| s.strip_prefix('X'))
+                .unwrap_or(s);
+            let rest = rest.strip_prefix('_').unwrap_or(rest);
+            let mut acc_u64: u64 = 0;
+            let mut acc_f64: f64 = 0.0;
+            let mut overflowed = false;
+            for ch in rest.chars() {
+                if ch == '_' {
+                    continue;
+                }
+                let Some(d) = ch.to_digit(16) else {
+                    break;
+                };
+                if !overflowed {
+                    if let Some(m) = acc_u64.checked_mul(16).and_then(|v| v.checked_add(d as u64)) {
+                        acc_u64 = m;
+                    } else {
+                        overflowed = true;
+                        acc_f64 = (acc_u64 as f64) * 16.0 + (d as f64);
+                    }
+                } else {
+                    acc_f64 = acc_f64 * 16.0 + (d as f64);
+                }
+            }
+            if overflowed {
+                Ok(vm.num_to_value(acc_f64))
+            } else if acc_u64 <= i64::MAX as u64 {
+                Ok(Value::from_i64(acc_u64 as i64, &mut vm.heap))
+            } else {
+                Ok(vm.num_to_value(acc_u64 as f64))
+            }
         }
         BuiltinId::Oct => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
@@ -1426,16 +1611,62 @@ fn call_builtin_rest(
             if s.chars().any(|c| (c as u32) > 0xFF) {
                 return Err("Wide character in oct\n".to_owned());
             }
-            let s = s.trim();
-            let val = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                u64::from_str_radix(h, 16).unwrap_or(0) as i64
-            } else if let Some(b) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-                u64::from_str_radix(b, 2).unwrap_or(0) as i64
+            let s = s.trim_start();
+            let (radix, rest): (u32, &str) = if let Some(h) = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .or_else(|| s.strip_prefix('x'))
+                .or_else(|| s.strip_prefix('X'))
+            {
+                (16, h)
+            } else if let Some(b) = s
+                .strip_prefix("0b")
+                .or_else(|| s.strip_prefix("0B"))
+                .or_else(|| s.strip_prefix('b'))
+                .or_else(|| s.strip_prefix('B'))
+            {
+                (2, b)
+            } else if let Some(o) = s
+                .strip_prefix("0o")
+                .or_else(|| s.strip_prefix("0O"))
+                .or_else(|| s.strip_prefix('o'))
+                .or_else(|| s.strip_prefix('O'))
+            {
+                (8, o)
+            } else if let Some(o) = s.strip_prefix('0') {
+                (8, o)
             } else {
-                let s = s.strip_prefix('0').unwrap_or(s);
-                u64::from_str_radix(s, 8).unwrap_or(0) as i64
+                (8, s)
             };
-            Ok(Value::from_i64(val, &mut vm.heap))
+            let rest = rest.strip_prefix('_').unwrap_or(rest);
+            let mut acc_u64: u64 = 0;
+            let mut acc_f64: f64 = 0.0;
+            let mut overflowed = false;
+            for ch in rest.chars() {
+                if ch == '_' {
+                    continue;
+                }
+                let Some(d) = ch.to_digit(radix) else {
+                    break;
+                };
+                if !overflowed {
+                    if let Some(m) = acc_u64.checked_mul(radix as u64).and_then(|v| v.checked_add(d as u64)) {
+                        acc_u64 = m;
+                    } else {
+                        overflowed = true;
+                        acc_f64 = (acc_u64 as f64) * (radix as f64) + (d as f64);
+                    }
+                } else {
+                    acc_f64 = acc_f64 * (radix as f64) + (d as f64);
+                }
+            }
+            if overflowed {
+                Ok(vm.num_to_value(acc_f64))
+            } else if acc_u64 <= i64::MAX as u64 {
+                Ok(Value::from_i64(acc_u64 as i64, &mut vm.heap))
+            } else {
+                Ok(vm.num_to_value(acc_u64 as f64))
+            }
         }
         BuiltinId::Reverse => {
             if ctx == Context::List {
@@ -1446,6 +1677,18 @@ fn call_builtin_rest(
                 }
                 Ok(Value::from_i48_unchecked(vm.list_buf.len() as i64))
             } else {
+                if args.is_empty() {
+                    let us = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+                    let s = us.to_perl_string(&vm.heap, &vm.interner);
+                    if s.is_ascii() {
+                        let mut bytes = s.as_bytes().to_vec();
+                        bytes.reverse();
+                        let rev = unsafe { String::from_utf8_unchecked(bytes) };
+                        return Ok(vm.heap.alloc_str(rev));
+                    }
+                    let rev: String = s.chars().rev().collect();
+                    return Ok(vm.heap.alloc_str(rev));
+                }
                 if args.len() == 1 {
                     let s = args[0].to_perl_string(&vm.heap, &vm.interner);
                     if s.is_ascii() {
@@ -1525,8 +1768,85 @@ fn call_builtin_rest(
                 .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let limit = args.get(2).map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
 
-            // Zero-intermediate-Vec fast path for `split(' ', $_)` (used by `-n -a`)!
+            // Zero-intermediate-Vec fast path for `split('', $s)` / `split(//, $s)` and `split(' ', $_)`!
             if let Some(pv) = pat_val {
+                let is_empty_pat = pv
+                    .as_small_str()
+                    .map(|(_, l)| l == 0)
+                    .unwrap_or_else(|| {
+                        if let Some(id) = pv.as_heap() {
+                            match vm.heap.get(id) {
+                                Some(HeapObj::Str(s)) => s.is_empty(),
+                                Some(HeapObj::Regex(r)) => r.pattern.is_empty(),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    });
+                if is_empty_pat && limit == 0 {
+                    vm.list_buf.clear();
+                    if let Some((b, l)) = str_val.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        let mut count = 0i64;
+                        if s.is_ascii() {
+                            for &ch in &b[..l] {
+                                count += 1;
+                                if ctx == Context::List {
+                                    vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(&[ch]) });
+                                }
+                            }
+                        } else {
+                            for ch in s.chars() {
+                                count += 1;
+                                if ctx == Context::List {
+                                    let mut u = [0u8; 4];
+                                    let enc = ch.encode_utf8(&mut u);
+                                    vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
+                                }
+                            }
+                        }
+                        return Ok(Value::from_i48_unchecked(count));
+                    }
+                    if let Some(sid) = str_val.as_heap() {
+                        if let Some(st) = vm.heap.str_encoding_state(sid) {
+                            if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
+                                let mut count = 0i64;
+                                if st == 1 {
+                                    let bytes = s.as_bytes();
+                                    count = bytes.len() as i64;
+                                    if ctx == Context::List {
+                                        vm.list_buf.reserve(bytes.len());
+                                        for &ch in bytes {
+                                            vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(&[ch]) });
+                                        }
+                                    }
+                                } else {
+                                    for ch in s.chars() {
+                                        count += 1;
+                                        if ctx == Context::List {
+                                            let mut u = [0u8; 4];
+                                            let enc = ch.encode_utf8(&mut u);
+                                            vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
+                                        }
+                                    }
+                                }
+                                return Ok(Value::from_i48_unchecked(count));
+                            }
+                        }
+                    }
+                    let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let mut count = 0i64;
+                    for ch in text.chars() {
+                        count += 1;
+                        if ctx == Context::List {
+                            let mut u = [0u8; 4];
+                            let enc = ch.encode_utf8(&mut u);
+                            vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
+                        }
+                    }
+                    return Ok(Value::from_i48_unchecked(count));
+                }
                 let is_space = pv
                     .as_small_str()
                     .map(|(b, l)| l == 1 && b[0] == b' ')
@@ -1672,6 +1992,13 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
+            if args.len() > 1 && vm.readonly_ids.contains(&arr_id) {
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
             for &v in &args[1..] {
                 vm.heap.retain(v);
             }
@@ -1692,6 +2019,13 @@ fn call_builtin_rest(
             let Some(id) = arr_id else {
                 return Ok(Value::UNDEF);
             };
+            if vm.readonly_ids.contains(&id) {
+                return Err(format!(
+                    "Modification of a read-only value attempted at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
             let popped = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(id) {
                 arr.pop()
             } else {
@@ -2111,27 +2445,91 @@ fn call_builtin_rest(
             Ok(Value::from_i64(n as i64, &mut vm.heap))
         }
         BuiltinId::Sqrt => {
-            let n = args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap);
+            let n = args
+                .first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
+                .to_f64(&vm.heap);
+            if n < 0.0 {
+                return Err(format!(
+                    "Can't take sqrt of {} at {} line {}.\n",
+                    n,
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
             Ok(Value::from_f64(n.sqrt()))
         }
-        BuiltinId::Sin => Ok(Value::from_f64(args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap).sin())),
-        BuiltinId::Cos => Ok(Value::from_f64(args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap).cos())),
+        BuiltinId::Sin => Ok(Value::from_f64(
+            args.first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
+                .to_f64(&vm.heap)
+                .sin(),
+        )),
+        BuiltinId::Cos => Ok(Value::from_f64(
+            args.first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
+                .to_f64(&vm.heap)
+                .cos(),
+        )),
         BuiltinId::Atan2 => {
             let y = args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap);
             let x = args.get(1).copied().unwrap_or(Value::ZERO).to_f64(&vm.heap);
             Ok(Value::from_f64(y.atan2(x)))
         }
-        BuiltinId::Exp => Ok(Value::from_f64(args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap).exp())),
-        BuiltinId::Log => Ok(Value::from_f64(args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap).ln())),
+        BuiltinId::Exp => Ok(Value::from_f64(
+            args.first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
+                .to_f64(&vm.heap)
+                .exp(),
+        )),
+        BuiltinId::Log => {
+            let n = args
+                .first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
+                .to_f64(&vm.heap);
+            if n <= 0.0 {
+                return Err(format!(
+                    "Can't take log of {} at {} line {}.\n",
+                    n,
+                    vm.current_file(),
+                    vm.current_line()
+                ));
+            }
+            Ok(Value::from_f64(n.ln()))
+        }
         BuiltinId::Rand => {
             let max = args.first().copied().map(|v| v.to_f64(&vm.heap)).unwrap_or(1.0);
             let max = if max == 0.0 { 1.0 } else { max };
             Ok(Value::from_f64(vm.next_rand() * max))
         }
         BuiltinId::Srand => {
-            let seed = args.first().map(|v| v.to_i64(&vm.heap) as u64).unwrap_or_else(crate::platform::unix_time_nanos);
-            vm.rng_state = seed.max(1);
-            Ok(Value::from_i64(seed as i64, &mut vm.heap))
+            let seed = if let Some(arg) = args.first() {
+                let f = arg.to_f64(&vm.heap);
+                if f.is_finite() && (f >= 18446744073709551616.0 || f < -9223372036854775808.0) {
+                    let msg = format!(
+                        "Integer overflow in srand at {} line {}.\n",
+                        vm.current_file(),
+                        vm.current_line()
+                    );
+                    let _ = vm.emit_runtime_warning(msg);
+                }
+                arg.to_i64(&vm.heap) as u64
+            } else {
+                crate::platform::unix_time_nanos()
+                    ^ ((crate::platform::process_id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            };
+            vm.rng_seeded = true;
+            vm.rng_state = ((seed & 0xFFFF_FFFF) << 16) | 0x330E;
+            if seed == 0 {
+                Ok(vm.heap.alloc_str("0 but true".to_owned()))
+            } else {
+                Ok(Value::from_i64(seed as i64, &mut vm.heap))
+            }
         }
         BuiltinId::Defined => {
             let v = args
@@ -2224,19 +2622,36 @@ fn call_builtin_rest(
             Err(format!("\x00EXIT:{}", code))
         }
         BuiltinId::Sleep => {
-            let secs = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
-            crate::platform::sleep_secs(secs);
-            Ok(Value::from_i64(secs.max(0.0) as i64, &mut vm.heap))
+            if let Some(v) = args.first() {
+                let secs = v.to_f64(&vm.heap);
+                let slept = crate::platform::os_sleep_interruptible(secs);
+                Ok(Value::from_i64(slept.max(0.0) as i64, &mut vm.heap))
+            } else {
+                let mut total = 0.0f64;
+                while !crate::platform::has_pending_signals() {
+                    total += crate::platform::os_sleep_interruptible(1.0);
+                }
+                Ok(Value::from_i64(total.max(0.0) as i64, &mut vm.heap))
+            }
         }
         BuiltinId::Time => {
             let secs = crate::platform::unix_time_secs();
             Ok(Value::from_i64(secs, &mut vm.heap))
         }
         BuiltinId::Localtime | BuiltinId::Gmtime => {
-            let ts = args
-                .first()
-                .map(|v| v.to_i64(&vm.heap))
-                .unwrap_or_else(crate::platform::unix_time_secs);
+            let ts = if let Some(v) = args.first() {
+                let f = v.to_f64(&vm.heap);
+                if !f.is_finite() || f.abs() > 67_768_036_191_676_799.0 {
+                    if ctx == Context::List {
+                        vm.list_buf.clear();
+                        return Ok(Value::ZERO);
+                    }
+                    return Ok(Value::UNDEF);
+                }
+                v.to_i64(&vm.heap)
+            } else {
+                crate::platform::unix_time_secs()
+            };
             let (sec, min, hour, mday, mon, year, wday, yday) = epoch_to_tm(ts);
             if ctx == Context::List {
                 vm.list_buf.clear();
@@ -2264,28 +2679,55 @@ fn call_builtin_rest(
             if args.is_empty() {
                 return Ok(Value::ZERO);
             }
-            let status = if args.len() == 1 {
+            let mut command = if args.len() == 1 {
                 let cmd = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                Command::new("sh").arg("-c").arg(&cmd).status()
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(&cmd);
+                c
             } else {
                 let prog = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
                 let rest: Vec<String> = args[1..]
                     .iter()
                     .map(|a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
                     .collect();
-                Command::new(&prog).args(&rest).status()
+                let mut c = Command::new(&prog);
+                c.args(&rest);
+                c
             };
-            let code = match status {
-                Ok(s) => {
-                    #[cfg(unix)]
-                    {
-                        s.into_raw()
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            let code: i32 = match command.spawn() {
+                Ok(child) => {
+                    let cpid = child.id() as i32;
+                    let mut out_code = -1i32;
+                    loop {
+                        match crate::platform::os_waitpid(cpid, 0) {
+                            Ok((_, raw)) => {
+                                std::mem::forget(child);
+                                out_code = raw;
+                                break;
+                            }
+                            Err(4) => {
+                                if vm.has_sig_handlers && crate::platform::has_pending_signals() {
+                                    vm.dispatch_pending_signals()?;
+                                }
+                            }
+                            Err(errno) => {
+                                std::mem::forget(child);
+                                set_os_errno(vm, errno);
+                                break;
+                            }
+                        }
                     }
-                    #[cfg(not(unix))]
-                    {
-                        s.code().unwrap_or(1) << 8
-                    }
+                    out_code
                 }
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(2));
+                    -1
+                }
+            };
+            #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+            let code: i32 = match command.status() {
+                Ok(s) => s.code().unwrap_or(1) << 8,
                 Err(e) => {
                     set_os_errno(vm, e.raw_os_error().unwrap_or(2));
                     -1
@@ -2295,7 +2737,38 @@ fn call_builtin_rest(
             Ok(Value::from_i48_unchecked(code as i64))
         }
         BuiltinId::Exec => {
-            Err("exec not supported in embedded mode".to_owned())
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            {
+                if vm.capture_stdout.is_some() {
+                    return Err("exec not supported in embedded mode".to_owned());
+                }
+                if args.is_empty() {
+                    return Ok(Value::FALSE);
+                }
+                use std::os::unix::process::CommandExt;
+                let mut command = if args.len() == 1 {
+                    let cmd = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let mut c = Command::new("sh");
+                    c.arg("-c").arg(&cmd);
+                    c
+                } else {
+                    let prog = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let rest: Vec<String> = args[1..]
+                        .iter()
+                        .map(|a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                        .collect();
+                    let mut c = Command::new(&prog);
+                    c.args(&rest);
+                    c
+                };
+                let err = command.exec();
+                set_os_errno(vm, err.raw_os_error().unwrap_or(2));
+                Ok(Value::FALSE)
+            }
+            #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+            {
+                Err("exec not supported in embedded mode".to_owned())
+            }
         }
         BuiltinId::Stat | BuiltinId::Lstat => {
             let Some(p) = args.first() else {
@@ -2373,18 +2846,32 @@ fn call_builtin_rest(
             Ok(Value::from_bool(fs::rename(&a, &b).is_ok()))
         }
         BuiltinId::Mkdir => {
-            let Some(p) = args.first() else {
-                return Ok(Value::ZERO);
-            };
+            let p = args
+                .first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            Ok(Value::from_bool(fs::create_dir(&path).is_ok()))
+            match fs::create_dir(&path) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(17));
+                    Ok(Value::FALSE)
+                }
+            }
         }
         BuiltinId::Rmdir => {
-            let Some(p) = args.first() else {
-                return Ok(Value::ZERO);
-            };
+            let p = args
+                .first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            Ok(Value::from_bool(fs::remove_dir(&path).is_ok()))
+            match fs::remove_dir(&path) {
+                Ok(()) => Ok(Value::ONE),
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(2));
+                    Ok(Value::FALSE)
+                }
+            }
         }
         BuiltinId::Chdir => {
             let path = args
@@ -2487,9 +2974,13 @@ fn call_builtin_rest(
             let pat = args
                 .first()
                 .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                .unwrap_or_default();
-            let results = simple_glob(&pat);
+                .unwrap_or_else(|| {
+                    vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE)
+                        .to_perl_string(&vm.heap, &vm.interner)
+                        .into_owned()
+                });
             if ctx == Context::List {
+                let results = simple_glob(&pat);
                 let n = results.len() as i64;
                 vm.list_buf.clear();
                 for r in results {
@@ -2498,9 +2989,18 @@ fn call_builtin_rest(
                 }
                 Ok(Value::from_i48_unchecked(n))
             } else {
-                match results.into_iter().next() {
+                let key = vm.current_callsite_key();
+                if !vm.glob_iters.contains_key(&key) {
+                    let results = simple_glob(&pat);
+                    vm.glob_iters.insert(key, results.into_iter());
+                }
+                let next_item = vm.glob_iters.get_mut(&key).and_then(|it| it.next());
+                match next_item {
                     Some(s) => Ok(vm.heap.alloc_str(s)),
-                    None => Ok(Value::UNDEF),
+                    None => {
+                        vm.glob_iters.remove(&key);
+                        Ok(Value::UNDEF)
+                    }
                 }
             }
         }
@@ -3225,14 +3725,21 @@ fn builtin_fork(vm: &mut Vm) -> VmResult<Value> {
 }
 
 fn builtin_wait(vm: &mut Vm) -> VmResult<Value> {
-    match crate::platform::os_waitpid(-1, 0) {
-        Ok((pid, status)) => {
-            vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(status as i64));
-            Ok(Value::from_i64(pid as i64, &mut vm.heap))
-        }
-        Err(errno) => {
-            set_os_errno(vm, errno);
-            Ok(Value::from_i48_unchecked(-1))
+    loop {
+        match crate::platform::os_waitpid(-1, 0) {
+            Ok((pid, status)) => {
+                vm.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(status as i64));
+                return Ok(Value::from_i64(pid as i64, &mut vm.heap));
+            }
+            Err(4) => {
+                if vm.has_sig_handlers && crate::platform::has_pending_signals() {
+                    vm.dispatch_pending_signals()?;
+                }
+            }
+            Err(errno) => {
+                set_os_errno(vm, errno);
+                return Ok(Value::from_i48_unchecked(-1));
+            }
         }
     }
 }
@@ -3240,20 +3747,27 @@ fn builtin_wait(vm: &mut Vm) -> VmResult<Value> {
 fn builtin_waitpid(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let pid = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(-1);
     let flags = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
-    match crate::platform::os_waitpid(pid, flags) {
-        Ok((reaped, status)) => {
-            if reaped > 0 {
-                vm.set_global_scalar(
-                    SymId::MAIN,
-                    SymId::CHILD_ERR,
-                    Value::from_i48_unchecked(status as i64),
-                );
+    loop {
+        match crate::platform::os_waitpid(pid, flags) {
+            Ok((reaped, status)) => {
+                if reaped > 0 {
+                    vm.set_global_scalar(
+                        SymId::MAIN,
+                        SymId::CHILD_ERR,
+                        Value::from_i48_unchecked(status as i64),
+                    );
+                }
+                return Ok(Value::from_i64(reaped as i64, &mut vm.heap));
             }
-            Ok(Value::from_i64(reaped as i64, &mut vm.heap))
-        }
-        Err(errno) => {
-            set_os_errno(vm, errno);
-            Ok(Value::from_i48_unchecked(-1))
+            Err(4) => {
+                if vm.has_sig_handlers && crate::platform::has_pending_signals() {
+                    vm.dispatch_pending_signals()?;
+                }
+            }
+            Err(errno) => {
+                set_os_errno(vm, errno);
+                return Ok(Value::from_i48_unchecked(-1));
+            }
         }
     }
 }
@@ -3312,6 +3826,13 @@ fn builtin_kill(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     };
     let mut sent = 0i64;
     for &pv in &args[1..] {
+        if !pv.looks_like_number(&vm.heap) {
+            return Err(format!(
+                "Can't kill a non-numeric process ID at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
         let raw_pid = pv.to_i64(&vm.heap) as i32;
         let target_pid = if pgrp && raw_pid > 0 { -raw_pid } else { raw_pid };
         match crate::platform::os_kill(target_pid, sig_num) {
@@ -3677,18 +4198,43 @@ fn extract_select_buf(vm: &Vm, arg: Value) -> SelectBuf {
 }
 
 fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
+    let check_select_writable = |vm: &Vm, arg: Value, buf: &SelectBuf| -> VmResult<()> {
+        if buf.as_slice().is_empty() {
+            return Ok(());
+        }
+        let is_writable = match arg.as_heap() {
+            Some(id) if !vm.readonly_ids.contains(&id) => {
+                matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. }))
+            }
+            _ => false,
+        };
+        if !is_writable {
+            return Err(format!(
+                "Modification of a read-only value attempted at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            ));
+        }
+        Ok(())
+    };
     let mut r_vec = if args.first().map(|v| v.is_defined(&vm.heap)).unwrap_or(false) {
-        Some(extract_select_buf(vm, args[0]))
+        let b = extract_select_buf(vm, args[0]);
+        check_select_writable(vm, args[0], &b)?;
+        Some(b)
     } else {
         None
     };
     let mut w_vec = if args.get(1).map(|v| v.is_defined(&vm.heap)).unwrap_or(false) {
-        Some(extract_select_buf(vm, args[1]))
+        let b = extract_select_buf(vm, args[1]);
+        check_select_writable(vm, args[1], &b)?;
+        Some(b)
     } else {
         None
     };
     let mut e_vec = if args.get(2).map(|v| v.is_defined(&vm.heap)).unwrap_or(false) {
-        Some(extract_select_buf(vm, args[2]))
+        let b = extract_select_buf(vm, args[2]);
+        check_select_writable(vm, args[2], &b)?;
+        Some(b)
     } else {
         None
     };
@@ -4530,6 +5076,21 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() == 2 {
         let raw_spec = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
         let trimmed = raw_spec.trim();
+        if trimmed == ">-" || trimmed == "<-" || trimmed == "-" {
+            let is_write = trimmed == ">-";
+            let std_sym = if is_write { SymId::STDOUT } else { SymId::STDIN };
+            let res_io = vm
+                .get_std_io(std_sym)
+                .and_then(|src_id| match vm.heap.get_mut(src_id) {
+                    Some(HeapObj::Io(src_io)) => src_io.dup_handle(!is_write, is_write).ok(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| if is_write { IoObj::stdout() } else { IoObj::stdin() });
+            let io_id = vm.heap.alloc_io(res_io);
+            store_fh_arg(vm, args[0], io_id);
+            vm.heap.release_id(io_id);
+            return Ok(Value::ONE);
+        }
         if trimmed == "-|" || trimmed == "|-" {
             let is_read = trimmed == "-|";
             if vm.capture_stdout.is_some() {
@@ -4644,6 +5205,16 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
         if let Some(src_id) = resolve_io_id_ext(vm, target_val) {
             if let Some(HeapObj::Io(src_io)) = vm.heap.get_mut(src_id) {
+                // On fdopen (`<&=` / `>&=`) of a popen handle, detach child wait ownership from src
+                // so closing the original handle doesn't block waiting on the dupped process.
+                if is_fdopen {
+                    match &mut src_io.inner {
+                        IoInner::PipeRead(_, ref mut ch) | IoInner::PipeWrite(_, ref mut ch) => {
+                            let _ = ch.take();
+                        }
+                        _ => {}
+                    }
+                }
                 match src_io.dup_handle(readable, writable) {
                     Ok(obj) => res_io = Some(obj),
                     Err(e) => err_no = e.raw_os_error().unwrap_or(9),
@@ -4701,6 +5272,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         return Ok(Value::ONE);
     }
 
+    let mut pipe_child_pid: Option<u32> = None;
     let io_obj = if let Some(cell_id) = target_val
         .as_ref_target(&vm.heap)
         .filter(|&id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))))
@@ -4737,6 +5309,13 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     } else {
         let target = target_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
         if base_mode == "-|" {
+            if args.len() <= 3 && target.trim().is_empty() {
+                set_os_errno(vm, 22);
+                if target_owned {
+                    vm.heap.release(target_val);
+                }
+                return Ok(Value::UNDEF);
+            }
             let mut cmd = if args.len() > 3 {
                 let mut c = Command::new(&target);
                 for a in &args[3..] {
@@ -4759,11 +5338,19 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             };
             let mut io = IoObj::from_in_memory_read(Vec::new());
+            pipe_child_pid = Some(child.id());
             let stdout = child.stdout.take().unwrap();
             io.inner = IoInner::PipeRead(stdout, Some(child));
             io.name = target;
             io
         } else if base_mode == "|-" {
+            if args.len() <= 3 && target.trim().is_empty() {
+                set_os_errno(vm, 22);
+                if target_owned {
+                    vm.heap.release(target_val);
+                }
+                return Ok(Value::UNDEF);
+            }
             let mut cmd = if args.len() > 3 {
                 let mut c = Command::new(&target);
                 for a in &args[3..] {
@@ -4786,6 +5373,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             };
             let mut io = IoObj::from_in_memory_write(None);
+            pipe_child_pid = Some(child.id());
             let stdin = child.stdin.take().unwrap();
             io.inner = IoInner::PipeWrite(stdin, Some(child));
             io.name = target;
@@ -4819,7 +5407,11 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let io_id = vm.heap.alloc(HeapObj::Io(Box::new(io_obj)));
     store_fh_arg(vm, args[0], io_id);
     vm.heap.release_id(io_id);
-    Ok(Value::ONE)
+    if let Some(pid) = pipe_child_pid {
+        Ok(Value::from_i64(pid as i64, &mut vm.heap))
+    } else {
+        Ok(Value::ONE)
+    }
 }
 
 pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
@@ -4967,7 +5559,7 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
 }
 
 /// Full classic Perl `sprintf` formatting (`%s`, `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%b`, `%f`, `%e`, `%E`, `%g`, `%G`, `%c`, `%vd`, `%%`, POSIX `%N$` and `*N$`).
-pub fn perl_sprintf(vm: &Vm, fmt: &str, args: &[Value]) -> String {
+pub fn perl_sprintf(vm: &Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut i = 0usize;
@@ -5066,6 +5658,9 @@ pub fn perl_sprintf(vm: &Vm, fmt: &str, args: &[Value]) -> String {
                 i += 1;
             }
             if i > start {
+                if w > (i32::MAX as usize) / 2 {
+                    return Err("Integer overflow in format string for sprintf\n".to_owned());
+                }
                 width = Some(w);
             }
         }
@@ -5281,7 +5876,7 @@ pub fn perl_sprintf(vm: &Vm, fmt: &str, args: &[Value]) -> String {
         out.push_str(&raw);
     }
 
-    out
+    Ok(out)
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -6177,6 +6772,19 @@ fn perl_unpack_slice(
 }
 
 fn simple_glob(pat: &str) -> Vec<String> {
+    if pat == "~" || pat.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            let expanded = if pat == "~" {
+                home
+            } else {
+                format!("{}{}", home.trim_end_matches('/'), &pat[1..])
+            };
+            if !expanded.contains('*') && !expanded.contains('?') {
+                return vec![expanded];
+            }
+            return simple_glob(&expanded);
+        }
+    }
     let dir = std::path::Path::new(pat)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

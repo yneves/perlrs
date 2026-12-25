@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>perlrs(1) — Classic Perl 5 Runtime in Rust &amp; WebAssembly</title>
-  <meta name="description" content="A fast, leak-free Classic Perl 5 runtime written from scratch in pure Rust, running natively and in the browser via WebAssembly. Includes an interactive playground and 25 verified Perl one-liners.">
+  <meta name="description" content="A fast, leak-free Classic Perl 5 runtime written from scratch in pure Rust, running natively and in the browser via WebAssembly. Includes an interactive playground and 50 verified Perl one-liners.">
   <link rel="canonical" href="https://yneves.com/perlrs" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://yneves.com/perlrs" />
   <meta property="og:title" content="perlrs(1) — Classic Perl 5 Runtime in Rust & WebAssembly" />
-  <meta property="og:description" content="Zero-leak Classic Perl 5 runtime in pure Rust (2.06x–33.93x faster than perl v5.34.1), running natively and in the browser via WebAssembly. Interactive playground + 25 verified one-liners." />
+  <meta property="og:description" content="Zero-leak Classic Perl 5 runtime in pure Rust (2.06x–33.93x faster than perl v5.34.1), running natively and in the browser via WebAssembly. Interactive playground + 50 verified one-liners." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%232b4c7e'/%3E%3Crect x='2' y='2' width='28' height='28' rx='2' fill='%23ffffff'/%3E%3Ctext x='16' y='20' font-family='monospace' font-size='11' font-weight='700' text-anchor='middle' fill='%231f3961'%3E%25%24%3A%3A%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./style.css">
 </head>
@@ -29,7 +29,7 @@
           <span id="wasm-status-text">WASM: loading...</span>
         </span>
         <a class="topbar-link" href="#playground">Playground</a>
-        <a class="topbar-link" href="#oneliners">One-Liners (25)</a>
+        <a class="topbar-link" href="#oneliners">One-Liners (50)</a>
         <a class="topbar-link" href="https://github.com/yneves/perlrs" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
@@ -94,7 +94,7 @@
         </div>
         <div class="stat-box">
           <div class="stat-val">21/25 cliffs</div>
-          <div class="stat-lbl">Perl 5 Cliffs Broken</div>
+          <div class="stat-lbl">Perl 5 Cliffs Surpassed</div>
         </div>
         <div class="stat-box">
           <div class="stat-val" id="wasm-size-stat">— KB</div>
@@ -180,7 +180,7 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
 
       <h2 class="pod-head" id="oneliners">ONE-LINERS</h2>
       <p>
-        25 classic Perl 5 one-liners verified directly against <code class="inline-code">perlrs.wasm</code>. Click <strong>Run</strong> to execute in place, or <strong>Open in playground</strong> to edit and inspect disassembly.
+        50 classic &amp; hardcore Perl 5 one-liners verified directly against <code class="inline-code">perlrs.wasm</code> and C <code class="inline-code">perl v5.34.1</code>. Click <strong>Run</strong> to execute in place, or <strong>Open in playground</strong> to edit and inspect disassembly.
       </p>
 
       <div class="ol-controls">
@@ -256,7 +256,7 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
         </tbody>
       </table>
       <p>
-        With <code class="inline-code">PERLRS_NO_JIT=1</code> (pure bytecode interpreter, same engine as WASM), all 50/50 benchmarks still pass <code class="inline-code">&ge; 2&times;</code> faster (<strong>2.12&times;–5.24&times;</strong>) and strictly lighter RSS. Across the full <strong>125-workload</strong> benchmark suite: <strong>25/25</strong> iconic classic Perl 5 programs match exact stdout and beat Perl 5 on wall-time speed in both JIT and <code class="inline-code">--no-jit</code> (<strong>1.74&times; JIT / 1.60&times; no-JIT geomean</strong>, Spectral-Norm/MatMul <strong>9.27&times;</strong>, Mandelbrot <strong>6.99&times;</strong>), <strong>25/25</strong> boundary gauntlet scripts survive under 8 s / 1 GB limits vs <strong>4/25</strong> for classic Perl 5 (<strong>21/25</strong> cliffs broken: up to <strong>&gt; 421.5&times;</strong> ReDoS, <strong>&gt; 203.0&times;</strong> less RAM on cyclic leaks), and <strong>25/25</strong> differential stress workloads pass on both JIT and <code class="inline-code">--no-jit</code> (<strong>1.43&times; geomean</strong>).
+        With <code class="inline-code">PERLRS_NO_JIT=1</code> (pure bytecode interpreter, same engine as WASM), all 50/50 benchmarks still pass <code class="inline-code">&ge; 2&times;</code> faster (<strong>2.12&times;–5.24&times;</strong>) and strictly lighter RSS. Across the full <strong>125-workload</strong> benchmark suite: <strong>25/25</strong> classic Perl 5 programs match exact stdout and beat Perl 5 on wall-time speed in both JIT and <code class="inline-code">--no-jit</code> (<strong>1.74&times; JIT / 1.60&times; no-JIT geomean</strong>, Spectral-Norm/MatMul <strong>9.27&times;</strong>, Mandelbrot <strong>6.99&times;</strong>), <strong>25/25</strong> boundary stress workloads survive under 8 s / 1 GB limits vs <strong>4/25</strong> for classic Perl 5 (<strong>21/25</strong> cliffs surpassed: up to <strong>&gt; 421.5&times;</strong> ReDoS, <strong>&gt; 203.0&times;</strong> less RAM on cyclic leaks), and <strong>25/25</strong> differential stress workloads pass on both JIT and <code class="inline-code">--no-jit</code> (<strong>1.43&times; geomean</strong>).
       </p>
 
       <h2 class="pod-head" id="cycle-gc">CYCLE COLLECTION</h2>
@@ -295,9 +295,9 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
             <td>60 differential vs <code class="inline-code">perl v5.34.1</code>, 8 cycle/leak, 12 security (incl. fuzzer), 9 unit, 4 lib.</td>
           </tr>
           <tr>
-            <td>Iconic classics &amp; boundary gauntlet (<code class="inline-code">benchmarks/</code>)</td>
+            <td>Classic workloads &amp; boundary stress (<code class="inline-code">benchmarks/</code>)</td>
             <td><span class="badge-pass">50/50 PASS</span></td>
-            <td>25/25 classic Perl 5 programs stdout+rc exact &amp; faster (1.74&times; JIT / 1.60&times; no-JIT geomean) + 25/25 boundary cliffs survived (Perl 5: 4/25).</td>
+            <td>25/25 classic Perl 5 programs stdout+rc exact &amp; faster (1.74&times; JIT / 1.60&times; no-JIT geomean) + 25/25 boundary stress stages survived (Perl 5: 4/25).</td>
           </tr>
           <tr>
             <td>Differential stress suite (<code class="inline-code">benchmarks/stress/run.sh</code>)</td>

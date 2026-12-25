@@ -903,20 +903,63 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             let pairs = [
                 ("osname", osname),
                 ("archname", std::env::consts::ARCH),
+                ("myuname", osname),
+                ("osvers", "20.0.0"),
                 ("path_sep", ":"),
                 ("exe_ext", ""),
+                ("_exe", ""),
+                ("ccflags", ""),
                 ("useperlio", "define"),
                 ("useithreads", ""),
+                ("use64bitint", "define"),
+                ("use64bitall", "define"),
+                ("d_quad", "define"),
+                ("d_double_style_ieee", "define"),
+                ("d_double_has_inf", "define"),
+                ("d_double_has_nan", "define"),
                 ("d_symlink", "define"),
                 ("d_readlink", "define"),
                 ("d_fork", "define"),
+                ("d_pipe", "define"),
+                ("d_waitpid", "define"),
+                ("d_getppid", "define"),
+                ("d_getpgrp", "define"),
+                ("d_setpgrp", "define"),
+                ("d_killpg", "define"),
                 ("d_alarm", "define"),
+                ("d_select", "define"),
+                ("d_fcntl", "define"),
+                ("d_flock", "define"),
+                ("d_socket", "define"),
+                ("d_truncate", "define"),
+                ("d_chown", "define"),
+                ("d_link", "define"),
+                ("d_umask", "define"),
+                ("d_times", "define"),
+                ("d_utime", "define"),
+                ("d_getgr", "define"),
+                ("d_getpw", "define"),
+                ("d_telldir", "define"),
+                ("d_seekdir", "define"),
+                ("d_fchdir", "define"),
+                ("i_pwd", "define"),
                 ("ivsize", "8"),
+                ("uvsize", "8"),
+                ("longsize", "8"),
+                ("intsize", "4"),
+                ("shortsize", "2"),
+                ("doublesize", "8"),
+                ("lseeksize", "8"),
                 ("nvsize", "8"),
                 ("ptrsize", "8"),
+                ("ivtype", "long"),
+                ("uvtype", "unsigned long"),
+                ("nvtype", "double"),
+                ("byteorder", "12345678"),
                 ("version", "5.34.1"),
                 ("extensions", ""),
                 ("sig_name", "ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM"),
+                ("sig_num", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"),
             ];
             for (k, v) in pairs {
                 let val = vm.heap.alloc_str_slice(v);
@@ -2027,24 +2070,23 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
 // Test::More (classic TAP output!)
 // =========================================================================
 
-fn utf8_cell_str(vm: &Vm, v: Value) -> String {
+fn utf8_cell_str(vm: &mut Vm, v: Value) -> VmResult<String> {
     if let Some(id) = v.as_heap() {
-        if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(id) {
-            return inner.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
+            let rv = vm.read_cell_maybe_tied(id)?;
+            let s = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            vm.heap.release(rv);
+            return Ok(s);
         }
     }
-    v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    Ok(v.to_perl_string(&vm.heap, &vm.interner).into_owned())
 }
 
 fn utf8_identity(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     if let Some(id) = v.as_heap() {
-        if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(id) {
-            let rv = *inner;
-            if rv.is_heap() {
-                vm.heap.retain(rv);
-            }
-            return Ok(rv);
+        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
+            return vm.read_cell_maybe_tied(id);
         }
         vm.heap.retain(v);
     }
@@ -2053,14 +2095,14 @@ fn utf8_identity(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
 
 fn utf8_upgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let s = utf8_cell_str(vm, v);
+    let s = utf8_cell_str(vm, v)?;
     let byte_len = s.len() as i64;
     if let Some(id) = v.as_heap() {
         if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
             let sid = vm.heap.alloc(HeapObj::Str(s));
             let nv = Value::from_heap(sid);
             mark_utf8_str_val(vm, nv);
-            vm.heap.cell_set(id, nv);
+            vm.write_cell_maybe_tied(id, nv)?;
             vm.heap.release(nv);
         }
     }
@@ -2070,12 +2112,12 @@ fn utf8_upgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let fail_ok = args.get(1).copied().map(|x| x.is_truthy(&vm.heap)).unwrap_or(false);
-    let s = utf8_cell_str(vm, v);
+    let s = utf8_cell_str(vm, v)?;
     if s.chars().all(|c| (c as u32) <= 0xFF) {
         if let Some(id) = v.as_heap() {
             if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
                 let nv = vm.heap.alloc_str(s);
-                vm.heap.cell_set(id, nv);
+                vm.write_cell_maybe_tied(id, nv)?;
                 vm.heap.release(nv);
             }
         }
@@ -2089,12 +2131,12 @@ fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 
 fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let s = utf8_cell_str(vm, v);
+    let s = utf8_cell_str(vm, v)?;
     let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
     if let Some(id) = v.as_heap() {
         if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
             let nv = vm.heap.alloc_str(encoded);
-            vm.heap.cell_set(id, nv);
+            vm.write_cell_maybe_tied(id, nv)?;
             vm.heap.release(nv);
         }
     }
@@ -2103,7 +2145,7 @@ fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 
 fn utf8_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let s = utf8_cell_str(vm, v);
+    let s = utf8_cell_str(vm, v)?;
     let mut bytes = Vec::with_capacity(s.len());
     for c in s.chars() {
         let code = c as u32;
@@ -2125,7 +2167,7 @@ fn utf8_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                     } else {
                         vm.heap.alloc_str(decoded)
                     };
-                    vm.heap.cell_set(id, nv);
+                    vm.write_cell_maybe_tied(id, nv)?;
                     vm.heap.release(nv);
                 }
             }
@@ -2397,10 +2439,17 @@ fn mro_get_linear_isa(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_else(|| "main".to_owned());
     let pkg_sym = vm.interner.intern(&pkg_name);
-    let force_c3 = args.get(1).map(|ty_v| {
-        let ty = ty_v.to_perl_string(&vm.heap, &vm.interner);
-        ty == "c3"
-    });
+    let force_c3 = match args.get(1) {
+        Some(ty_v) if ty_v.is_defined(&vm.heap) => {
+            let ty = ty_v.to_perl_string(&vm.heap, &vm.interner);
+            match ty.as_ref() {
+                "c3" => Some(true),
+                "dfs" => Some(false),
+                other => return Err(format!("Invalid mro name: '{}'\n", other)),
+            }
+        }
+        _ => None,
+    };
     let isa = vm.linear_isa_checked(pkg_sym, force_c3)?;
     let mut vals = Vec::with_capacity(isa.len());
     for sym in isa {
@@ -2445,7 +2494,7 @@ fn mro_set_mro(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
             vm.bump_isa_epoch();
             Ok(Value::ONE)
         }
-        _ => Err(format!("Invalid mro type: {}", ty)),
+        _ => Err(format!("Invalid mro name: '{}'\n", ty)),
     }
 }
 
@@ -2468,8 +2517,14 @@ fn mro_invalidate(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Val
     Ok(Value::ONE)
 }
 
-fn mro_get_pkg_gen(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let g = vm.pkg_gen_epoch();
+fn mro_get_pkg_gen(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let g = if let Some(&v) = args.first() {
+        let name = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let pkg_sym = vm.interner.intern(&name);
+        vm.get_pkg_gen(pkg_sym)
+    } else {
+        vm.pkg_gen_epoch()
+    };
     Ok(Value::from_i64(g as i64, &mut vm.heap))
 }
 

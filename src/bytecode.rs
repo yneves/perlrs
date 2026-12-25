@@ -583,6 +583,8 @@ pub enum Op {
     Mul { dst: Reg, a: Reg, b: Reg },
     Div { dst: Reg, a: Reg, b: Reg },
     Mod { dst: Reg, a: Reg, b: Reg },
+    DivInt { dst: Reg, a: Reg, b: Reg },
+    ModInt { dst: Reg, a: Reg, b: Reg },
     Pow { dst: Reg, a: Reg, b: Reg },
     Neg { dst: Reg, src: Reg },
     Pos { dst: Reg, src: Reg },
@@ -626,10 +628,20 @@ pub enum Op {
     BitOr { dst: Reg, a: Reg, b: Reg },
     BitXor { dst: Reg, a: Reg, b: Reg },
     BitNot { dst: Reg, src: Reg },
+    BitAndNum { dst: Reg, a: Reg, b: Reg },
+    BitOrNum { dst: Reg, a: Reg, b: Reg },
+    BitXorNum { dst: Reg, a: Reg, b: Reg },
+    BitNotNum { dst: Reg, src: Reg },
+    StrBitAnd { dst: Reg, a: Reg, b: Reg },
+    StrBitOr { dst: Reg, a: Reg, b: Reg },
+    StrBitXor { dst: Reg, a: Reg, b: Reg },
+    StrBitNot { dst: Reg, src: Reg },
+    Isa { dst: Reg, obj: Reg, class: Reg },
     Shl { dst: Reg, a: Reg, b: Reg },
     Shr { dst: Reg, a: Reg, b: Reg },
     Not { dst: Reg, src: Reg },
     IsDefined { dst: Reg, src: Reg },
+    IsDefinedGlob { dst: Reg, src: Reg },
     Xor { dst: Reg, a: Reg, b: Reg },
 
     // Control flow
@@ -781,7 +793,7 @@ pub enum Op {
     ConcatBytes { dst: Reg, a: Reg, b: Reg },
     StrEqBytes { dst: Reg, a: Reg, b: Reg },
     /// Push a non-autovivifying lvalue element alias onto `vm.list_buf` for `$_[i] = val`
-    PushLvalueElem { target: Reg, key: Reg, is_hash: bool },
+    PushLvalueElem { target: Reg, key: Reg, is_hash: bool, for_sub_call: bool },
     /// Push a `local_undo` mark onto the VM local-mark stack for normal block / `eval {}` exit.
     PushLocalMark,
     /// Restore `local_undo` entries down to the matching mark on normal block / `eval {}` exit.

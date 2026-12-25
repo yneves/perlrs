@@ -1,20 +1,25 @@
-# `perlrs` Benchmark & Gauntlet Suites
+# `perlrs` Benchmark & Stress Suites
 
-All performance, parity, and boundary suites live under `benchmarks/` (**125 total workloads** across 4 suites) and compare `./target/release/perlrs` head-to-head against classic C `/usr/bin/perl` (`v5.34.1`) on identical pure Perl 5 code.
+All performance, parity, and boundary suites live under `benchmarks/` (**190 total workloads** across 6 suites) and compare `./target/release/perlrs` head-to-head against classic C `/usr/bin/perl` (`v5.34.1`) on identical pure Perl 5 code.
 
 ## Directory Layout
 
 ```text
 benchmarks/
-├── run-all.sh      # Run all 4 suites (or any single suite: micro | classics | boundaries | stress)
+├── run-all.sh      # Run all 6 suites (or any single suite: micro | classics | hardcore | oneliners | boundaries | stress)
 ├── bench.sh        # 50-workload core micro/macro suite (asserts >= 2x faster & lighter RSS)
-├── classics/       # 25 iconic classic Perl 5 programs (Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, JSON, ...)
+├── classics/       # 25 classic Perl 5 programs (Mandelbrot, Spectral-Norm/MatMul, FFT, Raytracer, JSON, ...)
 │   ├── run.sh
 │   └── 01..25_*.pl
+├── hardcore/       # 15 hardcore zero-dep Perl systems/algorithms (SHA-256, AES-128, CHIP-8, Forth, Chess Perft, DPLL SAT, Reed-Solomon, B-Tree, 3D Donut, NFA, LZ77, PDE/MC, Compiler+VM)
+│   ├── run.sh
+│   └── 01..15_*.pl
+├── oneliners/      # 50 classic & hardcore crazy one-liners (3-SAT regex, recursive (?1) parens, Rule 110, 1-line Life/BF/8-Queens/Y-Combinator/Base64/Quine/JAPHs)
+│   └── run.sh
 ├── boundaries/     # 25 escalating cliff scripts pushing classic Perl 5 past timeout / 1 GB OOM
 │   ├── run.sh
 │   └── 01..25_*.pl
-└── stress/         # 24 hairy differential parity stress scripts + 14-check CLI flag suite
+└── stress/         # 24 differential parity stress scripts + 14-check CLI flag suite
     ├── run.sh
     └── 01..25_*.pl
 ```
@@ -22,12 +27,14 @@ benchmarks/
 ## Quickstart
 
 ```bash
-# Run everything (125 workloads across all 4 suites)
+# Run everything (190 workloads across all 6 suites)
 ./benchmarks/run-all.sh
 
 # Or run individual suites
 ./benchmarks/run-all.sh micro --assert-2x
 ./benchmarks/run-all.sh classics --runs 3
+./benchmarks/run-all.sh hardcore --runs 3
+./benchmarks/run-all.sh oneliners
 ./benchmarks/run-all.sh boundaries --timeout 8 --max-rss-mb 1024
 ./benchmarks/run-all.sh stress
 
@@ -38,11 +45,11 @@ benchmarks/
 
 ---
 
-## 1. Boundary Gauntlet (`benchmarks/boundaries/run.sh`)
+## 1. Boundary Stress Suite (`benchmarks/boundaries/run.sh`)
 
 Identical guardrails on both engines: **8.0 s timeout** and **1,024 MB live RSS cap** (polled every 15 ms; peak RSS via `os.wait4` `ru_maxrss`; warm stages where both engines finish `OK` use median of 5 interleaved A/B trials).
 
-**Result (macOS ARM64, JIT):** Classic Perl 5 survived **4 / 25**; `perlrs` survived **25 / 25** (**21 / 25** classic Perl 5 cliffs broken while `perlrs` finished cleanly).
+**Result (macOS ARM64, JIT):** Classic Perl 5 survived **4 / 25**; `perlrs` survived **25 / 25** (**21 / 25** classic Perl 5 runtime/memory cliffs surpassed while `perlrs` finished cleanly).
 
 | Stage | Workload | Perl 5 | `perlrs` | Speedup | Peak RSS (`perl` vs `perlrs`) | Verdict |
 |---|---|---|---:|---:|---:|---|
@@ -64,11 +71,11 @@ Identical guardrails on both engines: **8.0 s timeout** and **1,024 MB live RSS 
 | `16_supernova_multi_cliff.pl` | 1M Collatz + 1M cyclic DOM + 6k ReDoS + 60 MB `s///g` | `OOM_CAP` (6.045s*) | `1.011s` | **5.98×*** | `> 1078M` vs `118.1M` (**> 9.1×**) | **Perl 5 OOM (>1 GB)** |
 | `17_cliff_mandelbrot_hi_res.pl` | 1200×700 × 400-iter FP Mandelbrot (82.9M iters) | `TIMEOUT` (>8.0s) | `1.392s` | **> 5.7×** | `4.7M` vs `3.7M` (`1.28×`) | **Perl 5 timed out** |
 | `18_cliff_lru_cache_1_5m.pl` | 1.5M doubly-linked LRU cache evictions | `OOM_CAP` (0.351s*) | `0.296s` | `1.19×`* | `> 1045M` vs `7.7M` (**> 136.2×**) | **Perl 5 OOM (>1 GB)** |
-| `19_cliff_regex_header_bomb.pl` | 8k-char HTTP header/cookie/host ReDoS bomb | `TIMEOUT` (>8.0s) | `0.023s` | **> 349.4×** | `4.8M` vs `4.5M` (`1.05×`) | **Perl 5 timed out** |
+| `19_cliff_regex_header_bomb.pl` | 8k-char HTTP header/cookie/host ReDoS workload | `TIMEOUT` (>8.0s) | `0.023s` | **> 349.4×** | `4.8M` vs `4.5M` (`1.05×`) | **Perl 5 timed out** |
 | `20_big_bang_ultimate_gauntlet.pl` | 500M Int + FP Mandelbrot + 1.5M cycles + ReDoS + 60 MB `s///g` | `TIMEOUT` (>8.0s) | `0.827s` | **> 9.7×** | `4.8M`† vs `123.9M`† | **Perl 5 timed out** |
 | `21_cliff_fp_series_newton.pl` | 120M Nilakantha π series + 200k×20 Newton sqrt (F64 JIT) | `TIMEOUT` (>8.0s) | `0.897s` | **> 8.9×** | `4.7M` vs `3.8M` (`1.25×`) | **Perl 5 timed out** |
 | `22_cliff_cyclic_cfg_1m.pl` | 1M cyclic 3-block compiler CFG graphs | `OOM_CAP` (0.481s*) | `3.348s` | *early kill* | `> 1052M` vs `6.4M` (**> 164.6×**) | **Perl 5 OOM (>1 GB)** |
-| `23_cliff_redos_json_10k.pl` | 10k-char JSON/JWT/kebab/snake ReDoS bomb pack | `TIMEOUT` (>8.0s) | `0.019s` | **> 421.5×** | `4.8M` vs `4.7M` (`1.03×`) | **Perl 5 timed out** |
+| `23_cliff_redos_json_10k.pl` | 10k-char JSON/JWT/kebab/snake ReDoS test pack | `TIMEOUT` (>8.0s) | `0.019s` | **> 421.5×** | `4.8M` vs `4.7M` (`1.03×`) | **Perl 5 timed out** |
 | `24_cliff_poly_gc_jit_storm.pl` | 1M Collatz + Mandelbrot + 1.25M poly OO cycles + 60 MB `s///g` | `OOM_CAP` (7.255s*) | `1.278s` | **5.68×*** | `> 1032M` vs `129.1M` (**> 8.0×**) | **Perl 5 OOM (>1 GB)** |
 | `25_heat_death_final_boss.pl` | All 6 cliffs combined (Int + F64 + Cycles + ReDoS + OO + `s///g`) | `TIMEOUT` (>8.0s) | `1.481s` | **> 5.4×** | `4.7M`† vs `134.8M`† | **Perl 5 timed out** |
 
@@ -77,9 +84,9 @@ Identical guardrails on both engines: **8.0 s timeout** and **1,024 MB live RSS 
 
 ---
 
-## 2. Iconic Classic Perl 5 Benchmarks (`benchmarks/classics/run.sh`)
+## 2. Classic Perl 5 Benchmarks (`benchmarks/classics/run.sh`)
 
-25 realistic, nostalgic, and algorithmic Perl 5 programs asserting **100% byte-for-byte `stdout` + exit-code parity** vs `perl v5.34.1` (median of 5 interleaved runs; note: `12_mini_lisp_eval.pl` omits Perl 5's 24 `Deep recursion` stderr warnings):
+25 representative real-world and algorithmic Perl 5 programs asserting **100% byte-for-byte `stdout` + exit-code parity** vs `perl v5.34.1` (median of 5 interleaved runs; note: `12_mini_lisp_eval.pl` omits Perl 5's 24 `Deep recursion` stderr warnings):
 
 **Summary:** **25 / 25 `stdout`+rc EXACT** (25 / 25 faster JIT, 25 / 25 faster `--no-jit` min `1.18×`, 0 wall-time speed losses) | **`1.74×` JIT / `1.60×` no-JIT geomean speedup** | **`1.18×` lighter geomean RSS**. Zero-loss refers to wall-time speed; `4/25` JIT classics use slightly more peak RSS than Perl 5 (`14_markdown_to_html.pl` (0.79×), `23_perl_to_c_transpiler.pl` (0.93×), `11_regex_primes_and_roman.pl` (0.95×), `03_brainfuck_vm.pl` (0.99×)); `5/25` `--no-jit` (adds `04_dna_bioinformatics.pl` (0.98×)).
 
@@ -113,7 +120,14 @@ Identical guardrails on both engines: **8.0 s timeout** and **1,024 MB live RSS 
 
 ---
 
-## 3. Core 50-Workload Suite (`benchmarks/bench.sh`) & Hairy Stress Suite (`benchmarks/stress/run.sh`)
+## 3. Core 50-Workload Suite (`benchmarks/bench.sh`) & Differential Stress Suite (`benchmarks/stress/run.sh`)
 
 - **`benchmarks/bench.sh --assert-2x`:** **50 / 50 PASS** (`2.06×–33.93×` faster JIT, `2.12×–5.24×` faster `PERLRS_NO_JIT=1`, strictly lighter RSS on every workload).
-- **`benchmarks/stress/run.sh` (also accessible via `scripts/stress-compare.sh`):** **25 / 25 PASS (JIT)** & **25 / 25 PASS (`--no-jit`)** (24 hairy `.pl` parity scripts including `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`, UTF-8 + 14 CLI flag checks).
+- **`benchmarks/stress/run.sh` (also accessible via `scripts/stress-compare.sh`):** **25 / 25 PASS (JIT)** & **25 / 25 PASS (`--no-jit`)** (24 differential parity `.pl` scripts including `fork`, pipes, TCP/Unix sockets, C3 MRO, `tie`, `overload`, UTF-8 + 14 CLI flag checks).
+
+---
+
+## 4. Hardcore Pure-Perl Suite (`benchmarks/hardcore/run.sh`) & 50 Crazy One-Liners (`benchmarks/oneliners/run.sh`)
+
+- **`benchmarks/hardcore/run.sh` (15 zero-dep systems & algorithms):** **15 / 15 `EXACT` parity (JIT & `--no-jit`)**, **`1.45×` JIT / `1.53×` `--no-jit` geomean speedup**, and **lighter peak RSS on 12/15 workloads (`1.06×` geomean)** across pure-Perl FIPS 180-4 SHA-256 + PoW (`1.68×` / `1.82×`), FIPS-197 AES-128-CTR (`1.24×`), CHIP-8 CPU emulator (`2.55×` / `3.62×`), Forth compiler & VM (`1.41×`), Chess 0x88 Perft(3) (`1.21×` / `1.31×`), DPLL SAT solver (`1.09×` / `1.20×`), GF(256) Reed-Solomon 5-byte ECC (`0.96×`, 200/200 recovered), Order-16 B-Tree storage engine (`2.06×` / `2.41×`), BSP Dungeon + A* + LOS (`1.43×`), 3D ASCII Donut Z-buffer rasterizer (`1.87×` / `1.94×`), Tarjan SCC + Edmonds-Karp Max-Flow (`1.17×` / `1.22×`), Thompson NFA regex engine in Perl (`1.05×` / `1.20×`), LZ77 hash-chain codec (`0.97×` / `1.04×`), Black-Scholes Greeks + PDE + Box-Muller Monte Carlo (`1.37×`), and Pratt Compiler + Register Bytecode VM (`2.95×` / `3.21×`).
+- **`benchmarks/oneliners/run.sh` (50 classic & hardcore one-liners, also live in `web/oneliners.js` + `scripts/verify-wasm.mjs`):** **50 / 50 `EXACT` parity** and **50 / 50 faster than C `perl v5.34.1` (`2.26×` geomean)** — including NP-complete 3-SAT in one regex, recursive balanced-parens `(?1)` and recursive palindrome regexes, 1-line Rule 110, Conway's Life, Brainfuck VM (`PERL!`), 8-Queens (92 solutions via `__SUB__`), Z/Y-combinator, zero-dep Base64 codec, RPN calculator, Levenshtein DP, Schwartzian Transform, cryptic XOR/`vec()` JAPHs, self-reproducing Quine, `formline`/`$^A` invoice, and `given`/`when`/`continue` smartmatch router.

@@ -20,9 +20,11 @@ pub struct RunConfig {
     pub line_end: bool,
     pub irs_override: Option<Option<String>>, // Some(None) => slurp (-0777)
     pub inplace_ext: Option<String>,
+    pub extract_script: Option<String>,
     pub inc_dirs: Vec<String>,
     pub preload_mods: Vec<(String, Option<String>)>,
     pub warnings: bool,
+    pub taint_mode: bool,
     pub check_only: bool,
     pub switch_vars: bool,
     pub enable_features: bool,
@@ -144,14 +146,14 @@ impl RunConfig {
                         }
                         break;
                     }
-                    'M' => {
+                    'M' | 'm' => {
                         let rest: String = chars[j + 1..].iter().collect();
                         let spec = if !rest.is_empty() {
                             rest
                         } else {
                             i += 1;
                             if i >= args.len() {
-                                return Err("Missing argument to -M".to_owned());
+                                return Err(format!("Missing argument to -{}", chars[j]));
                             }
                             args[i].clone()
                         };
@@ -163,11 +165,19 @@ impl RunConfig {
                         break;
                     }
                     'w' | 'W' => cfg.warnings = true,
+                    'X' => cfg.warnings = false,
                     'c' => cfg.check_only = true,
                     'v' => cfg.show_version = true,
                     'V' => cfg.show_version_long = true,
                     's' => cfg.switch_vars = true,
-                    'T' | 'U' | 'C' => {}
+                    'T' => cfg.taint_mode = true,
+                    'x' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        cfg.extract_script = Some(rest);
+                        break;
+                    }
+                    't' | 'U' | 'f' | 'S' => {}
+                    'C' => break,
                     other => {
                         return Err(format!("Unrecognized switch: -{}", other));
                     }
@@ -187,11 +197,53 @@ impl RunConfig {
         Ok(cfg)
     }
 
-    pub fn build_source(&self) -> Result<(String, String), String> {
+    fn apply_shebang_switches(&mut self, first_line: &str) {
+        let rest = first_line.trim_start_matches("#!").trim();
+        // Only parse shebang switches if the interpreter contains "perl" (classic Perl 5 rule)
+        let mut parts = rest.split_whitespace();
+        let Some(interp) = parts.next() else {
+            return;
+        };
+        if !interp.contains("perl") {
+            return;
+        }
+        let mut sw_args: Vec<String> = Vec::new();
+        for tok in parts {
+            if tok.starts_with('#') {
+                break;
+            }
+            if tok == "--" {
+                break;
+            }
+            if tok.starts_with('-') {
+                sw_args.push(tok.to_owned());
+            }
+        }
+        if sw_args.is_empty() {
+            return;
+        }
+        if let Ok(sb) = RunConfig::parse(&sw_args) {
+            if sb.loop_n { self.loop_n = true; }
+            if sb.loop_p { self.loop_p = true; }
+            if sb.autosplit { self.autosplit = true; }
+            if sb.field_sep.is_some() && self.field_sep.is_none() { self.field_sep = sb.field_sep; }
+            if sb.line_end { self.line_end = true; }
+            if sb.irs_override.is_some() && self.irs_override.is_none() { self.irs_override = sb.irs_override; }
+            if sb.inplace_ext.is_some() && self.inplace_ext.is_none() { self.inplace_ext = sb.inplace_ext; }
+            if sb.warnings { self.warnings = true; }
+            if sb.taint_mode { self.taint_mode = true; }
+            if sb.switch_vars { self.switch_vars = true; }
+            if sb.enable_features { self.enable_features = true; }
+            self.inc_dirs.extend(sb.inc_dirs);
+            self.preload_mods.extend(sb.preload_mods);
+        }
+    }
+
+    pub fn build_source(&mut self) -> Result<(String, String), String> {
         self.build_source_with_stdin(None)
     }
 
-    fn build_source_with_stdin(&self, stdin_override: Option<&[u8]>) -> Result<(String, String), String> {
+    fn build_source_with_stdin(&mut self, stdin_override: Option<&[u8]>) -> Result<(String, String), String> {
         let (mut body, name) = if !self.eval_exprs.is_empty() {
             (self.eval_exprs.join(";\n"), "-e".to_owned())
         } else if let Some(ref p) = self.script_path {
@@ -207,30 +259,75 @@ impl RunConfig {
                     (s, "-".to_owned())
                 }
             } else {
-                let s = fs::read_to_string(p)
+                let bytes = fs::read(p)
                     .map_err(|e| format!("Can't open perl script \"{}\": {}", p, e))?;
+                let s = crate::vm::decode_perl_source_bytes(&bytes);
                 (s, p.clone())
             }
         } else {
-            return Ok((String::new(), "-".to_owned()));
+            if let Some(in_bytes) = stdin_override {
+                (crate::vm::decode_perl_source_bytes(in_bytes), "-".to_owned())
+            } else {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| format!("Failed reading stdin: {}", e))?;
+                (crate::vm::decode_perl_source_bytes(&bytes), "-".to_owned())
+            }
         };
 
-        // Strip shebang line
-        if body.starts_with("#!") {
-            if let Some(nl) = body.find('\n') {
-                body = body[nl..].to_owned();
+        // Handle `-x[dir]` script extraction: skip everything up to first `#!...perl` line
+        if let Some(ref xdir) = self.extract_script.clone() {
+            if !self.eval_exprs.is_empty() {
+                return Err("No Perl script found in input".to_owned());
+            }
+            let mut found_idx = None;
+            let mut offset = 0usize;
+            for line in body.split_inclusive('\n') {
+                if line.starts_with("#!") && line.contains("perl") {
+                    found_idx = Some(offset);
+                    break;
+                }
+                offset += line.len();
+            }
+            let Some(start) = found_idx else {
+                return Err("No Perl script found in input".to_owned());
+            };
+            body = body[start..].to_owned();
+            if !xdir.is_empty() {
+                std::env::set_current_dir(xdir)
+                    .map_err(|e| format!("Can't chdir to {}: {}", xdir, e))?;
             }
         }
 
-        // Wrap body in `-n` / `-p` / `-a` / `-l` loop if requested
+        // Parse and strip shebang line
+        if body.starts_with("#!") {
+            if let Some(nl) = body.find('\n') {
+                let first_line = body[..nl].to_owned();
+                self.apply_shebang_switches(&first_line);
+                body = body[nl..].to_owned();
+            } else {
+                let first_line = body.clone();
+                self.apply_shebang_switches(&first_line);
+                body.clear();
+            }
+        }
+
+        // Wrap body in `-n` / `-p` / `-a` / `-l` loop if requested (preserving __DATA__/__END__)
         if self.loop_n || self.loop_p {
+            let (code_part, data_tail) = if let Some(pos) = body.find("\n__DATA__").or_else(|| body.find("\n__END__")) {
+                (&body[..pos], &body[pos..])
+            } else {
+                (body.as_str(), "")
+            };
             let mut preamble = String::new();
             if self.line_end {
                 preamble.push_str("chomp;\n");
             }
             if self.autosplit {
                 if let Some(ref sep) = self.field_sep {
-                    let escaped = sep.replace('\'', "\\'");
+                    let escaped = sep.replace('\\', "\\\\").replace('\'', "\\'");
                     preamble.push_str(&format!("@F = split('{}', $_);\n", escaped));
                 } else {
                     preamble.push_str("@F = split(' ', $_);\n");
@@ -241,7 +338,7 @@ impl RunConfig {
             } else {
                 ""
             };
-            body = format!("while (<>) {{\n{}{}\n}}{}\n", preamble, body, cont);
+            body = format!("while (<>) {{\n{}{}\n}}{}{}", preamble, code_part, cont, data_tail);
         }
 
         Ok((body, name))
@@ -310,6 +407,7 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
 
     let warn_val = crate::value::Value::from_i48_unchecked(if cfg.warnings { 1 } else { 0 });
     vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, warn_val);
+    vm.taint_mode = cfg.taint_mode;
 
     if cfg.enable_features {
         let _ = stdlib::load_module(vm, "feature", false, None, SymId::MAIN);
@@ -359,7 +457,7 @@ pub fn execute_captured(
     stdin: &[u8],
     max_output_bytes: Option<usize>,
 ) -> CapturedRun {
-    let cfg = match RunConfig::parse(args) {
+    let mut cfg = match RunConfig::parse(args) {
         Ok(c) => c,
         Err(e) => {
             return CapturedRun {
@@ -546,7 +644,7 @@ pub fn execute_captured(
 }
 
 pub fn execute_cli(args: &[String]) -> i32 {
-    let cfg = match RunConfig::parse(args) {
+    let mut cfg = match RunConfig::parse(args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{}", e);
@@ -608,6 +706,12 @@ pub fn execute_cli(args: &[String]) -> i32 {
         let mut vm = Vm::new();
         vm.set_program_name(&file_name);
         vm.inplace_ext = cfg.inplace_ext.clone();
+        if let Some(ref ext) = cfg.inplace_ext {
+            let sym = vm.interner.intern("^I");
+            let v = vm.heap.alloc_str(ext.clone());
+            vm.set_global_scalar(crate::intern::SymId::MAIN, sym, v);
+            vm.heap.release(v);
+        }
 
         if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
             eprintln!("{}", e);

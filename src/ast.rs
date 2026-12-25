@@ -58,6 +58,9 @@ pub enum BinOp {
     BitAnd,
     BitOr,
     BitXor,
+    StrBitAnd,
+    StrBitOr,
+    StrBitXor,
     Shl,
     Shr,
     // Logical
@@ -65,9 +68,11 @@ pub enum BinOp {
     Or,     // || / or
     DefOr,  // //
     LogXor, // xor
-    // Regex match binding
-    Match,    // =~
-    NotMatch, // !~
+    // Regex match binding & smartmatch
+    Match,      // =~
+    NotMatch,   // !~
+    SmartMatch, // ~~
+    Isa,        // isa
     // Range
     Range,    // ..
     Range3,   // ...
@@ -87,6 +92,9 @@ pub enum BinOp {
     BitAndAssign,
     BitOrAssign,
     BitXorAssign,
+    StrBitAndAssign,
+    StrBitOrAssign,
+    StrBitXorAssign,
     ShlAssign,
     ShrAssign,
     // Comma
@@ -98,7 +106,8 @@ pub enum UnOp {
     Neg,
     Pos,
     Not,    // ! / not
-    BitNot, // ~
+    BitNot,    // ~
+    StrBitNot, // ~.
     PreInc,
     PreDec,
     PostInc,
@@ -269,6 +278,7 @@ pub enum ModifierKind {
     While,
     Until,
     For,
+    When,
 }
 
 #[derive(Clone, Debug)]

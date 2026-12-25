@@ -2216,6 +2216,20 @@ fn diff_round2_posix_builtins_and_semantics() {
         my $ro_err = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
 
         print "r3=$tr_neg:$tr_err:$sz_after:$ft_o:$ft_O:$dir_T:$dir_B:$top_sub:$fn5:$fa6:$ri0:$oct_w:$hex_w:$ro_err\n";
+
+        # Undef array index assignment must write slot 0 (NOT resize $#arr!), while $#arr still resizes
+        my @arr_u = (10, 20, 30);
+        my $u_idx;
+        { no warnings 'uninitialized'; $arr_u[$u_idx] = 99; }
+        my $u_res = join(",", @arr_u);
+        $#arr_u = 1;
+        my $u_shr = join(",", @arr_u);
+
+        # 2-arg and 3-arg lvalue substr assignment
+        my $sb = "abcdef1234";
+        substr($sb, -4) = "";
+        substr($sb, 1, 2) = "XYZ";
+        print "lval=$u_res|$u_shr|$sb\n";
     "#;
     assert_matches_perl("round3_truncate_sub_filetest_core", r3_code);
 }
