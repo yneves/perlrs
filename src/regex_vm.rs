@@ -4,6 +4,10 @@ pub struct MiniMatch {
     pub full_span: (usize, usize),
     pub captures: Vec<Option<(usize, usize)>>,
     pub named: Vec<(String, Option<String>)>,
+    /// 0-indexed capture slot (`captures[idx]`) of the most-recently-closed capture group (`$^N`).
+    pub last_closed_capture: Option<usize>,
+    /// Mark name of the last passed `(*MARK:NAME)` / `(*:NAME)` / `(*ACCEPT:NAME)` etc. (`$::REGMARK`).
+    pub regmark: Option<String>,
 }
 
 static ND_RANGES: [(u32, u32); 71] = [
@@ -1803,8 +1807,10 @@ enum MiniInst {
     VerbFail,
     VerbAccept,
     VerbPrune,
+    VerbCommit,
     VerbThen,
     VerbSkip,
+    VerbMark(u32),
     Match,
 }
 
@@ -1818,6 +1824,7 @@ pub struct MiniProg {
     has_branch_reset: bool,
     can_memo_fail: bool,
     named_groups: Vec<(String, usize)>,
+    mark_names: Vec<String>,
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -1909,8 +1916,10 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
             | MiniInst::VerbFail
             | MiniInst::VerbAccept
             | MiniInst::VerbPrune
+            | MiniInst::VerbCommit
             | MiniInst::VerbThen
             | MiniInst::VerbSkip
+            | MiniInst::VerbMark(_)
             | MiniInst::Match => {
                 pc += 1;
             }
@@ -2049,8 +2058,10 @@ fn measure_mini_max_chars(insts: &[MiniInst], start: usize, end: usize) -> Optio
             | MiniInst::VerbFail
             | MiniInst::VerbAccept
             | MiniInst::VerbPrune
+            | MiniInst::VerbCommit
             | MiniInst::VerbThen
             | MiniInst::VerbSkip
+            | MiniInst::VerbMark(_)
             | MiniInst::Match => {
                 pc += 1;
             }
@@ -2142,9 +2153,18 @@ struct MiniCompiler<'a> {
     name_to_group: FxHashMap<String, usize>,
     named_groups: Vec<(String, usize)>,
     has_branch_reset: bool,
+    mark_names: Vec<String>,
 }
 
 impl<'a> MiniCompiler<'a> {
+    fn intern_mark(&mut self, name: &str) -> u32 {
+        if let Some(pos) = self.mark_names.iter().position(|s| s == name) {
+            return pos as u32;
+        }
+        let id = self.mark_names.len() as u32;
+        self.mark_names.push(name.to_owned());
+        id
+    }
     fn cur_flags(&self) -> MiniFlagFrame {
         *self.flag_stack.last().unwrap_or(&MiniFlagFrame {
             ci: false,
@@ -3911,26 +3931,68 @@ impl<'a> MiniCompiler<'a> {
     fn parse_group(&mut self) -> Option<Vec<MiniInst>> {
         self.pos += 1; // skip `(`
         let cur = self.cur_flags();
-        // Backtracking control verbs `(*FAIL)`, `(*F)`, `(*ACCEPT)`, `(*PRUNE)`, `(*THEN)`, `(*SKIP)`, `(*MARK:...)`, `(*:...)`
+        // Backtracking control verbs `(*FAIL)`, `(*F)`, `(*ACCEPT)`, `(*PRUNE)`, `(*COMMIT)`, `(*THEN)`, `(*SKIP)`, `(*MARK:...)`, `(*:...)`
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'*' {
             let rel = self.pat[self.pos + 1..].find(')')?;
             let raw_verb = &self.pat[self.pos + 1..self.pos + 1 + rel];
             self.pos += 1 + rel + 1;
-            let (verb, has_colon) = match raw_verb.find(':') {
-                Some(ci) => (&raw_verb[..ci], true),
-                None => (raw_verb, false),
+            let (verb, arg) = match raw_verb.find(':') {
+                Some(ci) => (&raw_verb[..ci], Some(&raw_verb[ci + 1..])),
+                None => (raw_verb, None),
             };
-            let inst = match verb {
-                "FAIL" | "F" => MiniInst::VerbFail,
-                "ACCEPT" => MiniInst::VerbAccept,
-                "PRUNE" | "COMMIT" => MiniInst::VerbPrune,
-                "THEN" => MiniInst::VerbThen,
-                "SKIP" => MiniInst::VerbSkip,
-                "MARK" => return Some(Vec::new()),
-                "" if has_colon => return Some(Vec::new()),
+            let mut out = Vec::new();
+            match verb {
+                "MARK" => {
+                    let name = arg?;
+                    let id = self.intern_mark(name);
+                    out.push(MiniInst::VerbMark(id));
+                }
+                "" => {
+                    let name = arg?;
+                    let id = self.intern_mark(name);
+                    out.push(MiniInst::VerbMark(id));
+                }
+                "FAIL" | "F" => {
+                    if let Some(name) = arg {
+                        let id = self.intern_mark(name);
+                        out.push(MiniInst::VerbMark(id));
+                    }
+                    out.push(MiniInst::VerbFail);
+                }
+                "ACCEPT" => {
+                    if let Some(name) = arg {
+                        let id = self.intern_mark(name);
+                        out.push(MiniInst::VerbMark(id));
+                    }
+                    out.push(MiniInst::VerbAccept);
+                }
+                "PRUNE" => {
+                    if let Some(name) = arg {
+                        let id = self.intern_mark(name);
+                        out.push(MiniInst::VerbMark(id));
+                    }
+                    out.push(MiniInst::VerbPrune);
+                }
+                "COMMIT" => {
+                    if let Some(name) = arg {
+                        let id = self.intern_mark(name);
+                        out.push(MiniInst::VerbMark(id));
+                    }
+                    out.push(MiniInst::VerbCommit);
+                }
+                "THEN" => {
+                    if let Some(name) = arg {
+                        let id = self.intern_mark(name);
+                        out.push(MiniInst::VerbMark(id));
+                    }
+                    out.push(MiniInst::VerbThen);
+                }
+                "SKIP" => {
+                    out.push(MiniInst::VerbSkip);
+                }
                 _ => return None,
-            };
-            return Some(vec![inst]);
+            }
+            return Some(out);
         }
 
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'?' {
@@ -4290,6 +4352,7 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         name_to_group: FxHashMap::default(),
         named_groups: Vec::new(),
         has_branch_reset: false,
+        mark_names: Vec::new(),
     };
     let mut code = comp.parse_alt()?;
     comp.skip_x_ws();
@@ -4335,8 +4398,10 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
                 | MiniInst::CondCap { .. }
                 | MiniInst::CondRec { .. }
                 | MiniInst::VerbPrune
+                | MiniInst::VerbCommit
                 | MiniInst::VerbThen
                 | MiniInst::VerbSkip
+                | MiniInst::VerbMark(_)
         ) || matches!(inst, MiniInst::LoopStep(ls) if ls.max.is_some() || ls.min > 1)
     });
 
@@ -4355,6 +4420,7 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         has_branch_reset: comp.has_branch_reset,
         can_memo_fail,
         named_groups: comp.named_groups,
+        mark_names: comp.mark_names,
     })
 }
 
@@ -4368,6 +4434,7 @@ struct MiniCallFrame {
     saved_open: Vec<usize>,
     saved_loop_counts: Vec<usize>,
     saved_loop_pos: Vec<usize>,
+    saved_last_closed_capture: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -4379,6 +4446,8 @@ struct MiniExecState {
     loop_pos: Vec<usize>,
     call_stack: Vec<MiniCallFrame>,
     match_start: usize,
+    last_closed_capture: Option<usize>,
+    regmark: Option<u32>,
 }
 
 enum MiniOutcome {
@@ -4386,6 +4455,7 @@ enum MiniOutcome {
     Accepted(usize),
     Backtrack,
     Prune,
+    Commit,
     Skip(usize),
     Then,
 }
@@ -5383,6 +5453,8 @@ impl MiniProg {
             loop_pos: vec![usize::MAX; self.num_loops],
             call_stack: Vec::new(),
             match_start,
+            last_closed_capture: None,
+            regmark: None,
         }
     }
 
@@ -5392,22 +5464,52 @@ impl MiniProg {
         start_byte: usize,
         capture_names: &[Option<String>],
     ) -> Option<MiniMatch> {
+        self.find_from_with_error(text, start_byte, capture_names).0
+    }
+
+    pub fn find_from_with_error(
+        &self,
+        text: &str,
+        start_byte: usize,
+        capture_names: &[Option<String>],
+    ) -> (Option<MiniMatch>, Option<String>) {
         let mut steps = 0usize;
         let mut fail_memo: FxHashSet<(u32, u32, u64)> = FxHashSet::default();
+        let mut last_failed_mark: Option<u32> = None;
         if self.anchored_g || self.anchored_start {
             let try_pos = if self.anchored_g {
                 start_byte
             } else if start_byte == 0 {
                 0
             } else {
-                return None;
+                return (None, None);
             };
             let mut state = self.new_state(try_pos);
-            match self.exec_at(text, 0, try_pos, start_byte, &mut state, &mut steps, &mut fail_memo, None, 0, 0) {
+            match self.exec_at(
+                text,
+                0,
+                try_pos,
+                start_byte,
+                &mut state,
+                &mut steps,
+                &mut fail_memo,
+                &mut last_failed_mark,
+                None,
+                0,
+                0,
+            ) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
-                    return Some(self.build_result(text, state.match_start, end_pos, &state.caps, capture_names));
+                    return (
+                        Some(self.build_result(text, state.match_start, end_pos, &state, capture_names)),
+                        None,
+                    );
                 }
-                _ => return None,
+                _ => {
+                    return (
+                        None,
+                        last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+                    );
+                }
             }
         }
 
@@ -5415,9 +5517,27 @@ impl MiniProg {
         let mut pos = start_byte;
         while pos <= hay.len() {
             let mut state = self.new_state(pos);
-            match self.exec_at(text, 0, pos, start_byte, &mut state, &mut steps, &mut fail_memo, None, 0, 0) {
+            match self.exec_at(
+                text,
+                0,
+                pos,
+                start_byte,
+                &mut state,
+                &mut steps,
+                &mut fail_memo,
+                &mut last_failed_mark,
+                None,
+                0,
+                0,
+            ) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
-                    return Some(self.build_result(text, state.match_start, end_pos, &state.caps, capture_names));
+                    return (
+                        Some(self.build_result(text, state.match_start, end_pos, &state, capture_names)),
+                        None,
+                    );
+                }
+                MiniOutcome::Commit => {
+                    break;
                 }
                 MiniOutcome::Skip(skip_to) => {
                     if steps >= 1_000_000 || pos == hay.len() {
@@ -5440,7 +5560,10 @@ impl MiniProg {
             }
             pos += decode_perl_cp_at(text, hay, pos).map(|(_, l)| l).unwrap_or(1);
         }
-        None
+        (
+            None,
+            last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+        )
     }
 
     fn build_result(
@@ -5448,9 +5571,10 @@ impl MiniProg {
         text: &str,
         start: usize,
         end: usize,
-        caps: &[Option<(usize, usize)>],
+        state: &MiniExecState,
         capture_names: &[Option<String>],
     ) -> MiniMatch {
+        let caps = &state.caps;
         let mut captures = Vec::with_capacity(self.num_caps);
         let mut named = Vec::new();
         for i in 1..=self.num_caps {
@@ -5472,6 +5596,10 @@ impl MiniProg {
             full_span: (start, end),
             captures,
             named,
+            last_closed_capture: state.last_closed_capture,
+            regmark: state
+                .regmark
+                .and_then(|idx| self.mark_names.get(idx as usize).cloned()),
         }
     }
 
@@ -5498,6 +5626,7 @@ impl MiniProg {
         state: &mut MiniExecState,
         steps: &mut usize,
         fail_memo: &mut FxHashSet<(u32, u32, u64)>,
+        last_failed_mark: &mut Option<u32>,
         exact_end: Option<usize>,
         depth: usize,
         base_call_depth: usize,
@@ -5522,6 +5651,7 @@ impl MiniProg {
                         state.open_groups = frame.saved_open;
                         state.loop_counts = frame.saved_loop_counts;
                         state.loop_pos = frame.saved_loop_pos;
+                        state.last_closed_capture = frame.saved_last_closed_capture;
                         pc = frame.ret_pc;
                         continue;
                     }
@@ -5557,6 +5687,7 @@ impl MiniProg {
                         state,
                         steps,
                         fail_memo,
+                        last_failed_mark,
                         exact_end,
                         depth + 1,
                         base_call_depth,
@@ -5571,6 +5702,7 @@ impl MiniProg {
                                 state,
                                 steps,
                                 fail_memo,
+                                last_failed_mark,
                                 exact_end,
                                 depth + 1,
                                 base_call_depth,
@@ -5607,6 +5739,7 @@ impl MiniProg {
                         state,
                         steps,
                         fail_memo,
+                        last_failed_mark,
                         exact_end,
                         depth + 1,
                         base_call_depth,
@@ -5621,6 +5754,7 @@ impl MiniProg {
                                 state,
                                 steps,
                                 fail_memo,
+                                last_failed_mark,
                                 exact_end,
                                 depth + 1,
                                 base_call_depth,
@@ -5650,6 +5784,9 @@ impl MiniProg {
                     if gi < state.caps.len() {
                         let st = state.pending[gi];
                         state.caps[gi] = Some((st, pos));
+                        if gi >= 1 {
+                            state.last_closed_capture = Some(gi - 1);
+                        }
                     }
                     if let Some(p) = state.open_groups.iter().rposition(|&x| x == gi) {
                         state.open_groups.remove(p);
@@ -5676,6 +5813,7 @@ impl MiniProg {
                         state.open_groups = frame.saved_open;
                         state.loop_counts = frame.saved_loop_counts;
                         state.loop_pos = frame.saved_loop_pos;
+                        state.last_closed_capture = frame.saved_last_closed_capture;
                         pc = frame.ret_pc;
                     } else {
                         pc += 1;
@@ -5699,6 +5837,7 @@ impl MiniProg {
                         saved_open: state.open_groups.clone(),
                         saved_loop_counts: state.loop_counts.clone(),
                         saved_loop_pos: state.loop_pos.clone(),
+                        saved_last_closed_capture: state.last_closed_capture,
                     };
                     state.call_stack.push(frame);
                     pc = *target_pc;
@@ -5727,6 +5866,7 @@ impl MiniProg {
                         saved_open: state.open_groups.clone(),
                         saved_loop_counts: state.loop_counts.clone(),
                         saved_loop_pos: state.loop_pos.clone(),
+                        saved_last_closed_capture: state.last_closed_capture,
                     };
                     state.call_stack.push(frame);
                     pc = *target_pc;
@@ -5796,6 +5936,7 @@ impl MiniProg {
                             state,
                             steps,
                             fail_memo,
+                            last_failed_mark,
                             exact_end,
                             depth + 1,
                             base_call_depth,
@@ -5812,6 +5953,7 @@ impl MiniProg {
                                     state,
                                     steps,
                                     fail_memo,
+                                    last_failed_mark,
                                     exact_end,
                                     depth + 1,
                                     base_call_depth,
@@ -5838,6 +5980,7 @@ impl MiniProg {
                             state,
                             steps,
                             fail_memo,
+                            last_failed_mark,
                             exact_end,
                             depth + 1,
                             base_call_depth,
@@ -5860,6 +6003,7 @@ impl MiniProg {
                                     state,
                                     steps,
                                     fail_memo,
+                                    last_failed_mark,
                                     exact_end,
                                     depth + 1,
                                     base_call_depth,
@@ -6125,8 +6269,22 @@ impl MiniProg {
                     let mut tmp = state.clone();
                     let sub_base = tmp.call_stack.len();
                     let mut sub_memo = FxHashSet::default();
+                    let mut scratch_mark: Option<u32> = None;
+                    let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
                     let matched = matches!(
-                        self.exec_at(text, pc + 1, pos, g_pos, &mut tmp, steps, &mut sub_memo, None, depth + 1, sub_base),
+                        self.exec_at(
+                            text,
+                            pc + 1,
+                            pos,
+                            g_pos,
+                            &mut tmp,
+                            steps,
+                            &mut sub_memo,
+                            mark_slot,
+                            None,
+                            depth + 1,
+                            sub_base,
+                        ),
                         MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)
                     );
                     if *neg {
@@ -6139,6 +6297,8 @@ impl MiniProg {
                         }
                         state.caps = tmp.caps;
                         state.pending = tmp.pending;
+                        state.last_closed_capture = tmp.last_closed_capture;
+                        state.regmark = tmp.regmark;
                     }
                     pc = *end_pc + 1;
                 }
@@ -6158,10 +6318,12 @@ impl MiniProg {
                         let max_start = pos - *min_len;
                         let mut cand = min_start;
                         let mut sub_memo = FxHashSet::default();
+                        let mut scratch_mark: Option<u32> = None;
                         while cand <= max_start {
                             if text.is_char_boundary(cand) {
                                 let mut tmp = state.clone();
                                 let sub_base = tmp.call_stack.len();
+                                let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
                                 if matches!(
                                     self.exec_at(
                                         text,
@@ -6171,6 +6333,7 @@ impl MiniProg {
                                         &mut tmp,
                                         steps,
                                         &mut sub_memo,
+                                        mark_slot,
                                         Some(pos),
                                         depth + 1,
                                         sub_base,
@@ -6181,6 +6344,8 @@ impl MiniProg {
                                     if !*neg {
                                         state.caps = tmp.caps;
                                         state.pending = tmp.pending;
+                                        state.last_closed_capture = tmp.last_closed_capture;
+                                        state.regmark = tmp.regmark;
                                     }
                                     break;
                                 }
@@ -6204,6 +6369,7 @@ impl MiniProg {
                         state,
                         steps,
                         &mut sub_memo,
+                        last_failed_mark,
                         None,
                         depth + 1,
                         sub_base,
@@ -6248,6 +6414,7 @@ impl MiniProg {
                     } = ca.as_ref();
                     let mut cond_ok = false;
                     let mut sub_memo = FxHashSet::default();
+                    let mut scratch_mark: Option<u32> = None;
                     if *is_lookbehind {
                         if pos >= *lb_min {
                             let min_start = match *lb_max {
@@ -6260,6 +6427,7 @@ impl MiniProg {
                                 if text.is_char_boundary(cand) {
                                     let mut tmp = state.clone();
                                     let sub_base = tmp.call_stack.len();
+                                    let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
                                     if matches!(
                                         self.exec_at(
                                             text,
@@ -6269,6 +6437,7 @@ impl MiniProg {
                                             &mut tmp,
                                             steps,
                                             &mut sub_memo,
+                                            mark_slot,
                                             Some(pos),
                                             depth + 1,
                                             sub_base,
@@ -6279,6 +6448,8 @@ impl MiniProg {
                                         if !*neg {
                                             state.caps = tmp.caps;
                                             state.pending = tmp.pending;
+                                            state.last_closed_capture = tmp.last_closed_capture;
+                                            state.regmark = tmp.regmark;
                                         }
                                         break;
                                     }
@@ -6289,6 +6460,7 @@ impl MiniProg {
                     } else {
                         let mut tmp = state.clone();
                         let sub_base = tmp.call_stack.len();
+                        let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
                         if matches!(
                             self.exec_at(
                                 text,
@@ -6298,6 +6470,7 @@ impl MiniProg {
                                 &mut tmp,
                                 steps,
                                 &mut sub_memo,
+                                mark_slot,
                                 None,
                                 depth + 1,
                                 sub_base,
@@ -6308,6 +6481,8 @@ impl MiniProg {
                             if !*neg {
                                 state.caps = tmp.caps;
                                 state.pending = tmp.pending;
+                                state.last_closed_capture = tmp.last_closed_capture;
+                                state.regmark = tmp.regmark;
                             }
                         }
                     }
@@ -6317,6 +6492,11 @@ impl MiniProg {
                     } else {
                         pc = *no_pc;
                     }
+                }
+                MiniInst::VerbMark(idx) => {
+                    state.regmark = Some(*idx);
+                    *last_failed_mark = Some(*idx);
+                    pc += 1;
                 }
                 MiniInst::VerbFail => {
                     return MiniOutcome::Backtrack;
@@ -6329,13 +6509,17 @@ impl MiniProg {
                         state.open_groups = frame.saved_open;
                         state.loop_counts = frame.saved_loop_counts;
                         state.loop_pos = frame.saved_loop_pos;
+                        state.last_closed_capture = frame.saved_last_closed_capture;
                         pc = frame.ret_pc;
                         continue;
                     }
-                    // Close all currently open capturing groups at `pos`!
-                    for &g in &state.open_groups {
+                    // Close all currently open capturing groups from innermost to outermost at `pos`!
+                    for &g in state.open_groups.iter().rev() {
                         if g < state.caps.len() {
                             state.caps[g] = Some((state.pending[g], pos));
+                            if g >= 1 {
+                                state.last_closed_capture = Some(g - 1);
+                            }
                         }
                     }
                     return MiniOutcome::Accepted(pos);
@@ -6349,11 +6533,30 @@ impl MiniProg {
                         state,
                         steps,
                         fail_memo,
+                        last_failed_mark,
                         exact_end,
                         depth + 1,
                         base_call_depth,
                     ) {
                         MiniOutcome::Backtrack => return MiniOutcome::Prune,
+                        other => return other,
+                    }
+                }
+                MiniInst::VerbCommit => {
+                    match self.exec_at(
+                        text,
+                        pc + 1,
+                        pos,
+                        g_pos,
+                        state,
+                        steps,
+                        fail_memo,
+                        last_failed_mark,
+                        exact_end,
+                        depth + 1,
+                        base_call_depth,
+                    ) {
+                        MiniOutcome::Backtrack => return MiniOutcome::Commit,
                         other => return other,
                     }
                 }
@@ -6366,6 +6569,7 @@ impl MiniProg {
                         state,
                         steps,
                         fail_memo,
+                        last_failed_mark,
                         exact_end,
                         depth + 1,
                         base_call_depth,
@@ -6384,6 +6588,7 @@ impl MiniProg {
                         state,
                         steps,
                         fail_memo,
+                        last_failed_mark,
                         exact_end,
                         depth + 1,
                         base_call_depth,
@@ -12814,6 +13019,103 @@ mod uniprop_tests {
         assert!(!run(r"(?d:\xdf)", "i", "ss", false));
         assert!(run(r"(?d:\xdf)", "i", "ss", true));
         assert!(run(r"^(?d:\xdf|_)*_", "i", "\u{017F}\u{017F}_", true));
+    }
+
+    #[test]
+    fn test_mini_last_closed_capture_and_regmark() {
+        let run = |pat: &str, text: &str| {
+            let flags = RegexFlags::default();
+            let (norm, _, _, _, _) = normalize_perl_regex(pat, flags);
+            let prog = try_compile_mini(&norm, (false, false, false, false, false), false)
+                .unwrap_or_else(|| panic!("failed to compile mini: {pat}"));
+            prog.find_from_with_error(text, 0, &[])
+        };
+
+        // Nested captures: outer closes after inner
+        let (m, err) = run(r"(c(d)e)", "cde");
+        let m = m.unwrap();
+        assert_eq!(err, None);
+        assert_eq!(m.last_closed_capture, Some(0));
+        assert_eq!(m.captures[0], Some((0, 3)));
+        assert_eq!(m.captures[1], Some((1, 2)));
+
+        // Nested captures ending at identical offset: outer (0) closes after inner (1)
+        let (m, _) = run(r"(c(d))", "cd");
+        let m = m.unwrap();
+        assert_eq!(m.last_closed_capture, Some(0));
+
+        // Multiple nested children ending at outer end: outer (0) closes last
+        let (m, _) = run(r"((a)(b))", "ab");
+        let m = m.unwrap();
+        assert_eq!(m.last_closed_capture, Some(0));
+
+        // Sibling zero-width group after non-empty group: group 1 closes after group 0
+        let (m, _) = run(r"(a)()", "a");
+        let m = m.unwrap();
+        assert_eq!(m.last_closed_capture, Some(1));
+
+        // Alternation / optional captures
+        let (m, _) = run(r"(a)|(b)", "a");
+        assert_eq!(m.unwrap().last_closed_capture, Some(0));
+        let (m, _) = run(r"(a)|(b)", "b");
+        assert_eq!(m.unwrap().last_closed_capture, Some(1));
+        let (m, _) = run(r"(c(d)e)(abc)?", "cde");
+        assert_eq!(m.unwrap().last_closed_capture, Some(0));
+
+        // Backtracking undoes SaveEnd for $^N
+        let (m, _) = run(r"^(.)(?:(..)|B)[CX]", "ABCDE");
+        assert_eq!(m.unwrap().last_closed_capture, Some(0));
+        let (m, _) = run(r"^(.)(B)*.[CX]", "ABCDE");
+        assert_eq!(m.unwrap().last_closed_capture, Some(0));
+        let (m, _) = run(r"^(.)(B)*.[DX]", "ABCDE");
+        assert_eq!(m.unwrap().last_closed_capture, Some(1));
+
+        // (*MARK:NAME), (*:NAME), (*ACCEPT:NAME) and backtrack undo
+        let (m, err) = run(r"a(*MARK:foo)b", "abc");
+        assert_eq!(err, None);
+        assert_eq!(m.unwrap().regmark.as_deref(), Some("foo"));
+
+        let (m, _) = run(r"a(*:bar)b", "abc");
+        assert_eq!(m.unwrap().regmark.as_deref(), Some("bar"));
+
+        let (m, _) = run(r"a(?:(*MARK:foo)b|(*MARK:baz)c)", "ac");
+        assert_eq!(m.unwrap().regmark.as_deref(), Some("baz"));
+
+        let (m, _) = run(r"a(?:(*MARK:foo)b|c)", "ac");
+        assert_eq!(m.unwrap().regmark, None);
+
+        // (*ACCEPT:bar) inside nested open groups closes innermost -> outermost
+        let (m, _) = run(r"(A(A|B(*ACCEPT:bar)|C)D)(E)", "AB");
+        let m = m.unwrap();
+        assert_eq!(m.regmark.as_deref(), Some("bar"));
+        assert_eq!(m.last_closed_capture, Some(0));
+        assert_eq!(m.captures[0], Some((0, 2)));
+
+        // Failed match preserves last reached mark as regerror
+        let (m, err) = run(r"A(*FAIL:foo)[BC]", "A");
+        assert!(m.is_none());
+        assert_eq!(err.as_deref(), Some("foo"));
+
+        let (m, err) = run(r"a(*MARK:m1)(?:b|c)", "ax");
+        assert!(m.is_none());
+        assert_eq!(err.as_deref(), Some("m1"));
+
+        // (*COMMIT:cm) prevents retrying later positions and reports cm
+        let (m, err) = run(r"a(*COMMIT:cm)b", "axab");
+        assert!(m.is_none());
+        assert_eq!(err.as_deref(), Some("cm"));
+
+        // Positive vs negative lookahead mark propagation
+        let (m, _) = run(r"(?=(*MARK:la)a)ab", "ab");
+        assert_eq!(m.unwrap().regmark.as_deref(), Some("la"));
+        let (m, _) = run(r"(?!(*MARK:nla)x)ab", "ab");
+        assert_eq!(m.unwrap().regmark, None);
+
+        // Subroutine call (?1): preserves REGMARK, rolls back $^N
+        let (m, _) = run(r"(a(*MARK:s1)|b(*MARK:s2))(?1)", "ab");
+        let m = m.unwrap();
+        assert_eq!(m.regmark.as_deref(), Some("s2"));
+        assert_eq!(m.last_closed_capture, Some(0));
     }
 }
 

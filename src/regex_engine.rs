@@ -162,6 +162,8 @@ impl Utf8Fallback {
         start_byte: usize,
         anchored_slice: bool,
         capture_names: &[Option<String>],
+        meta: &mut LastMatchMeta,
+        has_vm_last_closed: &mut bool,
     ) -> Option<MatchResult> {
         let shift = if anchored_slice { start_byte } else { 0 };
         match self {
@@ -242,18 +244,32 @@ impl Utf8Fallback {
                 })
             }
             Utf8Fallback::Mini(prog) => {
-                if anchored_slice {
-                    prog.find_from(&text[start_byte..], 0, capture_names).map(|m| MatchResult {
-                        full_span: (shift + m.full_span.0, shift + m.full_span.1),
-                        captures: m.captures.into_iter().map(|c| c.map(|(a, b)| (shift + a, shift + b))).collect(),
+                *has_vm_last_closed = true;
+                let (m_opt, err) = if anchored_slice {
+                    prog.find_from_with_error(&text[start_byte..], 0, capture_names)
+                } else {
+                    prog.find_from_with_error(text, start_byte, capture_names)
+                };
+                if let Some(m) = m_opt {
+                    meta.last_closed_capture = m.last_closed_capture;
+                    meta.regmark = m.regmark;
+                    meta.failed_regerror = None;
+                    let (full_span, captures) = if anchored_slice {
+                        (
+                            (shift + m.full_span.0, shift + m.full_span.1),
+                            m.captures.into_iter().map(|c| c.map(|(a, b)| (shift + a, shift + b))).collect(),
+                        )
+                    } else {
+                        (m.full_span, m.captures)
+                    };
+                    Some(MatchResult {
+                        full_span,
+                        captures,
                         named: m.named,
                     })
                 } else {
-                    prog.find_from(text, start_byte, capture_names).map(|m| MatchResult {
-                        full_span: m.full_span,
-                        captures: m.captures,
-                        named: m.named,
-                    })
+                    meta.failed_regerror = err;
+                    None
                 }
             }
             Utf8Fallback::Failed => None,
@@ -7082,6 +7098,64 @@ pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
     out
 }
 
+/// Collect Perl 5 regex compile-time warnings with their warning category
+/// (`"deprecated"`, `"regexp"`, `"experimental::regex_sets"`, `"experimental::uniprop_wildcards"`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    for msg in collect_deprecated_uniprop_warnings(pattern) {
+        out.push(("deprecated", msg));
+    }
+    for msg in collect_useless_modifier_warnings(pattern) {
+        out.push(("regexp", msg));
+    }
+    if pattern.contains("(?[") {
+        let mut idx = 0usize;
+        while let Some(rel) = pattern[idx..].find("(?[") {
+            let pos = idx + rel + 3;
+            out.push((
+                "experimental::regex_sets",
+                format!(
+                    "The regex_sets feature is experimental in regex; marked by <-- HERE in m/{} <-- HERE {}/",
+                    &pattern[..pos],
+                    &pattern[pos..]
+                ),
+            ));
+            idx = pos;
+        }
+    }
+    if (flags.is_ascii_a() || flags.is_ascii_aa()) && (pattern.contains(r"\b{") || pattern.contains(r"\B{")) {
+        let bytes = pattern.as_bytes();
+        let mut i = 0usize;
+        while i + 3 < bytes.len() {
+            if bytes[i] == b'\\' && (bytes[i + 1] == b'b' || bytes[i + 1] == b'B') && bytes[i + 2] == b'{' {
+                if let Some(rel) = pattern[i + 3..].find('}') {
+                    let inner = pattern[i + 3..i + 3 + rel].trim();
+                    if matches!(inner, "g" | "gcb" | "lb" | "sb" | "wb") {
+                        let end = i + 3 + rel + 1;
+                        let tok = &pattern[i..end];
+                        out.push((
+                            "regexp",
+                            format!(
+                                "Using /u for '{}' instead of /a in regex; marked by <-- HERE in m/{} <-- HERE {}/",
+                                tok,
+                                &pattern[..end],
+                                &pattern[end..]
+                            ),
+                        ));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Returns `true` if a `\p{...}` / `\P{...}` body contains `::` (package-qualified
 /// user-defined property syntax) whose name is illegal in Perl 5 (final component
 /// does not start with `Is` or `In`, or package/name segments are malformed).
@@ -8040,7 +8114,17 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
     let check_strict_x_escape = |pos: usize, in_class: bool| -> Result<usize, String> {
         if bytes.get(pos + 2) == Some(&b'{') {
             let Some(rel) = pattern[pos + 3..].find('}') else {
-                return Err(perl_re_err(r"Missing right brace on \x{}", pattern, pos + 3));
+                let mut p = pos + 3;
+                while p < len && bytes[p] == b' ' {
+                    p += 1;
+                }
+                let mut had_hex = false;
+                while p < len && (bytes[p].is_ascii_hexdigit() || bytes[p] == b'_') {
+                    had_hex = true;
+                    p += 1;
+                }
+                let mark = if had_hex { p } else { pos + 3 };
+                return Err(perl_re_err(r"Missing right brace on \x{}", pattern, mark));
             };
             let inner_start = pos + 3;
             let inner_end = inner_start + rel;
@@ -8095,7 +8179,17 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
             return Err(perl_re_err(r"Missing braces on \o{}", pattern, pos + 2));
         }
         let Some(rel) = pattern[pos + 3..].find('}') else {
-            return Err(perl_re_err(r"Missing right brace on \o{}", pattern, pos + 3));
+            let mut p = pos + 3;
+            while p < len && bytes[p] == b' ' {
+                p += 1;
+            }
+            let mut had_oct = false;
+            while p < len && ((b'0'..=b'7').contains(&bytes[p]) || bytes[p] == b'_') {
+                had_oct = true;
+                p += 1;
+            }
+            let mark = if had_oct { p } else { pos + 3 };
+            return Err(perl_re_err(r"Missing right brace on \o{}", pattern, mark));
         };
         let inner_start = pos + 3;
         let inner_end = inner_start + rel;
@@ -8142,16 +8236,20 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
 
         // Character class `[...]`
         if b == b'[' {
+            let class_open = i;
             i += 1;
             if i < len && bytes[i] == b'^' {
                 i += 1;
             }
             let mut first = true;
+            let mut closed = false;
+            let mut deferred_n_err: Option<String> = None;
             let mut last_atom: Option<ClassAtom> = None;
             let mut pending_range_lhs: Option<String> = None;
             while i < len {
                 let c = bytes[i];
                 if c == b']' && !first {
+                    closed = true;
                     i += 1;
                     break;
                 }
@@ -8216,18 +8314,28 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
                                     let inner = pattern[i + 3..i + 3 + rel].trim();
                                     let end = i + 3 + rel + 1;
                                     if inner.starts_with("U+") || inner.starts_with("u+") {
-                                        validate_n_uplus_in_pattern(pattern, i + 3, i + 3 + rel, true, true)?;
+                                        if let Err(e) = validate_n_uplus_in_pattern(pattern, i + 3, i + 3 + rel, true, true) {
+                                            if e.contains("restricted to one character") {
+                                                if deferred_n_err.is_none() {
+                                                    deferred_n_err = Some(e);
+                                                }
+                                            } else {
+                                                return Err(e);
+                                            }
+                                        }
                                     } else if let Some(u_seq) = lookup_multi_char_named_sequence(inner) {
                                         let mut err_pat = String::with_capacity(pattern.len());
                                         err_pat.push_str(&pattern[..i + 3]);
                                         err_pat.push_str(u_seq);
                                         let mark = err_pat.len();
                                         err_pat.push_str(&pattern[i + 3 + rel..]);
-                                        return Err(perl_re_err(
-                                            r"\N{} here is restricted to one character",
-                                            &err_pat,
-                                            mark,
-                                        ));
+                                        if deferred_n_err.is_none() {
+                                            deferred_n_err = Some(perl_re_err(
+                                                r"\N{} here is restricted to one character",
+                                                &err_pat,
+                                                mark,
+                                            ));
+                                        }
                                     }
                                     if pending_range_lhs.is_some() {
                                         pending_range_lhs = None;
@@ -8261,7 +8369,7 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
                                 if let Some(rel) = pattern[i + 3..].find('}') {
                                     i + 3 + rel + 1
                                 } else {
-                                    i + 2
+                                    return Err(perl_re_err(r"Missing right brace on \p{}", pattern, i + 3));
                                 }
                             } else if i + 2 < len {
                                 i + 2 + pattern[i + 2..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(0)
@@ -8388,6 +8496,12 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
                 }
                 i = next_i;
             }
+            if !closed {
+                return Err(perl_re_err("Unmatched [", pattern, class_open + 1));
+            }
+            if let Some(e) = deferred_n_err {
+                return Err(e);
+            }
             can_quantify = true;
             just_quantified = false;
             continue;
@@ -8417,7 +8531,7 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
                         if let Some(rel) = pattern[i + 3..].find('}') {
                             i += 3 + rel + 1;
                         } else {
-                            i += 2;
+                            return Err(perl_re_err(r"Missing right brace on \p{}", pattern, i + 3));
                         }
                     } else if i + 2 < len {
                         i += 2 + pattern[i + 2..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(0);
@@ -8871,6 +8985,7 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
             let _ = neg;
             let mut first = true;
             let mut closed = false;
+            let mut deferred_n_err: Option<String> = None;
             let mut prev_single: Option<(char, usize)> = None;
             let mut in_range = false;
             while i < len {
@@ -9028,13 +9143,21 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                             };
                             let inner = pattern[i + 3..i + 3 + rel].trim();
                             if inner.starts_with("U+") || inner.starts_with("u+") {
-                                validate_n_uplus_in_pattern(
+                                if let Err(e) = validate_n_uplus_in_pattern(
                                     pattern,
                                     i + 3,
                                     i + 3 + rel,
                                     true,
                                     flags.is_strict(),
-                                )?;
+                                ) {
+                                    if e.contains("restricted to one character") {
+                                        if deferred_n_err.is_none() {
+                                            deferred_n_err = Some(e);
+                                        }
+                                    } else {
+                                        return Err(e);
+                                    }
+                                }
                             }
                             i += 3 + rel + 1;
                             prev_single = None;
@@ -9147,6 +9270,9 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                     }
                 }
                 return Err(perl_re_err("Unmatched [", pattern, class_open + 1));
+            }
+            if let Some(e) = deferred_n_err {
+                return Err(e);
             }
             can_quantify = true;
             just_quantified = false;
@@ -11364,6 +11490,348 @@ pub struct MatchResult {
     pub named: Vec<(String, Option<String>)>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct LastMatchMeta {
+    last_closed_capture: Option<usize>,
+    regmark: Option<String>,
+    failed_regerror: Option<String>,
+}
+
+thread_local! {
+    static LAST_MATCH_META: std::cell::RefCell<LastMatchMeta> = const {
+        std::cell::RefCell::new(LastMatchMeta {
+            last_closed_capture: None,
+            regmark: None,
+            failed_regerror: None,
+        })
+    };
+}
+
+/// 0-indexed capture slot (`captures[idx]`) of the most-recently-closed capture group (`$^N`)
+/// from the most recent `find_from` / `find_from_ascii` / `find_all` call.
+#[inline]
+pub fn last_closed_capture_slot() -> Option<usize> {
+    LAST_MATCH_META.with(|m| m.borrow().last_closed_capture)
+}
+
+/// Mark name (`(*MARK:NAME)`, `(*:NAME)`, `(*ACCEPT:NAME)`, etc.) from the most recent
+/// successful match (`$::REGMARK`).
+#[inline]
+pub fn last_match_regmark() -> Option<String> {
+    LAST_MATCH_META.with(|m| m.borrow().regmark.clone())
+}
+
+/// Last mark name reached before a failed match (`$::REGERROR`).
+#[inline]
+pub fn last_failed_regerror() -> Option<String> {
+    LAST_MATCH_META.with(|m| m.borrow().failed_regerror.clone())
+}
+
+/// Compute the 0-indexed capture slot that closed last for fast non-backtracking backends.
+/// Highest end offset wins; ties at equal end offset break by outer group (smallest index)
+/// unless a later group is a zero-width sibling starting at `end`.
+#[inline]
+pub fn compute_last_closed_capture(captures: &[Option<(usize, usize)>]) -> Option<usize> {
+    let n = captures.len();
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        return captures[0].map(|_| 0);
+    }
+    let mut best_idx: Option<usize> = None;
+    let mut best_start: usize = 0;
+    let mut best_end: usize = 0;
+    for (i, cap) in captures.iter().enumerate() {
+        let Some((s, e)) = *cap else {
+            continue;
+        };
+        match best_idx {
+            None => {
+                best_idx = Some(i);
+                best_start = s;
+                best_end = e;
+            }
+            Some(_) => {
+                if e > best_end || (e == best_end && s == e && best_start < best_end) {
+                    best_idx = Some(i);
+                    best_start = s;
+                    best_end = e;
+                }
+            }
+        }
+    }
+    best_idx
+}
+
+/// Compute syntactic closing rank for every 0-indexed capture group in `pattern` so
+/// equal-end ties (e.g. `/(c(d))/` vs `/(a)()/`, `/()()/`, `(?n)(?<x>(?<y>a))`) resolve
+/// with 100% Perl 5 exactness.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn compute_capture_close_order(pattern: &str, flags: RegexFlags) -> Vec<u32> {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut in_quote = false;
+    let mut cur_x = flags.extended;
+    let mut cur_n = flags.no_capture;
+    let mut paren_stack: Vec<(Option<usize>, bool, bool)> = Vec::new();
+    let mut close_order: Vec<u32> = Vec::new();
+    let mut next_rank = 0u32;
+
+    while i < len {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\\' && bytes.get(i + 1) == Some(&b'E') {
+                in_quote = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_class {
+            if b == b'\\' && i + 1 < len {
+                if bytes[i + 1] == b'Q' {
+                    in_quote = true;
+                }
+                i += 2;
+                class_first = false;
+                continue;
+            }
+            if b == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'=' | b'.')) {
+                let delim = bytes[i + 1];
+                if let Some(rel) = bytes[i + 2..].windows(2).position(|w| w == [delim, b']']) {
+                    i += 2 + rel + 2;
+                    class_first = false;
+                    continue;
+                }
+            }
+            if b == b']' && !class_first {
+                in_class = false;
+            } else if !(b == b'^' && class_first) {
+                class_first = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < len {
+            if bytes[i + 1] == b'Q' {
+                in_quote = true;
+            }
+            i += 2;
+            continue;
+        }
+        if cur_x && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            class_first = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if bytes.get(i + 1) == Some(&b'?') {
+                let b2 = bytes.get(i + 2).copied().unwrap_or(0);
+                if b2 == b'#' {
+                    let mut j = i + 3;
+                    while j < len {
+                        if bytes[j] == b'\\' && j + 1 < len {
+                            j += 2;
+                        } else if bytes[j] == b')' {
+                            j += 1;
+                            break;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                if b2 == b'<' && !matches!(bytes.get(i + 3), Some(b'=' | b'!')) {
+                    if let Some(rel) = pattern[i + 3..].find('>') {
+                        let ci = close_order.len();
+                        close_order.push(0);
+                        paren_stack.push((Some(ci), cur_x, cur_n));
+                        i += 3 + rel + 1;
+                        continue;
+                    }
+                }
+                if b2 == b'\'' {
+                    if let Some(rel) = pattern[i + 3..].find('\'') {
+                        let ci = close_order.len();
+                        close_order.push(0);
+                        paren_stack.push((Some(ci), cur_x, cur_n));
+                        i += 3 + rel + 1;
+                        continue;
+                    }
+                }
+                if b2 == b'P' && bytes.get(i + 3) == Some(&b'<') {
+                    if let Some(rel) = pattern[i + 4..].find('>') {
+                        let ci = close_order.len();
+                        close_order.push(0);
+                        paren_stack.push((Some(ci), cur_x, cur_n));
+                        i += 4 + rel + 1;
+                        continue;
+                    }
+                }
+                let mut j = i + 2;
+                let mut new_x = cur_x;
+                let mut new_n = cur_n;
+                if bytes.get(j) == Some(&b'^') {
+                    new_x = false;
+                    new_n = false;
+                    j += 1;
+                }
+                let mut neg = false;
+                let mut valid_mod = true;
+                while j < len && !matches!(bytes[j], b':' | b')') {
+                    match bytes[j] {
+                        b'-' => neg = true,
+                        b'x' => new_x = !neg,
+                        b'n' => new_n = !neg,
+                        b'i' | b'm' | b's' | b'a' | b'd' | b'l' | b'u' | b'p' | b'c' | b'g'
+                        | b'o' => {}
+                        _ => {
+                            valid_mod = false;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if valid_mod && j < len && bytes[j] == b')' {
+                    cur_x = new_x;
+                    cur_n = new_n;
+                    i = j + 1;
+                    continue;
+                }
+                if valid_mod && j < len && bytes[j] == b':' {
+                    paren_stack.push((None, cur_x, cur_n));
+                    cur_x = new_x;
+                    cur_n = new_n;
+                    i = j + 1;
+                    continue;
+                }
+                paren_stack.push((None, cur_x, cur_n));
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'*') {
+                let mut j = i + 2;
+                while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let word = &pattern[i + 2..j];
+                if bytes.get(j) == Some(&b':')
+                    && matches!(
+                        word,
+                        "script_run"
+                            | "sr"
+                            | "atomic_script_run"
+                            | "asr"
+                            | "pla"
+                            | "positive_lookahead"
+                            | "nla"
+                            | "negative_lookahead"
+                            | "plb"
+                            | "positive_lookbehind"
+                            | "nlb"
+                            | "negative_lookbehind"
+                            | "atomic"
+                    )
+                {
+                    paren_stack.push((None, cur_x, cur_n));
+                    i = j + 1;
+                    continue;
+                }
+                if let Some(rel) = pattern[i + 2..].find(')') {
+                    i += 2 + rel + 1;
+                    continue;
+                }
+            }
+            if !cur_n {
+                let ci = close_order.len();
+                close_order.push(0);
+                paren_stack.push((Some(ci), cur_x, cur_n));
+            } else {
+                paren_stack.push((None, cur_x, cur_n));
+            }
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if let Some((cap_opt, saved_x, saved_n)) = paren_stack.pop() {
+                cur_x = saved_x;
+                cur_n = saved_n;
+                if let Some(ci) = cap_opt {
+                    close_order[ci] = next_rank;
+                    next_rank += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    close_order
+}
+
+#[inline]
+fn compute_last_closed_for_pattern(
+    captures: &[Option<(usize, usize)>],
+    pattern: &str,
+    flags: RegexFlags,
+) -> Option<usize> {
+    let n = captures.len();
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        return captures[0].map(|_| 0);
+    }
+    let mut max_end = 0usize;
+    let mut best_idx: Option<usize> = None;
+    let mut tie_count = 0usize;
+    for (i, cap) in captures.iter().enumerate() {
+        let Some((_, e)) = *cap else {
+            continue;
+        };
+        if best_idx.is_none() || e > max_end {
+            max_end = e;
+            best_idx = Some(i);
+            tie_count = 1;
+        } else if e == max_end {
+            tie_count += 1;
+        }
+    }
+    if tie_count <= 1 {
+        return best_idx;
+    }
+    let order = compute_capture_close_order(pattern, flags);
+    if order.len() != n {
+        return compute_last_closed_capture(captures);
+    }
+    let mut winner = best_idx?;
+    let mut winner_rank = order[winner];
+    for (i, cap) in captures.iter().enumerate() {
+        if let Some((_, e)) = *cap {
+            if e == max_end && order[i] > winner_rank {
+                winner = i;
+                winner_rank = order[i];
+            }
+        }
+    }
+    Some(winner)
+}
+
 /// Detect and strip Perl 5 inline `/p` modifier (`(?p)` or `(?p:...)` or `(?ip:...)`)
 /// while preserving any surrounding inline flags.
 #[cold]
@@ -12573,6 +13041,37 @@ impl CompiledRegex {
         start_byte: usize,
         text_is_ascii: Option<bool>,
     ) -> Option<MatchResult> {
+        let mut meta = LastMatchMeta::default();
+        let mut has_vm_last_closed = false;
+        let res = self.find_from_ascii_inner(
+            text,
+            start_byte,
+            text_is_ascii,
+            &mut meta,
+            &mut has_vm_last_closed,
+        );
+        if let Some(ref m) = res {
+            if !has_vm_last_closed {
+                meta.last_closed_capture =
+                    compute_last_closed_for_pattern(&m.captures, &self.pattern, self.flags);
+            }
+            meta.failed_regerror = None;
+        } else {
+            meta.last_closed_capture = None;
+            meta.regmark = None;
+        }
+        LAST_MATCH_META.with(|slot| *slot.borrow_mut() = meta);
+        res
+    }
+
+    fn find_from_ascii_inner(
+        &self,
+        text: &str,
+        start_byte: usize,
+        text_is_ascii: Option<bool>,
+        meta: &mut LastMatchMeta,
+        has_vm_last_closed: &mut bool,
+    ) -> Option<MatchResult> {
         if start_byte > text.len() {
             return None;
         }
@@ -13425,7 +13924,7 @@ impl CompiledRegex {
                         } else {
                             let mut fb_ref = fallback.borrow_mut();
                             let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(fallback_pat));
-                            fb.find_at(text, start_byte, false, &self.capture_names)
+                            fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed)
                         }
                     }
                 }
@@ -13490,7 +13989,7 @@ impl CompiledRegex {
                             let (norm, _, _, _, _) = normalize_perl_regex(&self.pattern, self.flags);
                             Utf8Fallback::build(&norm)
                         });
-                        return fb.find_at(text, start_byte, false, &self.capture_names);
+                        return fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed);
                     }
                     None
                 } else {
@@ -13523,7 +14022,7 @@ impl CompiledRegex {
                                     normalize_perl_regex(&self.pattern, self.flags);
                                 Utf8Fallback::build(&norm)
                             });
-                            return fb.find_at(text, start_byte, false, &self.capture_names);
+                            return fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed);
                         } else if let Some(end) = if *plus {
                             scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket)
                         } else {
@@ -14050,7 +14549,7 @@ impl CompiledRegex {
                         let (norm, _, _, _, _) = normalize_perl_regex(raw, self.flags);
                         Utf8Fallback::build(&norm)
                     });
-                    let m = fb.find_at(text, start_byte, false, &self.capture_names)?;
+                    let m = fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed)?;
                     if *anchored_g && m.full_span.0 != start_byte {
                         return None;
                     }
@@ -14058,7 +14557,15 @@ impl CompiledRegex {
                 }
             }
             RegexBackend::AnchoredGMini(prog) => {
-                let mut m = prog.find_from(&text[start_byte..], 0, &self.capture_names)?;
+                *has_vm_last_closed = true;
+                let (m_opt, err) = prog.find_from_with_error(&text[start_byte..], 0, &self.capture_names);
+                let Some(mut m) = m_opt else {
+                    meta.failed_regerror = err;
+                    return None;
+                };
+                meta.last_closed_capture = m.last_closed_capture;
+                meta.regmark = m.regmark;
+                meta.failed_regerror = None;
                 m.full_span.0 += start_byte;
                 m.full_span.1 += start_byte;
                 for c in &mut m.captures {
@@ -14124,7 +14631,7 @@ impl CompiledRegex {
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
                     let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(unicode_norm));
-                    fb.find_at(text, start_byte, true, &self.capture_names)
+                    fb.find_at(text, start_byte, true, &self.capture_names, meta, has_vm_last_closed)
                 }
             }
             RegexBackend::BytesFast {
@@ -14160,7 +14667,7 @@ impl CompiledRegex {
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
                     let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(normalized));
-                    fb.find_at(text, start_byte, false, &self.capture_names)
+                    fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed)
                 }
             }
             RegexBackend::AsciiFast {
@@ -14178,11 +14685,21 @@ impl CompiledRegex {
                                 let next = cur.saturating_add(text.len().saturating_sub(start_byte));
                                 if next <= 4096 {
                                     scanned_bytes.set(next);
-                                    return prog.find_from(text, start_byte, &self.capture_names).map(|m| MatchResult {
-                                        full_span: m.full_span,
-                                        captures: m.captures,
-                                        named: m.named,
-                                    });
+                                    *has_vm_last_closed = true;
+                                    let (m_opt, err) = prog.find_from_with_error(text, start_byte, &self.capture_names);
+                                    if let Some(m) = m_opt {
+                                        meta.last_closed_capture = m.last_closed_capture;
+                                        meta.regmark = m.regmark;
+                                        meta.failed_regerror = None;
+                                        return Some(MatchResult {
+                                            full_span: m.full_span,
+                                            captures: m.captures,
+                                            named: m.named,
+                                        });
+                                    } else {
+                                        meta.failed_regerror = err;
+                                        return None;
+                                    }
                                 }
                                 scanned_bytes.set(usize::MAX);
                             }
@@ -14190,7 +14707,7 @@ impl CompiledRegex {
                     }
                     let mut fb_ref = fallback.borrow_mut();
                     let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(unicode_norm));
-                    return fb.find_at(text, start_byte, false, &self.capture_names);
+                    return fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed);
                 }
                 if let Some(prog) = mini.as_deref() {
                     let cur = scanned_bytes.get();
@@ -14198,11 +14715,21 @@ impl CompiledRegex {
                         let next = cur.saturating_add(text.len().saturating_sub(start_byte));
                         if next <= 4096 {
                             scanned_bytes.set(next);
-                            return prog.find_from(text, start_byte, &self.capture_names).map(|m| MatchResult {
-                                full_span: m.full_span,
-                                captures: m.captures,
-                                named: m.named,
-                            });
+                            *has_vm_last_closed = true;
+                            let (m_opt, err) = prog.find_from_with_error(text, start_byte, &self.capture_names);
+                            if let Some(m) = m_opt {
+                                meta.last_closed_capture = m.last_closed_capture;
+                                meta.regmark = m.regmark;
+                                meta.failed_regerror = None;
+                                return Some(MatchResult {
+                                    full_span: m.full_span,
+                                    captures: m.captures,
+                                    named: m.named,
+                                });
+                            } else {
+                                meta.failed_regerror = err;
+                                return None;
+                            }
                         }
                         scanned_bytes.set(usize::MAX);
                     }
@@ -14210,11 +14737,21 @@ impl CompiledRegex {
                 let built_opt = re.get_or_init(|| build_ascii_fast_re(unicode_norm));
                 let Some(active_re) = built_opt.as_ref() else {
                     if let Some(prog) = mini.as_deref() {
-                        return prog.find_from(text, start_byte, &self.capture_names).map(|m| MatchResult {
-                            full_span: m.full_span,
-                            captures: m.captures,
-                            named: m.named,
-                        });
+                        *has_vm_last_closed = true;
+                        let (m_opt, err) = prog.find_from_with_error(text, start_byte, &self.capture_names);
+                        if let Some(m) = m_opt {
+                            meta.last_closed_capture = m.last_closed_capture;
+                            meta.regmark = m.regmark;
+                            meta.failed_regerror = None;
+                            return Some(MatchResult {
+                                full_span: m.full_span,
+                                captures: m.captures,
+                                named: m.named,
+                            });
+                        } else {
+                            meta.failed_regerror = err;
+                            return None;
+                        }
                     }
                     return None;
                 };
@@ -14243,7 +14780,23 @@ impl CompiledRegex {
                     named,
                 })
             }
-            RegexBackend::Mini(prog) => prog.find_from(text, start_byte, &self.capture_names).map(|m| MatchResult { full_span: m.full_span, captures: m.captures, named: m.named }),
+            RegexBackend::Mini(prog) => {
+                *has_vm_last_closed = true;
+                let (m_opt, err) = prog.find_from_with_error(text, start_byte, &self.capture_names);
+                if let Some(m) = m_opt {
+                    meta.last_closed_capture = m.last_closed_capture;
+                    meta.regmark = m.regmark;
+                    meta.failed_regerror = None;
+                    Some(MatchResult {
+                        full_span: m.full_span,
+                        captures: m.captures,
+                        named: m.named,
+                    })
+                } else {
+                    meta.failed_regerror = err;
+                    None
+                }
+            }
             RegexBackend::Fast(re) => {
                 if re.captures_len() == 1 {
                     let m = re.find_at(text, start_byte)?;
@@ -14276,13 +14829,13 @@ impl CompiledRegex {
                 fallback,
                 has_lazy,
             } => {
-                let run_one = |hay: &str, sb: usize| -> Option<MatchResult> {
+                let run_one = |hay: &str, sb: usize, out_meta: &mut LastMatchMeta, out_vm: &mut bool| -> Option<MatchResult> {
                     if unicode_norm.is_some() && !check_ascii() {
                         let mut fb_ref = fallback.borrow_mut();
                         let fb = fb_ref.get_or_insert_with(|| {
                             Utf8Fallback::build(unicode_norm.as_deref().unwrap())
                         });
-                        return fb.find_at(hay, sb, false, &self.capture_names);
+                        return fb.find_at(hay, sb, false, &self.capture_names, out_meta, out_vm);
                     }
                     if re.captures_len() == 1 {
                         let m = re.find_at(hay, sb)?;
@@ -14310,22 +14863,41 @@ impl CompiledRegex {
                     })
                 };
                 if !text.ends_with('\n') || start_byte >= text.len() {
-                    return run_one(text, start_byte);
+                    return run_one(text, start_byte, meta, has_vm_last_closed);
                 }
                 let trimmed = &text[..text.len() - 1];
-                let m_trim = run_one(trimmed, start_byte);
-                let m_full = run_one(text, start_byte);
+                let mut meta_trim = LastMatchMeta::default();
+                let mut vm_trim = false;
+                let m_trim = run_one(trimmed, start_byte, &mut meta_trim, &mut vm_trim);
+                let mut meta_full = LastMatchMeta::default();
+                let mut vm_full = false;
+                let m_full = run_one(text, start_byte, &mut meta_full, &mut vm_full);
                 match (m_trim, m_full) {
-                    (None, full) => full,
-                    (trim, None) => trim,
+                    (None, full) => {
+                        *meta = meta_full;
+                        *has_vm_last_closed = vm_full;
+                        full
+                    }
+                    (trim, None) => {
+                        *meta = meta_trim;
+                        *has_vm_last_closed = vm_trim;
+                        trim
+                    }
                     (Some(t), Some(f)) => {
-                        if t.full_span.0 < f.full_span.0 {
-                            Some(t)
+                        let pick_full = if t.full_span.0 < f.full_span.0 {
+                            false
                         } else if f.full_span.0 < t.full_span.0 {
-                            Some(f)
-                        } else if f.full_span.1 > t.full_span.1 && !*has_lazy {
+                            true
+                        } else {
+                            f.full_span.1 > t.full_span.1 && !*has_lazy
+                        };
+                        if pick_full {
+                            *meta = meta_full;
+                            *has_vm_last_closed = vm_full;
                             Some(f)
                         } else {
+                            *meta = meta_trim;
+                            *has_vm_last_closed = vm_trim;
                             Some(t)
                         }
                     }
@@ -14341,7 +14913,7 @@ impl CompiledRegex {
                     let fb = fb_ref.get_or_insert_with(|| {
                         Utf8Fallback::build(unicode_norm.as_deref().unwrap())
                     });
-                    return fb.find_at(text, start_byte, false, &self.capture_names);
+                    return fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed);
                 }
                 let caps = re.captures_from_pos(text, start_byte).ok()??;
                 let m0 = caps.get(0)?;
@@ -14466,7 +15038,21 @@ impl CompiledRegex {
                 None
             }
             RegexBackend::Remapped(prog) => {
-                let raw = prog.inner.find_from_ascii(text, start_byte, text_is_ascii)?;
+                let mut inner_vm = false;
+                let raw = prog
+                    .inner
+                    .find_from_ascii_inner(text, start_byte, text_is_ascii, meta, &mut inner_vm)?;
+                let raw_last = if inner_vm {
+                    meta.last_closed_capture
+                } else {
+                    compute_last_closed_for_pattern(
+                        &raw.captures,
+                        &prog.inner.pattern,
+                        prog.inner.flags,
+                    )
+                };
+                meta.last_closed_capture = raw_last.and_then(|ri| prog.remap.get(ri).copied());
+                *has_vm_last_closed = true;
                 let mut logical = vec![None; prog.num_logical_caps];
                 for (raw_idx, span_opt) in raw.captures.into_iter().enumerate() {
                     if let Some(span) = span_opt {
@@ -14486,7 +15072,15 @@ impl CompiledRegex {
             RegexBackend::ScriptRun(prog) => {
                 let mut search_pos = start_byte;
                 while search_pos <= text.len() {
-                    let raw = prog.inner.find_from_ascii(text, search_pos, text_is_ascii)?;
+                    let mut inner_meta = LastMatchMeta::default();
+                    let mut inner_vm = false;
+                    let raw = prog.inner.find_from_ascii_inner(
+                        text,
+                        search_pos,
+                        text_is_ascii,
+                        &mut inner_meta,
+                        &mut inner_vm,
+                    )?;
                     let mut all_valid = true;
                     for &sr_idx in prog.sr_cap_indices.iter() {
                         if let Some(Some((s, e))) = raw.captures.get(sr_idx) {
@@ -14503,6 +15097,16 @@ impl CompiledRegex {
                                 user_caps[*ui] = span_opt;
                             }
                         }
+                        meta.regmark = inner_meta.regmark;
+                        meta.failed_regerror = None;
+                        if inner_vm {
+                            if let Some(ri) = inner_meta.last_closed_capture {
+                                if let Some(Some(ui)) = prog.user_cap_map.get(ri) {
+                                    meta.last_closed_capture = Some(*ui);
+                                    *has_vm_last_closed = true;
+                                }
+                            }
+                        }
                         return Some(MatchResult {
                             full_span: raw.full_span,
                             captures: user_caps,
@@ -14510,6 +15114,7 @@ impl CompiledRegex {
                         });
                     }
                     if prog.anchored_start || raw.full_span.0 >= text.len() {
+                        meta.failed_regerror = inner_meta.failed_regerror;
                         return None;
                     }
                     let step = text[raw.full_span.0..]
@@ -14716,9 +15321,11 @@ impl CompiledRegex {
                     });
                     pos = end;
                 }
+                LAST_MATCH_META.with(|slot| *slot.borrow_mut() = LastMatchMeta::default());
                 return results;
             }
             RegexBackend::BytesFast { re, .. } if text.is_ascii() && re.captures_len() == 1 => {
+                LAST_MATCH_META.with(|slot| *slot.borrow_mut() = LastMatchMeta::default());
                 return re
                     .find_iter(text.as_bytes())
                     .map(|m| MatchResult {
@@ -14731,6 +15338,7 @@ impl CompiledRegex {
             RegexBackend::AsciiFast { .. } if text.is_ascii() => {
                 if let Some(active_re) = self.get_or_upgrade_ascii_re(text.len()) {
                     if active_re.captures_len() == 1 {
+                        LAST_MATCH_META.with(|slot| *slot.borrow_mut() = LastMatchMeta::default());
                         return active_re
                             .find_iter(text)
                             .map(|m| MatchResult {
@@ -14743,6 +15351,7 @@ impl CompiledRegex {
                 }
             }
             RegexBackend::Fast(re) if re.captures_len() == 1 => {
+                LAST_MATCH_META.with(|slot| *slot.borrow_mut() = LastMatchMeta::default());
                 return re
                     .find_iter(text)
                     .map(|m| MatchResult {
@@ -14757,7 +15366,9 @@ impl CompiledRegex {
         let mut results = Vec::new();
         let mut pos = 0;
         let text_is_ascii = Some(text.is_ascii());
+        let mut last_success_meta: Option<LastMatchMeta> = None;
         while let Some(m) = self.find_from_ascii(text, pos, text_is_ascii) {
+            last_success_meta = Some(LAST_MATCH_META.with(|slot| slot.borrow().clone()));
             let next = if m.full_span.1 == m.full_span.0 {
                 // Advance one char on zero-width match to avoid infinite loop
                 if m.full_span.1 >= text.len() {
@@ -14774,6 +15385,9 @@ impl CompiledRegex {
             };
             results.push(m);
             pos = next;
+        }
+        if let Some(meta) = last_success_meta {
+            LAST_MATCH_META.with(|slot| *slot.borrow_mut() = meta);
         }
         results
     }
@@ -15627,5 +16241,157 @@ mod tests {
         assert!(w_ocg[1].starts_with("Useless (?-c) - don't use /gc modifier"));
         let w_ogc = collect_useless_modifier_warnings("(?ogc)");
         assert_eq!(w_ogc.len(), 3);
+
+        // 6. R9 Lane 7: strict reg_mesg.t fixes (\p{x, \x{ 1 , [\x{ A ], unmatched [ with \N{U+0.00})
+        let e_p_unterm = CompiledRegex::compile(r"\p{x", strict).err().unwrap();
+        assert!(
+            e_p_unterm.contains(r"Missing right brace on \p{}")
+                && e_p_unterm.contains(r"m/\p{ <-- HERE x/"),
+            "got {e_p_unterm}"
+        );
+        let e_p_utf8 = CompiledRegex::compile("ネ\\p{ネ", strict).err().unwrap();
+        assert!(
+            e_p_utf8.contains(r"Missing right brace on \p{}")
+                && e_p_utf8.contains("m/ネ\\p{ <-- HERE ネ/"),
+            "got {e_p_utf8}"
+        );
+        let e_x_sp = CompiledRegex::compile(r"\x{ 1 ", strict).err().unwrap();
+        assert!(
+            e_x_sp.contains(r"Missing right brace on \x{}")
+                && e_x_sp.contains(r"m/\x{ 1 <-- HERE  /"),
+            "got {e_x_sp}"
+        );
+        let e_x_cls = CompiledRegex::compile(r"[\x{ A ]", strict).err().unwrap();
+        assert!(
+            e_x_cls.contains(r"Missing right brace on \x{}")
+                && e_x_cls.contains(r"m/[\x{ A <-- HERE  ]/"),
+            "got {e_x_cls}"
+        );
+        let e_unmatched = CompiledRegex::compile(r"0000000000000000[\N{U+0.00}0000", strict)
+            .err()
+            .unwrap();
+        assert!(
+            e_unmatched.contains("Unmatched [")
+                && e_unmatched.contains(r"m/0000000000000000[ <-- HERE \N{U+0.00}0000/"),
+            "got {e_unmatched}"
+        );
+    }
+
+    #[test]
+    fn test_last_closed_capture_and_regmark_engine_api() {
+        let match_meta = |pat: &str, flags_s: &str, text: &str| {
+            let rx = CompiledRegex::compile(pat, RegexFlags::from_str(flags_s)).unwrap();
+            let m = rx.find_from(text, 0);
+            let lc_text = m.as_ref().and_then(|res| {
+                last_closed_capture_slot()
+                    .and_then(|idx| res.captures.get(idx).copied().flatten())
+                    .map(|(s, e)| text[s..e].to_owned())
+            });
+            (
+                m.is_some(),
+                last_closed_capture_slot(),
+                lc_text,
+                last_match_regmark(),
+                last_failed_regerror(),
+            )
+        };
+
+        // Nested captures on fast & mini backends
+        assert_eq!(
+            match_meta(r"(c(d)e)", "", "cde"),
+            (true, Some(0), Some("cde".to_owned()), None, None)
+        );
+        assert_eq!(
+            match_meta(r"(c(d))", "", "cd"),
+            (true, Some(0), Some("cd".to_owned()), None, None)
+        );
+        assert_eq!(
+            match_meta(r"((a)(b))", "", "ab"),
+            (true, Some(0), Some("ab".to_owned()), None, None)
+        );
+        assert_eq!(
+            match_meta(r"(a)|(b)", "", "a"),
+            (true, Some(0), Some("a".to_owned()), None, None)
+        );
+        assert_eq!(
+            match_meta(r"(a)|(b)", "", "b"),
+            (true, Some(1), Some("b".to_owned()), None, None)
+        );
+        assert_eq!(
+            match_meta(r"(a)()", "", "a"),
+            (true, Some(1), Some(String::new()), None, None)
+        );
+        assert_eq!(
+            match_meta(r"(?:([abc])|([def]))*", "", "abcdef"),
+            (true, Some(1), Some("f".to_owned()), None, None)
+        );
+        assert_eq!(
+            match_meta(r"(([ace])|([bd]))*", "", "abcdef"),
+            (true, Some(0), Some("e".to_owned()), None, None)
+        );
+        assert_eq!(
+            match_meta(r"(?|(a))", "", "a"),
+            (true, Some(0), Some("a".to_owned()), None, None)
+        );
+
+        // Long pattern (>256 bytes) guaranteed to execute on linear-time Fast/BytesFast backend
+        let pad = "x".repeat(260);
+        let long_pat = format!("{pad}(c(d))");
+        let long_text = format!("{pad}cd");
+        let rx_fast = CompiledRegex::compile(&long_pat, RegexFlags::default()).unwrap();
+        assert!(
+            matches!(rx_fast.backend, RegexBackend::Fast(_) | RegexBackend::BytesFast { .. } | RegexBackend::AsciiFast { .. }),
+            "expected fast regex backend for long pattern"
+        );
+        let m_fast = rx_fast.find_from(&long_text, 0).unwrap();
+        assert_eq!(last_closed_capture_slot(), Some(0));
+        assert_eq!(m_fast.captures[0].map(|(s, e)| &long_text[s..e]), Some("cd"));
+
+        // Marks & REGERROR via CompiledRegex
+        assert_eq!(
+            match_meta(r"foo(*ACCEPT:foo)", "", "foo"),
+            (true, None, None, Some("foo".to_owned()), None)
+        );
+        assert_eq!(
+            match_meta(r"(foo(*ACCEPT:foo))", "", "foo"),
+            (true, Some(0), Some("foo".to_owned()), Some("foo".to_owned()), None)
+        );
+        assert_eq!(
+            match_meta(r"A(*FAIL:foo)[BC]", "", "A"),
+            (false, None, None, None, Some("foo".to_owned()))
+        );
+        assert_eq!(
+            match_meta(r"a(*MARK:m1)b", "", "ab"),
+            (true, None, None, Some("m1".to_owned()), None)
+        );
+        // Subsequent match without captures/marks clears prior thread-local metadata
+        assert_eq!(
+            match_meta(r"plain", "", "plain"),
+            (true, None, None, None, None)
+        );
+
+        // find_all preserves last successful match metadata
+        let rx_g = CompiledRegex::compile(r"(c(d)e)", RegexFlags::default()).unwrap();
+        let all = rx_g.find_all("cde_cde");
+        assert_eq!(all.len(), 2);
+        assert_eq!(last_closed_capture_slot(), Some(0));
+        assert_eq!(last_match_regmark(), None);
+        assert_eq!(last_failed_regerror(), None);
+
+        // Direct compute_last_closed_capture helper checks
+        assert_eq!(compute_last_closed_capture(&[Some((0, 3)), Some((1, 2))]), Some(0));
+        assert_eq!(compute_last_closed_capture(&[Some((0, 2)), Some((1, 2))]), Some(0));
+        assert_eq!(compute_last_closed_capture(&[Some((0, 1)), Some((1, 1))]), Some(1));
+        assert_eq!(compute_last_closed_capture(&[None, Some((0, 1))]), Some(1));
+        assert_eq!(compute_last_closed_capture(&[]), None);
+
+        // collect_regex_compile_warnings sanity check
+        let w_set = collect_regex_compile_warnings(r"(?[ \t ])", RegexFlags::default());
+        assert_eq!(w_set.len(), 1);
+        assert_eq!(w_set[0].0, "experimental::regex_sets");
+        let w_ba = collect_regex_compile_warnings(r"\b{g}", RegexFlags::from_str("a"));
+        assert_eq!(w_ba.len(), 1);
+        assert_eq!(w_ba[0].0, "regexp");
+        assert!(w_ba[0].1.contains("Using /u for '\\b{g}' instead of /a"));
     }
 }
