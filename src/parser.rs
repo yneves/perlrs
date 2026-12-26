@@ -10737,7 +10737,18 @@ impl Parser {
         for sp in spans {
             let raw_code = &pattern[sp.code_start..sp.code_end];
             let block_line = base_line.saturating_add(sp.line_offset);
-            let stmts = self.parse_sub_source_with_context(raw_code, block_line)?;
+            let stmts = match self.parse_sub_source_with_context(raw_code, block_line) {
+                Ok(s) => s,
+                Err(err) => {
+                    return Err(adjust_re_code_unrec_err_cold(
+                        err,
+                        pattern,
+                        sp.start,
+                        sp.code_start,
+                        block_line,
+                    ));
+                }
+            };
             let idx = code_blocks.len();
             let (is_postponed, is_cond, tag) = match sp.kind {
                 crate::lexer::ReCodeBlockKind::Eval => (false, false, "REEVAL"),
@@ -16209,6 +16220,63 @@ fn prepend_fields_vivify_begins_cold(stmts: &mut Vec<Stmt>) {
         };
         stmts.insert(idx, vivify);
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn adjust_re_code_unrec_err_cold(
+    err: String,
+    pattern: &str,
+    sp_start: usize,
+    code_start: usize,
+    block_line: u32,
+) -> String {
+    if !err.starts_with("Unrecognized character ") {
+        return err;
+    }
+    let Some(after_idx) = err.find("; marked by <-- HERE after ") else {
+        return err;
+    };
+    let after_start = after_idx + "; marked by <-- HERE after ".len();
+    let Some(here_rel) = err[after_start..].find("<-- HERE near column ") else {
+        return err;
+    };
+    let col_start = after_start + here_rel + "<-- HERE near column ".len();
+    let Some(at_rel) = err[col_start..].find(" at - line ") else {
+        return err;
+    };
+    let line_start = col_start + at_rel + " at - line ".len();
+    let Some(dot_rel) = err[line_start..].find('.') else {
+        return err;
+    };
+    let Ok(err_line) = err[line_start..line_start + dot_rel].parse::<u32>() else {
+        return err;
+    };
+    if err_line != block_line {
+        return err;
+    }
+    let Ok(col) = err[col_start..col_start + at_rel].parse::<usize>() else {
+        return err;
+    };
+    let pat_line_start = pattern[..code_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let col_offset = pattern[pat_line_start..code_start].chars().count();
+    let opener = &pattern[sp_start..code_start];
+    let old_before = &err[after_start..after_start + here_rel];
+    let combined = format!("{}{}", opener, old_before);
+    let total_chars = combined.chars().count();
+    let new_before: String = if total_chars > 10 {
+        combined.chars().skip(total_chars - 10).collect()
+    } else {
+        combined
+    };
+    let mut out = String::with_capacity(err.len() + opener.len() + 4);
+    out.push_str(&err[..after_start]);
+    out.push_str(&new_before);
+    out.push_str("<-- HERE near column ");
+    out.push_str(&(col + col_offset).to_string());
+    out.push_str(&err[col_start + at_rel..]);
+    out
 }
 
 #[cold]

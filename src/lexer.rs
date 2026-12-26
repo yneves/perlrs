@@ -3547,7 +3547,9 @@ impl Lexer {
             "m" => {
                 let m_line = self.line;
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
-                if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _))) {
+                if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _)))
+                    && pattern_has_const_segment_cold(&pattern, interpolate)
+                {
                     let kind = if open == '\'' { "q" } else { "qq" };
                     self.record_overload_const_err_cold(kind, "within pattern", m_line);
                 }
@@ -3568,7 +3570,9 @@ impl Lexer {
             "qr" => {
                 let qr_line = self.line;
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
-                if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _))) {
+                if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _)))
+                    && pattern_has_const_segment_cold(&pattern, interpolate)
+                {
                     let kind = if open == '\'' { "q" } else { "qq" };
                     self.record_overload_const_err_cold(kind, "within pattern", qr_line);
                 }
@@ -4733,7 +4737,9 @@ impl Lexer {
     fn read_regex_literal(&mut self) -> Result<(String, String), String> {
         let rx_line = self.line;
         let pattern = self.read_delimited_regex_body('/', '/', false)?;
-        if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _))) {
+        if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _)))
+            && pattern_has_const_segment_cold(&pattern, true)
+        {
             self.record_overload_const_err_cold("qq", "within pattern", rx_line);
         }
         check_regex_pattern_syntax_cold(&pattern, rx_line, '/')?;
@@ -8022,6 +8028,9 @@ impl Lexer {
         let mut charnames_hint: Option<BeginCharnamesState> = None;
         let mut overload_kind: Option<OverloadConstKind> = None;
         let mut saw_undef_hint_h = false;
+        let mut saw_qr_hint_hash = false;
+        let mut saw_hint_new_re = false;
+        let mut saw_hint_clear = false;
         for i in 0..toks.len() {
             match &toks[i].kind {
                 TokenKind::Ident(w) if w == "overload::constant" => {
@@ -8073,8 +8082,15 @@ impl Lexer {
                     if let Some(op) = toks.get(i + 1) {
                         if matches!(op.kind, TokenKind::Eq | TokenKind::BitOrEq) {
                             match toks.get(i + 2).map(|t| &t.kind) {
-                                Some(TokenKind::Int(v)) if (*v & 0x0080_0000) != 0 => {
-                                    self.utf8_from_hint_h = true;
+                                Some(TokenKind::Int(v)) => {
+                                    if (*v & 0x0080_0000) != 0 {
+                                        self.utf8_from_hint_h = true;
+                                    }
+                                    if (*v & 0x0001_0000) != 0 {
+                                        saw_hint_new_re = true;
+                                    } else if matches!(op.kind, TokenKind::Eq) {
+                                        saw_hint_clear = true;
+                                    }
                                 }
                                 Some(TokenKind::Minus | TokenKind::Tilde) => {
                                     self.utf8_from_hint_h = true;
@@ -8099,6 +8115,15 @@ impl Lexer {
                                 }
                                 _ => {}
                             }
+                        } else if matches!(op.kind, TokenKind::LBrace)
+                            && matches!(
+                                toks.get(i + 2).map(|t| &t.kind),
+                                Some(TokenKind::Ident(k) | TokenKind::Str(k)) if k == "qr"
+                            )
+                            && matches!(toks.get(i + 3).map(|t| &t.kind), Some(TokenKind::RBrace))
+                            && matches!(toks.get(i + 4).map(|t| &t.kind), Some(TokenKind::Eq))
+                        {
+                            saw_qr_hint_hash = true;
                         } else if matches!(op.kind, TokenKind::LBrace)
                             && matches!(
                                 toks.get(i + 2).map(|t| &t.kind),
@@ -8128,6 +8153,12 @@ impl Lexer {
         }
         if let Some(ovk) = overload_kind {
             self.begin_overload_const = Some((ovk, saw_undef_hint_h));
+        } else if saw_hint_new_re && !saw_qr_hint_hash {
+            self.begin_overload_const = Some((OverloadConstKind::Qr, true));
+        } else if saw_hint_clear
+            && matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, true)))
+        {
+            self.begin_overload_const = None;
         }
     }
 
@@ -9326,6 +9357,52 @@ fn scrub_re_code_blocks_for_syntax(pattern: &str) -> String {
     }
     out.push_str(&pattern[cursor..]);
     out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn pattern_has_const_segment_cold(pattern: &str, interpolate: bool) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if !interpolate {
+        return true;
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'$' && bytes[i] != b'@' {
+            return true;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return true;
+        }
+        if bytes[i] == b'{' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'}' {
+                if !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':') {
+                    return true;
+                }
+                i += 1;
+            }
+            if i == start || i >= bytes.len() {
+                return true;
+            }
+            i += 1;
+        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
+            {
+                i += 1;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
