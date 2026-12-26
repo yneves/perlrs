@@ -175,6 +175,7 @@ enum MiniPropKind {
     Cyrillic,
     Emoji,
     LbCr,
+    Deferred,
 }
 
 #[inline]
@@ -422,7 +423,8 @@ fn match_mini_prop_raw(ch: char, kind: MiniPropKind) -> bool {
         MiniPropKind::Surrogate
         | MiniPropKind::HighSurrogates
         | MiniPropKind::HighPuSurrogates
-        | MiniPropKind::LowSurrogates => false,
+        | MiniPropKind::LowSurrogates
+        | MiniPropKind::Deferred => false,
         MiniPropKind::Assigned => crate::unidata::gc_class_of_cp(cp as u64) != 29,
         MiniPropKind::Unassigned => crate::unidata::gc_class_of_cp(cp as u64) == 29,
         MiniPropKind::Unknown => matches!(crate::unidata::gc_class_of_cp(cp as u64), 27 | 28 | 29),
@@ -615,6 +617,7 @@ fn parse_mini_prop_name(prop: &str) -> Option<MiniPropKind> {
         "__perllowsurrogates" => Some(MiniPropKind::LowSurrogates),
         "__perlunicodeany" | "any" | "unicode" => Some(MiniPropKind::UnicodeAny),
         "__perlall" | "all" => Some(MiniPropKind::All),
+        "__perldeferredprop" => Some(MiniPropKind::Deferred),
         "lu" | "uppercase_letter" => Some(MiniPropKind::Lu),
         "ll" | "lowercase_letter" => Some(MiniPropKind::Ll),
         "l" | "letter" => Some(MiniPropKind::L),
@@ -6967,14 +6970,63 @@ fn parse_octal_str(raw: &str) -> Option<char> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn parse_n_uplus_str(raw: &str) -> Option<char> {
-    let inner = raw.trim();
-    let hex = inner.strip_prefix("U+")?;
-    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+fn parse_n_uplus_hex_part(part: &str) -> Option<u64> {
+    let pb = part.as_bytes();
+    if pb.is_empty() || pb[0] == b'_' || pb[pb.len() - 1] == b'_' {
         return None;
     }
-    let val = u32::from_str_radix(hex, 16).ok()?;
-    char::from_u32(val)
+    let mut val: u128 = 0;
+    let mut prev_underscore = false;
+    let mut digits = 0usize;
+    for &b in pb {
+        if b == b'_' {
+            if prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+            continue;
+        }
+        prev_underscore = false;
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u128,
+            b'a'..=b'f' => (b - b'a' + 10) as u128,
+            b'A'..=b'F' => (b - b'A' + 10) as u128,
+            _ => return None,
+        };
+        val = val.checked_mul(16)?.checked_add(d)?;
+        if val > 0x7FFF_FFFF_FFFF_FFFFu128 {
+            return None;
+        }
+        digits += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    Some(val as u64)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_n_uplus_cps(raw: &str) -> Option<Vec<u64>> {
+    let inner = raw.trim();
+    let body = inner.strip_prefix("U+").or_else(|| inner.strip_prefix("u+"))?;
+    if body.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in body.split('.') {
+        out.push(parse_n_uplus_hex_part(part)?);
+    }
+    Some(out)
+}
+
+fn parse_n_uplus_str(raw: &str) -> Option<char> {
+    let cps = parse_n_uplus_cps(raw)?;
+    if cps.len() != 1 {
+        return None;
+    }
+    u32::try_from(cps[0]).ok().and_then(char::from_u32)
 }
 
 #[cold]
@@ -7366,13 +7418,19 @@ pub fn normalize_perl_regex(
                         if bytes.get(i + 2) == Some(&b'{') {
                             if let Some(rel_end) = pattern[i + 3..].find('}') {
                                 let raw = &pattern[i + 3..i + 3 + rel_end];
-                                if let Some(ch) = parse_n_uplus_str(raw) {
-                                    out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                if let Some(cps) = parse_n_uplus_cps(raw) {
+                                    let cp = cps[0];
+                                    if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
+                                        out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                    } else {
+                                        out.push_str(r"\p{__PerlSurrogate}");
+                                        needs_perl_vm = true;
+                                    }
                                     i = i + 3 + rel_end + 1;
                                     class_start = false;
                                     continue;
                                 }
-                                return make_err("Invalid hexadecimal number");
+                                return make_err(r"Invalid hexadecimal number in \N{U+...}");
                             }
                             return make_err("Missing right brace on \\N{}");
                         }
@@ -7562,12 +7620,25 @@ pub fn normalize_perl_regex(
                         }
                         if let Some(rel_end) = pattern[i + 3..].find('}') {
                             let raw = &pattern[i + 3..i + 3 + rel_end];
-                            if let Some(ch) = parse_n_uplus_str(raw) {
-                                out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                            if let Some(cps) = parse_n_uplus_cps(raw) {
+                                if cps.len() > 1 {
+                                    out.push_str("(?:");
+                                }
+                                for cp in &cps {
+                                    if let Some(ch) = u32::try_from(*cp).ok().and_then(char::from_u32) {
+                                        out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                    } else {
+                                        out.push_str(r"\p{__PerlSurrogate}");
+                                        needs_perl_vm = true;
+                                    }
+                                }
+                                if cps.len() > 1 {
+                                    out.push(')');
+                                }
                                 i = i + 3 + rel_end + 1;
                                 continue;
                             }
-                            return make_err("Invalid hexadecimal number");
+                            return make_err(r"Invalid hexadecimal number in \N{U+...}");
                         }
                         return make_err("Missing right brace on \\N{}");
                     }
@@ -9088,6 +9159,9 @@ fn parse_perl_nv(raw: &str) -> Option<(i64, i64)> {
         if b == 0 {
             return None;
         }
+        if a == 0 && (a_s.starts_with('-') || b_s.starts_with('-')) {
+            return None;
+        }
         if b < 0 {
             a = -a;
             b = -b;
@@ -9168,6 +9242,9 @@ fn parse_perl_nv(raw: &str) -> Option<(i64, i64)> {
     let tz = sig_str.len() - trimmed_sig.len();
     let trimmed_scale = orig_scale + tz as i32;
     let (exact_num, exact_den) = if trimmed_sig.is_empty() {
+        if neg {
+            return None;
+        }
         (0i128, 1i128)
     } else if trimmed_sig.len() <= 30 {
         let base_val: i128 = trimmed_sig.parse().ok()?;
@@ -9930,6 +10007,15 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
         return false;
     }
 
+    // Package-qualified Perl user-defined property (`pkg::Is*` / `pkg::In*`)
+    if s.contains("::") && !s.contains('=') {
+        if is_deferred_user_prop(s) {
+            emit_prop_name("__PerlDeferredProp", neg, out);
+            return true;
+        }
+        return false;
+    }
+
     // Key=Val or Key:Val property
     if let Some(sep_pos) = s.find(|c| c == '=' || c == ':') {
         let key_raw = &s[..sep_pos];
@@ -10278,6 +10364,10 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             emit_single_range(lo, hi, neg, in_char_class, out);
             return true;
         }
+        if is_deferred_user_prop(s) {
+            emit_prop_name("__PerlDeferredProp", neg, out);
+            return true;
+        }
         return false;
     }
 
@@ -10541,9 +10631,46 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
         return true;
     }
 
+    // Deferred Perl user-defined property (`Is*` / `In*`, optionally package-qualified)
+    if is_deferred_user_prop(s) {
+        emit_prop_name("__PerlDeferredProp", neg, out);
+        return true;
+    }
+
     // Unknown property delegated to regex-syntax so it emits the standard Perl error
     emit_prop_name(bare, neg, out);
     true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_deferred_user_prop(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('=') || s == "Is_Is_Any" {
+        return false;
+    }
+    let (prefix, last) = match s.rsplit_once("::") {
+        Some((p, l)) => (Some(p), l),
+        None => (None, s),
+    };
+    if let Some(pref) = prefix {
+        for pkg in pref.split("::") {
+            let pb = pkg.as_bytes();
+            if pb.is_empty()
+                || !(pb[0].is_ascii_alphabetic() || pb[0] == b'_')
+                || !pb[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                return false;
+            }
+        }
+    }
+    if last == "Is_Is_Any" {
+        return false;
+    }
+    (last.starts_with("Is") || last.starts_with("In"))
+        && last.len() > 2
+        && last.as_bytes().iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
