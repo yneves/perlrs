@@ -3953,3 +3953,88 @@ fn wave2_round8_r9_parity_and_regressions() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round9_r10_r12_parity_and_regressions() {
+    assert_matches_perl(
+        "wave2_round9_r10_r12_parity_and_regressions",
+        r#"
+            use strict;
+            use warnings;
+            use feature qw(fc);
+            use Scalar::Util qw(weaken);
+
+            # 1. R10/R11 Lane 2: unpack %65c* float checksum + Greek final sigma lc + fc
+            my $p65 = unpack('%65c*', "\xff");
+            my $greek = lc("\x{03A3}\x{03A4}\x{0399}\x{0393}\x{039C}\x{0391}\x{03A3}");
+            my $fc_s = fc("STRASSE");
+
+            # 2. R10/R11 Lane 3: smartmatch Hash~~Hash & undef~~Array, tr RO zero-len, qr SvREFCNT, CORE::uc
+            no warnings 'experimental::smartmatch';
+            my %h1 = (a => 1, b => 2);
+            my %h2 = (a => 9, b => 8);
+            my %h3 = (a => 1);
+            my $sm = ((\%h1 ~~ \%h2) ? 1 : 0) . ((\%h1 ~~ \%h3) ? 1 : 0) . ((undef ~~ [1, undef]) ? 1 : 0);
+            my $tr_err = "";
+            eval { for ("") { tr/a/b/ } };
+            $tr_err = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
+            my $re = qr/abcdef/;
+            my $re_c = $re;
+            my $re_w = $re;
+            weaken($re_w);
+            my $rc1 = Internals::SvREFCNT($$re_w);
+            undef $re;
+            my $rc2 = Internals::SvREFCNT($$re_w);
+            my $core_uc = (&CORE::uc("hello") eq "HELLO") ? 1 : 0;
+
+            # 3. R11 Lane 1: ++my $x->{foo} fresh per call, print Foo() no $_ fallback, *f = *f = \&g no redefine warn
+            sub r11_foo3 {
+                ++my $x->{foo};
+                my $was_undef = !defined($x->{bar}) ? 1 : 0;
+                ++$x->{bar};
+                return $was_undef;
+            }
+            my $m3 = r11_foo3() . r11_foo3();
+            sub r11_empty {}
+            my $buf = "";
+            {
+                local $_ = "LEAK";
+                open my $bfh, ">", \$buf or die $!;
+                print $bfh r11_empty();
+                close $bfh;
+            }
+            my $redef_w = 0;
+            {
+                local $SIG{__WARN__} = sub { $redef_w++ if $_[0] =~ /redefined/ };
+                eval 'sub r11_tgt { 1 } *r11_alias = *r11_alias = \&r11_tgt;';
+            }
+
+            # 4. R11 Lane 5: block-scoped package user-defined Unicode property
+            my $uprop_ok = 0;
+            {
+                package R11PropPkg;
+                sub IsMyA { return "0061\n" }
+                $uprop_ok = ("a" =~ qr/\p{IsMyA}/ && "b" !~ qr/\p{IsMyA}/) ? 1 : 0;
+            }
+
+            # 5. R12 Lane 6: default non-:utf8 handle reads raw 1-byte octets without U+FFFD loss
+            my $raw_tf = "/tmp/perlrs_r12_raw_$$.bin";
+            open my $rw, ">", $raw_tf or die $!;
+            print $rw "\xc3\xc1\n";
+            close $rw;
+            open my $rr, "<", $raw_tf or die $!;
+            my $rl = <$rr>;
+            close $rr;
+            unlink $raw_tf;
+            my $raw_hex = unpack("H*", $rl);
+
+            print join(" || ",
+                "P65=$p65:" . (ord(substr($greek, -1, 1)) == 0x03C2 ? 1 : 0) . ":$fc_s",
+                "VM=$sm:$tr_err:$rc1>$rc2:$core_uc",
+                "CM=$m3:[$buf]:$redef_w",
+                "UP=$uprop_ok",
+                "IO=$raw_hex",
+            ), "\n";
+        "#,
+    );
+}
