@@ -984,6 +984,7 @@ pub struct Vm {
     pub try_stack: Vec<TryFrame>,
     pub local_undo: Vec<LocalUndo>,
     pub local_marks: Vec<usize>,
+    pub defer_local_undo_depths: Vec<usize>,
     pub list_buf: Vec<Value>,
     pub list_written: bool,
     pub case_buf: Vec<(Option<CaseMode>, String)>,
@@ -1175,6 +1176,7 @@ impl Vm {
             try_stack: Vec::new(),
             local_undo: Vec::new(),
             local_marks: Vec::new(),
+            defer_local_undo_depths: Vec::new(),
             list_buf: Vec::new(),
             list_written: false,
             case_buf: Vec::new(),
@@ -8214,6 +8216,11 @@ impl Vm {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn restore_locals_to(&mut self, mark: usize) {
+        if !self.defer_local_undo_depths.is_empty()
+            && self.defer_local_undo_depths.last() == Some(&self.frames.len())
+        {
+            return;
+        }
         while self.local_undo.len() > mark {
             match self.local_undo.pop().unwrap() {
                 LocalUndo::GlobalScalar { pkg, name, old, old_pos } => {
@@ -11074,7 +11081,7 @@ impl Vm {
                 }
             }
             Op::SaveLocalElem { target, key, is_hash } => {
-                self.exec_save_local_elem_op(base, target, key, is_hash)?;
+                self.exec_save_local_elem_op(fid, ip, base, target, key, is_hash)?;
             }
             Op::LoadArgsArray { dst } => {
                 let aid = self.current_args_array();
@@ -14522,6 +14529,7 @@ impl Vm {
 
             // Regex & transliteration
             Op::MatchRegex { dst, target, rx_idx, negated, ctx } => {
+                let ctx = self.effective_match_ctx(fidx, fid, ip, dst, ctx);
                 if self.frames.len() > 1 || !self.local_marks.is_empty() {
                     self.save_match_state_for_scope();
                 }
@@ -14959,6 +14967,7 @@ impl Vm {
         let rx = if eff_pat.contains("(?{")
             || eff_pat.contains("(??{")
             || crate::regex_vm::has_code_eval_sentinel(eff_pat)
+            || flags.keep_pos
         {
             Rc::new(
                 CompiledRegex::compile_static(eff_pat, flags)
@@ -17411,7 +17420,7 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
-    fn exec_save_local_elem_op(&mut self, base: usize, target: Reg, key: Reg, is_hash: bool) -> VmResult<()> {
+    fn exec_save_local_elem_op(&mut self, fid: usize, ip: usize, base: usize, target: Reg, key: Reg, is_hash: bool) -> VmResult<()> {
         let tv = self.reg_at(base + target as usize);
         if key >= Reg::MAX - 3 && key < Reg::MAX {
             if tv.as_blessable_or_target(&self.heap).is_some() {
@@ -17518,7 +17527,60 @@ impl Vm {
             return Ok(());
         }
         let kv = self.reg_at(base + key as usize);
-        if let Some(id) = tv.as_ref_target(&self.heap).or_else(|| tv.as_heap()) {
+        let elem_target_id = if let Some(rid) = tv.as_ref_target(&self.heap) {
+            Some(rid)
+        } else if tv.is_undef() {
+            let mut cur_reg = target;
+            let mut found_glob: Option<(SymId, SymId)> = None;
+            let ops = &self.subs[fid].ops;
+            let start = ip.saturating_sub(10);
+            for op in ops[start..ip.saturating_sub(1).min(ops.len())].iter().rev() {
+                match *op {
+                    Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name } if dst == cur_reg => {
+                        found_glob = Some((pkg, name));
+                        break;
+                    }
+                    Op::Move { dst, src } if dst == cur_reg => {
+                        cur_reg = src;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((pkg, name)) = found_glob {
+                let new_id = if is_hash {
+                    self.heap.alloc(HeapObj::Hash(crate::gc::PerlHash::default()))
+                } else {
+                    self.heap.alloc(HeapObj::Array(Vec::new()))
+                };
+                let ref_id = self.heap.alloc(HeapObj::Ref(new_id));
+                let ref_val = Value::from_heap(ref_id);
+                self.set_global_scalar(pkg, name, ref_val);
+                self.heap.release_id(ref_id);
+                Some(new_id)
+            } else {
+                None
+            }
+        } else if let Some(cid) = tv.as_heap() {
+            match self.heap.get(cid) {
+                Some(HeapObj::ScalarCell(inner)) if inner.is_undef() => {
+                    let new_id = if is_hash {
+                        self.heap.alloc(HeapObj::Hash(crate::gc::PerlHash::default()))
+                    } else {
+                        self.heap.alloc(HeapObj::Array(Vec::new()))
+                    };
+                    let ref_id = self.heap.alloc(HeapObj::Ref(new_id));
+                    if let Some(HeapObj::ScalarCell(slot)) = self.heap.get_mut(cid) {
+                        *slot = Value::from_heap(ref_id);
+                    }
+                    Some(new_id)
+                }
+                Some(HeapObj::ScalarCell(_)) => None,
+                _ => Some(cid),
+            }
+        } else {
+            None
+        };
+        if let Some(id) = elem_target_id {
             self.heap.retain_id(id);
             if is_hash {
                 let k = kv.to_perl_string(&self.heap, &self.interner).into_owned();
@@ -22554,6 +22616,7 @@ impl Vm {
         negated: bool,
         ctx: Context,
     ) -> VmResult<()> {
+        let ctx = self.effective_match_ctx(fidx, fid, ip, dst, ctx);
         let pv_is_regex = self
             .reg_at(base + pat_reg as usize)
             .as_blessable_or_target(&self.heap)
@@ -23027,6 +23090,22 @@ impl Vm {
         }
         let tv_in = self.reg_at(base + target as usize);
         let rv_in = self.reg_at(base + repl_reg as usize);
+        let subst_start_pos = if !rx.has_code_eval() && rx.pattern.contains("\\G") && !self.pos_map.is_empty() {
+            let cur_ip = ip.saturating_sub(1);
+            let k = self.resolve_pos_key(fidx, cur_ip, target, tv_in);
+            let eff_tv = self.deref_lvalue_elem(tv_in);
+            let sig = if matches!(k, PosKey::Elem(id, _, _) if id == GcId(u32::MAX)) {
+                0
+            } else {
+                self.val_pos_sig(eff_tv)
+            };
+            match self.pos_map.get_copied(&k) {
+                Some((bp, saved_sig)) if saved_sig == sig => bp,
+                _ => 0,
+            }
+        } else {
+            0
+        };
         if tv_in.is_undef() {
             self.emit_uninit_op_warning(fidx, "substitution (s///)")?;
         }
@@ -23070,6 +23149,16 @@ impl Vm {
             let r = self.exec_subst_with_eval_cold(fidx, fid, recode_rx_idx, qr_id, Some(pv_for_utf8), &rx, &text, &repl, pos_info);
             Self::set_default_match_is_utf8_hook(true);
             r?
+        } else if subst_start_pos > 0 {
+            let start_pos = subst_start_pos.min(text.len());
+            let need_match_vars = self.uses_match_vars;
+            let mut last_caps = std::mem::take(&mut self.last_captures);
+            let (new_opt, cnt, match_info) = exec_subst_pure_from(&rx, &text, &repl, start_pos, need_match_vars, &mut last_caps);
+            self.last_captures = last_caps;
+            if let Some(info) = match_info {
+                self.apply_match_info(info);
+            }
+            (new_opt.unwrap_or_else(|| text.clone()), cnt)
         } else {
             self.exec_subst(&rx, &text, &repl)
         };
@@ -24404,6 +24493,22 @@ impl Vm {
         }
         let tv_in = self.reg_at(base + target as usize);
         let rv_in = self.reg_at(base + repl_reg as usize);
+        let subst_start_pos = if !rx.has_code_eval() && rx.pattern.contains("\\G") && !self.pos_map.is_empty() {
+            let cur_ip = ip.saturating_sub(1);
+            let k = self.resolve_pos_key(fidx, cur_ip, target, tv_in);
+            let eff_tv = self.deref_lvalue_elem(tv_in);
+            let sig = if matches!(k, PosKey::Elem(id, _, _) if id == GcId(u32::MAX)) {
+                0
+            } else {
+                self.val_pos_sig(eff_tv)
+            };
+            match self.pos_map.get_copied(&k) {
+                Some((bp, saved_sig)) if saved_sig == sig => bp,
+                _ => 0,
+            }
+        } else {
+            0
+        };
         if tv_in.is_undef() {
             self.emit_uninit_op_warning(fidx, "substitution (s///)")?;
         }
@@ -24468,6 +24573,12 @@ impl Vm {
             Self::set_default_match_is_utf8_hook(true);
             let (nt, cnt) = r?;
             (if cnt > 0 { Some(nt) } else { None }, cnt, None)
+        } else if subst_start_pos > 0 {
+            let start_pos = subst_start_pos.min(text_ref.len());
+            let mut last_caps = std::mem::take(&mut self.last_captures);
+            let r = exec_subst_pure_from(&rx, text_ref, repl_ref, start_pos, need_match_vars, &mut last_caps);
+            self.last_captures = last_caps;
+            r
         } else {
             let mut last_caps = std::mem::take(&mut self.last_captures);
             let r = exec_subst_pure(&rx, text_ref, repl_ref, need_match_vars, &mut last_caps);
@@ -34132,6 +34243,102 @@ fn exec_subst_two_class(
 
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn exec_subst_pure_from(
+    rx: &CompiledRegex,
+    text: &str,
+    repl: &str,
+    start_pos: usize,
+    need_match_vars: bool,
+    last_captures: &mut CaptureBuf,
+) -> (Option<String>, usize, Option<MatchInfo>) {
+    let mut pos = start_pos.min(text.len());
+    let mut count = 0usize;
+    let mut last_m: Option<crate::regex_engine::MatchResult> = None;
+    let mut out: Option<String> = None;
+    let mut alt_branches: Option<Vec<CompiledRegex>> = None;
+    loop {
+        let Some(m) = rx.find_from(text, pos) else {
+            break;
+        };
+        let copy_from = if count == 0 { 0 } else { pos };
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[copy_from..m.full_span.0]);
+        let expanded = expand_subst_repl(repl, text, &m);
+        buf.push_str(&expanded);
+        count += 1;
+        let end = m.full_span.1;
+        let start = m.full_span.0;
+        last_m = Some(m);
+        if end == start {
+            if !rx.flags.global {
+                pos = end;
+                break;
+            }
+            if end >= text.len() {
+                pos = text.len();
+                break;
+            }
+            if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches) {
+                let exp2 = expand_subst_repl(repl, text, &m2);
+                buf.push_str(&exp2);
+                count += 1;
+                pos = m2.full_span.1;
+                last_m = Some(m2);
+            } else {
+                let ch = text[end..].chars().next().unwrap();
+                buf.push(ch);
+                pos = end + ch.len_utf8();
+            }
+        } else {
+            pos = end;
+            if !rx.flags.global {
+                break;
+            }
+        }
+    }
+    if count == 0 {
+        return (None, 0, None);
+    }
+    if let Some(ref mut buf) = out {
+        if pos < text.len() {
+            buf.push_str(&text[pos..]);
+        }
+    }
+    let info = last_m.and_then(|m| {
+        if !m.captures.is_empty() {
+            let nc = m.captures.len();
+            last_captures.set_len(nc);
+            for (i, c) in m.captures.iter().enumerate() {
+                set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
+            }
+        } else {
+            last_captures.clear();
+        }
+        if need_match_vars || !m.named.is_empty() {
+            let amp_vars = if need_match_vars {
+                Some((
+                    text[..m.full_span.0].to_owned(),
+                    text[m.full_span.0..m.full_span.1].to_owned(),
+                    text[m.full_span.1..].to_owned(),
+                ))
+            } else {
+                None
+            };
+            let offsets = if need_match_vars {
+                Some(spans_to_char_offsets(text, m.full_span, &m.captures))
+            } else {
+                None
+            };
+            Some(MatchInfo { amp_vars, named: m.named, offsets, lazy_span: None, preserve_match: rx.flags.preserve_match })
+        } else {
+            None
+        }
+    });
+    (out, count, info)
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn exec_subst_pure(
     rx: &CompiledRegex,
     text: &str,
@@ -34952,14 +35159,88 @@ fn compile_top_level_alt_branches(rx: &CompiledRegex) -> Vec<CompiledRegex> {
         }
     }
     parts.push(cur);
+    let mut wrap_capture = false;
     if parts.len() <= 1 {
-        return Vec::new();
+        let pat = rx.pattern.as_str();
+        let (inner, is_cap) = if let Some(r) = pat.strip_prefix("(?:").and_then(|s| s.strip_suffix(')')) {
+            (Some(r), false)
+        } else if let Some(r) = pat.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            if r.starts_with('?') {
+                (None, false)
+            } else {
+                (Some(r), true)
+            }
+        } else {
+            (None, false)
+        };
+        let Some(inner) = inner else {
+            return Vec::new();
+        };
+        parts.clear();
+        let mut cur = String::new();
+        depth = 0;
+        in_class = false;
+        esc = false;
+        let mut dipped_zero = false;
+        for ch in inner.chars() {
+            if esc {
+                cur.push(ch);
+                esc = false;
+                continue;
+            }
+            if ch == '\\' {
+                cur.push(ch);
+                esc = true;
+                continue;
+            }
+            if in_class {
+                if ch == ']' {
+                    in_class = false;
+                }
+                cur.push(ch);
+                continue;
+            }
+            match ch {
+                '[' => {
+                    in_class = true;
+                    cur.push(ch);
+                }
+                '(' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    if depth == 0 {
+                        dipped_zero = true;
+                        break;
+                    }
+                    depth -= 1;
+                    cur.push(ch);
+                }
+                '|' if depth == 0 => {
+                    parts.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(ch),
+            }
+        }
+        if dipped_zero || depth != 0 {
+            return Vec::new();
+        }
+        parts.push(cur);
+        if parts.len() <= 1 {
+            return Vec::new();
+        }
+        wrap_capture = is_cap;
     }
     let mut f = rx.flags;
     f.global = false;
     let mut out = Vec::with_capacity(parts.len());
     for p in parts {
-        let anchored = format!("\\A(?:{})", p);
+        let anchored = if wrap_capture {
+            format!("\\A({})", p)
+        } else {
+            format!("\\A(?:{})", p)
+        };
         if let Ok(cr) = CompiledRegex::compile(&anchored, f) {
             out.push(cr);
         }
@@ -35893,6 +36174,34 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     #[inline(never)]
+    fn effective_match_ctx(&self, fidx: usize, fid: usize, mut ip: usize, mut reg: Reg, ctx: Context) -> Context {
+        if ctx != Context::List {
+            return ctx;
+        }
+        let ops = &self.subs[fid].ops;
+        for _ in 0..4 {
+            match ops.get(ip) {
+                Some(Op::Return { src, has_val: true, .. }) if *src == reg => {
+                    return self.frame_at(fidx).call_ctx;
+                }
+                Some(Op::Move { dst, src }) if *src == reg => {
+                    reg = *dst;
+                    ip += 1;
+                }
+                Some(Op::DrainDestroys | Op::Nop) => {
+                    ip += 1;
+                }
+                Some(Op::Jump { target }) => {
+                    ip = *target as usize;
+                }
+                _ => break,
+            }
+        }
+        ctx
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
     fn exec_match_with_eval_cold(
         &mut self,
         fidx: usize,
@@ -35928,7 +36237,13 @@ impl Vm {
         let mut last_match_res: Option<crate::regex_engine::MatchResult> = None;
         let mut last_reg_val_id: Option<usize> = None;
         let mut last_end = start;
-        let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info);
+        let target_is_ref = target_val.is_some_and(|tv| {
+            let eff = self.deref_lvalue_elem(tv);
+            eff.as_heap().is_some_and(|id| {
+                matches!(self.heap.get(id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _)))
+            })
+        });
+        let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info, target_is_ref);
         hook.owned_closures = owned;
         let is_global_list = rx.flags.global && ctx == Context::List;
         let run_res: Result<(), String> = (|| {
@@ -36016,7 +36331,12 @@ impl Vm {
                 self.record_match(text, m, rx.flags.preserve_match);
                 if rx.flags.keep_pos {
                     if let Some((k, sig)) = pos_info {
-                        self.pos_map.insert(k, (last_end, sig));
+                        let stored = if target_is_ref && !text.is_ascii() {
+                            text.get(..last_end).unwrap_or("").chars().count()
+                        } else {
+                            last_end
+                        };
+                        self.pos_map.insert(k, (stored, sig));
                     }
                     self.last_match_pos = last_end;
                 } else if let Some((k, _)) = pos_info {
@@ -36039,7 +36359,12 @@ impl Vm {
             let _ = target_val;
             if rx.flags.global {
                 if let Some((k, sig)) = pos_info {
-                    self.pos_map.insert(k, (last_end, sig));
+                    let stored = if target_is_ref && !text.is_ascii() {
+                        text.get(..last_end).unwrap_or("").chars().count()
+                    } else {
+                        last_end
+                    };
+                    self.pos_map.insert(k, (stored, sig));
                 }
                 self.last_match_pos = last_end;
             }
@@ -36127,7 +36452,7 @@ impl Vm {
         let mut count = 0usize;
         let mut last_match_res: Option<crate::regex_engine::MatchResult> = None;
         let mut last_reg_val_id: Option<usize> = None;
-        let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info);
+        let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info, false);
         hook.owned_closures = owned;
         let run_res: Result<(), String> = (|| {
             while pos <= text.len() {
@@ -36135,6 +36460,18 @@ impl Vm {
                 let Some(mm) = m_opt else {
                     break;
                 };
+                if let Some(ref mk) = mm.regmark {
+                    let rm_sym = hook.vm.interner.intern("REGMARK");
+                    let v = if mk.is_empty() {
+                        Value::ONE
+                    } else {
+                        hook.vm.heap.alloc_str_val(mk)
+                    };
+                    hook.vm.set_global_scalar(SymId::MAIN, rm_sym, v);
+                    if v.is_heap() {
+                        hook.vm.heap.release(v);
+                    }
+                }
                 let (s, e) = mm.full_span;
                 let copy_from = if count == 0 { 0 } else { pos };
                 out.push_str(&text[copy_from..s]);
@@ -36219,7 +36556,7 @@ impl Vm {
         let mut count = 0usize;
         let mut any_repl_tainted = false;
         let mut last_reg_val_id: Option<usize> = None;
-        let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_ctx);
+        let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_ctx, false);
         hook.owned_closures = owned;
         let run_res: Result<(), String> = (|| {
             while pos <= text.len() {
@@ -36227,6 +36564,18 @@ impl Vm {
                 let Some(mm) = m_opt else {
                     break;
                 };
+                if let Some(ref mk) = mm.regmark {
+                    let rm_sym = hook.vm.interner.intern("REGMARK");
+                    let v = if mk.is_empty() {
+                        Value::ONE
+                    } else {
+                        hook.vm.heap.alloc_str_val(mk)
+                    };
+                    hook.vm.set_global_scalar(SymId::MAIN, rm_sym, v);
+                    if v.is_heap() {
+                        hook.vm.heap.release(v);
+                    }
+                }
                 let (s, e) = mm.full_span;
                 let copy_from = if count == 0 { 0 } else { pos };
                 out.push_str(&text[copy_from..s]);
@@ -36323,7 +36672,7 @@ impl Vm {
         let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
         let mut any_match = false;
         let mut last_reg_val_id: Option<usize> = None;
-        let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, None);
+        let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, None, false);
         hook.owned_closures = owned;
         let run_res: Result<(), String> = (|| {
             while parts.len() + 1 < max_parts && search_pos <= text.len() {
@@ -36404,7 +36753,11 @@ struct VmReEvalHook<'a> {
     allow_re_eval: bool,
     flags: RegexFlags,
     pos_info: Option<(PosKey, u64)>,
+    target_is_ref: bool,
+    base_local_undo_mark: usize,
     saved_pos_entry: Option<(PosKey, Option<(usize, u64)>)>,
+    saved_starts: Vec<Option<i64>>,
+    saved_ends: Vec<Option<i64>>,
     saved_captures: CaptureBuf,
     saved_match_pos: usize,
     saved_match: String,
@@ -36442,8 +36795,29 @@ impl<'a> VmReEvalHook<'a> {
         allow_re_eval: bool,
         flags: RegexFlags,
         pos_info: Option<(PosKey, u64)>,
+        target_is_ref: bool,
     ) -> Self {
+        let base_local_undo_mark = vm.local_undo.len();
         let saved_pos_entry = pos_info.map(|(k, _)| (k, vm.pos_map.get_copied(&k)));
+        let (saved_starts, saved_ends) = if vm.uses_match_vars {
+            let read_arr = |vm: &Vm, sym: SymId| -> Vec<Option<i64>> {
+                let Some(aid) = vm.get_global_array_opt(SymId::MAIN, sym) else {
+                    return Vec::new();
+                };
+                match vm.heap.get(aid) {
+                    Some(HeapObj::Array(arr)) => arr
+                        .iter()
+                        .map(|v| if v.is_defined(&vm.heap) { Some(v.to_i64(&vm.heap)) } else { None })
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            };
+            let minus = vm.interner.intern("-");
+            let plus = vm.interner.intern("+");
+            (read_arr(vm, minus), read_arr(vm, plus))
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let saved_captures = vm.last_captures.clone();
         let saved_match_pos = vm.last_match_pos;
         let saved_match = vm.last_match.clone();
@@ -36482,7 +36856,11 @@ impl<'a> VmReEvalHook<'a> {
             allow_re_eval,
             flags,
             pos_info,
+            target_is_ref,
+            base_local_undo_mark,
             saved_pos_entry,
+            saved_starts,
+            saved_ends,
             saved_captures,
             saved_match_pos,
             saved_match,
@@ -36540,12 +36918,21 @@ impl<'a> VmReEvalHook<'a> {
                 }
             }
         }
+        if self.vm.uses_match_vars {
+            self.vm.set_match_offset_arrays(&self.saved_starts, &self.saved_ends);
+        }
+        if self.vm.local_undo.len() > self.base_local_undo_mark {
+            self.vm.restore_locals_to(self.base_local_undo_mark);
+        }
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     #[inline(never)]
     fn finish(mut self, matched: bool, final_reg_val_id: Option<usize>) {
         self.finished = true;
+        if self.vm.local_undo.len() > self.base_local_undo_mark {
+            self.vm.restore_locals_to(self.base_local_undo_mark);
+        }
         let caret_r_sym = self.vm.interner.intern("^R");
         if matched {
             if let Some(id) = final_reg_val_id {
@@ -36606,10 +36993,25 @@ impl<'a> VmReEvalHook<'a> {
         }
         self.vm.last_match_pos = cur_pos;
         if let Some((pkey, sig)) = self.pos_info {
-            self.vm.pos_map.insert(pkey, (cur_pos, sig));
+            let stored = if self.target_is_ref && !text.is_ascii() {
+                text.get(..cur_pos).unwrap_or("").chars().count()
+            } else {
+                cur_pos
+            };
+            self.vm.pos_map.insert(pkey, (stored, sig));
         }
         let lo = match_start.min(cur_pos).min(text.len());
         let hi = cur_pos.min(text.len());
+        if self.vm.uses_match_vars {
+            let (mut starts, mut ends) = spans_to_char_offsets(text, (lo, hi), captures);
+            while starts.last() == Some(&None) {
+                starts.pop();
+            }
+            while ends.last() == Some(&None) {
+                ends.pop();
+            }
+            self.vm.set_match_offset_arrays(&starts, &ends);
+        }
         let pre = text.get(..lo).unwrap_or("");
         let m = text.get(lo..hi).unwrap_or("");
         let post = text.get(hi..).unwrap_or("");
@@ -36765,7 +37167,10 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
         if target_u.is_heap() {
             self.vm.heap.release(target_u);
         }
+        let defer_depth = self.vm.frames.len();
+        self.vm.defer_local_undo_depths.push(defer_depth);
         let ret = self.vm.call_value(Value::from_heap(cid), Vec::new(), Context::Scalar);
+        self.vm.defer_local_undo_depths.pop();
         self.vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, prev_underscore);
         if prev_underscore.is_heap() {
             self.vm.heap.release(prev_underscore);
@@ -37047,6 +37452,7 @@ mod re_eval_lane4_tests {
             false,
             RegexFlags::default(),
             None,
+            false,
         );
         hook.postponed_rxs.push(rx);
         hook.postponed_tokens = 1;
