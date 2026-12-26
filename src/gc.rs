@@ -1311,7 +1311,7 @@ impl IoObj {
 
     #[inline]
     fn is_raw_layer(&self) -> bool {
-        self.binmode && !self.utf8_layer
+        !self.utf8_layer
     }
 
     #[inline]
@@ -1325,7 +1325,7 @@ impl IoObj {
         } else {
             match String::from_utf8(bytes) {
                 Ok(ok_s) => ok_s,
-                Err(e) if self.utf8_layer => {
+                Err(e) => {
                     let raw = e.into_bytes();
                     let mut out = String::with_capacity(raw.len() + 16);
                     Self::push_utf8_preserving_malformed_cold(
@@ -1335,7 +1335,6 @@ impl IoObj {
                     );
                     out
                 }
-                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
             }
         };
         if self.crlf_layer && s.contains("\r\n") {
@@ -1348,7 +1347,6 @@ impl IoObj {
     #[inline]
     fn decode_bytes_slice_parts(
         is_raw: bool,
-        utf8_layer: bool,
         crlf_layer: bool,
         bad_utf8: &mut Option<u8>,
         slice: &[u8],
@@ -1362,12 +1360,11 @@ impl IoObj {
         } else {
             match std::str::from_utf8(slice) {
                 Ok(ok_s) => ok_s.to_owned(),
-                Err(_) if utf8_layer => {
+                Err(_) => {
                     let mut out = String::with_capacity(slice.len() + 16);
                     Self::push_utf8_preserving_malformed_cold(bad_utf8, &mut out, slice);
                     out
                 }
-                Err(_) => String::from_utf8_lossy(slice).into_owned(),
             }
         };
         if crlf_layer && s.contains("\r\n") {
@@ -1381,7 +1378,6 @@ impl IoObj {
     fn push_decoded_slice_parts(
         raw_is_ascii: bool,
         is_raw: bool,
-        utf8_layer: bool,
         bad_utf8: &mut Option<u8>,
         dst: &mut String,
         slice: &[u8],
@@ -1396,11 +1392,8 @@ impl IoObj {
         } else {
             match std::str::from_utf8(slice) {
                 Ok(s) => dst.push_str(s),
-                Err(_) if utf8_layer => {
-                    Self::push_utf8_preserving_malformed_cold(bad_utf8, dst, slice);
-                }
                 Err(_) => {
-                    dst.push_str(&String::from_utf8_lossy(slice));
+                    Self::push_utf8_preserving_malformed_cold(bad_utf8, dst, slice);
                 }
             }
         }
@@ -1614,11 +1607,9 @@ impl IoObj {
                 if let Some(pos) = memchr::memchr(b'\n', avail) {
                     let take = pos + 1;
                     let is_raw = self.is_raw_layer();
-                    let utf8_layer = self.utf8_layer;
                     let crlf_layer = self.crlf_layer;
                     let s = Self::decode_bytes_slice_parts(
                         is_raw,
-                        utf8_layer,
                         crlf_layer,
                         &mut self.last_bad_utf8_byte,
                         &self.raw_buf[self.raw_pos..self.raw_pos + take],
@@ -1843,7 +1834,7 @@ impl IoObj {
     pub fn read_line_into(&mut self, dst: &mut String) -> std::io::Result<bool> {
         dst.clear();
         self.last_bad_utf8_byte = None;
-        if self.raw_pos < self.raw_buf.len() && self.raw_is_ascii {
+        if !self.crlf_layer && self.raw_pos < self.raw_buf.len() && self.raw_is_ascii {
             let avail = &self.raw_buf[self.raw_pos..];
             if let Some(pos) = memchr::memchr(b'\n', avail) {
                 let take = pos + 1;
@@ -1932,15 +1923,17 @@ impl IoObj {
                     let take = pos + 1;
                     let is_raw = self.is_raw_layer();
                     let raw_is_ascii = self.raw_is_ascii;
-                    let utf8_layer = self.utf8_layer;
                     Self::push_decoded_slice_parts(
                         raw_is_ascii,
                         is_raw,
-                        utf8_layer,
                         &mut self.last_bad_utf8_byte,
                         dst,
                         &self.raw_buf[self.raw_pos..self.raw_pos + take],
                     );
+                    if self.crlf_layer && dst.ends_with("\r\n") {
+                        dst.truncate(dst.len() - 2);
+                        dst.push('\n');
+                    }
                     self.raw_pos += take;
                     if self.raw_pos == self.raw_buf.len() {
                         self.raw_buf.clear();
@@ -1957,7 +1950,6 @@ impl IoObj {
                     Self::push_decoded_slice_parts(
                         raw_is_ascii,
                         is_raw,
-                        utf8_layer,
                         &mut self.last_bad_utf8_byte,
                         dst,
                         &self.raw_buf[self.raw_pos..],
@@ -5771,8 +5763,15 @@ impl Heap {
                                 }
                             }
                             HeapObj::Io(mut io) => {
+                                let utf8_layer = io.utf8_layer;
                                 if let Some((cell_id, buf)) = io.close_io() {
-                                    let s = bytes_to_string_lossy(buf);
+                                    let s = if utf8_layer {
+                                        bytes_to_string_lossy(buf)
+                                    } else if buf.is_ascii() {
+                                        unsafe { String::from_utf8_unchecked(buf) }
+                                    } else {
+                                        buf.into_iter().map(|b| b as char).collect()
+                                    };
                                     let sv = self.alloc_str(s);
                                     self.cell_set(cell_id, sv);
                                     self.release(sv);
@@ -7433,6 +7432,38 @@ mod tests {
         assert!(io5.read_line_into(&mut line).unwrap());
         assert_eq!(line, "\u{10FFFE}\u{10FFFF}\u{10FFFE}DCF6\u{10FFFF}\n");
         assert_eq!(io5.last_bad_utf8_byte, Some(0xF6));
+    }
+
+    #[test]
+    fn io_default_raw_octet_decoding_without_binmode_and_with_crlf() {
+        // Without :utf8 (even with binmode == false), valid UTF-8 sequences and invalid UTF-8
+        // octets must decode as raw 1-byte Latin-1 octets (never UTF-8 decoded, never U+FFFD).
+        let mut io = IoObj::from_in_memory_read(b"\xC3\xA9\xC1\n\xFF\xFE\n".to_vec());
+        assert!(!io.binmode && !io.utf8_layer);
+        let l1 = io.read_record(Some("\n")).unwrap().unwrap();
+        assert_eq!(l1, "\u{00C3}\u{00A9}\u{00C1}\n");
+        assert_eq!(io.last_bad_utf8_byte, None);
+        let l2 = io.read_record(Some("\n")).unwrap().unwrap();
+        assert_eq!(l2, "\u{00FF}\u{00FE}\n");
+        assert_eq!(io.last_bad_utf8_byte, None);
+
+        // Same through read_line_into (both single-chunk and split across chunk boundary).
+        let mut io2 = IoObj::from_in_memory_read(b"\xA9\xC1\n".to_vec());
+        io2.raw_buf = b"\xC3".to_vec();
+        io2.raw_pos = 0;
+        io2.raw_is_ascii = false;
+        let mut line = String::new();
+        assert!(io2.read_line_into(&mut line).unwrap());
+        assert_eq!(line, "\u{00C3}\u{00A9}\u{00C1}\n");
+        assert_eq!(io2.last_bad_utf8_byte, None);
+
+        // :crlf without :utf8 still translates CRLF while preserving raw octets.
+        let mut io3 = IoObj::from_in_memory_read(b"a\xC3\xA9\r\nb\xFF\r\n".to_vec());
+        io3.binmode_layer(":crlf").unwrap();
+        assert!(io3.crlf_layer && !io3.utf8_layer);
+        assert_eq!(io3.read_record(Some("\n")).unwrap().as_deref(), Some("a\u{00C3}\u{00A9}\n"));
+        assert!(io3.read_line_into(&mut line).unwrap());
+        assert_eq!(line, "b\u{00FF}\n");
     }
 
     #[test]
