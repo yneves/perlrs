@@ -134,6 +134,8 @@ struct PosTable {
     /// Incremental `(key, sig, byte_pos, char_pos)` cache so repeated `pos($x)` reads/writes
     /// during `/g` loops on large UTF-8 strings run in O(1) amortized instead of O(N^2).
     char_cache: Option<(PosKey, u64, usize, usize)>,
+    /// Incremented on every successful regex match to invalidate capture `$1..$N` pos entries.
+    capture_gen: u32,
 }
 
 impl PosTable {
@@ -1218,6 +1220,7 @@ pub struct Vm {
     #[cfg(target_arch = "wasm32")]
     pending_inplace: Vec<(GcId, String, String, Option<String>)>,
     sub_proto_cache: FxHashMap<(SymId, SymId), String>,
+    require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>)>>>>,
 }
 
 impl Default for Vm {
@@ -1381,6 +1384,7 @@ impl Vm {
             elem_ref_cells: FxHashMap::default(),
             pending_inplace: Vec::new(),
             sub_proto_cache: FxHashMap::default(),
+            require_compile_hints: None,
         };
         vm.init_globals();
         vm
@@ -2031,6 +2035,16 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn run_source_in_file(&mut self, source: &str, file_name: &str, pkg: SymId) -> VmResult<Value> {
+        let latin1_source: Option<String> = if !source.is_ascii()
+            && !file_name.starts_with('<')
+            && !file_name.starts_with("(eval")
+            && !source_str_has_use_utf8(source)
+        {
+            self.reread_raw_source_if_non_utf8(file_name)
+        } else {
+            None
+        };
+        let source = latin1_source.as_deref().unwrap_or(source);
         let override_name = if file_name != "-e"
             && !file_name.starts_with('<')
             && !file_name.starts_with("(eval")
@@ -2100,6 +2114,9 @@ impl Vm {
 
         let (_, main_id) =
             self.install_compiled_program(compiled, pkg, file_name, Some(source), true, true)?;
+        if self.require_compile_hints.is_some() {
+            self.restore_require_compile_hints_before_run();
+        }
         self.set_global_phase("RUN");
 
         let res = self.exec_func(main_id, Vec::new(), Vec::new(), Context::Scalar);
@@ -2193,6 +2210,9 @@ impl Vm {
             let prog = match Parser::parse_source_with_subs_utf8(code, &extra_subs, utf8_mode) {
                 Ok(p) => p,
                 Err(e) => {
+                    if code.contains("sub ") {
+                        self.compile_partial_eval_subs(code, pkg, &eval_name, warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0, caller_wmask);
+                    }
                     if let Some(rest) = e.strip_prefix("\x01LEXWARN:") {
                         if let Some((meta, err_msg)) = rest.split_once('\x01') {
                             if let Some((lstr, wmsg)) = meta.split_once(':') {
@@ -2200,10 +2220,10 @@ impl Vm {
                                     "{wmsg} at {eval_name} line {lstr}.\n"
                                 ));
                             }
-                            return Err(err_msg.to_owned());
+                            return Err(err_msg.replace(" at - line ", &format!(" at {eval_name} line ")));
                         }
                     }
-                    return Err(e);
+                    return Err(e.replace(" at - line ", &format!(" at {eval_name} line ")));
                 }
             };
             let mut compiler = Compiler::new(&mut self.interner, &eval_name);
@@ -2450,7 +2470,7 @@ impl Vm {
                 self.release_hint_snapshot(saved);
             }
             if is_main {
-                let _ = self.save_and_clear_live_hints();
+                self.clear_live_hints_only();
             }
         }
         for &(spkg, sname, fid, bidx, sline) in &named_subs {
@@ -5225,8 +5245,10 @@ impl Vm {
         (bits, entries)
     }
 
-    pub(crate) fn save_and_clear_live_hints(&mut self) -> (i64, Vec<(String, Value)>) {
-        let saved = self.snapshot_live_hints();
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn clear_live_hints_only(&mut self) {
         let h_sym = self.interner.intern("^H");
         self.set_global_scalar(SymId::MAIN, h_sym, Value::ZERO);
         if let Some(hid) = self.get_global_hash_opt(SymId::MAIN, h_sym) {
@@ -5241,10 +5263,25 @@ impl Vm {
                 self.heap.release(ov);
             }
         }
-        saved
     }
 
-    pub(crate) fn restore_and_release_live_hints(&mut self, saved: (i64, Vec<(String, Value)>)) {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn restore_require_compile_hints_before_run(&mut self) {
+        let pending = self
+            .require_compile_hints
+            .as_mut()
+            .and_then(|stk| stk.last_mut().and_then(|slot| slot.take()));
+        if let Some(saved) = pending {
+            self.restore_live_hints_inner(saved);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn restore_live_hints_inner(&mut self, saved: (i64, Vec<(String, Value)>)) {
         let (bits, entries) = saved;
         let h_sym = self.interner.intern("^H");
         let bv = Value::from_i64(bits, &mut self.heap);
@@ -5267,6 +5304,55 @@ impl Vm {
         for (_, ov) in old {
             self.heap.release(ov);
         }
+    }
+
+    pub(crate) fn save_and_clear_live_hints(&mut self) -> (i64, Vec<(String, Value)>) {
+        const REQUIRE_HINT_SENTINEL: i64 = 1i64 << 62;
+        let saved = self.snapshot_live_hints();
+        let mut cloned_entries = Vec::with_capacity(saved.1.len());
+        for (k, v) in &saved.1 {
+            self.heap.retain(*v);
+            cloned_entries.push((k.clone(), *v));
+        }
+        self.require_compile_hints
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(Some((saved.0 & !REQUIRE_HINT_SENTINEL, cloned_entries)));
+        self.clear_live_hints_only();
+        (saved.0 | REQUIRE_HINT_SENTINEL, saved.1)
+    }
+
+    pub(crate) fn restore_and_release_live_hints(&mut self, saved: (i64, Vec<(String, Value)>)) {
+        const REQUIRE_HINT_SENTINEL: i64 = 1i64 << 62;
+        if (saved.0 & REQUIRE_HINT_SENTINEL) != 0 {
+            let popped = self
+                .require_compile_hints
+                .as_mut()
+                .and_then(|stk| stk.pop());
+            if let Some(stk) = self.require_compile_hints.as_ref() {
+                if stk.is_empty() {
+                    self.require_compile_hints = None;
+                }
+            }
+            match popped {
+                Some(None) => {
+                    // Already restored before required file's runtime body executed;
+                    // preserve any runtime modifications to $^H / %^H.
+                    for (_, v) in saved.1 {
+                        self.heap.release(v);
+                    }
+                    return;
+                }
+                Some(Some(unused)) => {
+                    for (_, v) in unused.1 {
+                        self.heap.release(v);
+                    }
+                }
+                None => {}
+            }
+            self.restore_live_hints_inner((saved.0 & !REQUIRE_HINT_SENTINEL, saved.1));
+            return;
+        }
+        self.restore_live_hints_inner(saved);
     }
 
     fn release_hint_snapshot(&mut self, snap: (i64, Vec<(String, Value)>)) {
@@ -5471,13 +5557,14 @@ impl Vm {
         let Some(caller_idx) = self.frames.len().checked_sub(2 + depth) else {
             return Ok(());
         };
-        let Some((cf_args_id, cf_arg_base, cf_arg_len)) = self
+        let Some((cf_args_id, cf_arg_base, cf_arg_orig_base, cf_arg_len)) = self
             .frames
             .get(caller_idx + 1)
-            .map(|cf| (cf.args_id, cf.arg_base, cf.arg_len))
+            .map(|cf| (cf.args_id, cf.arg_base, cf.arg_orig_base, cf.arg_len))
         else {
             return Ok(());
         };
+        let orig_arg_len = cf_arg_base.saturating_sub(cf_arg_orig_base) + cf_arg_len;
         let db_pkg = self.interner.intern("DB");
         let args_sym = self.interner.intern("args");
         let aid = self.get_global_array(db_pkg, args_sym);
@@ -5489,16 +5576,16 @@ impl Vm {
                 Some(HeapObj::Array(a)) => a.iter().map(|&v| self.deref_lvalue_elem(v)).collect(),
                 _ => Vec::new(),
             };
-            if arr_vals.is_empty() && cf_arg_len > 0 && cf_arg_base + cf_arg_len <= self.arg_stack.len() {
-                self.arg_stack[cf_arg_base..cf_arg_base + cf_arg_len]
+            if arr_vals.is_empty() && orig_arg_len > 0 && cf_arg_orig_base + orig_arg_len <= self.arg_stack.len() {
+                self.arg_stack[cf_arg_orig_base..cf_arg_orig_base + orig_arg_len]
                     .iter()
                     .map(|&v| self.deref_lvalue_elem(v))
                     .collect()
             } else {
                 arr_vals
             }
-        } else if cf_arg_len > 0 && cf_arg_base + cf_arg_len <= self.arg_stack.len() {
-            self.arg_stack[cf_arg_base..cf_arg_base + cf_arg_len]
+        } else if orig_arg_len > 0 && cf_arg_orig_base + orig_arg_len <= self.arg_stack.len() {
+            self.arg_stack[cf_arg_orig_base..cf_arg_orig_base + orig_arg_len]
                 .iter()
                 .map(|&v| self.deref_lvalue_elem(v))
                 .collect()
@@ -7404,9 +7491,43 @@ impl Vm {
                     }
                     break;
                 }
+                Op::LoadCapture { dst, idx } if dst == cur_reg => {
+                    return PosKey::Elem(GcId(u32::MAX), self.pos_map.capture_gen, idx as u64);
+                }
+                Op::LoadArgElem { dst, idx } if dst == cur_reg => {
+                    let raw_arg = if let Some(aid) = self.frames[fidx].args_id {
+                        match self.heap.get(aid) {
+                            Some(HeapObj::Array(a)) => a.get(idx as usize).copied(),
+                            _ => None,
+                        }
+                    } else {
+                        let ab = self.frames[fidx].arg_base;
+                        let al = self.frames[fidx].arg_len;
+                        if (idx as usize) < al {
+                            self.arg_stack.get(ab + idx as usize).copied()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(rv) = raw_arg {
+                        if let Some(pkey) = self.pos_key_from_raw_arg(rv) {
+                            return pkey;
+                        }
+                    }
+                    break;
+                }
                 Op::ArrayGetImm { dst, target, idx } if dst == cur_reg => {
                     if let Some(tv) = self.resolve_reg_live_at(fidx, j, cur_ip, target) {
                         if let Some(aid) = tv.as_ref_target(&self.heap).or_else(|| tv.as_heap()) {
+                            let elem_opt = match self.heap.get(aid) {
+                                Some(HeapObj::Array(a)) => a.get(idx as usize).copied(),
+                                _ => None,
+                            };
+                            if let Some(ev) = elem_opt {
+                                if let Some(pkey) = self.pos_key_from_raw_arg(ev) {
+                                    return pkey;
+                                }
+                            }
                             return PosKey::Elem(aid, self.heap.slot_gen(aid), idx as u64);
                         }
                     }
@@ -10308,7 +10429,9 @@ impl Vm {
                             if !has_arg_lvalue_writer && !has_lvalue_substr && frames[fidx].args_id.is_none() {
                                 let v = if *arg_len > 0 {
                                     let val = arg_stack[*arg_base];
-                                    arg_stack[*arg_base] = Value::UNDEF;
+                                    if val.is_heap() {
+                                        heap.retain(val);
+                                    }
                                     *arg_base += 1;
                                     *arg_len -= 1;
                                     val
@@ -13058,7 +13181,9 @@ impl Vm {
                     let f = &mut self.frames[fidx];
                     if f.arg_len > 0 {
                         let val = self.arg_stack[f.arg_base];
-                        self.arg_stack[f.arg_base] = Value::UNDEF;
+                        if val.is_heap() {
+                            self.heap.retain(val);
+                        }
                         f.arg_base += 1;
                         f.arg_len -= 1;
                         val
@@ -14283,7 +14408,7 @@ impl Vm {
                 self.set_reg_owned(base, dst, Value::from_i48_unchecked(self.list_buf.len() as i64));
             }
             Op::BuildRangeList { lhs, rhs } => {
-                self.exec_build_range_list_op(base, lhs, rhs)?;
+                self.exec_build_range_list_op(fid, ip, base, lhs, rhs)?;
             }
             Op::ArrayGetImm { dst, target, idx } => {
                 let mut tv = self.reg_at(base + target as usize);
@@ -14937,6 +15062,9 @@ impl Vm {
                     if let Some(ns) = neg_str {
                         let nv = self.heap.alloc_str(ns);
                         self.set_reg_owned(base, dst, nv);
+                    } else if let Some(bi) = v.as_exact_i128(&self.heap) {
+                        let nv = self.neg_bigint_cold(bi);
+                        self.set_reg_owned(base, dst, nv);
                     } else {
                         let f = v.to_f64(&self.heap);
                         if !is_num && f == 0.0 {
@@ -14945,6 +15073,12 @@ impl Vm {
                             self.set_reg_owned(base, dst, Value::from_f64(-f));
                         }
                     }
+                } else if !self.is_overloaded(v)
+                    && v.as_exact_i128(&self.heap).is_some()
+                {
+                    let bi = v.as_exact_i128(&self.heap).unwrap();
+                    let nv = self.neg_bigint_cold(bi);
+                    self.set_reg_owned(base, dst, nv);
                 } else {
                     let f = if !self.overloads.is_empty() && self.is_overloaded(v) { self.overload_to_f64(v)? } else { v.to_f64(&self.heap) };
                     self.set_reg_owned(base, dst, Value::from_f64(-f));
@@ -16568,7 +16702,12 @@ impl Vm {
                 let pos_info = if rx.flags.global || rx.flags.keep_pos || !self.pos_map.is_empty() {
                     let cur_ip = ip.saturating_sub(1);
                     let k = self.resolve_pos_key(fidx, cur_ip, target, tv);
-                    let sig = self.val_pos_sig(tv);
+                    let eff_tv = self.deref_lvalue_elem(tv);
+                    let sig = if matches!(k, PosKey::Elem(id, _, _) if id == GcId(u32::MAX)) {
+                        0
+                    } else {
+                        self.val_pos_sig(eff_tv)
+                    };
                     Some((k, sig))
                 } else {
                     None
@@ -16653,7 +16792,11 @@ impl Vm {
                     let mut p = pv.to_i64(&self.heap);
                     let known_ascii = eff_tv.as_heap().and_then(|sid| self.heap.str_is_ascii(sid));
                     let s = eff_tv.to_perl_string(&self.heap, &self.interner);
-                    let sig = self.val_pos_sig(eff_tv);
+                    let is_cap_key = matches!(pkey, PosKey::Elem(id, _, _) if id == GcId(u32::MAX));
+                    let is_ref_val = eff_tv.as_heap().is_some_and(|id| {
+                        matches!(self.heap.get(id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _)))
+                    });
+                    let sig = if is_cap_key { 0 } else { self.val_pos_sig(eff_tv) };
                     let (clamped_chars, bp) = if known_ascii == Some(true) {
                         let char_len = s.len() as i64;
                         if p < 0 { p += char_len; }
@@ -16667,7 +16810,11 @@ impl Vm {
                         };
                         if p < 0 { p += char_len; }
                         let c = p.clamp(0, char_len) as usize;
-                        let b = self.pos_map.char_to_byte_cached(pkey, sig, &s, known_ascii, c);
+                        let b = if is_ref_val {
+                            c
+                        } else {
+                            self.pos_map.char_to_byte_cached(pkey, sig, &s, known_ascii, c)
+                        };
                         (c, b)
                     };
                     self.pos_map.insert(pkey, (bp, sig));
@@ -16679,11 +16826,15 @@ impl Vm {
                 let cur_ip = ip.saturating_sub(1);
                 let pkey = self.resolve_pos_key(fidx, cur_ip, target, tv);
                 let eff_tv = self.deref_lvalue_elem(tv);
-                let sig = self.val_pos_sig(eff_tv);
+                let is_cap_key = matches!(pkey, PosKey::Elem(id, _, _) if id == GcId(u32::MAX));
+                let is_ref_val = eff_tv.as_heap().is_some_and(|id| {
+                    matches!(self.heap.get(id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _)))
+                });
+                let sig = if is_cap_key { 0 } else { self.val_pos_sig(eff_tv) };
                 let out = match self.pos_map.get_copied(&pkey) {
                     Some((bp, saved_sig)) if saved_sig == sig => {
                         let known_ascii = eff_tv.as_heap().and_then(|sid| self.heap.str_is_ascii(sid));
-                        if known_ascii == Some(true) {
+                        if known_ascii == Some(true) || is_ref_val {
                             Value::from_i48_unchecked(bp as i64)
                         } else {
                             let s = eff_tv.to_perl_string(&self.heap, &self.interner);
@@ -16822,13 +16973,33 @@ impl Vm {
             return Ok(Rc::clone(rx));
         }
         let (pat, flags_s) = self.subs[fid].regex_specs[rx_idx as usize].clone();
-        let flags = RegexFlags::from_str(&flags_s);
+        let mut flags = RegexFlags::from_str(&flags_s);
+        if !self.hint_snapshots.is_empty() {
+            self.apply_frame_re_flags_hint(&mut flags);
+        }
         let rx = Rc::new(CompiledRegex::compile_static(&pat, flags)?);
         if self.re_debug {
             self.emit_re_debug(&pat, flags, pat.contains("(??{"));
         }
         self.subs[fid].regexes[rx_idx as usize] = Some(Rc::clone(&rx));
         Ok(rx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn apply_frame_re_flags_hint(&self, flags: &mut RegexFlags) {
+        if let Some(re_flags) = self.current_frame_hint_str("re/flags") {
+            let hf = RegexFlags::from_str(&re_flags);
+            if hf.case_insensitive { flags.case_insensitive = true; }
+            if hf.multiline { flags.multiline = true; }
+            if hf.singleline { flags.singleline = true; }
+            if hf.extended { flags.extended = true; }
+            if hf.extended_xx { flags.extended_xx = true; }
+            if hf.no_capture { flags.no_capture = true; }
+            if hf.preserve_match { flags.preserve_match = true; }
+            if hf.ascii_aa { flags.ascii_aa = true; }
+        }
     }
 
     fn exec_match(
@@ -16861,11 +17032,23 @@ impl Vm {
             }
             if let Some(last) = matches.last() {
                 self.record_match(text, last, rx.flags.preserve_match);
+                if rx.flags.keep_pos {
+                    if let Some((k, sig)) = pos_info {
+                        self.pos_map.insert(k, (last.full_span.1, sig));
+                    }
+                    self.last_match_pos = last.full_span.1;
+                } else if let Some((k, _)) = pos_info {
+                    self.pos_map.remove(&k);
+                }
+            } else if !rx.flags.keep_pos {
+                if let Some((k, _)) = pos_info {
+                    self.pos_map.remove(&k);
+                }
             }
             return Value::from_i48_unchecked(count);
         }
 
-        let start = if rx.flags.global {
+        let start = if rx.flags.global || (!self.pos_map.is_empty() && rx.pattern.contains("\\G")) {
             if let Some((k, sig)) = pos_info {
                 match self.pos_map.get_copied(&k) {
                     Some((bp, saved_sig)) if saved_sig == sig => bp.min(text.len()),
@@ -17481,6 +17664,7 @@ impl Vm {
     }
 
     fn record_match(&mut self, text: &str, m: &crate::regex_engine::MatchResult, preserve_match: bool) {
+        self.pos_map.capture_gen = self.pos_map.capture_gen.wrapping_add(1);
         if !self.local_marks.is_empty() {
             self.save_match_state_for_scope();
         }
@@ -21143,7 +21327,13 @@ impl Vm {
             self.set_reg(base, dst, tv);
         } else {
             let hit = if negated { count == 0 } else { count > 0 };
-            let rv = if !hit { self.heap.alloc_str_val("") } else { Value::from_i48_unchecked(count as i64) };
+            let rv = if !hit {
+                self.heap.alloc_str_val("")
+            } else if negated {
+                Value::ONE
+            } else {
+                Value::from_i48_unchecked(count as i64)
+            };
             self.set_reg_owned(base, dst, rv);
         }
         Ok(())
@@ -21217,7 +21407,13 @@ impl Vm {
             self.set_reg(base, dst, tv);
         } else {
             let hit = if negated { count == 0 } else { count > 0 };
-            let rv = if !hit { self.heap.alloc_str_val("") } else { Value::from_i48_unchecked(count as i64) };
+            let rv = if !hit {
+                self.heap.alloc_str_val("")
+            } else if negated {
+                Value::ONE
+            } else {
+                Value::from_i48_unchecked(count as i64)
+            };
             self.set_reg_owned(base, dst, rv);
         }
         Ok(())
@@ -21289,7 +21485,13 @@ impl Vm {
             self.set_reg(base, dst, tv);
         } else {
             let hit = if negated { count == 0 } else { count > 0 };
-            let rv = if !hit { self.heap.alloc_str_val("") } else { Value::from_i48_unchecked(count as i64) };
+            let rv = if !hit {
+                self.heap.alloc_str_val("")
+            } else if negated {
+                Value::ONE
+            } else {
+                Value::from_i48_unchecked(count as i64)
+            };
             self.set_reg_owned(base, dst, rv);
         }
         Ok(())
@@ -22238,6 +22440,8 @@ impl Vm {
             let hit = if negated { count == 0 } else { count > 0 };
             let rv = if !hit {
                 self.heap.alloc_str_val("")
+            } else if negated {
+                Value::ONE
             } else {
                 Value::from_i48_unchecked(count as i64)
             };
@@ -23907,6 +24111,9 @@ impl Vm {
         }
         let (_, main_id) =
             self.install_compiled_program(compiled, pkg, eff_file, Some(source), true, true)?;
+        if self.require_compile_hints.is_some() {
+            self.restore_require_compile_hints_before_run();
+        }
         self.set_global_phase("RUN");
         self.exec_func(main_id, Vec::new(), Vec::new(), ctx)
     }
@@ -24257,6 +24464,12 @@ impl Vm {
             if dir.is_empty() {
                 continue;
             }
+            if dir.contains('\0') {
+                if set_in_hook {
+                    self.emit_nul_pathname_warning("@INC entry for require", &dir)?;
+                }
+                continue;
+            }
             let d = dir.trim_end_matches('/');
             let full = if d.is_empty() {
                 format!("/{}", p)
@@ -24326,6 +24539,17 @@ impl Vm {
             )
         });
         let p = path_val.to_perl_string(&self.heap, &self.interner).into_owned();
+        if !path_val.is_defined(&self.heap) || p.is_empty() {
+            return Err(self.err_at("Missing or undefined argument to do"));
+        }
+        if p.contains('\0') {
+            self.emit_nul_pathname_warning("pathname for do", &p)?;
+            let empty = Value::from_small_str("").unwrap();
+            self.set_global_scalar(SymId::MAIN, SymId::EVAL_ERR, empty);
+            crate::builtins::set_os_errno(self, 2);
+            self.set_reg_owned(base, dst, Value::UNDEF);
+            return Ok(());
+        }
         let is_explicit = !is_ref && (p.starts_with('/') || p.starts_with("./") || p.starts_with("../"));
         let found: Result<(String, String, Option<Value>), i32> = if is_explicit {
             let path = std::path::Path::new(&p);
@@ -24494,33 +24718,107 @@ impl Vm {
             return Ok(());
         }
         let spec = raw_val.to_perl_string(&self.heap, &self.interner).into_owned();
+        if !is_bareword && spec.is_empty() {
+            return Err(self.err_at("Missing or undefined argument to require"));
+        }
+        if !is_bareword && spec.contains('\0') {
+            self.emit_nul_pathname_warning("pathname for require", &spec)?;
+            let escaped = escape_nul_for_msg(&spec);
+            return Err(format!(
+                "Can't locate {}: No such file or directory at {} line {}.\n",
+                escaped,
+                self.current_file(),
+                self.current_line()
+            ));
+        }
         let failed_key = if is_bareword {
             format!("{}.pm", spec.replace("::", "/"))
         } else {
             spec.clone()
         };
         if self.is_inc_failed(&failed_key) {
-            return Err(self.err_at("Compilation failed in require"));
+            return Err(format!(
+                "Attempt to reload {} aborted.\nCompilation failed in require at {} line {}.\n",
+                failed_key,
+                self.current_file(),
+                self.current_line()
+            ));
         }
-        if !is_bareword && (spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../")) && std::path::Path::new(&spec).is_file() {
+        let is_explicit = !is_bareword && (spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../"));
+        if is_explicit {
             if self.has_inc(&spec) {
                 self.set_reg_owned(base, dst, Value::ONE);
                 return Ok(());
             }
-            let src = std::fs::read_to_string(&spec)
-                .map_err(|e| format!("Can't read {}: {}", spec, e))?;
-            let saved_hints = self.save_and_clear_live_hints();
-            let res = self.run_source_in_file(&src, &spec, self.frame_at(fidx).package);
-            self.restore_and_release_live_hints(saved_hints);
-            let v = res?;
-            let pv = self.heap.alloc_str(spec.clone());
-            self.set_inc(&spec, pv);
-            self.heap.release(pv);
-            self.set_reg_owned(base, dst, v);
+            let path = std::path::Path::new(&spec);
+            if path.is_file() {
+                let bytes = match std::fs::read(&spec) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let os_msg = os_error_message(&e);
+                        return Err(format!(
+                            "Can't locate {}: {} at {} line {}.\n",
+                            spec,
+                            os_msg,
+                            self.current_file(),
+                            self.current_line()
+                        ));
+                    }
+                };
+                let src = decode_perl_source_bytes(&bytes);
+                let saved_hints = self.save_and_clear_live_hints();
+                let res = self.run_source_in_file(&src, &spec, self.frame_at(fidx).package);
+                self.restore_and_release_live_hints(saved_hints);
+                let v = res?;
+                let pv = self.heap.alloc_str(spec.clone());
+                self.set_inc(&spec, pv);
+                self.heap.release(pv);
+                self.set_reg_owned(base, dst, v);
+                return Ok(());
+            }
+            match self.search_inc_for_file(raw_val, &spec, false, true)? {
+                Ok((src, file_name, hook_entry)) => {
+                    if let Some(entry) = hook_entry {
+                        if !self.has_inc(&spec) {
+                            self.set_inc(&spec, entry);
+                        }
+                        self.heap.release(entry);
+                    } else {
+                        let pv = self.heap.alloc_str(file_name.clone());
+                        self.set_inc(&spec, pv);
+                        self.heap.release(pv);
+                    }
+                    let saved_hints = self.save_and_clear_live_hints();
+                    let res = self.run_source_in_file(&src, &file_name, self.frame_at(fidx).package);
+                    self.restore_and_release_live_hints(saved_hints);
+                    let v = res?;
+                    if !v.is_truthy(&self.heap) {
+                        self.remove_inc(&spec);
+                        self.heap.release(v);
+                        return Err(format!(
+                            "{} did not return a true value at {} line {}.\n",
+                            spec,
+                            self.current_file(),
+                            self.current_line()
+                        ));
+                    }
+                    self.set_reg_owned(base, dst, v);
+                    return Ok(());
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "Can't locate {} at {} line {}.\n",
+                        spec,
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
+            }
         } else if !is_bareword {
             // Non-bareword string require (e.g. `require $file` or `require 'No/Such.pm'`):
             // try native module only when `.pm`, else search @INC in order for literal filename `spec`.
             if let Some(stem) = spec.strip_suffix(".pm") {
+                self.warn_inc_nul_entries()?;
                 let mod_name = stem.replace('/', "::");
                 stdlib::require_module(self, &mod_name)?;
                 self.set_reg_owned(base, dst, Value::ONE);
@@ -24533,8 +24831,7 @@ impl Vm {
             } else if self.has_inc(&spec) {
                 self.set_reg_owned(base, dst, Value::ONE);
             } else {
-                let is_explicit = spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../");
-                match self.search_inc_for_file(raw_val, &spec, !is_explicit, true)? {
+                match self.search_inc_for_file(raw_val, &spec, true, true)? {
                     Ok((src, file_name, hook_entry)) => {
                         if let Some(entry) = hook_entry {
                             if !self.has_inc(&spec) {
@@ -24562,10 +24859,22 @@ impl Vm {
                         }
                         self.set_reg_owned(base, dst, v);
                     }
-                    Err(_) => {
+                    Err(eno) => {
                         if let Some(path) = stdlib::find_file_in_inc(self, &spec) {
-                            let src = std::fs::read_to_string(&path)
-                                .map_err(|e| format!("Can't read {}: {}", path, e))?;
+                            let bytes = match std::fs::read(&path) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    let os_msg = os_error_message(&e);
+                                    return Err(format!(
+                                        "Can't locate {}: {} at {} line {}.\n",
+                                        spec,
+                                        os_msg,
+                                        self.current_file(),
+                                        self.current_line()
+                                    ));
+                                }
+                            };
+                            let src = decode_perl_source_bytes(&bytes);
                             let pv = self.heap.alloc_str(path.clone());
                             self.set_inc(&spec, pv);
                             self.heap.release(pv);
@@ -24575,12 +24884,13 @@ impl Vm {
                             let v = res?;
                             self.set_reg_owned(base, dst, v);
                         } else {
-                            return Err(stdlib::format_cant_locate_error(self, &spec));
+                            return Err(self.format_require_cant_locate_error(&spec, eno));
                         }
                     }
                 }
             }
         } else {
+            self.warn_inc_nul_entries()?;
             stdlib::require_module(self, &spec)?;
             self.set_reg_owned(base, dst, Value::ONE);
         }
@@ -24838,6 +25148,7 @@ impl Vm {
         }
         if let Err(e) = std::fs::rename(&tmp_out, &orig_path) {
             let _ = std::fs::remove_file(&tmp_out);
+            let err_line = self.inplace_commit_line();
             let msg = format!(
                 "Cannot complete in-place edit of {}: failed to rename {} to {}: {} at {} line {}{}.\n",
                 orig_path,
@@ -24845,11 +25156,44 @@ impl Vm {
                 orig_path,
                 e,
                 self.current_file(),
-                self.current_line(),
+                err_line,
                 ln_chunk
             );
             let _ = self.write_stderr(msg.as_bytes());
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn inplace_commit_line(&self) -> u32 {
+        if let Some(f) = self.frames.last() {
+            let sub = &self.subs[f.func_id as usize];
+            let cur_ip = f.ip.saturating_sub(1);
+            for (j, op) in sub.ops.iter().enumerate().skip(cur_ip + 1) {
+                if let Op::Jump { target } = *op {
+                    if (target as usize) <= cur_ip {
+                        let mut idx = j;
+                        while idx > cur_ip {
+                            idx -= 1;
+                            if !matches!(
+                                sub.ops[idx],
+                                Op::Jump { .. } | Op::PopLocalMark | Op::Nop
+                            ) {
+                                if let Some(&ln) = sub.lines.get(idx) {
+                                    if ln > 0 {
+                                        return ln;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        self.current_line()
     }
 
     #[cold]
@@ -25155,7 +25499,187 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn value_to_range_i64(&self, v: Value) -> Result<i64, String> {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn emit_nul_pathname_warning(&mut self, kind: &str, raw: &str) -> VmResult<()> {
+        let fidx = match self.frames.len().checked_sub(1) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let warn_on = (self.frame_at(fidx).warnings_mask & warn_flags::IO) != 0
+            || self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
+        if !warn_on {
+            return Ok(());
+        }
+        let escaped = escape_nul_for_msg(raw);
+        let msg = self.err_at(&format!("Invalid \\0 character in {kind}: {escaped}"));
+        self.emit_runtime_warning(msg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn warn_inc_nul_entries(&mut self) -> VmResult<()> {
+        let Some(inc_id) = self.get_global_array_opt(SymId::MAIN, SymId::INC) else {
+            return Ok(());
+        };
+        if self.tied_arrays.get_live(inc_id, &self.heap).is_some() {
+            return Ok(());
+        }
+        let nul_dirs: Vec<String> = match self.heap.get(inc_id) {
+            Some(HeapObj::Array(arr)) => arr
+                .iter()
+                .filter_map(|&v| {
+                    if !v.is_defined(&self.heap) || v.as_ref_target(&self.heap).is_some() {
+                        return None;
+                    }
+                    let s = v.to_perl_string(&self.heap, &self.interner);
+                    if s.contains('\0') {
+                        Some(s.into_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for d in nul_dirs {
+            self.emit_nul_pathname_warning("@INC entry for require", &d)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn pos_key_from_raw_arg(&self, rv: Value) -> Option<PosKey> {
+        let rid = rv.as_heap()?;
+        match self.heap.get(rid) {
+            Some(HeapObj::LvalueElem { container, key, is_hash }) => {
+                let (container, key, is_hash) = (*container, *key, *is_hash);
+                if is_hash {
+                    let ks = key.to_perl_string(&self.heap, &self.interner);
+                    let h = Self::pos_hash_key(&ks);
+                    Some(PosKey::Elem(container, self.heap.slot_gen(container), h))
+                } else if matches!(self.heap.get(container), Some(HeapObj::ScalarCell(_))) {
+                    Some(PosKey::Cell(container, self.heap.slot_gen(container)))
+                } else {
+                    let mut idx = key.to_i64(&self.heap);
+                    if idx < 0 {
+                        if let Some(HeapObj::Array(a)) = self.heap.get(container) {
+                            idx += a.len() as i64;
+                        }
+                    }
+                    if idx >= 0 {
+                        Some(PosKey::Elem(container, self.heap.slot_gen(container), idx as u64))
+                    } else {
+                        None
+                    }
+                }
+            }
+            Some(HeapObj::ScalarCell(_)) => Some(PosKey::Cell(rid, self.heap.slot_gen(rid))),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn compile_partial_eval_subs(
+        &mut self,
+        code: &str,
+        pkg: SymId,
+        eval_name: &str,
+        warn_on: bool,
+        caller_wmask: u32,
+    ) {
+        let partial_stmts = match Parser::parse_source_partial(code) {
+            Ok(_) => return,
+            Err((_, stmts)) => stmts,
+        };
+        let sub_stmts: Vec<crate::ast::Stmt> = partial_stmts
+            .into_iter()
+            .filter(|s| matches!(&s.kind, crate::ast::StmtKind::SubDef { .. }))
+            .collect();
+        if sub_stmts.is_empty() {
+            return;
+        }
+        let sprog = crate::ast::Program {
+            stmts: sub_stmts,
+            data_section: None,
+            typed_my_classes: Vec::new(),
+            typed_field_checks: Vec::new(),
+            lex_warnings: Vec::new(),
+            has_format: false,
+            has_tie_or_overload: false,
+            needs_phase_lexical_scan: false,
+        };
+        let mut compiler = Compiler::new(&mut self.interner, eval_name);
+        compiler.set_initial_pragmas(
+            self.initial_current_sub,
+            self.initial_bitwise,
+            self.initial_mro_c3,
+        );
+        compiler.set_initial_warnings(warn_on, caller_wmask);
+        if let Ok(compiled) = compiler.compile_eval_program_with_env_ctx(&sprog, pkg, &[], Context::Void) {
+            let _ = self.install_compiled_program(compiled, pkg, eval_name, None, false, false);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn format_require_cant_locate_error(&self, spec: &str, eno: i32) -> String {
+        if eno != 2 && eno != 21 {
+            let os_msg = std::io::Error::from_raw_os_error(eno).to_string();
+            let clean = os_msg.split(" (os error").next().unwrap_or(&os_msg);
+            return format!(
+                "Can't locate {}: {} at {} line {}.\n",
+                spec,
+                clean,
+                self.current_file(),
+                self.current_line()
+            );
+        }
+        if !spec.ends_with(".h") && !spec.ends_with(".ph") {
+            return stdlib::format_cant_locate_error(self, spec);
+        }
+        let mut inc_list = String::new();
+        if let Some(inc_id) = self.get_global_array_opt(SymId::MAIN, SymId::INC) {
+            if let Some(HeapObj::Array(arr)) = self.heap.get(inc_id) {
+                for (idx, v) in arr.iter().enumerate() {
+                    if idx > 0 {
+                        inc_list.push(' ');
+                    }
+                    inc_list.push_str(&v.to_perl_string(&self.heap, &self.interner));
+                }
+            }
+        }
+        let hint = if spec.ends_with(".h") {
+            " (change .h to .ph maybe?) (did you run h2ph?)"
+        } else {
+            " (did you run h2ph?)"
+        };
+        format!(
+            "Can't locate {} in @INC{} (@INC contains: {}) at {} line {}.\n",
+            spec,
+            hint,
+            inc_list,
+            self.current_file(),
+            self.current_line()
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn reread_raw_source_if_non_utf8(&self, file_name: &str) -> Option<String> {
+        let bytes = std::fs::read(file_name).ok()?;
+        Some(decode_perl_source_bytes(&bytes))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn value_to_range_i64(&self, v: Value, is_foreach: bool) -> Result<i64, String> {
         if let Some(i) = v.as_inline_int() {
             return Ok(i);
         }
@@ -25165,23 +25689,34 @@ impl Vm {
         if let Some(id) = v.as_heap() {
             match self.heap.get(id) {
                 Some(HeapObj::BigInt(bi)) => {
-                    return i64::try_from(*bi).map_err(|_| {
+                    let iv = i64::try_from(*bi).map_err(|_| {
                         self.err_at("Range iterator outside integer range")
-                    });
+                    })?;
+                    if is_foreach && (iv as f64) <= (i64::MIN as f64) {
+                        return Err(self.err_at("Range iterator outside integer range"));
+                    }
+                    return Ok(iv);
                 }
                 Some(HeapObj::Str(s)) => {
                     let t = s.trim();
                     if let Ok(bi) = t.parse::<i128>() {
-                        return i64::try_from(bi).map_err(|_| {
+                        let iv = i64::try_from(bi).map_err(|_| {
                             self.err_at("Range iterator outside integer range")
-                        });
+                        })?;
+                        if is_foreach && (iv as f64) <= (i64::MIN as f64) {
+                            return Err(self.err_at("Range iterator outside integer range"));
+                        }
+                        return Ok(iv);
                     }
                 }
                 _ => {}
             }
         }
         let f = v.to_f64(&self.heap);
-        if !f.is_finite() || f >= 9223372036854775808.0 || f < -9223372036854775808.0 {
+        if !f.is_finite()
+            || f >= 9223372036854775808.0
+            || if is_foreach { f <= -9223372036854775808.0 } else { f < -9223372036854775808.0 }
+        {
             return Err(self.err_at("Range iterator outside integer range"));
         }
         Ok(f.trunc() as i64)
@@ -25189,7 +25724,11 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_build_range_list_op(&mut self, base: usize, lhs: Reg, rhs: Reg) -> VmResult<()> {
+    fn exec_build_range_list_op(&mut self, fid: usize, ip: usize, base: usize, lhs: Reg, rhs: Reg) -> VmResult<()> {
+        let is_foreach = matches!(
+            self.subs[fid].ops.get(ip),
+            Some(Op::NewArrayFromList { .. })
+        );
         let a = self.reg_at(base + lhs as usize);
         let b = self.reg_at(base + rhs as usize);
         if (a.is_float() && !a.to_f64(&self.heap).is_finite())
@@ -25228,8 +25767,8 @@ impl Vm {
         let b_num = str_is_num(b);
         let use_numeric = (a_num && b_num) || (a.is_undef() && b_num) || (a_num && b.is_undef());
         if use_numeric {
-            let ia = self.value_to_range_i64(a)?;
-            let ib = self.value_to_range_i64(b)?;
+            let ia = self.value_to_range_i64(a, is_foreach)?;
+            let ib = self.value_to_range_i64(b, is_foreach)?;
             if ia <= ib {
                 let count = (ib as i128) - (ia as i128) + 1;
                 if count > 100_000_000 {
@@ -26756,7 +27295,7 @@ fn exec_match_scalar_borrowed(
     bytes_capture_locs: &mut Option<(usize, regex::bytes::CaptureLocations)>,
     known_ascii: Option<bool>,
 ) -> (bool, Option<MatchInfo>) {
-    let start = if rx.flags.global {
+    let start = if rx.flags.global || (!pos_map.is_empty() && rx.pattern.contains("\\G")) {
         if let Some((k, sig)) = pos_info {
             match pos_map.get_copied(&k) {
                 Some((bp, saved_sig)) if saved_sig == sig => bp.min(text.len()),
@@ -27190,6 +27729,7 @@ fn exec_match_scalar_borrowed(
     }
 
     if let Some((s, e)) = matched_span {
+        pos_map.capture_gen = pos_map.capture_gen.wrapping_add(1);
         if rx.flags.global {
             if let Some((k, sig)) = pos_info {
                 pos_map.insert(k, (e, sig));
@@ -30993,8 +31533,60 @@ pub fn decode_perl_source_bytes(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
+    if !bytes.is_ascii() && !source_bytes_has_use_utf8(bytes) {
+        return bytes.iter().map(|&b| b as char).collect();
+    }
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => bytes.iter().map(|&b| b as char).collect(),
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn source_bytes_has_use_utf8(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"utf8" {
+            let before = bytes[..i].iter().rposition(|&b| !b.is_ascii_whitespace());
+            if let Some(end) = before {
+                if end >= 2 && &bytes[end - 2..=end] == b"use" {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn source_str_has_use_utf8(s: &str) -> bool {
+    source_bytes_has_use_utf8(s.as_bytes())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn escape_nul_for_msg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        if ch == '\0' {
+            out.push_str("\\0");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn os_error_message(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    s.split(" (os error").next().unwrap_or(&s).to_owned()
 }
