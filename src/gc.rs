@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpListener, TcpStream};
@@ -37,19 +38,25 @@ pub struct ObjHeader {
     pub color: GcColor,
     pub buffered: bool,
     pub destroying: bool,
-    /// Cached encoding state for `HeapObj::Str` in low 5 bits (`ASCII_STATE_MASK = 0x1F`):
+    /// Cached encoding state for `HeapObj::Str` in low 3 bits (`ASCII_STATE_MASK = 0x07`):
     /// `0` = unknown, `1` = pure ASCII, `2` = UTF-8 wide (has char > 0xFF),
     /// `3` = Latin-1 high (0x80..=0xFF only), `4` = Latin-1 high cached in TLS syswrite table.
-    /// High 3 bits pack semantic Perl SV flags with ZERO memory overhead:
-    /// - Bit 5 (`0x20`): `FLAG_VSTRING` (magic v-string)
+    /// High 5 bits pack semantic Perl SV flags with ZERO memory overhead:
+    /// - Bit 3 (`0x08`): `FLAG_FORMAT` (format reference target -> `reftype_str() == "FORMAT"`)
+    /// - Bit 4 (`0x10`): `FLAG_LVALUE` (lvalue scalar target e.g. `\pos` -> `reftype_str() == "LVALUE"`)
+    /// - Bit 5 (`0x20`): `FLAG_VSTRING` (magic v-string -> `reftype_str() == "VSTRING"`)
     /// - Bit 6 (`0x40`): `FLAG_UTF8` (explicit `SvUTF8` flag)
     /// - Bit 7 (`0x80`): `FLAG_TAINTED` (tainted SV under `-T`/`-t`)
     /// Fits in the 1-byte trailing struct padding (zero memory overhead).
     pub ascii_state: u8,
 }
 
+const _: () = assert!(std::mem::size_of::<ObjHeader>() == 16);
+
 impl ObjHeader {
-    pub const ASCII_STATE_MASK: u8 = 0x1F;
+    pub const ASCII_STATE_MASK: u8 = 0x07;
+    pub const FLAG_FORMAT: u8 = 0x08;
+    pub const FLAG_LVALUE: u8 = 0x10;
     pub const FLAG_VSTRING: u8 = 0x20;
     pub const FLAG_UTF8: u8 = 0x40;
     pub const FLAG_TAINTED: u8 = 0x80;
@@ -80,6 +87,34 @@ impl ObjHeader {
     #[inline]
     pub fn clear_ascii_state(&mut self) {
         self.ascii_state &= !Self::ASCII_STATE_MASK;
+    }
+
+    #[inline]
+    pub const fn is_format(&self) -> bool {
+        (self.ascii_state & Self::FLAG_FORMAT) != 0
+    }
+
+    #[inline]
+    pub fn set_format(&mut self, v: bool) {
+        if v {
+            self.ascii_state |= Self::FLAG_FORMAT;
+        } else {
+            self.ascii_state &= !Self::FLAG_FORMAT;
+        }
+    }
+
+    #[inline]
+    pub const fn is_lvalue(&self) -> bool {
+        (self.ascii_state & Self::FLAG_LVALUE) != 0
+    }
+
+    #[inline]
+    pub fn set_lvalue(&mut self, v: bool) {
+        if v {
+            self.ascii_state |= Self::FLAG_LVALUE;
+        } else {
+            self.ascii_state &= !Self::FLAG_LVALUE;
+        }
     }
 
     #[inline]
@@ -156,6 +191,7 @@ pub struct GlobObj {
     pub hash: Option<GcId>,
     pub code: Option<Value>,
     pub io: Option<GcId>,
+    pub format: Option<GcId>,
 }
 
 pub enum IoInner {
@@ -3123,6 +3159,240 @@ impl ArenaStrMap {
     }
 }
 
+// =========================================================================
+// Global PerlHash Seed & Key Perturbation Config (PERL_HASH_SEED / PERL_PERTURB_KEYS)
+// Zero overhead on hash lookups/inserts: applied only during key/value iteration.
+// =========================================================================
+
+static HASH_SEED_CONFIGURED: AtomicBool = AtomicBool::new(false);
+static HASH_SEED_VAL: AtomicU64 = AtomicU64::new(0);
+static HASH_PERTURB_MODE: AtomicU8 = AtomicU8::new(1);
+static HASH_RANDOM_SALT: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn gen_hash_random_salt() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stack_var: u64 = 0;
+    let addr = (&stack_var as *const u64) as usize as u64;
+    #[cfg(not(target_arch = "wasm32"))]
+    let entropy = {
+        let pid = std::process::id() as u64;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| {
+                let n = d.as_nanos();
+                (n as u64) ^ ((n >> 64) as u64)
+            })
+            .unwrap_or(0);
+        nanos ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let entropy: u64 = 0x517C_C1B7_2722_0A95;
+    mix64(
+        entropy
+            ^ addr.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ c.wrapping_mul(0x94D0_49BB_1331_11EB),
+    )
+}
+
+/// Configure global `PerlHash` key-iteration seed and perturbation mode:
+/// - `perturb_mode == 0`: disabled / deterministic for `seed` (`seed == 0` uses natural order)
+/// - `perturb_mode == 1`: random per-run perturbation (independent of repeated `PERL_HASH_SEED`)
+/// - `perturb_mode == 2`: deterministic permutation derived solely from `seed`
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn set_hash_seed_config(seed: u64, perturb_mode: u8) {
+    let mode = if perturb_mode <= 2 { perturb_mode } else { 2 };
+    HASH_SEED_VAL.store(seed, Ordering::Relaxed);
+    HASH_PERTURB_MODE.store(mode, Ordering::Relaxed);
+    if mode == 1 {
+        HASH_RANDOM_SALT.store(gen_hash_random_salt(), Ordering::Relaxed);
+    } else {
+        HASH_RANDOM_SALT.store(0, Ordering::Relaxed);
+    }
+    HASH_SEED_CONFIGURED.store(true, Ordering::Release);
+}
+
+/// Return the active `(seed, perturb_mode)` configuration, lazily initializing from
+/// `PERL_HASH_SEED` / `PERL_PERTURB_KEYS` if `set_hash_seed_config` has not been called.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn hash_seed_config() -> (u64, u8) {
+    if !HASH_SEED_CONFIGURED.load(Ordering::Acquire) {
+        ensure_hash_seed_config_cold();
+    }
+    (
+        HASH_SEED_VAL.load(Ordering::Relaxed),
+        HASH_PERTURB_MODE.load(Ordering::Relaxed),
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ensure_hash_seed_config_cold() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let raw_seed = std::env::var("PERL_HASH_SEED").ok();
+        let is_literal_zero = raw_seed.as_deref() == Some("0");
+        let seed: u64 = if let Some(ref raw) = raw_seed {
+            let s = raw.trim();
+            let hex_part = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s);
+            let mut digits: String = hex_part
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .map(|c| c.to_ascii_lowercase())
+                .take(8)
+                .collect();
+            while digits.len() < 8 {
+                digits.push('0');
+            }
+            u64::from_str_radix(&digits, 16).unwrap_or(0)
+        } else {
+            let pid = std::process::id();
+            (pid.wrapping_mul(0x9e37_79b9) ^ 0x1234_abcd) as u64
+        };
+        let perturb_mode: u8 = if let Ok(p) = std::env::var("PERL_PERTURB_KEYS") {
+            match p.trim() {
+                "0" | "NO" | "DISABLED" => 0,
+                "1" | "RANDOM" => 1,
+                "2" | "DETERMINISTIC" => 2,
+                _ => 2,
+            }
+        } else if raw_seed.is_some() {
+            if is_literal_zero { 0 } else { 2 }
+        } else {
+            1
+        };
+        set_hash_seed_config(seed, perturb_mode);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        set_hash_seed_config(0x1234_abcd, 0);
+    }
+}
+
+#[inline]
+fn active_iter_seed() -> Option<u64> {
+    if !HASH_SEED_CONFIGURED.load(Ordering::Acquire) {
+        ensure_hash_seed_config_cold();
+    }
+    let mode = HASH_PERTURB_MODE.load(Ordering::Relaxed);
+    let seed = HASH_SEED_VAL.load(Ordering::Relaxed);
+    match mode {
+        0 => {
+            if seed == 0 {
+                None
+            } else {
+                Some(mix64(seed ^ 0xA076_1D64_78BD_642F))
+            }
+        }
+        1 => {
+            let salt = HASH_RANDOM_SALT.load(Ordering::Relaxed);
+            Some(mix64(seed ^ salt ^ 0xE703_7ED1_A0B4_28DB))
+        }
+        _ => Some(mix64(seed ^ 0x8EBC_6AF0_9C88_C6E3)),
+    }
+}
+
+/// Bijective traversal over `0..n` (for power-of-two `n >= 1`) with zero allocations.
+#[inline]
+fn for_each_bucket_idx(n: usize, iter_seed: Option<u64>, mut f: impl FnMut(usize)) {
+    match iter_seed {
+        None => {
+            for idx in 0..n {
+                f(idx);
+            }
+        }
+        Some(seed) => {
+            let mask = n - 1;
+            let start = (seed as usize) & mask;
+            let stride = (((seed >> 17) as usize) | 1) & mask;
+            let xor_mask = ((seed >> 33) as usize) & mask;
+            let mul2 = (((seed >> 49) as usize) | 1) & mask;
+            let mut cur = start;
+            for _ in 0..n {
+                let idx = ((cur ^ xor_mask).wrapping_mul(mul2)) & mask;
+                f(idx);
+                cur = cur.wrapping_add(stride) & mask;
+            }
+        }
+    }
+}
+
+/// Bijective traversal over `0..len` for `PerlHash::Small` (`len <= 4`).
+#[inline]
+fn for_each_small_idx(len: usize, iter_seed: Option<u64>, mut f: impl FnMut(usize)) {
+    if len <= 1 {
+        if len == 1 {
+            f(0);
+        }
+        return;
+    }
+    let Some(seed) = iter_seed else {
+        for i in 0..len {
+            f(i);
+        }
+        return;
+    };
+    const PERMS2: [[u8; 2]; 2] = [[0, 1], [1, 0]];
+    const PERMS3: [[u8; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    const PERMS4: [[u8; 4]; 24] = [
+        [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1],
+        [0, 3, 1, 2], [0, 3, 2, 1], [1, 0, 2, 3], [1, 0, 3, 2],
+        [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
+        [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0],
+        [2, 3, 0, 1], [2, 3, 1, 0], [3, 0, 1, 2], [3, 0, 2, 1],
+        [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
+    ];
+    match len {
+        2 => {
+            for &i in &PERMS2[(seed % 2) as usize] {
+                f(i as usize);
+            }
+        }
+        3 => {
+            for &i in &PERMS3[(seed % 6) as usize] {
+                f(i as usize);
+            }
+        }
+        4 => {
+            for &i in &PERMS4[(seed % 24) as usize] {
+                f(i as usize);
+            }
+        }
+        _ => {
+            for i in 0..len {
+                f(i);
+            }
+        }
+    }
+}
+
 /// Fast 4-tier hybrid Perl hash:
 /// 1. `Small`: inline 1..=3 entry flat array (zero `HashMap` alloc for tiny hashes/objects).
 /// 2. `SmallKeys`: open-addressed `SmallKeyMap` keyed directly by 64-bit `TAG_SSTR` (<= 6 bytes).
@@ -3897,103 +4167,145 @@ impl PerlHash {
     }
 
     pub fn keys_vec(&self) -> Vec<String> {
+        let iter_seed = active_iter_seed();
         match self {
             PerlHash::Small { entries, len } => {
                 let mut out = Vec::with_capacity(*len as usize);
-                for i in 0..(*len as usize) {
+                for_each_small_idx(*len as usize, iter_seed, |i| {
                     if let Some((b, l)) = entries[i].0.as_small_str() {
                         out.push(unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned());
                     }
-                }
+                });
                 out
             }
             PerlHash::SmallKeys(sm) => {
                 let mut out = Vec::with_capacity(sm.len());
-                for kv in sm.keys() {
-                    if let Some((b, l)) = kv.as_small_str() {
-                        out.push(unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned());
+                for_each_bucket_idx(sm.slots.len(), iter_seed, |idx| {
+                    let kv = sm.slots[idx].0;
+                    if !kv.is_undef() {
+                        if let Some((b, l)) = kv.as_small_str() {
+                            out.push(unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned());
+                        }
                     }
-                }
+                });
                 out
             }
             PerlHash::MedKeys(mm) => {
                 let mut out = Vec::with_capacity(mm.len());
-                for mk in mm.keys() {
-                    out.push(unpack_med_key(mk));
-                }
+                for_each_bucket_idx(mm.slots.len(), iter_seed, |idx| {
+                    let mk = mm.slots[idx].key;
+                    if mk[0] != 0 {
+                        out.push(unpack_med_key(mk));
+                    }
+                });
                 out
             }
             PerlHash::Map(m) => {
                 let mut out = Vec::with_capacity(m.len());
-                for k in m.keys() {
-                    out.push(k.to_owned());
-                }
+                for_each_bucket_idx(m.slots.len(), iter_seed, |idx| {
+                    let e = m.slots[idx];
+                    if e.hash32 != 0 {
+                        let k = unsafe { arena_entry_parts(&m.arena, e.off).0 };
+                        out.push(k.to_owned());
+                    }
+                });
                 out
             }
         }
     }
 
     pub fn values_vec(&self) -> Vec<Value> {
+        let iter_seed = active_iter_seed();
         match self {
             PerlHash::Small { entries, len } => {
-                entries[..(*len as usize)].iter().map(|e| e.1).collect()
+                let mut out = Vec::with_capacity(*len as usize);
+                for_each_small_idx(*len as usize, iter_seed, |i| {
+                    out.push(entries[i].1);
+                });
+                out
             }
             PerlHash::SmallKeys(sm) => {
                 let mut out = Vec::with_capacity(sm.len());
-                out.extend(sm.values());
+                for_each_bucket_idx(sm.slots.len(), iter_seed, |idx| {
+                    let e = sm.slots[idx];
+                    if !e.0.is_undef() {
+                        out.push(e.1);
+                    }
+                });
                 out
             }
             PerlHash::MedKeys(mm) => {
                 let mut out = Vec::with_capacity(mm.len());
-                out.extend(mm.values());
+                for_each_bucket_idx(mm.slots.len(), iter_seed, |idx| {
+                    let e = mm.slots[idx];
+                    if e.key[0] != 0 {
+                        out.push(e.val);
+                    }
+                });
                 out
             }
             PerlHash::Map(m) => {
                 let mut out = Vec::with_capacity(m.len());
-                out.extend(m.values());
+                for_each_bucket_idx(m.slots.len(), iter_seed, |idx| {
+                    let e = m.slots[idx];
+                    if e.hash32 != 0 {
+                        out.push(e.val);
+                    }
+                });
                 out
             }
         }
     }
 
     pub fn entries_vec(&self) -> Vec<(String, Value)> {
+        let iter_seed = active_iter_seed();
         match self {
             PerlHash::Small { entries, len } => {
                 let mut out = Vec::with_capacity(*len as usize);
-                for i in 0..(*len as usize) {
+                for_each_small_idx(*len as usize, iter_seed, |i| {
                     if let Some((b, l)) = entries[i].0.as_small_str() {
                         out.push((
                             unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned(),
                             entries[i].1,
                         ));
                     }
-                }
+                });
                 out
             }
             PerlHash::SmallKeys(sm) => {
                 let mut out = Vec::with_capacity(sm.len());
-                for (kv, v) in sm.iter() {
-                    if let Some((b, l)) = kv.as_small_str() {
-                        out.push((
-                            unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned(),
-                            v,
-                        ));
+                for_each_bucket_idx(sm.slots.len(), iter_seed, |idx| {
+                    let (kv, v) = sm.slots[idx];
+                    if !kv.is_undef() {
+                        if let Some((b, l)) = kv.as_small_str() {
+                            out.push((
+                                unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned(),
+                                v,
+                            ));
+                        }
                     }
-                }
+                });
                 out
             }
             PerlHash::MedKeys(mm) => {
                 let mut out = Vec::with_capacity(mm.len());
-                for (mk, v) in mm.iter() {
-                    out.push((unpack_med_key(mk), v));
-                }
+                for_each_bucket_idx(mm.slots.len(), iter_seed, |idx| {
+                    let e = mm.slots[idx];
+                    if e.key[0] != 0 {
+                        out.push((unpack_med_key(e.key), e.val));
+                    }
+                });
                 out
             }
             PerlHash::Map(m) => {
                 let mut out = Vec::with_capacity(m.len());
-                for (k, v) in m.iter() {
-                    out.push((k.to_owned(), v));
-                }
+                for_each_bucket_idx(m.slots.len(), iter_seed, |idx| {
+                    let e = m.slots[idx];
+                    if e.hash32 != 0 {
+                        let k = unsafe { arena_entry_parts(&m.arena, e.off).0 };
+                        out.push((k.to_owned(), e.val));
+                    }
+                });
                 out
             }
         }
@@ -4001,30 +4313,41 @@ impl PerlHash {
 
     #[inline]
     pub fn for_each_str_entry(&self, mut f: impl FnMut(&str, Value)) {
+        let iter_seed = active_iter_seed();
         match self {
             PerlHash::Small { entries, len } => {
-                for i in 0..(*len as usize) {
+                for_each_small_idx(*len as usize, iter_seed, |i| {
                     if let Some((b, l)) = entries[i].0.as_small_str() {
                         f(unsafe { std::str::from_utf8_unchecked(&b[..l]) }, entries[i].1);
                     }
-                }
+                });
             }
             PerlHash::SmallKeys(sm) => {
-                for (kv, v) in sm.iter() {
-                    if let Some((b, l)) = kv.as_small_str() {
-                        f(unsafe { std::str::from_utf8_unchecked(&b[..l]) }, v);
+                for_each_bucket_idx(sm.slots.len(), iter_seed, |idx| {
+                    let (kv, v) = sm.slots[idx];
+                    if !kv.is_undef() {
+                        if let Some((b, l)) = kv.as_small_str() {
+                            f(unsafe { std::str::from_utf8_unchecked(&b[..l]) }, v);
+                        }
                     }
-                }
+                });
             }
             PerlHash::MedKeys(mm) => {
-                for (mk, v) in mm.iter() {
-                    f(med_key_as_str(&mk), v);
-                }
+                for_each_bucket_idx(mm.slots.len(), iter_seed, |idx| {
+                    let e = mm.slots[idx];
+                    if e.key[0] != 0 {
+                        f(med_key_as_str(&e.key), e.val);
+                    }
+                });
             }
             PerlHash::Map(m) => {
-                for (k, v) in m.iter() {
-                    f(k, v);
-                }
+                for_each_bucket_idx(m.slots.len(), iter_seed, |idx| {
+                    let e = m.slots[idx];
+                    if e.hash32 != 0 {
+                        let k = unsafe { arena_entry_parts(&m.arena, e.off).0 };
+                        f(k, e.val);
+                    }
+                });
             }
         }
     }
@@ -4218,6 +4541,9 @@ impl HeapObj {
                     }
                 }
                 if let Some(id) = g.io {
+                    f(id);
+                }
+                if let Some(id) = g.format {
                     f(id);
                 }
             }
@@ -4924,6 +5250,52 @@ impl Heap {
     }
 
     #[inline]
+    pub fn is_format(&self, id: GcId) -> bool {
+        self.slot(id).is_some_and(|s| s.header.is_format())
+    }
+
+    #[inline]
+    pub fn set_format(&mut self, id: GcId, v: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+            slot.header.set_format(v);
+        }
+    }
+
+    /// Allocate a `FORMAT` target slot (`ScalarCell(payload)` tagged with `ObjHeader::FLAG_FORMAT`)
+    /// so `reftype_str()` returns `"FORMAT"` with zero `ObjHeader` or `HeapObj` size growth.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn alloc_format(&mut self, payload: Value) -> GcId {
+        let id = self.alloc_cell(payload);
+        self.set_format(id, true);
+        id
+    }
+
+    #[inline]
+    pub fn is_lvalue(&self, id: GcId) -> bool {
+        self.slot(id).is_some_and(|s| s.header.is_lvalue())
+    }
+
+    #[inline]
+    pub fn set_lvalue(&mut self, id: GcId, v: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+            slot.header.set_lvalue(v);
+        }
+    }
+
+    /// Allocate an `LVALUE` target slot (e.g. `\pos`, `\pos($x)`) tagged with `ObjHeader::FLAG_LVALUE`
+    /// so `reftype_str()` returns `"LVALUE"` with zero `ObjHeader` or `HeapObj` size growth.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn alloc_lvalue(&mut self, target: Value) -> GcId {
+        let id = self.alloc_cell(target);
+        self.set_lvalue(id, true);
+        id
+    }
+
+    #[inline]
     pub fn is_vstring(&self, id: GcId) -> bool {
         self.slot(id).is_some_and(|s| s.header.is_vstring())
     }
@@ -5006,28 +5378,122 @@ impl Heap {
 
     #[inline]
     pub fn reftype_str(&self, id: GcId) -> &'static str {
-        match self.get(id) {
-            Some(HeapObj::ScalarCell(inner)) => {
-                if let Some(inner_id) = inner.as_heap() {
-                    if self.is_vstring(inner_id) {
-                        return "VSTRING";
-                    }
-                    if matches!(self.get(inner_id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _))) {
-                        return "REF";
-                    }
-                    if matches!(self.get(inner_id), Some(HeapObj::Glob(_))) {
-                        return "GLOB";
-                    }
-                    if matches!(self.get(inner_id), Some(HeapObj::Regex(_))) {
-                        return "REGEXP";
+        let Some(slot) = self.slot(id) else {
+            return "SCALAR";
+        };
+        if slot.header.is_format() {
+            return "FORMAT";
+        }
+        if slot.header.is_lvalue() {
+            return "LVALUE";
+        }
+        match &slot.obj {
+            HeapObj::ScalarCell(inner) => {
+                if slot.header.is_vstring() {
+                    return "VSTRING";
+                }
+                self.reftype_scalar_inner(*inner)
+            }
+            HeapObj::LvalueElem { container, key, is_hash } => {
+                self.reftype_lvalue_elem_cold(*container, *key, *is_hash)
+            }
+            HeapObj::Str(_) if slot.header.is_vstring() => "VSTRING",
+            o => o.reftype_str(),
+        }
+    }
+
+    #[inline]
+    fn reftype_scalar_inner(&self, inner: Value) -> &'static str {
+        if let Some(inner_id) = inner.as_heap() {
+            if let Some(islot) = self.slot(inner_id) {
+                if islot.header.is_format() {
+                    return "FORMAT";
+                }
+                if islot.header.is_lvalue() {
+                    return "LVALUE";
+                }
+                if islot.header.is_vstring() {
+                    return "VSTRING";
+                }
+                match islot.obj {
+                    HeapObj::Ref(_) | HeapObj::WeakRef(_, _) => return "REF",
+                    HeapObj::Glob(_) => return "GLOB",
+                    HeapObj::Regex(_) => return "REGEXP",
+                    HeapObj::LvalueSubstr { .. } => return "LVALUE",
+                    _ => {}
+                }
+            }
+        }
+        "SCALAR"
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn reftype_lvalue_elem_cold(&self, container: GcId, key: Value, is_hash: bool) -> &'static str {
+        let elem = if is_hash {
+            match self.get(container) {
+                Some(HeapObj::Hash(m)) => {
+                    if key.is_small_str() {
+                        m.get_by_val(key, "")
+                    } else if let Some(kid) = key.as_heap() {
+                        match self.get(kid) {
+                            Some(HeapObj::Str(s)) => m.get_str(s),
+                            Some(HeapObj::DualVar { str_val, .. }) => m.get_str(str_val),
+                            _ => None,
+                        }
+                    } else if let Some(i) = key.as_inline_int() {
+                        let s = i.to_string();
+                        m.get_str(&s)
+                    } else {
+                        None
                     }
                 }
-                "SCALAR"
+                _ => None,
             }
-            Some(HeapObj::Str(_)) if self.is_vstring(id) => "VSTRING",
-            Some(o) => o.reftype_str(),
-            None => "SCALAR",
+        } else {
+            // Array element (or AryLen sentinel when key is undef -> returns None -> "SCALAR")
+            match (self.get(container), key.as_inline_int()) {
+                (Some(HeapObj::Array(arr)), Some(idx)) => {
+                    let u = if idx < 0 {
+                        let resolved = arr.len() as i64 + idx;
+                        if resolved < 0 {
+                            return "SCALAR";
+                        }
+                        resolved as usize
+                    } else {
+                        idx as usize
+                    };
+                    arr.get(u).copied()
+                }
+                _ => None,
+            }
+        };
+        let Some(v) = elem else {
+            return "SCALAR";
+        };
+        if let Some(vid) = v.as_heap() {
+            if let Some(vslot) = self.slot(vid) {
+                if vslot.header.is_format() {
+                    return "FORMAT";
+                }
+                if vslot.header.is_lvalue() {
+                    return "LVALUE";
+                }
+                if vslot.header.is_vstring() {
+                    return "VSTRING";
+                }
+                match vslot.obj {
+                    HeapObj::ScalarCell(inner) => return self.reftype_scalar_inner(inner),
+                    HeapObj::Ref(_) | HeapObj::WeakRef(_, _) => return "REF",
+                    HeapObj::Glob(_) => return "GLOB",
+                    HeapObj::Regex(_) => return "REGEXP",
+                    HeapObj::LvalueSubstr { .. } => return "LVALUE",
+                    _ => {}
+                }
+            }
         }
+        "SCALAR"
     }
 
     #[inline]
@@ -6467,6 +6933,7 @@ impl Heap {
                         hash: g.hash,
                         code: g.code,
                         io: g.io,
+                        format: g.format,
                     }),
                     HeapObj::Io(io) => SnapObj::Io(Box::new(io.clone_for_snapshot_cold())),
                     HeapObj::Regex(rc) => SnapObj::Regex {
@@ -6922,5 +7389,187 @@ mod tests {
         assert!(io5.read_line_into(&mut line).unwrap());
         assert_eq!(line, "\u{FFFD}\n");
         assert_eq!(io5.last_bad_utf8_byte, Some(0xF6));
+    }
+
+    #[test]
+    fn glob_format_slot_traced_and_snapshotted_and_reftypes_exact() {
+        assert_eq!(std::mem::size_of::<ObjHeader>(), 16);
+
+        let mut heap = Heap::new();
+
+        // Format slot with payload traced by GC and preserved across snapshot_cold/from_snapshot_cold.
+        let payload_str = heap.alloc_str("format_body_long_payload_12345".to_owned());
+        let payload_id = payload_str.as_heap().unwrap();
+        let fmt_id = heap.alloc_format(payload_str);
+        heap.release(payload_str);
+        assert_eq!(heap.reftype_str(fmt_id), "FORMAT");
+        assert!(heap.is_format(fmt_id));
+        assert_eq!(heap.rc_of(payload_id), 1);
+
+        // Attach format to GlobObj.format and release caller's ref so only Glob owns fmt_id.
+        let gid = heap.alloc(HeapObj::Glob(GlobObj {
+            package: SymId::MAIN,
+            name: SymId::UNIVERSAL,
+            format: Some(fmt_id),
+            ..Default::default()
+        }));
+        assert_eq!(heap.reftype_str(gid), "GLOB");
+
+        // LvaluePos (FLAG_LVALUE) and LvalueSubstr -> "LVALUE".
+        let target_cell = heap.alloc_cell(Value::UNDEF);
+        let lv_pos_id = heap.alloc_lvalue(Value::from_heap(target_cell));
+        assert_eq!(heap.reftype_str(lv_pos_id), "LVALUE");
+        assert!(heap.is_lvalue(lv_pos_id));
+
+        let lv_substr_id = heap.alloc(HeapObj::LvalueSubstr {
+            target: target_cell,
+            offset: 0,
+            len: Some(2),
+            is_vec: false,
+        });
+        assert_eq!(heap.reftype_str(lv_substr_id), "LVALUE");
+
+        // VSTRING direct, in ScalarCell, and inside hash/array LvalueElem.
+        let vs_val = heap.alloc_vstring("\x01\x02\x03".to_owned());
+        let vs_id = vs_val.as_heap().unwrap();
+        assert_eq!(heap.reftype_str(vs_id), "VSTRING");
+
+        let vs_cell = heap.alloc_cell(vs_val);
+        assert_eq!(heap.reftype_str(vs_cell), "VSTRING");
+
+        let mut h = PerlHash::new();
+        heap.retain(vs_val);
+        h.insert("vk".to_owned(), vs_val);
+        let hid = heap.alloc(HeapObj::Hash(h));
+        let k_sstr = Value::from_small_str("vk").unwrap();
+        heap.retain_id(hid);
+        let lv_hash_vs = heap.alloc(HeapObj::LvalueElem {
+            container: hid,
+            key: k_sstr,
+            is_hash: true,
+        });
+        assert_eq!(heap.reftype_str(lv_hash_vs), "VSTRING");
+
+        // AryLen sentinel (LvalueElem with undef key) and plain array element -> "SCALAR".
+        let aid = heap.alloc(HeapObj::Array(vec![Value::from_i48_unchecked(7)]));
+        heap.retain_id(aid);
+        let arylen_id = heap.alloc(HeapObj::LvalueElem {
+            container: aid,
+            key: Value::UNDEF,
+            is_hash: false,
+        });
+        assert_eq!(heap.reftype_str(arylen_id), "SCALAR");
+
+        // Snapshot round-trip preserves GlobObj.format, FLAG_FORMAT, FLAG_LVALUE, FLAG_VSTRING.
+        let snap = heap.snapshot_cold();
+        let mut restored = Heap::from_snapshot_cold(snap);
+        assert_eq!(restored.reftype_str(fmt_id), "FORMAT");
+        assert_eq!(restored.reftype_str(lv_pos_id), "LVALUE");
+        assert_eq!(restored.reftype_str(vs_cell), "VSTRING");
+        assert_eq!(restored.reftype_str(lv_hash_vs), "VSTRING");
+        assert_eq!(restored.reftype_str(arylen_id), "SCALAR");
+        if let Some(HeapObj::Glob(g)) = restored.get(gid) {
+            assert_eq!(g.format, Some(fmt_id));
+        } else {
+            panic!("glob missing after snapshot");
+        }
+
+        // Releasing GlobObj cascades through GlobObj.format -> fmt_id -> payload_id!
+        let fmt_gen = restored.slot_gen(fmt_id);
+        let payload_gen = restored.slot_gen(payload_id);
+        restored.release_id(gid);
+        assert!(!restored.is_alive_gen(fmt_id, fmt_gen));
+        assert!(!restored.is_alive_gen(payload_id, payload_gen));
+
+        // Clean up remaining roots in original heap.
+        heap.release_id(arylen_id);
+        heap.release_id(aid);
+        heap.release_id(lv_hash_vs);
+        heap.release_id(hid);
+        heap.release_id(vs_cell);
+        heap.release(vs_val);
+        heap.release_id(lv_substr_id);
+        heap.release_id(lv_pos_id);
+        heap.release_id(target_cell);
+        heap.release_id(gid);
+    }
+
+    #[test]
+    fn perl_hash_seed_and_perturb_keys_all_tiers_consistent() {
+        let mut h_small = PerlHash::new();
+        for (i, k) in ["a", "b", "c", "d"].iter().enumerate() {
+            h_small.insert((*k).to_owned(), Value::from_i48_unchecked(i as i64));
+        }
+        let mut h_skeys = PerlHash::new();
+        for (i, b) in (b'A'..=b'Z').enumerate() {
+            h_skeys.insert((b as char).to_string(), Value::from_i48_unchecked(i as i64));
+        }
+        let mut h_med = PerlHash::new();
+        for i in 0..20 {
+            h_med.insert(format!("med_key_{:03}", i), Value::from_i48_unchecked(i));
+        }
+        let mut h_map = PerlHash::new();
+        for i in 0..20 {
+            h_map.insert(
+                format!("very_long_hash_key_exceeding_15_{:03}", i),
+                Value::from_i48_unchecked(i),
+            );
+        }
+
+        let check_consistency = |h: &PerlHash| {
+            let ks = h.keys_vec();
+            let vs = h.values_vec();
+            let es = h.entries_vec();
+            let mut fe = Vec::new();
+            h.for_each_str_entry(|k, v| fe.push((k.to_owned(), v)));
+            assert_eq!(ks.len(), h.len());
+            assert_eq!(vs.len(), h.len());
+            assert_eq!(es.len(), h.len());
+            assert_eq!(fe, es);
+            for i in 0..h.len() {
+                assert_eq!(es[i].0, ks[i]);
+                assert_eq!(es[i].1, vs[i]);
+                assert_eq!(h.get_str(&ks[i]), Some(vs[i]));
+            }
+        };
+
+        // Mode 0 & Mode 2: same seed -> identical order; different seed -> different order.
+        for mode in [0u8, 2u8] {
+            set_hash_seed_config(0x1234_5678, mode);
+            assert_eq!(hash_seed_config(), (0x1234_5678, mode));
+            for h in [&h_small, &h_skeys, &h_med, &h_map] {
+                check_consistency(h);
+            }
+            let k1 = h_skeys.keys_vec();
+            let m1 = h_med.keys_vec();
+            let a1 = h_map.keys_vec();
+
+            set_hash_seed_config(0x1234_5678, mode);
+            assert_eq!(h_skeys.keys_vec(), k1);
+            assert_eq!(h_med.keys_vec(), m1);
+            assert_eq!(h_map.keys_vec(), a1);
+
+            set_hash_seed_config(0x8765_4321, mode);
+            assert_ne!(h_skeys.keys_vec(), k1);
+            assert_ne!(h_med.keys_vec(), m1);
+            assert_ne!(h_map.keys_vec(), a1);
+        }
+
+        // Mode 1 (RANDOM): same seed across re-configs -> different key order.
+        set_hash_seed_config(0x1234_5678, 1);
+        check_consistency(&h_skeys);
+        let r1 = h_skeys.keys_vec();
+        let mut saw_diff = false;
+        for _ in 0..5 {
+            set_hash_seed_config(0x1234_5678, 1);
+            if h_skeys.keys_vec() != r1 {
+                saw_diff = true;
+                break;
+            }
+        }
+        assert!(saw_diff, "PERL_PERTURB_KEYS=1 must perturb order even with identical seed");
+
+        // Restore deterministic mode for any concurrent tests.
+        set_hash_seed_config(0, 0);
     }
 }
