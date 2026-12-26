@@ -2055,7 +2055,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::MakeQr { dst, rx_idx } if !heap.has_any_destroy => {
+                        Op::MakeQr { dst, rx_idx } if !heap.has_any_destroy && sub.re_code_subs.is_none() => {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
                                 if !rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4) {
                                     let id = heap.alloc(HeapObj::Regex(Rc::clone(rx)));

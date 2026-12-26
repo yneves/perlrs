@@ -17057,7 +17057,92 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
         String::new()
     };
 
-    let rendered = vm.call_value(closure, Vec::new(), Context::Scalar)?;
+    // Perl 5 runs `format` as a pseudo-closure sharing the enclosing scope's live pad slots.
+    // When `for $lex (...)` temporarily replaces a captured lexical cell via `ForeachIter` + `NewCell`,
+    // rebind that upvalue slot for the duration of the format call so `write()` sees the loop value.
+    let mut swapped_fmt_upvals: Vec<(GcId, usize, GcId, GcId)> = Vec::new();
+    if let Some(clo_id) = closure.as_heap() {
+        let fmt_fid_opt = match vm.heap.get(clo_id) {
+            Some(HeapObj::Closure { func_id, upvalues, .. }) if !upvalues.is_empty() => Some(*func_id),
+            _ => None,
+        };
+        if let Some(fmt_fid) = fmt_fid_opt {
+            let has_local_cell = vm
+                .subs
+                .get(fmt_fid as usize)
+                .is_some_and(|s| s.upvalues.iter().any(|u| u.is_local && u.is_cell));
+            if has_local_cell {
+                if let Some(parent_fidx) = vm.frames.iter().rposition(|f| {
+                    vm.subs
+                        .get(f.func_id as usize)
+                        .is_some_and(|s| s.sub_protos.contains(&fmt_fid))
+                }) {
+                    let parent_fid = vm.frames[parent_fidx].func_id as usize;
+                    let parent_base = vm.frames[parent_fidx].base_reg;
+                    let parent_ip = vm.frames[parent_fidx].ip;
+                    let mut replacements: Vec<(usize, GcId, GcId)> = Vec::new();
+                    if let (Some(fmt_sub), Some(parent_sub), Some(HeapObj::Closure { upvalues, .. })) = (
+                        vm.subs.get(fmt_fid as usize),
+                        vm.subs.get(parent_fid),
+                        vm.heap.get(clo_id),
+                    ) {
+                        for (ui, desc) in fmt_sub.upvalues.iter().enumerate() {
+                            if !desc.is_local || !desc.is_cell {
+                                continue;
+                            }
+                            let Some(&cur_uv) = upvalues.get(ui) else {
+                                continue;
+                            };
+                            let Some(live_id) = vm.reg_at(parent_base + desc.index as usize).as_heap() else {
+                                continue;
+                            };
+                            if live_id == cur_uv {
+                                continue;
+                            }
+                            if !matches!(vm.heap.get(cur_uv), Some(HeapObj::ScalarCell(_)))
+                                || !matches!(vm.heap.get(live_id), Some(HeapObj::ScalarCell(_)))
+                            {
+                                continue;
+                            }
+                            let in_foreach_alias = parent_sub.ops.iter().enumerate().any(|(fi, op)| {
+                                if let crate::bytecode::Op::ForeachIter { item_dst, end_target, .. } = *op {
+                                    fi < parent_ip
+                                        && parent_ip < end_target as usize
+                                        && fi + 1 < parent_sub.ops.len()
+                                        && matches!(
+                                            parent_sub.ops[fi + 1],
+                                            crate::bytecode::Op::NewCell { dst, init } if dst == desc.index && init == item_dst
+                                        )
+                                } else {
+                                    false
+                                }
+                            });
+                            if in_foreach_alias {
+                                replacements.push((ui, cur_uv, live_id));
+                            }
+                        }
+                    }
+                    for (ui, old_id, new_id) in replacements {
+                        vm.heap.retain_id(new_id);
+                        if let Some(HeapObj::Closure { upvalues, .. }) = vm.heap.get_mut(clo_id) {
+                            upvalues[ui] = new_id;
+                        }
+                        swapped_fmt_upvals.push((clo_id, ui, old_id, new_id));
+                    }
+                }
+            }
+        }
+    }
+    let rendered_res = vm.call_value(closure, Vec::new(), Context::Scalar);
+    for (clo_id, ui, old_id, new_id) in swapped_fmt_upvals {
+        if let Some(HeapObj::Closure { upvalues, .. }) = vm.heap.get_mut(clo_id) {
+            if let Some(slot) = upvalues.get_mut(ui) {
+                *slot = old_id;
+            }
+        }
+        vm.heap.release_id(new_id);
+    }
+    let rendered = rendered_res?;
     if rendered.is_undef() {
         return Ok(Value::FALSE);
     }

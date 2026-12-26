@@ -162,9 +162,9 @@ fn dynamic_regex_cannot_execute_code_eval() {
             sub hit_sidefx { $hit = 1 }
             my $p = '(?{ $hit = 1 })';
             eval { "x" =~ /$p/ };
-            my $e1 = $@ ? 1 : 0;
+            my $e1 = ($@ =~ /Eval-group not allowed at runtime/) ? 1 : 0;
             eval { my $r = qr/$p/; "x" =~ $r };
-            my $e2 = $@ ? 1 : 0;
+            my $e2 = ($@ =~ /Eval-group not allowed at runtime/) ? 1 : 0;
             eval { my $r = qr/(?{ $hit = 1 }) $p (?{ 1 })/ };
             my $e3 = $@ ? 1 : 0;
             eval { "ab" =~ /a(?{ hit_sidefx() })b/ };
@@ -189,6 +189,33 @@ fn dynamic_regex_cannot_execute_code_eval() {
     assert_eq!(
         run.stdout, "0:1:1:1:1:1:1:1:1\n",
         "dynamic/non-pure (?{{}}) must fail without executing and target side effects must run"
+    );
+
+    // Under -T, tainted dynamic /(?{...})/ MUST fail closed even WITH `use re 'eval'`.
+    let taint_args: Vec<String> = vec![
+        "-T",
+        "-e",
+        r#"
+            use re 'eval';
+            my $hit = 0;
+            my $tp = substr($ENV{PERLRS_TAINT_TEST} // '(?{ $hit = 1 })', 0);
+            my $raw = keys(%ENV) ? (values %ENV)[0] : '';
+            my $pat = '(?{ $hit = 1 })' . substr($raw, 0, 0);
+            eval { "x" =~ /$pat/ };
+            my $te1 = ($@ =~ /Eval-group in insecure regular expression/) ? 1 : 0;
+            eval { my $r = qr/$pat/ };
+            my $te2 = ($@ =~ /Eval-group in insecure regular expression/) ? 1 : 0;
+            print "$hit:$te1:$te2\n";
+        "#,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let trun = perlrs::execute_captured(&taint_args, b"", Some(4096));
+    assert_eq!(trun.exit_code, 0, "stderr={}", trun.stderr);
+    assert_eq!(
+        trun.stdout, "0:1:1\n",
+        "tainted dynamic (?{{}}) under -T must fail with Eval-group in insecure regular expression even with use re 'eval'"
     );
 }
 

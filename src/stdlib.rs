@@ -3307,6 +3307,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 other => other,
             };
             const CFG_KV: &str = "\
+afsroot=\n\
 osvers=20.0.0\n\
 path_sep=:\n\
 exe_ext=\n\

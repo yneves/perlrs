@@ -2417,6 +2417,13 @@ impl Vm {
             for p in &mut sub.sub_protos {
                 *p += offset;
             }
+            if let Some(ref mut rcs) = sub.re_code_subs {
+                for list in rcs.iter_mut() {
+                    for desc in list.iter_mut() {
+                        desc.func_id += offset;
+                    }
+                }
+            }
             sub.const_str_vals.reserve(sub.const_strs.len());
             for s in &sub.const_strs {
                 let v = if let Some(ss) = Value::from_small_str(s) {
@@ -6425,6 +6432,13 @@ impl Vm {
                 for mut sub in bc.subs {
                     sub.id += boff;
                     for p in &mut sub.sub_protos { *p += boff; }
+                    if let Some(ref mut rcs) = sub.re_code_subs {
+                        for list in rcs.iter_mut() {
+                            for desc in list.iter_mut() {
+                                desc.func_id += boff;
+                            }
+                        }
+                    }
                     sub.const_str_vals.reserve(sub.const_strs.len());
                     for s in &sub.const_strs {
                         let v = if let Some(ss) = Value::from_small_str(s) {
@@ -14704,6 +14718,9 @@ impl Vm {
                 let rx = self.get_or_compile_sub_regex(fid, rx_idx)?;
                 let pat_is_utf8 = rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4);
                 let id = self.heap.alloc(HeapObj::Regex(rx));
+                if self.subs[fid].re_code_subs.is_some() {
+                    self.attach_qr_code_closures(id, rx_idx as usize, fidx);
+                }
                 if pat_is_utf8 {
                     self.utf8_regex_ids.insert((id, self.heap.slot_gen(id)));
                 }
@@ -14723,6 +14740,10 @@ impl Vm {
                     .as_blessable_or_target(&self.heap)
                     .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
                 let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
+                let recode_rx_idx = self.subs[fid]
+                    .const_strs
+                    .get(flags_str as usize)
+                    .and_then(|s| split_recode_flags(s).0);
                 let rx = if rx_raw.pattern.is_empty() && !pv_is_regex {
                     self.resolve_empty_regex(rx_raw)
                 } else {
@@ -14731,6 +14752,11 @@ impl Vm {
                 let pat_is_utf8 = self.regex_pat_is_utf8(&rx, Some(pv));
                 let pv_tainted = self.taint_mode != 0 && self.is_value_tainted(pv);
                 let id = self.heap.alloc(HeapObj::Regex(rx));
+                if let Some(rx_idx) = recode_rx_idx {
+                    if self.subs[fid].re_code_subs.is_some() {
+                        self.attach_qr_code_closures(id, rx_idx, fidx);
+                    }
+                }
                 if pv_tainted {
                     self.heap.set_tainted(id, true);
                 }
@@ -18582,7 +18608,9 @@ impl Vm {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_dyn_regex(&mut self, fid: usize, ip: usize, base: usize, pat_reg: Reg, flags_str: u32) -> VmResult<Rc<CompiledRegex>> {
-        let fs = self.sub_at(fid).const_strs[flags_str as usize].clone();
+        let raw_fs = &self.sub_at(fid).const_strs[flags_str as usize];
+        let (_recode_rx_idx, real_fs) = split_recode_flags(raw_fs);
+        let fs = real_fs.to_owned();
         let is_once = fs.contains('o');
         if is_once {
             if let Some(cached) = self.once_regex_cache.get(&(fid, ip)) {
@@ -18666,6 +18694,11 @@ impl Vm {
             let mut fl = RegexFlags::from_str(&fs);
             if !self.hint_snapshots.is_empty() {
                 self.apply_frame_re_flags_hint(&mut fl);
+            }
+            let pat_tainted = self.taint_mode > 0 && self.is_value_tainted(pv);
+            let allow_re_eval = self.current_frame_re_eval_hint();
+            if let Err(msg) = self.check_dyn_re_eval_allowed_with_flags(&pat, fl, pat_tainted, allow_re_eval) {
+                return Err(self.err_at(&msg));
             }
             let compiling_pkg = self.subs[fid].package;
             let expanded_opt = if pat.contains("\\p{") || pat.contains("\\P{") {
@@ -34891,5 +34924,884 @@ fn unescape_tr_octal(s: &str) -> std::borrow::Cow<'_, str> {
         out.push(ch);
     }
     std::borrow::Cow::Owned(out)
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn split_recode_flags(raw: &str) -> (Option<usize>, &str) {
+    if let Some(rest) = raw.strip_prefix("\x01RECODE:") {
+        if let Some((idx_s, flags_s)) = rest.split_once(':') {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                return (Some(idx), flags_s);
+            }
+        }
+    }
+    (None, raw)
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn pattern_has_active_re_eval(pattern: &str, flags: RegexFlags) -> bool {
+    if !pattern.contains("(?{") && !pattern.contains("(??{") {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut in_quote = false;
+    let mut cur_x = flags.extended || flags.extended_xx;
+    let mut x_stack: Vec<bool> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\\' && bytes.get(i + 1) == Some(&b'E') {
+                in_quote = false;
+                i += 2;
+                continue;
+            }
+            i += pattern[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            continue;
+        }
+        if in_class {
+            if b == b'\\' && i + 1 < len {
+                let nx = bytes[i + 1];
+                if nx == b'Q' {
+                    in_quote = true;
+                    i += 2;
+                    class_first = false;
+                    continue;
+                }
+                if nx == b'c' && i + 2 < len {
+                    i = i + 2 + pattern[i + 2..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                } else {
+                    i = i + 1 + pattern[i + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                }
+                class_first = false;
+                continue;
+            }
+            if b == b'[' && bytes.get(i + 1) == Some(&b':') {
+                if let Some(rel) = pattern[i + 2..].find(":]") {
+                    i += 2 + rel + 2;
+                    class_first = false;
+                    continue;
+                }
+            }
+            if b == b']' && !class_first {
+                in_class = false;
+                i += 1;
+                continue;
+            }
+            if b == b'^' && class_first && i > 0 && bytes[i - 1] == b'[' {
+                i += 1;
+                continue;
+            }
+            class_first = false;
+            i += pattern[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            continue;
+        }
+        if cur_x && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 < len {
+                let nx = bytes[i + 1];
+                if nx == b'Q' {
+                    in_quote = true;
+                    i += 2;
+                    continue;
+                }
+                if nx == b'c' && i + 2 < len {
+                    i = i + 2 + pattern[i + 2..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                } else {
+                    i = i + 1 + pattern[i + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                }
+            } else {
+                i = len;
+            }
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            class_first = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if bytes.get(i + 1) == Some(&b'?') {
+                match bytes.get(i + 2) {
+                    Some(b'{') => return true,
+                    Some(b'?') if bytes.get(i + 3) == Some(&b'{') => return true,
+                    Some(b'#') => {
+                        let mut j = i + 3;
+                        while j < len {
+                            if bytes[j] == b'\\' && j + 1 < len {
+                                j = j + 1 + pattern[j + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                            } else if bytes[j] == b')' {
+                                j += 1;
+                                break;
+                            } else {
+                                j += pattern[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                            }
+                        }
+                        i = j;
+                        continue;
+                    }
+                    _ => {
+                        let mut j = i + 2;
+                        let mut new_x = cur_x;
+                        let mut in_off = false;
+                        if bytes.get(j) == Some(&b'^') {
+                            new_x = false;
+                            j += 1;
+                        }
+                        let mut ok_flags = false;
+                        while j < len {
+                            let c = bytes[j];
+                            if c == b'-' && !in_off {
+                                in_off = true;
+                                j += 1;
+                            } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'a' | b'd' | b'l' | b'u' | b'n' | b'p' | b'c' | b'g' | b'o') {
+                                if c == b'x' {
+                                    new_x = !in_off;
+                                }
+                                j += 1;
+                            } else if c == b':' || c == b')' {
+                                ok_flags = true;
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        if ok_flags {
+                            if bytes[j] == b':' {
+                                x_stack.push(cur_x);
+                                cur_x = new_x;
+                                i = j + 1;
+                                continue;
+                            }
+                            cur_x = new_x;
+                            i = j + 1;
+                            continue;
+                        }
+                        x_stack.push(cur_x);
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            x_stack.push(cur_x);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if let Some(prev_x) = x_stack.pop() {
+                cur_x = prev_x;
+            }
+            i += 1;
+            continue;
+        }
+        i += pattern[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
+}
+
+impl Vm {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
+    pub fn current_frame_re_eval_hint(&self) -> bool {
+        let Some(fidx) = self.frames.len().checked_sub(1) else {
+            return false;
+        };
+        let Some(slot) = self.frame_hint_slot(fidx) else {
+            return false;
+        };
+        self.hint_snapshots
+            .get(slot as usize)
+            .is_some_and(|(bits, _)| (*bits & 0x0020_0000) != 0)
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    pub fn check_dyn_re_eval_allowed(
+        &self,
+        pat: &str,
+        pat_tainted: bool,
+        allow_re_eval_hint: bool,
+    ) -> Result<bool, String> {
+        self.check_dyn_re_eval_allowed_with_flags(
+            pat,
+            RegexFlags::default(),
+            pat_tainted,
+            allow_re_eval_hint,
+        )
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    pub fn check_dyn_re_eval_allowed_with_flags(
+        &self,
+        pat: &str,
+        flags: RegexFlags,
+        pat_tainted: bool,
+        allow_re_eval_hint: bool,
+    ) -> Result<bool, String> {
+        if !pattern_has_active_re_eval(pat, flags) {
+            return Ok(false);
+        }
+        if self.taint_mode > 0 && pat_tainted {
+            return Err("Eval-group in insecure regular expression".to_owned());
+        }
+        if !allow_re_eval_hint {
+            return Err("Eval-group not allowed at runtime, use re 'eval'".to_owned());
+        }
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn attach_qr_code_closures(&mut self, re_id: GcId, rx_idx: usize, fidx: usize) {
+        let Some(frame) = self.frames.get(fidx) else {
+            return;
+        };
+        let fid = frame.func_id as usize;
+        let base = frame.base_reg;
+        let pkg = frame.package;
+        let Some(descs_list) = self
+            .subs
+            .get(fid)
+            .and_then(|s| s.re_code_subs.as_ref())
+            .and_then(|rcs| rcs.get(rx_idx))
+            .filter(|list| !list.is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        let mut closures: Vec<(GcId, bool, bool)> = Vec::with_capacity(descs_list.len());
+        for desc in descs_list {
+            let upval_descs = self
+                .subs
+                .get(desc.func_id as usize)
+                .map(|s| s.upvalues.clone())
+                .unwrap_or_default();
+            let mut upvals = Vec::with_capacity(upval_descs.len());
+            for d in upval_descs {
+                let uid = if d.is_local {
+                    let v = self.reg_at(base + d.index as usize);
+                    if d.is_cell {
+                        if let Some(id) = v.as_heap() {
+                            self.heap.retain_id(id);
+                            id
+                        } else {
+                            self.heap.alloc_cell(v)
+                        }
+                    } else {
+                        self.heap.alloc_cell(v)
+                    }
+                } else if let Some(&id) = self.frames[fidx].upvalues.get(d.index as usize) {
+                    self.heap.retain_id(id);
+                    id
+                } else {
+                    self.heap.alloc_cell(Value::UNDEF)
+                };
+                upvals.push(uid);
+            }
+            // Owned directly by `heap.qr_code_closures`, released when `HeapObj::Regex` drops.
+            let cid = self.heap.alloc(HeapObj::Closure {
+                func_id: desc.func_id,
+                upvalues: upvals,
+                package: pkg,
+            });
+            closures.push((cid, desc.is_postponed, desc.is_cond));
+        }
+        self.heap.qr_code_closures.insert(re_id, closures);
+    }
+}
+
+#[allow(dead_code)]
+struct ReEvalUndoEntry {
+    local_undo_mark: usize,
+    prev_reg_r: Value,
+    prev_reg_r_stack_len: usize,
+}
+
+/// Mirror of `perlrs_regex_vm::regex_vm::ReEvalStep` until `crates/perlrs-core`
+/// re-exports `regex_vm` during Lane 3+4 integration on `main`.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct VmReEvalStep {
+    truthy: bool,
+    undo_mark: usize,
+    postponed_token: Option<u64>,
+    new_reg_val_id: Option<usize>,
+}
+
+/// Host-VM callback adapter matching `perlrs_regex_vm::regex_vm::ReEvalHook` for
+/// `(?{...})`, `(??{...})`, and `(?(?{...})yes|no)` blocks.
+///
+/// NOTE: On `dfe65d4`, `crates/perlrs-core` does not yet re-export `perlrs_regex_vm::regex_vm`.
+/// When Lane 3+4 land on `main`, re-export `regex_vm` from `perlrs-core` and change this
+/// `impl VmReEvalHook<'_>` to `impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_>`.
+#[allow(dead_code)]
+struct VmReEvalHook<'a> {
+    vm: &'a mut Vm,
+    closures: Vec<(GcId, bool, bool)>,
+    owned_closures: Vec<GcId>,
+    raw_codes: Vec<String>,
+    raw_pkg: SymId,
+    allow_re_eval: bool,
+    flags: RegexFlags,
+    saved_captures: CaptureBuf,
+    saved_match_pos: usize,
+    saved_match: String,
+    saved_prematch: String,
+    saved_postmatch: String,
+    saved_reg_r: Value,
+    reg_r_stack: Vec<Value>,
+    undo_entries: Vec<ReEvalUndoEntry>,
+    postponed_rxs: Vec<Rc<CompiledRegex>>,
+    postponed_tokens: u64,
+    recursion_depth: u32,
+    finished: bool,
+}
+
+#[allow(dead_code)]
+impl<'a> VmReEvalHook<'a> {
+    const MAX_POSTPONED_DEPTH: u32 = 64;
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn new(
+        vm: &'a mut Vm,
+        closures: Vec<(GcId, bool, bool)>,
+        raw_codes: Vec<String>,
+        raw_pkg: SymId,
+        allow_re_eval: bool,
+        flags: RegexFlags,
+    ) -> Self {
+        let saved_captures = vm.last_captures.clone();
+        let saved_match_pos = vm.last_match_pos;
+        let saved_match = vm.last_match.clone();
+        let saved_prematch = vm.last_prematch.clone();
+        let saved_postmatch = vm.last_postmatch.clone();
+        let caret_r_sym = vm.interner.intern("^R");
+        let saved_reg_r = vm.get_global_scalar(SymId::MAIN, caret_r_sym);
+        vm.heap.retain(saved_reg_r);
+        Self {
+            vm,
+            closures,
+            owned_closures: Vec::new(),
+            raw_codes,
+            raw_pkg,
+            allow_re_eval,
+            flags,
+            saved_captures,
+            saved_match_pos,
+            saved_match,
+            saved_prematch,
+            saved_postmatch,
+            saved_reg_r,
+            reg_r_stack: Vec::new(),
+            undo_entries: Vec::new(),
+            postponed_rxs: Vec::new(),
+            postponed_tokens: 0,
+            recursion_depth: 0,
+            finished: false,
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn finish(mut self, matched: bool, final_reg_val_id: Option<usize>) {
+        self.finished = true;
+        let caret_r_sym = self.vm.interner.intern("^R");
+        if matched {
+            if let Some(id) = final_reg_val_id {
+                if let Some(&v) = self.reg_r_stack.get(id) {
+                    self.vm.set_global_scalar(SymId::MAIN, caret_r_sym, v);
+                }
+            }
+        } else {
+            self.vm.last_captures = std::mem::take(&mut self.saved_captures);
+            self.vm.last_match_pos = self.saved_match_pos;
+            self.vm.last_match = std::mem::take(&mut self.saved_match);
+            self.vm.last_prematch = std::mem::take(&mut self.saved_prematch);
+            self.vm.last_postmatch = std::mem::take(&mut self.saved_postmatch);
+            self.vm.set_global_scalar(SymId::MAIN, caret_r_sym, self.saved_reg_r);
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    fn get_or_compile_closure(&mut self, idx: usize, is_postponed: bool, is_cond: bool) -> Result<GcId, String> {
+        if let Some(&(cid, _, _)) = self.closures.get(idx) {
+            return Ok(cid);
+        }
+        if !self.allow_re_eval {
+            return Err("Eval-group not allowed at runtime, use re 'eval'".to_owned());
+        }
+        let Some(code) = self.raw_codes.get(idx).cloned() else {
+            return Err("Missing code block for regex eval-group".to_owned());
+        };
+        let fid = self.vm.compile_eval_str(&code, self.raw_pkg)?;
+        let cid = self.vm.heap.alloc(HeapObj::Closure {
+            func_id: fid,
+            upvalues: Vec::new(),
+            package: self.raw_pkg,
+        });
+        self.owned_closures.push(cid);
+        if self.closures.len() <= idx {
+            self.closures.resize(idx + 1, (cid, is_postponed, is_cond));
+        } else {
+            self.closures[idx] = (cid, is_postponed, is_cond);
+        }
+        Ok(cid)
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn set_temp_match_vars(
+        &mut self,
+        text: &str,
+        cur_pos: usize,
+        match_start: usize,
+        captures: &[Option<(usize, usize)>],
+        regmark: Option<&str>,
+    ) {
+        self.vm.last_captures.set_len(captures.len());
+        let mut last_valid: Option<&str> = None;
+        for (i, span) in captures.iter().enumerate() {
+            let slice = span.and_then(|(s, e)| text.get(s..e));
+            if slice.is_some() {
+                last_valid = slice;
+            }
+            self.vm.last_captures.set(i, slice);
+        }
+        self.vm.last_match_pos = cur_pos;
+        let lo = match_start.min(cur_pos).min(text.len());
+        let hi = cur_pos.min(text.len());
+        if let Some(m) = text.get(lo..hi) {
+            self.vm.last_match.clear();
+            self.vm.last_match.push_str(m);
+            let mv = self.vm.heap.alloc_str_val(m);
+            self.vm.set_global_scalar(SymId::MAIN, SymId::AMP, mv);
+            if mv.is_heap() {
+                self.vm.heap.release(mv);
+            }
+        }
+        if let Some(lp) = last_valid {
+            let lv = self.vm.heap.alloc_str_val(lp);
+            self.vm.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lv);
+            if lv.is_heap() {
+                self.vm.heap.release(lv);
+            }
+        } else {
+            self.vm.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, Value::UNDEF);
+        }
+        if let Some(mk) = regmark {
+            let rm_sym = self.vm.interner.intern("REGMARK");
+            let mv = if mk.is_empty() {
+                Value::ONE
+            } else {
+                self.vm.heap.alloc_str_val(mk)
+            };
+            self.vm.set_global_scalar(SymId::MAIN, rm_sym, mv);
+            if mv.is_heap() {
+                self.vm.heap.release(mv);
+            }
+        }
+    }
+}
+
+impl Drop for VmReEvalHook<'_> {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn drop(&mut self) {
+        if !self.finished {
+            let caret_r_sym = self.vm.interner.intern("^R");
+            self.vm.last_captures = std::mem::take(&mut self.saved_captures);
+            self.vm.last_match_pos = self.saved_match_pos;
+            self.vm.last_match = std::mem::take(&mut self.saved_match);
+            self.vm.last_prematch = std::mem::take(&mut self.saved_prematch);
+            self.vm.last_postmatch = std::mem::take(&mut self.saved_postmatch);
+            self.vm.set_global_scalar(SymId::MAIN, caret_r_sym, self.saved_reg_r);
+        }
+        for v in self.reg_r_stack.drain(..) {
+            if v.is_heap() {
+                self.vm.heap.release(v);
+            }
+        }
+        if self.saved_reg_r.is_heap() {
+            self.vm.heap.release(self.saved_reg_r);
+        }
+        for cid in self.owned_closures.drain(..) {
+            self.vm.heap.release_id(cid);
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl VmReEvalHook<'_> {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn eval_block(
+        &mut self,
+        idx: u32,
+        is_postponed: bool,
+        is_cond: bool,
+        text: &str,
+        cur_pos: usize,
+        match_start: usize,
+        captures: &[Option<(usize, usize)>],
+        regmark: Option<&str>,
+    ) -> Result<VmReEvalStep, String> {
+        let local_undo_mark = self.vm.local_undo.len();
+        let caret_r_sym = self.vm.interner.intern("^R");
+        let prev_reg_r = self.vm.get_global_scalar(SymId::MAIN, caret_r_sym);
+        self.vm.heap.retain(prev_reg_r);
+        let undo_mark = self.undo_entries.len();
+        self.undo_entries.push(ReEvalUndoEntry {
+            local_undo_mark,
+            prev_reg_r,
+            prev_reg_r_stack_len: self.reg_r_stack.len(),
+        });
+        self.set_temp_match_vars(text, cur_pos, match_start, captures, regmark);
+        let cid = match self.get_or_compile_closure(idx as usize, is_postponed, is_cond) {
+            Ok(c) => c,
+            Err(e) => {
+                self.unwind_to(undo_mark);
+                return Err(e);
+            }
+        };
+        self.vm.heap.retain_id(cid);
+        let ret = self.vm.call_value(Value::from_heap(cid), Vec::new(), Context::Scalar);
+        self.vm.heap.release_id(cid);
+        let val = match ret {
+            Ok(v) => v,
+            Err(e) => {
+                self.unwind_to(undo_mark);
+                return Err(e);
+            }
+        };
+        let truthy = val.is_truthy(&self.vm.heap);
+        let mut postponed_token = None;
+        if is_postponed {
+            let val_tainted = self.vm.taint_mode > 0 && self.vm.is_value_tainted(val);
+            if val_tainted {
+                if val.is_heap() {
+                    self.vm.heap.release(val);
+                }
+                self.unwind_to(undo_mark);
+                return Err("Eval-group in insecure regular expression".to_owned());
+            }
+            let rx_rc = if let Some(rx_id) = val
+                .as_blessable_or_target(&self.vm.heap)
+                .filter(|id| matches!(self.vm.heap.get(*id), Some(HeapObj::Regex(_))))
+            {
+                match self.vm.heap.get(rx_id) {
+                    Some(HeapObj::Regex(r)) => Rc::clone(r),
+                    _ => unreachable!(),
+                }
+            } else {
+                let pat = val.to_perl_string(&self.vm.heap, &self.vm.interner).into_owned();
+                if let Err(msg) = self.vm.check_dyn_re_eval_allowed_with_flags(
+                    &pat,
+                    self.flags,
+                    val_tainted,
+                    self.allow_re_eval,
+                ) {
+                    if val.is_heap() {
+                        self.vm.heap.release(val);
+                    }
+                    self.unwind_to(undo_mark);
+                    return Err(msg);
+                }
+                match CompiledRegex::compile(&pat, self.flags) {
+                    Ok(rx) => Rc::new(rx),
+                    Err(e) => {
+                        if val.is_heap() {
+                            self.vm.heap.release(val);
+                        }
+                        self.unwind_to(undo_mark);
+                        return Err(e);
+                    }
+                }
+            };
+            let token = self.postponed_tokens;
+            self.postponed_tokens += 1;
+            self.postponed_rxs.push(rx_rc);
+            postponed_token = Some(token);
+        }
+        let new_reg_val_id = if !is_postponed && !is_cond {
+            let id = self.reg_r_stack.len();
+            self.vm.heap.retain(val);
+            self.reg_r_stack.push(val);
+            self.vm.set_global_scalar(SymId::MAIN, caret_r_sym, val);
+            Some(id)
+        } else {
+            None
+        };
+        if val.is_heap() {
+            self.vm.heap.release(val);
+        }
+        Ok(VmReEvalStep {
+            truthy,
+            undo_mark,
+            postponed_token,
+            new_reg_val_id,
+        })
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn match_postponed(
+        &mut self,
+        token: u64,
+        text: &str,
+        cur_pos: usize,
+        _start_byte: usize,
+    ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
+        if self.recursion_depth >= Self::MAX_POSTPONED_DEPTH {
+            return Err("Complex regular subexpression recursion limit exceeded".to_owned());
+        }
+        let Some(rx) = self.postponed_rxs.get(token as usize).cloned() else {
+            return Ok(None);
+        };
+        self.recursion_depth += 1;
+        let found = rx.find_from(text, cur_pos);
+        self.recursion_depth -= 1;
+        match found {
+            Some(m) if m.full_span.0 == cur_pos => Ok(Some((m.full_span.1, m.captures))),
+            _ => Ok(None),
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn unwind_to(&mut self, undo_mark: usize) {
+        let caret_r_sym = self.vm.interner.intern("^R");
+        while self.undo_entries.len() > undo_mark {
+            let entry = self.undo_entries.pop().unwrap();
+            if self.vm.local_undo.len() > entry.local_undo_mark {
+                self.vm.restore_locals_to(entry.local_undo_mark);
+            }
+            while self.reg_r_stack.len() > entry.prev_reg_r_stack_len {
+                if let Some(v) = self.reg_r_stack.pop() {
+                    if v.is_heap() {
+                        self.vm.heap.release(v);
+                    }
+                }
+            }
+            self.vm.set_global_scalar(SymId::MAIN, caret_r_sym, entry.prev_reg_r);
+            if entry.prev_reg_r.is_heap() {
+                self.vm.heap.release(entry.prev_reg_r);
+            }
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn commit_mark(&mut self, undo_mark: usize) {
+        while self.undo_entries.len() > undo_mark {
+            let entry = self.undo_entries.pop().unwrap();
+            if entry.prev_reg_r.is_heap() {
+                self.vm.heap.release(entry.prev_reg_r);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod re_eval_lane4_tests {
+    use super::*;
+
+    #[test]
+    fn re_eval_policy_and_active_scanner() {
+        assert_eq!(split_recode_flags("imsx"), (None, "imsx"));
+        assert_eq!(split_recode_flags("\x01RECODE:7:im"), (Some(7), "im"));
+        assert_eq!(split_recode_flags("\x01RECODE:0:"), (Some(0), ""));
+        let mut vm = Vm::new();
+        assert_eq!(vm.check_dyn_re_eval_allowed("abc", false, false), Ok(false));
+        assert_eq!(vm.check_dyn_re_eval_allowed(r"\(?{ 1 }", false, false), Ok(false));
+        assert_eq!(vm.check_dyn_re_eval_allowed(r"\Q(?{ 1 })\E", false, false), Ok(false));
+        assert_eq!(vm.check_dyn_re_eval_allowed(r"[(?{ 1 }]", false, false), Ok(false));
+        assert_eq!(vm.check_dyn_re_eval_allowed(r"(?# (?{ 1 }) )", false, false), Ok(false));
+        assert_eq!(
+            vm.check_dyn_re_eval_allowed("(?{ 1 })", false, false),
+            Err("Eval-group not allowed at runtime, use re 'eval'".to_owned())
+        );
+        assert_eq!(vm.check_dyn_re_eval_allowed("(?{ 1 })", false, true), Ok(true));
+        vm.taint_mode = 1;
+        assert_eq!(
+            vm.check_dyn_re_eval_allowed("(?{ 1 })", true, true),
+            Err("Eval-group in insecure regular expression".to_owned())
+        );
+        assert_eq!(
+            vm.check_dyn_re_eval_allowed("(??{ 1 })", true, false),
+            Err("Eval-group in insecure regular expression".to_owned())
+        );
+        let mut xflags = RegexFlags::default();
+        xflags.extended = true;
+        assert_eq!(
+            vm.check_dyn_re_eval_allowed_with_flags("# (?{ 1 })\nabc", xflags, false, false),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn re_code_subs_shifted_on_install() {
+        let mut vm = Vm::new();
+        let initial_len = vm.subs.len() as u32;
+        let mut sub = crate::bytecode::CompiledSub::new(0, SymId::MAIN, SymId::MAIN, SymId::EMPTY);
+        sub.re_code_subs = Some(Box::new(vec![vec![crate::bytecode::ReCodeSubDesc {
+            func_id: 2,
+            is_postponed: true,
+            is_cond: false,
+        }]]));
+        let prog = crate::compiler::CompiledProgram {
+            main_id: 0,
+            subs: vec![sub],
+            named_subs: Vec::new(),
+            begin_ids: Vec::new(),
+            begin_pcs: Vec::new(),
+            check_ids: Vec::new(),
+            init_ids: Vec::new(),
+            end_ids: Vec::new(),
+            data_section: None,
+            data_pkg: SymId::MAIN,
+            compile_warnings: Vec::new(),
+            utf8_const_strs: Vec::new(),
+            mentioned_globals: Vec::new(),
+            typed_my_classes: Vec::new(),
+            typed_field_checks: Vec::new(),
+            hint_events: Vec::new(),
+            num_hint_slots: 0,
+        };
+        let (off, _) = vm
+            .install_compiled_program(prog, SymId::MAIN, "-e", None, false, false)
+            .expect("install failed");
+        assert_eq!(off, initial_len);
+        let shifted = vm.subs[off as usize]
+            .re_code_subs
+            .as_ref()
+            .unwrap()[0][0]
+            .func_id;
+        assert_eq!(shifted, 2 + initial_len);
+    }
+
+    #[test]
+    fn vm_re_eval_hook_postponed_unwind_and_qr_attach() {
+        let mut vm = Vm::new();
+        let rx = Rc::new(CompiledRegex::compile("bc", RegexFlags::default()).unwrap());
+        let caret_r = vm.interner.intern("^R");
+        let init_r = vm.heap.alloc_str("init".to_owned());
+        vm.set_global_scalar(SymId::MAIN, caret_r, init_r);
+        vm.heap.release(init_r);
+
+        // Verify attach_qr_code_closures populates and Heap drop clears qr_code_closures.
+        let mut host_sub = crate::bytecode::CompiledSub::new(0, SymId::MAIN, SymId::MAIN, SymId::EMPTY);
+        let code_sub = crate::bytecode::CompiledSub::new(1, SymId::EMPTY, SymId::MAIN, SymId::EMPTY);
+        host_sub.re_code_subs = Some(Box::new(vec![vec![crate::bytecode::ReCodeSubDesc {
+            func_id: 1,
+            is_postponed: false,
+            is_cond: false,
+        }]]));
+        let base_fid = vm.subs.len() as u32;
+        host_sub.id = base_fid;
+        host_sub.re_code_subs.as_mut().unwrap()[0][0].func_id = base_fid + 1;
+        let mut code_sub = code_sub;
+        code_sub.id = base_fid + 1;
+        vm.subs.push(host_sub);
+        vm.subs.push(code_sub);
+        vm.frames.push(CallFrame {
+            func_id: base_fid,
+            ip: 0,
+            base_reg: 0,
+            dst_reg: None,
+            call_ctx: Context::Void,
+            arg_base: 0,
+            arg_orig_base: 0,
+            arg_len: 0,
+            args_id: None,
+            upvalues: Vec::new(),
+            local_undo_mark: 0,
+            local_marks_len: 0,
+            package: SymId::MAIN,
+            warnings_mask: 0,
+            return_to_host: true,
+            eval_text: None,
+            method_ctx: None,
+            callee_id: None,
+            prev_list_written: false,
+            expect_lvalue: false,
+        });
+        let re_id = vm.heap.alloc(HeapObj::Regex(Rc::clone(&rx)));
+        vm.attach_qr_code_closures(re_id, 0, vm.frames.len() - 1);
+        assert_eq!(vm.heap.qr_code_closures.get(&re_id).map(|v| v.len()), Some(1));
+        vm.heap.release_id(re_id);
+        assert!(!vm.heap.qr_code_closures.contains_key(&re_id));
+        vm.frames.pop();
+
+        // Verify VmReEvalHook match_postponed, temp vars, unwind_to, and commit_mark.
+        let mut hook = VmReEvalHook::new(
+            &mut vm,
+            Vec::new(),
+            Vec::new(),
+            SymId::MAIN,
+            false,
+            RegexFlags::default(),
+        );
+        hook.postponed_rxs.push(rx);
+        hook.postponed_tokens = 1;
+        assert_eq!(hook.match_postponed(0, "abcd", 1, 0), Ok(Some((3, vec![]))));
+        assert_eq!(hook.match_postponed(0, "abcd", 0, 0), Ok(None));
+
+        let next_r = hook.vm.heap.alloc_str("step1".to_owned());
+        hook.undo_entries.push(ReEvalUndoEntry {
+            local_undo_mark: hook.vm.local_undo.len(),
+            prev_reg_r: {
+                let cur = hook.vm.get_global_scalar(SymId::MAIN, caret_r);
+                hook.vm.heap.retain(cur);
+                cur
+            },
+            prev_reg_r_stack_len: 0,
+        });
+        hook.reg_r_stack.push(next_r);
+        hook.vm.set_global_scalar(SymId::MAIN, caret_r, next_r);
+        hook.unwind_to(0);
+        assert_eq!(
+            hook.vm
+                .get_global_scalar(SymId::MAIN, caret_r)
+                .to_perl_string(&hook.vm.heap, &hook.vm.interner),
+            "init"
+        );
+        assert!(hook.reg_r_stack.is_empty());
+
+        let kept_r = hook.vm.heap.alloc_str("kept".to_owned());
+        hook.undo_entries.push(ReEvalUndoEntry {
+            local_undo_mark: hook.vm.local_undo.len(),
+            prev_reg_r: {
+                let cur = hook.vm.get_global_scalar(SymId::MAIN, caret_r);
+                hook.vm.heap.retain(cur);
+                cur
+            },
+            prev_reg_r_stack_len: 0,
+        });
+        hook.reg_r_stack.push(kept_r);
+        hook.vm.set_global_scalar(SymId::MAIN, caret_r, kept_r);
+        hook.commit_mark(0);
+        assert_eq!(
+            hook.vm
+                .get_global_scalar(SymId::MAIN, caret_r)
+                .to_perl_string(&hook.vm.heap, &hook.vm.interner),
+            "kept"
+        );
+        hook.finish(true, Some(0));
+    }
 }
 
