@@ -18,6 +18,10 @@ pub struct StdlibHooks {
     pub titlecase_char_string: fn(char) -> String,
     pub universal_version: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
     pub expand_user_props: fn(&mut Vm, &str, bool, SymId) -> VmResult<Option<String>>,
+    pub filter_util_push_stream: fn(&mut Vm, String),
+    pub filter_util_pop_stream: fn(&mut Vm),
+    pub filter_util_has_active_filters: fn(&Vm) -> bool,
+    pub filter_util_drain_filtered: fn(&mut Vm) -> VmResult<String>,
 }
 
 static HOOKS: OnceLock<StdlibHooks> = OnceLock::new();
@@ -116,5 +120,43 @@ pub fn expand_user_props(
     match HOOKS.get() {
         Some(h) => (h.expand_user_props)(vm, pat, folded, compiling_pkg),
         None => Ok(None),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
+    if let Some(h) = HOOKS.get() {
+        (h.filter_util_push_stream)(vm, remaining_source);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_pop_stream(vm: &mut Vm) {
+    if let Some(h) = HOOKS.get() {
+        (h.filter_util_pop_stream)(vm);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_has_active_filters(vm: &Vm) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.filter_util_has_active_filters)(vm),
+        None => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_drain_filtered(vm: &mut Vm) -> VmResult<String> {
+    match HOOKS.get() {
+        Some(h) => (h.filter_util_drain_filtered)(vm),
+        None => Ok(String::new()),
     }
 }

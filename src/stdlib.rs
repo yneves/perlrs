@@ -59,6 +59,10 @@ pub fn ensure_hooks() {
         titlecase_char_string,
         universal_version,
         expand_user_props,
+        filter_util_push_stream,
+        filter_util_pop_stream,
+        filter_util_has_active_filters,
+        filter_util_drain_filtered,
     });
 }
 
