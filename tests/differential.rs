@@ -3885,3 +3885,71 @@ fn wave2_round7_gap18_19_20_and_10lane_parity() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round8_r9_parity_and_regressions() {
+    assert_matches_perl(
+        "wave2_round8_r9_parity_and_regressions",
+        r#"
+            use strict;
+            use warnings;
+
+            # 1. R8/R9 Lane 1: op/do.t ternary/if list return + op/pack.t static $^R + op/stat.t bare -t
+            my @do_list = do { 1 ? (10, 20) : (30, 40) };
+            my @do_if = do { if (1) { ("x", "y") } else { ("z") } };
+            my $re_r = ("ab" =~ /a(?{ 11 })|b(?{ 22 })/) ? $^R : "NONE";
+            my $t_bare = defined(-t) ? ((-t) ? 1 : 0) : "U";
+
+            # 2. R9 Lane 2: op/cproto.t CORE croak, op/sselect.t empty ro-cow, op/pack.t edge cases, io/defout.t $%
+            eval { my $p = prototype("CORE::CORE") };
+            my $cproto_err = ($@ =~ /Can't find an opnumber for "CORE"/) ? 1 : 0;
+            my $empty_ro = "";
+            eval { select($empty_ro, undef, undef, 0) };
+            my $sselect_ok = ($@ eq "") ? 1 : 0;
+            my $p_chk = unpack("%32u*", "");
+            my $p_w = unpack("W", pack("W", 0x10ffff));
+            $_ = "ABCD";
+            my $u1 = unpack("A2");
+            my $pct_init = $%;
+
+            # 3. R9 Lane 8: comp/proto.t sub prototype \[$*&], op/sub.t bad use File::{Spec}, uni/variables.t braced slice
+            sub r9_proto_star (\[$*&]) { ref($_[0]) }
+            my $s_val = 42;
+            my $proto_ok = r9_proto_star($s_val);
+            my %br_h = (a => 99);
+            sub br_h { \%br_h }
+            my @br_slice = @{ br_h { "a" } };
+            eval 'use File::{Spec}';
+            my $bad_use = ($@ ne "") ? 1 : 0;
+
+            # 4. vm_hot.rs LvalueElem alias read via $_[$i] (re/reg_mesg.t #1816-1829)
+            sub read_alias_idx {
+                my $out = "";
+                for (my $i = 0; $i < @_; $i++) { $out .= $_[$i]; }
+                return $out;
+            }
+            my @al_arr = ("foo", "bar", "baz");
+            my $al_res = read_alias_idx($al_arr[0], $al_arr[2]);
+
+            # 5. io/utf8.t UTF-8 roundtrip via :utf8 layer and sprintf %vd
+            my $tf = "/tmp/perlrs_r9_utf8_$$.bin";
+            open my $wfh, ">:utf8", $tf or die $!;
+            print $wfh "\x{0100}\x{2603}\x{1F600}\n";
+            close $wfh;
+            open my $mfh, "<:utf8", $tf or die $!;
+            my $line = <$mfh>;
+            close $mfh;
+            unlink $tf;
+            chomp $line;
+            my $vd = sprintf("%vd", $line);
+
+            print join(" || ",
+                "DO=" . join(",", @do_list) . ":" . join(",", @do_if) . ":$re_r:$t_bare",
+                "BI=$cproto_err:$sselect_ok:$p_chk:$p_w:$u1:$pct_init",
+                "FE=$proto_ok:" . join(",", @br_slice) . ":$bad_use",
+                "AL=$al_res",
+                "VD=$vd",
+            ), "\n";
+        "#,
+    );
+}
