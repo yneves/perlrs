@@ -3536,3 +3536,53 @@ fn wave2_round4_svreadonly_threads_and_lvalue_chains() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round5_unicode_props_signatures_and_utf8_warnings() {
+    assert_matches_perl(
+        "wave2_round5_unicode_props_signatures_and_utf8_warnings",
+        r#"
+            use strict;
+            use warnings;
+            use feature 'signatures';
+            no warnings 'experimental::signatures';
+
+            # GAP-12: full Unicode General_Category, Script, and Binary properties
+            my @props = (
+                ("-"        =~ /\p{Pd}/     ? 1 : 0),
+                ("\x{05D0}" =~ /\p{Hebrew}/ ? 1 : 0),
+                ("+"        =~ /\p{Math}/   ? 1 : 0),
+                ("\x{03B1}" =~ /\p{XIDS}/   ? 1 : 0),
+                ("A"        =~ /\p{Pd}/     ? 1 : 0),
+                ("A"        =~ /\p{Hebrew}/ ? 1 : 0),
+            );
+
+            # GAP-13: anonymous optional signature parameters ($ = ...)
+            sub anon_opt ($ = undef) { return 42 }
+            sub anon_opt2 ($, $ = 333) { return 99 }
+            my $s1 = anon_opt();
+            my $s2 = anon_opt(7);
+            my $s3 = anon_opt2(1);
+            my $s4 = anon_opt2(1, 2);
+
+            # GAP-14: lexical `no warnings 'utf8'` suppresses Wide character in print,
+            # and `use open qw(:utf8 :std)` applies :utf8 to STDOUT/STDERR regardless of arg order.
+            my $buf = "";
+            open my $fh, ">", \$buf or die $!;
+            {
+                no warnings 'utf8';
+                print $fh "\x{30cd}\n";
+            }
+            close $fh;
+            eval q{ use open qw(:utf8 :std); print "\x{30cd}"; };
+            my $open_err = $@ ? 1 : 0;
+
+            print join("|",
+                "PROPS=" . join(",", @props),
+                "SIG=$s1:$s2:$s3:$s4",
+                "LEN=" . length($buf),
+                "OPEN=$open_err",
+            ), "\n";
+        "#,
+    );
+}
