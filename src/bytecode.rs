@@ -948,6 +948,17 @@ pub struct ReCodeSubDesc {
     pub is_cond: bool,
 }
 
+/// Sentinel `CompiledSub::name` for inline `/(?{...})/` / `s/(?{...})//` code blocks.
+/// Stored in `CompiledSub::name` (rather than adding a struct field) to preserve the
+/// `CompiledSub` / `CompiledSubSnapshot` / `SnapCompiledSub` layout without breaking
+/// literal constructors in `src/stdlib.rs`.
+pub const RE_CODE_SUB_NAME: &str = "__re_code__";
+
+/// Sentinel `CompiledSub::name` for `qr/(?{...})/` code blocks.
+/// Unlike `RE_CODE_SUB_NAME`, `caller()` reports these as `pkg::__ANON__` while
+/// `CORE::__SUB__` skips both.
+pub const RE_CODE_QR_SUB_NAME: &str = "__re_code_qr__";
+
 #[derive(Clone)]
 pub struct CompiledSubSnapshot {
     pub id: u32,
@@ -981,6 +992,29 @@ pub struct CompiledSubSnapshot {
     pub uses_bytes: bool,
     pub default_package: SymId,
     pub local_var_names: Option<Box<Vec<(Reg, String)>>>,
+}
+
+impl CompiledSubSnapshot {
+    /// True if this sub snapshot represents an inline `/(?{...})/` / `s/(?{...})//` code block.
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    pub fn is_re_code_inline(&self, interner: &Interner) -> bool {
+        interner.resolve(self.name) == RE_CODE_SUB_NAME
+    }
+
+    /// True if this sub snapshot represents a `qr/(?{...})/` code block.
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    pub fn is_re_code_qr(&self, interner: &Interner) -> bool {
+        interner.resolve(self.name) == RE_CODE_QR_SUB_NAME
+    }
+
+    /// True if this sub snapshot represents any regex code block closure.
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    pub fn is_re_code(&self, interner: &Interner) -> bool {
+        matches!(interner.resolve(self.name), RE_CODE_SUB_NAME | RE_CODE_QR_SUB_NAME)
+    }
 }
 
 #[derive(Clone)]
@@ -1058,6 +1092,27 @@ impl CompiledSub {
             default_package: package,
             local_var_names: None,
         }
+    }
+
+    /// True if this compiled sub represents an inline `/(?{...})/` / `s/(?{...})//` code block.
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    pub fn is_re_code_inline(&self, interner: &Interner) -> bool {
+        interner.resolve(self.name) == RE_CODE_SUB_NAME
+    }
+
+    /// True if this compiled sub represents a `qr/(?{...})/` code block.
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    pub fn is_re_code_qr(&self, interner: &Interner) -> bool {
+        interner.resolve(self.name) == RE_CODE_QR_SUB_NAME
+    }
+
+    /// True if this compiled sub represents any regex code block closure.
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    pub fn is_re_code(&self, interner: &Interner) -> bool {
+        matches!(interner.resolve(self.name), RE_CODE_SUB_NAME | RE_CODE_QR_SUB_NAME)
     }
 
     /// Capture a `Send` snapshot of this compiled sub for spawning an isolated
@@ -2645,6 +2700,35 @@ mod tests {
             "Op bloated to {} bytes",
             std::mem::size_of::<Op>()
         );
+    }
+
+    #[test]
+    fn re_code_name_helpers_and_snapshot_roundtrip() {
+        let mut interner = Interner::new();
+        let plain = CompiledSub::new(0, SymId::EMPTY, SymId::MAIN, SymId::EMPTY);
+        assert!(!plain.is_re_code(&interner));
+        assert!(!plain.is_re_code_inline(&interner));
+        assert!(!plain.is_re_code_qr(&interner));
+
+        let inline_sym = interner.intern(RE_CODE_SUB_NAME);
+        let inline_sub = CompiledSub::new(1, inline_sym, SymId::MAIN, SymId::EMPTY);
+        let inline_snap = inline_sub.snapshot_cold();
+        assert!(inline_snap.is_re_code(&interner));
+        assert!(inline_snap.is_re_code_inline(&interner));
+        assert!(!inline_snap.is_re_code_qr(&interner));
+        let inline_restored = CompiledSub::from_snapshot_cold(inline_snap);
+        assert!(inline_restored.is_re_code(&interner));
+        assert!(inline_restored.is_re_code_inline(&interner));
+
+        let qr_sym = interner.intern(RE_CODE_QR_SUB_NAME);
+        let qr_sub = CompiledSub::new(2, qr_sym, SymId::MAIN, SymId::EMPTY);
+        let qr_snap = qr_sub.snapshot_cold();
+        assert!(qr_snap.is_re_code(&interner));
+        assert!(!qr_snap.is_re_code_inline(&interner));
+        assert!(qr_snap.is_re_code_qr(&interner));
+        let qr_restored = CompiledSub::from_snapshot_cold(qr_snap);
+        assert!(qr_restored.is_re_code(&interner));
+        assert!(qr_restored.is_re_code_qr(&interner));
     }
 
     #[test]

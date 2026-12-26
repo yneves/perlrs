@@ -3005,7 +3005,11 @@ impl<'a> Compiler<'a> {
         let is_state_lexsub = name.starts_with("__perlrs_lexsub_s");
         let cur_sub_name = self.cur().sub.name;
         let enclosing_is_anon = self.stack.len() >= 2
-            && (cur_sub_name == SymId::EMPTY || self.interner.resolve(cur_sub_name) == "__anon__");
+            && (cur_sub_name == SymId::EMPTY
+                || matches!(
+                    self.interner.resolve(cur_sub_name),
+                    "__anon__" | crate::bytecode::RE_CODE_QR_SUB_NAME
+                ));
         if is_lexsub_def && !self.lexsub_decl_site.contains_key(&(pkg, short)) {
             self.lexsub_decl_site.insert((pkg, short), (self.stack.len(), enclosing_is_anon));
         }
@@ -5981,7 +5985,11 @@ impl<'a> Compiler<'a> {
                 if name.starts_with("__perlrs_lexsub_") {
                     let cur_sub_name = self.cur().sub.name;
                     let enclosing_is_anon = self.stack.len() >= 2
-                        && (cur_sub_name == SymId::EMPTY || self.interner.resolve(cur_sub_name) == "__anon__");
+                        && (cur_sub_name == SymId::EMPTY
+                            || matches!(
+                                self.interner.resolve(cur_sub_name),
+                                "__anon__" | crate::bytecode::RE_CODE_QR_SUB_NAME
+                            ));
                     self.lexsub_decl_site.insert((pkg, short), (self.stack.len(), enclosing_is_anon));
                 }
                 let mut recorded_proto: Option<String> = None;
@@ -22368,15 +22376,21 @@ impl<'a> Compiler<'a> {
     fn compile_re_code_blocks(
         &mut self,
         code_blocks: &[ReCodeBlock],
+        is_qr: bool,
     ) -> Result<Vec<ReCodeSubDesc>, String> {
         let pkg = self.cur().package;
+        let sub_name = self.interner.intern(if is_qr {
+            crate::bytecode::RE_CODE_QR_SUB_NAME
+        } else {
+            crate::bytecode::RE_CODE_SUB_NAME
+        });
         let mut descs = Vec::with_capacity(code_blocks.len());
         for cb in code_blocks {
             let prev_hint_slot = self.active_hint_slot;
             self.hint_events.push(crate::bytecode::CompileHintEvent::PushScope);
             self.hint_scope_stack.push(prev_hint_slot);
             self.pending_is_re_code = true;
-            let res = self.compile_sub_body(SymId::EMPTY, pkg, &cb.stmts, true);
+            let res = self.compile_sub_body(sub_name, pkg, &cb.stmts, true);
             self.pending_is_re_code = false;
             self.hint_events.push(crate::bytecode::CompileHintEvent::PopScope);
             if let Some(restored) = self.hint_scope_stack.pop() {
@@ -22390,6 +22404,98 @@ impl<'a> Compiler<'a> {
             });
         }
         Ok(descs)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn emit_subst_bytes_encode_cold(&mut self, tr: Reg, line: u32) -> Reg {
+        let is_utf8_sym = self.interner.intern("is_utf8");
+        let encode_sym = self.interner.intern("encode");
+        let was_utf8_reg = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: tr }, line);
+        self.cur().sub.emit(
+            Op::CallNamed {
+                dst: was_utf8_reg,
+                name: is_utf8_sym,
+                pkg: SymId::UTF8,
+                ctx: Context::Scalar,
+            },
+            line,
+        );
+        let j_not_utf8 = self.cur().sub.emit(
+            Op::JumpIfFalse {
+                cond: was_utf8_reg,
+                target: 0,
+            },
+            line,
+        );
+        let enc_cell = self.cur().alloc_reg();
+        let discard = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::NewCell { dst: enc_cell, init: tr }, line);
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: enc_cell }, line);
+        self.cur().sub.emit(
+            Op::CallNamed {
+                dst: discard,
+                name: encode_sym,
+                pkg: SymId::UTF8,
+                ctx: Context::Void,
+            },
+            line,
+        );
+        self.cur().sub.emit(Op::LoadCell { dst: tr, cell: enc_cell }, line);
+        self.cur().sub.emit(Op::ClearReg { reg: enc_cell }, line);
+        self.cur().free_to(enc_cell);
+        let enc_done_pc = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_not_utf8, enc_done_pc);
+        was_utf8_reg
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn emit_subst_bytes_decode_cold(
+        &mut self,
+        was_utf8_reg: Reg,
+        out_reg: Reg,
+        dst: Reg,
+        non_destructive: bool,
+        line: u32,
+    ) {
+        let decode_sym = self.interner.intern("decode");
+        let j_skip_dec = self.cur().sub.emit(
+            Op::JumpIfFalse {
+                cond: was_utf8_reg,
+                target: 0,
+            },
+            line,
+        );
+        let dec_cell = self.cur().alloc_reg();
+        let discard = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::NewCell { dst: dec_cell, init: out_reg }, line);
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: dec_cell }, line);
+        self.cur().sub.emit(
+            Op::CallNamed {
+                dst: discard,
+                name: decode_sym,
+                pkg: SymId::UTF8,
+                ctx: Context::Void,
+            },
+            line,
+        );
+        self.cur().sub.emit(Op::LoadCell { dst: out_reg, cell: dec_cell }, line);
+        if non_destructive {
+            self.cur().sub.emit(Op::Move { dst, src: out_reg }, line);
+        }
+        self.cur().sub.emit(Op::ClearReg { reg: dec_cell }, line);
+        self.cur().free_to(dec_cell);
+        let dec_done_pc = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_skip_dec, dec_done_pc);
+        self.cur().sub.emit(Op::ClearReg { reg: was_utf8_reg }, line);
+        self.cur().free_to(was_utf8_reg);
     }
 
     /// Compile a non-global `/(?{...})/` match in list context.
@@ -22453,7 +22559,7 @@ impl<'a> Compiler<'a> {
     fn emit_qr_regex(&mut self, regex: &RegexLit, dst: Reg, line: u32) -> Result<(), String> {
         let code_descs = if !regex.code_blocks.is_empty() {
             self.cur().sub.uses_match_vars = true;
-            Some(self.compile_re_code_blocks(&regex.code_blocks)?)
+            Some(self.compile_re_code_blocks(&regex.code_blocks, true)?)
         } else {
             None
         };
@@ -23174,7 +23280,7 @@ impl<'a> Compiler<'a> {
                 }
                 let code_descs = if !regex.code_blocks.is_empty() {
                     self.cur().sub.uses_match_vars = true;
-                    Some(self.compile_re_code_blocks(&regex.code_blocks)?)
+                    Some(self.compile_re_code_blocks(&regex.code_blocks, false)?)
                 } else {
                     None
                 };
@@ -23315,7 +23421,7 @@ impl<'a> Compiler<'a> {
                 };
                 let code_descs = if !subst.code_blocks.is_empty() {
                     self.cur().sub.uses_match_vars = true;
-                    Some(self.compile_re_code_blocks(&subst.code_blocks)?)
+                    Some(self.compile_re_code_blocks(&subst.code_blocks, false)?)
                 } else {
                     None
                 };
@@ -23342,6 +23448,11 @@ impl<'a> Compiler<'a> {
                     let fid = self.compile_sub_body(SymId::EMPTY, pkg, &eval_stmts, true)?;
                     let pidx = self.cur().sub.sub_protos.len() as u16;
                     self.cur().sub.sub_protos.push(fid);
+                    let tr_was_utf8_reg = if self.cur().bytes_mode {
+                        Some(self.emit_subst_bytes_encode_cold(tr, line))
+                    } else {
+                        None
+                    };
                     if let Some(pparts) = &subst.pattern_interp {
                         let pr = self.cur().alloc_reg();
                         self.compile_regex_interp_parts(pparts, pr, line)?;
@@ -23381,6 +23492,9 @@ impl<'a> Compiler<'a> {
                             },
                             line,
                         );
+                    }
+                    if let Some(was_utf8_reg) = tr_was_utf8_reg {
+                        self.emit_subst_bytes_decode_cold(was_utf8_reg, out_reg, dst, non_destructive, line);
                     }
                 } else {
                     let repl = self.cur().alloc_reg();
@@ -31730,6 +31844,7 @@ fn expr_refs_regex_capture(e: &Expr) -> bool {
             expr_refs_regex_capture(invocant) || args.iter().any(expr_refs_regex_capture)
         }
         ExprKind::DoBlock(stmts) | ExprKind::EvalBlock(stmts) => !stmts.is_empty(),
+        ExprKind::Match { .. } | ExprKind::Subst { .. } | ExprKind::EvalBytes(_) => true,
         _ => false,
     }
 }
