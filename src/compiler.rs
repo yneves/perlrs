@@ -11193,10 +11193,14 @@ impl<'a> Compiler<'a> {
                 let is_map = matches!(expr.kind, ExprKind::Map { .. });
                 self.compile_map_grep(is_map, block_or_expr, list, ctx, dst, line)?;
             }
-            ExprKind::Match { target, regex, negated } if !regex.pattern.contains("(?{") => {
+            ExprKind::Match { target, regex, negated }
+                if regex.code_blocks.is_empty() && !regex.pattern.contains("(?{") =>
+            {
                 self.compile_match_plain(target.as_deref(), regex, *negated, ctx, dst, line)?;
             }
-            ExprKind::Subst { target, subst, negated } if subst.replace_eval.is_none() => {
+            ExprKind::Subst { target, subst, negated }
+                if subst.replace_eval.is_none() && subst.code_blocks.is_empty() =>
+            {
                 if !self.try_compile_subst_plain(target.as_deref(), subst, *negated, ctx, dst, line)? {
                     return self.compile_expr_regex_and_list(expr, ctx, dst);
                 }
@@ -20302,27 +20306,7 @@ impl<'a> Compiler<'a> {
         };
         match &eff.kind {
             ExprKind::Match { target: None, regex, negated: false } => {
-                if let Some(parts) = &regex.interp_parts {
-                    let pr = self.cur().alloc_reg();
-                    if parts.len() == 1 {
-                        if let InterpPart::Expr(single) = &parts[0] {
-                            self.compile_expr(single, Context::Scalar, pr)?;
-                        } else {
-                            self.compile_interp_str(parts, pr, line)?;
-                        }
-                    } else {
-                        self.compile_interp_str(parts, pr, line)?;
-                    }
-                    let fidx = self.cur().sub.add_const_str(regex.flags.clone());
-                    self.cur().sub.emit(
-                        Op::MakeQrDyn { dst, pat_reg: pr, flags_str: fidx },
-                        line,
-                    );
-                    self.cur().free_to(pr);
-                } else {
-                    let ridx = self.cur().sub.add_regex_spec(regex.pattern.clone(), regex.flags.clone());
-                    self.cur().sub.emit(Op::MakeQr { dst, rx_idx: ridx }, line);
-                }
+                self.emit_qr_regex(regex, dst, line)?;
             }
             ExprKind::Var { sigil: sig @ (VarSigil::Array | VarSigil::Hash), name } => {
                 let cr = self.cur().alloc_reg();
@@ -22234,6 +22218,86 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Compile literal `(?{...})` / `(??{...})` / `(?(?{...})...)` blocks attached to a
+    /// `RegexLit` or `SubstLit` into lexical closures in the enclosing scope.
+    ///
+    /// Each block gets its own `FuncCompiler` inner lexical scope (so `my $x` inside
+    /// `(?{ my $x = 1 })` does not leak out), captures outer `my`/`state` lexicals via
+    /// the standard upvalue mechanism, runs compile-time `BEGIN`/`UNITCHECK`/`CHECK`
+    /// blocks, and isolates compile-time `$^H` hint mutations (e.g., `use re 'eval'`).
+    /// Returned `ReCodeSubDesc::func_id` values are program-relative indices into
+    /// `CompiledProgram::subs` (NOT registered in `sub_protos`).
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn compile_re_code_blocks(
+        &mut self,
+        code_blocks: &[ReCodeBlock],
+    ) -> Result<Vec<ReCodeSubDesc>, String> {
+        let pkg = self.cur().package;
+        let mut descs = Vec::with_capacity(code_blocks.len());
+        for cb in code_blocks {
+            let prev_hint_slot = self.active_hint_slot;
+            self.hint_events.push(crate::bytecode::CompileHintEvent::PushScope);
+            self.hint_scope_stack.push(prev_hint_slot);
+            let res = self.compile_sub_body(SymId::EMPTY, pkg, &cb.stmts, true);
+            self.hint_events.push(crate::bytecode::CompileHintEvent::PopScope);
+            if let Some(restored) = self.hint_scope_stack.pop() {
+                self.active_hint_slot = restored;
+            }
+            let fid = res?;
+            descs.push(ReCodeSubDesc {
+                func_id: fid,
+                is_postponed: cb.is_postponed,
+                is_cond: cb.is_cond,
+            });
+        }
+        Ok(descs)
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn emit_qr_regex(&mut self, regex: &RegexLit, dst: Reg, line: u32) -> Result<(), String> {
+        let code_descs = if !regex.code_blocks.is_empty() {
+            self.cur().sub.uses_match_vars = true;
+            Some(self.compile_re_code_blocks(&regex.code_blocks)?)
+        } else {
+            None
+        };
+        if let Some(parts) = &regex.interp_parts {
+            let pr = self.cur().alloc_reg();
+            if parts.len() == 1 {
+                if let InterpPart::Expr(single) = &parts[0] {
+                    self.compile_expr(single, Context::Scalar, pr)?;
+                } else {
+                    self.compile_interp_str(parts, pr, line)?;
+                }
+            } else {
+                self.compile_interp_str(parts, pr, line)?;
+            }
+            let fidx = if let Some(descs) = code_descs {
+                self.cur().sub.add_dyn_re_code_spec(regex.flags.clone(), descs)
+            } else {
+                self.cur().sub.add_const_str(regex.flags.clone())
+            };
+            self.cur().sub.emit(
+                Op::MakeQrDyn {
+                    dst,
+                    pat_reg: pr,
+                    flags_str: fidx,
+                },
+                line,
+            );
+            self.cur().free_to(pr);
+        } else {
+            let ridx = self.cur().sub.add_regex_spec(regex.pattern.clone(), regex.flags.clone());
+            if let Some(descs) = code_descs {
+                self.cur().sub.set_re_code_subs(ridx, descs);
+            }
+            self.cur().sub.emit(Op::MakeQr { dst, rx_idx: ridx }, line);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn compile_expr_regex_and_list(&mut self, expr: &Expr, ctx: Context, dst: Reg) -> Result<(), String> {
@@ -22443,7 +22507,7 @@ impl<'a> Compiler<'a> {
                 // Compile-time literal `/(?{ ... })/` code block (never allowed in MatchRegexDyn!).
                 // Strictly require `interp_parts.is_none()` and a single balanced `(?{...})` wrapper,
                 // and always evaluate `target` first so side effects are preserved.
-                if regex.interp_parts.is_none() {
+                if regex.code_blocks.is_empty() && regex.interp_parts.is_none() {
                     if let Some(code) = crate::parser::extract_pure_code_eval(&regex.pattern) {
                         if let Some(t) = target {
                             let tr = self.cur().alloc_reg();
@@ -22474,8 +22538,9 @@ impl<'a> Compiler<'a> {
                         return Ok(());
                     }
                 }
-                let prefix_code_opt: Option<(String, &str)> =
-                    if let Some((prefix, code)) = crate::parser::extract_prefix_code_eval(&regex.pattern) {
+                let prefix_code_opt: Option<(String, &str)> = if !regex.code_blocks.is_empty() {
+                    None
+                } else if let Some((prefix, code)) = crate::parser::extract_prefix_code_eval(&regex.pattern) {
                         Some((prefix.to_owned(), code))
                     } else if regex.pattern.starts_with("(?p:") && regex.pattern.ends_with(')') {
                         let inner = &regex.pattern[4..regex.pattern.len() - 1];
@@ -22642,6 +22707,7 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(tr);
                     return Ok(());
                 }
+                if regex.code_blocks.is_empty() {
                 if let Some(branches) = crate::parser::extract_alt_code_eval(&regex.pattern) {
                     // Unified alternation with trailing `(?{...})` using synthetic end-of-branch
                     // marker captures `()` + `Op::MatchAltMarker`:
@@ -22902,6 +22968,13 @@ impl<'a> Compiler<'a> {
                         return Ok(());
                     }
                 }
+                }
+                let code_descs = if !regex.code_blocks.is_empty() {
+                    self.cur().sub.uses_match_vars = true;
+                    Some(self.compile_re_code_blocks(&regex.code_blocks)?)
+                } else {
+                    None
+                };
                 if let Some(parts) = &regex.interp_parts {
                     let pr = self.cur().alloc_reg();
                     if parts.len() == 1 {
@@ -22919,7 +22992,11 @@ impl<'a> Compiler<'a> {
                     } else {
                         self.emit_load_scalar_var("_", tr, line);
                     }
-                    let fidx = self.cur().sub.add_const_str(regex.flags.clone());
+                    let fidx = if let Some(descs) = code_descs {
+                        self.cur().sub.add_dyn_re_code_spec(regex.flags.clone(), descs)
+                    } else {
+                        self.cur().sub.add_const_str(regex.flags.clone())
+                    };
                     self.cur().sub.emit(
                         Op::MatchRegexDyn {
                             dst,
@@ -22934,6 +23011,9 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(pr);
                 } else {
                     let ridx = self.cur().sub.add_regex_spec(regex.pattern.clone(), regex.flags.clone());
+                    if let Some(descs) = code_descs {
+                        self.cur().sub.set_re_code_subs(ridx, descs);
+                    }
                     let direct_local = match target.as_deref().map(|e| &e.kind) {
                         Some(ExprKind::Var { sigil: VarSigil::Scalar, name })
                             if !self.has_tie || !self.tied_scalar_vars.contains(name) =>
@@ -22978,31 +23058,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             ExprKind::Qr(regex) => {
-                if let Some(parts) = &regex.interp_parts {
-                    let pr = self.cur().alloc_reg();
-                    if parts.len() == 1 {
-                        if let InterpPart::Expr(single) = &parts[0] {
-                            self.compile_expr(single, Context::Scalar, pr)?;
-                        } else {
-                            self.compile_interp_str(parts, pr, line)?;
-                        }
-                    } else {
-                        self.compile_interp_str(parts, pr, line)?;
-                    }
-                    let fidx = self.cur().sub.add_const_str(regex.flags.clone());
-                    self.cur().sub.emit(
-                        Op::MakeQrDyn {
-                            dst,
-                            pat_reg: pr,
-                            flags_str: fidx,
-                        },
-                        line,
-                    );
-                    self.cur().free_to(pr);
-                } else {
-                    let ridx = self.cur().sub.add_regex_spec(regex.pattern.clone(), regex.flags.clone());
-                    self.cur().sub.emit(Op::MakeQr { dst, rx_idx: ridx }, line);
-                }
+                self.emit_qr_regex(regex, dst, line)?;
             }
             ExprKind::Subst {
                 target,
@@ -23065,6 +23121,12 @@ impl<'a> Compiler<'a> {
                 } else {
                     None
                 };
+                let code_descs = if !subst.code_blocks.is_empty() {
+                    self.cur().sub.uses_match_vars = true;
+                    Some(self.compile_re_code_blocks(&subst.code_blocks)?)
+                } else {
+                    None
+                };
                 let effective_eval = subst
                     .replace_eval
                     .as_ref()
@@ -23091,7 +23153,11 @@ impl<'a> Compiler<'a> {
                     if let Some(pparts) = &subst.pattern_interp {
                         let pr = self.cur().alloc_reg();
                         self.compile_interp_str(pparts, pr, line)?;
-                        let fidx = self.cur().sub.add_const_str(subst.flags.clone());
+                        let fidx = if let Some(descs) = code_descs {
+                            self.cur().sub.add_dyn_re_code_spec(subst.flags.clone(), descs)
+                        } else {
+                            self.cur().sub.add_const_str(subst.flags.clone())
+                        };
                         self.cur().sub.emit(
                             Op::SubstRegexDynEval {
                                 dst,
@@ -23108,6 +23174,9 @@ impl<'a> Compiler<'a> {
                         self.cur().free_to(pr);
                     } else {
                         let ridx = self.cur().sub.add_regex_spec(subst.pattern.clone(), subst.flags.clone());
+                        if let Some(descs) = code_descs {
+                            self.cur().sub.set_re_code_subs(ridx, descs);
+                        }
                         self.cur().sub.emit(
                             Op::SubstRegexEval {
                                 dst,
@@ -23132,7 +23201,11 @@ impl<'a> Compiler<'a> {
                     if let Some(pparts) = &subst.pattern_interp {
                         let pr = self.cur().alloc_reg();
                         self.compile_interp_str(pparts, pr, line)?;
-                        let fidx = self.cur().sub.add_const_str(subst.flags.clone());
+                        let fidx = if let Some(descs) = code_descs {
+                            self.cur().sub.add_dyn_re_code_spec(subst.flags.clone(), descs)
+                        } else {
+                            self.cur().sub.add_const_str(subst.flags.clone())
+                        };
                         self.cur().sub.emit(
                             Op::SubstRegexDyn {
                                 dst,
@@ -23148,6 +23221,9 @@ impl<'a> Compiler<'a> {
                         );
                     } else {
                         let ridx = self.cur().sub.add_regex_spec(subst.pattern.clone(), subst.flags.clone());
+                        if let Some(descs) = code_descs {
+                            self.cur().sub.set_re_code_subs(ridx, descs);
+                        }
                         self.cur().sub.emit(
                             Op::SubstRegex {
                                 dst,
@@ -23580,16 +23656,7 @@ impl<'a> Compiler<'a> {
                             let mut arg_regs = Vec::with_capacity(args.len());
                             if let ExprKind::Match { target: None, regex, .. } = &args[0].kind {
                                 let qr_r = self.cur().alloc_reg();
-                                if let Some(parts) = &regex.interp_parts {
-                                    let pr = self.cur().alloc_reg();
-                                    self.compile_interp_str(parts, pr, line)?;
-                                    let fidx = self.cur().sub.add_const_str(regex.flags.clone());
-                                    self.cur().sub.emit(Op::MakeQrDyn { dst: qr_r, pat_reg: pr, flags_str: fidx }, line);
-                                    self.cur().free_to(pr);
-                                } else {
-                                    let ridx = self.cur().sub.add_regex_spec(regex.pattern.clone(), regex.flags.clone());
-                                    self.cur().sub.emit(Op::MakeQr { dst: qr_r, rx_idx: ridx }, line);
-                                }
+                                self.emit_qr_regex(regex, qr_r, line)?;
                                 arg_regs.push(qr_r);
                             } else {
                                 let r0 = self.cur().alloc_reg();
@@ -25109,16 +25176,7 @@ impl<'a> Compiler<'a> {
                     let mut arg_regs = Vec::with_capacity(args.len());
                     if let ExprKind::Match { target: None, regex, .. } = &args[0].kind {
                         let qr_r = self.cur().alloc_reg();
-                        if let Some(parts) = &regex.interp_parts {
-                            let pr = self.cur().alloc_reg();
-                            self.compile_interp_str(parts, pr, line)?;
-                            let fidx = self.cur().sub.add_const_str(regex.flags.clone());
-                            self.cur().sub.emit(Op::MakeQrDyn { dst: qr_r, pat_reg: pr, flags_str: fidx }, line);
-                            self.cur().free_to(pr);
-                        } else {
-                            let ridx = self.cur().sub.add_regex_spec(regex.pattern.clone(), regex.flags.clone());
-                            self.cur().sub.emit(Op::MakeQr { dst: qr_r, rx_idx: ridx }, line);
-                        }
+                        self.emit_qr_regex(regex, qr_r, line)?;
                         arg_regs.push(qr_r);
                     } else {
                         let r0 = self.cur().alloc_reg();
@@ -27454,13 +27512,16 @@ fn expr_has_eval_str(e: &Expr) -> bool {
                 || subst.pattern_interp.as_ref().map(|ps| ps.iter().any(|p| matches!(p, InterpPart::Expr(ex) if expr_has_eval_str(ex)))).unwrap_or(false)
                 || subst.replace_interp.as_ref().map(|ps| ps.iter().any(|p| matches!(p, InterpPart::Expr(ex) if expr_has_eval_str(ex)))).unwrap_or(false)
                 || subst.replace_eval.as_ref().map(|ex| expr_has_eval_str(ex)).unwrap_or(false)
+                || subst.code_blocks.iter().any(|cb| cb.stmts.iter().any(stmt_has_eval_str))
         }
         ExprKind::Match { target, regex, .. } => {
             target.as_ref().map(|t| expr_has_eval_str(t)).unwrap_or(false)
                 || regex.interp_parts.as_ref().map(|ps| ps.iter().any(|p| matches!(p, InterpPart::Expr(ex) if expr_has_eval_str(ex)))).unwrap_or(false)
+                || regex.code_blocks.iter().any(|cb| cb.stmts.iter().any(stmt_has_eval_str))
         }
         ExprKind::Qr(regex) => {
             regex.interp_parts.as_ref().map(|ps| ps.iter().any(|p| matches!(p, InterpPart::Expr(ex) if expr_has_eval_str(ex)))).unwrap_or(false)
+                || regex.code_blocks.iter().any(|cb| cb.stmts.iter().any(stmt_has_eval_str))
         }
         ExprKind::Binary { lhs, rhs, .. } => expr_has_eval_str(lhs) || expr_has_eval_str(rhs),
         ExprKind::Unary { operand, .. }
@@ -28224,6 +28285,38 @@ fn scan_stmt_refs(
         _ => {}
     }
 }
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn scan_re_code_blocks_for_closures(
+    code_blocks: &[ReCodeBlock],
+    inside: bool,
+    use_bound: bool,
+    bound: &mut Vec<(VarSigil, String)>,
+    captured: &mut FxHashSet<(VarSigil, String)>,
+) {
+    for cb in code_blocks {
+        let sub_bound = if inside {
+            use_bound && !cb.stmts.iter().any(stmt_has_eval_str)
+        } else {
+            !cb.stmts.iter().any(stmt_has_eval_str)
+        };
+        let mark = bound.len();
+        for st in &cb.stmts {
+            match &st.kind {
+                StmtKind::Expr(e) => scan_expr_for_closures(e, true, sub_bound, bound, captured),
+                StmtKind::Modifier { stmt, expr, .. } if matches!(stmt.kind, StmtKind::Expr(_)) => {
+                    scan_expr_for_closures(expr, true, sub_bound, bound, captured);
+                    if let StmtKind::Expr(se) = &stmt.kind {
+                        scan_expr_for_closures(se, true, sub_bound, bound, captured);
+                    }
+                }
+                _ => scan_stmt_refs(st, sub_bound, bound, captured),
+            }
+        }
+        bound.truncate(mark);
+    }
+}
+
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn scan_expr_for_closures(
     e: &Expr,
@@ -28413,6 +28506,9 @@ fn scan_expr_for_closures(
                 // `s///e` replacement expression is compiled as a helper closure!
                 scan_expr_for_closures(eval_expr, true, use_bound, bound, captured);
             }
+            if !subst.code_blocks.is_empty() {
+                scan_re_code_blocks_for_closures(&subst.code_blocks, inside, use_bound, bound, captured);
+            }
         }
         ExprKind::Match { target, regex, .. } => {
             if let Some(t) = target {
@@ -28432,6 +28528,9 @@ fn scan_expr_for_closures(
                     }
                 }
             }
+            if !regex.code_blocks.is_empty() {
+                scan_re_code_blocks_for_closures(&regex.code_blocks, inside, use_bound, bound, captured);
+            }
         }
         ExprKind::Qr(regex) => {
             if let Some(ps) = &regex.interp_parts {
@@ -28440,6 +28539,9 @@ fn scan_expr_for_closures(
                         scan_expr_for_closures(ex, inside, use_bound, bound, captured);
                     }
                 }
+            }
+            if !regex.code_blocks.is_empty() {
+                scan_re_code_blocks_for_closures(&regex.code_blocks, inside, use_bound, bound, captured);
             }
         }
         ExprKind::Translit { target: Some(t), .. } => {
@@ -30195,6 +30297,14 @@ fn expr_may_have_phase_or_sub(e: &Expr) -> bool {
                 || expr_may_have_phase_or_sub(then_expr)
                 || expr_may_have_phase_or_sub(else_expr)
         }
+        ExprKind::Match { regex, .. } | ExprKind::Qr(regex) => {
+            !regex.code_blocks.is_empty()
+                && regex.code_blocks.iter().any(|cb| stmts_may_have_phase_or_sub(&cb.stmts))
+        }
+        ExprKind::Subst { subst, .. } => {
+            !subst.code_blocks.is_empty()
+                && subst.code_blocks.iter().any(|cb| stmts_may_have_phase_or_sub(&cb.stmts))
+        }
         _ => false,
     }
 }
@@ -30302,16 +30412,28 @@ fn collect_phase_refs_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> 
                     for p in ps { if let InterpPart::Expr(ex) = p { scan_e(ex, shadowed, out); } }
                 }
                 if let Some(ex) = &subst.replace_eval { scan_e(ex, shadowed, out); }
+                for cb in &subst.code_blocks {
+                    let mut sh = shadowed.clone();
+                    scan_bs(&cb.stmts, &mut sh, out);
+                }
             }
             ExprKind::Match { target, regex, .. } => {
                 if let Some(t) = target { scan_e(t, shadowed, out); }
                 if let Some(ps) = &regex.interp_parts {
                     for p in ps { if let InterpPart::Expr(ex) = p { scan_e(ex, shadowed, out); } }
                 }
+                for cb in &regex.code_blocks {
+                    let mut sh = shadowed.clone();
+                    scan_bs(&cb.stmts, &mut sh, out);
+                }
             }
             ExprKind::Qr(regex) => {
                 if let Some(ps) = &regex.interp_parts {
                     for p in ps { if let InterpPart::Expr(ex) = p { scan_e(ex, shadowed, out); } }
+                }
+                for cb in &regex.code_blocks {
+                    let mut sh = shadowed.clone();
+                    scan_bs(&cb.stmts, &mut sh, out);
                 }
             }
             ExprKind::Translit { target: Some(t), .. } => scan_e(t, shadowed, out),
