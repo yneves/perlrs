@@ -3118,6 +3118,14 @@ impl Parser {
         } else if !negated && module == "if" {
             if let Some(ref expr) = args {
                 let items = flatten_comma(expr.clone());
+                if let Some(mod_item) = items.get(1) {
+                    if matches!(
+                        &mod_item.kind,
+                        ExprKind::Str(m) | ExprKind::Bareword(m) if m == "File::Spec::Functions"
+                    ) {
+                        self.register_file_spec_functions_subs_cold(true);
+                    }
+                }
                 for it in items.into_iter().skip(2) {
                     match it.kind {
                         ExprKind::Str(n) | ExprKind::Bareword(n) if !n.starts_with(':') && !n.starts_with('-') => {
@@ -3436,27 +3444,7 @@ impl Parser {
             }
         }
         if !negated && module == "File::Spec::Functions" {
-            for fn_name in [
-                "canonpath",
-                "catdir",
-                "catfile",
-                "curdir",
-                "rootdir",
-                "updir",
-                "no_upwards",
-                "file_name_is_absolute",
-                "path",
-                "devnull",
-                "tmpdir",
-                "splitpath",
-                "splitdir",
-                "catpath",
-                "abs2rel",
-                "rel2abs",
-                "case_tolerant",
-            ] {
-                self.register_declared_sub(fn_name, None);
-            }
+            self.register_file_spec_functions_subs_cold(false);
         }
         if module == "mro" {
             for fn_name in [
@@ -5690,10 +5678,19 @@ impl Parser {
                 })
             }
             TokenKind::Amp => self.parse_primary_amp_cold(line),
-            TokenKind::VarGlob(name) => {
+            TokenKind::VarGlob(mut name) => {
                 self.bump();
                 if ident_segment_too_long(&name, 252) {
                     return Err(self.err_at_line("Identifier too long", line));
+                }
+                if self.current_package != "main"
+                    && matches!(
+                        name.as_str(),
+                        "STDIN" | "STDOUT" | "STDERR" | "ARGV" | "ARGVOUT" | "INC" | "ENV"
+                            | "SIG" | "_"
+                    )
+                {
+                    name = format!("main::{}", name);
                 }
                 Ok(Expr {
                     kind: ExprKind::Var {
@@ -5704,9 +5701,18 @@ impl Parser {
                 })
             }
             TokenKind::Star => {
-                if let TokenKind::Ident(name) = self.peek_at(1).kind.clone() {
+                if let TokenKind::Ident(mut name) = self.peek_at(1).kind.clone() {
                     self.bump();
                     self.bump();
+                    if self.current_package != "main"
+                        && matches!(
+                            name.as_str(),
+                            "STDIN" | "STDOUT" | "STDERR" | "ARGV" | "ARGVOUT" | "INC" | "ENV"
+                                | "SIG" | "_"
+                        )
+                    {
+                        name = format!("main::{}", name);
+                    }
                     Ok(Expr {
                         kind: ExprKind::Var {
                             sigil: VarSigil::Glob,
@@ -5720,11 +5726,20 @@ impl Parser {
                 {
                     self.bump();
                     self.bump();
-                    let name = match self.bump().kind {
+                    let mut name = match self.bump().kind {
                         TokenKind::Ident(n) => n,
                         _ => unreachable!(),
                     };
                     self.bump();
+                    if self.current_package != "main"
+                        && matches!(
+                            name.as_str(),
+                            "STDIN" | "STDOUT" | "STDERR" | "ARGV" | "ARGVOUT" | "INC" | "ENV"
+                                | "SIG" | "_"
+                        )
+                    {
+                        name = format!("main::{}", name);
+                    }
                     Ok(Expr {
                         kind: ExprKind::Var {
                             sigil: VarSigil::Glob,
@@ -6915,6 +6930,9 @@ impl Parser {
                 self.has_non_pragma_import = true;
                 if let Some(ver_expr) = self.try_parse_require_version(line)? {
                     return Ok(ver_expr);
+                }
+                if let Some(bw_expr) = self.try_parse_require_bareword_cold(line) {
+                    return Ok(bw_expr);
                 }
                 let e = if self.starts_term() {
                     self.parse_expr(45)?
@@ -11134,7 +11152,121 @@ impl Parser {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn register_file_spec_functions_subs_cold(&mut self, qualified_only: bool) {
+        const FNS: &[&str] = &[
+            "canonpath",
+            "catdir",
+            "catfile",
+            "curdir",
+            "rootdir",
+            "updir",
+            "no_upwards",
+            "file_name_is_absolute",
+            "path",
+            "devnull",
+            "tmpdir",
+            "splitpath",
+            "splitdir",
+            "catpath",
+            "abs2rel",
+            "rel2abs",
+            "case_tolerant",
+        ];
+        for &fn_name in FNS {
+            if !qualified_only {
+                self.register_declared_sub(fn_name, None);
+            }
+            let fq = format!("File::Spec::Functions::{}", fn_name);
+            self.register_declared_sub(&fq, None);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_parse_require_bareword_cold(&mut self, line: u32) -> Option<Expr> {
+        let w = match &self.peek().kind {
+            TokenKind::Ident(s) => s.clone(),
+            _ => return None,
+        };
+        if self.is_declared_sub(&w)
+            || self.lex_subs.contains_key(&w)
+            || is_zero_arg_builtin(&w)
+            || is_bare_zero_arg_builtin(&w)
+            || is_unparen_unary_op(&w)
+            || is_unparen_list_op(&w)
+            || matches!(
+                w.as_str(),
+                "do" | "eval" | "evalbytes" | "sub" | "my" | "our" | "local" | "state"
+                    | "undef" | "not" | "scalar" | "ref" | "defined" | "exists" | "delete"
+                    | "keys" | "values" | "each" | "q" | "qq" | "qw" | "qx" | "qr"
+                    | "__LINE__" | "__FILE__" | "__PACKAGE__" | "__SUB__"
+            )
+        {
+            return None;
+        }
+        let next_is_term_boundary = match &self.peek_at(1).kind {
+            TokenKind::Semi
+            | TokenKind::RBrace
+            | TokenKind::RParen
+            | TokenKind::Comma
+            | TokenKind::Eof
+            | TokenKind::OrOr
+            | TokenKind::AndAnd
+            | TokenKind::SlashSlash => true,
+            TokenKind::Ident(nw)
+                if matches!(
+                    nw.as_str(),
+                    "if" | "unless" | "while" | "until" | "for" | "foreach" | "and" | "or" | "xor"
+                ) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !next_is_term_boundary {
+            return None;
+        }
+        self.bump();
+        if w == "File::Spec::Functions" {
+            self.register_file_spec_functions_subs_cold(true);
+        }
+        let pm_path = format!("{}.pm", w.replace("::", "/").replace('\'', "/"));
+        Some(Expr {
+            kind: ExprKind::Require(Box::new(Expr {
+                kind: ExprKind::Str(pm_path),
+                line,
+            })),
+            line,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn check_builtin_call_args_cold(&mut self, word: &str, args: &[Expr], line: u32) -> Option<String> {
+        if word == "tie" {
+            if let Some(first) = args.first() {
+                if matches!(first.kind, ExprKind::Bareword(_)) {
+                    if let Some(Expr { kind: ExprKind::Str(s), .. }) = args.last() {
+                        if self.at(&TokenKind::Semi) {
+                            let suffix = if self.in_eval || self.current_file.starts_with("(eval ") {
+                                String::new()
+                            } else {
+                                format!(
+                                    "\nExecution of {} aborted due to compilation errors.",
+                                    self.current_file
+                                )
+                            };
+                            return Some(format!(
+                                "Can't modify constant item in tie at {} line {}, near \"'{}';\"{}\n",
+                                self.current_file, line, s, suffix
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         if matches!(word, "push" | "pop" | "shift" | "unshift") {
             if let Some(first) = args.first() {
                 let bad_kind = match &first.kind {

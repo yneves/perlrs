@@ -10756,6 +10756,66 @@ fn resolve_user_prop_ranges(
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_user_prop_taint_cold(
+    vm: &mut Vm,
+    pkg_sym: SymId,
+    short_name: &str,
+    prop_name: &str,
+    pat: &str,
+    is_upper_p: bool,
+) -> VmResult<()> {
+    let Some(frame) = vm.frames.last() else {
+        return Ok(());
+    };
+    let fid = frame.func_id as usize;
+    let ip = frame.ip.saturating_sub(1);
+    let base = frame.base_reg;
+    let pat_reg = match vm.subs.get(fid).and_then(|s| s.ops.get(ip)) {
+        Some(
+            Op::MatchRegexDyn { pat_reg, .. }
+            | Op::MakeQrDyn { pat_reg, .. }
+            | Op::SubstRegexDyn { pat_reg, .. }
+            | Op::SubstRegexDynEval { pat_reg, .. },
+        ) => *pat_reg,
+        _ => return Ok(()),
+    };
+    let Some(&pv) = vm.regs.get(base + pat_reg as usize) else {
+        return Ok(());
+    };
+    if !vm.is_value_tainted(pv) {
+        return Ok(());
+    }
+    let is_regex_obj = pv
+        .as_blessable_or_target(&vm.heap)
+        .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Regex(_))));
+    let msg = if is_regex_obj {
+        format!(
+            "Insecure user-defined property \\{}{{{}::{}}} at {} line {}.\n",
+            if is_upper_p { 'P' } else { 'p' },
+            vm.interner.resolve(pkg_sym),
+            short_name,
+            vm.current_file(),
+            vm.current_line()
+        )
+    } else {
+        format!(
+            "Insecure user-defined property \"{}\" in regex; marked by <-- HERE in m/{} <-- HERE / at {} line {}.\n",
+            prop_name,
+            pat,
+            vm.current_file(),
+            vm.current_line()
+        )
+    };
+    if vm.taint_mode > 0 {
+        Err(msg)
+    } else {
+        vm.emit_runtime_warning(msg)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn expand_user_props(
     vm: &mut Vm,
     pat: &str,
@@ -10835,6 +10895,16 @@ pub fn expand_user_props(
                                 }),
                         };
                         if let Some(pkg_sym) = resolved_pkg {
+                            if vm.taint_mode != 0 {
+                                check_user_prop_taint_cold(
+                                    vm,
+                                    pkg_sym,
+                                    short_name,
+                                    prop_name,
+                                    pat,
+                                    is_upper_p,
+                                )?;
+                            }
                             let mut visited = Vec::new();
                             let ranges = resolve_user_prop_ranges(
                                 vm,
@@ -15395,6 +15465,60 @@ fn overload_const_bit(cat: &str) -> Option<i64> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn clone_as_readonly_const_cold(vm: &mut Vm, v: Value) -> (Value, bool) {
+    let Some(id) = v.as_heap() else {
+        return (v, false);
+    };
+    let was_utf8 = vm.heap.is_utf8_flag(id);
+    let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(v);
+    let cloned_id = match vm.heap.get(id) {
+        Some(HeapObj::Str(s)) => {
+            let s = s.clone();
+            let nid = vm.heap.alloc(HeapObj::Str(s));
+            if was_utf8 {
+                vm.heap.set_utf8_flag(nid, true);
+            }
+            Some(nid)
+        }
+        Some(HeapObj::DualVar { num, iv, str_val }) => {
+            let (num, iv, str_val) = (*num, *iv, str_val.clone());
+            let nid = vm.heap.alloc(HeapObj::DualVar { num, iv, str_val });
+            if was_utf8 {
+                vm.heap.set_utf8_flag(nid, true);
+            }
+            Some(nid)
+        }
+        Some(HeapObj::BigInt(n)) => {
+            let n = *n;
+            Some(vm.heap.alloc(HeapObj::BigInt(n)))
+        }
+        Some(HeapObj::Ref(target)) => {
+            let target = *target;
+            vm.heap.retain_id(target);
+            Some(vm.heap.alloc(HeapObj::Ref(target)))
+        }
+        _ => None,
+    };
+    if let Some(nid) = cloned_id {
+        vm.set_readonly(nid, true);
+        let nv = Value::from_heap(nid);
+        if was_tainted {
+            let tv = vm.taint_value(nv);
+            if let Some(tid) = tv.as_heap() {
+                vm.set_readonly(tid, true);
+            }
+            vm.heap.release_id(nid);
+            return (tv, true);
+        }
+        (nv, true)
+    } else {
+        (v, false)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[Value]) {
     if import_args.len() == 1 {
         let a0 = vm.deref_lvalue_elem(import_args[0]);
@@ -15408,7 +15532,11 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
             for (k, v) in entries {
                 let sym = vm.interner.intern(&k);
                 let dv = vm.deref_lvalue_elem(v);
-                vm.register_constant_sub(caller_pkg, sym, dv);
+                let (cv, owned) = clone_as_readonly_const_cold(vm, dv);
+                vm.register_constant_sub(caller_pkg, sym, cv);
+                if owned {
+                    vm.heap.release(cv);
+                }
             }
         } else {
             let name = a0.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -15422,18 +15550,33 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
             .into_owned();
         let val = vm.deref_lvalue_elem(import_args[1]);
         let sym = vm.interner.intern(&name);
-        vm.register_constant_sub(caller_pkg, sym, val);
+        let (cv, owned) = clone_as_readonly_const_cold(vm, val);
+        vm.register_constant_sub(caller_pkg, sym, cv);
+        if owned {
+            vm.heap.release(cv);
+        }
     } else if import_args.len() > 2 {
         let name = vm
             .deref_lvalue_elem(import_args[0])
             .to_perl_string(&vm.heap, &vm.interner)
             .into_owned();
         let sym = vm.interner.intern(&name);
+        let mut owned_vals: Vec<Value> = Vec::new();
         let vals: Vec<Value> = import_args[1..]
             .iter()
-            .map(|&v| vm.deref_lvalue_elem(v))
+            .map(|&v| {
+                let dv = vm.deref_lvalue_elem(v);
+                let (cv, owned) = clone_as_readonly_const_cold(vm, dv);
+                if owned {
+                    owned_vals.push(cv);
+                }
+                cv
+            })
             .collect();
         vm.register_constant_list_sub(caller_pkg, sym, vals);
+        for ov in owned_vals {
+            vm.heap.release(ov);
+        }
     }
 }
 
