@@ -1270,7 +1270,7 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
     // Latin-1 vs UTF-8 casefolding diverges for `ss`/`sS`/`Ss`/`SS` <-> `\xDF`/`\u{1E9E}`
     // and any non-ASCII code point (e.g. `"a\xDF" !~ /ass/di`).
     // Bail out to the full Perl VM whenever the literal contains such a character/sequence.
-    let is_d_mode = (!flags.is_unicode_u() && !flags.is_locale() && !flags.is_ascii_a() && !flags.is_ascii_aa() && !pattern.contains(r"\N{"))
+    let is_d_mode = (!flags.is_unicode_u() && !flags.is_locale() && !flags.is_ascii_a() && !flags.is_ascii_aa() && !crate::regex_vm::pattern_promotes_d_to_u(pattern))
         || (!flags.case_insensitive && {
             let p = pattern.trim_start_matches("(?:").trim_end_matches("(?:)");
             p.strip_prefix("(?")
@@ -14681,6 +14681,7 @@ fn needs_pre_validation(pattern: &str) -> bool {
                 .enumerate()
                 .any(|(idx, w)| w == br"\w{" && b.get(idx + 3).is_none_or(|c| !c.is_ascii_digit())))
         || (pattern.contains(r"\p{") && pattern.contains("=:"))
+        || ((pattern.contains(r"\p{") || pattern.contains(r"\P{")) && pattern.contains(":]"))
         || (pattern.contains("::") && (pattern.contains(r"\p{") || pattern.contains(r"\P{")))
         || pattern.contains(r"\q{")
         || pattern.contains(r"\A{")
@@ -15318,6 +15319,17 @@ impl CompiledRegex {
             }
         }
 
+        if !flags.is_unicode_u()
+            && !flags.is_locale()
+            && !flags.is_ascii_a()
+            && !flags.is_ascii_aa()
+            && !flags.keep_pos
+            && crate::regex_vm::pattern_promotes_d_to_u(pattern)
+        {
+            flags.translit_del = true;
+            flags.translit_comp = true;
+        }
+
         let (pre_pat, branch_reset_remap) = if needs_preprocess_perl_pattern(pattern, flags) {
             preprocess_perl_pattern(pattern, flags)
         } else {
@@ -15763,7 +15775,7 @@ impl CompiledRegex {
                 && !flags.is_ascii_aa()
                 && !flags.is_ascii_a()
                 && !flags.translit_del
-                && !pattern.contains(r"\N{");
+                && !crate::regex_vm::pattern_promotes_d_to_u(pattern);
             let has_d_shorthand = normalized.contains(r"\s")
                 || normalized.contains(r"\S")
                 || normalized.contains(r"\w")
@@ -18269,7 +18281,8 @@ impl CompiledRegex {
                     let is_implicit_d = !self.flags.is_unicode_u()
                         && !self.flags.is_locale()
                         && !self.flags.ascii_aa
-                        && !self.flags.is_ascii_a();
+                        && !self.flags.is_ascii_a()
+                        && !crate::regex_vm::pattern_promotes_d_to_u(&self.pattern);
                     if is_implicit_d && !crate::regex_vm::is_default_match_utf8() {
                         let d_norm = format!("(?d){}", unicode_norm);
                         if let Some(d_mini) = try_compile_mini(
@@ -18457,7 +18470,8 @@ impl CompiledRegex {
                         let is_implicit_d = !self.flags.is_unicode_u()
                             && !self.flags.is_locale()
                             && !self.flags.ascii_aa
-                            && !self.flags.is_ascii_a();
+                            && !self.flags.is_ascii_a()
+                            && !crate::regex_vm::pattern_promotes_d_to_u(&self.pattern);
                         if is_implicit_d && !crate::regex_vm::is_default_match_utf8() {
                             let d_norm = format!("(?d){}", unicode_norm.as_deref().unwrap());
                             if let Some(d_mini) = try_compile_mini(
@@ -22968,5 +22982,52 @@ $x })b"#,
         let (hit_all, warns_all) = with_match_warning_sink(|| rx_all.find_from(&non_uni, 0));
         assert!(hit_all.is_some());
         assert!(warns_all.is_empty());
+    }
+
+    #[test]
+    fn r38_d_to_u_promotion_and_inline_u() {
+        let prev_u = crate::regex_vm::is_default_match_utf8();
+        crate::regex_vm::set_default_match_is_utf8(false);
+        struct ResetGuard(bool);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::regex_vm::set_default_match_is_utf8(self.0);
+            }
+        }
+        let _guard = ResetGuard(prev_u);
+
+        let ci = RegexFlags::from_str("i");
+        let empty = RegexFlags::default();
+
+        // re/regexp.t #1638: /\xe0\pL/i promotes /d -> /u and matches "\xc0a".
+        let r1638 = CompiledRegex::compile(r"\xe0\pL", ci).unwrap();
+        assert!(r1638.find_from("\u{00C0}a", 0).is_some());
+
+        // re/regexp.t #1479-1482: \N{U+41} promotes /d -> /u even before preprocess_perl_pattern.
+        let r1479 = CompiledRegex::compile(r"\N{U+41}\x{c1}", ci).unwrap();
+        assert!(r1479.find_from("a\u{00E1}", 0).is_some());
+        let r1481 = CompiledRegex::compile(r"[\N{U+41}\x{c1}]", ci).unwrap();
+        assert!(r1481.find_from("\u{00E1}", 0).is_some());
+
+        // Inline (?iu) and (?u:...) preserve /u semantics under non-UTF8 /d default.
+        for (pat, fl) in [
+            (r"(?iu)A\x{c1}", empty),
+            (r"(?ui)A\x{c1}", empty),
+            (r"(?u:A\x{c1})", ci),
+            (r"(?iu:A\x{c1})", empty),
+            (r"(?i)(?u:A\x{c1})", empty),
+            (r"(?u)(?i:A\x{c1})", empty),
+        ] {
+            let rx = CompiledRegex::compile(pat, fl).unwrap();
+            assert!(rx.find_from("a\u{00E1}", 0).is_some(), "expected {pat} to match");
+        }
+
+        // Negative control: plain Latin-1 /i without \p or \N{ remains /d (does not match).
+        let r_lat1 = CompiledRegex::compile(r"\x{41}\x{c1}", ci).unwrap();
+        assert!(r_lat1.find_from("a\u{00E1}", 0).is_none());
+
+        // Uniprop wildcard termination diagnostic triggers via needs_pre_validation.
+        let e = CompiledRegex::compile(r"\p{upper:]}|\337(?|ss)|)(?0", empty).err().unwrap();
+        assert!(e.contains("Unicode property wildcard not terminated"), "got: {e}");
     }
 }
