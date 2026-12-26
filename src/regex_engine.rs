@@ -4585,6 +4585,14 @@ fn preprocess_perl_pattern(
                                     class_start = false;
                                     continue;
                                 }
+                            } else if let Ok(Some(resolved)) = resolve_custom_charname_str(inner) {
+                                for ch in resolved.chars() {
+                                    out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                }
+                                changed = true;
+                                i += 3 + rel + 1;
+                                class_start = false;
+                                continue;
                             }
                         }
                     }
@@ -4833,6 +4841,24 @@ fn preprocess_perl_pattern(
                             i += 3 + rel + 1;
                             continue;
                         }
+                    } else if let Ok(Some(resolved)) = resolve_custom_charname_str(inner) {
+                        if resolved.is_empty() {
+                            out.push_str("(?:)");
+                        } else {
+                            let count = resolved.chars().count();
+                            if count > 1 {
+                                out.push_str("(?:");
+                            }
+                            for ch in resolved.chars() {
+                                out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                            }
+                            if count > 1 {
+                                out.push(')');
+                            }
+                        }
+                        changed = true;
+                        i += 3 + rel + 1;
+                        continue;
                     } else if !inner.is_empty()
                         && inner.bytes().all(|c| c.is_ascii_digit() || c == b',' || c == b' ')
                         && inner.bytes().any(|c| c.is_ascii_digit())
@@ -11395,6 +11421,15 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                             || lookup_multi_char_named_sequence(inner).is_some()
                         {
                             i += 3 + rel + 1;
+                        } else if let Some(resolved) = resolve_custom_charname_str(inner)? {
+                            if resolved.len() > 255 {
+                                return Err(perl_re_err(
+                                    &format!("Character name '{}' expansion longer than 255 bytes", inner),
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                ));
+                            }
+                            i += 3 + rel + 1;
                         } else {
                             return Err(perl_re_err(
                                 &format!("Unknown charname '{}'", inner),
@@ -13762,6 +13797,67 @@ thread_local! {
     };
 }
 
+pub use crate::regex_vm::{
+    current_eval_last_closed_capture, take_match_warnings, with_match_warning_sink,
+};
+
+type CharnameResolverFn<'a> = dyn FnMut(&str) -> Result<Option<String>, String> + 'a;
+
+thread_local! {
+    static CHARNAME_RESOLVER: std::cell::Cell<Option<std::ptr::NonNull<CharnameResolverFn<'static>>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with a scoped custom `\N{...}` charname resolver (for Perl `$^H{charnames}`).
+///
+/// The resolver receives the trimmed name inside `\N{...}` and returns:
+/// - `Ok(Some(expanded))` when resolved (may be empty or multi-character),
+/// - `Ok(None)` to fall back to built-in Unicode/named-sequence lookup,
+/// - `Err(msg)` to abort compilation with an error message.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn with_charname_resolver<R, F: FnOnce() -> R>(
+    resolver: &mut (dyn FnMut(&str) -> Result<Option<String>, String> + '_),
+    f: F,
+) -> R {
+    struct RestoreGuard(Option<std::ptr::NonNull<CharnameResolverFn<'static>>>);
+    impl Drop for RestoreGuard {
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+        fn drop(&mut self) {
+            CHARNAME_RESOLVER.with(|slot| slot.set(self.0));
+        }
+    }
+    let ptr: *mut CharnameResolverFn<'_> = resolver;
+    // SAFETY: `RestoreGuard` restores the previous pointer before `resolver` can go out of scope,
+    // and the pointer is only dereferenced on the current thread during `f()`.
+    let erased: *mut CharnameResolverFn<'static> = unsafe { std::mem::transmute(ptr) };
+    let prev = CHARNAME_RESOLVER.with(|slot| slot.replace(std::ptr::NonNull::new(erased)));
+    let _guard = RestoreGuard(prev);
+    f()
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn resolve_custom_charname_str(name: &str) -> Result<Option<String>, String> {
+    let ptr_opt = CHARNAME_RESOLVER.with(|slot| slot.get());
+    let Some(mut ptr) = ptr_opt else {
+        return Ok(None);
+    };
+    // SAFETY: `with_charname_resolver` guarantees `ptr` is valid for the duration of this call
+    // and is not aliased across threads. Clear the slot while invoking the callback to prevent
+    // re-entrant mutable aliasing.
+    CHARNAME_RESOLVER.with(|slot| slot.set(None));
+    struct ReinstallGuard(std::ptr::NonNull<CharnameResolverFn<'static>>);
+    impl Drop for ReinstallGuard {
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+        fn drop(&mut self) {
+            CHARNAME_RESOLVER.with(|slot| slot.set(Some(self.0)));
+        }
+    }
+    let _reinstall = ReinstallGuard(ptr);
+    unsafe { ptr.as_mut()(name) }
+}
+
 /// 0-indexed capture slot (`captures[idx]`) of the most-recently-closed capture group (`$^N`)
 /// from the most recent `find_from` / `find_from_ascii` / `find_all` call.
 #[inline]
@@ -15780,7 +15876,7 @@ impl CompiledRegex {
         start_byte: usize,
         hook: &mut dyn crate::regex_vm::ReEvalHook,
     ) -> Result<(Option<crate::regex_vm::MiniMatch>, Option<String>), String> {
-        match &self.backend {
+        let res = match &self.backend {
             RegexBackend::Mini(prog) => {
                 prog.find_from_with_eval(text, start_byte, &self.capture_names, hook)
             }
@@ -15802,7 +15898,20 @@ impl CompiledRegex {
                 }
             }
             _ => Err("exec_mini_with_eval called on non-MiniProg regex".to_owned()),
-        }
+        }?;
+        LAST_MATCH_META.with(|slot| {
+            let mut meta = slot.borrow_mut();
+            if let Some(ref m) = res.0 {
+                meta.last_closed_capture = m.last_closed_capture;
+                meta.regmark = m.regmark.clone();
+                meta.failed_regerror = None;
+            } else {
+                meta.last_closed_capture = None;
+                meta.regmark = None;
+                meta.failed_regerror = res.1.clone();
+            }
+        });
+        Ok(res)
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -22197,5 +22306,102 @@ $x })b"#,
         assert_ne!(f_u.cache_key(), f_d.cache_key());
         assert_ne!(f_u.cache_key(), f_a.cache_key());
         assert_ne!(f_u.cache_key(), RegexFlags::default().cache_key());
+    }
+
+    #[test]
+    fn r29_lane3_reg_infty_charname_hook_and_eval_meta() {
+        // REG_INFTY boundary: 65534 succeeds for simple atoms, 65535 errors, (a|b){1,50000} stays rejected.
+        let rx_range = CompiledRegex::compile("(a{1,65534})", RegexFlags::default()).unwrap();
+        let m = rx_range.find_from("aaa", 0).unwrap();
+        assert_eq!(m.captures[0], Some((0, 3)));
+
+        let rx_exact = CompiledRegex::compile("a{65534}", RegexFlags::default()).unwrap();
+        let s_ok = "a".repeat(65534);
+        let s_short = "a".repeat(65533);
+        assert!(rx_exact.find_from(&s_ok, 0).is_some());
+        assert!(rx_exact.find_from(&s_short, 0).is_none());
+        assert!(CompiledRegex::compile("a{1,65535}", RegexFlags::default()).is_err());
+        assert!(CompiledRegex::compile("(a|b){1,50000}", RegexFlags::default()).is_err());
+
+        // Custom $^H{charnames} resolver hook.
+        let rx_cname = with_charname_resolver(
+            &mut |name| match name {
+                "foo" => Ok(Some("foo".to_owned())),
+                "B" | "b" => Ok(Some(name.to_owned())),
+                "TOO-LONG-STR" => Ok(Some("A".repeat(256))),
+                _ => Ok(None),
+            },
+            || CompiledRegex::compile(r"\N{foo}[\N{B}\N{b}]", RegexFlags::default()),
+        )
+        .unwrap();
+        assert!(rx_cname.find_from("fooB", 0).is_some());
+        assert!(rx_cname.find_from("foob", 0).is_some());
+        assert!(rx_cname.find_from("fooC", 0).is_none());
+        let too_long = with_charname_resolver(
+            &mut |_| Ok(Some("A".repeat(256))),
+            || CompiledRegex::compile(r"\N{TOO-LONG-STR}", RegexFlags::default()),
+        );
+        assert!(too_long.is_err());
+
+        // exec_mini_with_eval updates LAST_MATCH_META.last_closed_capture.
+        struct NoopHook;
+        impl crate::regex_vm::ReEvalHook for NoopHook {
+            fn eval_block(
+                &mut self,
+                _idx: u32,
+                _is_postponed: bool,
+                _is_cond: bool,
+                _text: &str,
+                _cur_pos: usize,
+                _match_start: usize,
+                _captures: &[Option<(usize, usize)>],
+                _regmark: Option<&str>,
+            ) -> Result<crate::regex_vm::ReEvalStep, String> {
+                assert_eq!(current_eval_last_closed_capture(), Some(0));
+                Ok(crate::regex_vm::ReEvalStep {
+                    truthy: true,
+                    undo_mark: 0,
+                    postponed_token: None,
+                    new_reg_val_id: None,
+                })
+            }
+            fn match_postponed(
+                &mut self,
+                _token: u64,
+                _text: &str,
+                _cur_pos: usize,
+                _start_byte: usize,
+            ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
+                Ok(None)
+            }
+            fn unwind_to(&mut self, _undo_mark: usize) {}
+            fn commit_mark(&mut self, _undo_mark: usize) {}
+        }
+        let rx_eval = CompiledRegex::compile_with_eval(
+            r"^<((\w)+)(?{ 1 })></\w+>$",
+            RegexFlags::default(),
+            true,
+        )
+        .unwrap();
+        let mut hook = NoopHook;
+        let (m_opt, _err) = rx_eval.exec_mini_with_eval("<blubb></blubb>", 0, &mut hook).unwrap();
+        assert!(m_opt.is_some());
+        assert_eq!(last_closed_capture_slot(), Some(0));
+
+        // Non-Unicode code point warning sink via regex_engine re-export.
+        let non_uni = {
+            let mut s = String::new();
+            encode_perl_cp(0x110000, &mut s);
+            s
+        };
+        let rx_unass = CompiledRegex::compile(r"\p{Unassigned}", RegexFlags::default()).unwrap();
+        let (hit, warns) = with_match_warning_sink(|| rx_unass.find_from(&non_uni, 0));
+        assert!(hit.is_some());
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("Matched non-Unicode code point 0x110000"));
+        let rx_all = CompiledRegex::compile(r"\p{All}", RegexFlags::default()).unwrap();
+        let (hit_all, warns_all) = with_match_warning_sink(|| rx_all.find_from(&non_uni, 0));
+        assert!(hit_all.is_some());
+        assert!(warns_all.is_empty());
     }
 }
