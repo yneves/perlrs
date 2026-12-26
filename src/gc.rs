@@ -1763,6 +1763,29 @@ impl IoObj {
     pub fn read_line_into(&mut self, dst: &mut String) -> std::io::Result<bool> {
         dst.clear();
         self.last_bad_utf8_byte = None;
+        if self.raw_pos < self.raw_buf.len() && self.raw_is_ascii {
+            let avail = &self.raw_buf[self.raw_pos..];
+            if let Some(pos) = memchr::memchr(b'\n', avail) {
+                let take = pos + 1;
+                // SAFETY: `self.raw_is_ascii` guarantees all bytes in `self.raw_buf` are valid UTF-8.
+                dst.push_str(unsafe { std::str::from_utf8_unchecked(&avail[..take]) });
+                self.raw_pos += take;
+                if self.raw_pos == self.raw_buf.len() {
+                    self.raw_buf.clear();
+                    self.raw_pos = 0;
+                    self.raw_is_ascii = false;
+                }
+                self.lineno += 1;
+                self.had_read = true;
+                return Ok(true);
+            }
+        }
+        self.read_line_into_slow(dst)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_line_into_slow(&mut self, dst: &mut String) -> std::io::Result<bool> {
         let mut pending_utf8 = [0u8; 4];
         let mut pending_len = 0usize;
         loop {

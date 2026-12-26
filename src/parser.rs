@@ -2993,7 +2993,6 @@ impl Parser {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn validate_assign_lhs_cold(&mut self, lhs: &Expr, line: u32) -> Result<(), String> {
         if matches!(lhs.kind, ExprKind::List(_) | ExprKind::Ternary { .. }) {
             if let Some(err) = check_assign_lhs_errors(lhs, &self.current_file, line) {
@@ -10796,9 +10795,6 @@ fn wrap_no_illegalproto_stmt_cold(stmt: Stmt, line: u32) -> Stmt {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn validate_decl_var_names(
     kind: DeclKind,
     target: &Expr,

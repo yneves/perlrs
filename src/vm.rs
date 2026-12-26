@@ -674,7 +674,7 @@ pub fn exec_bitand_bigint(regs: &mut [Value], dst: Reg, va: Value, vb: Value, he
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn compile_and_cache_jit_loop<'a>(
     jit_loops: &'a mut FxHashMap<(usize, usize), Option<CompiledLoop>>,
     fid: usize,
@@ -838,8 +838,7 @@ impl TiedMap {
         self.map.remove(&id).map(|(_, old)| old)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     pub fn drain_dead(&mut self, heap: &Heap) -> Vec<Value> {
         let mut dead = Vec::new();
@@ -1281,7 +1280,7 @@ impl Vm {
     }
 
     #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn run_global_destruct(&mut self) {
         if !self.heap.has_any_destroy
@@ -1521,7 +1520,7 @@ impl Vm {
     }
 
     #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn finish_run_source_cold(&mut self, res: &mut VmResult<Value>) {
         // Drain leftover list_buf & cached split array entries before pre-END cycle sweep
@@ -2119,7 +2118,7 @@ impl Vm {
     }
 
     #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn install_compiled_program_cold(
         &mut self,
@@ -13616,8 +13615,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_store_global_op(&mut self, base: usize, sigil: GlobalSigil, pkg: SymId, name: SymId, src: Reg) -> VmResult<()> {
         let mut v = self.reg_at(base + src as usize);
@@ -13813,7 +13811,7 @@ impl Vm {
     }
 
     #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_assign_list_to_array_op(&mut self, base: usize, dst: Reg) -> VmResult<()> {
         self.list_written = false;
@@ -13909,7 +13907,7 @@ impl Vm {
     }
 
     #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_assign_list_to_hash_op(&mut self, base: usize, dst: Reg, is_undef: bool) -> VmResult<()> {
         self.list_written = false;
@@ -15540,8 +15538,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_nonref_method_pkg(&mut self, inv: Value, method: SymId, super_call: bool) -> SymId {
         if let Some(hid) = inv.deref_cell(&self.heap).as_heap().filter(|id| {
@@ -15738,8 +15735,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_call_method_op(
         &mut self,
@@ -21638,8 +21634,7 @@ impl Vm {
         self.set_reg_owned(base, dst, sv);
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_hash_get_const_op(&mut self, fid: usize, base: usize, dst: Reg, target: Reg, key_idx: u32) -> VmResult<()> {
         let mut tv = self.reg_at(base + target as usize);
@@ -21820,8 +21815,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_hash_set_const_op(&mut self, base: usize, target: Reg, key_idx: u32, val: Reg) -> VmResult<()> {
         let fid = self.frame_at(self.frames.len() - 1).func_id as usize;
@@ -22234,8 +22228,7 @@ fn undef_sub_stub(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Val
     Err(vm.err_at_cur("Undefined subroutine called"))
 }
 
-#[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 #[inline(never)]
 fn normalize_pkg_name(name: &str) -> &str {
     if name.is_empty() {
@@ -23887,9 +23880,8 @@ pub(crate) fn next_is_tail_return(ops: &[Op], mut pc: usize) -> bool {
     matches!(ops.get(pc), Some(Op::Return { has_val: true, from_list: false, .. }))
 }
 
-#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn return_preceded_by_list_emit(ops: &[Op], cur_ip: usize) -> bool {
     let mut i = cur_ip;
     while i > 0 {

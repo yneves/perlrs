@@ -16571,9 +16571,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn is_defined_non_lvalue_sub(&self, pkg: SymId, short: SymId) -> bool {
         if self.lvalue_subs.contains(&(pkg, short)) {
             return false;
@@ -23065,9 +23062,6 @@ fn expr_has_dynamic_eval(e: &Expr) -> bool {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn list_has_slice_target(items: &[Expr]) -> bool {
     items.iter().any(|it| match &it.kind {
         ExprKind::Slice { is_kv: false, .. } => true,
