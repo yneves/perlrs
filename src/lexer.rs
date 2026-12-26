@@ -182,11 +182,14 @@ pub struct Lexer {
     begin_brace_start: Option<(usize, usize)>,
     begin_hex_overflow_line: Option<u32>,
     begin_charnames: BeginCharnamesState,
+    begin_overload_const: Option<(OverloadConstKind, bool)>,
+    last_multiline_str: Option<(char, u32, u32, String)>,
     const_subs: Vec<String>,
     pending_bareword_diags: Vec<String>,
     in_attr_list: bool,
     expect_attr_param_body: bool,
     signatures_mode: bool,
+    proto_paren_depth: usize,
     pub warnings: Vec<(u32, String)>,
 }
 
@@ -196,6 +199,15 @@ enum BeginCharnamesState {
     Blocked,
     BlockedStr(String),
     BlockedNonCodeRef,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverloadConstKind {
+    Integer,
+    Float,
+    Binary,
+    Q,
+    Qr,
 }
 
 impl Lexer {
@@ -236,11 +248,14 @@ impl Lexer {
             begin_brace_start: None,
             begin_hex_overflow_line: None,
             begin_charnames: BeginCharnamesState::Default,
+            begin_overload_const: None,
+            last_multiline_str: None,
             const_subs: Vec::new(),
             pending_bareword_diags: Vec::new(),
             in_attr_list: false,
             expect_attr_param_body: false,
             signatures_mode: false,
+            proto_paren_depth: 0,
             warnings: Vec::new(),
         }
     }
@@ -946,6 +961,11 @@ impl Lexer {
                     Some("if" | "elsif" | "unless" | "while" | "until" | "for" | "foreach")
                 );
                 self.paren_is_cond.push(is_cond);
+                if self.proto_paren_depth > 0 {
+                    self.proto_paren_depth += 1;
+                } else if !self.signatures_mode && self.starts_sub_proto_cold() {
+                    self.proto_paren_depth = 1;
+                }
                 self.last_rparen_was_cond = false;
                 self.expect_term = true;
                 self.prev_word = None;
@@ -965,6 +985,9 @@ impl Lexer {
                     }
                 }
                 self.last_rparen_was_cond = self.paren_is_cond.pop().unwrap_or(false);
+                if self.proto_paren_depth > 0 {
+                    self.proto_paren_depth -= 1;
+                }
                 self.expect_term = false;
                 self.prev_word = None;
                 TokenKind::RParen
@@ -1193,7 +1216,7 @@ impl Lexer {
                     // Float starting with `.`, e.g. `.5`
                     self.pos -= 1;
                     self.expect_term = false;
-                    self.lex_number()?
+                    self.lex_number(expect)?
                 } else {
                     self.expect_term = true;
                     TokenKind::Dot
@@ -1539,7 +1562,7 @@ impl Lexer {
                     while self.chars.get(k).is_some_and(|c| c.is_ascii_whitespace()) {
                         k += 1;
                     }
-                    if self.chars.get(k) != Some(&'[') {
+                    if self.chars.get(k) != Some(&'[') && self.proto_paren_depth == 0 {
                         return Err(format!(
                             "$# is no longer supported as of Perl 5.30 at - line {}.",
                             line
@@ -1569,7 +1592,7 @@ impl Lexer {
                             TokenKind::VarScalar("$".to_owned())
                         }
                     } else {
-                        self.check_unclosed_or_invalid_dollar_brace(line)?;
+                        self.check_unclosed_or_invalid_dollar_brace(line, expect)?;
                         self.expect_term = true;
                         TokenKind::Dollar
                     }
@@ -1580,7 +1603,13 @@ impl Lexer {
                         self.expect_term = true;
                         TokenKind::Dollar
                     } else {
-                        if name == "*"
+                        if self.proto_paren_depth > 0 {
+                            if name == ")" {
+                                self.proto_paren_depth -= 1;
+                            } else if name == "(" {
+                                self.proto_paren_depth += 1;
+                            }
+                        } else if name == "*"
                             && !matches!(
                                 self.tokens.last().map(|t| &t.kind),
                                 Some(TokenKind::Arrow)
@@ -1837,7 +1866,14 @@ impl Lexer {
                     self.prev_word = Some(full.clone());
                     TokenKind::Ident(full)
                 } else {
+                    let s_start = self.line;
                     let s = self.read_single_quoted()?;
+                    if self.line > s_start {
+                        self.record_multiline_str_cold('\'', s_start, &s);
+                    }
+                    if matches!(self.begin_overload_const, Some((OverloadConstKind::Q, _))) {
+                        self.record_overload_const_err_cold("q", &format!("near \"'{}'\"", s), s_start);
+                    }
                     if s == "signatures" {
                         self.maybe_update_signatures_mode();
                     }
@@ -1847,7 +1883,11 @@ impl Lexer {
                 }
             }
             '"' => {
+                let s_start = self.line;
                 let raw = self.read_delimited_raw('"', '"', true)?;
+                if self.line > s_start {
+                    self.record_multiline_str_cold('"', s_start, &raw);
+                }
                 if raw == "signatures" {
                     self.maybe_update_signatures_mode();
                 }
@@ -1856,6 +1896,9 @@ impl Lexer {
                 if raw.contains('$') || raw.contains('@') || raw.contains('\\') {
                     if self.begin_charnames != BeginCharnamesState::Default {
                         self.check_blocked_charnames_in_str_cold(&raw, line)?;
+                    }
+                    if matches!(self.begin_overload_const, Some((OverloadConstKind::Q, _))) {
+                        self.record_overload_const_err_cold("qq", "within string", s_start);
                     }
                     check_interp_str_syntax(&raw, line, self.utf8_mode, false)?;
                     let mut parts = tokenize_interp_str(&raw);
@@ -1870,12 +1913,15 @@ impl Lexer {
                     }
                     TokenKind::InterpStr(parts)
                 } else {
+                    if matches!(self.begin_overload_const, Some((OverloadConstKind::Q, _))) {
+                        self.record_overload_const_err_cold("q", &format!("near \"\"{}\"\"", raw), s_start);
+                    }
                     TokenKind::Str(raw)
                 }
             }
             '`' => self.lex_backtick_qx()?,
             '0'..='9' => {
-                let num = self.lex_number()?;
+                let num = self.lex_number(expect)?;
                 self.expect_term = false;
                 self.prev_word = None;
                 num
@@ -2119,19 +2165,22 @@ impl Lexer {
         Err(unrec)
     }
 
-    fn lex_number(&mut self) -> Result<TokenKind, String> {
+    fn lex_number(&mut self, expect: bool) -> Result<TokenKind, String> {
         let start = self.pos;
         if self.peek() == Some('0') {
             match self.peek_at(1) {
                 Some('x') | Some('X') => {
+                    let prefix_ch = self.peek_at(1).unwrap();
                     self.bump();
                     self.bump();
                     let mut hex = String::new();
+                    let mut saw_underscore = false;
                     while let Some(c) = self.peek() {
                         if c.is_ascii_hexdigit() {
                             hex.push(c);
                             self.bump();
                         } else if c == '_' {
+                            saw_underscore = true;
                             self.bump();
                         } else {
                             break;
@@ -2346,6 +2395,20 @@ impl Lexer {
                                 "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"0x{bad}\""
                             ));
                         }
+                        if !expect
+                            && self.peek() == Some('@')
+                            && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Int(0)))
+                        {
+                            let l = self.line;
+                            return Err(format!(
+                                "Number found where operator expected at - line {l}, near \"0 0{prefix_ch}\"\n\t(Missing operator before  0{prefix_ch}?)\nArray found where operator expected at - line {l}, near \"0{prefix_ch}@\n;\"\n\t(Missing operator before ;?)\nNo digits found for hexadecimal literal at - line {l}, near \"0 0{prefix_ch}@\"\nsyntax error at - line {l}, near \"0 0{prefix_ch}\"\nExecution of - aborted due to compilation errors."
+                            ));
+                        }
+                        self.record_incomplete_radix_lit_cold(prefix_ch, saw_underscore, self.line);
+                    }
+                    if matches!(self.begin_overload_const, Some((OverloadConstKind::Binary, _))) && !hex.is_empty() {
+                        let raw: String = self.chars[start..self.pos].iter().collect();
+                        self.record_overload_const_err_cold(&raw, "at end of line", self.line);
                     }
                     if let Ok(val) = i64::from_str_radix(&hex, 16) {
                         return Ok(TokenKind::Int(val));
@@ -2356,14 +2419,17 @@ impl Lexer {
                     return Ok(TokenKind::Int(0));
                 }
                 Some('b') | Some('B') => {
+                    let prefix_ch = self.peek_at(1).unwrap();
                     self.bump();
                     self.bump();
                     let mut bin = String::new();
+                    let mut saw_underscore = false;
                     while let Some(c) = self.peek() {
                         if c == '0' || c == '1' {
                             bin.push(c);
                             self.bump();
                         } else if c == '_' {
+                            saw_underscore = true;
                             self.bump();
                         } else {
                             break;
@@ -2371,6 +2437,13 @@ impl Lexer {
                     }
                     if let Some(fval) = self.maybe_lex_radix_float(2, &bin) {
                         return Ok(TokenKind::Float(fval));
+                    }
+                    if bin.is_empty() && !matches!(self.peek(), Some('.' | 'p' | 'P')) {
+                        self.record_incomplete_radix_lit_cold(prefix_ch, saw_underscore, self.line);
+                    }
+                    if matches!(self.begin_overload_const, Some((OverloadConstKind::Binary, _))) && !bin.is_empty() {
+                        let raw: String = self.chars[start..self.pos].iter().collect();
+                        self.record_overload_const_err_cold(&raw, "at end of line", self.line);
                     }
                     if let Ok(val) = i64::from_str_radix(&bin, 2) {
                         return Ok(TokenKind::Int(val));
@@ -2569,6 +2642,11 @@ impl Lexer {
                     }
                 }
                 let l = self.line;
+                if matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Dot)) {
+                    return Err(format!(
+                        "Bareword found where operator expected at - line {l}, near \"{buf}{bad}\"\n\t(Missing operator before {bad}?)\nsyntax error at - line {l}, near \"{buf}{bad}\"\nExecution of - aborted due to compilation errors."
+                    ));
+                }
                 return Err(format!(
                     "\x01LEXWARN:{l}:Number found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"{buf}{bad}\""
                 ));
@@ -2594,18 +2672,26 @@ impl Lexer {
         }
 
         if is_float {
+            if matches!(self.begin_overload_const, Some((OverloadConstKind::Float, _))) {
+                self.record_overload_const_err_cold(&buf, "at end of line", self.line);
+            }
             let f = buf
                 .parse::<f64>()
                 .map_err(|_| format!("Invalid float '{}' at line {}", buf, self.line))?;
             Ok(TokenKind::Float(f))
-        } else if let Ok(i) = buf.parse::<i64>() {
-            Ok(TokenKind::Int(i))
-        } else if let Ok(u) = buf.parse::<u64>() {
-            Ok(self.emit_u64_lit_cold(u))
         } else {
-            let _ = start;
-            let f = buf.parse::<f64>().unwrap_or(0.0);
-            Ok(TokenKind::Float(f))
+            if matches!(self.begin_overload_const, Some((OverloadConstKind::Integer, _))) {
+                self.record_overload_const_err_cold(&buf, "at end of line", self.line);
+            }
+            if let Ok(i) = buf.parse::<i64>() {
+                Ok(TokenKind::Int(i))
+            } else if let Ok(u) = buf.parse::<u64>() {
+                Ok(self.emit_u64_lit_cold(u))
+            } else {
+                let _ = start;
+                let f = buf.parse::<f64>().unwrap_or(0.0);
+                Ok(TokenKind::Float(f))
+            }
         }
     }
 
@@ -2782,10 +2868,12 @@ impl Lexer {
                 let mut body = String::new();
                 let mut nested_formats: usize = 0;
                 let mut terminated = false;
+                let mut pod_cut_line: Option<u32> = None;
                 loop {
                     if self.pos >= self.chars.len() {
                         break;
                     }
+                    let cur_line = self.line;
                     let mut line_s = String::new();
                     while let Some(c) = self.bump() {
                         if c == '\n' {
@@ -2794,6 +2882,9 @@ impl Lexer {
                         if c != '\r' {
                             line_s.push(c);
                         }
+                    }
+                    if line_s == "=cut" || line_s.starts_with("=cut ") || line_s.starts_with("=cut\t") {
+                        pod_cut_line = Some(cur_line);
                     }
                     if line_s == "." {
                         if nested_formats == 0 {
@@ -2821,6 +2912,12 @@ impl Lexer {
                     body.push('\n');
                 }
                 if !terminated {
+                    if let Some(cl) = pod_cut_line {
+                        return Err(format!(
+                            "syntax error at - line {}, next token ???\nExecution of - aborted due to compilation errors.",
+                            cl
+                        ));
+                    }
                     return Err(format!(
                         "Format not terminated at - line {}, at end of line",
                         saved_line
@@ -2859,7 +2956,15 @@ impl Lexer {
         }
 
         if word.ends_with("::") && matches!(self.peek(), Some('$' | '@' | '%' | '&' | '*')) {
-            return Err(format!("Bad name after {} at - line {}.", word, self.line));
+            return Err(self.format_bad_name_err_cold(&word, false, expect, self.line));
+        }
+
+        if !expect
+            && !word.is_empty()
+            && self.peek() == Some('\'')
+            && self.last_multiline_str.as_ref().is_some_and(|(d, _, el, _)| *d == '\'' && *el == self.line)
+        {
+            return Err(self.format_bad_name_err_cold(&word, true, expect, self.line));
         }
 
         if !word.is_empty()
@@ -3167,7 +3272,7 @@ impl Lexer {
                 | "kill" | "alarm" | "waitpid" | "prototype" | "socket" | "bind" | "listen"
                 | "accept" | "connect" | "setsockopt" | "getsockopt" | "getsockname"
                 | "getpeername" | "shutdown" | "send" | "recv" | "socketpair"
-                | "last" | "next" | "redo" | "goto" | "new" | "package" | "sub" | "elsif"
+                | "last" | "next" | "redo" | "goto" | "CORE::dump" | "new" | "package" | "sub" | "elsif"
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
         );
 
@@ -3291,7 +3396,13 @@ impl Lexer {
                 }
             }
             "m" => {
+                let m_line = self.line;
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
+                if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _))) {
+                    let kind = if open == '\'' { "q" } else { "qq" };
+                    self.record_overload_const_err_cold(kind, "within pattern", m_line);
+                }
+                check_regex_pattern_syntax_cold(&pattern, m_line, open)?;
                 let mut flags = self.read_regex_flags();
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'g' | b'c' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
@@ -3306,7 +3417,13 @@ impl Lexer {
                 })))
             }
             "qr" => {
+                let qr_line = self.line;
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
+                if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _))) {
+                    let kind = if open == '\'' { "q" } else { "qq" };
+                    self.record_overload_const_err_cold(kind, "within pattern", qr_line);
+                }
+                check_regex_pattern_syntax_cold(&pattern, qr_line, open)?;
                 let flags = self.read_regex_flags();
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
@@ -3340,6 +3457,9 @@ impl Lexer {
                         "Using !~ with s///r doesn't make sense at - line {}.",
                         s_line
                     ));
+                }
+                if matches!(self.begin_overload_const, Some((OverloadConstKind::Q, _))) {
+                    self.record_overload_const_err_cold("s", "within string", s_line);
                 }
                 let mut replace = replace;
                 if flags.contains('e') && replace.contains("<<") {
@@ -3378,6 +3498,9 @@ impl Lexer {
                         "Using !~ with tr///r doesn't make sense at - line {}.",
                         tr_line
                     ));
+                }
+                if matches!(self.begin_overload_const, Some((OverloadConstKind::Q, _))) {
+                    self.record_overload_const_err_cold("tr", "within string", tr_line);
                 }
                 let search = normalize_and_validate_tr_spec(&raw_search, tr_line)?;
                 let replace = normalize_and_validate_tr_spec(&raw_replace, tr_line)?;
@@ -3733,6 +3856,9 @@ impl Lexer {
         self.bump(); // consume open
         let mut depth = 1usize;
         let mut code_brace_depth = 0usize;
+        let mut code_in_sq = false;
+        let mut code_in_dq = false;
+        let mut code_in_comment = false;
         let mut rx_heredocs: Vec<(u32, PendingHeredoc)> = Vec::new();
         let mut out = String::new();
         while let Some(ch) = self.bump() {
@@ -3747,55 +3873,85 @@ impl Lexer {
                     continue;
                 }
             }
-            if code_brace_depth > 0 && ch == '<' && self.peek() == Some('<') {
-                let mut i = self.pos + 1;
-                let mut indented = false;
-                if self.chars.get(i) == Some(&'~') {
-                    indented = true;
-                    i += 1;
-                }
-                while matches!(self.chars.get(i), Some(' ' | '\t')) {
-                    i += 1;
-                }
-                let q = match self.chars.get(i).copied() {
-                    Some(c @ ('\'' | '"')) => {
-                        i += 1;
-                        Some(c)
+            if code_brace_depth > 0 {
+                if code_in_comment {
+                    if ch == '\n' {
+                        code_in_comment = false;
                     }
-                    _ => None,
-                };
-                let d_start = i;
-                while let Some(&c) = self.chars.get(i) {
-                    if c.is_ascii_alphanumeric() || c == '_' {
-                        i += 1;
-                    } else {
-                        break;
+                } else if code_in_sq {
+                    if ch == '\'' {
+                        code_in_sq = false;
                     }
-                }
-                let delim_ok = i > d_start
-                    && match q {
-                        Some(qc) => self.chars.get(i) == Some(&qc),
-                        None => true,
+                } else if code_in_dq {
+                    if ch == '"' {
+                        code_in_dq = false;
+                    }
+                } else if ch == '#' {
+                    code_in_comment = true;
+                } else if ch == '\'' && !out.ends_with('$') {
+                    code_in_sq = true;
+                } else if ch == '"' && !out.ends_with('$') {
+                    code_in_dq = true;
+                } else if ch == '<' && self.peek() == Some('<') {
+                    let mut i = self.pos + 1;
+                    let mut indented = false;
+                    if self.chars.get(i) == Some(&'~') {
+                        indented = true;
+                        i += 1;
+                    }
+                    while matches!(self.chars.get(i), Some(' ' | '\t')) {
+                        i += 1;
+                    }
+                    let q = match self.chars.get(i).copied() {
+                        Some(c @ ('\'' | '"')) => {
+                            i += 1;
+                            Some(c)
+                        }
+                        _ => None,
                     };
-                if delim_ok {
-                    let delim: String = self.chars[d_start..i].iter().collect();
-                    rx_heredocs.push((
-                        self.line,
-                        PendingHeredoc {
-                            delimiter: delim,
-                            interpolate: false,
-                            indented,
-                            is_qx: false,
-                            placeholder_idx: usize::MAX,
-                            start_line: self.line,
-                        },
-                    ));
+                    let d_start = i;
+                    while let Some(&c) = self.chars.get(i) {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let delim_ok = i > d_start
+                        && match q {
+                            Some(qc) => self.chars.get(i) == Some(&qc),
+                            None => true,
+                        };
+                    if delim_ok {
+                        let delim: String = self.chars[d_start..i].iter().collect();
+                        rx_heredocs.push((
+                            self.line,
+                            PendingHeredoc {
+                                delimiter: delim,
+                                interpolate: false,
+                                indented,
+                                is_qx: false,
+                                placeholder_idx: usize::MAX,
+                                start_line: self.line,
+                            },
+                        ));
+                    }
+                } else if ch == '{' {
+                    code_brace_depth += 1;
+                } else if ch == '}' {
+                    code_brace_depth -= 1;
+                    if code_brace_depth == 0 && self.peek() != Some(')') {
+                        return Err(format!(
+                            "Sequence (?{{...}}) not terminated with ')' at - line {}.",
+                            start_line
+                        ));
+                    }
                 }
-            }
-            if ch == '{' && (code_brace_depth > 0 || out.ends_with("(?") || out.ends_with("(??")) {
-                code_brace_depth += 1;
-            } else if ch == '}' && code_brace_depth > 0 {
-                code_brace_depth -= 1;
+            } else if ch == '{' && (out.ends_with("(?") || out.ends_with("(??")) {
+                code_brace_depth = 1;
+                code_in_sq = false;
+                code_in_dq = false;
+                code_in_comment = false;
             }
             if paired && ch == open {
                 depth += 1;
@@ -3854,18 +4010,10 @@ impl Lexer {
     fn read_regex_literal(&mut self) -> Result<(String, String), String> {
         let rx_line = self.line;
         let pattern = self.read_delimited_regex_body('/', '/', false)?;
-        if has_empty_var_brace_subscript(&pattern) {
-            return Err(format!(
-                "syntax error at - line {}, near \"{{}}\"\nExecution of - aborted due to compilation errors.",
-                rx_line
-            ));
+        if matches!(self.begin_overload_const, Some((OverloadConstKind::Qr, _))) {
+            self.record_overload_const_err_cold("qq", "within pattern", rx_line);
         }
-        if has_unclosed_var_bracket_subscript(&pattern) {
-            return Err(format!(
-                "Missing right curly or square bracket at - line {}, within pattern\nsyntax error at - line {}, at EOF\nExecution of - aborted due to compilation errors.",
-                rx_line, rx_line
-            ));
-        }
+        check_regex_pattern_syntax_cold(&pattern, rx_line, '/')?;
         let flags = self.read_regex_flags();
         Ok((pattern, flags))
     }
@@ -3898,7 +4046,7 @@ impl Lexer {
         matches!(
             self.chars.get(i),
             Some('\'') | Some('"') | Some('`') | Some('\\')
-        ) || matches!(self.chars.get(i), Some(c) if c.is_ascii_alphabetic() || *c == '_')
+        ) || matches!(self.chars.get(i), Some(c) if self.is_ident_start(*c))
     }
 
     #[cold]
@@ -4160,7 +4308,7 @@ impl Lexer {
             interpolate = false;
             let mut d = String::new();
             while let Some(c) = self.peek() {
-                if c.is_ascii_alphanumeric() || c == '_' {
+                if self.is_ident_cont(c) {
                     d.push(c);
                     self.bump();
                 } else {
@@ -4171,7 +4319,7 @@ impl Lexer {
         } else {
             let mut d = String::new();
             while let Some(c) = self.peek() {
-                if c.is_ascii_alphanumeric() || c == '_' {
+                if self.is_ident_cont(c) {
                     d.push(c);
                     self.bump();
                 } else {
@@ -6145,6 +6293,87 @@ fn is_unicode_xid_cont(c: char) -> bool {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_regex_pattern_syntax_cold(pattern: &str, rx_line: u32, delim: char) -> Result<(), String> {
+    if has_empty_var_brace_subscript(pattern) {
+        return Err(format!(
+            "syntax error at - line {}, near \"{{}}\"\nExecution of - aborted due to compilation errors.",
+            rx_line
+        ));
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            if chars[i + 1] == 'N' && chars.get(i + 2) == Some(&'{') {
+                let mut end = i + 3;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                if end >= chars.len() {
+                    return Err(format!(
+                        "Missing right brace on \\N{{}} or unescaped left brace after \\N at - line {}, within pattern\nExecution of - aborted due to compilation errors.",
+                        rx_line
+                    ));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if chars[i] == '@' && chars.get(i + 1) == Some(&'{') {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '\\' && j + 1 < chars.len() {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '{' {
+                    depth += 1;
+                } else if chars[j] == '}' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth > 0 {
+                let tail: String = chars[i + 2..].iter().collect();
+                if tail.contains("})") {
+                    return Err(format!(
+                        "syntax error at - line {}, near \"}})\"\nExecution of - aborted due to compilation errors.",
+                        rx_line
+                    ));
+                }
+            }
+        }
+        if chars[i] == '$' && i + 2 < chars.len() && chars[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'[')
+                && chars.get(j + 1) == Some(&'\n')
+                && chars.get(j + 2) == Some(&'=')
+                && chars.get(j + 3) == Some(&'=')
+            {
+                return Err(format!(
+                    "syntax error at - line {}, near \"[\n==\"\n  (Might be a runaway multi-line {}{} string starting on line {})\nExecution of - aborted due to compilation errors.",
+                    rx_line + 1, delim, delim, rx_line
+                ));
+            }
+        }
+        i += 1;
+    }
+    if has_unclosed_var_bracket_subscript(pattern) {
+        return Err(format!(
+            "Missing right curly or square bracket at - line {}, within pattern\nsyntax error at - line {}, at EOF\nExecution of - aborted due to compilation errors.",
+            rx_line, rx_line
+        ));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn has_empty_var_brace_subscript(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0usize;
@@ -6282,6 +6511,37 @@ fn check_interp_str_syntax(
             i += 2;
             continue;
         }
+        if !in_diamond && chars[i] == '$' && chars.get(i + 1) == Some(&'{') {
+            let rest = &chars[i + 2..];
+            if rest.len() >= 3 && rest[0] == '<' && rest[1] == '<' && !rest.contains(&'}') {
+                let mut k = 2usize;
+                while k < rest.len() && (rest[k] == ' ' || rest[k] == '\t') {
+                    k += 1;
+                }
+                let q = if matches!(rest.get(k), Some('\'' | '"')) {
+                    let qc = rest[k];
+                    k += 1;
+                    Some(qc)
+                } else {
+                    None
+                };
+                let dstart = k;
+                while k < rest.len() && (rest[k].is_ascii_alphanumeric() || rest[k] == '_') {
+                    k += 1;
+                }
+                let ok_q = match q {
+                    Some(qc) => rest.get(k) == Some(&qc),
+                    None => true,
+                };
+                if k > dstart && ok_q {
+                    let delim: String = rest[dstart..k].iter().collect();
+                    return Err(format!(
+                        "Can't find string terminator \"{}\" anywhere before EOF at - line {}.",
+                        delim, line
+                    ));
+                }
+            }
+        }
         if !in_diamond && chars[i] == '@' && chars.get(i + 1) == Some(&'{') {
             let mut j = i + 2;
             let mut depth = 1usize;
@@ -6298,6 +6558,13 @@ fn check_interp_str_syntax(
                 j += 1;
             }
             if depth > 0 {
+                let tail: String = chars[i + 2..].iter().collect();
+                if tail.contains(")(") {
+                    return Err(format!(
+                        "syntax error at - line {}, near \")(\"\nExecution of - aborted due to compilation errors.",
+                        line
+                    ));
+                }
                 return Err(format!(
                     "Missing right curly or square bracket at - line {}, within string\nsyntax error at - line {}, at EOF\nExecution of - aborted due to compilation errors.",
                     line, line
@@ -6791,7 +7058,7 @@ impl Lexer {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-    fn check_unclosed_or_invalid_dollar_brace(&self, line: u32) -> Result<(), String> {
+    fn check_unclosed_or_invalid_dollar_brace(&self, line: u32, expect: bool) -> Result<(), String> {
         let mut i = self.pos;
         while let Some(&c) = self.chars.get(i) {
             if c.is_ascii_whitespace() {
@@ -6812,7 +7079,13 @@ impl Lexer {
             }
         }
         match self.chars.get(i) {
-            None => Err(format!("syntax error at - line {}, at EOF", line)),
+            None => {
+                if !expect {
+                    Ok(())
+                } else {
+                    Err(format!("syntax error at - line {}, at EOF", line))
+                }
+            }
             Some(&sym @ ('#' | '*')) => {
                 let mut j = i + 1;
                 while let Some(&c) = self.chars.get(j) {
@@ -7021,8 +7294,49 @@ impl Lexer {
         let mut saw_inc = false;
         let mut saw_charnames_pm = false;
         let mut charnames_hint: Option<BeginCharnamesState> = None;
+        let mut overload_kind: Option<OverloadConstKind> = None;
+        let mut saw_undef_hint_h = false;
         for i in 0..toks.len() {
             match &toks[i].kind {
+                TokenKind::Ident(w) if w == "overload::constant" => {
+                    if let Some(TokenKind::Ident(k) | TokenKind::Str(k)) =
+                        toks.get(i + 1).map(|t| &t.kind)
+                    {
+                        let kind = match k.as_str() {
+                            "integer" => Some(OverloadConstKind::Integer),
+                            "float" => Some(OverloadConstKind::Float),
+                            "binary" => Some(OverloadConstKind::Binary),
+                            "q" => Some(OverloadConstKind::Q),
+                            "qr" => Some(OverloadConstKind::Qr),
+                            _ => None,
+                        };
+                        if let Some(ovk) = kind {
+                            if matches!(
+                                toks.get(i + 2).map(|t| &t.kind),
+                                Some(TokenKind::FatArrow | TokenKind::Comma)
+                            ) && matches!(
+                                toks.get(i + 3).map(|t| &t.kind),
+                                Some(TokenKind::Ident(s)) if s == "sub"
+                            ) && matches!(
+                                toks.get(i + 4).map(|t| &t.kind),
+                                Some(TokenKind::LBrace)
+                            ) && matches!(
+                                toks.get(i + 5).map(|t| &t.kind),
+                                Some(TokenKind::RBrace)
+                            ) {
+                                overload_kind = Some(ovk);
+                            }
+                        }
+                    }
+                }
+                TokenKind::Ident(w) if w == "undef" => {
+                    if matches!(
+                        toks.get(i + 1).map(|t| &t.kind),
+                        Some(TokenKind::VarGlob(g)) if g == "^H"
+                    ) {
+                        saw_undef_hint_h = true;
+                    }
+                }
                 TokenKind::VarArray(n) | TokenKind::VarHash(n) if n == "INC" => {
                     saw_inc = true;
                 }
@@ -7086,6 +7400,98 @@ impl Lexer {
         if saw_inc && saw_charnames_pm {
             self.begin_charnames = charnames_hint.unwrap_or(BeginCharnamesState::Blocked);
         }
+        if let Some(ovk) = overload_kind {
+            self.begin_overload_const = Some((ovk, saw_undef_hint_h));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn record_overload_const_err_cold(&mut self, desc: &str, where_str: &str, line: u32) {
+        let Some((ovk, undef_h)) = self.begin_overload_const else {
+            return;
+        };
+        let msg = if undef_h {
+            format!("Constant({}) unknown at - line {}, {}", desc, line, where_str)
+        } else {
+            let key = match ovk {
+                OverloadConstKind::Integer => "integer",
+                OverloadConstKind::Float => "float",
+                OverloadConstKind::Binary => "binary",
+                OverloadConstKind::Q => "q",
+                OverloadConstKind::Qr => "qr",
+            };
+            format!(
+                "Constant({}): Call to &{{$^H{{{}}}}} did not return a defined value at - line {}, {}",
+                desc, key, line, where_str
+            )
+        };
+        self.warnings.push((line, format!("\x02ERR:{}", msg)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn record_multiline_str_cold(&mut self, delim: char, start_line: u32, content: &str) {
+        let last_line = content.rsplit('\n').next().unwrap_or("").trim_start();
+        self.last_multiline_str = Some((delim, start_line, self.line, format!("{}{}", last_line, delim)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn format_bad_name_err_cold(&self, word: &str, trailing_quote: bool, expect: bool, line: u32) -> String {
+        let bad_tail = if trailing_quote {
+            format!("Bad name after {}' at - line {}.", word, line)
+        } else {
+            format!("Bad name after {} at - line {}.", word, line)
+        };
+        if !expect {
+            if let Some((delim, start_line, end_line, ref tail)) = self.last_multiline_str {
+                if end_line == line {
+                    let word_base = word.trim_end_matches("::");
+                    let first_ident: String = tail
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let predeclare = if !first_ident.is_empty() {
+                        format!("\n\t(Do you need to predeclare {}?)", first_ident)
+                    } else {
+                        String::new()
+                    };
+                    return format!(
+                        "Bareword found where operator expected at - line {}, near \"{}{}\"\n  (Might be a runaway multi-line {}{} string starting on line {}){}\n{}",
+                        line, tail, word_base, delim, delim, start_line, predeclare, bad_tail
+                    );
+                }
+            }
+        }
+        bad_tail
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn record_incomplete_radix_lit_cold(&mut self, prefix_ch: char, saw_underscore: bool, line: u32) {
+        let kind_name = if matches!(prefix_ch, 'x' | 'X') {
+            "hexadecimal"
+        } else {
+            "binary"
+        };
+        let next_ch = self.peek().map(|c| c.to_string()).unwrap_or_default();
+        let near = if saw_underscore {
+            format!("0{}_{}", prefix_ch, next_ch)
+        } else {
+            format!("0{}{}", prefix_ch, next_ch)
+        };
+        self.warnings.push((
+            line,
+            format!(
+                "\x02ERR:No digits found for {} literal at - line {}, near \"{}\"",
+                kind_name, line, near
+            ),
+        ));
     }
 
     #[cold]
@@ -7340,6 +7746,7 @@ impl Lexer {
         };
         let mut avail = 1usize;
         let mut idx = self.pos + 1;
+        let mut bad_next: Option<u8> = None;
         while avail < need {
             if let Some(&nc) = self.chars.get(idx) {
                 let nc_u32 = nc as u32;
@@ -7348,8 +7755,25 @@ impl Lexer {
                     idx += 1;
                     continue;
                 }
+                if nc_u32 <= 0xFF {
+                    bad_next = Some(nc_u32 as u8);
+                }
             }
             break;
+        }
+        if let Some(nb) = bad_next {
+            let overlong = if b == 0xC0 || b == 0xC1 {
+                format!(
+                    "\nMalformed UTF-8 character: \\x{:02x}\\x{:02x} (any UTF-8 sequence that starts with \"\\x{:02x}\" is overlong which can and should be represented with a different, shorter sequence) at - line {}.",
+                    b, nb, b, line
+                )
+            } else {
+                String::new()
+            };
+            return format!(
+                "{}Malformed UTF-8 character: \\x{:02x}\\x{:02x} (unexpected non-continuation byte 0x{:02x}, immediately after start byte 0x{:02x}; need {} bytes, got {}) at - line {}.{} \nMalformed UTF-8 character (fatal) at - line {}.",
+                prefix, b, nb, nb, b, need, avail, line, overlong, line
+            ).replace(". \n", ".\n");
         }
         let unit = if avail == 1 { "byte" } else { "bytes" };
         format!(
@@ -7380,6 +7804,30 @@ impl Lexer {
                 _ => {}
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn starts_sub_proto_cold(&self) -> bool {
+        let len = self.tokens.len();
+        if len >= 1 && matches!(&self.tokens[len - 1].kind, TokenKind::Ident(w) if w == "sub") {
+            return len == 1 || !matches!(self.tokens[len - 2].kind, TokenKind::Question);
+        }
+        if len >= 2
+            && matches!(self.tokens[len - 1].kind, TokenKind::Ident(_))
+            && matches!(&self.tokens[len - 2].kind, TokenKind::Ident(w) if w == "sub")
+        {
+            return true;
+        }
+        if len >= 3
+            && matches!(self.tokens[len - 1].kind, TokenKind::Ident(_) | TokenKind::Int(_))
+            && matches!(self.tokens[len - 2].kind, TokenKind::DoubleColon | TokenKind::Str(_))
+            && matches!(&self.tokens[len - 3].kind, TokenKind::Ident(w) if w == "sub")
+        {
+            return true;
+        }
+        false
     }
 
     #[cold]

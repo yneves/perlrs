@@ -84,6 +84,9 @@ pub struct Parser {
     pending_begin_stmts: Vec<Stmt>,
     pending_after_stmts: Vec<Stmt>,
     lex_warnings: Vec<(u32, String)>,
+    deferred_errors: Vec<(u32, String)>,
+    lexical_hashes: FxHashSet<String>,
+    has_non_pragma_import: bool,
     percent_hash_lines: Vec<u32>,
     raw_sub_protos: FxHashMap<(u32, String), std::collections::VecDeque<String>>,
 }
@@ -127,9 +130,18 @@ impl Parser {
         } else {
             Vec::new()
         };
-        let (tokens, data_section, lex_warnings) = Lexer::new_with_utf8(src_ref, utf8_mode)
+        let (tokens, data_section, raw_lex_warnings) = Lexer::new_with_utf8(src_ref, utf8_mode)
             .tokenize_all_with_warnings()
             .map_err(|e| (maybe_translate_sig_lex_error(src_ref, e), Vec::new()))?;
+        let mut lex_warnings = Vec::new();
+        let mut deferred_errors = Vec::new();
+        for (l, w) in raw_lex_warnings {
+            if let Some(err_msg) = w.strip_prefix("\x02ERR:") {
+                deferred_errors.push((l, err_msg.to_owned()));
+            } else {
+                lex_warnings.push((l, w));
+            }
+        }
         let mut declared_subs = FxHashSet::default();
         if source.contains("utf8::") {
             for s in [
@@ -218,6 +230,9 @@ impl Parser {
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings,
+            deferred_errors,
+            lexical_hashes: FxHashSet::default(),
+            has_non_pragma_import: false,
             percent_hash_lines,
             raw_sub_protos: FxHashMap::default(),
         };
@@ -271,6 +286,9 @@ impl Parser {
                 Err(e) => return Err((e, stmts)),
             }
         }
+        if !parser.deferred_errors.is_empty() {
+            return Err((parser.format_deferred_errors_cold(), stmts));
+        }
         let typed_field_checks = if parser.typed_var_types.is_empty() {
             Vec::new()
         } else {
@@ -322,6 +340,9 @@ impl Parser {
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
+            deferred_errors: Vec::new(),
+            lexical_hashes: FxHashSet::default(),
+            has_non_pragma_import: false,
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
         };
@@ -1206,6 +1227,62 @@ impl Parser {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_parse_braced_slice_cold(&mut self, is_kv: bool, line: u32) -> Result<Option<Expr>, String> {
+        let saved = self.pos;
+        let name = match self.peek_at(1).kind.clone() {
+            TokenKind::Ident(n) => n,
+            _ => return Ok(None),
+        };
+        self.bump(); // {
+        self.bump(); // ident
+        if self.eat(&TokenKind::LBrace) {
+            if let Ok(key) = self.parse_hash_slice_key_expr() {
+                if self.eat(&TokenKind::RBrace) && self.eat(&TokenKind::RBrace) {
+                    return Ok(Some(Expr {
+                        kind: ExprKind::Slice {
+                            target: Box::new(Expr {
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Hash,
+                                    name,
+                                },
+                                line,
+                            }),
+                            indices: Box::new(key),
+                            is_hash: true,
+                            is_kv,
+                        },
+                        line,
+                    }));
+                }
+            }
+        } else if self.eat(&TokenKind::LBracket) {
+            if let Ok(idx) = self.parse_expr(0) {
+                if self.eat(&TokenKind::RBracket) && self.eat(&TokenKind::RBrace) {
+                    return Ok(Some(Expr {
+                        kind: ExprKind::Slice {
+                            target: Box::new(Expr {
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Array,
+                                    name,
+                                },
+                                line,
+                            }),
+                            indices: Box::new(idx),
+                            is_hash: false,
+                            is_kv,
+                        },
+                        line,
+                    }));
+                }
+            }
+        }
+        self.pos = saved;
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_sigil_braced_ident_cold(&mut self, sigil: VarSigil, line: u32) -> Expr {
         self.bump(); // {
         let name = if matches!(self.peek().kind, TokenKind::BitXor) {
@@ -1363,6 +1440,17 @@ impl Parser {
                 line,
             });
         }
+        if let Some(vcs_err) = self.check_vcs_conflict_marker() {
+            self.deferred_errors
+                .push((line, vcs_err.trim_end_matches('\n').to_owned()));
+            while !self.at(&TokenKind::Eof) && self.line() == line {
+                self.bump();
+            }
+            return Ok(Stmt {
+                kind: StmtKind::Empty,
+                line,
+            });
+        }
 
         // Check label `LABEL: stmt`
         if matches!(self.peek_at(1).kind, TokenKind::Colon) {
@@ -1431,8 +1519,11 @@ impl Parser {
             }
         }
         if self.is_word("sub") {
-            // Distinguish `sub name { ... }` (and Perl 4 `sub 'Pkg'_name`) from anonymous `sub { ... }` expression
+            // Distinguish `sub name { ... }`, `sub ::name { ... }`, `sub ::72 { ... }`,
+            // and Perl 4 `sub 'Pkg'_name` from anonymous `sub { ... }` expression
             if matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                || (matches!(self.peek_at(1).kind, TokenKind::DoubleColon)
+                    && matches!(self.peek_at(2).kind, TokenKind::Ident(_) | TokenKind::Int(_)))
                 || (matches!(self.peek_at(1).kind, TokenKind::Str(_))
                     && matches!(self.peek_at(2).kind, TokenKind::Ident(_)))
             {
@@ -1528,7 +1619,11 @@ impl Parser {
         }
 
         if !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-            self.eat(&TokenKind::Semi);
+            if !self.eat(&TokenKind::Semi) {
+                if let Some(err) = self.missing_operator_or_semi_err_cold(&stmt) {
+                    return Err(err);
+                }
+            }
         }
         Ok(stmt)
     }
@@ -1872,7 +1967,25 @@ impl Parser {
         let line = self.line();
         self.bump(); // sub
         let name = match self.bump().kind {
-            TokenKind::Ident(s) => s,
+            TokenKind::Ident(mut s) => {
+                if s.ends_with("::") {
+                    if let TokenKind::Int(n) = self.peek().kind {
+                        self.bump();
+                        s.push_str(&n.to_string());
+                    }
+                }
+                s
+            }
+            TokenKind::DoubleColon => match self.bump().kind {
+                TokenKind::Ident(rest) => format!("::{}", rest),
+                TokenKind::Int(n) => format!("::{}", n),
+                other => {
+                    return Err(format!(
+                        "Expected sub name at line {}, got {:?}",
+                        line, other
+                    ))
+                }
+            },
             TokenKind::Str(pkg_part) => match self.bump().kind {
                 TokenKind::Ident(rest) => format!("{}::{}", pkg_part, rest),
                 other => {
@@ -1912,15 +2025,33 @@ impl Parser {
             }
             Some(lk @ (DeclKind::My | DeclKind::State)) => {
                 if name.contains("::") {
-                    return Err(format_lex_sub_pkg_err_cold(
-                        lk,
-                        &name,
-                        &self.current_file,
+                    let kw = if lk == DeclKind::State { "state" } else { "my" };
+                    self.deferred_errors.push((
                         line,
+                        format!(
+                            "\"{}\" subroutine &{} can't be in a package at {} line {}, near \"{} sub {}\"",
+                            kw, name, self.current_file, line, kw, name
+                        ),
                     ));
+                    while !self.at(&TokenKind::Semi)
+                        && !self.at(&TokenKind::RBrace)
+                        && !self.at(&TokenKind::Eof)
+                    {
+                        if self.at(&TokenKind::LBrace) {
+                            let _ = self.parse_block();
+                            break;
+                        }
+                        self.bump();
+                    }
+                    self.eat(&TokenKind::Semi);
+                    return Ok(Stmt {
+                        kind: StmtKind::Empty,
+                        line,
+                    });
                 }
-                let id = self.tmp_counter;
-                self.tmp_counter += 1;
+                static NEXT_LEXSUB_ID: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(1);
+                let id = NEXT_LEXSUB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let fq = format!("__perlrs_lexsub_{}::{}", id, name);
                 let binding = Some((
                     name.clone(),
@@ -2626,6 +2757,22 @@ impl Parser {
                 return Err(self.err_at_near("syntax error", line, kw))
             }
         };
+        if module.ends_with("::") && self.at(&TokenKind::LBrace) {
+            return Err(self.err_at_near("syntax error", line, &format!("use {}{{", module)));
+        }
+        if !negated
+            && version.is_none()
+            && !matches!(
+                module.as_str(),
+                "strict" | "warnings" | "feature" | "utf8" | "bytes" | "integer" | "vars"
+                    | "subs" | "constant" | "overload" | "fields" | "base" | "parent" | "lib"
+                    | "open" | "locale" | "re" | "charnames" | "mro" | "experimental" | "less"
+                    | "sort" | "ops" | "sigtrap" | "diagnostics" | "autodie" | "bignum"
+                    | "bigint" | "bigrat" | "encoding"
+            )
+        {
+            self.has_non_pragma_import = true;
+        }
         let args = if self.at(&TokenKind::Semi) || self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
             None
         } else if self.at(&TokenKind::LParen) {
@@ -5324,6 +5471,14 @@ impl Parser {
                 {
                     return Ok(self.parse_sigil_braced_ident_cold(VarSigil::Array, line));
                 }
+                if self.at(&TokenKind::LBrace)
+                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                    && matches!(self.peek_at(2).kind, TokenKind::LBrace | TokenKind::LBracket)
+                {
+                    if let Some(expr) = self.try_parse_braced_slice_cold(false, line)? {
+                        return Ok(expr);
+                    }
+                }
                 let operand = self.parse_deref_operand()?;
                 Ok(Expr {
                     kind: ExprKind::Deref {
@@ -5362,6 +5517,14 @@ impl Parser {
                             && matches!(self.peek_at(2).kind, TokenKind::RBrace)))
                 {
                     return Ok(self.parse_sigil_braced_ident_cold(VarSigil::Hash, line));
+                }
+                if self.at(&TokenKind::LBrace)
+                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                    && matches!(self.peek_at(2).kind, TokenKind::LBrace | TokenKind::LBracket)
+                {
+                    if let Some(expr) = self.try_parse_braced_slice_cold(true, line)? {
+                        return Ok(expr);
+                    }
                 }
                 let operand = self.parse_deref_operand()?;
                 Ok(Expr {
@@ -5483,6 +5646,7 @@ impl Parser {
                 let word = if word == "CORE::evalbytes"
                     || word == "CORE::require"
                     || word == "CORE::fc"
+                    || word == "CORE::dump"
                 {
                     word
                 } else if let Some(rest) = word.strip_prefix("CORE::") {
@@ -5651,7 +5815,21 @@ impl Parser {
                         let e = self.parse_expr(0)?;
                         self.expect(&TokenKind::RParen, "')'")?;
                         if matches!(e.kind, ExprKind::Binary { op: BinOp::Comma, .. }) {
-                            return Err(format!("Too many arguments for undef at line {}.\n", line));
+                            let last_arg = flatten_comma(e.clone())
+                                .last()
+                                .map(expr_short_repr_cold)
+                                .unwrap_or_default();
+                            self.deferred_errors.push((
+                                line,
+                                format!(
+                                    "Too many arguments for undef operator at {} line {}, near \"{})\"",
+                                    self.current_file, line, last_arg
+                                ),
+                            ));
+                            return Ok(Expr {
+                                kind: ExprKind::Undef,
+                                line,
+                            });
                         }
                         Ok(Expr {
                             kind: ExprKind::UndefTarget(Box::new(e)),
@@ -5864,6 +6042,9 @@ impl Parser {
                 // Validate package-qualified variable names in `my`/`our`/`state`
                 if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
                     validate_decl_var_names(kind, &target, &self.current_file, line)?;
+                }
+                if matches!(kind, DeclKind::My | DeclKind::State) {
+                    record_lexical_hashes(&target, &mut self.lexical_hashes);
                 }
                 // Check `declared_refs` (`my \$x`, `my (\$x)`, `my \($x, $y)`, `my \\$i`)
                 let list_has_ref = match &target.kind {
@@ -6284,6 +6465,7 @@ impl Parser {
                 })
             }
             "require" => {
+                self.has_non_pragma_import = true;
                 if let Some(ver_expr) = self.try_parse_require_version(line)? {
                     return Ok(ver_expr);
                 }
@@ -6858,7 +7040,7 @@ impl Parser {
                     ) && !self.is_declared_sub(&word)
                     {
                         if let Some(err) =
-                            check_builtin_call_args(&word, &args, &self.current_file, line)
+                            self.check_builtin_call_args_cold(&word, &args, line)
                         {
                             return Err(err);
                         }
@@ -6868,6 +7050,8 @@ impl Parser {
                     }
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
+                    } else if word == "CORE::dump" {
+                        "dump".to_owned()
                     } else {
                         word
                     };
@@ -6963,6 +7147,9 @@ impl Parser {
                         self.current_file, line
                     ));
                 }
+                if word == "CORE::dump" {
+                    word = "dump".to_owned();
+                }
                 // Check known builtins or declared user subs called without parens: `push @a, 1`, `_print "ok\n"`
                 if !lex_indirect_on_pkg
                     && (is_unparen_list_op(&word) || self.is_declared_sub(&word))
@@ -6987,7 +7174,7 @@ impl Parser {
                     ) && !self.is_declared_sub(&word)
                     {
                         if let Some(err) =
-                            check_builtin_call_args(&word, &args, &self.current_file, line)
+                            self.check_builtin_call_args_cold(&word, &args, line)
                         {
                             return Err(err);
                         }
@@ -6997,6 +7184,8 @@ impl Parser {
                     }
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
+                    } else if word == "CORE::dump" {
+                        "dump".to_owned()
                     } else {
                         word
                     };
@@ -7024,7 +7213,7 @@ impl Parser {
                     ) && !self.is_declared_sub(&word)
                     {
                         if let Some(err) =
-                            check_builtin_call_args(&word, &args, &self.current_file, line)
+                            self.check_builtin_call_args_cold(&word, &args, line)
                         {
                             return Err(err);
                         }
@@ -7048,6 +7237,8 @@ impl Parser {
                 {
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
+                    } else if word == "CORE::dump" {
+                        "dump".to_owned()
                     } else {
                         word
                     };
@@ -7188,7 +7379,7 @@ impl Parser {
                                 "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
                                     | "and" | "or" | "xor" | "eq" | "ne" | "lt" | "le" | "gt"
                                     | "ge" | "cmp" | "x" | "isa" | "else" | "elsif" | "continue"
-                                    | "default" | "not"
+                                    | "default" | "not" | "ref"
                             ) && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) =>
                         {
                             self.bump();
@@ -9076,6 +9267,9 @@ impl Parser {
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
+            deferred_errors: Vec::new(),
+            lexical_hashes: FxHashSet::default(),
+            has_non_pragma_import: false,
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
         };
@@ -9138,6 +9332,9 @@ impl Parser {
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
+            deferred_errors: Vec::new(),
+            lexical_hashes: FxHashSet::default(),
+            has_non_pragma_import: false,
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
         };
@@ -10125,6 +10322,290 @@ impl Parser {
             TokenKind::Shl | TokenKind::EqEq | TokenKind::Shr => self.check_vcs_conflict_marker_cold(),
             _ => None,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn format_deferred_errors_cold(&mut self) -> String {
+        self.deferred_errors.sort_by_key(|(l, _)| *l);
+        let too_many = self.deferred_errors.len() >= 10;
+        let limit = self.deferred_errors.len().min(10);
+        let mut out = String::new();
+        for (idx, (_, msg)) in self.deferred_errors.iter().take(limit).enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(msg);
+        }
+        if too_many {
+            out.push_str(&format!("\n{} has too many errors.", self.current_file));
+        } else if !self.current_file.starts_with("(eval ") {
+            out.push_str(&format!(
+                "\nExecution of {} aborted due to compilation errors.",
+                self.current_file
+            ));
+        }
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn missing_operator_or_semi_err_cold(&mut self, stmt: &Stmt) -> Option<String> {
+        let tok_line = self.line();
+        let file = self.current_file.clone();
+        let suffix = if file.starts_with("(eval ") {
+            String::new()
+        } else {
+            format!("\nExecution of {} aborted due to compilation errors.", file)
+        };
+        let expr_opt = match &stmt.kind {
+            StmtKind::Expr(e) => Some(e),
+            _ => None,
+        };
+        let prev_repr = expr_opt.map(expr_short_repr_cold).unwrap_or_default();
+        if let Some(Expr { kind: ExprKind::Bareword(w), .. }) = expr_opt {
+            if matches!(&self.peek().kind, TokenKind::Ident(nw) if nw == "ref")
+                && matches!(self.peek_at(1).kind, TokenKind::RBrace | TokenKind::Semi | TokenKind::Eof)
+            {
+                return Some(format!(
+                    "syntax error at {} line {}, near \"{} ref\"{}",
+                    file, tok_line, w, suffix
+                ));
+            }
+            if !self.has_non_pragma_import && !w.contains("::") && !self.is_declared_sub(w) {
+                match &self.peek().kind {
+                    TokenKind::Int(n) => {
+                        let n_s = n.to_string();
+                        let strict_prefix = self.collect_prior_strict_scalar_errors_cold(&file);
+                        return Some(format!(
+                            "{}Number found where operator expected at {} line {}, near \"{} {}\"\n\t(Do you need to predeclare {}?)\nsyntax error at {} line {}, near \"{} {}\"{}",
+                            strict_prefix, file, tok_line, w, n_s, w, file, tok_line, w, n_s, suffix
+                        ));
+                    }
+                    TokenKind::Float(f) => {
+                        let f_s = f.to_string();
+                        let strict_prefix = self.collect_prior_strict_scalar_errors_cold(&file);
+                        return Some(format!(
+                            "{}Number found where operator expected at {} line {}, near \"{} {}\"\n\t(Do you need to predeclare {}?)\nsyntax error at {} line {}, near \"{} {}\"{}",
+                            strict_prefix, file, tok_line, w, f_s, w, file, tok_line, w, f_s, suffix
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(Expr { kind: ExprKind::Int(n), .. }) = expr_opt {
+            if let TokenKind::Ident(w) = &self.peek().kind {
+                if matches!(self.peek_at(1).kind, TokenKind::MinusMinus | TokenKind::PlusPlus) {
+                    if let TokenKind::Int(m) = self.peek_at(2).kind {
+                        let op = if matches!(self.peek_at(1).kind, TokenKind::MinusMinus) {
+                            "--"
+                        } else {
+                            "++"
+                        };
+                        return Some(format!(
+                            "Bareword found where operator expected at {} line {}, near \"{}{}\"\n\t(Missing operator before {}?)\nNumber found where operator expected at {} line {}, near \"{}{}\"\n\t(Missing operator before {}?)\nsyntax error at {} line {}, near \"{}{}\"{}",
+                            file, tok_line, n, w, w, file, tok_line, op, m, m, file, tok_line, n, w, suffix
+                        ));
+                    }
+                }
+            }
+        }
+        if matches!(expr_opt.map(|e| &e.kind), Some(ExprKind::Int(_) | ExprKind::Float(_))) {
+            match self.peek().kind.clone() {
+                TokenKind::Dollar if matches!(self.peek_at(1).kind, TokenKind::LBrace) => {
+                    let unclosed = self.has_unclosed_brace_from(self.pos + 1);
+                    let missing = if unclosed {
+                        format!(
+                            "\nMissing right curly or square bracket at {} line {}, at end of line",
+                            file, tok_line
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return Some(
+                        format!(
+                            "Scalar found where operator expected at {} line {}, near \"{}${{}}\"\n\t(Missing operator before ${{}}?)\nsyntax error at {} line {}, near \"{}$\"{}{}",
+                            file, tok_line, prev_repr, file, tok_line, prev_repr, missing, suffix
+                        )
+                        .replace("${}", "${"),
+                    );
+                }
+                TokenKind::ArrayLastIdx(ref s)
+                    if s == "\x00DEREF" && matches!(self.peek_at(1).kind, TokenKind::LBrace) =>
+                {
+                    let unclosed = self.has_unclosed_brace_from(self.pos + 1);
+                    let missing = if unclosed {
+                        format!(
+                            "\nMissing right curly or square bracket at {} line {}, at end of line",
+                            file, tok_line
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return Some(
+                        format!(
+                            "Array length found where operator expected at {} line {}, near \"{}$#{{}}\"\n\t(Missing operator before $#{{}}?)\nsyntax error at {} line {}, near \"{}$#\"{}{}",
+                            file, tok_line, prev_repr, file, tok_line, prev_repr, missing, suffix
+                        )
+                        .replace("$#{}", "$#{"),
+                    );
+                }
+                TokenKind::VarArray(name) => {
+                    let syn_near = if matches!(self.peek_at(1).kind, TokenKind::Eof) {
+                        format!("{}@{}\n", prev_repr, name)
+                    } else {
+                        format!("{}@{}", prev_repr, name)
+                    };
+                    return Some(format!(
+                        "Array found where operator expected at {} line {}, near \"{}@{}\"\n\t(Missing operator before @{}?)\nsyntax error at {} line {}, near \"{}\"{}",
+                        file, tok_line, prev_repr, name, name, file, tok_line, syn_near, suffix
+                    ));
+                }
+                TokenKind::At if matches!(self.peek_at(1).kind, TokenKind::LBrace) => {
+                    let unclosed = self.has_unclosed_brace_from(self.pos + 1);
+                    let missing = if unclosed {
+                        format!(
+                            "\nMissing right curly or square bracket at {} line {}, at end of line",
+                            file, tok_line
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return Some(
+                        format!(
+                            "Array found where operator expected at {} line {}, near \"{}@{{}}\"\n\t(Missing operator before @{{}}?)\nsyntax error at {} line {}, near \"{}@\"{}{}",
+                            file, tok_line, prev_repr, file, tok_line, prev_repr, missing, suffix
+                        )
+                        .replace("@{}", "@{"),
+                    );
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn collect_prior_strict_scalar_errors_cold(&self, file: &str) -> String {
+        let mut strict_on = false;
+        let mut declared: FxHashSet<&str> = FxHashSet::default();
+        let mut out = String::new();
+        let end = self.pos.min(self.tokens.len());
+        let mut i = 0usize;
+        while i < end {
+            match &self.tokens[i].kind {
+                TokenKind::Ident(w) if w == "use" => {
+                    if matches!(self.tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(m)) if m == "strict")
+                    {
+                        strict_on = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+                TokenKind::Ident(w) if w == "no" => {
+                    if matches!(self.tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(m)) if m == "strict")
+                    {
+                        strict_on = false;
+                        i += 2;
+                        continue;
+                    }
+                }
+                TokenKind::Ident(w) if matches!(w.as_str(), "my" | "our" | "state") => {
+                    if let Some(TokenKind::VarScalar(v)) = self.tokens.get(i + 1).map(|t| &t.kind) {
+                        declared.insert(v.as_str());
+                        i += 2;
+                        continue;
+                    }
+                }
+                TokenKind::VarScalar(v) if strict_on => {
+                    let is_special = v.contains("::")
+                        || v.starts_with('^')
+                        || v == "_"
+                        || v == "a"
+                        || v == "b"
+                        || v.bytes().all(|b| b.is_ascii_digit())
+                        || (v.len() == 1 && !v.as_bytes()[0].is_ascii_alphabetic());
+                    if !is_special && !declared.contains(v.as_str()) {
+                        out.push_str(&format!(
+                            "Global symbol \"${}\" requires explicit package name (did you forget to declare \"my ${}\"?) at {} line {}.\n",
+                            v, v, file, self.tokens[i].line
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn has_unclosed_brace_from(&self, start_pos: usize) -> bool {
+        let mut depth = 0isize;
+        let mut idx = start_pos;
+        while idx < self.tokens.len() {
+            match self.tokens[idx].kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        return false;
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {}
+            }
+            idx += 1;
+        }
+        depth > 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_builtin_call_args_cold(&mut self, word: &str, args: &[Expr], line: u32) -> Option<String> {
+        if matches!(word, "push" | "pop" | "shift" | "unshift") {
+            if let Some(first) = args.first() {
+                let bad_kind = match &first.kind {
+                    ExprKind::Var {
+                        sigil: VarSigil::Hash,
+                        name,
+                    } => Some(if self.lexical_hashes.contains(name) {
+                        "private hash"
+                    } else {
+                        "hash dereference"
+                    }),
+                    ExprKind::Var {
+                        sigil: VarSigil::Glob,
+                        ..
+                    } => Some("ref-to-glob cast"),
+                    _ => None,
+                };
+                if let Some(kind_str) = bad_kind {
+                    let near = if args.len() > 1 {
+                        format!("{};", expr_short_repr_cold(args.last().unwrap()))
+                    } else {
+                        format!("{};", expr_short_repr_cold(first))
+                    };
+                    self.deferred_errors.push((
+                        line,
+                        format!(
+                            "Type of arg 1 to {} must be array (not {}) at {} line {}, near \"{}\"",
+                            word, kind_str, self.current_file, line, near
+                        ),
+                    ));
+                    return None;
+                }
+            }
+        }
+        check_builtin_call_args(word, args, &self.current_file, line)
     }
 
     #[cold]
@@ -13195,6 +13676,49 @@ fn check_binding_lhs_modifiable(lhs: &Expr, op_desc: &str, file: &str, line: u32
         "Can't modify {} in {} at {} line {}.\n",
         what, op_desc, file, line
     ))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn expr_short_repr_cold(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Float(f) => f.to_string(),
+        ExprKind::Str(s) => format!("\"{}\"", s),
+        ExprKind::Bareword(w) => w.clone(),
+        ExprKind::Var { sigil, name } => {
+            let s = match sigil {
+                VarSigil::Scalar => "$",
+                VarSigil::Array => "@",
+                VarSigil::Hash => "%",
+                VarSigil::Code => "&",
+                VarSigil::Glob => "*",
+            };
+            format!("{}{}", s, name)
+        }
+        _ => String::new(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn record_lexical_hashes(e: &Expr, out: &mut FxHashSet<String>) {
+    match &e.kind {
+        ExprKind::Var {
+            sigil: VarSigil::Hash,
+            name,
+        } => {
+            out.insert(name.clone());
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                record_lexical_hashes(it, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cold]
