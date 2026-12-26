@@ -357,7 +357,8 @@ pub struct Compiler<'a> {
     current_file: String,
     state_counter: u32,
     sub_protos: FxHashMap<(SymId, SymId), String>,
-    sub_decl_protos: FxHashMap<(SymId, SymId), (Option<String>, usize)>,
+    sub_decl_protos: FxHashMap<(SymId, SymId), (Option<String>, usize, Option<u32>, usize)>,
+    synthetic_begin_count: usize,
     scalar_const_subs: FxHashSet<(SymId, SymId)>,
     pragma_const_subs: FxHashSet<(SymId, SymId)>,
     lvalue_subs: FxHashSet<(SymId, SymId)>,
@@ -418,6 +419,7 @@ impl<'a> Compiler<'a> {
             state_counter: 0,
             sub_protos: FxHashMap::default(),
             sub_decl_protos: FxHashMap::default(),
+            synthetic_begin_count: 0,
             scalar_const_subs: FxHashSet::default(),
             pragma_const_subs: FxHashSet::default(),
             lvalue_subs: FxHashSet::default(),
@@ -467,6 +469,7 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_initial_sub_protos(&mut self, protos: Vec<(SymId, SymId, String)>) {
         for (pkg, sym, proto) in protos {
             self.sub_protos.insert((pkg, sym), proto);
@@ -2206,9 +2209,14 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.sub_decl_protos.remove(&(pkg, short))
                 };
-                if let Some((ref decl_proto, _)) = prev_decl {
+                if let Some((ref decl_proto, _, _, _)) = prev_decl {
                     self.check_sub_proto_mismatch(pkg, short, decl_proto.as_ref(), if is_sig { None } else { clean_proto.as_ref() }, line);
                 }
+                let init_proto_before = if prev_decl.is_none() && self.initial_proto_subs.remove(&(pkg, short)) {
+                    self.sub_protos.get(&(pkg, short)).cloned()
+                } else {
+                    None
+                };
                 if is_lvalue_sub {
                     self.record_lvalue_kv_slice_sub(pkg, short, body);
                 }
@@ -2239,6 +2247,12 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.sub_protos.remove(&(pkg, short));
                 }
+                let def_proto_is_none = clean_proto.is_none() || is_sig;
+                if let Some(ref old_p) = init_proto_before {
+                    if def_proto_is_none && (self.cur().warnings_mask & warn_flags::PROTOTYPE_OFF) == 0 {
+                        self.emit_stub_proto_mismatch_begin(pkg, short, old_p, line);
+                    }
+                }
                 self.subs[fid as usize].proto = clean_proto;
                 if is_const {
                     self.subs[fid as usize].is_const_sub = true;
@@ -2258,13 +2272,23 @@ impl<'a> Compiler<'a> {
                         line,
                     );
                     self.cur().free_to(cr);
-                } else if let Some((_, stub_idx)) = prev_decl {
-                    if self
-                        .named_subs
-                        .get(stub_idx)
-                        .is_some_and(|e| e.0 == pkg && e.1 == short && e.3 == self.begin_ids.len())
+                } else if let Some((_, stub_idx, undef_begin_fid, decl_user_begins)) = prev_decl {
+                    let cur_user_begins = self.begin_ids.len().saturating_sub(self.synthetic_begin_count);
+                    if cur_user_begins == decl_user_begins
+                        && self
+                            .named_subs
+                            .get(stub_idx)
+                            .is_some_and(|e| e.0 == pkg && e.1 == short)
                     {
-                        self.named_subs[stub_idx] = (pkg, short, fid, self.begin_ids.len(), line);
+                        self.named_subs[stub_idx].2 = fid;
+                        self.named_subs[stub_idx].4 = line;
+                        if let Some(ub_fid) = undef_begin_fid {
+                            if let Some(ub_sub) = self.subs.get_mut(ub_fid as usize) {
+                                ub_sub.ops.clear();
+                                ub_sub.lines.clear();
+                                ub_sub.emit(Op::Return { src: 0, has_val: false, from_list: false }, line);
+                            }
+                        }
                     } else {
                         self.named_subs.push((pkg, short, fid, self.begin_ids.len(), line));
                     }
@@ -3638,6 +3662,7 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn maybe_emit_proto_warning(&mut self, sub_name: &str, proto: &str, line: u32) {
         if !(self.cur().uses_warnings && (self.cur().warnings_mask & warn_flags::ILLEGALPROTO) != 0) {
             return;
@@ -4453,43 +4478,43 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                let stub_idx = self.named_subs.len();
-                let stub_fid = if let Some(ref p) = recorded_proto {
-                    let sfid = self.subs.len() as u32;
-                    let mut stub = CompiledSub::new(sfid, short, pkg, self.file);
-                    stub.proto = Some(p.clone());
-                    let msg = format!(
-                        "Undefined subroutine &{}::{} called at {} line {}.\n",
-                        self.interner.resolve(pkg),
-                        self.interner.resolve(short),
-                        self.current_file,
-                        line
-                    );
-                    let midx = stub.add_const_str(msg);
-                    stub.emit(Op::LoadStr { dst: 0, idx: midx }, line);
-                    stub.emit(Op::ClearList, line);
-                    stub.emit(Op::PushList { src: 0 }, line);
-                    stub.emit(
-                        Op::CallBuiltin {
-                            dst: 1,
-                            id: BuiltinId::Die as u16,
-                            fh_reg: u16::MAX,
-                            ctx: Context::Void,
-                        },
-                        line,
-                    );
-                    stub.emit(Op::Return { src: 0, has_val: false, from_list: false }, line);
-                    stub.num_regs = 2;
-                    self.subs.push(stub);
-                    sfid
-                } else {
-                    u32::MAX
-                };
-                self.sub_decl_protos.insert((pkg, short), (recorded_proto, stub_idx));
+                let cur_user_begins = self.begin_ids.len().saturating_sub(self.synthetic_begin_count);
+                let mut updated_existing_stub = false;
+                if let Some(ref p) = recorded_proto {
+                    if let Some((prev_p, prev_idx, prev_ub, prev_ubegins)) = self.sub_decl_protos.get_mut(&(pkg, short)) {
+                        if *prev_ubegins == cur_user_begins && prev_ub.is_some() {
+                            if let Some(&(_, _, sfid, _, _)) = self.named_subs.get(*prev_idx) {
+                                if let Some(s) = self.subs.get_mut(sfid as usize) {
+                                    s.proto = Some(p.clone());
+                                    *prev_p = Some(p.clone());
+                                    updated_existing_stub = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !updated_existing_stub {
+                    let stub_idx = self.named_subs.len();
+                    let undef_begin_fid = if let Some(ref p) = recorded_proto {
+                        let sfid = self.subs.len() as u32;
+                        let mut stub = CompiledSub::new(sfid, short, pkg, self.file);
+                        stub.proto = Some(p.clone());
+                        stub.warnings_mask = warn_flags::PROTOTYPE_OFF | warn_flags::REDEFINE_OFF;
+                        stub.emit(Op::Return { src: 0, has_val: false, from_list: false }, line);
+                        stub.num_regs = 1;
+                        self.subs.push(stub);
+                        self.named_subs.push((pkg, short, sfid, self.begin_ids.len(), line));
+                        Some(self.emit_undef_sub_stub_begin(pkg, short, line))
+                    } else {
+                        self.named_subs.push((pkg, short, u32::MAX, self.begin_ids.len(), line));
+                        None
+                    };
+                    self.sub_decl_protos
+                        .insert((pkg, short), (recorded_proto, stub_idx, undef_begin_fid, cur_user_begins));
+                }
                 if apply_lvalue_attr {
                     self.emit_sub_lvalue_attr_begin(pkg, short, line);
                 }
-                self.named_subs.push((pkg, short, stub_fid, self.begin_ids.len(), line));
                 Ok(())
             }
             StmtKind::TryCatch {
@@ -13240,24 +13265,7 @@ impl<'a> Compiler<'a> {
                     }
                     ExprKind::Var { sigil: VarSigil::Hash, name } => {
                         if matches!(kind, DeclKind::Local) {
-                            self.compile_list_args(std::slice::from_ref(rhs), line)?;
-                            let tmp_list = self.cur().alloc_reg();
-                            self.cur().sub.emit(Op::NewArrayFromList { dst: tmp_list }, line);
-                            self.compile_decl(*kind, target, dst, line)?;
-                            let h_r = self.cur().alloc_reg();
-                            self.emit_load_container(VarSigil::Hash, name, h_r, line);
-                            self.cur().sub.emit(Op::ClearList, line);
-                            self.cur().sub.emit(Op::ArrayToList { arr: tmp_list }, line);
-                            if ctx == Context::Scalar {
-                                self.cur().sub.emit(Op::ListLen { dst }, line);
-                            }
-                            self.cur().sub.emit(Op::AssignListToHash { dst: h_r }, line);
-                            if ctx == Context::List {
-                                self.emit_container_result(h_r, true, ctx, dst, line);
-                            }
-                            self.cur().sub.emit(Op::ClearReg { reg: tmp_list }, line);
-                            self.cur().free_to(tmp_list);
-                            return Ok(());
+                            return self.compile_assign_local_hash_cold(*kind, target, name, rhs, ctx, dst, line);
                         }
                         let is_my_local = matches!(kind, DeclKind::My)
                             && !self.is_top_phase_lexical(VarSigil::Hash, name)
@@ -15767,6 +15775,121 @@ impl<'a> Compiler<'a> {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn compile_assign_local_hash_cold(
+        &mut self,
+        kind: DeclKind,
+        target: &Expr,
+        name: &str,
+        rhs: &Expr,
+        ctx: Context,
+        dst: Reg,
+        line: u32,
+    ) -> Result<(), String> {
+        self.compile_list_args(std::slice::from_ref(rhs), line)?;
+        let tmp_list = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::NewArrayFromList { dst: tmp_list }, line);
+        self.compile_decl(kind, target, dst, line)?;
+        let h_r = self.cur().alloc_reg();
+        self.emit_load_container(VarSigil::Hash, name, h_r, line);
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::ArrayToList { arr: tmp_list }, line);
+        if ctx == Context::Scalar {
+            self.cur().sub.emit(Op::ListLen { dst }, line);
+        }
+        self.cur().sub.emit(Op::AssignListToHash { dst: h_r }, line);
+        if ctx == Context::List {
+            self.emit_container_result(h_r, true, ctx, dst, line);
+        }
+        self.cur().sub.emit(Op::ClearReg { reg: tmp_list }, line);
+        self.cur().free_to(tmp_list);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn emit_undef_sub_stub_begin(&mut self, pkg: SymId, short: SymId, line: u32) -> u32 {
+        let fid = self.subs.len() as u32;
+        let begin_sym = self.interner.intern("BEGIN");
+        let mut sub = CompiledSub::new(fid, begin_sym, pkg, self.file);
+        sub.emit(
+            Op::LoadGlobal {
+                dst: 0,
+                sigil: GlobalSigil::Code,
+                pkg,
+                name: short,
+            },
+            line,
+        );
+        sub.emit(Op::LoadUndef { dst: 1 }, line);
+        sub.emit(
+            Op::IndexSet {
+                target: 0,
+                key: 1,
+                val: 1,
+                is_hash: false,
+            },
+            line,
+        );
+        sub.emit(Op::Return { src: 0, has_val: false, from_list: false }, line);
+        sub.num_regs = 2;
+        self.subs.push(sub);
+        self.push_begin_with_hints(fid);
+        self.synthetic_begin_count += 1;
+        fid
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn emit_stub_proto_mismatch_begin(&mut self, pkg: SymId, short: SymId, old_proto: &str, line: u32) {
+        let fid = self.subs.len() as u32;
+        let begin_sym = self.interner.intern("BEGIN");
+        let mut sub = CompiledSub::new(fid, begin_sym, pkg, self.file);
+        sub.emit(
+            Op::LoadGlobal {
+                dst: 0,
+                sigil: GlobalSigil::Code,
+                pkg,
+                name: short,
+            },
+            line,
+        );
+        sub.emit(Op::IsDefined { dst: 1, src: 0 }, line);
+        let j_skip = sub.emit(Op::JumpIfTrue { cond: 1, target: 0 }, line);
+        let msg = format!(
+            "Prototype mismatch: sub {}::{} ({}) vs none at {} line {}.\n",
+            self.interner.resolve(pkg),
+            self.interner.resolve(short),
+            old_proto,
+            self.current_file,
+            line
+        );
+        let midx = sub.add_const_str(msg);
+        sub.emit(Op::LoadStr { dst: 0, idx: midx }, line);
+        sub.emit(Op::ClearList, line);
+        sub.emit(Op::PushList { src: 0 }, line);
+        sub.emit(
+            Op::CallBuiltin {
+                dst: 1,
+                id: BuiltinId::Warn as u16,
+                fh_reg: u16::MAX,
+                ctx: Context::Void,
+            },
+            line,
+        );
+        let pc_skip = sub.ops.len() as u32;
+        sub.patch_jump(j_skip, pc_skip);
+        sub.emit(Op::Return { src: 0, has_val: false, from_list: false }, line);
+        sub.num_regs = 2;
+        self.subs.push(sub);
+        self.push_begin_with_hints(fid);
+        self.synthetic_begin_count += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn emit_sub_lvalue_attr_begin(&mut self, pkg: SymId, short: SymId, line: u32) {
         let cur_pkg = self.cur().package;
         let cur_pkg_str = self.interner.resolve(cur_pkg).to_owned();
@@ -16450,9 +16573,16 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn is_defined_non_lvalue_sub(&self, pkg: SymId, short: SymId) -> bool {
-        !self.lvalue_subs.contains(&(pkg, short))
-            && self.named_subs.iter().any(|&(p, s, fid, _, _)| p == pkg && s == short && fid != u32::MAX)
+        if self.lvalue_subs.contains(&(pkg, short)) {
+            return false;
+        }
+        let stub_idx = self.sub_decl_protos.get(&(pkg, short)).map(|&(_, idx, _, _)| idx);
+        self.named_subs
+            .iter()
+            .enumerate()
+            .any(|(i, &(p, s, fid, _, _))| p == pkg && s == short && fid != u32::MAX && stub_idx != Some(i))
     }
 
     #[cold]
@@ -19824,6 +19954,7 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn compile_user_sub_args_with_proto(
         &mut self,
         args: &[Expr],
@@ -20761,6 +20892,7 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn compile_map_grep(
         &mut self,
         is_map: bool,
@@ -20775,6 +20907,7 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn compile_map_grep_into(
         &mut self,
         is_map: bool,
@@ -22991,6 +23124,7 @@ struct ProtoEntry {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_proto_slots(proto: &str) -> Vec<ProtoEntry> {
     let mut out = Vec::new();
     let bytes = proto.as_bytes();
