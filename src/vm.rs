@@ -2004,7 +2004,8 @@ impl Vm {
                 }
             };
             let mut compiler = Compiler::new(&mut self.interner, eff_file);
-            compiler.emit_debug_lines = (debug_flags & 0x02) != 0;
+            let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
+            compiler.emit_debug_lines = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
             compiler.set_initial_pragmas(
                 self.initial_current_sub,
                 self.initial_bitwise,
@@ -29392,7 +29393,8 @@ impl Vm {
                 }
             };
             let mut compiler = Compiler::new(&mut self.interner, eff_file);
-            compiler.emit_debug_lines = (debug_flags & 0x02) != 0;
+            let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
+            compiler.emit_debug_lines = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
             compiler.set_initial_pragmas(
                 self.initial_current_sub,
                 self.initial_bitwise,

@@ -4324,3 +4324,116 @@ fn r15_parity_milestone_regression_tests() {
         "#,
     );
 }
+
+#[test]
+fn r16_vstr_debugline_final_parity_tests() {
+    assert_matches_perl(
+        "r16_vstr_debugline_final_parity_tests",
+        r#"
+            use strict;
+            use warnings;
+            use feature qw(lexical_subs state);
+            no warnings 'experimental::lexical_subs';
+
+            # 1. V-strings (op/ver.t 52/52, op/ref.t 254/254, op/tie.t 93/93)
+            my $v1 = 1.2.3;
+            my $v2 = v1.2_3;
+            my %vh = (v65 => 1, v65.66 => 2, 65.66.67 => 3);
+            my $vf = v102;
+            $vf =~ s/f/f/;
+            my %defh;
+            my $def_ref = sub { $_[0] = v3; ref \$defh{missing} }->($defh{missing});
+            my $vstr_ok = (
+                ref(\$v1) eq 'VSTRING'
+                && ref(\$v2) eq 'VSTRING'
+                && ref(\v1) eq 'VSTRING'
+                && sprintf("%vd", $v2) eq '1.23'
+                && exists $vh{v65}
+                && exists $vh{"AB"}
+                && exists $vh{"ABC"}
+                && ref(\$vf) eq 'SCALAR'
+                && $def_ref eq 'VSTRING'
+            ) ? 1 : 0;
+
+            # 2. op/ref.t temp-reg MYHASH::DESTROY & LIFO block unwind order
+            my @destroy_log;
+            {
+                package R16HashObj;
+                sub DESTROY { push @destroy_log, $_[0]{tag}; }
+            }
+            {
+                our $r16_h = { FOO => "BAR", ABC => "XYZ", tag => "h" };
+                my $joined = join("", sort values %$r16_h);
+                my $obj = bless $r16_h, "R16HashObj";
+                undef $obj;
+                $r16_h = "gone";
+                push @destroy_log, "after:$joined";
+            }
+            {
+                our $r16_loc;
+                my $m1 = bless { tag => "my" }, "R16HashObj";
+                local $r16_loc = bless { tag => "loc" }, "R16HashObj";
+                1;
+            }
+            my $ref_ok = (join(",", @destroy_log) eq "h,after:BARXYZh,loc,my") ? 1 : 0;
+
+            # 3. op/lexsub.t #149/#150: inherited lexical stub AUTOLOAD
+            my $autoload_got = "";
+            {
+                my sub r16_stub;
+                *R16Super::blah = \&r16_stub;
+                sub R16Super::AUTOLOAD { $autoload_got = $R16Super::AUTOLOAD; }
+                our @R16Sub_ISA;
+                @R16Sub::ISA = ('R16Super');
+                R16Sub->blah;
+            }
+            my $lexauto_ok = ($autoload_got eq "R16Super::blah") ? 1 : 0;
+
+            # 4. op/gv.t #280-#282: gv_downgrade compact -> full -> compact & ::sub in eval
+            our $gvd_seen = "";
+            sub r16_record { $gvd_seen = shift; }
+            my ($gvd_pre, $gvd_full, $gvd_post);
+            {
+                package R16GvDowngrade;
+                use constant FOO => 1;
+                $gvd_pre = "$R16GvDowngrade::{FOO}" =~ /SCALAR/ ? 1 : 0;
+                eval q{
+                    my $x = \&FOO;
+                    ::r16_record "$R16GvDowngrade::{FOO}";
+                };
+                $gvd_full = $gvd_seen =~ /^\*/ ? 1 : 0;
+                $gvd_post = "$R16GvDowngrade::{FOO}" =~ /SCALAR/ ? 1 : 0;
+            }
+            my $gvd_ok = ($gvd_pre && $gvd_full && $gvd_post) ? 1 : 0;
+
+            # 5. run/switchd-78586.t: $^P = 0x122 eval line tracing & (eval N)[file:line]
+            our @dbg_lines;
+            our $dbg_eval_fmt = 0;
+            {
+                package DB;
+                sub DB {
+                    my ($p, $f, $l) = caller;
+                    if ($f =~ /^\(eval \d+\)\[.+:\d+\]$/) {
+                        $dbg_eval_fmt = 1;
+                        push @dbg_lines, $l;
+                    }
+                }
+            }
+            {
+                local $^P = 0x122;
+                local $DB::single = 1;
+                my $b = 0;
+                eval "++\$b;\n{\n  ++\$b;\n}\n++\$b;\n";
+            }
+            my $dbg_ok = ($dbg_eval_fmt && join(" ", @dbg_lines) eq "1 3 3 5") ? 1 : 0;
+
+            print join(" || ",
+                "VSTR=$vstr_ok",
+                "REF=$ref_ok",
+                "LEXAUTO=$lexauto_ok",
+                "GVD=$gvd_ok",
+                "DBG=$dbg_ok",
+            ), "\n";
+        "#,
+    );
+}

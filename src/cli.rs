@@ -1125,15 +1125,7 @@ fn emit_debugger_preamble(
             }
         }
     }
-    if !body.trim().is_empty() {
-        let sq_name = file_name.replace('\\', "\\\\").replace('\'', "\\'");
-        // Wrapped in `package DB;` so a runtime `Op::DebugLine` hook skips this
-        // preamble check once `DB::DB` is defined, while preserving `-d:nodb` checks.
-        pre.push_str(&format!(
-            "{{ package DB; die 'No DB::DB routine defined at {} line 1.' . \"\\n\" if ($^P & 0x02) && !defined(&DB::DB); }}\n",
-            sq_name
-        ));
-    }
+    let _ = (file_name, body);
 }
 
 #[cold]
@@ -1823,20 +1815,14 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         vm.heap.release(v);
     }
 
-    // Initialize `$^P`, `$DB::single = 1` (and `$ENV{PERL5DB}` for `-d:Mod`) when `-d` / `-d:Mod` is active
+    // Initialize `$^P` (and `$ENV{PERL5DB}` for `-d:Mod`) when `-d` / `-d:Mod` is active;
+    // `$DB::single = 1` is initialized in `Vm::init_debugger_before_run_cold` after BEGIN/use.
     if let Some(ref dbg) = cfg.debugger {
         let p_sym = vm.interner.intern("^P");
         vm.set_global_scalar(
             SymId::MAIN,
             p_sym,
             crate::value::Value::from_i48_unchecked(0x73f),
-        );
-        let db_pkg = vm.interner.intern("DB");
-        let single_sym = vm.interner.intern("single");
-        vm.set_global_scalar(
-            db_pkg,
-            single_sym,
-            crate::value::Value::from_i48_unchecked(1),
         );
         if let DebuggerSpec::Module {
             mod_name,
