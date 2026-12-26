@@ -5551,17 +5551,29 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
             let next = chars[i + 1];
             // ${var} form
             if next == '{' {
-                let mut end = i + 2;
-                let mut depth = 1;
-                while end < chars.len() && depth > 0 {
-                    if chars[end] == '{' {
-                        depth += 1;
-                    } else if chars[end] == '}' {
-                        depth -= 1;
+                let mut fast_end: Option<usize> = None;
+                let mut k = i + 2;
+                if k < chars.len()
+                    && (chars[k].is_ascii_alphanumeric()
+                        || chars[k] == '_'
+                        || chars[k] == ':'
+                        || chars[k] == '\''
+                        || chars[k] == '^')
+                {
+                    let is_caret = chars[k] == '^';
+                    k += 1;
+                    while k < chars.len()
+                        && (chars[k].is_ascii_alphanumeric()
+                            || chars[k] == '_'
+                            || (!is_caret && (chars[k] == ':' || chars[k] == '\'')))
+                    {
+                        k += 1;
                     }
-                    end += 1;
+                    if chars.get(k) == Some(&'}') {
+                        fast_end = Some(k + 1);
+                    }
                 }
-                if depth == 0 {
+                if let Some(end) = fast_end.or_else(|| scan_interp_brace_end_char(raw, &chars, i + 1)) {
                     if !lit.is_empty() {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
@@ -7389,6 +7401,31 @@ fn has_empty_var_brace_subscript(pattern: &str) -> bool {
 
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn validate_interp_charname_cold(inner: &str, line: u32) -> Result<(), String> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() || trimmed.starts_with("U+") || trimmed.starts_with("u+") {
+        return Ok(());
+    }
+    if let Some(pos) = inner.find("  ") {
+        let before = &inner[..pos + 2];
+        let after = &inner[pos + 2..];
+        return Err(format!(
+            "charnames alias definitions may not contain a sequence of multiple spaces; marked by <-- HERE in \\N{{{}<-- HERE {}}} at - line {}, within string\nExecution of - aborted due to compilation errors.",
+            before, after, line
+        ));
+    }
+    if let Some(pos) = inner.find('\u{00A0}') {
+        let end_ch = pos + '\u{00A0}'.len_utf8();
+        return Err(format!(
+            "Invalid character in \\N{{...}}; marked by <-- HERE in \\N{{{}<-- HERE {}}} at - line {}, within string\nExecution of - aborted due to compilation errors.",
+            &inner[..end_ch], &inner[end_ch..], line
+        ));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn check_interp_str_syntax(
     raw: &str,
     line: u32,
@@ -7476,6 +7513,8 @@ fn check_interp_str_syntax(
                                     }
                                 }
                             }
+                            let inner: String = chars[i + 3..end].iter().collect();
+                            validate_interp_charname_cold(&inner, line)?;
                         } else {
                             return Err(format!(
                                 "Missing braces on \\N{{}} at - line {}, within string",
@@ -9950,5 +9989,63 @@ mod re_code_block_tests {
                 RawInterpPart::Lit("{1,2}".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn dollar_brace_interp_respects_quoted_unbalanced_braces() {
+        assert_eq!(
+            tokenize_interp_regex(r#"^a${\'(??{"{"})'}$"#),
+            vec![
+                RawInterpPart::Lit("^a".to_owned()),
+                RawInterpPart::ExprCode(r#"${\'(??{"{"})'}"#.to_owned()),
+                RawInterpPart::Lit("$".to_owned()),
+            ]
+        );
+        assert_eq!(
+            tokenize_interp_str(r#"x${\'(??{"a{"})'}y"#),
+            vec![
+                RawInterpPart::Lit("x".to_owned()),
+                RawInterpPart::ExprCode(r#"${\'(??{"a{"})'}"#.to_owned()),
+                RawInterpPart::Lit("y".to_owned()),
+            ]
+        );
+        assert_eq!(
+            tokenize_interp_regex(r#"${foo}"#),
+            vec![RawInterpPart::VarScalar("foo".to_owned())]
+        );
+        // Single-letter/two-letter quote-like names inside `${...}` are variable names,
+        // not `q}` / `m}` / `s}` / `qq}` quote operators (pat_re_eval #297..#384).
+        assert_eq!(
+            tokenize_interp_str(r#"${q}A${m}B${s}C${qq}D"#),
+            vec![
+                RawInterpPart::VarScalar("q".to_owned()),
+                RawInterpPart::Lit("A".to_owned()),
+                RawInterpPart::VarScalar("m".to_owned()),
+                RawInterpPart::Lit("B".to_owned()),
+                RawInterpPart::VarScalar("s".to_owned()),
+                RawInterpPart::Lit("C".to_owned()),
+                RawInterpPart::VarScalar("qq".to_owned()),
+                RawInterpPart::Lit("D".to_owned()),
+            ]
+        );
+        assert_eq!(
+            tokenize_interp_str(r#"${^X}"#),
+            vec![RawInterpPart::VarScalar("^X".to_owned())]
+        );
+    }
+
+    #[test]
+    fn validate_interp_charname_rejects_double_space_and_nbsp() {
+        let e1 = check_interp_str_syntax(r"\N{TOO  MANY SPACES}", 1, false, false).unwrap_err();
+        assert!(
+            e1.contains("charnames alias definitions may not contain a sequence of multiple spaces"),
+            "got: {e1}"
+        );
+        let e2 = check_interp_str_syntax("\\N{NBSP\u{00A0}SEPARATED\u{00A0}SPACE}", 1, false, false)
+            .unwrap_err();
+        assert!(e2.contains(r"Invalid character in \N{...}"), "got: {e2}");
+        assert!(check_interp_str_syntax(r"\N{LATIN SMALL LETTER A}", 1, false, false).is_ok());
+        assert!(check_interp_str_syntax(r"\N{U+0041}", 1, false, false).is_ok());
+        assert!(check_interp_str_syntax(r"\N{}", 1, false, false).is_ok());
     }
 }
