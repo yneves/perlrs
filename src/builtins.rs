@@ -4989,6 +4989,7 @@ enum TieTarget {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn resolve_tie_target(vm: &mut Vm, v: Value, create_handle_io: bool) -> Option<TieTarget> {
     if let Some((b, l)) = v.as_small_str() {
         let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -5049,6 +5050,9 @@ fn resolve_tie_target(vm: &mut Vm, v: Value, create_handle_io: bool) -> Option<T
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -5115,6 +5119,23 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         .or_else(|| vm.find_sub_in_pkg(SymId::UNIVERSAL, method_sym));
     let obj = if let Some(code) = code_opt {
         vm.call_value(code, margs, Context::Scalar)?
+    } else if let Some((owner_pkg, al)) = mro
+        .iter()
+        .find_map(|&c| vm.find_sub_in_pkg(c, SymId::AUTOLOAD).map(|cv| (c, cv)))
+        .or_else(|| {
+            vm.find_sub_in_pkg(SymId::UNIVERSAL, SymId::AUTOLOAD)
+                .map(|cv| (SymId::UNIVERSAL, cv))
+        })
+    {
+        let full = format!(
+            "{}::{}",
+            vm.interner.resolve(pkg_sym),
+            vm.interner.resolve(method_sym)
+        );
+        let sv = vm.heap.alloc_str(full);
+        vm.set_global_scalar(owner_pkg, SymId::AUTOLOAD, sv);
+        vm.heap.release(sv);
+        vm.call_value(al, margs, Context::Scalar)?
     } else {
         for a in margs {
             vm.heap.release(a);
@@ -5174,6 +5195,9 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(obj)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
@@ -5217,6 +5241,9 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::ONE)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
@@ -6717,6 +6744,9 @@ pub fn perl_vec_get(s: &str, off: usize, bits: usize) -> u64 {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_vec_set(s: &mut String, off: usize, bits: usize, val: u64) {
     let mut bytes = perl_str_to_raw_bytes(s, false);
     match bits {
@@ -7293,6 +7323,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_underscore_handle(vm: &Vm, v: Value) -> bool {
     if let Some((b, l)) = v.as_small_str() {
         return l == 1 && b[0] == b'_';
@@ -7314,6 +7345,7 @@ fn is_underscore_handle(vm: &Vm, v: Value) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_explicit_fh_arg(vm: &Vm, v: Value) -> bool {
     let Some(id) = v.as_heap() else {
         return false;
@@ -7330,6 +7362,7 @@ fn is_explicit_fh_arg(vm: &Vm, v: Value) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_unopened_bareword_fh(name: &str) -> bool {
     if name.is_empty() || name.contains('/') || name.contains('.') || name.contains('\0') {
         return false;
@@ -7343,6 +7376,7 @@ fn is_unopened_bareword_fh(name: &str) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stat_metadata_to_fields(m: &fs::Metadata) -> [i64; 13] {
     #[cfg(unix)]
     {
@@ -7918,6 +7952,7 @@ fn do_stat_resolve(
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_stat_or_lstat(
     vm: &mut Vm,
     is_lstat: bool,
@@ -8342,6 +8377,7 @@ fn eval_file_test_l_on_fh(vm: &mut Vm, operand: Value, fh_name: Option<String>) 
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
     if is_underscore_handle(vm, operand) {
         let prev_ov = LAST_STAT.with(|c| c.borrow().last_overloaded_obj);
@@ -9851,6 +9887,9 @@ fn parse_pack_mods_checked(
     Ok((eff, bang))
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_pack_mods(chars: &[char], i: &mut usize) -> (PackEndian, bool) {
     let mut end = PackEndian::Native;
     let mut bang = false;
@@ -9983,6 +10022,9 @@ fn pack_template_byte_len(chars: &[char], base_off: usize) -> usize {
     len
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_pack_count_with_flag(chars: &[char], i: &mut usize) -> (bool, usize, bool) {
     if *i < chars.len() && chars[*i] == '*' {
         *i += 1;
@@ -10030,6 +10072,9 @@ fn parse_pack_count_with_flag(chars: &[char], i: &mut usize) -> (bool, usize, bo
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_pack_count(chars: &[char], i: &mut usize) -> (bool, usize) {
     let (star, count, _) = parse_pack_count_with_flag(chars, i);
     (star, count)
@@ -10037,6 +10082,7 @@ fn parse_pack_count(chars: &[char], i: &mut usize) -> (bool, usize) {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn pack_arg_i128(vm: &Vm, ch: char, args: &[Value], ai: &mut usize) -> VmResult<i128> {
     let val = args.get(*ai).copied().unwrap_or(Value::ZERO);
     *ai += 1;
@@ -10066,6 +10112,9 @@ fn pack_arg_i128(vm: &Vm, ch: char, args: &[Value], ai: &mut usize) -> VmResult<
     Ok(val.to_i64(&vm.heap) as i128)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn pack_int_for_len(ch: char, endian: PackEndian, len: usize, out: &mut Vec<u8>) {
     match ch {
         'C' | 'c' => out.push(len as u8),
@@ -10244,6 +10293,9 @@ fn utf8_byte_to_char_idx(chars: &[char], start_char: usize, byte_delta: usize) -
     idx
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn encode_ber(mut v: u128, out: &mut Vec<u8>) {
     if v == 0 {
         out.push(0);
@@ -10266,6 +10318,182 @@ fn encode_ber(mut v: u128, out: &mut Vec<u8>) {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn encode_ber_decimal_str(digs: &str, out: &mut Vec<u8>) {
+    let trimmed = digs.trim_start_matches('0');
+    if trimmed.is_empty() {
+        out.push(0);
+        return;
+    }
+    let mut digits: Vec<u8> = trimmed.bytes().map(|b| b - b'0').collect();
+    let mut ber_rev: Vec<u8> = Vec::new();
+    while !digits.is_empty() {
+        let mut rem: u32 = 0;
+        let mut next: Vec<u8> = Vec::with_capacity(digits.len());
+        for &d in &digits {
+            let cur = rem * 10 + (d as u32);
+            let q = (cur / 128) as u8;
+            rem = cur % 128;
+            if !next.is_empty() || q != 0 {
+                next.push(q);
+            }
+        }
+        ber_rev.push(rem as u8);
+        digits = next;
+    }
+    for j in (0..ber_rev.len()).rev() {
+        let b = ber_rev[j] | if j > 0 { 0x80 } else { 0 };
+        out.push(b);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn encode_ber_f64_large(f: f64, out: &mut Vec<u8>) {
+    let bits = f.to_bits();
+    let exp = (((bits >> 52) & 0x7FF) as i32) - 1023;
+    let mant: u64 = (1u64 << 52) | (bits & 0x000F_FFFF_FFFF_FFFF);
+    let shift = (exp - 52) as usize;
+    let total_bits = (exp as usize) + 1;
+    let n_chunks = total_bits.div_ceil(7);
+    for chunk_idx in (0..n_chunks).rev() {
+        let lo = chunk_idx * 7;
+        let mut byte = 0u8;
+        for b in 0..7 {
+            let bit_pos = lo + b;
+            if bit_pos >= shift && bit_pos - shift < 53 && ((mant >> (bit_pos - shift)) & 1) != 0 {
+                byte |= 1u8 << b;
+            }
+        }
+        if chunk_idx > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn pack_ber_value(vm: &Vm, val: Value, out: &mut Vec<u8>) -> VmResult<()> {
+    if let Some(iv) = val.as_exact_i128(&vm.heap) {
+        if iv < 0 {
+            return Err(vm.err_at("Cannot compress negative numbers in pack"));
+        }
+        encode_ber(iv as u128, out);
+        return Ok(());
+    }
+    let f = val.to_f64(&vm.heap);
+    if !f.is_finite() {
+        let label = if f.is_nan() {
+            "NaN"
+        } else if f.is_sign_negative() {
+            "-Inf"
+        } else {
+            "Inf"
+        };
+        return Err(vm.err_at_cur_parts("Cannot compress ", label, " in pack"));
+    }
+    if f < 0.0 {
+        return Err(vm.err_at("Cannot compress negative numbers in pack"));
+    }
+    // Check if value is a string (unwrapping ScalarCell)
+    let mut cur = val;
+    while let Some(id) = cur.as_heap() {
+        if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(id) {
+            cur = *inner;
+        } else {
+            break;
+        }
+    }
+    let str_opt: Option<String> = if let Some((b, l)) = cur.as_small_str() {
+        Some(String::from_utf8_lossy(&b[..l]).into_owned())
+    } else if let Some(id) = cur.as_heap() {
+        match vm.heap.get(id) {
+            Some(HeapObj::Str(s)) => Some(s.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(s) = str_opt {
+        let trimmed = s.trim_matches(|c: char| {
+            matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+        });
+        let digits_part = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        if !digits_part.is_empty() && digits_part.bytes().all(|b| b.is_ascii_digit()) {
+            encode_ber_decimal_str(digits_part, out);
+            return Ok(());
+        }
+        if f >= 18446744073709551616.0 {
+            return Err(vm.err_at("Can only compress unsigned integers in pack"));
+        }
+        encode_ber(f.trunc() as u128, out);
+        return Ok(());
+    }
+    if f < 18446744073709551616.0 {
+        encode_ber(f.trunc() as u128, out);
+    } else {
+        encode_ber_f64_large(f, out);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn unpack_ber_value(vm: &mut Vm, bytes: &[u8], pos: &mut usize) -> VmResult<Option<Value>> {
+    if *pos >= bytes.len() {
+        return Ok(None);
+    }
+    let start = *pos;
+    let mut terminated = false;
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        if (b & 0x80) == 0 {
+            terminated = true;
+            break;
+        }
+    }
+    if !terminated {
+        *pos = start;
+        return Err(vm.err_at("Unterminated compressed integer in unpack"));
+    }
+    let ber = &bytes[start..*pos];
+    let mut acc: u64 = 0;
+    let mut fits_u64 = true;
+    for &b in ber {
+        if acc > (u64::MAX >> 7) {
+            fits_u64 = false;
+            break;
+        }
+        acc = (acc << 7) | ((b & 0x7F) as u64);
+    }
+    if fits_u64 {
+        return Ok(Some(Value::from_i128(acc as i128, &mut vm.heap)));
+    }
+    let mut dec: Vec<u8> = vec![0];
+    for &b in ber {
+        let mut carry: u32 = (b & 0x7F) as u32;
+        for d in dec.iter_mut() {
+            let v = (*d as u32) * 128 + carry;
+            *d = (v % 10) as u8;
+            carry = v / 10;
+        }
+        while carry > 0 {
+            dec.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    let s: String = dec.iter().rev().map(|&d| (b'0' + d) as char).collect();
+    Ok(Some(vm.heap.alloc_str(s)))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_pack_str(vm: &Vm, tmpl: &str, args: &[Value]) -> VmResult<(String, bool)> {
     let chars: Vec<char> = tmpl.chars().collect();
     let mut out_bytes = Vec::new();
@@ -10296,6 +10524,9 @@ fn perl_pack_str(vm: &Vm, tmpl: &str, args: &[Value]) -> VmResult<(String, bool)
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn promote_bytes_to_utf8_chars(out_bytes: &mut Vec<u8>, out_chars: &mut String, is_utf8: &mut bool) {
     if !*is_utf8 {
         for &b in out_bytes.iter() {
@@ -10786,11 +11017,9 @@ fn perl_pack_slice(
             'w' => {
                 let limit = if star { args.len().saturating_sub(*ai) } else { count };
                 for _ in 0..limit {
-                    let v = pack_arg_i128(vm, ch, args, ai)?;
-                    if v < 0 {
-                        return Err(vm.err_at("Cannot compress negative numbers in pack"));
-                    }
-                    encode_ber(v as u128, target);
+                    let val = args.get(*ai).copied().unwrap_or(Value::ZERO);
+                    *ai += 1;
+                    pack_ber_value(vm, val, target)?;
                 }
             }
             'H' | 'h' => {
@@ -11132,6 +11361,7 @@ fn decode_one_perl_utf8(vm: &mut Vm, bytes: &[u8], pos: &mut usize) -> Option<u6
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> VmResult<Vec<Value>> {
     let chars: Vec<char> = tmpl.chars().collect();
     let data_chars: Vec<char> = data.chars().collect();
@@ -11144,7 +11374,8 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
     let utf8_bytes = ext_utf8.as_deref().unwrap_or_else(|| data.as_bytes());
     let mut out = Vec::new();
     let mut pos = 0usize;
-    let mut u0_mode = false;
+    let mut u0_mode = is_cur_bytes_mode(vm)
+        && (data_is_utf8 || data.chars().any(|c| (c as u32) > 0xFF));
     let mut c0_mode = false;
     let mut group_bases = vec![0usize];
     perl_unpack_slice(
@@ -11788,14 +12019,10 @@ fn perl_unpack_slice(
                     count
                 };
                 for _ in 0..limit {
-                    if eff_ch == 'w' && *pos < bytes.len() {
-                        let before = *pos;
-                        if let Some(v) = unpack_one_int(bytes, pos, eff_ch, endian, is_bang) {
-                            out.push(Value::from_i128(v, &mut vm.heap));
-                        } else if before < bytes.len() {
-                            return Err(vm.err_at("Unterminated compressed integer in unpack"));
-                        } else {
-                            break;
+                    if eff_ch == 'w' {
+                        match unpack_ber_value(vm, bytes, pos)? {
+                            Some(v) => out.push(v),
+                            None => break,
                         }
                     } else {
                         let Some(v) = unpack_one_int(bytes, pos, eff_ch, endian, is_bang) else {
