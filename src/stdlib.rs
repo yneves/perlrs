@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
@@ -2302,8 +2303,14 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             vm.re_loaded = true;
             register_native(vm, pkg, "import", re_import, false);
             register_native(vm, pkg, "unimport", re_unimport, false);
-            register_native(vm, pkg, "is_regexp", re_is_regexp, false);
-            register_native(vm, pkg, "regexp_pattern", re_regexp_pattern, false);
+            let is_re_sym = vm.interner.intern("is_regexp");
+            if vm.find_sub_in_pkg(pkg, is_re_sym).is_none() {
+                register_native(vm, pkg, "is_regexp", re_is_regexp, false);
+            }
+            let pat_sym = vm.interner.intern("regexp_pattern");
+            if vm.find_sub_in_pkg(pkg, pat_sym).is_none() {
+                register_native(vm, pkg, "regexp_pattern", re_regexp_pattern, false);
+            }
             register_native(vm, pkg, "optimization", re_optimization, false);
             register_native(vm, pkg, "regmust", re_regmust, false);
             let ok_id = vm.get_global_array(pkg, SymId::EXPORT_OK);
@@ -3221,6 +3228,8 @@ longsize=8\n\
 intsize=4\n\
 shortsize=2\n\
 doublesize=8\n\
+d_longdbl=define\n\
+longdblsize=8\n\
 lseeksize=8\n\
 nvsize=8\n\
 ptrsize=8\n\
@@ -5350,6 +5359,46 @@ fn effective_caller_warnings_mask(vm: &Vm, depth: usize) -> u32 {
     mask
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn warnings_category_enabled(vm: &mut Vm, cat: &str, mask: u32) -> bool {
+    match cat {
+        "reserved" => {
+            (mask & warn_flags::SYNTAX) != 0
+                && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
+                && vm.get_live_hint_str("__perlrs_no_warn_reserved").is_none()
+        }
+        "imprecision" => {
+            (mask & warn_flags::IMPRECISION) != 0 && (mask & warn_flags::IMPRECISION_OFF) == 0
+        }
+        "taint" => (mask & warn_flags::TAINT) != 0 && (mask & warn_flags::TAINT_OFF) == 0,
+        "misc" => (mask & warn_flags::MISC) != 0 && (mask & warn_flags::MISC_OFF) == 0,
+        "redefine" => (mask & warn_flags::REDEFINE) != 0 && (mask & warn_flags::REDEFINE_OFF) == 0,
+        "prototype" => {
+            (mask & warn_flags::PROTOTYPE) != 0 && (mask & warn_flags::PROTOTYPE_OFF) == 0
+        }
+        "utf8" | "non_unicode" | "surrogate" | "nonchar" => {
+            (mask & warn_flags::UTF8) != 0 && (mask & warn_flags::UTF8_OFF) == 0
+        }
+        "experimental::regex_sets" => (mask & warn_flags::REGEX_SETS_OFF) == 0,
+        "experimental::uniprop_wildcards" => (mask & warn_flags::UNIPROP_WILDCARDS_OFF) == 0,
+        "experimental::const_attr" => (mask & warn_flags::CONST_ATTR_OFF) == 0,
+        "experimental::try" => (mask & warn_flags::TRY_OFF) == 0,
+        "experimental" => {
+            let all_exp = warn_flags::CONST_ATTR_OFF
+                | warn_flags::TRY_OFF
+                | warn_flags::REGEX_SETS_OFF
+                | warn_flags::UNIPROP_WILDCARDS_OFF;
+            (mask & all_exp) != all_exp
+        }
+        _ => {
+            let bits = crate::bytecode::warn_flags::from_category(cat);
+            bits != 0 && (mask & bits) != 0
+        }
+    }
+}
+
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn warnings_enabled(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let cat = args
@@ -5357,14 +5406,11 @@ fn warnings_enabled(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_else(|| "all".to_owned());
     let mask = effective_caller_warnings_mask(vm, 0);
-    if cat == "reserved" {
-        let on = (mask & warn_flags::SYNTAX) != 0
-            && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
-            && vm.get_live_hint_str("__perlrs_no_warn_reserved").is_none();
-        return Ok(if on { Value::ONE } else { Value::FALSE });
-    }
-    let bits = crate::bytecode::warn_flags::from_category(&cat);
-    Ok(if (mask & bits) != 0 { Value::ONE } else { Value::FALSE })
+    Ok(if warnings_category_enabled(vm, &cat, mask) {
+        Value::ONE
+    } else {
+        Value::FALSE
+    })
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -5375,14 +5421,11 @@ fn warnings_enabled_at(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
         .unwrap_or_else(|| "all".to_owned());
     let depth = args.get(1).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
     let mask = effective_caller_warnings_mask(vm, depth);
-    if cat == "reserved" {
-        let on = (mask & warn_flags::SYNTAX) != 0
-            && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
-            && vm.get_live_hint_str("__perlrs_no_warn_reserved").is_none();
-        return Ok(if on { Value::ONE } else { Value::FALSE });
-    }
-    let bits = crate::bytecode::warn_flags::from_category(&cat);
-    Ok(if (mask & bits) != 0 { Value::ONE } else { Value::FALSE })
+    Ok(if warnings_category_enabled(vm, &cat, mask) {
+        Value::ONE
+    } else {
+        Value::FALSE
+    })
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -8484,32 +8527,843 @@ fn b_walkoptree(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 // Filter::Util::Call (source filter interface)
 // =========================================================================
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn filter_util_add(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Ok(Value::ONE)
+enum FilterSource {
+    RawLines(VecDeque<String>),
+    IncFilter {
+        fh_lines: VecDeque<String>,
+        code: Value,
+        state: Option<Value>,
+    },
+    IncGenerator {
+        code: Value,
+        state: Option<Value>,
+        eof: bool,
+    },
+}
+
+struct FilterLayer {
+    callback: Value,
+    pending: String,
+    eof: bool,
+}
+
+struct FilterStream {
+    source: FilterSource,
+    base_pending: String,
+    base_eof: bool,
+    layers: Vec<FilterLayer>,
+    /// Index of the filter layer currently executing (`layers.len()` when
+    /// pulling from the top of the stack; decremented as each layer calls
+    /// `filter_read` to pull from the layer immediately below it).
+    active_depth: usize,
+}
+
+thread_local! {
+    static FILTER_UTIL_STREAMS: RefCell<FxHashMap<usize, Vec<FilterStream>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn filter_util_del(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Ok(Value::ONE)
+fn split_lines_deque(source: &str) -> VecDeque<String> {
+    if source.is_empty() {
+        return VecDeque::new();
+    }
+    source.split_inclusive('\n').map(|s| s.to_owned()).collect()
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn filter_util_read(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Ok(Value::ZERO)
+fn filter_release_stream(vm: &mut Vm, stream: FilterStream) {
+    match stream.source {
+        FilterSource::RawLines(_) => {}
+        FilterSource::IncFilter { code, state, .. }
+        | FilterSource::IncGenerator { code, state, .. } => {
+            vm.heap.release(code);
+            if let Some(st) = state {
+                vm.heap.release(st);
+            }
+        }
+    }
+    for layer in stream.layers {
+        vm.heap.release(layer.callback);
+    }
+}
+
+/// Push a new source filter stream backed by raw remaining source text.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
+    let key = vm as *const Vm as usize;
+    let lines = split_lines_deque(&remaining_source);
+    let base_eof = lines.is_empty();
+    let stream = FilterStream {
+        source: FilterSource::RawLines(lines),
+        base_pending: String::new(),
+        base_eof,
+        layers: Vec::new(),
+        active_depth: 0,
+    };
+    FILTER_UTIL_STREAMS.with(|m| {
+        m.borrow_mut().entry(key).or_default().push(stream);
+    });
+}
+
+/// Push a new source filter stream backed by `@INC` filehandle lines plus an
+/// optional upstream `@INC` filter coderef and state value.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_push_inc_stream(
+    vm: &mut Vm,
+    fh_lines: Vec<String>,
+    filter_code: Option<Value>,
+    state: Option<Value>,
+) {
+    let key = vm as *const Vm as usize;
+    let deque: VecDeque<String> = fh_lines.into_iter().collect();
+    let base_eof = deque.is_empty();
+    let source = if let Some(code) = filter_code {
+        vm.heap.retain(code);
+        if let Some(st) = state {
+            vm.heap.retain(st);
+        }
+        FilterSource::IncFilter {
+            fh_lines: deque,
+            code,
+            state,
+        }
+    } else {
+        FilterSource::RawLines(deque)
+    };
+    let stream = FilterStream {
+        source,
+        base_pending: String::new(),
+        base_eof,
+        layers: Vec::new(),
+        active_depth: 0,
+    };
+    FILTER_UTIL_STREAMS.with(|m| {
+        m.borrow_mut().entry(key).or_default().push(stream);
+    });
+}
+
+/// Push a new source filter stream backed by an `@INC` generator coderef.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_push_inc_generator(vm: &mut Vm, gen_code: Value, state: Option<Value>) {
+    let key = vm as *const Vm as usize;
+    vm.heap.retain(gen_code);
+    if let Some(st) = state {
+        vm.heap.retain(st);
+    }
+    let stream = FilterStream {
+        source: FilterSource::IncGenerator {
+            code: gen_code,
+            state,
+            eof: false,
+        },
+        base_pending: String::new(),
+        base_eof: false,
+        layers: Vec::new(),
+        active_depth: 0,
+    };
+    FILTER_UTIL_STREAMS.with(|m| {
+        m.borrow_mut().entry(key).or_default().push(stream);
+    });
+}
+
+/// Pop the active source filter stream and release all retained `Value`s.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_pop_stream(vm: &mut Vm) {
+    let key = vm as *const Vm as usize;
+    let popped = FILTER_UTIL_STREAMS.with(|m| {
+        let mut map = m.borrow_mut();
+        let res = map.get_mut(&key).and_then(|v| v.pop());
+        if map.get(&key).is_some_and(|v| v.is_empty()) {
+            map.remove(&key);
+        }
+        res
+    });
+    if let Some(stream) = popped {
+        filter_release_stream(vm, stream);
+    }
+}
+
+/// Fast check whether the topmost source stream has any `Filter::Util::Call` filters installed.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_has_active_filters(vm: &Vm) -> bool {
+    let key = vm as *const Vm as usize;
+    FILTER_UTIL_STREAMS.with(|m| {
+        m.borrow()
+            .get(&key)
+            .and_then(|v| v.last())
+            .is_some_and(|s| !s.layers.is_empty())
+    })
+}
+
+/// Extract either one line (`size == None`, up to and including the first `\n`)
+/// or up to `n` characters (`size == Some(n)`) from `buf`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn filter_take_chunk(buf: &mut String, size: Option<usize>) -> Option<String> {
+    if buf.is_empty() {
+        return None;
+    }
+    match size {
+        None => {
+            if let Some(nl) = buf.find('\n') {
+                let tail = buf.split_off(nl + 1);
+                let chunk = std::mem::replace(buf, tail);
+                Some(chunk)
+            } else {
+                Some(std::mem::take(buf))
+            }
+        }
+        Some(limit) => {
+            if limit == 0 {
+                return Some(String::new());
+            }
+            let mut split_byte = buf.len();
+            let mut count = 0usize;
+            for (idx, ch) in buf.char_indices() {
+                if count == limit {
+                    split_byte = idx;
+                    break;
+                }
+                count += 1;
+                split_byte = idx + ch.len_utf8();
+            }
+            let tail = buf.split_off(split_byte);
+            let chunk = std::mem::replace(buf, tail);
+            Some(chunk)
+        }
+    }
+}
+
+/// Refill base pending buffer (layer 0) from `FilterSource` by at least one chunk.
+/// Preserves caller's `$_` around any upstream `@INC` coderef invocation.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
+    let key = vm as *const Vm as usize;
+    enum BaseAction {
+        Done(bool),
+        RunIncFilter {
+            line: String,
+            code: Value,
+            state: Option<Value>,
+        },
+        RunIncGen {
+            code: Value,
+            state: Option<Value>,
+        },
+    }
+
+    loop {
+        let action = FILTER_UTIL_STREAMS.with(|m| {
+            let mut map = m.borrow_mut();
+            let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
+                return BaseAction::Done(false);
+            };
+            if stream.base_eof {
+                return BaseAction::Done(false);
+            }
+            match &mut stream.source {
+                FilterSource::RawLines(lines) => {
+                    if let Some(line) = lines.pop_front() {
+                        stream.base_pending.push_str(&line);
+                        if lines.is_empty() {
+                            stream.base_eof = true;
+                        }
+                        BaseAction::Done(true)
+                    } else {
+                        stream.base_eof = true;
+                        BaseAction::Done(false)
+                    }
+                }
+                FilterSource::IncFilter {
+                    fh_lines,
+                    code,
+                    state,
+                } => {
+                    if let Some(line) = fh_lines.pop_front() {
+                        let c = *code;
+                        let s = *state;
+                        BaseAction::RunIncFilter {
+                            line,
+                            code: c,
+                            state: s,
+                        }
+                    } else {
+                        stream.base_eof = true;
+                        BaseAction::Done(false)
+                    }
+                }
+                FilterSource::IncGenerator { code, state, eof } => {
+                    if *eof {
+                        stream.base_eof = true;
+                        BaseAction::Done(false)
+                    } else {
+                        BaseAction::RunIncGen {
+                            code: *code,
+                            state: *state,
+                        }
+                    }
+                }
+            }
+        });
+
+        match action {
+            BaseAction::Done(got) => return Ok(got),
+            BaseAction::RunIncFilter { line, code, state } => {
+                let saved_topic = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+                vm.heap.retain(saved_topic);
+                let lv = vm.heap.alloc_str(line);
+                vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, lv);
+                vm.heap.release(lv);
+                let mut call_args = vec![Value::ZERO];
+                if let Some(st) = state {
+                    vm.heap.retain(st);
+                    call_args.push(st);
+                }
+                vm.heap.retain(code);
+                let res = vm.call_value(code, call_args, Context::Scalar);
+                vm.heap.release(code);
+                let rv = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
+                        vm.heap.release(saved_topic);
+                        return Err(e);
+                    }
+                };
+                let keep = !rv.is_defined(&vm.heap) || rv.is_truthy(&vm.heap);
+                vm.heap.release(rv);
+                let produced = if keep {
+                    let cur = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+                    if cur.is_defined(&vm.heap) {
+                        Some(cur.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                    } else {
+                        Some(String::new())
+                    }
+                } else {
+                    None
+                };
+                vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
+                vm.heap.release(saved_topic);
+
+                let has_data = FILTER_UTIL_STREAMS.with(|m| {
+                    let mut map = m.borrow_mut();
+                    let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
+                        return Some(false);
+                    };
+                    match produced {
+                        Some(chunk) => {
+                            stream.base_pending.push_str(&chunk);
+                            if !stream.base_pending.is_empty() {
+                                Some(true)
+                            } else {
+                                None
+                            }
+                        }
+                        None => {
+                            stream.base_eof = true;
+                            Some(false)
+                        }
+                    }
+                });
+                if let Some(done) = has_data {
+                    return Ok(done);
+                }
+            }
+            BaseAction::RunIncGen { code, state } => {
+                let saved_topic = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+                vm.heap.retain(saved_topic);
+                let empty = Value::from_small_str("").unwrap();
+                vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, empty);
+                let mut call_args = vec![Value::ZERO];
+                if let Some(st) = state {
+                    vm.heap.retain(st);
+                    call_args.push(st);
+                }
+                vm.heap.retain(code);
+                let res = vm.call_value(code, call_args, Context::Scalar);
+                vm.heap.release(code);
+                let rv = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
+                        vm.heap.release(saved_topic);
+                        return Err(e);
+                    }
+                };
+                let keep = rv.is_truthy(&vm.heap);
+                vm.heap.release(rv);
+                let produced = if keep {
+                    let cur = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+                    if cur.is_defined(&vm.heap) {
+                        Some(cur.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                    } else {
+                        Some(String::new())
+                    }
+                } else {
+                    None
+                };
+                vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
+                vm.heap.release(saved_topic);
+
+                let has_data = FILTER_UTIL_STREAMS.with(|m| {
+                    let mut map = m.borrow_mut();
+                    let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
+                        return Some(false);
+                    };
+                    match produced {
+                        Some(chunk) => {
+                            stream.base_pending.push_str(&chunk);
+                            if !stream.base_pending.is_empty() {
+                                Some(true)
+                            } else {
+                                None
+                            }
+                        }
+                        None => {
+                            if let FilterSource::IncGenerator { eof, .. } = &mut stream.source {
+                                *eof = true;
+                            }
+                            stream.base_eof = true;
+                            Some(false)
+                        }
+                    }
+                });
+                if let Some(done) = has_data {
+                    return Ok(done);
+                }
+            }
+        }
+    }
+}
+
+/// Invoke a single `Filter::Util::Call` layer callback (`CODE` ref or object with `->filter()`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn filter_invoke_callback(vm: &mut Vm, cb: Value) -> VmResult<i64> {
+    let is_code = cb
+        .as_heap()
+        .and_then(|id| vm.heap.get(id))
+        .is_some_and(|o| matches!(o, HeapObj::Closure { .. }));
+    let res = if is_code {
+        vm.heap.retain(cb);
+        let r = vm.call_value(cb, Vec::new(), Context::Scalar);
+        vm.heap.release(cb);
+        r
+    } else if let Some(pkg) = cb.as_heap().and_then(|id| vm.heap.blessed(id)).or_else(|| {
+        cb.as_ref_target(&vm.heap)
+            .and_then(|tid| vm.heap.blessed(tid))
+    }) {
+        if let Some(method) = attributes_find_mro_method(vm, pkg, "filter") {
+            vm.heap.retain(cb);
+            vm.heap.retain(method);
+            let r = vm.call_value(method, vec![cb], Context::Scalar);
+            vm.heap.release(method);
+            r
+        } else {
+            return Err(vm.err_at_cur("Can't locate object method \"filter\""));
+        }
+    } else {
+        return Err(vm.err_at_cur("Filter::Util::Call callback is not a CODE ref or object"));
+    };
+    let rv = res?;
+    let status = rv.to_i64(&vm.heap);
+    vm.heap.release(rv);
+    Ok(status)
+}
+
+/// Read one chunk (`size == None` => 1 line, `size == Some(n)` => up to `n` chars)
+/// from layer `depth` (`0` = base source, `k > 0` = `layers[k - 1]`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn filter_read_at_depth(
+    vm: &mut Vm,
+    depth: usize,
+    size: Option<usize>,
+) -> VmResult<(i64, Option<String>)> {
+    let key = vm as *const Vm as usize;
+    if depth == 0 {
+        loop {
+            let taken = FILTER_UTIL_STREAMS.with(|m| {
+                let mut map = m.borrow_mut();
+                let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
+                    return (None, true);
+                };
+                if let Some(size_n) = size {
+                    if !stream.base_pending.is_empty() {
+                        return (filter_take_chunk(&mut stream.base_pending, Some(size_n)), false);
+                    }
+                } else if stream.base_pending.contains('\n')
+                    || (!stream.base_pending.is_empty() && stream.base_eof)
+                {
+                    return (filter_take_chunk(&mut stream.base_pending, None), false);
+                }
+                (None, stream.base_eof)
+            });
+            if let Some(chunk) = taken.0 {
+                let status = if chunk.is_empty() { 0 } else { chunk.len() as i64 };
+                return Ok((status, Some(chunk)));
+            }
+            if taken.1 {
+                return Ok((0, None));
+            }
+            let got = filter_refill_base(vm)?;
+            if !got {
+                // Flush any remaining partial line without trailing '\n'
+                let tail = FILTER_UTIL_STREAMS.with(|m| {
+                    let mut map = m.borrow_mut();
+                    let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
+                        return None;
+                    };
+                    filter_take_chunk(&mut stream.base_pending, size)
+                });
+                if let Some(chunk) = tail {
+                    let status = if chunk.is_empty() { 0 } else { chunk.len() as i64 };
+                    return Ok((status, Some(chunk)));
+                }
+                return Ok((0, None));
+            }
+        }
+    }
+
+    let layer_idx = depth - 1;
+    loop {
+        let ready = FILTER_UTIL_STREAMS.with(|m| {
+            let mut map = m.borrow_mut();
+            let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
+                return Err(0i64);
+            };
+            let Some(layer) = stream.layers.get_mut(layer_idx) else {
+                return Err(-2i64);
+            };
+            if let Some(size_n) = size {
+                if !layer.pending.is_empty() {
+                    return Ok(filter_take_chunk(&mut layer.pending, Some(size_n)));
+                }
+            } else if layer.pending.contains('\n') || (!layer.pending.is_empty() && layer.eof) {
+                return Ok(filter_take_chunk(&mut layer.pending, None));
+            }
+            if layer.eof {
+                return Err(0i64);
+            }
+            Ok(None)
+        });
+
+        match ready {
+            Ok(Some(chunk)) => {
+                let status = if chunk.is_empty() { 0 } else { chunk.len() as i64 };
+                return Ok((status, Some(chunk)));
+            }
+            Err(0) => return Ok((0, None)),
+            Err(-2) => return filter_read_at_depth(vm, layer_idx, size),
+            Err(code) => return Ok((code, None)),
+            Ok(None) => {}
+        }
+
+        // Pull next chunk from `layers[layer_idx]` with `active_depth = layer_idx`
+        // so that `filter_read()` inside the callback reads from `layer_idx` (upstream).
+        let (cb, prev_depth) = match FILTER_UTIL_STREAMS.with(|m| {
+            let mut map = m.borrow_mut();
+            let stream = map.get_mut(&key)?.last_mut()?;
+            let cb = stream.layers.get(layer_idx)?.callback;
+            let pd = stream.active_depth;
+            stream.active_depth = layer_idx;
+            Some((cb, pd))
+        }) {
+            Some(pair) => pair,
+            None => return Ok((0, None)),
+        };
+
+        let saved_topic = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+        vm.heap.retain(saved_topic);
+        let empty = Value::from_small_str("").unwrap();
+        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, empty);
+
+        let call_res = filter_invoke_callback(vm, cb);
+
+        let produced = {
+            let cur = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+            if cur.is_defined(&vm.heap) {
+                cur.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            } else {
+                String::new()
+            }
+        };
+        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
+        vm.heap.release(saved_topic);
+
+        // Restore `active_depth` even on error
+        FILTER_UTIL_STREAMS.with(|m| {
+            if let Some(stream) = m.borrow_mut().get_mut(&key).and_then(|v| v.last_mut()) {
+                stream.active_depth = prev_depth.min(stream.layers.len());
+            }
+        });
+
+        let status = call_res?;
+        if status < 0 {
+            return Ok((status, None));
+        }
+
+        let after_eof = FILTER_UTIL_STREAMS.with(|m| {
+            let mut map = m.borrow_mut();
+            let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
+                return true;
+            };
+            if let Some(layer) = stream.layers.get_mut(layer_idx) {
+                if !produced.is_empty() {
+                    layer.pending.push_str(&produced);
+                }
+                if status == 0 {
+                    layer.eof = true;
+                }
+                layer.eof && layer.pending.is_empty()
+            } else {
+                // Filter removed itself via `filter_del()` during invocation;
+                // deliver any text it already placed in `$_`.
+                if !produced.is_empty() {
+                    if layer_idx == 0 {
+                        stream.base_pending.insert_str(0, &produced);
+                    } else if let Some(prev_l) = stream.layers.get_mut(layer_idx - 1) {
+                        prev_l.pending.insert_str(0, &produced);
+                    }
+                }
+                false
+            }
+        });
+        if after_eof {
+            return Ok((0, None));
+        }
+        // If the layer deleted itself via `filter_del()`, fall through to its upstream.
+        let still_exists = FILTER_UTIL_STREAMS.with(|m| {
+            m.borrow()
+                .get(&key)
+                .and_then(|v| v.last())
+                .is_some_and(|s| layer_idx < s.layers.len())
+        });
+        if !still_exists {
+            return filter_read_at_depth(vm, layer_idx, size);
+        }
+    }
+}
+
+/// Pull a single filtered line (`size == None`) or up to `size` chars through
+/// the topmost filter stack of the active stream.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_read_chunk(vm: &mut Vm, size: Option<usize>) -> VmResult<Option<String>> {
+    let key = vm as *const Vm as usize;
+    let top_depth = FILTER_UTIL_STREAMS.with(|m| {
+        let mut map = m.borrow_mut();
+        let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
+            return None;
+        };
+        let d = stream.layers.len();
+        stream.active_depth = d;
+        Some(d)
+    });
+    let Some(depth) = top_depth else {
+        return Ok(None);
+    };
+    let (status, chunk) = filter_read_at_depth(vm, depth, size)?;
+    if status < 0 {
+        return Err(vm.err_at_cur("Source filter returned error"));
+    }
+    Ok(chunk)
+}
+
+/// Drain the entire remaining stream through all active `Filter::Util::Call` layers
+/// and return the concatenated filtered Perl source string.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn filter_util_drain_filtered(vm: &mut Vm) -> VmResult<String> {
+    let mut out = String::new();
+    for _ in 0..1_000_000 {
+        match filter_util_read_chunk(vm, None)? {
+            Some(chunk) => out.push_str(&chunk),
+            None => break,
+        }
+    }
+    Ok(out)
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn filter_util_read_exact(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Ok(Value::ZERO)
+fn filter_util_add(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cb = args.first().copied().unwrap_or(Value::UNDEF);
+    if !cb.is_defined(&vm.heap) {
+        return Ok(Value::UNDEF);
+    }
+    let key = vm as *const Vm as usize;
+    vm.heap.retain(cb);
+    FILTER_UTIL_STREAMS.with(|m| {
+        let mut map = m.borrow_mut();
+        let stack = map.entry(key).or_default();
+        if stack.is_empty() {
+            stack.push(FilterStream {
+                source: FilterSource::RawLines(VecDeque::new()),
+                base_pending: String::new(),
+                base_eof: true,
+                layers: Vec::new(),
+                active_depth: 0,
+            });
+        }
+        let stream = stack.last_mut().unwrap();
+        stream.layers.push(FilterLayer {
+            callback: cb,
+            pending: String::new(),
+            eof: false,
+        });
+        stream.active_depth = stream.layers.len();
+    });
+    vm.heap.retain(cb);
+    Ok(cb)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn filter_util_del(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let key = vm as *const Vm as usize;
+    let removed = FILTER_UTIL_STREAMS.with(|m| {
+        let mut map = m.borrow_mut();
+        let stream = map.get_mut(&key)?.last_mut()?;
+        if stream.layers.is_empty() {
+            return None;
+        }
+        let idx = if stream.active_depth < stream.layers.len() {
+            stream.active_depth
+        } else {
+            stream.layers.len() - 1
+        };
+        let layer = stream.layers.remove(idx);
+        if stream.active_depth > stream.layers.len() {
+            stream.active_depth = stream.layers.len();
+        }
+        Some(layer)
+    });
+    if let Some(layer) = removed {
+        vm.heap.release(layer.callback);
+        Ok(Value::ONE)
+    } else {
+        Ok(Value::ZERO)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn filter_util_read(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let size = args
+        .first()
+        .filter(|v| v.is_defined(&vm.heap))
+        .map(|v| v.to_i64(&vm.heap))
+        .filter(|&n| n > 0)
+        .map(|n| n as usize);
+    let key = vm as *const Vm as usize;
+    let depth = FILTER_UTIL_STREAMS.with(|m| {
+        m.borrow()
+            .get(&key)
+            .and_then(|v| v.last())
+            .map(|s| s.active_depth)
+    });
+    let Some(read_depth) = depth else {
+        return Ok(Value::ZERO);
+    };
+    let (status, chunk_opt) = filter_read_at_depth(vm, read_depth, size)?;
+    if let Some(chunk) = chunk_opt {
+        let cur = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+        let mut combined = if cur.is_defined(&vm.heap) {
+            cur.to_perl_string(&vm.heap, &vm.interner).into_owned()
+        } else {
+            String::new()
+        };
+        combined.push_str(&chunk);
+        let nv = vm.heap.alloc_str(combined);
+        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, nv);
+        vm.heap.release(nv);
+    }
+    Ok(Value::from_i48_unchecked(status))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn filter_util_read_exact(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let target = args
+        .first()
+        .filter(|v| v.is_defined(&vm.heap))
+        .map(|v| v.to_i64(&vm.heap))
+        .unwrap_or(0);
+    if target <= 0 {
+        return Ok(Value::ZERO);
+    }
+    let key = vm as *const Vm as usize;
+    let depth = FILTER_UTIL_STREAMS.with(|m| {
+        m.borrow()
+            .get(&key)
+            .and_then(|v| v.last())
+            .map(|s| s.active_depth)
+    });
+    let Some(read_depth) = depth else {
+        return Ok(Value::ZERO);
+    };
+    let mut remaining = target as usize;
+    let mut collected = String::new();
+    while remaining > 0 {
+        let (status, chunk_opt) = filter_read_at_depth(vm, read_depth, Some(remaining))?;
+        if status < 0 {
+            return Ok(Value::from_i48_unchecked(status));
+        }
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let chars_read = chunk.chars().count();
+        collected.push_str(&chunk);
+        remaining = remaining.saturating_sub(chars_read);
+        if status == 0 {
+            break;
+        }
+    }
+    if collected.is_empty() {
+        return Ok(Value::ZERO);
+    }
+    let cur = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+    let mut combined = if cur.is_defined(&vm.heap) {
+        cur.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    } else {
+        String::new()
+    };
+    let total_len = collected.len() as i64;
+    combined.push_str(&collected);
+    let nv = vm.heap.alloc_str(combined);
+    vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, nv);
+    vm.heap.release(nv);
+    Ok(Value::from_i48_unchecked(total_len))
 }
 
 // =========================================================================
@@ -15030,11 +15884,12 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                             let was_lv = attributes_sub_has_lvalue(vm, tid, &cur_reg);
                             let is_defined = match vm.heap.get(tid) {
                                 Some(HeapObj::Closure { func_id, .. }) => {
-                                    (*func_id & 0x8000_0000) != 0
-                                        || vm
-                                            .subs
-                                            .get(*func_id as usize)
-                                            .is_some_and(|s| !s.ops.is_empty())
+                                    *func_id != u32::MAX
+                                        && ((*func_id & 0x8000_0000) != 0
+                                            || vm
+                                                .subs
+                                                .get(*func_id as usize)
+                                                .is_some_and(|s| !s.ops.is_empty()))
                                 }
                                 _ => false,
                             };
@@ -15093,44 +15948,54 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                             });
                             if !negated {
                                 if !was_const {
-                                    let is_anon = match vm.heap.get(tid) {
-                                        Some(HeapObj::Closure { func_id, .. })
-                                            if (*func_id & 0x8000_0000) == 0 =>
+                                    let anon_info = match vm.heap.get(tid) {
+                                        Some(HeapObj::Closure { func_id, upvalues, .. })
+                                            if *func_id != u32::MAX
+                                                && (*func_id & 0x8000_0000) == 0 =>
                                         {
-                                            vm.subs
-                                                .get(*func_id as usize)
-                                                .is_some_and(|s| s.name == SymId::EMPTY)
+                                            vm.subs.get(*func_id as usize).and_then(|s| {
+                                                (s.name == SymId::EMPTY).then_some((
+                                                    *func_id as usize,
+                                                    upvalues.len(),
+                                                    s.upvalues.len(),
+                                                ))
+                                            })
                                         }
-                                        _ => false,
+                                        _ => None,
                                     };
-                                    if is_anon {
-                                        vm.heap.retain(svref);
-                                        let saved_list = std::mem::take(&mut vm.list_buf);
-                                        let saved_lw = vm.list_written;
-                                        let res = vm.call_value(svref, Vec::new(), Context::List);
-                                        let items = std::mem::take(&mut vm.list_buf);
-                                        vm.list_buf = saved_list;
-                                        vm.list_written = saved_lw;
-                                        vm.heap.release(svref);
-                                        let rv = res?;
-                                        vm.heap.release(rv);
-                                        let entry = if items.len() == 1 {
-                                            SubEntry::Constant(items.into_iter().next().unwrap())
-                                        } else {
-                                            SubEntry::ConstantList(items)
-                                        };
-                                        let new_idx = vm.native_entries.len();
-                                        vm.native_entries.push(entry);
-                                        let new_fid = 0x8000_0000 | (new_idx as u32);
-                                        let mut old_upvals = Vec::new();
-                                        if let Some(HeapObj::Closure { func_id, upvalues, .. }) =
-                                            vm.heap.get_mut(tid)
-                                        {
-                                            *func_id = new_fid;
-                                            old_upvals = std::mem::take(upvalues);
+                                    if let Some((orig_fid, have_upvals, need_upvals)) = anon_info {
+                                        if let Some(sub) = vm.subs.get_mut(orig_fid) {
+                                            sub.is_const_sub = true;
                                         }
-                                        for uid in old_upvals {
-                                            vm.heap.release_id(uid);
+                                        if have_upvals >= need_upvals {
+                                            vm.heap.retain(svref);
+                                            let saved_list = std::mem::take(&mut vm.list_buf);
+                                            let saved_lw = vm.list_written;
+                                            let res = vm.call_value(svref, Vec::new(), Context::List);
+                                            let items = std::mem::take(&mut vm.list_buf);
+                                            vm.list_buf = saved_list;
+                                            vm.list_written = saved_lw;
+                                            vm.heap.release(svref);
+                                            let rv = res?;
+                                            vm.heap.release(rv);
+                                            let entry = if items.len() == 1 {
+                                                SubEntry::Constant(items.into_iter().next().unwrap())
+                                            } else {
+                                                SubEntry::ConstantList(items)
+                                            };
+                                            let new_idx = vm.native_entries.len();
+                                            vm.native_entries.push(entry);
+                                            let new_fid = 0x8000_0000 | (new_idx as u32);
+                                            let mut old_upvals = Vec::new();
+                                            if let Some(HeapObj::Closure { func_id, upvalues, .. }) =
+                                                vm.heap.get_mut(tid)
+                                            {
+                                                *func_id = new_fid;
+                                                old_upvals = std::mem::take(upvalues);
+                                            }
+                                            for uid in old_upvals {
+                                                vm.heap.release_id(uid);
+                                            }
                                         }
                                     } else if misc_warn_on {
                                         vm.emit_runtime_warning(format!(
@@ -15147,6 +16012,14 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                     });
                                 }
                             } else {
+                                if let Some(HeapObj::Closure { func_id, .. }) = vm.heap.get(tid) {
+                                    let fid = *func_id;
+                                    if fid != u32::MAX && (fid & 0x8000_0000) == 0 {
+                                        if let Some(sub) = vm.subs.get_mut(fid as usize) {
+                                            sub.is_const_sub = false;
+                                        }
+                                    }
+                                }
                                 ATTR_REGISTRY.with(|reg| {
                                     if let Some(entry) = reg.borrow_mut().get_mut(&(vm_addr, tid.0, gen)) {
                                         entry.retain(|x| x != "const");
@@ -15193,8 +16066,10 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                     file, line
                                 ));
                             }
-                            ensure_shared_proxy_packages(vm);
-                            let _ = share_gc_id(vm, tid, false);
+                            if vm.has_inc("threads/shared.pm") {
+                                ensure_shared_proxy_packages(vm);
+                                let _ = share_gc_id(vm, tid, false);
+                            }
                             ATTR_REGISTRY.with(|reg| {
                                 let mut map = reg.borrow_mut();
                                 let entry = map.entry((vm_addr, tid.0, gen)).or_default();
@@ -16641,5 +17516,222 @@ mod gap04_tests {
         clear_vm_thread_group_id(&vm2);
         let slow_res = slow_thr.join().unwrap().unwrap().unwrap();
         assert_eq!(slow_res, "[\\x{0042}]");
+    }
+
+    #[test]
+    fn filter_util_call_line_block_exact_preserve_and_stacking() {
+        ensure_hooks();
+        let mut vm = crate::Vm::new();
+        vm.capture_stdout = Some(Vec::new());
+        vm.capture_stderr = Some(Vec::new());
+
+        // 1. Simple rot13 filter + filter_read()
+        vm.run_source(
+            r#"
+            use Filter::Util::Call;
+            sub rot13_filter {
+                filter_add(sub {
+                    my $status = filter_read();
+                    tr/A-Za-z/N-ZA-Mn-za-m/;
+                    $status;
+                });
+            }
+            "#,
+            "-e",
+        )
+        .unwrap();
+        filter_util_push_stream(&mut vm, "cnff(\"uryyb\");\n".to_owned());
+        assert!(!filter_util_has_active_filters(&vm));
+        vm.run_source("rot13_filter();", "-e").unwrap();
+        assert!(filter_util_has_active_filters(&vm));
+        let out = filter_util_drain_filtered(&mut vm).unwrap();
+        filter_util_pop_stream(&mut vm);
+        assert_eq!(out, "pass(\"hello\");\n");
+
+        // 2. Upstream @INC filter + downstream filter_add preserving existing `$_`
+        let inc_rot13 = vm
+            .run_source_in_file(
+                r#"
+                sub { tr/A-Za-z/N-ZA-Mn-za-m/; return; }
+                "#,
+                "-e",
+                SymId::MAIN,
+            )
+            .unwrap();
+        filter_util_push_inc_stream(
+            &mut vm,
+            vec!["pass(\"twice\");\n".to_owned()],
+            Some(inc_rot13),
+            None,
+        );
+        vm.heap.release(inc_rot13);
+        vm.run_source(
+            r#"
+            filter_add(sub {
+                my $prev = $_;
+                my $test = "fzrt!";
+                $_ = $test;
+                my $status = filter_read();
+                my $got = substr $_, 0, length $test, '';
+                die "clobbered: got=$got" unless $got eq $test;
+                tr/A-Za-z/N-ZA-Mn-za-m/;
+                $_ = $prev . $_;
+                $status;
+            });
+            "#,
+            "-e",
+        )
+        .unwrap();
+        let out2 = filter_util_drain_filtered(&mut vm).unwrap();
+        filter_util_pop_stream(&mut vm);
+        assert_eq!(out2, "pass(\"twice\");\n");
+
+        // 3. Block mode `filter_read(1)` + line mode 1-newline cap on multi-line upstream
+        let inc_triple = vm
+            .run_source_in_file(r#"sub { $_ .= $_ . $_; return; }"#, "-e", SymId::MAIN)
+            .unwrap();
+        filter_util_push_inc_stream(
+            &mut vm,
+            vec!["line1\n".to_owned()],
+            Some(inc_triple),
+            None,
+        );
+        vm.heap.release(inc_triple);
+        vm.run_source(
+            r#"
+            filter_add(sub {
+                my $out = $_;
+                $_ = '';
+                my $st = filter_read();
+                my $nl = tr/\n//;
+                die "too many newlines: $nl" if $nl > 1;
+                $_ = $out . $_ if defined $out;
+                $st;
+            });
+            "#,
+            "-e",
+        )
+        .unwrap();
+        let out3 = filter_util_drain_filtered(&mut vm).unwrap();
+        filter_util_pop_stream(&mut vm);
+        assert_eq!(out3, "line1\nline1\nline1\n");
+
+        // 4. Block mode `filter_read(2)` and `filter_read_exact(4)` and `filter_del()`
+        filter_util_push_stream(&mut vm, "abcdef\n".to_owned());
+        vm.run_source(
+            r#"
+            filter_add(sub {
+                my $st = filter_read(2);
+                die "too long: " . length($_) if length($_) > 2;
+                $_ = uc($_);
+                $st;
+            });
+            "#,
+            "-e",
+        )
+        .unwrap();
+        let chunk_a = filter_util_read_chunk(&mut vm, Some(2)).unwrap().unwrap();
+        assert_eq!(chunk_a, "AB");
+        let chunk_rest = filter_util_drain_filtered(&mut vm).unwrap();
+        filter_util_pop_stream(&mut vm);
+        assert_eq!(chunk_rest, "CDEF\n");
+
+        filter_util_push_stream(&mut vm, "12\n34\n56\n".to_owned());
+        vm.run_source(
+            r#"
+            filter_add(sub {
+                my $st = filter_read_exact(4);
+                filter_del();
+                $st;
+            });
+            "#,
+            "-e",
+        )
+        .unwrap();
+        let exact_out = filter_util_drain_filtered(&mut vm).unwrap();
+        filter_util_pop_stream(&mut vm);
+        assert_eq!(exact_out, "12\n34\n56\n");
+    }
+
+    #[test]
+    fn r10_lane5_re_no_redefine_config_longdbl_warnings_and_attrs() {
+        ensure_hooks();
+        let mut vm = crate::Vm::new();
+        vm.capture_stdout = Some(Vec::new());
+        vm.capture_stderr = Some(Vec::new());
+
+        // 1. re::is_regexp / re::regexp_pattern do not emit redefine warnings
+        vm.run_source(
+            r#"
+            use warnings;
+            use re;
+            use re qw(is_regexp regexp_pattern);
+            use re 'strict';
+            print is_regexp(qr/abc/) ? "1" : "0";
+            "#,
+            "-e",
+        )
+        .unwrap();
+        let stderr = String::from_utf8_lossy(vm.capture_stderr.as_ref().unwrap());
+        assert!(
+            !stderr.contains("redefined"),
+            "unexpected re redefine warning: {stderr}"
+        );
+        let stdout = String::from_utf8_lossy(vm.capture_stdout.as_ref().unwrap());
+        assert_eq!(stdout, "1");
+
+        // 2. Config{longdblsize} == 8 and matches length(pack("D", 0))
+        vm.capture_stdout = Some(Vec::new());
+        vm.run_source(
+            r#"
+            use Config;
+            print "$Config{d_longdbl}:$Config{longdblsize}:" . length(pack("D", 0));
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm.capture_stdout.as_ref().unwrap()),
+            "define:8:8"
+        );
+
+        // 3. warnings::enabled for imprecision and experimental::*
+        vm.capture_stdout = Some(Vec::new());
+        vm.run_source(
+            r#"
+            use warnings 'imprecision';
+            my $a = warnings::enabled('imprecision') ? 1 : 0;
+            my $b = warnings::enabled('experimental::regex_sets') ? 1 : 0;
+            my $c = warnings::enabled('experimental::uniprop_wildcards') ? 1 : 0;
+            print "$a:$b:$c";
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm.capture_stdout.as_ref().unwrap()),
+            "1:1:1"
+        );
+
+        // 4. attributes::import('lvalue') on stub does not warn; :shared without threads::shared does not tie
+        vm.capture_stdout = Some(Vec::new());
+        vm.capture_stderr = Some(Vec::new());
+        vm.run_source(
+            r#"
+            use warnings;
+            my $w = '';
+            local $SIG{__WARN__} = sub { $w .= shift };
+            use attributes __PACKAGE__, \&undef_stub_r10, 'lvalue';
+            my %h :shared;
+            $h{e}++;
+            print "$w|", (tied(%h) ? "TIED" : "PLAIN"), "|$h{e}";
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm.capture_stdout.as_ref().unwrap()),
+            "|PLAIN|1"
+        );
     }
 }

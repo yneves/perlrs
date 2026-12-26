@@ -1076,7 +1076,7 @@ fn emit_debugger_preamble(
                     pre.push_str(code);
                     pre.push_str(
                         "\n;\n\
-                         delete $::SIG{__WARN__} if defined $::SIG{__WARN__} && $::SIG{__WARN__} == $__perlrs_db_wh;\n",
+                         { package DB; delete $::SIG{__WARN__} if defined $::SIG{__WARN__} && $::SIG{__WARN__} == $__perlrs_db_wh; }\n",
                     );
                 } else {
                     pre.push_str("#line 1 \"(PERL5DB)\"\n");
@@ -1125,8 +1125,10 @@ fn emit_debugger_preamble(
     }
     if !body.trim().is_empty() {
         let sq_name = file_name.replace('\\', "\\\\").replace('\'', "\\'");
+        // Wrapped in `package DB;` so a runtime `Op::DebugLine` hook skips this
+        // preamble check once `DB::DB` is defined, while preserving `-d:nodb` checks.
         pre.push_str(&format!(
-            "die 'No DB::DB routine defined at {} line 1.' . \"\\n\" if ($^P & 0x02) && !defined(&DB::DB);\n",
+            "{{ package DB; die 'No DB::DB routine defined at {} line 1.' . \"\\n\" if ($^P & 0x02) && !defined(&DB::DB); }}\n",
             sq_name
         ));
     }
@@ -1686,7 +1688,17 @@ fn format_check_error(err: &str, file_name: &str) -> String {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_already_flushed_phase_err(err: &str) -> bool {
+    err.is_empty() || err == "\x00PRINTED" || err.starts_with("\x00PRINTED:")
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &str) -> String {
+    if is_already_flushed_phase_err(err) {
+        return String::new();
+    }
     let out = if err.ends_with('\n') {
         err.to_owned()
     } else {
@@ -1696,6 +1708,7 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
         || out.contains("aborted due to compilation errors.")
         || out.contains("Compilation failed in require")
         || out.contains("BEGIN failed--compilation aborted")
+        || out.contains("UNITCHECK failed--compilation aborted")
         || out.contains("CHECK failed--call queue aborted");
     if !already_has_footer {
         let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
@@ -1705,7 +1718,7 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
                 .to_perl_string(&vm.heap, &vm.interner)
                 .into_owned();
             if phase == "START" {
-                if let Some(line) = find_begin_abort_line(source, &out, file_name) {
+                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
                     return format!(
                         "{}BEGIN failed--compilation aborted at {} line {}.\n",
                         out, file_name, line
@@ -1714,6 +1727,14 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
                 if out.contains("Can't locate ") {
                     return format!("{}BEGIN failed--compilation aborted.\n", out);
                 }
+            } else if phase == "UNITCHECK" {
+                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"UNITCHECK") {
+                    return format!(
+                        "{}UNITCHECK failed--compilation aborted at {} line {}.\n",
+                        out, file_name, line
+                    );
+                }
+                return format!("{}UNITCHECK failed--compilation aborted.\n", out);
             } else if phase == "CHECK" {
                 return format!("{}CHECK failed--call queue aborted.\n", out);
             }
@@ -1999,7 +2020,7 @@ fn format_run_error(err: &str, file_name: &str) -> String {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn find_begin_abort_line(source: &str, err: &str, file_name: &str) -> Option<u32> {
+fn find_phase_abort_line(source: &str, err: &str, file_name: &str, phase_kw: &[u8]) -> Option<u32> {
     let escaped_name = escape_line_filename(file_name);
     let marker = format!("#line 1 \"{}\"\n", escaped_name);
     let user_src = match source.rfind(&marker) {
@@ -2014,7 +2035,7 @@ fn find_begin_abort_line(source: &str, err: &str, file_name: &str) -> Option<u32
         digits.parse::<u32>().ok()
     });
 
-    // Scan user source for `BEGIN { ... }` block (start_line, closing_brace_line) pairs.
+    // Scan user source for `<PHASE> { ... }` block (start_line, closing_brace_line) pairs.
     let bytes = user_src.as_bytes();
     let mut blocks: Vec<(u32, u32)> = Vec::new();
     let mut i = 0usize;
@@ -2078,9 +2099,9 @@ fn find_begin_abort_line(source: &str, err: &str, file_name: &str) -> Option<u32
             i += 1;
             continue;
         }
-        if bytes[i..].starts_with(b"BEGIN") {
+        if bytes[i..].starts_with(phase_kw) {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let mut k = i + 5;
+            let mut k = i + phase_kw.len();
             let mut l = line;
             let next_ok = k < bytes.len()
                 && !(bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_');
@@ -2174,10 +2195,14 @@ fn find_begin_abort_line(source: &str, err: &str, file_name: &str) -> Option<u32
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &str) -> String {
+    if is_already_flushed_phase_err(err) {
+        return String::new();
+    }
     let mut out = format_run_error(err, file_name);
     let already_has_footer = out.contains("aborted due to compilation errors.")
         || out.contains("Compilation failed in require")
         || out.contains("BEGIN failed--compilation aborted")
+        || out.contains("UNITCHECK failed--compilation aborted")
         || out.contains("CHECK failed--call queue aborted")
         || out.contains("INIT failed--call queue aborted")
         || out.contains("No such class field ");
@@ -2190,13 +2215,23 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
                 .into_owned();
             match phase.as_str() {
                 "START" => {
-                    if let Some(line) = find_begin_abort_line(source, &out, file_name) {
+                    if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
                         out.push_str(&format!(
                             "BEGIN failed--compilation aborted at {} line {}.\n",
                             file_name, line
                         ));
                     } else {
                         out.push_str("BEGIN failed--compilation aborted.\n");
+                    }
+                }
+                "UNITCHECK" => {
+                    if let Some(line) = find_phase_abort_line(source, &out, file_name, b"UNITCHECK") {
+                        out.push_str(&format!(
+                            "UNITCHECK failed--compilation aborted at {} line {}.\n",
+                            file_name, line
+                        ));
+                    } else {
+                        out.push_str("UNITCHECK failed--compilation aborted.\n");
                     }
                 }
                 "CHECK" => {
@@ -2409,7 +2444,7 @@ pub fn execute_captured(
             if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
                 code_str.parse().unwrap_or(0)
             } else {
-                if !stderr_is_closed(&vm) {
+                if !stderr_is_closed(&vm) && !is_already_flushed_phase_err(&e) {
                     stderr.push_str(&format_run_error_with_vm(&mut vm, &source, &e, &file_name));
                 }
                 vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
@@ -2537,12 +2572,15 @@ pub fn execute_cli(args: &[String]) -> i32 {
             if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
                 code_str.parse().unwrap_or(0)
             } else {
-                if !stderr_is_closed(&vm) {
+                if !stderr_is_closed(&vm) && !is_already_flushed_phase_err(&e) {
                     let mut formatted = format_run_error_with_vm(&mut vm, &source, &e, &file_name);
                     if is_precompile_err
+                        && !formatted.is_empty()
                         && !formatted.contains("aborted due to compilation errors.")
                         && !formatted.contains("No such class field ")
+                        && !formatted.contains("Can't localize lexical variable ")
                         && !formatted.contains("BEGIN failed--compilation aborted")
+                        && !formatted.contains("UNITCHECK failed--compilation aborted")
                         && !formatted.contains("Compilation failed in require")
                     {
                         formatted.push_str(&format!(
@@ -3290,6 +3328,27 @@ mod tests {
         assert!(
             d_pos2 < m_pos2,
             "CLI -d must run before CLI -M, got:\n{src_cli}"
+        );
+    }
+
+    #[test]
+    fn unitcheck_phase_footer_and_flushed_phase_err_suppression() {
+        let mut vm = Vm::new();
+        vm.set_global_phase("UNITCHECK");
+        let src = "BEGIN { 1 }\nUNITCHECK {\n  die \"boom\\n\";\n}\n";
+        let formatted = format_run_error_with_vm(&mut vm, src, "boom\n", "-e");
+        assert_eq!(
+            formatted,
+            "boom\nUNITCHECK failed--compilation aborted at -e line 4.\n"
+        );
+        assert_eq!(format_run_error_with_vm(&mut vm, src, "", "-e"), "");
+        assert_eq!(
+            format_run_error_with_vm(&mut vm, src, "\x00PRINTED", "-e"),
+            ""
+        );
+        assert_eq!(
+            format_check_error_with_vm(&mut vm, src, "\x00PRINTED", "-e"),
+            ""
         );
     }
 }
