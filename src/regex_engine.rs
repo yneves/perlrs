@@ -1270,14 +1270,14 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
     // Latin-1 vs UTF-8 casefolding diverges for `ss`/`sS`/`Ss`/`SS` <-> `\xDF`/`\u{1E9E}`
     // and any non-ASCII code point (e.g. `"a\xDF" !~ /ass/di`).
     // Bail out to the full Perl VM whenever the literal contains such a character/sequence.
-    let explicit_d = (flags.translit_del && !flags.is_unicode_u() && !flags.is_locale() && !flags.is_ascii_a() && !flags.is_ascii_aa())
+    let is_d_mode = (!flags.is_unicode_u() && !flags.is_locale() && !flags.is_ascii_a() && !flags.is_ascii_aa() && !pattern.contains(r"\N{"))
         || (!flags.case_insensitive && {
             let p = pattern.trim_start_matches("(?:").trim_end_matches("(?:)");
             p.strip_prefix("(?")
                 .and_then(|r| r.split_once(':'))
                 .is_some_and(|(fl, _)| fl.contains('d') && !fl.contains('u') && !fl.contains('l') && !fl.contains('a'))
         });
-    if explicit_d {
+    if is_d_mode {
         let lb = lit.as_bytes();
         let has_d_sensitive = !lit.is_ascii()
             || lb.windows(2).any(|w| {
@@ -4426,7 +4426,7 @@ fn preprocess_perl_pattern(
     const ASCII_WB: &str = "(?:(?<=[0-9A-Za-z_])(?![0-9A-Za-z_])|(?<![0-9A-Za-z_])(?=[0-9A-Za-z_]))";
     const ASCII_NWB: &str = "(?:(?<=[0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<![0-9A-Za-z_])(?![0-9A-Za-z_]))";
 
-    let parse_loose_hex_brace = |inner: &str| -> u32 {
+    let parse_loose_hex_brace = |inner: &str| -> u64 {
         let s = inner.trim_start();
         let mut val: u64 = 0;
         let mut any = false;
@@ -4445,14 +4445,12 @@ fn preprocess_perl_pattern(
         }
         if !any {
             0
-        } else if val > 0x10_FFFF {
-            0x10_FFFF
         } else {
-            val as u32
+            val
         }
     };
 
-    let parse_loose_octal_brace = |inner: &str| -> Option<u32> {
+    let parse_loose_octal_brace = |inner: &str| -> Option<u64> {
         let s = inner.trim_start();
         let mut val: u64 = 0;
         let mut any = false;
@@ -4470,7 +4468,7 @@ fn preprocess_perl_pattern(
         if !any {
             return None;
         }
-        Some(if val > 0x10_FFFF { 0x10_FFFF } else { val as u32 })
+        Some(val)
     };
 
     while i < len {
@@ -4614,6 +4612,12 @@ fn preprocess_perl_pattern(
                                 }
                             } else if let Ok(Some(resolved)) = resolve_custom_charname_str(inner) {
                                 let after_pos = i + 3 + rel + 1;
+                                if resolved.is_empty() && regex_set_depth > 0 {
+                                    out.push_str(&pattern[i..after_pos]);
+                                    i = after_pos;
+                                    class_start = false;
+                                    continue;
+                                }
                                 if resolved.chars().count() > 1
                                     && class_start
                                     && bytes.get(after_pos) == Some(&b']')
@@ -13688,6 +13692,17 @@ fn validate_regex_set_expr(pattern: &str, start: usize) -> Result<(), String> {
                                     mark,
                                 ));
                             } else {
+                                if lookup_regex_charname(inner).is_none() {
+                                    if let Some(resolved) = resolve_custom_charname_str(inner)? {
+                                        if resolved.is_empty() {
+                                            return Err(perl_re_err(
+                                                r"Zero length \N{}",
+                                                pattern,
+                                                end,
+                                            ));
+                                        }
+                                    }
+                                }
                                 toks.push(InnerTok::Single('\0', end));
                             }
                             j = end;
@@ -14780,6 +14795,22 @@ impl CompiledRegex {
     /// Extract raw `(?{...})`, `(??{...})`, `(?(?{...})yes|no)`, and `(?(??{...})yes|no)` blocks
     /// into `raw_blocks` and replace them with `\x01REEVAL:`, `\x01REPOST:`, and `\x01RECOND:`
     /// sentinel placeholders while respecting classes, `\Q...\E`, escapes, `(?#...)`, and `/x`.
+    /// For an unbalanced `(?{...` / `(??{...` block whose tail contains `BEGIN`,
+    /// extract the body up to the matching/last `)` so Perl's runtime code-block compiler
+    /// executes the `BEGIN` block and reports `BEGIN failed--compilation aborted`.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn scan_unclosed_begin_code_body(pattern: &str, open_brace: usize) -> Option<(String, usize)> {
+        let tail = &pattern[open_brace + 1..];
+        if !tail.contains("BEGIN") {
+            return None;
+        }
+        let end = tail.rfind(')').map(|r| open_brace + 1 + r).unwrap_or(pattern.len());
+        let next_i = if end < pattern.len() { end + 1 } else { pattern.len() };
+        Some((pattern[open_brace + 1..end].to_owned(), next_i))
+    }
+
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -14962,12 +14993,19 @@ impl CompiledRegex {
                 // Immediate `(?{...})`
                 if bytes.get(i + 2) == Some(&b'{') {
                     let open_brace = i + 2;
-                    let close_brace = crate::regex_vm::scan_mini_code_brace(pattern, open_brace)
-                        .ok_or_else(|| {
+                    let (body, next_i) = if let Some(close_brace) =
+                        crate::regex_vm::scan_mini_code_brace(pattern, open_brace)
+                    {
+                        (pattern[open_brace + 1..close_brace].to_owned(), close_brace + 2)
+                    } else if let Some((b, ni)) = Self::scan_unclosed_begin_code_body(pattern, open_brace)
+                    {
+                        (b, ni)
+                    } else {
+                        return Err(
                             "Sequence (?{...}) not terminated or not {}-balanced in regex"
-                                .to_owned()
-                        })?;
-                    let body = pattern[open_brace + 1..close_brace].to_owned();
+                                .to_owned(),
+                        );
+                    };
                     if raw_blocks.len() < base_idx {
                         raw_blocks.resize_with(base_idx, || (String::new(), false, false));
                     }
@@ -14977,18 +15015,25 @@ impl CompiledRegex {
                     out.push_str("\x01REEVAL:");
                     out.push_str(&idx.to_string());
                     out.push('\x01');
-                    i = close_brace + 2;
+                    i = next_i;
                     continue;
                 }
                 // Postponed `(??{...})`
                 if bytes.get(i + 2) == Some(&b'?') && bytes.get(i + 3) == Some(&b'{') {
                     let open_brace = i + 3;
-                    let close_brace = crate::regex_vm::scan_mini_code_brace(pattern, open_brace)
-                        .ok_or_else(|| {
+                    let (body, next_i) = if let Some(close_brace) =
+                        crate::regex_vm::scan_mini_code_brace(pattern, open_brace)
+                    {
+                        (pattern[open_brace + 1..close_brace].to_owned(), close_brace + 2)
+                    } else if let Some((b, ni)) = Self::scan_unclosed_begin_code_body(pattern, open_brace)
+                    {
+                        (b, ni)
+                    } else {
+                        return Err(
                             "Sequence (??{...}) not terminated or not {}-balanced in regex"
-                                .to_owned()
-                        })?;
-                    let body = pattern[open_brace + 1..close_brace].to_owned();
+                                .to_owned(),
+                        );
+                    };
                     if raw_blocks.len() < base_idx {
                         raw_blocks.resize_with(base_idx, || (String::new(), false, false));
                     }
@@ -14998,7 +15043,7 @@ impl CompiledRegex {
                     out.push_str("\x01REPOST:");
                     out.push_str(&idx.to_string());
                     out.push('\x01');
-                    i = close_brace + 2;
+                    i = next_i;
                     continue;
                 }
                 // Track inline `(?x)` / `(?-x)` / `(?x:...)` / `(?^...)` flag scope
@@ -15712,7 +15757,27 @@ impl CompiledRegex {
             || pattern.contains("??")
             || pattern.contains("}?");
 
-        if (needs_perl_vm && normalized.len() <= 8192)
+        let mini_pat_cow: std::borrow::Cow<'_, str> = {
+            let is_implicit_d = !flags.is_unicode_u()
+                && !flags.is_locale()
+                && !flags.is_ascii_aa()
+                && !flags.is_ascii_a()
+                && !flags.translit_del
+                && !pattern.contains(r"\N{");
+            let has_d_shorthand = normalized.contains(r"\s")
+                || normalized.contains(r"\S")
+                || normalized.contains(r"\w")
+                || normalized.contains(r"\W")
+                || normalized.contains(r"\b")
+                || normalized.contains(r"\B");
+            if is_implicit_d && has_d_shorthand && !normalized.starts_with("(?") {
+                std::borrow::Cow::Owned(format!("(?d){}", normalized))
+            } else {
+                std::borrow::Cow::Borrowed(&normalized)
+            }
+        };
+
+        if (needs_perl_vm && normalized.len() <= 65536)
             || (pattern.len() <= 256
                 && !prefer_fancy_ascii_backref
                 && !prefer_fancy_atomic_repeat
@@ -15724,7 +15789,14 @@ impl CompiledRegex {
                     || pattern.contains("??")
                     || pattern.contains("}?")))
         {
-            if let Some(mini) = try_compile_mini(&normalized, (flags.case_insensitive, flags.multiline, flags.singleline, flags.extended, flags.is_ascii_aa()), !needs_fancy && !needs_perl_vm) {
+            if let Some(mini) = try_compile_mini(
+                mini_pat_cow.as_ref(),
+                (flags.case_insensitive, flags.multiline, flags.singleline, flags.extended, flags.is_ascii_aa()),
+                !needs_fancy && !needs_perl_vm,
+            ) {
+                if mini.has_left_recursion() {
+                    return Err(perl_re_err("Infinite recursion", pattern, pattern.len()));
+                }
                 let capture_names = if perl_capture_names.len() == mini.num_caps {
                     perl_capture_names
                 } else {
@@ -15740,6 +15812,9 @@ impl CompiledRegex {
                     deferred_user_props,
                 });
             }
+            if pattern.contains("(?[") || normalized.contains("(?[") {
+                validate_perl_regex_syntax(stripped_pat.as_ref(), flags)?;
+            }
         }
 
         // Tier 1: Try linear-time `regex::Regex` first unless the pattern requires backtracking (`needs_fancy`) or Perl VM semantics (`needs_perl_vm`).
@@ -15752,9 +15827,13 @@ impl CompiledRegex {
                 && !normalized.contains(r"\P{")
                 && (flags.case_insensitive
                     || normalized.contains(r"\w")
+                    || normalized.contains(r"\W")
                     || normalized.contains(r"\d")
+                    || normalized.contains(r"\D")
                     || normalized.contains(r"\s")
-                    || normalized.contains(r"\b"));
+                    || normalized.contains(r"\S")
+                    || normalized.contains(r"\b")
+                    || normalized.contains(r"\B"));
             if can_ascii_first && non_m_dollar == NonMDollar::Terminal {
                 let ascii_res = match regex::RegexBuilder::new(&normalized)
                     .unicode(false)
@@ -16208,8 +16287,9 @@ impl CompiledRegex {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn has_g_anchor(&self) -> bool {
         match &self.backend {
-            RegexBackend::Mini(prog) | RegexBackend::AnchoredGMini(prog) => prog.has_g_anchor(),
+            RegexBackend::Mini(prog) => prog.has_g_anchor(),
             RegexBackend::LiteralG(_)
+            | RegexBackend::AnchoredGMini(_)
             | RegexBackend::AnchoredToken(_)
             | RegexBackend::AnchoredGBytes { .. } => true,
             RegexBackend::SingleClass { anchor_g, .. }
@@ -18186,6 +18266,41 @@ impl CompiledRegex {
                 fallback,
             } => {
                 if !check_ascii() {
+                    let is_implicit_d = !self.flags.is_unicode_u()
+                        && !self.flags.is_locale()
+                        && !self.flags.ascii_aa
+                        && !self.flags.is_ascii_a();
+                    if is_implicit_d && !crate::regex_vm::is_default_match_utf8() {
+                        let d_norm = format!("(?d){}", unicode_norm);
+                        if let Some(d_mini) = try_compile_mini(
+                            &d_norm,
+                            (
+                                self.flags.case_insensitive,
+                                self.flags.multiline,
+                                self.flags.singleline,
+                                self.flags.extended,
+                                false,
+                            ),
+                            false,
+                        ) {
+                            *has_vm_last_closed = true;
+                            let (m_opt, err) =
+                                d_mini.find_from_with_error(text, start_byte, &self.capture_names);
+                            if let Some(m) = m_opt {
+                                meta.last_closed_capture = m.last_closed_capture;
+                                meta.regmark = m.regmark;
+                                meta.failed_regerror = None;
+                                return Some(MatchResult {
+                                    full_span: m.full_span,
+                                    captures: m.captures,
+                                    named: m.named,
+                                });
+                            } else {
+                                meta.failed_regerror = err;
+                                return None;
+                            }
+                        }
+                    }
                     if !self.flags.case_insensitive {
                         if let Some(prog) = mini.as_deref() {
                             let cur = scanned_bytes.get();
@@ -18339,6 +18454,41 @@ impl CompiledRegex {
             } => {
                 let run_one = |hay: &str, sb: usize, out_meta: &mut LastMatchMeta, out_vm: &mut bool| -> Option<MatchResult> {
                     if unicode_norm.is_some() && !check_ascii() {
+                        let is_implicit_d = !self.flags.is_unicode_u()
+                            && !self.flags.is_locale()
+                            && !self.flags.ascii_aa
+                            && !self.flags.is_ascii_a();
+                        if is_implicit_d && !crate::regex_vm::is_default_match_utf8() {
+                            let d_norm = format!("(?d){}", unicode_norm.as_deref().unwrap());
+                            if let Some(d_mini) = try_compile_mini(
+                                &d_norm,
+                                (
+                                    self.flags.case_insensitive,
+                                    self.flags.multiline,
+                                    self.flags.singleline,
+                                    self.flags.extended,
+                                    false,
+                                ),
+                                false,
+                            ) {
+                                *out_vm = true;
+                                let (m_opt, err) =
+                                    d_mini.find_from_with_error(hay, sb, &self.capture_names);
+                                if let Some(m) = m_opt {
+                                    out_meta.last_closed_capture = m.last_closed_capture;
+                                    out_meta.regmark = m.regmark;
+                                    out_meta.failed_regerror = None;
+                                    return Some(MatchResult {
+                                        full_span: m.full_span,
+                                        captures: m.captures,
+                                        named: m.named,
+                                    });
+                                } else {
+                                    out_meta.failed_regerror = err;
+                                    return None;
+                                }
+                            }
+                        }
                         let mut fb_ref = fallback.borrow_mut();
                         let fb = fb_ref.get_or_insert_with(|| {
                             Utf8Fallback::build(unicode_norm.as_deref().unwrap())
