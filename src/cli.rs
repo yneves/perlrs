@@ -53,6 +53,7 @@ pub struct RunConfig {
     pub unicode_raw: Option<String>,
     pub check_only: bool,
     pub switch_vars: bool,
+    pub search_path: bool,
     pub enable_features: bool,
     pub show_help: bool,
     pub show_version: bool,
@@ -342,7 +343,8 @@ impl RunConfig {
                             cfg.taint_mode = -1;
                         }
                     }
-                    'U' | 'f' | 'S' => {}
+                    'S' => cfg.search_path = true,
+                    'U' | 'f' => {}
                     'C' => {
                         let rest: String = chars[j + 1..].iter().collect();
                         let mask = parse_unicode_switch(&rest)?;
@@ -545,10 +547,17 @@ impl RunConfig {
                     (s, "-".to_owned())
                 }
             } else {
-                let bytes = fs::read(p)
-                    .map_err(|e| format!("Can't open perl script \"{}\": {}", p, e))?;
+                let resolved = if self.search_path && !p.contains('/') && !p.contains('\\') {
+                    let r = resolve_script_on_path(p)?;
+                    self.script_path = Some(r.clone());
+                    r
+                } else {
+                    p.clone()
+                };
+                let bytes = fs::read(&resolved)
+                    .map_err(|e| format!("Can't open perl script \"{}\": {}", resolved, e))?;
                 let s = crate::vm::decode_perl_source_bytes(&bytes);
-                (s, p.clone())
+                (s, resolved)
             }
         } else if let Some(in_bytes) = stdin_override {
             (crate::vm::decode_perl_source_bytes(in_bytes), "-".to_owned())
@@ -674,15 +683,74 @@ fn escape_line_filename(name: &str) -> String {
 
 #[cold]
 #[inline(never)]
-fn format_perl_import_list(args: &str) -> String {
-    let items: Vec<String> = args
-        .split(',')
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn resolve_script_on_path(script: &str) -> Result<String, String> {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let mut dot_in_path = false;
+    for dir in path_var.split(sep) {
+        let dir_str = if dir.is_empty() { "." } else { dir };
+        if dir_str == "." {
+            dot_in_path = true;
+        }
+        let candidate = std::path::Path::new(dir_str).join(script);
+        if candidate.is_file() {
+            let cand_str = candidate.to_string_lossy().into_owned();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&candidate) {
+                    if (meta.permissions().mode() & 0o111) == 0 {
+                        return Err(format!("Can't execute {}.", cand_str));
+                    }
+                }
+            }
+            return Ok(cand_str);
+        }
+    }
+    if !dot_in_path && std::path::Path::new(script).is_file() {
+        return Err(format!(
+            "Can't find {} on PATH, '.' not in PATH.",
+            script
+        ));
+    }
+    Err(format!(
+        "Can't open perl script \"{}\": No such file or directory",
+        script
+    ))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_perl_import_list(args: &str) -> Option<String> {
+    let mut parts: Vec<&str> = args.split(',').collect();
+    while parts.last() == Some(&"") {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = parts
+        .into_iter()
         .map(|part| {
             let esc = part.replace('\\', "\\\\").replace('\'', "\\'");
             format!("'{}'", esc)
         })
         .collect();
-    format!("({})", items.join(","))
+    Some(format!("({})", items.join(",")))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_perl5db_env(mod_name: &str, negated: bool, import_args: Option<&str>) -> String {
+    let verb = if negated { "no" } else { "use" };
+    if let Some(args) = import_args {
+        format!("{} {} split(/,/,q{{{}}});", verb, mod_name, args)
+    } else {
+        format!("{} {}", verb, mod_name)
+    }
 }
 
 #[cold]
@@ -697,11 +765,11 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
         if pm.negated {
             if is_pragma {
                 if let Some(ref args) = pm.import_args {
-                    pre.push_str(&format!(
-                        "no {} {};\n",
-                        pm.mod_name,
-                        format_perl_import_list(args)
-                    ));
+                    if let Some(list) = format_perl_import_list(args) {
+                        pre.push_str(&format!("no {} {};\n", pm.mod_name, list));
+                    } else {
+                        pre.push_str(&format!("no {};\n", pm.mod_name));
+                    }
                 } else if let Some(ref tail) = pm.raw_tail {
                     pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
                 } else if pm.call_import {
@@ -712,12 +780,17 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
             } else if !pm.call_import {
                 pre.push_str(&format!("BEGIN {{ require {}; }}\n", pm.mod_name));
             } else if let Some(ref args) = pm.import_args {
-                pre.push_str(&format!(
-                    "BEGIN {{ require {}; {}->unimport{}; }}\n",
-                    pm.mod_name,
-                    pm.mod_name,
-                    format_perl_import_list(args)
-                ));
+                if let Some(list) = format_perl_import_list(args) {
+                    pre.push_str(&format!(
+                        "BEGIN {{ require {}; {}->unimport{}; }}\n",
+                        pm.mod_name, pm.mod_name, list
+                    ));
+                } else {
+                    pre.push_str(&format!(
+                        "BEGIN {{ require {}; {}->unimport(); }}\n",
+                        pm.mod_name, pm.mod_name
+                    ));
+                }
             } else if let Some(ref tail) = pm.raw_tail {
                 pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
             } else {
@@ -727,11 +800,11 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
                 ));
             }
         } else if let Some(ref args) = pm.import_args {
-            pre.push_str(&format!(
-                "use {} {};\n",
-                pm.mod_name,
-                format_perl_import_list(args)
-            ));
+            if let Some(list) = format_perl_import_list(args) {
+                pre.push_str(&format!("use {} {};\n", pm.mod_name, list));
+            } else {
+                pre.push_str(&format!("use {};\n", pm.mod_name));
+            }
         } else if let Some(ref tail) = pm.raw_tail {
             pre.push_str(&format!("use {}{};\n", pm.mod_name, tail));
         } else if pm.call_import {
@@ -757,12 +830,17 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
             } => {
                 if *negated {
                     if let Some(args) = import_args {
-                        pre.push_str(&format!(
-                            "BEGIN {{ require {}; {}->unimport{}; }}\n",
-                            mod_name,
-                            mod_name,
-                            format_perl_import_list(args)
-                        ));
+                        if let Some(list) = format_perl_import_list(args) {
+                            pre.push_str(&format!(
+                                "BEGIN {{ require {}; {}->unimport{}; }}\n",
+                                mod_name, mod_name, list
+                            ));
+                        } else {
+                            pre.push_str(&format!(
+                                "BEGIN {{ require {}; {}->unimport(); }}\n",
+                                mod_name, mod_name
+                            ));
+                        }
                     } else {
                         pre.push_str(&format!(
                             "BEGIN {{ require {}; {}->unimport(); }}\n",
@@ -770,11 +848,11 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
                         ));
                     }
                 } else if let Some(args) = import_args {
-                    pre.push_str(&format!(
-                        "use {} {};BEGIN {{}}\n",
-                        mod_name,
-                        format_perl_import_list(args)
-                    ));
+                    if let Some(list) = format_perl_import_list(args) {
+                        pre.push_str(&format!("use {} {};BEGIN {{}}\n", mod_name, list));
+                    } else {
+                        pre.push_str(&format!("use {};BEGIN {{}}\n", mod_name));
+                    }
                 } else {
                     // Matches Perl 5 `_<-e` line layout (`use Devel::Mod;BEGIN...`)
                     pre.push_str(&format!("use {};BEGIN {{}}\n", mod_name));
@@ -942,7 +1020,10 @@ fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> 
         cfg.debugger_threaded = true;
     }
     cfg.debug_flags |= opt.debug_flags;
-    cfg.inc_dirs.extend(opt.inc_dirs);
+    // Per perl.c: each -I in PERL5OPT unshifts onto @INC ahead of CLI -I dirs.
+    for dir in opt.inc_dirs {
+        cfg.inc_dirs.insert(0, dir);
+    }
     cfg.preload_mods.extend(opt.preload_mods);
     Ok(())
 }
@@ -958,8 +1039,8 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
         }
     }
 
-    // 2. PERL_UNICODE (only if -C not specified on CLI or PERL5OPT, and not taint mode)
-    if cfg.unicode_flags.is_none() && cfg.taint_mode <= 0 {
+    // 2. PERL_UNICODE (honored even under -T unless -C was already given on CLI or PERL5OPT)
+    if cfg.unicode_flags.is_none() {
         if let Ok(val) = std::env::var("PERL_UNICODE") {
             let mask = parse_unicode_switch(&val)?;
             cfg.unicode_flags = Some(mask);
@@ -983,12 +1064,10 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
         }
     }
 
-    // 4. PERL5DB (when bare -d is active and not taint mode)
-    if cfg.taint_mode <= 0 {
-        if let Ok(code) = std::env::var("PERL5DB") {
-            if !code.is_empty() {
-                cfg.perl5db_code = Some(code);
-            }
+    // 4. PERL5DB (when bare -d is active; honored even under -T)
+    if let Ok(code) = std::env::var("PERL5DB") {
+        if !code.is_empty() {
+            cfg.perl5db_code = Some(code);
         }
     }
 
@@ -1069,7 +1148,8 @@ fn validate_perl5opt_tokens(tokens: &[String]) -> Result<(), String> {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_hash_seed_debug() {
     let raw_seed = std::env::var("PERL_HASH_SEED").ok();
-    let is_literal_zero = raw_seed.as_deref().map(|s| s.trim() == "0").unwrap_or(false);
+    // Per perl.c: only exact literal "0" (no leading/trailing whitespace) disables perturbation.
+    let is_literal_zero = raw_seed.as_deref() == Some("0");
     let seed_hex = if let Some(ref raw) = raw_seed {
         let s = raw.trim();
         let hex_part = s
@@ -1103,7 +1183,7 @@ fn emit_hash_seed_debug() {
         1
     };
     let mode_name = match perturb_mode {
-        0 => "DISABLED",
+        0 => "NO",
         1 => "RANDOM",
         _ => "DETERMINISTIC",
     };
@@ -1317,14 +1397,33 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         vm.heap.release(v);
     }
 
-    // Initialize `$^P` when `-d` / `-d:Mod` is active
-    if cfg.debugger.is_some() {
+    // Initialize `$^P` (and `$ENV{PERL5DB}` for `-d:Mod`) when `-d` / `-d:Mod` is active
+    if let Some(ref dbg) = cfg.debugger {
         let p_sym = vm.interner.intern("^P");
         vm.set_global_scalar(
             SymId::MAIN,
             p_sym,
             crate::value::Value::from_i48_unchecked(0x73f),
         );
+        if let DebuggerSpec::Module {
+            mod_name,
+            negated,
+            import_args,
+        } = dbg
+        {
+            let db_str = format_perl5db_env(mod_name, *negated, import_args.as_deref());
+            let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
+            let val = vm.heap.alloc_str(db_str);
+            let prev = if let Some(crate::gc::HeapObj::Hash(m)) = vm.heap.get_mut(env_id) {
+                m.insert("PERL5DB".to_owned(), val)
+            } else {
+                vm.heap.release(val);
+                None
+            };
+            if let Some(old) = prev {
+                vm.heap.release(old);
+            }
+        }
     }
     if cfg.debugger_threaded {
         let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
@@ -1974,7 +2073,7 @@ fn parse_debug_switch(rest: &str) -> u32 {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_unicode_switch(rest: &str) -> Result<u32, String> {
     if rest.is_empty() {
-        return Ok(31); // I|O|E|i|o (classic Perl 5 bare `-C`)
+        return Ok(95); // I|O|E|i|o|L (classic Perl 5 bare `-C` / `PERL_UNICODE=""`)
     }
     if rest.chars().all(|c| c.is_ascii_digit()) {
         if rest.len() > 1 && rest.starts_with('0') {
@@ -2219,5 +2318,63 @@ mod tests {
         );
         assert_eq!(run.exit_code, 0);
         assert_eq!(run.stdout, "42:1");
+    }
+
+    #[test]
+    fn cli_parity_debugger_env_empty_import_inc_order_unicode_and_search_path() {
+        // 1. -d:Mod sets $ENV{PERL5DB} with exact Perl 5 format
+        assert_eq!(
+            format_perl5db_env("Devel::switchd", false, None),
+            "use Devel::switchd"
+        );
+        assert_eq!(
+            format_perl5db_env("Devel::switchd", true, None),
+            "no Devel::switchd"
+        );
+        assert_eq!(
+            format_perl5db_env("Devel::switchd", false, Some("a,42")),
+            "use Devel::switchd split(/,/,q{a,42});"
+        );
+        assert_eq!(
+            format_perl5db_env("Devel::switchd", true, Some("a,42")),
+            "no Devel::switchd split(/,/,q{a,42});"
+        );
+
+        // 2. -Mstrict= (empty import list) calls strict->import() rather than strict->import('')
+        let run = execute_captured(
+            &[
+                "-Mstrict=".to_owned(),
+                "-e".to_owned(),
+                "$x = 1; print 'ok'".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_ne!(run.exit_code, 0, "expected strict error on -Mstrict=");
+        assert!(
+            run.stderr.contains("requires explicit package name"),
+            "stderr={:?}",
+            run.stderr
+        );
+
+        // 3. PERL5OPT -I unshifts ahead of CLI -I (matching perl.c)
+        let mut cfg = RunConfig::parse(&[
+            "-Icli1".to_owned(),
+            "-Icli2".to_owned(),
+            "-e".to_owned(),
+            "1".to_owned(),
+        ])
+        .expect("parse CLI -I");
+        apply_perl5opt_str(&mut cfg, "-Iopt1 -Iopt2").expect("apply PERL5OPT -I");
+        assert_eq!(cfg.inc_dirs, vec!["opt2", "opt1", "cli1", "cli2"]);
+
+        // 4. Bare -C / PERL_UNICODE="" sets 95 (I|O|E|i|o|L)
+        assert_eq!(parse_unicode_switch("").expect("bare -C"), 95);
+        assert_eq!(parse_unicode_switch("0").expect("-C0"), 0);
+
+        // 5. -S sets search_path flag
+        let cfg_s = RunConfig::parse(&["-S".to_owned(), "foo.pl".to_owned()]).expect("parse -S");
+        assert!(cfg_s.search_path);
+        assert_eq!(cfg_s.script_path.as_deref(), Some("foo.pl"));
     }
 }
