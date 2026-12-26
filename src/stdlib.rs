@@ -24,6 +24,7 @@ static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
 struct LockEntry {
     owner_tid: i64,
     count: u32,
+    unguarded_scopes: Vec<(u32, usize, usize, usize)>,
 }
 
 struct ThreadSnapshot {
@@ -42,6 +43,8 @@ thread_local! {
     static SHARED_IDS: RefCell<FxHashSet<(usize, u32, u32)>> =
         RefCell::new(FxHashSet::default());
     static ACTIVE_LOCKS: RefCell<FxHashMap<(usize, u32, u32), LockEntry>> =
+        RefCell::new(FxHashMap::default());
+    static COND_SAVED_SCOPES: RefCell<FxHashMap<(usize, u32, u32), Vec<(u32, usize, usize, usize)>>> =
         RefCell::new(FxHashMap::default());
     static THREAD_LOCK_STACK: RefCell<Vec<Vec<(usize, u32, u32)>>> =
         const { RefCell::new(Vec::new()) };
@@ -154,6 +157,9 @@ fn load_module_inner(
         && inc_is_default
         && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
     {
+        if mod_name == "warnings" && do_import {
+            apply_warnings_reserved_hint(vm, true, args.as_deref());
+        }
         return Ok(());
     }
     if !negated && inc_is_default && mod_name == "overload" {
@@ -199,8 +205,8 @@ fn load_module_inner(
         if !vm.has_inc(inc_key) {
             if mod_name == "warnings" {
                 let pkg = SymId::WARNINGS;
-                register_native(vm, pkg, "import", warnings_noop, false);
-                register_native(vm, pkg, "unimport", warnings_noop, false);
+                register_native(vm, pkg, "import", warnings_import, false);
+                register_native(vm, pkg, "unimport", warnings_unimport, false);
                 register_native(vm, pkg, "enabled", warnings_enabled, false);
                 register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
                 register_native(vm, pkg, "warn", warnings_warn, false);
@@ -219,6 +225,9 @@ fn load_module_inner(
             let val = vm.heap.alloc_str(tag.to_owned());
             vm.set_inc(inc_key, val);
             vm.heap.release(val);
+        }
+        if mod_name == "warnings" && do_import {
+            apply_warnings_reserved_hint(vm, false, args.as_deref());
         }
         return Ok(());
     }
@@ -849,6 +858,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let _ = vm.run_source_in_file(
                 r#"
                 package Attribute::Handlers;
+                require attributes;
                 our $VERSION = '1.01';
                 our %HANDLERS;
                 our %DEFERRED = (CHECK => [], INIT => [], END => []);
@@ -857,7 +867,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 sub _parse_attr_spec {
                     my ($raw) = @_;
                     return ('', 0, undef) unless defined $raw;
-                    if ($raw =~ /\A\s*([A-Za-z_]\w*)\((.*)\)\s*\z/s) {
+                    if ($raw =~ /\A\s*([^\s(]+)\((.*)\)\s*\z/s) {
                         return ($1, 1, $2);
                     }
                     $raw =~ s/\A\s+//;
@@ -991,6 +1001,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 sub import {
                     my $class = shift;
                     no strict 'refs';
+                    no warnings 'once';
                     *UNIVERSAL::MODIFY_CODE_ATTRIBUTES   = sub { return _dispatch_modify('CODE',   @_) } unless defined &UNIVERSAL::MODIFY_CODE_ATTRIBUTES;
                     *UNIVERSAL::MODIFY_SCALAR_ATTRIBUTES = sub { return _dispatch_modify('SCALAR', @_) } unless defined &UNIVERSAL::MODIFY_SCALAR_ATTRIBUTES;
                     *UNIVERSAL::MODIFY_ARRAY_ATTRIBUTES  = sub { return _dispatch_modify('ARRAY',  @_) } unless defined &UNIVERSAL::MODIFY_ARRAY_ATTRIBUTES;
@@ -1150,6 +1161,8 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 my $NEXT_TID = 1;
                 my $CUR_TID = 0;
                 our $_IN_RESUMED = 0;
+                our $_DRAINING = 0;
+                our $_CREATE_CALLER = 'main';
                 my $DEFAULT_STACK = 65536;
                 my $EXIT_MODE = 'normal';
                 my $STRINGIFY = 0;
@@ -1181,7 +1194,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     return 1;
                 }
 
-                sub create {
+                sub _create_impl {
                     my $class = shift;
                     $class = ref($class) || $class || 'threads';
                     my $opts = (ref($_[0]) eq 'HASH') ? shift : {};
@@ -1219,7 +1232,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     if (ref($entry) eq 'CODE') {
                         $code = $entry;
                     } elsif (defined $entry && !ref($entry) && length($entry)) {
-                        my $caller = caller;
+                        my $caller = $_CREATE_CALLER || caller || 'main';
                         my $fq = ($entry =~ /::/) ? $entry : "${caller}::$entry";
                         no strict 'refs';
                         $code = \&{$fq} if defined &{$fq};
@@ -1236,6 +1249,8 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
 
                 our @PENDING;
                 sub _drain_pending {
+                    return if $_DRAINING;
+                    local $_DRAINING = 1;
                     my @batch = splice(@PENDING, 0);
                     for my $t (@batch) {
                         $t->_run_self(1) if $t->{pending};
@@ -1298,14 +1313,12 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     $self->{state} = 'joinable';
                 }
 
-                { no warnings 'once'; *new = \&create; }
-
                 sub async (&;@) {
                     unshift @_, 'threads';
-                    goto &create;
+                    return wantarray ? threads::create(@_) : defined(wantarray) ? scalar(threads::create(@_)) : do { threads::create(@_); return };
                 }
 
-                sub join {
+                sub _join_impl {
                     my $self = shift;
                     $self->_run_self(1) if $self->{pending};
                     die "Thread already joined\n" if $self->{joined};
@@ -1315,12 +1328,12 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     delete $THREADS{$self->{tid}};
                     return if $self->{ctx} eq 'void';
                     if ($self->{ctx} eq 'list') {
-                        return wantarray ? @{$self->{res}} : scalar(@{$self->{res}});
+                        return wantarray ? @{$self->{res}} : (@{$self->{res}} ? $self->{res}[-1] : undef);
                     }
                     return wantarray ? @{$self->{res}} : $self->{res}[0];
                 }
 
-                sub detach {
+                sub _detach_impl {
                     my $self = shift;
                     $self->_run_self(1) if $self->{pending};
                     $self->{detached} = 1;
@@ -1396,6 +1409,10 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 "<threads.pm>",
                 SymId::MAIN,
             );
+            register_native(vm, thr_pkg, "create", threads_create_native, false);
+            register_native(vm, thr_pkg, "new", threads_create_native, false);
+            register_native(vm, thr_pkg, "join", threads_join_native, false);
+            register_native(vm, thr_pkg, "detach", threads_detach_native, false);
             record_new_threads_internal_globs(vm, &pre_globs);
         }
         "threads::shared" => {
@@ -1473,7 +1490,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 }
                 sub _lock_guard {
                     my ($ref) = @_;
-                    threads::shared::lock($ref);
+                    threads::shared::_lock_acquire($ref);
                     return CORE::bless([$ref], 'threads::shared::_LockGuard');
                 }
                 sub MODIFY_SCALAR_ATTRIBUTES {
@@ -1502,6 +1519,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native(vm, ts_pkg, "share", ts_share, false);
             register_native(vm, ts_pkg, "is_shared", ts_is_shared, false);
             register_native(vm, ts_pkg, "lock", ts_lock, false);
+            register_native(vm, ts_pkg, "_lock_acquire", ts_lock_acquire, false);
             register_native(vm, ts_pkg, "_mark_shared", ts_mark_shared, false);
             register_native(vm, ts_pkg, "_lock_release", ts_lock_release, false);
             register_native(vm, ts_pkg, "_lock_count", ts_lock_count, false);
@@ -2055,8 +2073,8 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         "warnings" => {
-            register_native(vm, pkg, "import", warnings_noop, false);
-            register_native(vm, pkg, "unimport", warnings_noop, false);
+            register_native(vm, pkg, "import", warnings_import, false);
+            register_native(vm, pkg, "unimport", warnings_unimport, false);
             register_native(vm, pkg, "enabled", warnings_enabled, false);
             register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native(vm, pkg, "warn", warnings_warn, false);
@@ -2630,6 +2648,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "import", exporter_import, false);
             register_native(vm, pkg, "floor", posix_floor, true);
             register_native(vm, pkg, "ceil", posix_ceil, true);
+            register_native(vm, pkg, "_exit", posix_exit, true);
             register_native(vm, pkg, "WIFEXITED", posix_wifexited, true);
             register_native(vm, pkg, "WEXITSTATUS", posix_wexitstatus, true);
             register_native(vm, pkg, "WIFSIGNALED", posix_wifsignaled, true);
@@ -3342,6 +3361,7 @@ pub fn native_wants_lvalue(f: NativeFn) -> bool {
         || p == (ts_share as NativeFn) as usize
         || p == (ts_is_shared as NativeFn) as usize
         || p == (ts_lock as NativeFn) as usize
+        || p == (ts_lock_acquire as NativeFn) as usize
         || p == (ts_lock_release as NativeFn) as usize
         || p == (ts_lock_count as NativeFn) as usize
         || p == (ts_cond_unlock as NativeFn) as usize
@@ -3717,6 +3737,26 @@ fn posix_floor(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 fn posix_ceil(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let n = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0).ceil();
     Ok(vm.num_to_value(n))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn posix_exit(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let code = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+    vm.heap.flush_all_io();
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    crate::platform::os_flush_stdio();
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        _exit(code);
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code);
 }
 
 thread_local! {
@@ -5000,6 +5040,45 @@ fn re_is_regexp(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 // warnings, mro, bytes, Symbol, POSIX wait macros
 // =========================================================================
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn apply_warnings_reserved_hint(vm: &mut Vm, negated: bool, cats: Option<&[Value]>) {
+    let touches_reserved = match cats {
+        None | Some([]) => true,
+        Some(list) => list.iter().any(|v| {
+            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            matches!(s.as_ref(), "reserved" | "all")
+        }),
+    };
+    if !touches_reserved {
+        return;
+    }
+    if negated {
+        vm.set_live_hint_str("__perlrs_no_warn_reserved", Some("1"));
+    } else if vm.get_live_hint_str("__perlrs_no_warn_reserved").is_some() {
+        vm.set_live_hint_str("__perlrs_no_warn_reserved", None);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn warnings_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cats = if args.len() > 1 { Some(&args[1..]) } else { None };
+    apply_warnings_reserved_hint(vm, false, cats);
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn warnings_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cats = if args.len() > 1 { Some(&args[1..]) } else { None };
+    apply_warnings_reserved_hint(vm, true, cats);
+    Ok(Value::ONE)
+}
+
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn warnings_noop(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     Ok(Value::ONE)
@@ -5011,8 +5090,14 @@ fn warnings_enabled(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
         .first()
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_else(|| "all".to_owned());
-    let bits = crate::bytecode::warn_flags::from_category(&cat);
     let mask = vm.caller_warnings_mask(0);
+    if cat == "reserved" {
+        let on = (mask & warn_flags::SYNTAX) != 0
+            && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
+            && vm.get_live_hint_str("__perlrs_no_warn_reserved").is_none();
+        return Ok(if on { Value::ONE } else { Value::FALSE });
+    }
+    let bits = crate::bytecode::warn_flags::from_category(&cat);
     Ok(if (mask & bits) != 0 { Value::ONE } else { Value::FALSE })
 }
 
@@ -5023,8 +5108,14 @@ fn warnings_enabled_at(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_else(|| "all".to_owned());
     let depth = args.get(1).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
-    let bits = crate::bytecode::warn_flags::from_category(&cat);
     let mask = vm.caller_warnings_mask(depth);
+    if cat == "reserved" {
+        let on = (mask & warn_flags::SYNTAX) != 0
+            && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
+            && vm.get_live_hint_str("__perlrs_no_warn_reserved").is_none();
+        return Ok(if on { Value::ONE } else { Value::FALSE });
+    }
+    let bits = crate::bytecode::warn_flags::from_category(&cat);
     Ok(if (mask & bits) != 0 { Value::ONE } else { Value::FALSE })
 }
 
@@ -8505,24 +8596,230 @@ fn sync_ts_locked_global(vm: &mut Vm) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn release_lock_key(vm: &mut Vm, key: (usize, u32, u32)) {
-    ACTIVE_LOCKS.with(|map| {
-        let mut m = map.borrow_mut();
-        if let Some(entry) = m.get_mut(&key) {
-            if entry.count > 1 {
-                entry.count -= 1;
-            } else {
-                m.remove(&key);
-            }
-        }
-    });
-    sync_ts_locked_global(vm);
+fn current_frame_depth(vm: &Vm) -> usize {
+    let mut depth = 0usize;
+    while depth < 256 && vm.caller_info(depth).is_some() {
+        depth += 1;
+    }
+    depth + 1
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn ts_lock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+fn find_enclosing_block_end_pc(vm: &Vm, fid: u32, lock_ip: usize) -> usize {
+    let Some(sub) = vm.subs.get(fid as usize) else {
+        return usize::MAX;
+    };
+    let ops = &sub.ops;
+    let mut prev_slot: Option<u32> = None;
+    for &(pc_u32, slot) in &sub.hint_ranges {
+        let pc = pc_u32 as usize;
+        let is_begin_snapshot = prev_slot.is_some_and(|ps| slot > ps);
+        prev_slot = Some(slot);
+        if pc < lock_ip || is_begin_snapshot {
+            continue;
+        }
+        let is_inner_cond_end = (lock_ip..pc.min(ops.len())).any(|i| {
+            matches!(
+                ops[i],
+                Op::JumpIfFalse { target, .. } | Op::JumpIfTrue { target, .. }
+                    if target as usize == pc
+            )
+        });
+        if !is_inner_cond_end {
+            return pc;
+        }
+    }
+    ops.len()
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn prune_expired_unguarded_locks(vm: &mut Vm) {
+    let vm_addr = vm as *const Vm as usize;
+    let has_any = ACTIVE_LOCKS.with(|map| !map.borrow().is_empty());
+    if !has_any {
+        return;
+    }
+    let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+    let (cur_fid, cur_ip) = vm.current_callsite_key();
+    let cur_depth = current_frame_depth(vm);
+    let mut removed_keys: Vec<(usize, u32, u32)> = Vec::new();
+    let mut changed = false;
+
+    ACTIVE_LOCKS.with(|map| {
+        let mut m = map.borrow_mut();
+        m.retain(|&key, entry| {
+            if key.0 != vm_addr {
+                return true;
+            }
+            if !vm.heap.is_alive_gen(GcId(key.1), key.2) {
+                changed = true;
+                return false;
+            }
+            if entry.owner_tid != cur_tid || entry.unguarded_scopes.is_empty() {
+                return true;
+            }
+            let before = entry.unguarded_scopes.len();
+            entry.unguarded_scopes.retain(|&(lfid, lip, end_pc, ldepth)| {
+                let expired = if cur_depth < ldepth {
+                    true
+                } else if cur_depth == ldepth {
+                    cur_fid != lfid || cur_ip >= end_pc || cur_ip < lip
+                } else {
+                    false
+                };
+                !expired
+            });
+            let dropped = (before - entry.unguarded_scopes.len()) as u32;
+            if dropped > 0 {
+                changed = true;
+                entry.count = entry.count.saturating_sub(dropped);
+                for _ in 0..dropped {
+                    removed_keys.push(key);
+                }
+            }
+            entry.count > 0
+        });
+    });
+
+    if !removed_keys.is_empty() {
+        THREAD_LOCK_STACK.with(|st| {
+            let mut stack = st.borrow_mut();
+            if let Some(top) = stack.last_mut() {
+                for key in removed_keys {
+                    if let Some(pos) = top.iter().rposition(|k| *k == key) {
+                        top.remove(pos);
+                    }
+                }
+            }
+        });
+    }
+    if changed {
+        sync_ts_locked_global(vm);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn drain_pending_threads_if_needed(vm: &mut Vm) -> VmResult<()> {
+    let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+    if cur_tid != 0 {
+        return Ok(());
+    }
+    let thr_pkg = vm.interner.intern("threads");
+    let pend_sym = vm.interner.intern("PENDING");
+    let has_pending = vm
+        .get_global_array_opt(thr_pkg, pend_sym)
+        .and_then(|aid| match vm.heap.get(aid) {
+            Some(HeapObj::Array(arr)) => Some(!arr.is_empty()),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if !has_pending {
+        return Ok(());
+    }
+    let drain_sym = vm.interner.intern("_drain_pending");
+    if let Some(callee) = vm.find_sub_in_pkg(thr_pkg, drain_sym) {
+        vm.heap.retain(callee);
+        let res = vm.call_value(callee, Vec::new(), Context::Void);
+        vm.heap.release(callee);
+        let rv = res?;
+        vm.heap.release(rv);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn threads_call_impl_with_prune(
+    vm: &mut Vm,
+    impl_name: &str,
+    args: Vec<Value>,
+    ctx: Context,
+    set_caller_pkg: bool,
+) -> VmResult<Value> {
+    prune_expired_unguarded_locks(vm);
+    let thr_pkg = vm.interner.intern("threads");
+    if set_caller_pkg {
+        let caller_str = vm.interner.resolve(vm.current_package()).to_owned();
+        let sym = vm.interner.intern("_CREATE_CALLER");
+        let val = vm.heap.alloc_str(caller_str);
+        vm.set_global_scalar(thr_pkg, sym, val);
+        vm.heap.release(val);
+    }
+    let impl_sym = vm.interner.intern(impl_name);
+    let Some(callee) = vm.find_sub_in_pkg(thr_pkg, impl_sym) else {
+        return Ok(Value::UNDEF);
+    };
+    for &a in &args {
+        vm.heap.retain(a);
+    }
+    vm.heap.retain(callee);
+    let res = vm.call_value(callee, args, ctx);
+    vm.heap.release(callee);
+    res
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn threads_create_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    threads_call_impl_with_prune(vm, "_create_impl", args, ctx, true)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn threads_join_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    threads_call_impl_with_prune(vm, "_join_impl", args, ctx, false)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn threads_detach_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    threads_call_impl_with_prune(vm, "_detach_impl", args, ctx, false)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn release_lock_key(vm: &mut Vm, key: (usize, u32, u32), owner_filter: Option<i64>) -> u32 {
+    let rem = ACTIVE_LOCKS.with(|map| {
+        let mut m = map.borrow_mut();
+        if let Some(entry) = m.get_mut(&key) {
+            if let Some(want_owner) = owner_filter {
+                if entry.owner_tid != want_owner {
+                    return entry.count;
+                }
+            }
+            if entry.count > 1 {
+                entry.count -= 1;
+                if entry.unguarded_scopes.len() as u32 > entry.count {
+                    entry.unguarded_scopes.pop();
+                }
+                entry.count
+            } else {
+                m.remove(&key);
+                0
+            }
+        } else {
+            0
+        }
+    });
+    sync_ts_locked_global(vm);
+    rem
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ts_lock_impl(vm: &mut Vm, args: Vec<Value>, guarded: bool) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Err(vm.err_at_cur("lock can only be used on shared values"));
     };
@@ -8535,11 +8832,22 @@ fn ts_lock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if threads_loaded && !is_shared_id(vm, tid) {
         return Err(vm.err_at_cur("lock can only be used on shared values"));
     }
+    prune_expired_unguarded_locks(vm);
+
     let vm_addr = vm as *const Vm as usize;
     let gen = vm.heap.slot_gen(tid);
     let key = (vm_addr, tid.0, gen);
     let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+    let scope_info = if !guarded {
+        let (fid, ip) = vm.current_callsite_key();
+        let depth = current_frame_depth(vm);
+        let end_pc = find_enclosing_block_end_pc(vm, fid, ip);
+        Some((fid, ip, end_pc, depth))
+    } else {
+        None
+    };
 
+    let mut pushed_new = true;
     let conflict = ACTIVE_LOCKS.with(|map| {
         let mut m = map.borrow_mut();
         if m.len() > 256 {
@@ -8550,21 +8858,47 @@ fn ts_lock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 return true;
             }
             entry.owner_tid = cur_tid;
-            entry.count = entry.count.saturating_add(1);
+            if let Some(sc) = scope_info {
+                if entry
+                    .unguarded_scopes
+                    .iter()
+                    .any(|&(lfid, lip, _, ldepth)| lfid == sc.0 && lip == sc.1 && ldepth == sc.3)
+                {
+                    pushed_new = false;
+                } else {
+                    entry.count = entry.count.saturating_add(1);
+                    entry.unguarded_scopes.push(sc);
+                }
+            } else {
+                entry.count = entry.count.saturating_add(1);
+            }
         } else {
-            m.insert(key, LockEntry { owner_tid: cur_tid, count: 1 });
+            let mut scopes = Vec::new();
+            if let Some(sc) = scope_info {
+                scopes.push(sc);
+            }
+            m.insert(
+                key,
+                LockEntry {
+                    owner_tid: cur_tid,
+                    count: 1,
+                    unguarded_scopes: scopes,
+                },
+            );
         }
         false
     });
     if conflict && cur_tid != 0 {
         return Err("__THREADS_DEFER__\n".to_owned());
     }
-    THREAD_LOCK_STACK.with(|st| {
-        let mut stack = st.borrow_mut();
-        if let Some(top) = stack.last_mut() {
-            top.push(key);
-        }
-    });
+    if pushed_new {
+        THREAD_LOCK_STACK.with(|st| {
+            let mut stack = st.borrow_mut();
+            if let Some(top) = stack.last_mut() {
+                top.push(key);
+            }
+        });
+    }
     sync_ts_locked_global(vm);
 
     if v.as_ref_target(&vm.heap).is_some() {
@@ -8577,13 +8911,29 @@ fn ts_lock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ts_lock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    ts_lock_impl(vm, args, false)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ts_lock_acquire(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    ts_lock_impl(vm, args, true)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn ts_lock_release(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let mut rem = 0u32;
     if let Some(&v) = args.first() {
         if let Some(tid) = resolve_share_target(vm, v) {
             let vm_addr = vm as *const Vm as usize;
             let gen = vm.heap.slot_gen(tid);
             let key = (vm_addr, tid.0, gen);
-            release_lock_key(vm, key);
+            let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+            rem = release_lock_key(vm, key, Some(cur_tid));
             THREAD_LOCK_STACK.with(|st| {
                 let mut stack = st.borrow_mut();
                 if let Some(top) = stack.last_mut() {
@@ -8592,15 +8942,19 @@ fn ts_lock_release(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
                     }
                 }
             });
+            if rem == 0 {
+                drain_pending_threads_if_needed(vm)?;
+            }
         }
     }
-    Ok(Value::ONE)
+    Ok(Value::from_i48_unchecked(rem as i64))
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn ts_lock_count(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    prune_expired_unguarded_locks(vm);
     if let Some(&v) = args.first() {
         if let Some(tid) = resolve_share_target(vm, v) {
             let vm_addr = vm as *const Vm as usize;
@@ -8631,17 +8985,27 @@ fn ts_cond_unlock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     let gen = vm.heap.slot_gen(tid);
     let key = (vm_addr, tid.0, gen);
     let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+    let mut saved_scopes: Option<Vec<(u32, usize, usize, usize)>> = None;
     let prev = ACTIVE_LOCKS.with(|map| {
         let mut m = map.borrow_mut();
         if let Some(entry) = m.get(&key) {
             if entry.owner_tid == cur_tid {
                 let c = entry.count;
-                m.remove(&key);
+                if let Some(removed) = m.remove(&key) {
+                    if !removed.unguarded_scopes.is_empty() {
+                        saved_scopes = Some(removed.unguarded_scopes);
+                    }
+                }
                 return c;
             }
         }
         0
     });
+    if let Some(scopes) = saved_scopes {
+        COND_SAVED_SCOPES.with(|s| {
+            s.borrow_mut().insert(key, scopes);
+        });
+    }
     if prev > 0 {
         sync_ts_locked_global(vm);
     }
@@ -8661,11 +9025,21 @@ fn ts_cond_relock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
         let gen = vm.heap.slot_gen(tid);
         let key = (vm_addr, tid.0, gen);
         let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+        let restored_scopes = COND_SAVED_SCOPES
+            .with(|s| s.borrow_mut().remove(&key))
+            .unwrap_or_default();
         ACTIVE_LOCKS.with(|map| {
             let mut m = map.borrow_mut();
-            let entry = m.entry(key).or_insert(LockEntry { owner_tid: cur_tid, count: 0 });
+            let entry = m.entry(key).or_insert(LockEntry {
+                owner_tid: cur_tid,
+                count: 0,
+                unguarded_scopes: Vec::new(),
+            });
             entry.owner_tid = cur_tid;
             entry.count = entry.count.saturating_add(count);
+            if !restored_scopes.is_empty() {
+                entry.unguarded_scopes.extend(restored_scopes);
+            }
         });
         sync_ts_locked_global(vm);
     }
@@ -8934,6 +9308,7 @@ fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
 
     let limit = (vm.heap.stats.peak_live_objects as u32).saturating_add(16);
     let threads_pkg = vm.interner.intern("threads");
+    let lock_guard_pkg = vm.interner.intern("threads::shared::_LockGuard");
     let exclude = collect_threads_internal_excludes(vm, self_val, args_ref, limit);
 
     let mut dir_positions = Vec::new();
@@ -9013,7 +9388,9 @@ fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
         if exclude.contains(&id) || is_shared_id(vm, id) {
             continue;
         }
-        if vm.heap.blessed(id) == Some(threads_pkg) {
+        if vm.heap.blessed(id) == Some(threads_pkg)
+            || vm.heap.blessed(id) == Some(lock_guard_pkg)
+        {
             continue;
         }
         let Some(slot) = vm.heap.slot(id) else {
@@ -9126,13 +9503,11 @@ fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn threads_restore_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    THREAD_TID_STACK.with(|st| {
-        st.borrow_mut().pop();
-    });
+    let exiting_tid = THREAD_TID_STACK.with(|st| st.borrow_mut().pop()).unwrap_or(0);
     let held_locks = THREAD_LOCK_STACK.with(|st| st.borrow_mut().pop()).unwrap_or_default();
     if !held_locks.is_empty() {
         for key in held_locks.into_iter().rev() {
-            release_lock_key(vm, key);
+            release_lock_key(vm, key, Some(exiting_tid));
         }
     }
 
@@ -9808,11 +10183,18 @@ fn attributes_get(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value
     if attributes_sub_has_lvalue(vm, tid, &reg_attrs) && !attrs.iter().any(|a| a == "lvalue") {
         attrs.push("lvalue".to_owned());
     }
-    if let Some(blessed_pkg) = vm.heap.blessed(tid) {
+    let fetch_pkg = if let Some(blessed_pkg) = vm.heap.blessed(tid) {
+        Some(blessed_pkg)
+    } else if let Some(HeapObj::Closure { package, .. }) = vm.heap.get(tid) {
+        Some(*package)
+    } else {
+        Some(vm.caller_package())
+    };
+    if let Some(stash_pkg) = fetch_pkg {
         let reftype = attributes_reftype_of(vm, tid);
         let fetch_name = format!("FETCH_{}_ATTRIBUTES", reftype);
-        if let Some(method) = attributes_find_mro_method(vm, blessed_pkg, &fetch_name) {
-            let pkg_str = vm.interner.resolve(blessed_pkg).to_owned();
+        if let Some(method) = attributes_find_mro_method(vm, stash_pkg, &fetch_name) {
+            let pkg_str = vm.interner.resolve(stash_pkg).to_owned();
             let pkg_val = vm.heap.alloc_str(pkg_str);
             vm.heap.retain(v);
             vm.heap.retain(method);
@@ -9980,10 +10362,12 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                             });
                             if !negated {
                                 if !was_const {
-                                    vm.emit_runtime_warning(format!(
-                                        "Useless use of attribute \"const\" at {} line {}.\n",
-                                        file, line
-                                    ))?;
+                                    if misc_warn_on {
+                                        vm.emit_runtime_warning(format!(
+                                            "Useless use of attribute \"const\" at {} line {}.\n",
+                                            file, line
+                                        ))?;
+                                    }
                                     ATTR_REGISTRY.with(|reg| {
                                         let mut map = reg.borrow_mut();
                                         let entry = map.entry((vm_addr, tid.0, gen)).or_default();
@@ -10059,13 +10443,12 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
             }
 
             if !unhandled.is_empty() {
-                let start_pkg = vm
-                    .heap
-                    .blessed(tid)
-                    .unwrap_or_else(|| vm.interner.intern(&home_pkg_str));
                 let modify_name = format!("MODIFY_{}_ATTRIBUTES", reftype);
-                let bad: Vec<String> =
+                let mut had_handler = false;
+                let bad: Vec<String> = if !home_pkg_str.is_empty() {
+                    let start_pkg = vm.interner.intern(&home_pkg_str);
                     if let Some(method) = attributes_find_mro_method(vm, start_pkg, &modify_name) {
+                        had_handler = true;
                         let pkg_val = vm.heap.alloc_str(home_pkg_str.clone());
                         vm.heap.retain(svref);
                         vm.heap.retain(method);
@@ -10095,8 +10478,43 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                         }
                         out
                     } else {
-                        unhandled
-                    };
+                        unhandled.clone()
+                    }
+                } else {
+                    unhandled.clone()
+                };
+                if had_handler && bad.is_empty() {
+                    let reserved_warn_on = (wmask & warn_flags::SYNTAX) != 0
+                        && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
+                        && vm.get_live_hint_str("__perlrs_no_warn_reserved").is_none();
+                    if reserved_warn_on {
+                        let clash: Vec<&str> = unhandled
+                            .iter()
+                            .filter_map(|a| {
+                                let name_part = a.split('(').next().unwrap_or(a.as_str());
+                                if !name_part.is_empty()
+                                    && name_part.chars().all(|c| c.is_lowercase())
+                                {
+                                    Some(name_part)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !clash.is_empty() {
+                            let s = if clash.len() == 1 { "" } else { "s" };
+                            vm.emit_runtime_warning(format!(
+                                "{} package attribute{} may clash with future reserved word{}: {} at {} line {}.\n",
+                                reftype,
+                                s,
+                                s,
+                                clash.join(" : "),
+                                file,
+                                line
+                            ))?;
+                        }
+                    }
+                }
                 if !bad.is_empty() {
                     let msg = if bad.len() == 1 {
                         format!(
