@@ -9035,13 +9035,15 @@ fn emit_trans_class(
     in_char_class: bool,
     out: &mut String,
 ) {
-    // hangul_mode: 0 = none, 1 = GCB (LV=12, LVT=13), 2 = LB (H2=17, H3=18)
+    // hangul_mode: 0 = none, 1 = GCB (LV=12, LVT=13), 2 = LB (H2=17, H3=18), 3 = HST (LV=4, LVT=5)
     let mut body = String::with_capacity(256);
     if (hangul_mode == 1 && (target_cls == GCB_LV || target_cls == GCB_LVT))
         || (hangul_mode == 2 && (target_cls == LB_H2 || target_cls == LB_H3))
+        || (hangul_mode == 3 && (target_cls == 4 || target_cls == 5))
     {
         let is_lv = (hangul_mode == 1 && target_cls == GCB_LV)
-            || (hangul_mode == 2 && target_cls == LB_H2);
+            || (hangul_mode == 2 && target_cls == LB_H2)
+            || (hangul_mode == 3 && target_cls == 4);
         let mut base = 0xAC00u32;
         while base <= 0xD7A3 {
             if is_lv {
@@ -9075,6 +9077,151 @@ fn emit_trans_class(
         } else {
             push_safe_cp_range(lo, hi, &mut body);
         }
+    }
+    if body.is_empty() {
+        if neg {
+            emit_class_body(r"\s\S", false, in_char_class, out);
+        } else {
+            out.push_str(r"[^\s\S]");
+        }
+    } else {
+        emit_class_body(&body, neg, in_char_class, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_present_in(target_age: u8, neg: bool, in_char_class: bool, out: &mut String) {
+    let table = &crate::unidata::AGE_TRANS[..];
+    let mut body = String::with_capacity(256);
+    let mut run_lo: Option<u32> = None;
+    let mut run_hi: u32 = 0;
+    for idx in 0..table.len() {
+        let cls = (table[idx] & 0xFF) as u8;
+        let matches = if target_age == 0 {
+            cls == 0
+        } else {
+            cls >= 1 && cls <= target_age
+        };
+        if !matches {
+            continue;
+        }
+        let lo = table[idx] >> 8;
+        let hi = if idx + 1 < table.len() {
+            (table[idx + 1] >> 8) - 1
+        } else {
+            0x10_FFFF
+        };
+        if let Some(rl) = run_lo {
+            if lo == run_hi + 1 {
+                run_hi = hi;
+            } else {
+                push_safe_cp_range(rl, run_hi, &mut body);
+                run_lo = Some(lo);
+                run_hi = hi;
+            }
+        } else {
+            run_lo = Some(lo);
+            run_hi = hi;
+        }
+    }
+    if let Some(rl) = run_lo {
+        push_safe_cp_range(rl, run_hi, &mut body);
+    }
+    if body.is_empty() {
+        if neg {
+            emit_class_body(r"\s\S", false, in_char_class, out);
+        } else {
+            out.push_str(r"[^\s\S]");
+        }
+    } else {
+        emit_class_body(&body, neg, in_char_class, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_id_type_bit(bit: u16, neg: bool, in_char_class: bool, out: &mut String) {
+    let table = &crate::unidata::ID_TYPE_TRANS[..];
+    let masks = &crate::unidata::ID_TYPE_MASKS[..];
+    let mut body = String::with_capacity(256);
+    let mut run_lo: Option<u32> = None;
+    let mut run_hi: u32 = 0;
+    for idx in 0..table.len() {
+        let combo = (table[idx] & 0xFF) as usize;
+        if (masks[combo] & bit) == 0 {
+            continue;
+        }
+        let lo = table[idx] >> 8;
+        let hi = if idx + 1 < table.len() {
+            (table[idx + 1] >> 8) - 1
+        } else {
+            0x10_FFFF
+        };
+        if let Some(rl) = run_lo {
+            if lo == run_hi + 1 {
+                run_hi = hi;
+            } else {
+                push_safe_cp_range(rl, run_hi, &mut body);
+                run_lo = Some(lo);
+                run_hi = hi;
+            }
+        } else {
+            run_lo = Some(lo);
+            run_hi = hi;
+        }
+    }
+    if let Some(rl) = run_lo {
+        push_safe_cp_range(rl, run_hi, &mut body);
+    }
+    if body.is_empty() {
+        if neg {
+            emit_class_body(r"\s\S", false, in_char_class, out);
+        } else {
+            out.push_str(r"[^\s\S]");
+        }
+    } else {
+        emit_class_body(&body, neg, in_char_class, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_dt_non_canonical(neg: bool, in_char_class: bool, out: &mut String) {
+    let table = &crate::unidata::DT_TRANS[..];
+    let mut body = String::with_capacity(256);
+    let mut run_lo: Option<u32> = None;
+    let mut run_hi: u32 = 0;
+    for idx in 0..table.len() {
+        let cls = (table[idx] & 0xFF) as u8;
+        // 0 = Canonical, 12 = None; everything else is Non_Canonical (compatibility decomposition)
+        if cls == 0 || cls == 12 {
+            continue;
+        }
+        let lo = table[idx] >> 8;
+        let hi = if idx + 1 < table.len() {
+            (table[idx + 1] >> 8) - 1
+        } else {
+            0x10_FFFF
+        };
+        if let Some(rl) = run_lo {
+            if lo == run_hi + 1 {
+                run_hi = hi;
+            } else {
+                push_safe_cp_range(rl, run_hi, &mut body);
+                run_lo = Some(lo);
+                run_hi = hi;
+            }
+        } else {
+            run_lo = Some(lo);
+            run_hi = hi;
+        }
+    }
+    if let Some(rl) = run_lo {
+        push_safe_cp_range(rl, run_hi, &mut body);
     }
     if body.is_empty() {
         if neg {
@@ -9250,7 +9397,7 @@ fn lookup_lb_prop_val(vc: &str) -> Option<u8> {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out: &mut String) -> bool {
     let unescaped = unescape_prop_hex(raw);
-    let s = unescaped.as_ref();
+    let s = unescaped.as_ref().trim_start_matches(|c: char| c.is_ascii_whitespace());
     if s.is_empty() {
         return false;
     }
@@ -9468,6 +9615,36 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                 return true;
             }
             _ => {
+                if let Some(ext) = crate::unidata::resolve_ext_uniprop(key, val_raw) {
+                    match ext {
+                        Ok(crate::unidata::ExtPropSpec::Trans(tbl, cls, hm)) => {
+                            emit_trans_class(tbl, cls, hm, neg, in_char_class, out);
+                            return true;
+                        }
+                        Ok(crate::unidata::ExtPropSpec::Packed(sl, flip)) => {
+                            emit_u32_packed_slice(
+                                sl,
+                                if flip { !neg } else { neg },
+                                in_char_class,
+                                out,
+                            );
+                            return true;
+                        }
+                        Ok(crate::unidata::ExtPropSpec::PresentIn(cls)) => {
+                            emit_present_in(cls, neg, in_char_class, out);
+                            return true;
+                        }
+                        Ok(crate::unidata::ExtPropSpec::IdTypeBit(bit)) => {
+                            emit_id_type_bit(bit, neg, in_char_class, out);
+                            return true;
+                        }
+                        Ok(crate::unidata::ExtPropSpec::DtNonCanonical) => {
+                            emit_dt_non_canonical(neg, in_char_class, out);
+                            return true;
+                        }
+                        Err(()) => return false,
+                    }
+                }
                 // Binary property with =Yes/=No/=Y/=N/=True/=False/=T/=F
                 let Some(vc) = canonicalize_prop_token(val_raw, false) else {
                     return false;
@@ -9493,10 +9670,11 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                         return true;
                     }
                     _ => {
-                        if !emit_native_prop(key, neg, in_char_class, out) {
-                            emit_prop_name(key, neg, out);
+                        if let Some(sl) = crate::unidata::lookup_bin_prop(key) {
+                            emit_u32_packed_slice(sl, neg, in_char_class, out);
+                            return true;
                         }
-                        return true;
+                        return false;
                     }
                 }
             }
@@ -9792,9 +9970,11 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
         }
     }
 
-    // Standard Unicode Script property (native Unicode 13.0)
+    // Standard Unicode Script property (native Unicode 13.0):
+    // In Perl 5.34.1, a bare script name (`\p{Greek}`, `\p{Syriac}`, `\p{Is_Bengali}`)
+    // means `\p{Script_Extensions=...}` (scx), NOT `\p{Script=...}` (sc).
     if let Some(sc_id) = crate::unidata::lookup_script_id(bare) {
-        emit_script_id(sc_id, false, neg, in_char_class, out);
+        emit_script_id(sc_id, true, neg, in_char_class, out);
         return true;
     }
 
@@ -11731,4 +11911,93 @@ static CWKCF_PACKED_RANGES: [u32; 1041] = [
     0x1F23B, 0x8001F240, 0x1F248, 0x8001F250, 0x1F251, 0x8001FBF0, 0x1FBF9, 0x8002F800, 0x2FA1D, 0x800E0000,
     0xE0FFF,
 ];
+
+#[cfg(test)]
+mod uniprop_tests {
+    use super::*;
+
+    fn norm(pat: &str) -> String {
+        let (out, _, _, _, _) = normalize_perl_regex(pat, RegexFlags::default());
+        out
+    }
+
+    #[test]
+    fn test_gap17_hyphen_and_is_key_val_stripping() {
+        // Hyphen binary property (bare, Is_Hyphen, =Y/=N)
+        let h = norm(r"\p{Hyphen}");
+        assert!(h.starts_with('[') && h.contains(r"\x{2D}") && h.contains(r"\x{2010}-\x{2011}"), "got {h}");
+        assert_eq!(norm(r"\p{Is_Hyphen}"), h);
+        assert_eq!(norm(r"\p{Hyphen=Y}"), h);
+        assert_eq!(norm(r"\p{Is_Hyphen=True}"), h);
+        let hn = norm(r"\p{Hyphen=N}");
+        assert!(hn.starts_with("[^") && hn.contains(r"\x{2D}"), "got {hn}");
+        assert_eq!(norm(r"\p{Is_Hyphen=F}"), hn);
+
+        // Leading Is_ stripping on key=val (GAP-17 Part B)
+        assert_eq!(norm(r"\p{Is_Block=Basic_Latin}"), norm(r"\p{Block=Basic_Latin}"));
+        assert_eq!(norm(r"\p{Is_Blk=Basic_Latin}"), norm(r"\p{Blk=Basic_Latin}"));
+        assert_eq!(norm(r"\p{Is_Gc=Lu}"), norm(r"\p{Gc=Lu}"));
+        assert_eq!(
+            norm(r"\p{Is_General_Category=Uppercase_Letter}"),
+            norm(r"\p{General_Category=Uppercase_Letter}")
+        );
+        assert_eq!(norm(r"\p{Is_Script=Latin}"), norm(r"\p{Script=Latin}"));
+        assert_eq!(norm(r"\p{Is_Sc=Latin}"), norm(r"\p{Sc=Latin}"));
+        assert_eq!(norm(r"\p{Is_Alphabetic=T}"), norm(r"\p{Alphabetic=T}"));
+        assert_eq!(norm(r"\p{Is_Alphabetic=F}"), norm(r"\p{Alphabetic=F}"));
+    }
+
+    #[test]
+    fn test_extended_unicode13_props_and_scx_bare() {
+        // Bare script name == Script_Extensions (scx), NOT Script (sc)
+        assert_eq!(norm(r"\p{Syriac}"), norm(r"\p{scx=Syriac}"));
+        assert_ne!(norm(r"\p{Syriac}"), norm(r"\p{sc=Syriac}"));
+
+        // Leading whitespace before ^ inside \p{...}
+        assert_eq!(
+            norm(r"\p{  ^  In Latin 1 Supplement  }"),
+            norm(r"\P{InLatin1Supplement}")
+        );
+
+        // Age vs Present_In (In)
+        assert_eq!(norm(r"\p{Age=+0_1.1}"), norm(r"\p{Age=V1_1}"));
+        assert_eq!(norm(r"\p{In=1.1}"), norm(r"\p{Age=1.1}"));
+        assert_ne!(norm(r"\p{In=2.0}"), norm(r"\p{Age=2.0}"));
+        // Present_In=V1_1 and In=NA must be rejected (not expanded to a class)
+        assert!(!norm(r"\p{In=V1_1}").starts_with('['));
+        assert!(!norm(r"\p{In=NA}").starts_with('['));
+
+        // CCC numeric and symbolic
+        assert_eq!(norm(r"\p{Ccc=+0_0_230}"), norm(r"\p{Ccc=Above}"));
+        assert_eq!(norm(r"\p{Ccc=_230}"), norm(r"\p{Ccc=A}"));
+        assert!(!norm(r"\p{Ccc=-230}").starts_with('['));
+        assert!(!norm(r"\p{Ccc=254}").starts_with('['));
+
+        // Bidi_Class, Dt=Non_Canon, Ea, Bpt, Jg, Jt, InSC, InPC, Hst, Nt, QC, Identifier_*
+        for p in [
+            r"\p{BidiClass: AL}",
+            r"\p{Dt=Non_Canon}",
+            r"\p{Ea=Wide}",
+            r"\p{Bpt=Open}",
+            r"\p{Jg=Beh}",
+            r"\p{Jt=D}",
+            r"\p{InSC=Bindu}",
+            r"\p{InPC=Top}",
+            r"\p{Hst=LV}",
+            r"\p{Nt=De}",
+            r"\p{NFC_QC=M}",
+            r"\p{NFD_QC=N}",
+            r"\p{NFKC_QC=M}",
+            r"\p{NFKD_QC=N}",
+            r"\p{Identifier_Type=Recommended}",
+            r"\p{Identifier_Status=Allowed}",
+        ] {
+            let expanded = norm(p);
+            assert!(
+                expanded.starts_with('[') && expanded.ends_with(']'),
+                "expected {p} to expand to char class, got {expanded}"
+            );
+        }
+    }
+}
 
