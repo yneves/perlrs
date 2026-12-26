@@ -1893,18 +1893,9 @@ impl<'a> Compiler<'a> {
             if module != "Scalar::Util" && module != "List::Util" && module != "Time::HiRes" {
                 for s in default_subs.split_ascii_whitespace() {
                     self.known_bareword_subs.entry(pkg).or_default().insert(s.to_owned());
-                    if module == "threads::shared" {
-                        let proto_opt = match s {
-                            "share" | "is_shared" | "lock" | "cond_signal" | "cond_broadcast" => Some(r"\[$@%&*]"),
-                            "cond_wait" => Some(r"\[$@%&*];\[$@%&*]"),
-                            "cond_timedwait" => Some(r"\[$@%&*]$;\[$@%&*]"),
-                            _ => None,
-                        };
-                        if let Some(p) = proto_opt {
-                            let sym = self.interner.intern(s);
-                            self.sub_protos.insert((pkg, sym), p.to_owned());
-                        }
-                    }
+                }
+                if module == "threads::shared" {
+                    self.register_threads_shared_protos_cold(pkg, default_subs);
                 }
             }
         }
@@ -7372,6 +7363,24 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn register_threads_shared_protos_cold(&mut self, pkg: SymId, default_subs: &str) {
+        for s in default_subs.split_ascii_whitespace() {
+            let proto_opt = match s {
+                "share" | "is_shared" | "lock" | "cond_signal" | "cond_broadcast" => Some(r"\[$@%&*]"),
+                "cond_wait" => Some(r"\[$@%&*];\[$@%&*]"),
+                "cond_timedwait" => Some(r"\[$@%&*]$;\[$@%&*]"),
+                _ => None,
+            };
+            if let Some(p) = proto_opt {
+                let sym = self.interner.intern(s);
+                self.sub_protos.insert((pkg, sym), p.to_owned());
+            }
+        }
     }
 
     #[cold]

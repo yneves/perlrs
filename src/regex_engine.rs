@@ -4213,7 +4213,7 @@ fn needs_preprocess_perl_pattern(pattern: &str, flags: RegexFlags) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn preprocess_perl_pattern(
     pattern: &str,
     flags: RegexFlags,
@@ -6166,7 +6166,7 @@ fn classify_non_m_dollar(pattern: &str, flags: RegexFlags) -> NonMDollar {
 /// for `fancy_regex`, which otherwise treats `$` as `\z` when `(?m)` is off.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn rewrite_non_m_dollar_for_fancy(norm: &str, flags: RegexFlags) -> String {
     let bytes = norm.as_bytes();
     let len = bytes.len();
@@ -9231,6 +9231,20 @@ fn strip_inline_preserve_flag(pattern: &str) -> (std::borrow::Cow<'_, str>, bool
 /// that downstream regex engines (`regex`/`fancy_regex`/`MiniProg`) might silently accept
 /// instead of rejecting with a Perl 5 compile error. Avoids paging in the cold validator
 /// on everyday valid regexes (keeping stress RSS <= 5.00 MB).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_non_ascii_ci_cold(pattern: &str, normalized: &str, case_insensitive: bool) -> bool {
+    (case_insensitive
+        || pattern.contains("(?i")
+        || pattern.contains("(?^i")
+        || pattern.contains("(?u"))
+        && (!pattern.is_ascii()
+            || !normalized.is_ascii()
+            || pattern.contains(r"\x")
+            || pattern.contains(r"\N{"))
+}
+
 #[inline]
 fn needs_pre_validation(pattern: &str) -> bool {
     let b = pattern.as_bytes();
@@ -9878,14 +9892,15 @@ impl CompiledRegex {
             && !pattern.contains(r"\b");
         let is_short_lazy = pattern.len() <= 24
             && (pattern.contains("*?") || pattern.contains("+?"));
-        let is_non_ascii_ci = (flags.case_insensitive
-            || pattern.contains("(?i")
-            || pattern.contains("(?^i")
-            || pattern.contains("(?u"))
-            && (!pattern.is_ascii()
-                || !normalized.is_ascii()
-                || pattern.contains(r"\x")
-                || pattern.contains(r"\N{"));
+        let is_non_ascii_ci = if !pattern.is_ascii()
+            || !normalized.is_ascii()
+            || pattern.contains(r"\x")
+            || pattern.contains(r"\N{")
+        {
+            is_non_ascii_ci_cold(pattern, &normalized, flags.case_insensitive)
+        } else {
+            false
+        };
         let non_m_dollar = if pattern.contains('$') && (!flags.multiline || pattern.contains("(?-")) {
             classify_non_m_dollar(pattern, flags)
         } else {

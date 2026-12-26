@@ -14906,12 +14906,7 @@ impl Vm {
                     Some(HeapObj::BigInt(n)) => Some(*n),
                     _ => None,
                 }) {
-                    let neg = bi.wrapping_neg();
-                    let nv = if neg < i64::MIN as i128 || neg > u64::MAX as i128 {
-                        Value::from_f64(-(bi as f64))
-                    } else {
-                        Value::from_i128(neg, &mut self.heap)
-                    };
+                    let nv = self.neg_bigint_cold(bi);
                     self.set_reg_owned(base, dst, nv);
                 } else if (v.is_small_str() || matches!(v.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))))
                     && !self.is_overloaded(v)
@@ -17140,6 +17135,18 @@ impl Vm {
         }
         let msg = self.err_at("Use of uninitialized value in concatenation (.) or string");
         self.emit_runtime_warning(msg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn neg_bigint_cold(&mut self, bi: i128) -> Value {
+        let neg = bi.wrapping_neg();
+        if neg < i64::MIN as i128 || neg > u64::MAX as i128 {
+            Value::from_f64(-(bi as f64))
+        } else {
+            Value::from_i128(neg, &mut self.heap)
+        }
     }
 
     #[cold]
