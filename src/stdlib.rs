@@ -13560,6 +13560,17 @@ fn snapshot_vm_for_thread(
                     work.push(child);
                 }
             }
+            if let Some(ref rcs) = vm.subs[fid as usize].re_code_subs {
+                for list in rcs.iter() {
+                    for desc in list {
+                        let child = desc.func_id;
+                        if (child & 0x8000_0000) == 0 && (child as usize) < parent_subs_len && !reachable[child as usize] {
+                            reachable[child as usize] = true;
+                            work.push(child);
+                        }
+                    }
+                }
+            }
         }
         vm.subs
             .iter()

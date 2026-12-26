@@ -2377,12 +2377,80 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
+    fn fatal_eval_sub_regex_warn_cold(
+        &self,
+        sub: &CompiledSub,
+        pat: &str,
+        flags: RegexFlags,
+        eval_name: &str,
+        oi: usize,
+        line: u32,
+    ) -> Option<String> {
+        if self.hint_snapshots.is_empty()
+            || (!pat.contains('\\')
+                && !pat.contains('(')
+                && !pat.contains('[')
+                && !pat.contains('{')
+                && !pat.contains('?')
+                && !pat.contains('*')
+                && !pat.contains('}')
+                && !pat.contains(']'))
+        {
+            return None;
+        }
+        let slot = sub
+            .hint_ranges
+            .iter()
+            .rev()
+            .find(|&&(pc, _)| pc as usize <= oi)
+            .map(|&(_, s)| s)?;
+        let (_, entries) = self.hint_snapshots.get(slot as usize)?;
+        let lookup_hex = |key: &str| -> u32 {
+            entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .filter(|(_, v)| v.is_defined(&self.heap))
+                .and_then(|(_, v)| u32::from_str_radix(&v.to_perl_string(&self.heap, &self.interner), 16).ok())
+                .unwrap_or(0)
+        };
+        let hint_fatal = lookup_hex("__perlrs_warn_fatal");
+        if hint_fatal == 0 {
+            return None;
+        }
+        let hint_off = lookup_hex("__perlrs_warn_off");
+        let hint_on = lookup_hex("__perlrs_warn_on");
+        let warnings = crate::regex_engine::collect_regex_compile_warnings(pat, flags);
+        for (cat, msg) in warnings {
+            let hbit = match cat {
+                "experimental::regex_sets" => 1u32 << 0,
+                "experimental::uniprop_wildcards" => 1u32 << 1,
+                "regexp" => 1u32 << 2,
+                "digit" => 1u32 << 3,
+                "deprecated" => 1u32 << 4,
+                "syntax" => 1u32 << 5,
+                "ambiguous" => 1u32 << 6,
+                "utf8" => 1u32 << 7,
+                _ => 0u32,
+            };
+            if hbit == 0 || (hint_off & hbit) != 0 || (hint_fatal & hbit) == 0 {
+                continue;
+            }
+            let default_on = matches!(
+                cat,
+                "experimental::regex_sets" | "experimental::uniprop_wildcards" | "deprecated"
+            );
+            if default_on || (hint_on & hbit) != 0 || flags.strict || pat.contains("(?[") {
+                return Some(format!("{} at {eval_name} line {line}.\n", msg.trim_end_matches('\n')));
+            }
+        }
+        None
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
     fn validate_eval_sub_regexes_cold(&self, start_fid: usize, eval_name: &str) -> VmResult<()> {
         for fid in start_fid..self.subs.len() {
             let sub = &self.subs[fid];
-            if sub.regex_specs.is_empty() {
-                continue;
-            }
             for (rx_idx, (pat, flags_s)) in sub.regex_specs.iter().enumerate() {
                 if pat.is_empty()
                     || pat.contains("(?{")
@@ -2394,26 +2462,30 @@ impl Vm {
                     continue;
                 }
                 let flags = RegexFlags::from_str(flags_s);
-                if let Err(e) = CompiledRegex::compile_static(pat, flags) {
-                    // Find source line of the op referencing this rx_idx.
-                    let mut line = sub.lines.first().copied().unwrap_or(1);
-                    for (oi, op) in sub.ops.iter().enumerate() {
-                        let matched = match *op {
-                            Op::MakeQr { rx_idx: r, .. }
-                            | Op::MatchRegex { rx_idx: r, .. }
-                            | Op::SubstRegex { rx_idx: r, .. }
-                            | Op::SubstRegexEval { rx_idx: r, .. } => r as usize == rx_idx,
-                            _ => false,
-                        };
-                        if matched {
-                            if let Some(&ln) = sub.lines.get(oi) {
-                                line = ln;
-                            }
-                            break;
+                let mut ref_oi = 0usize;
+                let mut line = sub.lines.first().copied().unwrap_or(1);
+                for (oi, op) in sub.ops.iter().enumerate() {
+                    let matched = match *op {
+                        Op::MakeQr { rx_idx: r, .. }
+                        | Op::MatchRegex { rx_idx: r, .. }
+                        | Op::SubstRegex { rx_idx: r, .. }
+                        | Op::SubstRegexEval { rx_idx: r, .. } => r as usize == rx_idx,
+                        _ => false,
+                    };
+                    if matched {
+                        ref_oi = oi;
+                        if let Some(&ln) = sub.lines.get(oi) {
+                            line = ln;
                         }
+                        break;
                     }
+                }
+                if let Err(e) = CompiledRegex::compile_static(pat, flags) {
                     let msg = e.trim_end_matches('\n');
                     return Err(format!("{msg} at {eval_name} line {line}.\n"));
+                }
+                if let Some(err) = self.fatal_eval_sub_regex_warn_cold(sub, pat, flags, eval_name, ref_oi, line) {
+                    return Err(err);
                 }
             }
             // Also validate `Op::MakeQrDyn` whose pattern comes directly from a constant `LoadStr`
@@ -2449,10 +2521,13 @@ impl Vm {
                 let raw_fs = sub.const_strs.get(flags_str as usize).map(String::as_str).unwrap_or("");
                 let (_, real_fs) = split_recode_flags(raw_fs);
                 let flags = RegexFlags::from_str(real_fs);
+                let line = sub.lines.get(oi).copied().unwrap_or(1);
                 if let Err(e) = CompiledRegex::compile_static(pat, flags) {
-                    let line = sub.lines.get(oi).copied().unwrap_or(1);
                     let msg = e.trim_end_matches('\n');
                     return Err(format!("{msg} at {eval_name} line {line}.\n"));
+                }
+                if let Some(err) = self.fatal_eval_sub_regex_warn_cold(sub, pat, flags, eval_name, oi, line) {
+                    return Err(err);
                 }
             }
         }
@@ -38567,7 +38642,39 @@ impl<'a> VmReEvalHook<'a> {
         let c_base = self.vm.frames[fidx].base_reg;
         let mut seen: FxHashSet<(u8, String)> = FxHashSet::default();
         if let Some(ref names) = self.vm.subs[c_fid].local_var_names {
+            let ops = &self.vm.subs[c_fid].ops;
+            let cur_pc = self.vm.frames[fidx].ip.saturating_sub(1).min(ops.len());
+            let mut reg_total: FxHashMap<u16, usize> = FxHashMap::default();
+            let mut reg_before: FxHashMap<u16, usize> = FxHashMap::default();
+            for (pc, op) in ops.iter().enumerate() {
+                let d_opt = match *op {
+                    Op::NewCell { dst, .. } | Op::NewArray { dst } | Op::NewHash { dst } => Some(dst),
+                    _ => None,
+                };
+                if let Some(d) = d_opt {
+                    *reg_total.entry(d).or_insert(0) += 1;
+                    if pc <= cur_pc {
+                        *reg_before.entry(d).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut reg_seen_rev: FxHashMap<u16, usize> = FxHashMap::default();
             for &(reg, ref vname) in names.iter().rev() {
+                let total = reg_total.get(&reg).copied().unwrap_or(0);
+                let before = reg_before.get(&reg).copied().unwrap_or(0);
+                let rev_idx = {
+                    let e = reg_seen_rev.entry(reg).or_insert(0);
+                    let cur_i = *e;
+                    *e += 1;
+                    cur_i
+                };
+                if total > 0 && before == 0 {
+                    continue;
+                }
+                let future = total.saturating_sub(before);
+                if rev_idx < future {
+                    continue;
+                }
                 let rv = self.vm.reg_at(c_base + reg as usize);
                 if let Some(gid) = rv.as_heap() {
                     let sig_u8 = match self.vm.heap.get(gid) {
@@ -38634,12 +38741,34 @@ impl<'a> VmReEvalHook<'a> {
         let Some(code) = self.raw_codes.get(idx).cloned() else {
             return Err("Missing code block for regex eval-group".to_owned());
         };
+        let caller_hint_slot = self
+            .vm
+            .frames
+            .len()
+            .checked_sub(1)
+            .and_then(|fi| self.vm.frame_hint_slot(fi));
+        let saved_live_hints = if !self.vm.hint_snapshots.is_empty() || self.vm.has_live_h_glob() {
+            let s = self.vm.snapshot_live_hints();
+            if let Some(slot) = caller_hint_slot {
+                self.vm.apply_hint_snapshot_to_live(slot);
+            } else {
+                self.vm.clear_live_hints_only();
+            }
+            Some(s)
+        } else {
+            None
+        };
         let (env_names, env_upvals) = self.collect_caller_lexical_env();
-        let fid = match self
+        let compile_res = self
             .vm
             .compile_eval_str_with_env(&code, self.raw_pkg, &env_names)
-            .map_err(|e| self.adjust_re_eval_compile_err(idx, e))
-        {
+            .map_err(|e| self.adjust_re_eval_compile_err(idx, e));
+        if let Some(saved) = saved_live_hints {
+            self.vm.restore_and_release_live_hints(saved);
+        } else if self.vm.has_live_h_glob() {
+            self.vm.clear_live_hints_only();
+        }
+        let fid = match compile_res {
             Ok(f) => f,
             Err(e) => {
                 for gid in env_upvals {
@@ -38648,6 +38777,13 @@ impl<'a> VmReEvalHook<'a> {
                 return Err(e);
             }
         };
+        if let Some(slot) = caller_hint_slot {
+            if let Some(sub) = self.vm.subs.get_mut(fid as usize) {
+                if sub.hint_ranges.first().is_none_or(|&(pc, _)| pc > 0) {
+                    sub.hint_ranges.insert(0, (0, slot));
+                }
+            }
+        }
         let cid = self.vm.heap.alloc(HeapObj::Closure {
             func_id: fid,
             upvalues: env_upvals,
@@ -38997,7 +39133,12 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
                 {
                     (Rc::clone(cached), Vec::new())
                 } else {
-                    match CompiledRegex::compile(&pat, eff_flags) {
+                    let compile_res = if self.allow_re_eval && pattern_has_active_re_eval(&pat, eff_flags) {
+                        CompiledRegex::compile_with_eval(&pat, eff_flags, true)
+                    } else {
+                        CompiledRegex::compile(&pat, eff_flags)
+                    };
+                    match compile_res {
                         Ok(rx) => {
                             if self.vm.re_debug {
                                 let is_utf8 = pat.as_bytes().iter().any(|&b| b >= 0xC4);
