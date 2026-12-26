@@ -4038,3 +4038,71 @@ fn wave2_round9_r10_r12_parity_and_regressions() {
         "#,
     );
 }
+
+#[test]
+fn r13_parity_milestone_regression_tests() {
+    assert_matches_perl(
+        "r13_parity_milestone_regression_tests",
+        r#"
+            use strict;
+            use warnings;
+            use Scalar::Util qw(dualvar isdual readonly);
+
+            # 1. R13 Lane 1D: refaliasing (op/lvref.t) + UTF-8 goto undef (uni/goto.t) + delete return copy (op/sub.t)
+            my $lv_ok = 0;
+            {
+                no warnings 'experimental::refaliasing';
+                use feature 'refaliasing';
+                my @a = (10, 20, 30);
+                my $x = 99;
+                \$a[1] = \$x;
+                $x = 77;
+                my %h = (k => 1);
+                my $y = 42;
+                \$h{k} = \$y;
+                $y = 55;
+                $lv_ok = ($a[1] == 77 && $h{k} == 55) ? 1 : 0;
+            }
+            eval { goto &r13_nonexistent_sub };
+            my $goto_undef = ($@ =~ /Goto undefined subroutine &main::r13_nonexistent_sub/) ? 1 : 0;
+            my @del_a = ("keep", "gone");
+            sub r13_ret_del { delete $del_a[1] }
+            my $del_v = r13_ret_del();
+            my $del_ok = (defined($del_v) && $del_v eq "gone" && !exists($del_a[1])) ? 1 : 0;
+
+            # 2. R13 Lane 2D/2E: &CORE::substr lvalue + &CORE::vec lvalue + &CORE::not dualvar
+            my $s = "abcdef";
+            &CORE::substr($s, 1, 2) = "XY";
+            our $v = "\0\0";
+            BEGIN { *r13_myvec = \&CORE::vec; }
+            ++&r13_myvec($v, 0, 8);
+            my $not_f = &CORE::not(1);
+            my $core_ok = ($s eq "aXYdef" && ord($v) == 1 && $not_f eq "" && !$not_f) ? 1 : 0;
+
+            # 3. R13 Lane 4/6: grep block aliasing + no corruption on read-only filter (re/fold_grind_aa.t) + array holes
+            my @vals = (1, 2, 3, 4);
+            my @evens = grep { $_ % 2 == 0 } @vals;
+            my @mut = (1, 2, 3);
+            my @kept = grep { $_ *= 2; $_ > 2 } @mut;
+            my $grep_ok = (join(",", @evens) eq "2,4" && join(",", @mut) eq "2,4,6" && join(",", @kept) eq "4,6") ? 1 : 0;
+            my @sparse;
+            $sparse[3] = "end";
+            my $sparse_ok = (!exists($sparse[0]) && exists($sparse[3]) && @sparse == 4) ? 1 : 0;
+
+            # 4. R13 Lane 5: constant->import + Scalar::Util::isdual/readonly
+            BEGIN {
+                require constant;
+                constant->import(R13_CONST => "hello_const");
+            }
+            my $dv = dualvar(42, "forty-two");
+            my $c_ok = (R13_CONST eq "hello_const" && isdual($dv) && !isdual($s) && !readonly($s)) ? 1 : 0;
+
+            print join(" || ",
+                "LV=$lv_ok:$goto_undef:$del_ok",
+                "CORE=$core_ok",
+                "HOT=$grep_ok:$sparse_ok",
+                "CONST=$c_ok",
+            ), "\n";
+        "#,
+    );
+}
