@@ -2769,6 +2769,7 @@ impl PerlHash {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn bucket_stats(&self) -> (usize, usize) {
         match self {
             PerlHash::Small { len, .. } => {
@@ -2788,6 +2789,53 @@ impl PerlHash {
                 (m.len.min(total), total)
             }
         }
+    }
+
+    /// Pre-allocate hash bucket array to at least `min_n` buckets (power-of-two floor, never shrinks).
+    /// Used by `keys(%h) = N` (including through lvalue subroutines).
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn reserve_min_buckets(&mut self, min_n: usize) {
+        if min_n == 0 {
+            return;
+        }
+        let target = min_n.min(1 << 24).max(8).next_power_of_two();
+        let cur_buckets = self.bucket_stats().1;
+        if target <= cur_buckets {
+            return;
+        }
+        let mut new_map = ArenaStrMap::with_capacity(target);
+        let old = std::mem::replace(self, PerlHash::new());
+        match old {
+            PerlHash::Small { entries, len } => {
+                for i in 0..(len as usize) {
+                    if let Some((b, l)) = entries[i].0.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        new_map.insert(s, entries[i].1);
+                    }
+                }
+            }
+            PerlHash::SmallKeys(sm) => {
+                for (kv, v) in sm.iter() {
+                    if let Some((b, l)) = kv.as_small_str() {
+                        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                        new_map.insert(s, v);
+                    }
+                }
+            }
+            PerlHash::MedKeys(mm) => {
+                for (mk, v) in mm.iter() {
+                    new_map.insert(med_key_as_str(&mk), v);
+                }
+            }
+            PerlHash::Map(m) => {
+                for (k, v) in m.iter() {
+                    new_map.insert(k, v);
+                }
+            }
+        }
+        *self = PerlHash::Map(new_map);
     }
 
     #[inline]
@@ -2972,7 +3020,7 @@ impl PerlHash {
                     return sm.insert(sstr, val);
                 }
                 if let Some(mk) = pack_med_key(&key) {
-                    let mut mmap = MedKeyMap::with_capacity((sm.len() + 4).next_power_of_two());
+                    let mut mmap = MedKeyMap::with_capacity(sm.slots.len().max((sm.len() + 4).next_power_of_two()));
                     let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
                     for (kv, v) in old_sm.iter() {
                         if let Some((b, l)) = kv.as_small_str() {
@@ -2987,7 +3035,7 @@ impl PerlHash {
                     return old;
                 }
                 // Promote SmallKeys -> Map
-                let mut map = ArenaStrMap::with_capacity(sm.len() + 4);
+                let mut map = ArenaStrMap::with_capacity(sm.slots.len().max(sm.len() + 4));
                 let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
                 for (kv, v) in old_sm.iter() {
                     if let Some((b, l)) = kv.as_small_str() {
@@ -3004,7 +3052,7 @@ impl PerlHash {
                     return mm.insert(mk, val);
                 }
                 // Promote MedKeys -> Map
-                let mut map = ArenaStrMap::with_capacity(mm.len() + 4);
+                let mut map = ArenaStrMap::with_capacity(mm.slots.len().max(mm.len() + 4));
                 let old_mm = std::mem::replace(mm, MedKeyMap::with_capacity(8));
                 for (mk, v) in old_mm.iter() {
                     map.insert(med_key_as_str(&mk), v);
