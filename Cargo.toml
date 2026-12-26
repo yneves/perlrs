@@ -48,13 +48,19 @@ opt-level = "s"
 opt-level = "z"
 
 [profile.release.package.perlrs-vm-hot]
-opt-level = "s"
+opt-level = 2
 
 [profile.release.package.regex]
 opt-level = "s"
 
 [profile.release.package.regex-automata]
 opt-level = "s"
+
+[profile.release.package.memchr]
+opt-level = 2
+
+[profile.release.package.rustc-hash]
+opt-level = 2
 
 [profile.release.package.perlrs-frontend]
 opt-level = "z"

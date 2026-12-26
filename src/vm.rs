@@ -43,6 +43,36 @@ fn perl_raw_bytes(s: &str) -> Vec<u8> {
 static RUN_LOOP_HOT: std::sync::OnceLock<fn(&mut Vm, usize) -> VmResult<Value>> =
     std::sync::OnceLock::new();
 
+pub type ExecMatchHotFn = fn(
+    &CompiledRegex,
+    &str,
+    Option<(PosKey, u64)>,
+    bool,
+    &mut CaptureBuf,
+    &mut usize,
+    &mut PosTable,
+    &mut Option<(usize, regex::bytes::CaptureLocations)>,
+    Option<bool>,
+) -> (bool, Option<MatchInfo>);
+pub type PushFrameHotFn = fn(&mut Vm, u32, Option<Value>, Vec<GcId>, Option<Reg>, Context) -> VmResult<()>;
+pub type PopFrameHotFn = fn(&mut Vm) -> CallFrame;
+
+static EXEC_MATCH_HOT: std::sync::OnceLock<ExecMatchHotFn> = std::sync::OnceLock::new();
+static PUSH_FRAME_HOT: std::sync::OnceLock<PushFrameHotFn> = std::sync::OnceLock::new();
+static POP_FRAME_HOT: std::sync::OnceLock<PopFrameHotFn> = std::sync::OnceLock::new();
+
+pub fn register_vm_hot_hooks(
+    run_loop: fn(&mut Vm, usize) -> VmResult<Value>,
+    exec_match: ExecMatchHotFn,
+    push_frame: PushFrameHotFn,
+    pop_frame: PopFrameHotFn,
+) {
+    let _ = RUN_LOOP_HOT.set(run_loop);
+    let _ = EXEC_MATCH_HOT.set(exec_match);
+    let _ = PUSH_FRAME_HOT.set(push_frame);
+    let _ = POP_FRAME_HOT.set(pop_frame);
+}
+
 pub fn register_run_loop_hot(f: fn(&mut Vm, usize) -> VmResult<Value>) {
     let _ = RUN_LOOP_HOT.set(f);
 }
@@ -152,7 +182,7 @@ impl PosTable {
     }
 
     #[inline(always)]
-    fn get_copied(&self, key: &PosKey) -> Option<(usize, u64)> {
+    pub fn get_copied(&self, key: &PosKey) -> Option<(usize, u64)> {
         if let Some((lk, lp, lsig)) = self.last {
             if lk == *key {
                 return Some((lp, lsig));
@@ -6314,7 +6344,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[inline]
     pub fn push_frame_from_list_buf(
         &mut self,
         func_id: u32,
@@ -6323,61 +6353,8 @@ impl Vm {
         dst_reg: Option<Reg>,
         ctx: Context,
     ) -> VmResult<()> {
-        if self.frames.len() >= MAX_CALL_DEPTH {
-            for old in self.list_buf.drain(..) {
-                self.heap.release(old);
-            }
-            for u in upvalues {
-                self.heap.release_id(u);
-            }
-            return Err("Deep recursion: call stack limit exceeded\n".to_owned());
-        }
-        let base_reg = self.regs.len();
-        let num_regs = self.sub_at(func_id as usize).num_regs as usize;
-        self.regs.resize(base_reg + num_regs.max(1), Value::UNDEF);
-        let arg_base = self.arg_stack.len();
-        if let Some(inv) = inv_opt {
-            self.heap.retain(inv);
-            self.arg_stack.push(inv);
-        }
-        let extra = self.list_buf.len();
-        if extra > 0 {
-            self.arg_stack.extend(self.list_buf.drain(..));
-        }
-        let arg_len = (inv_opt.is_some() as usize) + extra;
-        let sub = &self.subs[func_id as usize];
-        let pkg = sub.package;
-        let warnings_mask = if sub.uses_warnings {
-            sub.warnings_mask
-        } else {
-            sub.warnings_mask & warn_flags::SPECIAL_BITS
-        };
-        let prev_lw = self.list_written;
-        self.list_written = false;
-        let expect_lvalue = std::mem::take(&mut self.next_call_lvalue);
-        self.frames.push(CallFrame {
-            func_id,
-            ip: 0,
-            base_reg,
-            dst_reg,
-            call_ctx: ctx,
-            arg_base,
-            arg_orig_base: arg_base,
-            arg_len,
-            args_id: None,
-            upvalues,
-            local_undo_mark: self.local_undo.len(),
-            local_marks_len: self.local_marks.len(),
-            package: pkg,
-            warnings_mask,
-            return_to_host: false,
-            eval_text: None,
-            method_ctx: None,
-            callee_id: None,
-            prev_list_written: prev_lw,
-            expect_lvalue,
-        });
-        Ok(())
+        let f = PUSH_FRAME_HOT.get().expect("perlrs-vm-hot push_frame hook not registered");
+        f(self, func_id, inv_opt, upvalues, dst_reg, ctx)
     }
 
     #[inline]
@@ -6442,56 +6419,12 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[inline]
     pub fn pop_frame(&mut self) -> CallFrame {
-        let mut f = self.frames.pop().unwrap();
-        let rem_depth = self.frames.len();
-        while self.try_stack.last().map(|t| t.frame_depth > rem_depth).unwrap_or(false) {
-            self.try_stack.pop();
-        }
-        if f.call_ctx != Context::List {
-            self.list_written = f.prev_list_written;
-        } else {
-            self.list_written = true;
-        }
-        self.local_marks.truncate(f.local_marks_len);
-        // Restore dynamic `local` bindings
-        if self.local_undo.len() > f.local_undo_mark {
-            self.restore_locals_to(f.local_undo_mark);
-        }
-        // Immediately wipe & release ALL registers (eliminates classic Perl pad retention!)
-        for i in f.base_reg..self.regs.len() {
-            let v = self.regs[i];
-            if v.is_heap() {
-                self.regs[i] = Value::UNDEF;
-                self.heap.release(v);
-            }
-        }
-        self.regs.truncate(f.base_reg);
-        // Release arg_stack slice (from original base to cover any `ShiftArg`) and lazily-materialized `@_` if any
-        for i in f.arg_orig_base..self.arg_stack.len() {
-            let v = self.arg_stack[i];
-            if v.is_heap() {
-                self.heap.release(v);
-            }
-        }
-        self.arg_stack.truncate(f.arg_orig_base);
-        if let Some(aid) = f.args_id {
-            self.heap.release_id(aid);
-        }
-        for &u in &f.upvalues {
-            self.heap.release_id(u);
-        }
-        let uv = std::mem::take(&mut f.upvalues);
-        self.recycle_upval_vec(uv);
-        if !self.pos_map.is_empty() {
-            self.pos_map.retain_alive(f.base_reg, &self.heap);
-        }
-        if !self.heap.pending_destroys.is_empty() {
-            self.drain_destroys();
-        }
-        f
+        let f = POP_FRAME_HOT.get().expect("perlrs-vm-hot pop_frame hook not registered");
+        f(self)
     }
+
 
     #[cold]
     #[inline(never)]
@@ -6923,7 +6856,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn sub_at(&self, idx: usize) -> &CompiledSub {
+    pub fn sub_at(&self, idx: usize) -> &CompiledSub {
         &self.subs[idx]
     }
 
@@ -12492,28 +12425,31 @@ impl Vm {
         }
         let saved_mark_depth = self.match_saved_depth;
         self.match_saved_depth = depth;
-        let minus_sym = self.interner.intern("-");
-        let plus_sym = self.interner.intern("+");
-        let read_off_arr = |vm: &Vm, sym: SymId| -> Vec<Option<i64>> {
-            vm.get_global_array_opt(SymId::MAIN, sym)
-                .and_then(|aid| match vm.heap.get(aid) {
-                    Some(HeapObj::Array(a)) => Some(
-                        a.iter()
-                            .map(|v| {
-                                if v.is_defined(&vm.heap) {
-                                    Some(v.to_i64(&vm.heap))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_default()
+        let (starts, ends) = if self.uses_match_vars {
+            let minus_sym = self.interner.intern("-");
+            let plus_sym = self.interner.intern("+");
+            let read_off_arr = |vm: &Vm, sym: SymId| -> Vec<Option<i64>> {
+                vm.get_global_array_opt(SymId::MAIN, sym)
+                    .and_then(|aid| match vm.heap.get(aid) {
+                        Some(HeapObj::Array(a)) => Some(
+                            a.iter()
+                                .map(|v| {
+                                    if v.is_defined(&vm.heap) {
+                                        Some(v.to_i64(&vm.heap))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            };
+            (read_off_arr(self, minus_sym), read_off_arr(self, plus_sym))
+        } else {
+            (Vec::new(), Vec::new())
         };
-        let starts = read_off_arr(self, minus_sym);
-        let ends = read_off_arr(self, plus_sym);
         self.local_undo.push(LocalUndo::MatchState {
             captures: self.last_captures.clone(),
             prematch: self.last_prematch.clone(),
@@ -21985,7 +21921,7 @@ fn parse_subst_repl<'a>(repl: &'a str) -> ParsedRepl<'a> {
 }
 
 #[inline(always)]
-fn set_capture_in_place(last_captures: &mut CaptureBuf, idx: usize, slice: Option<&str>) {
+pub fn set_capture_in_place(last_captures: &mut CaptureBuf, idx: usize, slice: Option<&str>) {
     last_captures.set(idx, slice);
 }
 
@@ -22193,163 +22129,6 @@ pub fn try_fast_substr_3arg_fast(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn exec_match_bytes_global_fast(
-    re: &regex::bytes::Regex,
-    regs: &[Value],
-    base: usize,
-    target: Reg,
-    prev_op: Option<Op>,
-    upvalues: &[GcId],
-    scalar_ic4: &[(SymId, SymId, GcId); 4],
-    heap: &Heap,
-    pos_map: &mut PosTable,
-    last_match_pos: &mut usize,
-    last_captures: &mut CaptureBuf,
-    ascii_str_cache: &mut Option<(GcId, u32, usize)>,
-) -> Option<bool> {
-    let tv = regs[target as usize];
-    let mut sstr_buf = [0u8; 8];
-    let sb: &[u8] = if let Some((b, l)) = tv.as_small_str() {
-        sstr_buf[..l].copy_from_slice(&b[..l]);
-        if !sstr_buf[..l].is_ascii() {
-            return None;
-        }
-        &sstr_buf[..l]
-    } else if let Some(id) = tv.as_heap() {
-        let Some(HeapObj::Str(s)) = heap.get(id) else {
-            return None;
-        };
-        let sgen = heap.slot_gen(id);
-        let slen = s.len();
-        if *ascii_str_cache != Some((id, sgen, slen)) {
-            if !s.is_ascii() {
-                return None;
-            }
-            *ascii_str_cache = Some((id, sgen, slen));
-        }
-        s.as_bytes()
-    } else {
-        return None;
-    };
-    let pkey = match prev_op {
-        Some(Op::LoadCell { dst: pd, cell }) if pd == target => {
-            let cid = regs[cell as usize].as_heap()?;
-            PosKey::Cell(cid, heap.slot_gen(cid))
-        }
-        Some(Op::LoadUpval { dst: pd, idx }) if pd == target => {
-            let &uid = upvalues.get(idx as usize)?;
-            PosKey::Cell(uid, heap.slot_gen(uid))
-        }
-        Some(Op::LoadGlobal { dst: pd, sigil: GlobalSigil::Scalar, pkg, name }) if pd == target => {
-            let cid = if scalar_ic4[0].0 == pkg && scalar_ic4[0].1 == name {
-                scalar_ic4[0].2
-            } else if scalar_ic4[1].0 == pkg && scalar_ic4[1].1 == name {
-                scalar_ic4[1].2
-            } else if scalar_ic4[2].0 == pkg && scalar_ic4[2].1 == name {
-                scalar_ic4[2].2
-            } else if scalar_ic4[3].0 == pkg && scalar_ic4[3].1 == name {
-                scalar_ic4[3].2
-            } else {
-                return None;
-            };
-            PosKey::Cell(cid, heap.slot_gen(cid))
-        }
-        Some(Op::Move { dst: pd, src }) if pd == target => PosKey::Local(base + src as usize),
-        Some(Op::Deref { .. }) | Some(Op::IndexGet { .. }) | Some(Op::HashGetConst { .. }) | Some(Op::ArrayGetImm { .. }) => return None,
-        _ => PosKey::Local(base + target as usize),
-    };
-    let sig = if let Some(id) = tv.as_heap() {
-        ((heap.slot_gen(id) as u64) << 32) ^ (id.0 as u64) ^ ((sb.len() as u64) << 48)
-    } else {
-        tv.0
-    };
-    let start = match pos_map.get_copied(&pkey) {
-        Some((bp, saved_sig)) if saved_sig == sig => bp.min(sb.len()),
-        _ => 0,
-    };
-    let matched = if let Some(m) = re.find_at(sb, start) {
-        let e = m.end();
-        pos_map.insert(pkey, (e, sig));
-        *last_match_pos = e;
-        last_captures.clear();
-        true
-    } else {
-        pos_map.remove(&pkey);
-        *last_match_pos = 0;
-        false
-    };
-    Some(matched)
-}
-
-#[cold]
-#[inline(never)]
-fn unescape_tr_octal(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains('\\') {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let bytes = s.as_bytes();
-    let mut has_oct = false;
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\\' {
-            if (b'0'..=b'7').contains(&bytes[i + 1]) {
-                has_oct = true;
-                break;
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    if !has_oct {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        if ch == '\\' {
-            if let Some(&(_, next_ch)) = chars.peek() {
-                if ('0'..='7').contains(&next_ch) {
-                    let mut val = 0u32;
-                    let mut digits = 0;
-                    while digits < 3 {
-                        if let Some(&(_, dch)) = chars.peek() {
-                            if ('0'..='7').contains(&dch) {
-                                let nv = (val << 3) | (dch as u32 - '0' as u32);
-                                if nv <= 0xFF {
-                                    val = nv;
-                                    digits += 1;
-                                    chars.next();
-                                    continue;
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    if let Some(c) = char::from_u32(val) {
-                        if c == '-' || c == '\\' {
-                            out.push('\\');
-                        }
-                        out.push(c);
-                    }
-                    continue;
-                } else {
-                    out.push('\\');
-                    if let Some((_, nc)) = chars.next() {
-                        out.push(nc);
-                    }
-                    continue;
-                }
-            }
-        }
-        let _ = idx;
-        out.push(ch);
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn exec_match_scalar_borrowed(
     rx: &CompiledRegex,
     text: &str,
@@ -22361,477 +22140,8 @@ pub fn exec_match_scalar_borrowed(
     bytes_capture_locs: &mut Option<(usize, regex::bytes::CaptureLocations)>,
     known_ascii: Option<bool>,
 ) -> (bool, Option<MatchInfo>) {
-    let start = if rx.flags.global || (!pos_map.is_empty() && rx.pattern.contains("\\G")) {
-        if let Some((k, sig)) = pos_info {
-            match pos_map.get_copied(&k) {
-                Some((bp, saved_sig)) if saved_sig == sig => bp.min(text.len()),
-                _ => 0,
-            }
-        } else {
-            (*last_match_pos).min(text.len())
-        }
-    } else {
-        0
-    };
-
-    let mut matched_span: Option<(usize, usize)> = None;
-    let mut named_out: Vec<(String, Option<String>)> = Vec::new();
-    let mut handled = false;
-
-    let mut cap_spans_out: Vec<Option<(usize, usize)>> = Vec::new();
-    if !uses_match_vars {
-        match &rx.backend {
-        crate::regex_engine::RegexBackend::AnchoredToken(spec)
-            if matches!(
-                spec.kind,
-                crate::regex_engine::AnchoredTokenKind::SkipWs
-                    | crate::regex_engine::AnchoredTokenKind::Literal { capture: false, .. }
-                    | crate::regex_engine::AnchoredTokenKind::JsonStrChunk
-                    | crate::regex_engine::AnchoredTokenKind::NumberDec { .. }
-                    | crate::regex_engine::AnchoredTokenKind::MultiBranchLexer { .. }
-            ) =>
-        {
-            handled = true;
-            let hay = text.as_bytes();
-            let mut pos = start;
-            if spec.skip_ws {
-                while pos < hay.len() {
-                    let b = hay[pos];
-                    if b < 0x80 {
-                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
-                            pos += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        handled = false;
-                        break;
-                    }
-                }
-            }
-            if handled {
-                match &spec.kind {
-                    crate::regex_engine::AnchoredTokenKind::SkipWs => {
-                        last_captures.clear();
-                        matched_span = Some((start, pos));
-                    }
-                    crate::regex_engine::AnchoredTokenKind::Literal {
-                        lit,
-                        trailing_ws,
-                        trailing_wb,
-                        ..
-                    } => {
-                        if hay[pos..].starts_with(lit) {
-                            let mut end = pos + lit.len();
-                            let mut ok = true;
-                            if *trailing_wb && end < hay.len() {
-                                let nb = hay[end];
-                                if nb < 0x80 {
-                                    if nb.is_ascii_alphanumeric() || nb == b'_' {
-                                        ok = false;
-                                    }
-                                } else {
-                                    handled = false;
-                                    ok = false;
-                                }
-                            }
-                            if ok && *trailing_ws {
-                                while end < hay.len() {
-                                    let b = hay[end];
-                                    if b < 0x80 {
-                                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
-                                            end += 1;
-                                        } else {
-                                            break;
-                                        }
-                                    } else {
-                                        handled = false;
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if ok {
-                                last_captures.clear();
-                                matched_span = Some((start, end));
-                            }
-                        }
-                    }
-                    crate::regex_engine::AnchoredTokenKind::JsonStrChunk => {
-                        if pos < hay.len() {
-                            let b = hay[pos];
-                            if b == b'\\' {
-                                if pos + 1 < hay.len()
-                                    && matches!(hay[pos + 1], b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')
-                                {
-                                    last_captures.set_len(2);
-                                    set_capture_in_place(last_captures, 0, None);
-                                    set_capture_in_place(last_captures, 1, Some(&text[pos + 1..pos + 2]));
-                                    matched_span = Some((start, pos + 2));
-                                }
-                            } else if b != b'"' {
-                                let end = match memchr::memchr2(b'"', b'\\', &hay[pos..]) {
-                                    Some(off) => pos + off,
-                                    None => hay.len(),
-                                };
-                                last_captures.set_len(2);
-                                set_capture_in_place(last_captures, 0, Some(&text[pos..end]));
-                                set_capture_in_place(last_captures, 1, None);
-                                matched_span = Some((start, end));
-                            }
-                        }
-                    }
-                    crate::regex_engine::AnchoredTokenKind::NumberDec { capture, signed } => {
-                        let num_start = pos;
-                        let mut p = pos;
-                        if *signed && p < hay.len() && hay[p] == b'-' {
-                            p += 1;
-                        }
-                        if p < hay.len() {
-                            if hay[p] >= 0x80 {
-                                handled = false;
-                            } else if hay[p].is_ascii_digit() {
-                                let mut end = p + 1;
-                                while end < hay.len() && hay[end].is_ascii_digit() {
-                                    end += 1;
-                                }
-                                if end < hay.len() && hay[end] >= 0x80 {
-                                    handled = false;
-                                } else {
-                                    if end + 1 < hay.len() && hay[end] == b'.' {
-                                        if hay[end + 1] >= 0x80 {
-                                            handled = false;
-                                        } else if hay[end + 1].is_ascii_digit() {
-                                            end += 2;
-                                            while end < hay.len() && hay[end].is_ascii_digit() {
-                                                end += 1;
-                                            }
-                                            if end < hay.len() && hay[end] >= 0x80 {
-                                                handled = false;
-                                            }
-                                        }
-                                    }
-                                    if handled {
-                                        if *capture {
-                                            last_captures.set_len(1);
-                                            set_capture_in_place(last_captures, 0, Some(&text[num_start..end]));
-                                        } else {
-                                            last_captures.clear();
-                                        }
-                                        matched_span = Some((start, end));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    crate::regex_engine::AnchoredTokenKind::MultiBranchLexer {
-                        branches,
-                        num_caps,
-                        dispatch,
-                        ..
-                    } => {
-                        match crate::regex_engine::match_multi_branch_lexer(
-                            hay, pos, branches, dispatch,
-                        ) {
-                            Ok(Some((end, cap_opt))) => {
-                                let nc = *num_caps;
-                                last_captures.set_len(nc);
-                                let win = cap_opt.map(|(ci, _, _)| ci);
-                                for i in 0..nc {
-                                    if win == Some(i) {
-                                        let (_, cs, ce) = cap_opt.unwrap();
-                                        set_capture_in_place(
-                                            last_captures,
-                                            i,
-                                            Some(&text[cs..ce]),
-                                        );
-                                    } else {
-                                        set_capture_in_place(last_captures, i, None);
-                                    }
-                                }
-                                matched_span = Some((start, end));
-                            }
-                            Ok(None) => {}
-                            Err(()) => {
-                                handled = false;
-                            }
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-        }
-        crate::regex_engine::RegexBackend::Fancy { re, unicode_norm, .. }
-            if unicode_norm.is_none() || known_ascii.unwrap_or_else(|| text.is_ascii()) =>
-        {
-            handled = true;
-            if let Ok(Some(caps)) = re.captures_from_pos(text, start) {
-                if let Some(m0) = caps.get(0) {
-                    let nc = caps.len().saturating_sub(1);
-                    if nc == 0 {
-                        last_captures.clear();
-                    } else {
-                        last_captures.set_len(nc);
-                        for i in 0..nc {
-                            set_capture_in_place(
-                                last_captures,
-                                i,
-                                caps.get(i + 1).map(|cm| &text[cm.start()..cm.end()]),
-                            );
-                        }
-                    }
-                    for (idx, name_opt) in rx.capture_names.iter().enumerate() {
-                        if let Some(ref name) = name_opt {
-                            named_out.push((
-                                name.clone(),
-                                caps.get(idx + 1).map(|cm| text[cm.start()..cm.end()].to_owned()),
-                            ));
-                        }
-                    }
-                    matched_span = Some((m0.start(), m0.end()));
-                }
-            }
-        }
-        crate::regex_engine::RegexBackend::ExactLiteral(lit) => {
-            handled = true;
-            if start == 0 {
-                let hay = text.as_bytes();
-                if hay == lit.as_ref()
-                    || (hay.len() == lit.len() + 1
-                        && hay[lit.len()] == b'\n'
-                        && &hay[..lit.len()] == lit.as_ref())
-                {
-                    last_captures.clear();
-                    matched_span = Some((0, lit.len()));
-                }
-            }
-        }
-        crate::regex_engine::RegexBackend::AnchoredGBytes { re, first_bytes, has_end_anchor, locs, .. }
-            if known_ascii.unwrap_or_else(|| text.is_ascii()) =>
-        {
-            handled = true;
-            let slice = &text.as_bytes()[start..];
-            let skip = if let Some(fb) = first_bytes {
-                match slice.first() {
-                    Some(&b0) => (fb[(b0 as usize) >> 6] & (1u64 << (b0 & 63))) == 0,
-                    None => true,
-                }
-            } else {
-                false
-            };
-            if !skip {
-                let ncaps = re.captures_len();
-                if ncaps == 1 && rx.capture_names.is_empty() {
-                    if let Some(m) = re.find(slice) {
-                        last_captures.clear();
-                        matched_span = Some((start + m.start(), start + m.end()));
-                    }
-                } else {
-                    let mut locs_ref = locs.borrow_mut();
-                    let loc = locs_ref.get_or_insert_with(|| re.capture_locations());
-                    let m_opt = if !*has_end_anchor && slice.len() > 256 {
-                        if let Some(mf) = re.find(slice) {
-                            let cap_end = (mf.end() + 1).min(slice.len());
-                            re.captures_read(loc, &slice[..cap_end])
-                        } else {
-                            None
-                        }
-                    } else {
-                        re.captures_read(loc, slice)
-                    };
-                    if let Some(m) = m_opt {
-                        let nc = ncaps.saturating_sub(1);
-                        last_captures.set_len(nc);
-                        for i in 0..nc {
-                            set_capture_in_place(
-                                last_captures,
-                                i,
-                                loc.get(i + 1).map(|(cs, ce)| &text[start + cs..start + ce]),
-                            );
-                        }
-                        for (idx, name_opt) in rx.capture_names.iter().enumerate() {
-                            if let Some(ref name) = name_opt {
-                                named_out.push((
-                                    name.clone(),
-                                    loc.get(idx + 1)
-                                        .map(|(cs, ce)| text[start + cs..start + ce].to_owned()),
-                                ));
-                            }
-                        }
-                        matched_span = Some((start + m.start(), start + m.end()));
-                    }
-                }
-            }
-        }
-        crate::regex_engine::RegexBackend::BytesFast { re, .. }
-            if known_ascii.unwrap_or_else(|| text.is_ascii()) =>
-        {
-            handled = true;
-            let bytes = text.as_bytes();
-            let ncaps = re.captures_len();
-            if ncaps == 1 && rx.capture_names.is_empty() {
-                if let Some(m) = re.find_at(bytes, start) {
-                    last_captures.clear();
-                    matched_span = Some((m.start(), m.end()));
-                }
-            } else {
-                let re_ptr = re as *const regex::bytes::Regex as usize;
-                let locs = match bytes_capture_locs {
-                    Some((p, l)) if *p == re_ptr => l,
-                    slot => {
-                        *slot = Some((re_ptr, re.capture_locations()));
-                        &mut slot.as_mut().unwrap().1
-                    }
-                };
-                if let Some(m) = re.captures_read_at(locs, bytes, start) {
-                    let nc = ncaps.saturating_sub(1);
-                    last_captures.set_len(nc);
-                    for i in 0..nc {
-                        set_capture_in_place(
-                            last_captures,
-                            i,
-                            locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                        );
-                    }
-                    for (idx, name_opt) in rx.capture_names.iter().enumerate() {
-                        if let Some(ref name) = name_opt {
-                            named_out.push((
-                                name.clone(),
-                                locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                            ));
-                        }
-                    }
-                    matched_span = Some((m.start(), m.end()));
-                }
-            }
-        }
-        crate::regex_engine::RegexBackend::Fast(re) => {
-            handled = true;
-            let ncaps = re.captures_len();
-            if ncaps == 1 && rx.capture_names.is_empty() {
-                if let Some(m) = re.find_at(text, start) {
-                    last_captures.clear();
-                    matched_span = Some((m.start(), m.end()));
-                }
-            } else {
-                let mut locs_ref = rx.capture_locs.borrow_mut();
-                let locs = locs_ref.get_or_insert_with(|| re.capture_locations());
-                if let Some(m) = re.captures_read_at(locs, text, start) {
-                    let nc = ncaps.saturating_sub(1);
-                    last_captures.set_len(nc);
-                    for i in 0..nc {
-                        set_capture_in_place(
-                            last_captures,
-                            i,
-                            locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                        );
-                    }
-                    for (idx, name_opt) in rx.capture_names.iter().enumerate() {
-                        if let Some(ref name) = name_opt {
-                            named_out.push((
-                                name.clone(),
-                                locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                            ));
-                        }
-                    }
-                    matched_span = Some((m.start(), m.end()));
-                }
-            }
-        }
-        crate::regex_engine::RegexBackend::AsciiFast { .. }
-            if known_ascii.unwrap_or_else(|| text.is_ascii())
-                && rx.get_or_upgrade_ascii_re(text.len().saturating_sub(start)).is_some() =>
-        {
-            let re = rx.get_or_upgrade_ascii_re(text.len().saturating_sub(start)).unwrap();
-            handled = true;
-            let ncaps = re.captures_len();
-            if ncaps == 1 && rx.capture_names.is_empty() {
-                if let Some(m) = re.find_at(text, start) {
-                    last_captures.clear();
-                    matched_span = Some((m.start(), m.end()));
-                }
-            } else {
-                let mut locs_ref = rx.capture_locs.borrow_mut();
-                let locs = locs_ref.get_or_insert_with(|| re.capture_locations());
-                if let Some(m) = re.captures_read_at(locs, text, start) {
-                    let nc = ncaps.saturating_sub(1);
-                    last_captures.set_len(nc);
-                    for i in 0..nc {
-                        set_capture_in_place(
-                            last_captures,
-                            i,
-                            locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                        );
-                    }
-                    for (idx, name_opt) in rx.capture_names.iter().enumerate() {
-                        if let Some(ref name) = name_opt {
-                            named_out.push((
-                                name.clone(),
-                                locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                            ));
-                        }
-                    }
-                    matched_span = Some((m.start(), m.end()));
-                }
-            }
-        }
-        _ => {}
-        }
-    }
-
-    if !handled {
-        if let Some(m) = rx.find_from_ascii(text, start, known_ascii) {
-            let nc = m.captures.len();
-            last_captures.set_len(nc);
-            for (i, c) in m.captures.iter().enumerate() {
-                set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-            }
-            if uses_match_vars {
-                cap_spans_out = m.captures;
-            }
-            named_out = m.named;
-            matched_span = Some(m.full_span);
-        }
-    }
-
-    if let Some((s, e)) = matched_span {
-        pos_map.capture_gen = pos_map.capture_gen.wrapping_add(1);
-        if rx.flags.global {
-            if let Some((k, sig)) = pos_info {
-                pos_map.insert(k, (e, sig));
-            }
-            *last_match_pos = e;
-        } else if !rx.flags.keep_pos {
-            if let Some((k, _)) = pos_info {
-                pos_map.remove(&k);
-            }
-        }
-        let info = if uses_match_vars || !named_out.is_empty() {
-            let lazy_span = if uses_match_vars {
-                Some(((s, e), cap_spans_out))
-            } else {
-                None
-            };
-            Some(MatchInfo {
-                amp_vars: None,
-                named: named_out,
-                offsets: None,
-                lazy_span,
-                preserve_match: rx.flags.preserve_match,
-            })
-        } else {
-            None
-        };
-        (true, info)
-    } else {
-        if rx.flags.global && !rx.flags.keep_pos {
-            if let Some((k, _)) = pos_info {
-                pos_map.remove(&k);
-            }
-            *last_match_pos = 0;
-        }
-        (false, None)
-    }
+    let f = EXEC_MATCH_HOT.get().expect("perlrs-vm-hot exec_match hook not registered");
+    f(rx, text, pos_info, uses_match_vars, last_captures, last_match_pos, pos_map, bytes_capture_locs, known_ascii)
 }
 
 #[inline(always)]
@@ -23887,182 +23197,6 @@ fn parse_hash_line_directive(line: &str) -> Option<(String, usize)> {
     Some((fname.to_owned(), num))
 }
 
-#[inline(never)]
-pub fn undo_is_underscore_only(local_undo: &[LocalUndo], mark: usize) -> bool {
-    local_undo[mark..].iter().all(|u| {
-        matches!(
-            u,
-            LocalUndo::GlobalScalar {
-                pkg: SymId::MAIN,
-                name: SymId::UNDERSCORE,
-                ..
-            }
-        )
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-pub fn fast_load_args_to_array(
-    ops: &[Op],
-    ip: usize,
-    ops_len: usize,
-    dst: Reg,
-    regs: &[Value],
-    arg_stack: &[Value],
-    ab: usize,
-    al: usize,
-    isa_array_mask: u64,
-    heap: &mut Heap,
-) -> bool {
-    if ip + 2 >= ops_len {
-        return false;
-    }
-    let (Op::ArrayToList { arr }, Op::AssignListToArray { dst: target_arr }) = (ops[ip], ops[ip + 1]) else {
-        return false;
-    };
-    if arr != dst || target_arr == dst {
-        return false;
-    }
-    let dst_overwritten = match ops[ip + 2] {
-        Op::NewHash { dst: d }
-        | Op::NewArray { dst: d }
-        | Op::LoadConst { dst: d, .. }
-        | Op::LoadUndef { dst: d }
-        | Op::LoadStr { dst: d, .. }
-        | Op::ClearReg { reg: d } => d == dst,
-        _ => false,
-    };
-    if !dst_overwritten {
-        return false;
-    }
-    let Some(tid) = regs[target_arr as usize]
-        .as_ref_target(heap)
-        .or_else(|| regs[target_arr as usize].as_heap())
-    else {
-        return false;
-    };
-    if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0 {
-        return false;
-    }
-    let slice = &arg_stack[ab..ab + al];
-    let mut old_elems = Vec::new();
-    let ok = if let Some(HeapObj::Array(a)) = heap.get_mut(tid) {
-        if !a.is_empty() {
-            old_elems = std::mem::take(a);
-        }
-        a.extend_from_slice(slice);
-        true
-    } else {
-        false
-    };
-    if !ok {
-        return false;
-    }
-    for &v in slice {
-        if v.is_heap() {
-            heap.retain(v);
-        }
-    }
-    for old in old_elems {
-        if old.is_heap() {
-            heap.release(old);
-        }
-    }
-    true
-}
-
-#[inline(never)]
-pub fn restore_underscore_undo(
-    heap: &mut Heap,
-    local_undo: &mut Vec<LocalUndo>,
-    mark: usize,
-    underscore_cell: GcId,
-) {
-    while local_undo.len() > mark {
-        if let Some(LocalUndo::GlobalScalar { old, .. }) = local_undo.pop() {
-            heap.cell_set(underscore_cell, old);
-            if old.is_heap() {
-                heap.release(old);
-            }
-        }
-    }
-}
-
-#[inline(never)]
-pub fn return_set_list_buf_val(heap: &mut Heap, list_buf: &mut Vec<Value>, v: Value) {
-    for old in list_buf.drain(..) {
-        if old.is_heap() {
-            heap.release(old);
-        }
-    }
-    if v.is_heap() {
-        heap.retain(v);
-    }
-    list_buf.push(v);
-}
-
-#[inline(never)]
-pub fn return_clear_list_buf(heap: &mut Heap, list_buf: &mut Vec<Value>) {
-    for old in list_buf.drain(..) {
-        if old.is_heap() {
-            heap.release(old);
-        }
-    }
-}
-
-#[inline(never)]
-pub fn fast_deref_lvalue_elem(heap: &Heap, mut id: GcId) -> Option<Value> {
-    for _ in 0..64 {
-        let Some(HeapObj::LvalueElem { container, key, is_hash }) = heap.get(id) else {
-            return None;
-        };
-        let (cid, kv, is_h) = (*container, *key, *is_hash);
-        let val = if is_h {
-            if let Some(HeapObj::Hash(h)) = heap.get(cid) {
-                if let Some((b, l)) = kv.as_small_str() {
-                    let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
-                    h.get_by_val(kv, s).unwrap_or(Value::UNDEF)
-                } else if let Some(sid) = kv.as_heap() {
-                    if let Some(HeapObj::Str(s)) = heap.get(sid) {
-                        h.get_str(s.as_str()).unwrap_or(Value::UNDEF)
-                    } else {
-                        return None;
-                    }
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        } else if let Some(HeapObj::ScalarCell(inner)) = heap.get(cid) {
-            *inner
-        } else if let Some(HeapObj::Array(a)) = heap.get(cid) {
-            let idx = kv.as_inline_int()?;
-            let len = a.len() as i64;
-            let eff = if idx < 0 { len + idx } else { idx };
-            if eff >= 0 && eff < len {
-                a[eff as usize]
-            } else {
-                Value::UNDEF
-            }
-        } else {
-            return None;
-        };
-        if let Some(nid) = val.as_heap() {
-            if matches!(heap.get(nid), Some(HeapObj::LvalueElem { .. })) {
-                id = nid;
-                continue;
-            }
-            if matches!(heap.get(nid), Some(HeapObj::LvalueSubstr { .. })) {
-                return None;
-            }
-        }
-        return Some(val);
-    }
-    None
-}
-
 fn sub_may_write_arg_lvalue(sub: &CompiledSub) -> bool {
     sub.ops.iter().any(|op| {
         matches!(
@@ -24073,266 +23207,6 @@ fn sub_may_write_arg_lvalue(sub: &CompiledSub) -> bool {
                 | Op::LoadLvalueCtx { .. }
         )
     })
-}
-
-#[inline]
-pub fn fast_push_elem_by_val(
-    regs: &[Value],
-    target: Reg,
-    key: Reg,
-    is_hash: bool,
-    list_buf: &mut Vec<Value>,
-    heap: &mut Heap,
-) -> bool {
-    let tv = regs[target as usize];
-    if tv.is_undef() {
-        list_buf.push(Value::UNDEF);
-        return true;
-    }
-    if key == Reg::MAX {
-        if let Some(cid) = tv.as_heap() {
-            if let Some(HeapObj::ScalarCell(inner)) = heap.get(cid) {
-                let v = *inner;
-                if v.is_heap() {
-                    heap.retain(v);
-                }
-                list_buf.push(v);
-                return true;
-            }
-        }
-        return false;
-    }
-    let Some(cid) = tv.as_ref_target(heap).or_else(|| tv.as_heap()) else {
-        return false;
-    };
-    if is_hash && !matches!(heap.get(cid), Some(HeapObj::Hash(_))) {
-        return false;
-    }
-    let kv = regs[key as usize];
-    if is_hash {
-        let val_opt = match heap.get(cid) {
-            Some(HeapObj::Hash(m)) => {
-                if kv.is_small_str() {
-                    Some(m.get_by_val(kv, "").unwrap_or(Value::UNDEF))
-                } else if let Some(kid) = kv.as_heap() {
-                    match heap.get(kid) {
-                        Some(HeapObj::Str(s)) => Some(m.get_str(s).unwrap_or(Value::UNDEF)),
-                        _ => None,
-                    }
-                } else if let Some(i) = kv.as_inline_int() {
-                    let mut ibuf = [0u8; 24];
-                    let n = write_i64_at_ptr(i, ibuf.as_mut_ptr());
-                    let s = unsafe { std::str::from_utf8_unchecked(&ibuf[..n]) };
-                    Some(m.get_str(s).unwrap_or(Value::UNDEF))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(v) = val_opt {
-            if v.is_heap() {
-                heap.retain(v);
-            }
-            list_buf.push(v);
-            return true;
-        }
-        false
-    } else if let Some(HeapObj::ScalarCell(inner)) = heap.get(cid) {
-        let v = *inner;
-        if v.is_heap() {
-            heap.retain(v);
-        }
-        list_buf.push(v);
-        true
-    } else {
-        let Some(mut idx) = kv.as_inline_int() else {
-            return false;
-        };
-        let val_opt = match heap.get(cid) {
-            Some(HeapObj::Array(arr)) => {
-                if idx < 0 {
-                    idx += arr.len() as i64;
-                }
-                if idx >= 0 {
-                    Some(arr.get(idx as usize).copied().unwrap_or(Value::UNDEF))
-                } else {
-                    Some(Value::UNDEF)
-                }
-            }
-            _ => None,
-        };
-        if let Some(v) = val_opt {
-            if v.is_heap() {
-                heap.retain(v);
-            }
-            list_buf.push(v);
-            return true;
-        }
-        false
-    }
-}
-
-#[inline]
-pub fn try_fast_split_chars_list(heap: &mut Heap, list_buf: &mut Vec<Value>) -> Option<i64> {
-    let pv = list_buf[0];
-    let is_empty_pat = pv
-        .as_small_str()
-        .map(|(_, l)| l == 0)
-        .unwrap_or_else(|| {
-            pv.as_heap().is_some_and(|id| match heap.get(id) {
-                Some(HeapObj::Str(s)) => s.is_empty(),
-                Some(HeapObj::Regex(r)) => r.pattern.is_empty(),
-                _ => false,
-            })
-        });
-    if !is_empty_pat {
-        return None;
-    }
-    let sv = list_buf[1];
-    if let Some((b, l)) = sv.as_small_str() {
-        list_buf.clear();
-        if pv.is_heap() {
-            heap.release(pv);
-        }
-        if b[..l].is_ascii() {
-            for &ch in &b[..l] {
-                list_buf.push(unsafe { Value::from_small_bytes_unchecked(&[ch]) });
-            }
-            return Some(l as i64);
-        }
-        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
-        let mut cnt = 0i64;
-        for ch in s.chars() {
-            let mut u = [0u8; 4];
-            let enc = ch.encode_utf8(&mut u);
-            list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
-            cnt += 1;
-        }
-        return Some(cnt);
-    }
-    if let Some(sid) = sv.as_heap() {
-        let st = heap.str_encoding_state(sid)?;
-        let cnt = {
-            let Some(HeapObj::Str(s)) = heap.get(sid) else {
-                return None;
-            };
-            list_buf.clear();
-            if st == 1 {
-                let bytes = s.as_bytes();
-                list_buf.reserve(bytes.len());
-                for &ch in bytes {
-                    list_buf.push(unsafe { Value::from_small_bytes_unchecked(&[ch]) });
-                }
-                bytes.len() as i64
-            } else {
-                let mut cnt = 0i64;
-                for ch in s.chars() {
-                    let mut u = [0u8; 4];
-                    let enc = ch.encode_utf8(&mut u);
-                    list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
-                    cnt += 1;
-                }
-                cnt
-            }
-        };
-        if pv.is_heap() {
-            heap.release(pv);
-        }
-        heap.release(sv);
-        return Some(cnt);
-    }
-    None
-}
-
-#[inline(never)]
-pub fn fast_push_lvalue_elem(
-    regs: &[Value],
-    target: Reg,
-    key: Reg,
-    is_hash: bool,
-    list_buf: &mut Vec<Value>,
-    heap: &mut Heap,
-) -> bool {
-    let tv = regs[target as usize];
-    if tv.is_undef() {
-        return false;
-    }
-    if key == Reg::MAX {
-        let Some(cid) = tv.as_heap().map(|id| match heap.get(id) {
-            Some(HeapObj::Ref(inner)) => *inner,
-            _ => id,
-        }) else {
-            return false;
-        };
-        heap.retain_id(cid);
-        let eid = heap.alloc(HeapObj::LvalueElem {
-            container: cid,
-            key: Value::UNDEF,
-            is_hash: false,
-        });
-        list_buf.push(Value::from_heap(eid));
-        return true;
-    }
-    let Some(cid) = tv.as_ref_target(heap).or_else(|| tv.as_heap()) else {
-        return false;
-    };
-    if is_hash && !matches!(heap.get(cid), Some(HeapObj::Hash(_))) {
-        return false;
-    }
-    let kv = regs[key as usize];
-    if !is_hash {
-        if let Some(idx) = kv.as_inline_int() {
-            if let Some(HeapObj::Array(arr)) = heap.get(cid) {
-                let eff = if idx < 0 { arr.len() as i64 + idx } else { idx };
-                if eff >= 0 && (eff as usize) < arr.len() {
-                    let ev = arr[eff as usize];
-                    if let Some(eid) = ev.as_heap() {
-                        if matches!(heap.get(eid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
-                            heap.retain(ev);
-                            list_buf.push(ev);
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    heap.retain_id(cid);
-    if kv.is_heap() {
-        heap.retain(kv);
-    }
-    let eid = heap.alloc(HeapObj::LvalueElem {
-        container: cid,
-        key: kv,
-        is_hash,
-    });
-    list_buf.push(Value::from_heap(eid));
-    true
-}
-
-#[inline(never)]
-pub fn fast_array_extend_list(
-    regs: &[Value],
-    arr: Reg,
-    list_buf: &mut Vec<Value>,
-    heap: &mut Heap,
-    isa_array_mask: u64,
-) -> bool {
-    let av = regs[arr as usize];
-    let Some(tid) = av.as_ref_target(heap).or_else(|| av.as_heap()) else {
-        return false;
-    };
-    if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0 {
-        return false;
-    }
-    if let Some(HeapObj::Array(a)) = heap.get_mut(tid) {
-        if !list_buf.is_empty() {
-            a.extend(list_buf.drain(..));
-        }
-        return true;
-    }
-    false
 }
 
 /// Decode a Perl source file's raw bytes, handling UTF-8 BOM, UTF-16BE/LE BOM,
@@ -24432,3 +23306,71 @@ fn os_error_message(e: &std::io::Error) -> String {
     let s = e.to_string();
     s.split(" (os error").next().unwrap_or(&s).to_owned()
 }
+
+#[cold]
+#[inline(never)]
+fn unescape_tr_octal(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\\') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut has_oct = false;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            if (b'0'..=b'7').contains(&bytes[i + 1]) {
+                has_oct = true;
+                break;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if !has_oct {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some(&(_, next_ch)) = chars.peek() {
+                if ('0'..='7').contains(&next_ch) {
+                    let mut val = 0u32;
+                    let mut digits = 0;
+                    while digits < 3 {
+                        if let Some(&(_, dch)) = chars.peek() {
+                            if ('0'..='7').contains(&dch) {
+                                let nv = (val << 3) | (dch as u32 - '0' as u32);
+                                if nv <= 0xFF {
+                                    val = nv;
+                                    digits += 1;
+                                    chars.next();
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if let Some(c) = char::from_u32(val) {
+                        if c == '-' || c == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(c);
+                    }
+                    continue;
+                } else {
+                    out.push('\\');
+                    if let Some((_, nc)) = chars.next() {
+                        out.push(nc);
+                    }
+                    continue;
+                }
+            }
+        }
+        let _ = idx;
+        out.push(ch);
+    }
+    std::borrow::Cow::Owned(out)
+}
+

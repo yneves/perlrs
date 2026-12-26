@@ -23,7 +23,12 @@ static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn ensure_hooks() {
-    perlrs_vm::vm::register_run_loop_hot(perlrs_vm_hot::vm_hot::run_loop_inner_hot);
+    perlrs_vm::vm::register_vm_hot_hooks(
+        perlrs_vm_hot::vm_hot::run_loop_inner_hot,
+        perlrs_vm_hot::vm_hot::exec_match_scalar_borrowed_hot,
+        perlrs_vm_hot::vm_hot::push_frame_from_list_buf_entry,
+        perlrs_vm_hot::vm_hot::pop_frame_entry,
+    );
     perlrs_vm::stdlib::register_hooks(perlrs_vm::stdlib::StdlibHooks {
         mark_utf8_str_val,
         is_utf8_flagged,
