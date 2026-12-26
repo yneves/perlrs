@@ -366,16 +366,16 @@ impl RunConfig {
             read_non_eval_source_cold(self, stdin_override)?
         };
 
-        let needs_finalize = self.extract_script.is_some()
+        let needs_cold_finalize = self.extract_script.is_some()
             || body.starts_with("#!")
-            || self.loop_n
-            || self.loop_p
             || self.enable_features
             || !self.preload_mods.is_empty()
             || self.debugger.is_some()
             || self.warnings_all;
-        if needs_finalize {
+        if needs_cold_finalize {
             body = finalize_source_cold(self, body, &name, stdin_override)?;
+        } else if self.loop_n || self.loop_p {
+            body = wrap_loop_source_io(self, body, &name);
         }
 
         Ok((body, name))
@@ -634,9 +634,8 @@ fn parse_rare_switch_cold(
     Ok(false)
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 fn read_non_eval_source_cold(
     cfg: &mut RunConfig,
     stdin_override: Option<&[u8]>,
@@ -676,6 +675,49 @@ fn read_non_eval_source_cold(
             .map_err(|e| format!("Failed reading stdin: {}", e))?;
         Ok((crate::vm::decode_perl_source_bytes(&bytes), "-".to_owned()))
     }
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
+fn wrap_loop_source_io(cfg: &RunConfig, body: String, name: &str) -> String {
+    let (code_part, data_tail) = if body.contains("__DATA__") || body.contains("__END__") {
+        split_data_section(&body)
+    } else {
+        (body.as_str(), "")
+    };
+    let mut loop_prefix = String::new();
+    if cfg.inplace_ext.is_some() {
+        loop_prefix.push_str(
+            "if (defined $^I && !@ARGV) { warn \"-i used with no filenames on the command line, reading from STDIN.\\n\"; }\n",
+        );
+    }
+    let mut preamble = String::new();
+    if cfg.line_end {
+        preamble.push_str("chomp;\n");
+    }
+    if cfg.autosplit {
+        if let Some(ref sep) = cfg.field_sep {
+            let escaped = sep.replace('\\', "\\\\").replace('\'', "\\'");
+            preamble.push_str(&format!("@F = split('{}', $_);\n", escaped));
+        } else {
+            preamble.push_str("@F = split(' ', $_);\n");
+        }
+    }
+    let cont = if cfg.loop_p {
+        " continue { die \"-p destination: $!\\n\" unless print; }"
+    } else {
+        ""
+    };
+    let data_sep = if !data_tail.is_empty() && !data_tail.starts_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let escaped_name = escape_line_filename(name);
+    format!(
+        "{}LINE: while (<>) {{\n{}#line 1 \"{}\"\n{}\n}}{}{}{}",
+        loop_prefix, preamble, escaped_name, code_part, cont, data_sep, data_tail
+    )
 }
 
 #[cold]
@@ -726,44 +768,7 @@ fn finalize_source_cold(
 
     // Wrap body in `-n` / `-p` / `-a` / `-l` loop if requested (preserving __DATA__/__END__)
     if cfg.loop_n || cfg.loop_p {
-        let (code_part, data_tail) = if body.contains("__DATA__") || body.contains("__END__") {
-            split_data_section(&body)
-        } else {
-            (body.as_str(), "")
-        };
-        let mut loop_prefix = String::new();
-        if cfg.inplace_ext.is_some() {
-            loop_prefix.push_str(
-                "if (defined $^I && !@ARGV) { warn \"-i used with no filenames on the command line, reading from STDIN.\\n\"; }\n",
-            );
-        }
-        let mut preamble = String::new();
-        if cfg.line_end {
-            preamble.push_str("chomp;\n");
-        }
-        if cfg.autosplit {
-            if let Some(ref sep) = cfg.field_sep {
-                let escaped = sep.replace('\\', "\\\\").replace('\'', "\\'");
-                preamble.push_str(&format!("@F = split('{}', $_);\n", escaped));
-            } else {
-                preamble.push_str("@F = split(' ', $_);\n");
-            }
-        }
-        let cont = if cfg.loop_p {
-            " continue { die \"-p destination: $!\\n\" unless print; }"
-        } else {
-            ""
-        };
-        let data_sep = if !data_tail.is_empty() && !data_tail.starts_with('\n') {
-            "\n"
-        } else {
-            ""
-        };
-        let escaped_name = escape_line_filename(name);
-        body = format!(
-            "{}LINE: while (<>) {{\n{}#line 1 \"{}\"\n{}\n}}{}{}{}",
-            loop_prefix, preamble, escaped_name, code_part, cont, data_sep, data_tail
-        );
+        body = wrap_loop_source_io(cfg, body, name);
     }
 
     // Lazily read PERL5DB only when bare `-d` is active on real CLI invocations
@@ -809,9 +814,8 @@ fn split_data_section(body: &str) -> (&str, &str) {
     (body, "")
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 fn escape_line_filename(name: &str) -> String {
     name.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -1855,8 +1859,6 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
-    crate::stdlib::ensure_hooks();
-    crate::stdlib::install_io_file_autoload(vm);
     vm.main_file_name = cfg.script_path.clone().unwrap_or_else(|| "-e".to_owned());
     let has_rare = cfg.switch_vars
         || cfg.taint_mode != 0
@@ -2618,33 +2620,50 @@ pub fn execute_captured(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn cli_eprintln_err_cold(e: &str) -> i32 {
+    eprintln!("{}", e);
+    2
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn cli_show_info_cold(cfg: &RunConfig) -> i32 {
+    if cfg.show_help {
+        print!("{}", format_help_output());
+    } else if cfg.show_version {
+        print!("{}", format_version_short());
+    } else {
+        print!("{}", format_version_long(cfg.version_query.as_deref(), &cfg.inc_dirs));
+    }
+    0
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn cli_flush_stdio_cold(vm: &mut Vm) {
+    vm.heap.flush_all_io();
+    crate::platform::os_flush_stdio();
+}
+
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 pub fn execute_cli(args: &[String]) -> i32 {
     stdlib::ensure_hooks();
     let mut cfg = match RunConfig::parse(args) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("{}", e);
-            return 2;
-        }
+        Err(e) => return cli_eprintln_err_cold(&e),
     };
 
     if let Err(e) = apply_env_to_config(&mut cfg) {
-        eprintln!("{}", e);
-        return 2;
+        return cli_eprintln_err_cold(&e);
     }
 
-    if cfg.show_help {
-        print!("{}", format_help_output());
-        return 0;
-    }
-    if cfg.show_version {
-        print!("{}", format_version_short());
-        return 0;
-    }
-    if cfg.show_version_long {
-        print!("{}", format_version_long(cfg.version_query.as_deref(), &cfg.inc_dirs));
-        return 0;
+    if cfg.show_help || cfg.show_version || cfg.show_version_long {
+        return cli_show_info_cold(&cfg);
     }
 
     if cfg.eval_exprs.is_empty()
@@ -2657,10 +2676,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
 
     let (source, file_name) = match cfg.build_source() {
         Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("{}", e);
-            return 2;
-        }
+        Err(e) => return cli_eprintln_err_cold(&e),
     };
 
     if cfg.disasm {
@@ -2697,8 +2713,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
         vm.set_program_name(&file_name);
         vm.inplace_ext = cfg.inplace_ext.clone();
         if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
-            eprintln!("{}", e);
-            return 2;
+            return cli_eprintln_err_cold(&e);
         }
         let (res, is_ce) = match precompiled {
             Some(Ok(compiled)) => (vm.run_compiled_source(compiled, &source, &file_name), false),
@@ -2719,8 +2734,12 @@ pub fn execute_cli(args: &[String]) -> i32 {
         Ok(_) => vm.requested_exit.unwrap_or(0),
         Err(e) => handle_cli_run_error_cold(&mut vm, &source, &e, &file_name, is_precompile_err),
     };
-    vm.heap.flush_all_io();
-    crate::platform::os_flush_stdio();
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    if vm.rust_stdio_dirty {
+        cli_flush_stdio_cold(&mut vm);
+    }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    cli_flush_stdio_cold(&mut vm);
     // Process is about to exit immediately via `std::process::exit(code)` in `main.rs`;
     // skip tearing down heap/interner allocations after END + DESTROY + IO flush completed.
     std::mem::forget(vm);

@@ -76,7 +76,7 @@ pub fn register_vm_hot_hooks(
     let _ = POP_FRAME_HOT.set(pop_frame);
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn register_run_loop_hot(f: fn(&mut Vm, usize) -> VmResult<Value>) {
     let _ = RUN_LOOP_HOT.set(f);
 }
@@ -1098,6 +1098,7 @@ pub struct Vm {
     pub last_hash_assign_order: Option<(GcId, usize, u32, Vec<String>)>,
     pub stub_sub_names: FxHashMap<(GcId, u32), (SymId, SymId)>,
     pub underscore_array_undef: bool,
+    pub rust_stdio_dirty: bool,
 }
 
 impl Default for Vm {
@@ -1281,6 +1282,7 @@ impl Vm {
             last_hash_assign_order: None,
             stub_sub_names: FxHashMap::default(),
             underscore_array_undef: false,
+            rust_stdio_dirty: false,
         };
         vm.init_globals();
         vm
@@ -1344,7 +1346,7 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn set_argv(&mut self, args: &[String]) {
         let arr_id = self.get_global_array(SymId::MAIN, SymId::ARGV);
         if let Some(HeapObj::Array(arr)) = self.heap.get_mut(arr_id) {
@@ -1647,41 +1649,92 @@ impl Vm {
                 res = Ok(Value::from_i48_unchecked(self.requested_exit.unwrap_or(0) as i64));
             }
         }
-        let fast_exit = self.skip_exit_gc
+        let clean_state = self.skip_exit_gc
             && !self.heap.has_any_destroy
-            && self.end_ids.is_empty()
             && self.tied_scalars.is_empty()
             && self.tied_arrays.is_empty()
             && self.tied_hashes.is_empty()
             && self.tied_handles.is_empty()
             && self.pending_inplace.is_empty()
             && self.dbm_stores.is_empty();
-        if !fast_exit {
+        if clean_state && self.end_ids.is_empty() {
+            // Fast path: nothing to run on exit.
+        } else if clean_state && self.heap.purple_len() == 0 {
+            self.run_end_blocks_fast(&mut res);
+        } else {
             self.finish_run_source_cold(&mut res);
         }
         let res = res.map(|_| Value::UNDEF);
         if self.is_forked_child {
-            self.heap.flush_all_io();
-            crate::platform::os_flush_stdio();
-            let code = match &res {
-                Ok(_) => self.requested_exit.unwrap_or(0),
-                Err(e) => {
-                    let msg = if e.ends_with('\n') {
-                        e.clone()
-                    } else {
-                        format!("{}\n", e)
-                    };
-                    let _ = self.write_stderr(msg.as_bytes());
-                    self.requested_exit.unwrap_or(255)
-                }
-            };
-            std::process::exit(code);
+            self.exit_forked_child_cold(&res);
         }
-        // Flush stdout
+        // Flush Rust's buffered std::io::stdout() only when something actually wrote to it.
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if self.capture_stdout.is_none() && self.rust_stdio_dirty {
+            flush_rust_stdout_cold();
+        }
+        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
         if self.capture_stdout.is_none() {
-            let _ = std::io::stdout().flush();
+            flush_rust_stdout_cold();
         }
         res
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
+    fn run_end_blocks_fast(&mut self, res: &mut VmResult<Value>) {
+        if !self.list_buf.is_empty() {
+            for v in self.list_buf.drain(..) {
+                self.heap.release(v);
+            }
+        }
+        let ends = std::mem::take(&mut self.end_ids);
+        if !ends.is_empty() {
+            self.set_global_phase("END");
+            if let Some(code) = self.requested_exit {
+                self.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(code as i64));
+            }
+            let pre_end_ce = self.get_global_scalar(SymId::MAIN, SymId::CHILD_ERR).to_i64(&self.heap);
+            for eid in ends.into_iter().rev() {
+                let _ = self.exec_func(eid, Vec::new(), Vec::new(), Context::Void);
+            }
+            let post_end_ce = self.get_global_scalar(SymId::MAIN, SymId::CHILD_ERR).to_i64(&self.heap);
+            if post_end_ce != pre_end_ce {
+                self.requested_exit = Some((post_end_ce & 0xff) as i32);
+            }
+        }
+        if self.heap.has_any_destroy
+            || !self.end_ids.is_empty()
+            || !self.tied_scalars.is_empty()
+            || !self.tied_arrays.is_empty()
+            || !self.tied_hashes.is_empty()
+            || !self.tied_handles.is_empty()
+            || !self.pending_inplace.is_empty()
+            || !self.dbm_stores.is_empty()
+        {
+            self.finish_run_source_cold(res);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn exit_forked_child_cold(&mut self, res: &VmResult<Value>) -> ! {
+        self.heap.flush_all_io();
+        crate::platform::os_flush_stdio();
+        let code = match res {
+            Ok(_) => self.requested_exit.unwrap_or(0),
+            Err(e) => {
+                let msg = if e.ends_with('\n') {
+                    e.clone()
+                } else {
+                    format!("{}\n", e)
+                };
+                let _ = self.write_stderr(msg.as_bytes());
+                self.requested_exit.unwrap_or(255)
+            }
+        };
+        std::process::exit(code);
     }
 
     #[cold]
@@ -2089,17 +2142,21 @@ impl Vm {
             self.restore_require_compile_hints_before_run();
         }
         self.set_global_phase("RUN");
-        if self.frames.is_empty() {
+        if self.frames.is_empty() && (self.db_sub_active || self.interner.get("^P").is_some()) {
             self.init_debugger_before_run_cold();
         }
 
         let res = self.exec_func(main_id, Vec::new(), Vec::new(), Context::Scalar);
         if let Err(ref e) = res {
             if e.starts_with("\x00EXIT:") && self.frames.is_empty() {
-                self.abort_pending_inplace();
+                if !self.pending_inplace.is_empty() {
+                    self.abort_pending_inplace();
+                }
                 return Ok(Value::from_i48_unchecked(self.requested_exit.unwrap_or(0) as i64));
             }
-            self.abort_pending_inplace();
+            if !self.pending_inplace.is_empty() {
+                self.abort_pending_inplace();
+            }
             if self.frames.is_empty() && !self.tied_handles.is_empty() && self.capture_stderr.is_none() {
                 let err_msg = e.clone();
                 if self.try_write_tied_stderr(err_msg.as_bytes())? {
@@ -2108,7 +2165,7 @@ impl Vm {
                     return Ok(Value::from_i48_unchecked(code as i64));
                 }
             }
-        } else {
+        } else if !self.pending_inplace.is_empty() {
             self.commit_pending_inplace();
         }
         res
@@ -2394,9 +2451,13 @@ impl Vm {
             || compiled.hint_events.len() > 1
             || (compiled.num_hint_slots > 0 && has_live_hints)
             || !compiled.mentioned_globals.is_empty()
-            || !compiled.end_ids.is_empty()
             || (run_check_init && (!compiled.check_ids.is_empty() || !compiled.init_ids.is_empty()));
         if !has_cold {
+            if run_check_init || !is_main {
+                for &eid in &compiled.end_ids {
+                    self.end_ids.push(eid + offset);
+                }
+            }
             for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
                 if fid == u32::MAX {
                     self.declare_perl_sub_stub(spkg, sname);
@@ -3053,7 +3114,7 @@ impl Vm {
         aid
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn get_global_array_opt(&self, pkg: SymId, name: SymId) -> Option<GcId> {
         let &gid = self.stashes.get(&(pkg, name))?;
         match self.heap.get(gid)? {
@@ -3548,9 +3609,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn set_glob_io(&mut self, pkg: SymId, name: SymId, io_id: GcId) {
         if self.heap.blessed(io_id).is_none() {
             let io_file_pkg = self.interner.intern("IO::File");
@@ -3707,7 +3767,7 @@ impl Vm {
         out
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn get_std_io(&self, name: SymId) -> Option<GcId> {
         let &gid = self.stashes.get(&(SymId::MAIN, name))?;
         match self.heap.get(gid)? {
@@ -6633,12 +6693,20 @@ impl Vm {
                 }
             }
         }
-        let mut err = std::io::stderr().lock();
-        let _ = err.write_all(data);
-        Ok(())
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        {
+            write_all_fd_unix(2, data);
+            Ok(())
+        }
+        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+        {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(data);
+            Ok(())
+        }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn write_to_handle(&mut self, fh: Option<Value>, data: &[u8]) -> VmResult<()> {
         let _ = self.write_to_handle_checked(fh, data)?;
         Ok(())
@@ -6728,9 +6796,18 @@ impl Vm {
             buf.extend_from_slice(data);
             return Ok(true);
         }
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(data);
-        Ok(true)
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        {
+            write_all_fd_unix(1, data);
+            Ok(true)
+        }
+        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+        {
+            self.rust_stdio_dirty = true;
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(data);
+            Ok(true)
+        }
     }
 
     #[inline]
@@ -14248,6 +14325,9 @@ impl Vm {
             }
             Op::CallBuiltin { dst, id, fh_reg, ctx } => {
                 let bid = BuiltinId::from_u16(id).unwrap();
+                if bid == BuiltinId::Syswrite {
+                    self.rust_stdio_dirty = true;
+                }
                 let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
                 if bid == BuiltinId::Bless
                     && fh_reg == u16::MAX
@@ -17858,7 +17938,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn exec_split_space_to_array_op(&mut self, base: usize, dst_arr: Reg, src_str: Reg) -> VmResult<()> {
         let arr_v = self.reg_at(base + dst_arr as usize);
         let str_v = self.reg_at(base + src_str as usize);
@@ -17953,7 +18033,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn exec_split_lit_to_array_op(&mut self, fid: usize, base: usize, dst_arr: Reg, src_str: Reg, sep_idx: u32) -> VmResult<()> {
         let arr_v = self.reg_at(base + dst_arr as usize);
         let str_v = self.reg_at(base + src_str as usize);
@@ -21045,6 +21125,22 @@ impl Vm {
             self.list_buf = saved_list;
             self.list_written = saved_lw;
             return self.lookup_method(lookup_pkg, eff_method, false);
+        } else if !self.has_inc("IO/File.pm")
+            && (lp == "IO::File"
+                || self
+                    .linear_isa(lookup_pkg)
+                    .iter()
+                    .any(|&c| self.interner.resolve(c) == "IO::File"))
+        {
+            let eff_name = self.interner.resolve(eff_method);
+            if !matches!(eff_name, "DESTROY" | "import" | "unimport") {
+                let saved_list = std::mem::take(&mut self.list_buf);
+                let saved_lw = self.list_written;
+                let _ = crate::stdlib::require_module(self, "IO::File");
+                self.list_buf = saved_list;
+                self.list_written = saved_lw;
+                return self.lookup_method(lookup_pkg, eff_method, false);
+            }
         }
         None
     }
@@ -21751,7 +21847,14 @@ impl Vm {
         } else {
             (pkg, method, false)
         };
-        let Some((entry, is_autoload, owner_pkg)) = self.lookup_method(lookup_pkg, eff_method, eff_super) else {
+        let found_dyn = self.lookup_method(lookup_pkg, eff_method, eff_super).or_else(|| {
+            if !eff_super {
+                self.lookup_method_autoload_mod_cold(lookup_pkg, eff_method)
+            } else {
+                None
+            }
+        });
+        let Some((entry, is_autoload, owner_pkg)) = found_dyn else {
             if let Some(gr) = str_fh_ref {
                 self.heap.release(gr);
             }
@@ -22406,7 +22509,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn exec_readline_op(&mut self, base: usize, dst: Reg, fh_reg: Reg, ctx: Context) -> VmResult<()> {
         self.ascii_str_cache = None;
         let irs_val = self.heap.cell_get(self.irs_cell);
@@ -30926,8 +31029,7 @@ impl Vm {
         self.set_reg_owned(base, dst, r);
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     #[inline(never)]
     fn clear_glob_io(&mut self, pkg: SymId, name: SymId) {
         if let Some(&gid) = self.stashes.get(&(pkg, name)) {
@@ -30942,8 +31044,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     #[inline(never)]
     fn sync_argv_io_cache(&mut self, io_opt: Option<GcId>) {
         if let Some(old) = self.argv_io.take() {
@@ -30956,7 +31057,7 @@ impl Vm {
     }
 
     /// Fast `$/ = "\n"` reader for `<>` writing directly into a caller-reused `String`.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn read_argv_line_into(&mut self, dst: &mut String) -> bool {
         let mut just_closed_eof = false;
         let mut carry_lineno: u64 = 0;
@@ -30976,13 +31077,14 @@ impl Vm {
                 return true;
             }
             carry_lineno = res.1;
-            let argvout_sym = self.interner.intern("ARGVOUT");
-            if let Some(out_id) = self.get_std_io(argvout_sym) {
-                self.commit_pending_inplace_for(out_id);
-                if self.selected_fh == Some(out_id) {
-                    self.selected_fh = None;
+            if let Some(argvout_sym) = self.interner.get("ARGVOUT") {
+                if let Some(out_id) = self.get_std_io(argvout_sym) {
+                    self.commit_pending_inplace_for(out_id);
+                    if self.selected_fh == Some(out_id) {
+                        self.selected_fh = None;
+                    }
+                    self.clear_glob_io(SymId::MAIN, argvout_sym);
                 }
-                self.clear_glob_io(SymId::MAIN, argvout_sym);
             }
             self.clear_glob_io(SymId::MAIN, SymId::ARGV);
             self.sync_argv_io_cache(None);
@@ -31302,8 +31404,7 @@ impl Vm {
         false
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     #[inline(never)]
     fn read_argv_record_inner(&mut self, irs: Option<&str>, mut just_closed_eof: bool, mut carry_lineno: u64, double_diamond: bool) -> Option<String> {
         loop {
@@ -31311,7 +31412,16 @@ impl Vm {
                 !matches!(self.heap.get(id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed))
             }) {
                 let res = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
-                    let r = io.read_record(irs).unwrap_or(None);
+                    let r = if irs == Some("\n") {
+                        let mut line = String::new();
+                        if io.read_line_into(&mut line).unwrap_or(false) {
+                            Some(line)
+                        } else {
+                            None
+                        }
+                    } else {
+                        io.read_record(irs).unwrap_or(None)
+                    };
                     let ln = io.lineno;
                     (r, ln)
                 } else {
@@ -31324,13 +31434,14 @@ impl Vm {
                     return Some(line);
                 }
                 carry_lineno = res.1;
-                let argvout_sym = self.interner.intern("ARGVOUT");
-                if let Some(out_id) = self.get_std_io(argvout_sym) {
-                    self.commit_pending_inplace_for(out_id);
-                    if self.selected_fh == Some(out_id) {
-                        self.selected_fh = None;
+                if let Some(argvout_sym) = self.interner.get("ARGVOUT") {
+                    if let Some(out_id) = self.get_std_io(argvout_sym) {
+                        self.commit_pending_inplace_for(out_id);
+                        if self.selected_fh == Some(out_id) {
+                            self.selected_fh = None;
+                        }
+                        self.clear_glob_io(SymId::MAIN, argvout_sym);
                     }
-                    self.clear_glob_io(SymId::MAIN, argvout_sym);
                 }
                 self.clear_glob_io(SymId::MAIN, SymId::ARGV);
                 self.sync_argv_io_cache(None);
@@ -31385,10 +31496,13 @@ impl Vm {
             }
 
             // Support `-i[ext]` / `$^I` in-place editing (including `*` prefix/infix pattern; bare `*` = no backup)
-            let inplace_sym = self.interner.intern("^I");
-            let caret_i = self.get_global_scalar(SymId::MAIN, inplace_sym);
-            let active_ext = if caret_i.is_defined(&self.heap) {
-                Some(caret_i.to_perl_string(&self.heap, &self.interner).into_owned())
+            let active_ext = if let Some(inplace_sym) = self.interner.get("^I") {
+                let caret_i = self.get_global_scalar(SymId::MAIN, inplace_sym);
+                if caret_i.is_defined(&self.heap) {
+                    Some(caret_i.to_perl_string(&self.heap, &self.interner).into_owned())
+                } else {
+                    self.inplace_ext.clone()
+                }
             } else {
                 self.inplace_ext.clone()
             };
@@ -34600,7 +34714,29 @@ fn compile_top_level_alt_branches(rx: &CompiledRegex) -> Vec<CompiledRegex> {
     out
 }
 
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
+fn write_all_fd_unix(fd: i32, data: &[u8]) {
+    let mut off = 0;
+    while off < data.len() {
+        match crate::platform::os_write_fd(fd, &data[off..]) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(4) => continue, // EINTR
+            Err(_) => break,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn flush_rust_stdout_cold() {
+    let _ = std::io::stdout().flush();
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn sub_may_write_arg_lvalue(sub: &CompiledSub) -> bool {
     sub.ops.iter().any(|op| {
         matches!(
@@ -34615,7 +34751,7 @@ fn sub_may_write_arg_lvalue(sub: &CompiledSub) -> bool {
 
 /// Decode a Perl source file's raw bytes, handling UTF-8 BOM, UTF-16BE/LE BOM,
 /// BOM-less UTF-16BE/LE (per Perl 5 `S_utf16_textfilter` heuristic), and Latin-1 fallback.
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 pub fn decode_perl_source_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         let rest = &bytes[3..];
