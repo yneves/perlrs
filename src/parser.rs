@@ -13770,7 +13770,7 @@ pub fn has_var_interp(s: &str) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'Q' | b'U' | b'L' | b'u' | b'l' | b'N') {
+            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'Q' | b'U' | b'L' | b'F' | b'u' | b'l' | b'N') {
                 return true;
             }
             i += 2;

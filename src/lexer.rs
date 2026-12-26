@@ -360,7 +360,7 @@ impl Lexer {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn patch_collected_heredocs_cold(&mut self) {
         let raw_hd = &self.collected_heredoc_raw;
-        let patch_str_placeholders = |s: &mut String, outer_line: u32| {
+        let patch_str_placeholders = |s: &mut String, outer_line: u32, in_regex_pat: bool| {
             if !s.contains("\x00HEREDOC:") {
                 return;
             }
@@ -374,9 +374,23 @@ impl Lexer {
                     if let Ok(idx) = after[..dlen].parse::<usize>() {
                         if let Some((body, interp, body_line)) = raw_hd.get(idx) {
                             let inside_dq = {
+                                let scan = if in_regex_pat {
+                                    let last_code = out
+                                        .rfind("(??{")
+                                        .map(|k| k + 4)
+                                        .into_iter()
+                                        .chain(out.rfind("(?{").map(|k| k + 3))
+                                        .max();
+                                    match last_code {
+                                        Some(start) => &out[start..],
+                                        None => "",
+                                    }
+                                } else {
+                                    out.as_str()
+                                };
                                 let mut q_open = false;
                                 let mut esc = false;
-                                for c in out.chars() {
+                                for c in scan.chars() {
                                     if esc {
                                         esc = false;
                                         continue;
@@ -442,14 +456,18 @@ impl Lexer {
                         }
                     }
                 }
+                TokenKind::Regex(rx) => {
+                    patch_str_placeholders(&mut rx.pattern, tok_line, true);
+                }
                 TokenKind::Subst(st) => {
-                    patch_str_placeholders(&mut st.replace, 1);
+                    patch_str_placeholders(&mut st.pattern, tok_line, true);
+                    patch_str_placeholders(&mut st.replace, 1, false);
                 }
                 TokenKind::InterpStr(parts) | TokenKind::Qx(parts) => {
                     for p in parts.iter_mut() {
                         match p {
                             RawInterpPart::Lit(s) | RawInterpPart::ExprCode(s) => {
-                                patch_str_placeholders(s, tok_line);
+                                patch_str_placeholders(s, tok_line, false);
                             }
                             _ => {}
                         }
@@ -4187,7 +4205,7 @@ impl Lexer {
                     i += 1;
                 }
                 let q = match self.chars.get(i).copied() {
-                    Some(c @ ('\'' | '"')) => {
+                    Some(c @ ('\'' | '"' | '`')) => {
                         i += 1;
                         Some(c)
                     }
@@ -4195,30 +4213,49 @@ impl Lexer {
                 };
                 let d_start = i;
                 while let Some(&c) = self.chars.get(i) {
-                    if c.is_ascii_alphanumeric() || c == '_' {
+                    if let Some(qc) = q {
+                        if c == qc {
+                            break;
+                        }
+                        if c == '\\' && self.chars.get(i + 1).is_some() {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                    } else if c.is_ascii_alphanumeric() || c == '_' {
                         i += 1;
                     } else {
                         break;
                     }
                 }
-                let delim_ok = i > d_start
-                    && match q {
-                        Some(qc) => self.chars.get(i) == Some(&qc),
-                        None => true,
-                    };
+                let delim_ok = match q {
+                    Some(qc) => self.chars.get(i) == Some(&qc),
+                    None => i > d_start,
+                };
                 if delim_ok {
                     let delim: String = self.chars[d_start..i].iter().collect();
+                    let end_pos = if q.is_some() { i + 1 } else { i };
+                    let idx = self.collected_heredocs.len();
+                    self.collected_heredocs.push(TokenKind::Str(String::new()));
+                    self.collected_heredoc_raw
+                        .push((String::new(), false, self.line));
                     rx_heredocs.push((
                         self.line,
                         PendingHeredoc {
                             delimiter: delim,
-                            interpolate: false,
+                            interpolate: q != Some('\''),
                             indented,
-                            is_qx: false,
-                            placeholder_idx: usize::MAX,
+                            is_qx: q == Some('`'),
+                            placeholder_idx: idx,
                             start_line: self.line,
                         },
                     ));
+                    while self.pos < end_pos {
+                        self.bump();
+                    }
+                    out.push_str("\x00HEREDOC:");
+                    out.push_str(&idx.to_string());
+                    continue;
                 }
                 out.push(ch);
                 continue;
@@ -4438,12 +4475,15 @@ impl Lexer {
         paired: bool,
     ) -> Result<String, String> {
         let start_line = self.line;
+        let interp_escapes = open != '\'';
         self.bump(); // consume open
         let mut depth = 1usize;
         let mut in_char_class = false;
         let mut char_class_start = false;
         let mut char_class_negated = false;
         let mut in_regex_comment = false;
+        let mut in_quote_or_case = false;
+        let mut u_l_state: u8 = 0;
         let mut seen_hash_on_line = false;
         let mut rx_heredocs: Vec<(u32, PendingHeredoc)> = Vec::new();
         let mut out = String::new();
@@ -4459,6 +4499,23 @@ impl Lexer {
                     if in_char_class {
                         char_class_start = false;
                         char_class_negated = false;
+                    } else if interp_escapes && !in_regex_comment {
+                        match next {
+                            'Q' | 'U' | 'L' | 'F' => {
+                                in_quote_or_case = true;
+                                u_l_state = 0;
+                            }
+                            'E' => {
+                                in_quote_or_case = false;
+                                u_l_state = 0;
+                            }
+                            'u' | 'l' => {
+                                u_l_state = 1;
+                            }
+                            _ => {
+                                u_l_state = 0;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -4561,20 +4618,29 @@ impl Lexer {
                 }
                 continue;
             }
+            let prev_u_l = u_l_state;
+            u_l_state = match (prev_u_l, ch) {
+                (1, '(') => 2,
+                (2, '?') => 3,
+                (3, '?') => 4,
+                _ => 0,
+            };
             if ch == '\n' {
                 seen_hash_on_line = false;
-            } else if ch == '#' && out.ends_with("(?") {
+            } else if ch == '#' && !in_quote_or_case && out.ends_with("(?") {
                 in_regex_comment = true;
                 out.push(ch);
                 continue;
             } else if ch == '#' {
                 seen_hash_on_line = true;
-            } else if ch == '[' && !seen_hash_on_line {
+            } else if ch == '[' && !seen_hash_on_line && !in_quote_or_case {
                 in_char_class = true;
                 char_class_start = true;
                 char_class_negated = false;
             } else if ch == '{'
                 && !seen_hash_on_line
+                && !in_quote_or_case
+                && prev_u_l < 3
                 && (out.ends_with("(?") || out.ends_with("(??"))
             {
                 let is_postponed = out.ends_with("(??");
@@ -5119,12 +5185,15 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
     let mut parts = Vec::new();
     let mut lit = String::new();
     let mut i = 0;
+    let mut in_quote_or_case = false;
+    let mut after_single_case = false;
 
     while i < chars.len() {
         let ch = chars[i];
         // Inside regexes, skip balanced `(?{...})` / `(??{...})` Perl code blocks verbatim
         // so lexical variables inside code blocks are never prematurely interpolated.
-        if in_regex && ch == '(' && chars.get(i + 1) == Some(&'?') {
+        // Do NOT skip when suppressed by `\Q`/`\U`/`\L`/`\F` or immediately after `\u`/`\l`.
+        if in_regex && !in_quote_or_case && !after_single_case && ch == '(' && chars.get(i + 1) == Some(&'?') {
             let (brace_char_idx, is_post) = if chars.get(i + 2) == Some(&'{') {
                 (Some(i + 2), false)
             } else if chars.get(i + 2) == Some(&'?') && chars.get(i + 3) == Some(&'{') {
@@ -5160,6 +5229,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
             }
         }
         if ch == '\\' && i + 1 < chars.len() {
+            after_single_case = false;
             i += 1;
             match chars[i] {
                 'n' => {
@@ -5369,24 +5439,30 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::UpperNext));
+                    after_single_case = true;
                 }
                 'l' => {
                     if !lit.is_empty() {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::LowerNext));
+                    after_single_case = true;
                 }
                 'U' => {
                     if !lit.is_empty() {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::UpperAll));
+                    in_quote_or_case = true;
+                    after_single_case = false;
                 }
                 'L' => {
                     if !lit.is_empty() {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::LowerAll));
+                    in_quote_or_case = true;
+                    after_single_case = false;
                 }
                 'F' => {
                     if !lit.is_empty() {
@@ -5394,18 +5470,22 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::LowerAll));
                     parts.push(RawInterpPart::Lit("\u{FDD0}\u{FDD1}FC\u{FDD0}".to_owned()));
+                    in_quote_or_case = true;
+                    after_single_case = false;
                 }
                 'Q' => {
                     if !lit.is_empty() {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::QuoteMeta));
+                    in_quote_or_case = true;
                 }
                 'E' => {
                     if !lit.is_empty() {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::End));
+                    in_quote_or_case = false;
                 }
                 other => {
                     if in_regex {
@@ -5417,6 +5497,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
             i += 1;
             continue;
         }
+        after_single_case = false;
 
         if ch == '$' && i + 1 < chars.len() {
             let next = chars[i + 1];
@@ -6334,6 +6415,9 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
         "COMBINING DIAERESIS" => '\u{0308}',
         "COMBINING CEDILLA" => '\u{0327}',
         "GREEK CAPITAL LETTER ALPHA" => '\u{0391}',
+        "GREEK CAPITAL LETTER ALPHA WITH VRACHY" => '\u{1FB8}',
+        "GREEK SMALL LETTER ALPHA WITH VRACHY" => '\u{1FB0}',
+        "SNOWFLAKE" => '\u{2744}',
         "GREEK CAPITAL LETTER GAMMA" => '\u{0393}',
         "GREEK CAPITAL LETTER PI" => '\u{03A0}',
         "GREEK SMALL LETTER PI" => '\u{03C0}',
@@ -9070,7 +9154,7 @@ pub fn find_re_code_blocks(
             continue;
         }
         if b == b'\\' {
-            if interpolate && bytes.get(i + 1) == Some(&b'Q') {
+            if interpolate && matches!(bytes.get(i + 1), Some(b'Q' | b'U' | b'L' | b'F')) {
                 i += 2;
                 while i < bytes.len() {
                     if bytes[i] == b'\n' {
@@ -9080,6 +9164,18 @@ pub fn find_re_code_blocks(
                         i += 2;
                         break;
                     }
+                    i += 1;
+                }
+                continue;
+            }
+            if interpolate && matches!(bytes.get(i + 1), Some(b'u' | b'l')) {
+                i += 2;
+                if bytes.get(i) == Some(&b'(')
+                    && bytes.get(i + 1) == Some(&b'?')
+                    && (bytes.get(i + 2) == Some(&b'{')
+                        || (bytes.get(i + 2) == Some(&b'?') && bytes.get(i + 3) == Some(&b'{')))
+                {
+                    x_stack.push(is_x);
                     i += 1;
                 }
                 continue;
@@ -9287,6 +9383,13 @@ mod re_code_block_tests {
             ("a(?x) # (?{\nb", "", true),
             (r"\(?{1}\)", "", true),
             (r"\Q(?{1})\E", "", true),
+            (r"^\Q(?{\E1\}\)$", "", true),
+            (r#"^\U(??{"$a\Ea"})$"#, "", true),
+            (r#"^\L(??{"$B\Ea"})$"#, "", true),
+            (r#"^\F(??{"$B\Ea"})$"#, "", true),
+            (r#"^\u(??{"$a"})$"#, "", true),
+            (r#"^\l(??{"$B"})$"#, "", true),
+            (r"^\u(?{1})$", "", true),
         ];
         for (pat, flags, interp) in skipped {
             let spans = find_re_code_blocks(pat, flags, interp, 1)
@@ -9296,6 +9399,13 @@ mod re_code_block_tests {
         // Under m'\Q(?{1})\E' (no interpolation), (?{1}) is NOT suppressed by \Q
         let spans = find_re_code_blocks(r"\Q(?{1})\E", "", false, 1).unwrap();
         assert_eq!(spans.len(), 1);
+        // After \E, a subsequent literal code block IS found
+        let spans_after = find_re_code_blocks(r"^\Q(?{\E(?{2})$", "", true, 1).unwrap();
+        assert_eq!(spans_after.len(), 1);
+        assert_eq!(&r"^\Q(?{\E(?{2})$"[spans_after[0].start..spans_after[0].end], "(?{2})");
+        // After \u followed by a literal char, a subsequent (?{1}) IS found
+        let spans_u = find_re_code_blocks(r"^\ua(?{1})$", "", true, 1).unwrap();
+        assert_eq!(spans_u.len(), 1);
     }
 
     #[test]
@@ -9342,12 +9452,36 @@ mod re_code_block_tests {
             r#""a.[b]." =~ m'([[.]+)'"#,
             r#""abc" =~ m'[a[:]b[:c]'"#,
             r#""x" =~ m'[a[:xyz:'"#,
+            r#"'Ia' =~ /^\U(??{"$a\Ea"})$/"#,
+            r#"'ja' =~ /^\L(??{"$B\Ea"})$/"#,
+            r#"'(?{1})' =~ /^\Q(?{\E1\}\)$/"#,
+            "/(?{<<\"\"})/\n0\n",
+            "/(?{ $x = <<EOF })a/\nhello\nEOF\n",
         ];
         for src in ok {
             Lexer::new(src)
                 .tokenize_all_with_warnings()
                 .unwrap_or_else(|e| panic!("lexer failed on {src}: {e}"));
         }
+        let err_hd = Lexer::new("/(?{<<\"\"})/")
+            .tokenize_all_with_warnings()
+            .unwrap_err();
+        assert!(
+            err_hd.contains("Can't find string terminator \"\" anywhere before EOF"),
+            "got {err_hd}"
+        );
+        // Inside \U...\E, $a must be interpolated rather than skipped as a code block
+        let parts = tokenize_interp_impl(r#"^\U(??{"$a\Ea"})$"#, true);
+        assert!(
+            parts.iter().any(|p| matches!(p, RawInterpPart::VarScalar(v) if v == "a")),
+            "expected $a to be interpolated inside \\U...\\E, got {parts:?}"
+        );
+        // Outside \U...\E, variables inside (?{...}) remain verbatim
+        let parts_code = tokenize_interp_impl(r#"^(?{ $a })$"#, true);
+        assert!(
+            !parts_code.iter().any(|p| matches!(p, RawInterpPart::VarScalar(_))),
+            "expected (?{{ $a }}) to stay verbatim, got {parts_code:?}"
+        );
         let err = Lexer::new(r#""a" =~ /(?{ 1 }/"#)
             .tokenize_all_with_warnings()
             .unwrap_err();
