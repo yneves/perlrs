@@ -1199,8 +1199,8 @@ impl VmHotExt for Vm {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
-                                let r = ia.wrapping_shr(ib as u32);
-                                if (INT48_MIN..=INT48_MAX).contains(&r) {
+                                if ia >= 0 && (ib as u64) < 64 {
+                                    let r = ((ia as u64) >> (ib as u32)) as i64;
                                     let slot = &mut regs[dst as usize];
                                     let old = *slot;
                                     *slot = Value::from_i48_unchecked(r);
@@ -1214,13 +1214,17 @@ impl VmHotExt for Vm {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
-                                let r = ia.wrapping_shl(ib as u32);
-                                if (INT48_MIN..=INT48_MAX).contains(&r) {
-                                    let slot = &mut regs[dst as usize];
-                                    let old = *slot;
-                                    *slot = Value::from_i48_unchecked(r);
-                                    if old.is_heap() { heap.release(old); }
-                                    continue;
+                                if ia >= 0 && (ib as u64) < 48 {
+                                    let u = ia as u64;
+                                    let sh = ib as u32;
+                                    let r = u << sh;
+                                    if r <= INT48_MAX as u64 && (r >> sh) == u {
+                                        let slot = &mut regs[dst as usize];
+                                        let old = *slot;
+                                        *slot = Value::from_i48_unchecked(r as i64);
+                                        if old.is_heap() { heap.release(old); }
+                                        continue;
+                                    }
                                 }
                             }
                             break Some(cur_op);
