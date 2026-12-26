@@ -3661,3 +3661,132 @@ fn wave2_round5_threads_lexical_isolation_and_lvalue_closure() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round6_gap04_15_16_17_and_lane_parity() {
+    assert_matches_perl(
+        "wave2_round6_gap04_15_16_17_and_lane_parity",
+        r#"
+            use strict;
+            use warnings;
+            use feature qw(state fc unicode_strings refaliasing declared_refs);
+            no warnings 'experimental';
+
+            # GAP-15 (Lane 1): filetest -f immediately after labeled and consecutive blocks
+            my $ft_res;
+            SKIP: { my $x = 1; }
+            { my $y = 2; }
+            $ft_res = (-f "/nonexistent_perlrs_gap15_probe") ? 1 : 0;
+
+            # GAP-16 (Lane 5 + Lane 3): variable attributes inside string eval dispatch to enclosing package
+            {
+                package R6Gap16Pkg;
+                our @seen;
+                sub MODIFY_SCALAR_ATTRIBUTES {
+                    my ($pkg, $ref, @attrs) = @_;
+                    push @seen, "$pkg:@attrs";
+                    return ();
+                }
+                eval 'sub r6_state_fn { use feature "state"; state $x :A0 = 1; $x++ }';
+                die $@ if $@;
+            }
+            my $g16 = join(",", R6Gap16Pkg::r6_state_fn(), R6Gap16Pkg::r6_state_fn(), @R6Gap16Pkg::seen);
+
+            # GAP-17 (Lane 8 + Lane 9): Is_*=... Unicode properties + \p{Hyphen} + Age/Ccc/Bidi/scx + tr///c
+            my $g17 = join("",
+                ("A" =~ /^\p{Is_Block=Basic_Latin}$/ ? 1 : 0),
+                ("Z" =~ /^\p{Is_Gc=Lu}$/ && "z" !~ /^\p{Is_Gc=Lu}$/ ? 1 : 0),
+                ("a" =~ /^\p{Is_Script=Latin}$/ && "1" !~ /^\p{Is_Script=Latin}$/ ? 1 : 0),
+                ("A" =~ /^\p{Is_Alphabetic=T}$/ ? 1 : 0),
+                ("-" =~ /^\p{Hyphen}$/ && "\x{2010}" =~ /^\p{Is_Hyphen}$/ && "a" !~ /^\p{Hyphen}$/ ? 1 : 0),
+                ("A" =~ /^\p{Age=1.1}$/ && "\x{0591}" =~ /^\p{Present_In=2.0}$/ ? 1 : 0),
+                ("\x{0300}" =~ /^\p{Ccc=+0_0_230}$/ && "\x{070E}" =~ /^\p{BidiClass: AL}$/ ? 1 : 0),
+                ("\x{1DF8}" =~ /^\p{Syriac}$/ && "\x{1DF8}" !~ /^\p{sc=Syriac}$/ ? 1 : 0),
+                ("\x{26B0}" =~ /^\p{  ^  In Latin 1 Supplement  }$/ ? 1 : 0),
+                ("za-9z" =~ /([a-[:digit:]]+)/ && $1 eq "a-9" ? 1 : 0),
+            );
+            my $tr_s = "abcde";
+            $tr_s =~ tr/bd/123/c;
+
+            # GAP-04 (Lane 3 + Lane 4): lexical-scope-bound lock($sh) release + child thread lock($sh)
+            require threads;
+            require threads::shared;
+            threads::shared->import(qw(share lock));
+            my $sh :shared = 0;
+            {
+                lock($sh);
+                $sh = 1;
+            }
+            my $g04_r = threads->create(sub {
+                lock($sh);
+                $sh = 2;
+                return $sh;
+            })->join;
+            my $g04_sc = scalar(threads->create(sub { return (10, 20, 30) })->join);
+
+            # Lane 2 (Builtins): use bytes casefold + tied handle PRINT/EOF
+            my $bytes_fc = do { use bytes; unpack("H*", lc("\xc0") . fc("\xc0")) };
+            {
+                package R6TieFH;
+                sub TIEHANDLE { bless { out => [] }, shift }
+                sub PRINT { my $s = shift; push @{$s->{out}}, join("|", @_); 1 }
+                sub EOF { 1 }
+            }
+            tie *R6FH, 'R6TieFH';
+            print R6FH "a", "b";
+            my $tie_out = join(",", @{(tied *R6FH)->{out}}) . ":" . (eof(R6FH) ? 1 : 0);
+
+            # Lane 4 (Compiler): decl-refs + hashassign + aassign + do FREETMPS
+            my $ry = 10;
+            for my \$rx (\$ry) { $rx = 20; }
+            my (%ha, $hx);
+            my $ha_cnt = scalar(%ha = (1, 2, 1, 3, 1, 4, 1, 5));
+            $_++ for ($hx, %ha) = (0, 1, 2, 3, 4);
+            my $sx = 1;
+            my $sref = \$sx;
+            ($sref, $$sref) = (2, 3);
+
+            # Lane 5 (Parser): sort CORE::reverse + proto *&
+            my $sort_rev = join(",", sort CORE::reverse ("a", "c", "b"));
+            eval '@R6BadBind =~ s/a/b/; sub r6_never_def {}';
+            my $no_def = defined($::{r6_never_def}) ? 1 : 0;
+
+            # Lane 6 (VM): negated s/// returns 1 + 64-bit negative range + DB::args after shift
+            my $ns = "abc";
+            my $ns_r = ($ns !~ s/zzz/y/) ? 1 : 0;
+            my @rng64 = (-0x7fffffffffffffff .. -0x7ffffffffffffffe);
+            my $db_args = do {
+                package DB;
+                sub cap { my @c = caller(1); return join(",", @DB::args); }
+                package main;
+                sub sh_wrap { shift; return DB::cap(); }
+                sh_wrap("x", "y", "z");
+            };
+
+            # Lane 10 (Value/PerlfuncExt): formline ellipsis/subunit
+            my @fm;
+            for my $p ('@<<<...', '@>>>...', '@|||...') {
+                $^A = '';
+                formline("$p\n", "abc\nhi");
+                push @fm, $^A;
+            }
+            $^A = '';
+            for my $n (-0.5, -0.55, -0.99, -0.999) {
+                formline('@.##', $n);
+            }
+            my $fm_num = $^A;
+
+            print join(" || ",
+                "FT=$ft_res",
+                "G16=$g16",
+                "G17=$g17:$tr_s",
+                "G04=$g04_r,$sh,$g04_sc",
+                "L2=$bytes_fc:$tie_out",
+                "L4=$ry:$ha_cnt:$hx:$ha{1}:$ha{3}:$sref:$sx",
+                "L5=$sort_rev:$no_def",
+                "L6=$ns_r:" . scalar(@rng64) . ":$db_args",
+                "L10=" . join("/", map { s/\n/\\n/gr } @fm) . ":$fm_num",
+            ), "\n";
+        "#,
+    );
+}

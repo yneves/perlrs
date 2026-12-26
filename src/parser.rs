@@ -5593,7 +5593,13 @@ impl Parser {
                     }
                 }
                 if !var_attrs.is_empty() && matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
-                    self.queue_var_attr_calls(&t, &var_attrs, typed_decl_cls.as_deref(), line);
+                    self.queue_var_attr_calls(
+                        &t,
+                        &var_attrs,
+                        typed_decl_cls.as_deref(),
+                        matches!(kind, DeclKind::State),
+                        line,
+                    );
                 }
                 if is_decl_ref {
                     return Ok(build_declared_ref_expr(
@@ -9464,6 +9470,7 @@ impl Parser {
         target: &Expr,
         attrs: &[String],
         typed_cls: Option<&str>,
+        is_state: bool,
         line: u32,
     ) {
         let mut vars: Vec<(VarSigil, String)> = Vec::new();
@@ -9471,7 +9478,8 @@ impl Parser {
         if vars.is_empty() {
             return;
         }
-        self.pending_after_stmts.push(Stmt {
+        let mut body: Vec<Stmt> = Vec::with_capacity(1 + vars.len());
+        body.push(Stmt {
             kind: StmtKind::Expr(Expr {
                 kind: ExprKind::Require(Box::new(Expr {
                     kind: ExprKind::Str("attributes.pm".to_owned()),
@@ -9510,7 +9518,7 @@ impl Parser {
                     line,
                 });
             }
-            self.pending_after_stmts.push(Stmt {
+            body.push(Stmt {
                 kind: StmtKind::Expr(Expr {
                     kind: ExprKind::MethodCall {
                         invocant: Box::new(Expr {
@@ -9525,6 +9533,74 @@ impl Parser {
                 }),
                 line,
             });
+        }
+        if is_state {
+            let guard_name = format!(
+                "__perlrs_sattr_{}_{}",
+                line,
+                self.pending_after_stmts.len()
+            );
+            self.pending_after_stmts.push(Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Decl {
+                        kind: DeclKind::State,
+                        target: Box::new(Expr {
+                            kind: ExprKind::Var {
+                                sigil: VarSigil::Scalar,
+                                name: guard_name.clone(),
+                            },
+                            line,
+                        }),
+                    },
+                    line,
+                }),
+                line,
+            });
+            let mut guarded = Vec::with_capacity(1 + body.len());
+            guarded.push(Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Assign,
+                        lhs: Box::new(Expr {
+                            kind: ExprKind::Var {
+                                sigil: VarSigil::Scalar,
+                                name: guard_name.clone(),
+                            },
+                            line,
+                        }),
+                        rhs: Box::new(Expr {
+                            kind: ExprKind::Int(1),
+                            line,
+                        }),
+                    },
+                    line,
+                }),
+                line,
+            });
+            guarded.extend(body);
+            self.pending_after_stmts.push(Stmt {
+                kind: StmtKind::If {
+                    cond: Box::new(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::Not,
+                            operand: Box::new(Expr {
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Scalar,
+                                    name: guard_name,
+                                },
+                                line,
+                            }),
+                        },
+                        line,
+                    }),
+                    then_block: guarded,
+                    elsifs: Vec::new(),
+                    else_block: None,
+                },
+                line,
+            });
+        } else {
+            self.pending_after_stmts.extend(body);
         }
     }
 
