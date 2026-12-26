@@ -1266,6 +1266,27 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
         return None;
     }
     let lit = unescape_literal_str(inner_pat)?;
+    // Under explicit Perl 5 `/d` matching (`flags.translit_del && !flags.is_unicode_u()`, or `(?d:...)`),
+    // Latin-1 vs UTF-8 casefolding diverges for `ss`/`sS`/`Ss`/`SS` <-> `\xDF`/`\u{1E9E}`
+    // and any non-ASCII code point (e.g. `"a\xDF" !~ /ass/di`).
+    // Bail out to the full Perl VM whenever the literal contains such a character/sequence.
+    let explicit_d = (flags.translit_del && !flags.is_unicode_u() && !flags.is_locale() && !flags.is_ascii_a() && !flags.is_ascii_aa())
+        || (!flags.case_insensitive && {
+            let p = pattern.trim_start_matches("(?:").trim_end_matches("(?:)");
+            p.strip_prefix("(?")
+                .and_then(|r| r.split_once(':'))
+                .is_some_and(|(fl, _)| fl.contains('d') && !fl.contains('u') && !fl.contains('l') && !fl.contains('a'))
+        });
+    if explicit_d {
+        let lb = lit.as_bytes();
+        let has_d_sensitive = !lit.is_ascii()
+            || lb.windows(2).any(|w| {
+                matches!(w[0], b's' | b'S') && matches!(w[1], b's' | b'S')
+            });
+        if has_d_sensitive {
+            return None;
+        }
+    }
     let folded = crate::perl_fc(&lit);
     if folded.is_empty() {
         return None;
@@ -6724,6 +6745,102 @@ fn fragment_has_captures(frag: &str) -> bool {
     false
 }
 
+/// Fold strictly pure constant backtrack-control verb postponements like
+/// `(??{'(*PRUNE)'})` so verb control flow propagates to the enclosing pattern
+/// even when sibling `(?{...})` blocks require dynamic eval mode.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn fold_pure_verb_postpones(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains("(??{") {
+        return std::borrow::Cow::Borrowed(pattern);
+    }
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut out = String::new();
+    let mut changed = false;
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_first = false;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < len {
+            let step = 1 + pattern[i + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+            if changed {
+                out.push_str(&pattern[i..i + step]);
+            }
+            i += step;
+            if in_class {
+                class_first = false;
+            }
+            continue;
+        }
+        if in_class {
+            if b == b']' && !class_first {
+                in_class = false;
+            } else if !(b == b'^' && class_first) {
+                class_first = false;
+            }
+            if changed {
+                out.push(b as char);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            class_first = true;
+            if changed {
+                out.push('[');
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'('
+            && bytes.get(i + 1) == Some(&b'?')
+            && bytes.get(i + 2) == Some(&b'?')
+            && bytes.get(i + 3) == Some(&b'{')
+        {
+            if let Some(close_brace) = scan_balanced_code_brace(pattern, i + 3) {
+                let body = &pattern[i + 4..close_brace];
+                if let Some((subpat, None)) = eval_pure_postpone_expr(body) {
+                    if let Some(inner_verb) = subpat
+                        .strip_prefix("(*")
+                        .and_then(|s| s.strip_suffix(')'))
+                    {
+                        let base_verb = inner_verb.split(':').next().unwrap_or(inner_verb);
+                        let is_verb = matches!(
+                            base_verb,
+                            "PRUNE" | "SKIP" | "COMMIT" | "THEN" | "FAIL" | "F" | "ACCEPT" | "MARK" | ""
+                        ) && !inner_verb.contains('(')
+                            && !inner_verb.contains(')');
+                        if is_verb {
+                            if !changed {
+                                out.reserve(len + 8);
+                                out.push_str(&pattern[..i]);
+                                changed = true;
+                            }
+                            out.push_str(&subpat);
+                            i = close_brace + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = pattern[i..].chars().next().unwrap();
+        if changed {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(pattern)
+    }
+}
+
 /// Fold strictly pure, compile-time-constant constructs inside STATIC literal regexes:
 /// 1. Pure no-op `(?{})`, `(?{study $var})`, `(?{$var .= ''})`
 /// 2. Pure constant boolean conditionals `(?(?{0|1})yes|no)`
@@ -9854,6 +9971,29 @@ fn is_valid_group_name_cont(b: u8) -> bool {
 /// (`<msg> in regex; marked by <-- HERE in m/<before> <-- HERE <after>/ at (eval) line 1.\n`).
 /// Validate `\N{U+...}` syntax and 64-bit code point range, returning exact Perl 5
 /// error text and `<-- HERE` marker positions.
+/// Validate characters in a Perl 5 custom `\N{...}` charname/alias per `regcomp.c`.
+/// Returns `Some(byte_end_of_bad_char)` if the name contains an invalid leading or
+/// continuation character (leading digit/space/symbol, comma, non-letter symbol, etc.).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn find_invalid_charname_char(name: &str) -> Option<usize> {
+    let mut it = name.char_indices();
+    let (_, first) = it.next()?;
+    if !first.is_alphabetic() {
+        return Some(first.len_utf8());
+    }
+    for (idx, ch) in it {
+        let ok = ch.is_alphabetic()
+            || ch.is_ascii_digit()
+            || matches!(ch, ' ' | '-' | '_' | '(' | ')' | ':');
+        if !ok {
+            return Some(idx + ch.len_utf8());
+        }
+    }
+    None
+}
+
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -11140,6 +11280,25 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                                         return Err(e);
                                     }
                                 }
+                            } else if lookup_regex_charname(inner).is_none()
+                                && lookup_multi_char_named_sequence(inner).is_none()
+                            {
+                                if let Some(resolved) = resolve_custom_charname_str(inner)? {
+                                    if let Some(bad_end) = find_invalid_charname_char(inner) {
+                                        return Err(perl_re_err(
+                                            r"Invalid character in \N{...}",
+                                            pattern,
+                                            i + 3 + bad_end,
+                                        ));
+                                    }
+                                    if resolved.is_empty() && pattern[..i].contains("(?[") {
+                                        return Err(perl_re_err(
+                                            r"Zero length \N{}",
+                                            pattern,
+                                            i + 3 + rel + 1,
+                                        ));
+                                    }
+                                }
                             }
                             i += 3 + rel + 1;
                             prev_single = None;
@@ -11503,6 +11662,13 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                         {
                             i += 3 + rel + 1;
                         } else if let Some(resolved) = resolve_custom_charname_str(inner)? {
+                            if let Some(bad_end) = find_invalid_charname_char(inner) {
+                                return Err(perl_re_err(
+                                    r"Invalid character in \N{...}",
+                                    pattern,
+                                    i + 3 + bad_end,
+                                ));
+                            }
                             if resolved.len() > 255 {
                                 return Err(perl_re_err(
                                     &format!("Character name '{}' expansion longer than 255 bytes", inner),
@@ -11706,15 +11872,27 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                     let Some(rel) = pattern[i + 3..].find('}') else {
                         return Err(perl_re_err(r"Sequence \k{... not terminated", pattern, i + 3));
                     };
-                    let name = &pattern[i + 3..i + 3 + rel];
-                    if name.is_empty()
-                        || !is_valid_group_name_start(name.as_bytes()[0])
-                        || !name.as_bytes()[1..].iter().all(|&c| is_valid_group_name_cont(c))
-                    {
+                    let raw_name = &pattern[i + 3..i + 3 + rel];
+                    // Perl 5 allows leading/trailing ASCII whitespace inside `\k{ name }`.
+                    let lead_ws = raw_name.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+                    let name = raw_name.trim_matches(|c: char| c.is_ascii_whitespace());
+                    if name.is_empty() || !is_valid_group_name_start(name.as_bytes()[0]) {
+                        let marker = if name.is_empty() {
+                            i + 3 + rel + 1
+                        } else {
+                            i + 3 + lead_ws + 1
+                        };
                         return Err(perl_re_err(
                             "Group name must start with a non-digit word character",
                             pattern,
-                            i + 3 + 1,
+                            marker,
+                        ));
+                    }
+                    if let Some(bad_off) = name.bytes().skip(1).position(|c| !is_valid_group_name_cont(c)) {
+                        return Err(perl_re_err(
+                            r"Sequence \k{... not terminated",
+                            pattern,
+                            i + 3 + lead_ws + 1 + bad_off + 1,
                         ));
                     }
                     if !named_groups.contains(&name) {
@@ -14928,7 +15106,9 @@ impl CompiledRegex {
         if has_inline_p {
             flags.preserve_match = true;
         }
-        let pat_str = stripped_pat.as_ref();
+        let pat_str_raw = stripped_pat.as_ref();
+        let pat_str_folded = fold_pure_verb_postpones(pat_str_raw);
+        let pat_str = pat_str_folded.as_ref();
 
         let (work_pat, raw_blocks) =
             if allow_eval && (pat_str.contains("(?{") || pat_str.contains("(??{")) {
@@ -18325,10 +18505,25 @@ impl CompiledRegex {
                         }
                     }
                 }
+                let mut seen_name_slot: Vec<(&str, usize)> = Vec::new();
+                let mut logical_named: Vec<(String, Option<String>)> = Vec::new();
+                for (raw_idx, &log_idx) in prog.remap.iter().enumerate() {
+                    if let Some(Some(name)) = prog.inner.capture_names.get(raw_idx) {
+                        if log_idx < logical.len()
+                            && !seen_name_slot
+                                .iter()
+                                .any(|&(n, li)| n == name.as_str() && li == log_idx)
+                        {
+                            seen_name_slot.push((name.as_str(), log_idx));
+                            let val = logical[log_idx].map(|sp| text[sp.0..sp.1].to_owned());
+                            logical_named.push((name.clone(), val));
+                        }
+                    }
+                }
                 Some(MatchResult {
                     full_span: raw.full_span,
                     captures: logical,
-                    named: raw.named,
+                    named: logical_named,
                 })
             }
             RegexBackend::ScriptRun(prog) => {

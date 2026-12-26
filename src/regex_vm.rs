@@ -4880,9 +4880,11 @@ impl<'a> MiniCompiler<'a> {
                     self.pos += rel + 1;
                     self.num_caps += 1;
                     let g = self.num_caps;
-                    self.name_to_group.insert(name.clone(), g);
+                    self.name_to_group.entry(name.clone()).or_insert(g);
                     let perl_name = strip_pdup_prefix(&name);
-                    self.named_groups.push((perl_name.to_owned(), g));
+                    if !self.named_groups.iter().any(|(n, cg)| n == perl_name && *cg == g) {
+                        self.named_groups.push((perl_name.to_owned(), g));
+                    }
                     self.flag_stack.push(cur);
                     let mut body = self.parse_alt()?;
                     self.flag_stack.pop();
@@ -5046,7 +5048,7 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
     group_pcs[0] = Some(0);
     for (idx, inst) in code.iter().enumerate() {
         if let MiniInst::GroupEntry(g) = inst {
-            if *g < group_pcs.len() {
+            if *g < group_pcs.len() && group_pcs[*g].is_none() {
                 group_pcs[*g] = Some(idx + 1);
             }
         }
@@ -6250,6 +6252,16 @@ enum MiniBtFrame {
     },
 }
 
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn resolve_failed_mark_name(mark_names: &[String], last_failed_mark: Option<u32>) -> Option<String> {
+    match last_failed_mark {
+        Some(u32::MAX) => Some(String::new()),
+        Some(idx) => mark_names.get(idx as usize).cloned(),
+        None => None,
+    }
+}
+
 impl MiniProg {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn new_state(&self, match_start: usize) -> MiniExecState {
@@ -6374,7 +6386,7 @@ impl MiniProg {
                 _ => {
                     return (
                         None,
-                        last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+                        resolve_failed_mark_name(&self.mark_names, last_failed_mark),
                     );
                 }
             }
@@ -6434,7 +6446,7 @@ impl MiniProg {
         }
         (
             None,
-            last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+            resolve_failed_mark_name(&self.mark_names, last_failed_mark),
         )
     }
 
@@ -6623,7 +6635,7 @@ impl MiniProg {
                     }
                     return Ok((
                         None,
-                        last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+                        resolve_failed_mark_name(&self.mark_names, last_failed_mark),
                     ));
                 }
             }
@@ -6703,7 +6715,7 @@ impl MiniProg {
         }
         Ok((
             None,
-            last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+            resolve_failed_mark_name(&self.mark_names, last_failed_mark),
         ))
     }
 
@@ -7878,11 +7890,17 @@ impl MiniProg {
                     }
                     MiniBtFrame::VerbPrune => {
                         if matches!(outcome, MiniOutcome::Backtrack) {
+                            if last_failed_mark.is_none() {
+                                *last_failed_mark = Some(u32::MAX);
+                            }
                             outcome = MiniOutcome::Prune;
                         }
                     }
                     MiniBtFrame::VerbCommit => {
                         if matches!(outcome, MiniOutcome::Backtrack) {
+                            if last_failed_mark.is_none() {
+                                *last_failed_mark = Some(u32::MAX);
+                            }
                             outcome = MiniOutcome::Commit;
                         }
                     }
@@ -7893,6 +7911,9 @@ impl MiniProg {
                     }
                     MiniBtFrame::VerbSkip { skip_pos } => {
                         if matches!(outcome, MiniOutcome::Backtrack) {
+                            if last_failed_mark.is_none() {
+                                *last_failed_mark = Some(u32::MAX);
+                            }
                             outcome = MiniOutcome::Skip(skip_pos);
                         }
                     }
@@ -8464,6 +8485,40 @@ fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_unicode_xid_cont_non_ascii(ch: char) -> bool {
+    let cp = ch as u32;
+    let Some(data) = crate::unidata::lookup_bin_prop("xidc") else {
+        return false;
+    };
+    let mut k = 0usize;
+    while k < data.len() {
+        let v = data[k];
+        if (v & 0x8000_0000) != 0 {
+            let lo = v & 0x7FFF_FFFF;
+            let hi = data[k + 1];
+            if cp >= lo && cp <= hi {
+                return true;
+            }
+            if lo > cp {
+                return false;
+            }
+            k += 2;
+        } else {
+            if cp == v {
+                return true;
+            }
+            if v > cp {
+                return false;
+            }
+            k += 1;
+        }
+    }
+    false
+}
+
 #[inline]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_valid_group_name(name: &str) -> bool {
@@ -8483,7 +8538,7 @@ fn is_valid_group_name(name: &str) -> bool {
         if c.is_ascii() {
             is_ident_cont(c as u8)
         } else {
-            is_perl_word_char(c)
+            is_perl_word_char(c) || is_unicode_xid_cont_non_ascii(c)
         }
     })
 }
