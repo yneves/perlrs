@@ -39,7 +39,8 @@ use crate::vm::{NativeFn, SubEntry, Vm, VmResult};
 
 static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[inline]
+#[inline(always)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 pub fn ensure_hooks() {
     perlrs_vm::vm::register_vm_hot_hooks(
         perlrs_vm_hot::vm_hot::run_loop_inner_hot,
@@ -92,6 +93,7 @@ thread_local! {
     static CHARNAMES_CACHE: RefCell<Option<CharnamesTable>> = const { RefCell::new(None) };
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 pub fn mark_utf8_str_val(vm: &Vm, v: Value) {
     if let Some(id) = v.as_heap() {
         if matches!(vm.heap.get(id), Some(HeapObj::Str(_))) {
@@ -805,6 +807,7 @@ fn load_module_slow(
     Ok(())
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 pub(crate) fn find_file_in_inc(vm: &Vm, rel: &str) -> Option<String> {
     find_in_inc(vm, rel)
 }
@@ -946,6 +949,7 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn register_native(vm: &mut Vm, pkg: SymId, name: &str, f: NativeFn, default_export: bool) {
     let sym = vm.interner.intern(name);
     vm.register_native_sub(pkg, sym, f);
@@ -958,6 +962,7 @@ fn register_native(vm: &mut Vm, pkg: SymId, name: &str, f: NativeFn, default_exp
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn register_const(vm: &mut Vm, pkg: SymId, name: &str, val: Value, default_export: bool) {
     let sym = vm.interner.intern(name);
     vm.register_constant_sub(pkg, sym, val);
@@ -4312,6 +4317,7 @@ fn json_obj_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn push_i64_dec(n: i64, out: &mut String) {
     if n == 0 {
         out.push('0');
@@ -4436,6 +4442,7 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
     let bytes = s.as_bytes();

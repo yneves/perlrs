@@ -40,6 +40,7 @@ static LL_EXCEPTIONS: [(u32, u32); 28] = [
 ];
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn in_cp_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
     ranges
         .binary_search_by(|&(lo, hi)| {
@@ -55,6 +56,7 @@ fn in_cp_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn is_unicode_nd(ch: char) -> bool {
     if ch.is_ascii_digit() {
         return true;
@@ -64,6 +66,7 @@ pub fn is_unicode_nd(ch: char) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn is_unicode_lu(ch: char) -> bool {
     if ch.is_ascii_uppercase() {
         return true;
@@ -72,6 +75,7 @@ pub fn is_unicode_lu(ch: char) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn is_unicode_ll(ch: char) -> bool {
     if ch.is_ascii_lowercase() {
         return true;
@@ -80,6 +84,7 @@ pub fn is_unicode_ll(ch: char) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn is_perl_word_char(ch: char) -> bool {
     if ch.is_ascii() {
         ch.is_ascii_alphanumeric() || ch == '_'
@@ -93,6 +98,7 @@ pub fn is_perl_word_char(ch: char) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn is_perl_space_char(ch: char) -> bool {
     if ch.is_ascii() {
         matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c' | '\x0b')
@@ -103,6 +109,7 @@ pub fn is_perl_space_char(ch: char) -> bool {
 
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn match_shorthand_char(ch: char, sh: u8) -> bool {
     match sh {
         b'd' => is_unicode_nd(ch),
@@ -115,6 +122,7 @@ pub fn match_shorthand_char(ch: char, sh: u8) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn is_valid_posix_name(name: &str) -> bool {
     matches!(
         name,
@@ -183,6 +191,7 @@ enum MiniPropKind {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_unicode_mark(ch: char) -> bool {
     let cp = ch as u32;
     matches!(
@@ -210,6 +219,7 @@ fn is_unicode_mark(ch: char) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_unicode_lt(ch: char) -> bool {
     let cp = ch as u32;
     matches!(
@@ -219,6 +229,7 @@ fn is_unicode_lt(ch: char) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn in_u16_ranges(cp: u32, ranges: &[(u16, u16)]) -> bool {
     if cp > 0xFFFF {
         return false;
@@ -362,6 +373,7 @@ fn match_unicode_script(cp: u32, kind: MiniPropKind) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_mini_prop_raw(ch: char, kind: MiniPropKind) -> bool {
     let cp = ch as u32;
     match kind {
@@ -449,6 +461,7 @@ fn match_mini_prop_raw(ch: char, kind: MiniPropKind) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn single_char_case<I: Iterator<Item = char>>(mut it: I, fallback: char) -> char {
     match (it.next(), it.next()) {
         (Some(c), None) => c,
@@ -457,6 +470,7 @@ fn single_char_case<I: Iterator<Item = char>>(mut it: I, fallback: char) -> char
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_mini_prop(ch: char, kind: MiniPropKind, ci: bool) -> bool {
     if match_mini_prop_raw(ch, kind) {
         return true;
@@ -488,11 +502,13 @@ fn match_mini_prop(ch: char, kind: MiniPropKind, ci: bool) -> bool {
 static LOCALE_IS_UTF8: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn set_locale_is_utf8(is_utf8: bool) {
     LOCALE_IS_UTF8.store(is_utf8, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn is_locale_utf8() -> bool {
     LOCALE_IS_UTF8.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -505,11 +521,13 @@ static DEFAULT_MATCH_IS_UTF8: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn set_default_match_is_utf8(is_utf8: bool) {
     DEFAULT_MATCH_IS_UTF8.store(is_utf8, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn is_default_match_utf8() -> bool {
     DEFAULT_MATCH_IS_UTF8.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -541,6 +559,7 @@ fn parse_ext_utf8_sentinel_cold(s: &str) -> Option<(u64, usize)> {
 /// Handles `EXT_UTF8_PREFIX` sentinels for surrogates (`0xD800..=0xDFFF`) and above-Unicode
 /// (`> 0x10FFFF`) code points as single atomic characters with zero fast-path overhead.
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn decode_perl_cp_at(text: &str, hay: &[u8], pos: usize) -> Option<(u64, usize)> {
     if pos >= hay.len() {
         return None;
@@ -580,11 +599,13 @@ pub fn encode_perl_cp(cp: u64, out: &mut String) {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn contains_ext_utf8_sentinel(s: &str) -> bool {
     s.contains(EXT_UTF8_PREFIX)
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_mini_prop_cp(cp: u64, kind: MiniPropKind, ci: bool) -> bool {
     if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
         let ch = unsafe { char::from_u32_unchecked(cp as u32) };
@@ -612,6 +633,7 @@ fn match_mini_prop_cp(cp: u64, kind: MiniPropKind, ci: bool) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_shorthand_cp(cp: u64, sh: u8, perl_d: bool) -> bool {
     if cp < 0x80 {
         let b0 = cp as u8;
@@ -753,12 +775,14 @@ enum FoldMode {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_ascii_only_latin1_fold(mode: FoldMode) -> bool {
     (mode == FoldMode::Locale && !is_locale_utf8())
         || (mode == FoldMode::PerlDefault && !is_default_match_utf8())
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_full_unicode_fold(mode: FoldMode) -> bool {
     mode == FoldMode::Default
         || (mode == FoldMode::Locale && is_locale_utf8())
@@ -766,6 +790,7 @@ fn is_full_unicode_fold(mode: FoldMode) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn chars_eq_ci(a: char, b: char, mode: FoldMode) -> bool {
     if a == b {
         return true;
@@ -825,6 +850,7 @@ enum MiniClassAtom {
 
 impl MiniClassAtom {
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn matches_char(&self, ch: char, ci: bool) -> bool {
         match self {
             MiniClassAtom::Shorthand(sh) => match_shorthand_char(ch, *sh),
@@ -844,6 +870,7 @@ impl MiniClassAtom {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn matches_cp(&self, cp: u64, ci: bool) -> bool {
         if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
             let ch = unsafe { char::from_u32_unchecked(cp as u32) };
@@ -871,6 +898,7 @@ struct MiniClass {
 
 impl MiniClass {
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn matches_cp(&self, cp: u64) -> bool {
         if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
             let ch = unsafe { char::from_u32_unchecked(cp as u32) };
@@ -887,6 +915,7 @@ impl MiniClass {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn matches_char(&self, ch: char) -> bool {
         let hit = if ch.is_ascii() {
             let b = ch as u8;
@@ -1795,6 +1824,7 @@ enum MiniSetExpr {
 
 impl MiniSetExpr {
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn matches_char(&self, ch: char) -> bool {
         match self {
             MiniSetExpr::Class(c) => c.matches_char(ch),
@@ -1807,6 +1837,7 @@ impl MiniSetExpr {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn matches_cp(&self, cp: u64) -> bool {
         match self {
             MiniSetExpr::Class(c) => c.matches_cp(cp),
@@ -2237,6 +2268,7 @@ struct MiniCompiler<'a> {
 }
 
 impl<'a> MiniCompiler<'a> {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn intern_mark(&mut self, name: &str) -> u32 {
         if let Some(pos) = self.mark_names.iter().position(|s| s == name) {
             return pos as u32;
@@ -2245,6 +2277,7 @@ impl<'a> MiniCompiler<'a> {
         self.mark_names.push(name.to_owned());
         id
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn cur_flags(&self) -> MiniFlagFrame {
         *self.flag_stack.last().unwrap_or(&MiniFlagFrame {
             ci: false,
@@ -2257,6 +2290,7 @@ impl<'a> MiniCompiler<'a> {
         })
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn skip_x_ws(&mut self) {
         loop {
             let cur = self.cur_flags();
@@ -5408,6 +5442,7 @@ fn is_lb_break_unicode(text: &str, pos: usize) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_perl_word_char_default(ch: char) -> bool {
     let cp = ch as u32;
     if cp < 0x80 {
@@ -5420,6 +5455,7 @@ fn is_perl_word_char_default(ch: char) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> bool {
     match kind {
         BoundaryKind::Word => {
@@ -5524,6 +5560,7 @@ fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> boo
 }
 
 impl MiniProg {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn new_state(&self, match_start: usize) -> MiniExecState {
         MiniExecState {
             caps: vec![None; self.num_caps + 1],
@@ -5538,6 +5575,7 @@ impl MiniProg {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn find_from(
         &self,
         text: &str,
@@ -5547,6 +5585,7 @@ impl MiniProg {
         self.find_from_with_error(text, start_byte, capture_names).0
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn find_from_with_error(
         &self,
         text: &str,
@@ -5646,6 +5685,7 @@ impl MiniProg {
         )
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn build_result(
         &self,
         text: &str,
@@ -5684,6 +5724,7 @@ impl MiniProg {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn call_stack_sig(stack: &[MiniCallFrame]) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         for f in stack {
@@ -6707,10 +6748,12 @@ pub struct RegexFlags {
 
 impl RegexFlags {
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn is_strict(&self) -> bool {
         self.strict
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn from_str(s: &str) -> Self {
         let mut f = Self::default();
         let mut a_count = 0u8;
@@ -6759,25 +6802,30 @@ impl RegexFlags {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn is_ascii_a(&self) -> bool {
         self.translit_comp && !self.keep_pos && !self.ascii_aa
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn is_ascii_aa(&self) -> bool {
         self.ascii_aa || (self.non_destructive && self.case_insensitive)
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn is_locale(&self) -> bool {
         self.non_destructive
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn is_extended_xx(&self) -> bool {
         self.extended_xx
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn flag_string(&self) -> String {
         let mut out = String::new();
         if self.singleline {
@@ -6798,6 +6846,7 @@ impl RegexFlags {
         out
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn perl_flag_string(&self) -> String {
         let mut out = String::new();
         if self.ascii_aa {
@@ -6817,6 +6866,7 @@ impl RegexFlags {
         out
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn cache_key(&self) -> u16 {
         (self.case_insensitive as u16)
             | ((self.multiline as u16) << 1)
@@ -6836,6 +6886,7 @@ impl RegexFlags {
 
 
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_regex_meta(b: u8) -> bool {
     matches!(
         b,
@@ -6843,20 +6894,24 @@ fn is_regex_meta(b: u8) -> bool {
     )
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_quantifier_byte(b: Option<u8>) -> bool {
     matches!(b, Some(b'*') | Some(b'+') | Some(b'?') | Some(b'{'))
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn emit_backref_num(out: &mut String, num: usize, next_is_digit: bool) {
     if next_is_digit {
         out.push_str(&format!("(?:\\{})", num));
@@ -7008,6 +7063,7 @@ enum CharsetMode {
 
 impl CharsetMode {
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn fold_mode(self) -> FoldMode {
         match self {
             CharsetMode::AsciiAA => FoldMode::AsciiAA,
@@ -7168,6 +7224,7 @@ fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_valid_group_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -7190,6 +7247,7 @@ fn is_valid_group_name(name: &str) -> bool {
     })
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn strip_pdup_prefix(name: &str) -> &str {
     if let Some(rest) = name.strip_prefix("__pdup_") {
         if let Some(pos) = rest.find('_') {
@@ -7306,6 +7364,7 @@ fn parse_n_uplus_cps(raw: &str) -> Option<Vec<u64>> {
     Some(out)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn parse_n_uplus_str(raw: &str) -> Option<char> {
     let cps = parse_n_uplus_cps(raw)?;
     if cps.len() != 1 {
@@ -9322,6 +9381,7 @@ pub fn normalize_perl_regex(
 // ============================================================================
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn scan_braced_prop_end(pattern: &str, open_brace: usize) -> Option<usize> {
     let bytes = pattern.as_bytes();
     if bytes.get(open_brace) != Some(&b'{') {
@@ -9628,6 +9688,7 @@ pub struct StandaloneUniProp {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn in_packed_u32(data: &[u32], cp: u32) -> bool {
     if data.is_empty() {
         return false;
@@ -9659,6 +9720,7 @@ fn in_packed_u32(data: &[u32], cp: u32) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn lookup_trans_cls(table: &[u32], cp: u32) -> Option<u8> {
     if table.is_empty() {
         return None;

@@ -62,6 +62,7 @@ thread_local! {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn set_os_errno(vm: &mut Vm, errno: i32) {
     let msg = if errno == 0 {
         String::new()
@@ -79,6 +80,7 @@ pub fn set_os_errno(vm: &mut Vm, errno: i32) {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn raw_bytes_to_perl_str(bytes: &[u8]) -> String {
     if bytes.is_ascii() {
         // SAFETY: All bytes are valid 7-bit ASCII (hence valid UTF-8).
@@ -92,6 +94,7 @@ pub fn raw_bytes_to_perl_str(bytes: &[u8]) -> String {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn latin1_utf8_into_raw(bytes: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(bytes.len());
@@ -140,6 +143,7 @@ const EXT_UTF8_PREFIX: &str = "\u{10FFFE}\u{10FFFF}\u{10FFFE}";
 const EXT_UTF8_SUFFIX: char = '\u{10FFFF}';
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn parse_ext_utf8_sentinel(s: &str) -> Option<(u64, usize)> {
     let rest = s.strip_prefix(EXT_UTF8_PREFIX)?;
     let end = rest.find(EXT_UTF8_SUFFIX)?;
@@ -155,6 +159,7 @@ pub fn parse_ext_utf8_sentinel(s: &str) -> Option<(u64, usize)> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_char_len(s: &str) -> usize {
     if !s.contains(EXT_UTF8_PREFIX) {
         return s.chars().count();
@@ -199,6 +204,7 @@ pub fn perl_char_byte_offset(s: &str, char_idx: usize) -> usize {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
     if s.contains(EXT_UTF8_PREFIX) {
         return decode_extended_utf8_sentinels(s);
@@ -766,6 +772,7 @@ fn read_scalar_arg(vm: &Vm, src: Value) -> Value {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn maybe_taint_result(vm: &mut Vm, res: Value, args: &[Value]) -> Value {
     if vm.taint_mode != 0 && res.is_defined(&vm.heap) {
         maybe_taint_result_cold(vm, res, args)
@@ -6860,6 +6867,7 @@ enum SelectBuf {
 
 impl SelectBuf {
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn as_slice(&self) -> &[u8] {
         match self {
             SelectBuf::Stack(arr, len) => &arr[..*len],
@@ -6868,6 +6876,7 @@ impl SelectBuf {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn as_mut_slice(&mut self) -> &mut [u8] {
         match self {
             SelectBuf::Stack(arr, len) => &mut arr[..*len],
@@ -6877,6 +6886,7 @@ impl SelectBuf {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn extract_select_buf(vm: &Vm, arg: Value) -> SelectBuf {
     let v = read_scalar_arg(vm, arg);
     if let Some((b, l)) = v.as_small_str() {
@@ -7822,6 +7832,7 @@ fn builtin_socketpair(vm: &mut Vm, _args: &[Value]) -> VmResult<Value> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_raw_byte_at(s: &str, byte_idx: usize) -> Option<u8> {
     let raw = s.as_bytes();
     if s.is_ascii() || raw.iter().any(|&b| b >= 0xC4) {
@@ -10446,6 +10457,7 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn read_underscore_maybe_tied(vm: &mut Vm) -> VmResult<(Value, bool)> {
     if !vm.tied_scalars.is_empty() || vm.has_lvalue_substr {
         let cid = vm.underscore_cell;
@@ -10457,6 +10469,7 @@ fn read_underscore_maybe_tied(vm: &mut Vm) -> VmResult<(Value, bool)> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn read_arg0_or_underscore(vm: &mut Vm, args: &[Value]) -> VmResult<(Value, bool)> {
     if let Some(&v) = args.first() {
         Ok((v, false))
@@ -10466,6 +10479,7 @@ fn read_arg0_or_underscore(vm: &mut Vm, args: &[Value]) -> VmResult<(Value, bool
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn trunc_f64_to_int_val(vm: &mut Vm, n: f64) -> Value {
     let n = n.trunc();
     if !n.is_finite() {
@@ -10480,6 +10494,7 @@ fn trunc_f64_to_int_val(vm: &mut Vm, n: f64) -> Value {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn eval_unary_math_builtin<F>(vm: &mut Vm, v: Value, op: &str, compute: F) -> VmResult<Value>
 where
     F: FnOnce(&mut Vm, f64) -> VmResult<Value>,
@@ -15548,6 +15563,7 @@ fn epoch_to_tm(secs: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
 }
 
 #[allow(dead_code)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn _unused(_: FxHashMap<String, Value>, _: GcId) {}
 
 #[cold]

@@ -160,6 +160,7 @@ impl Utf8Fallback {
         Utf8Fallback::Failed
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn find_at(
         &self,
         text: &str,
@@ -538,6 +539,7 @@ pub struct CompiledRegex {
     pub deferred_user_props: Option<Box<[String]>>,
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_regex_meta(b: u8) -> bool {
     matches!(
         b,
@@ -547,6 +549,7 @@ fn is_regex_meta(b: u8) -> bool {
 
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_unicode_prop(ch: char, kind: UnicodePropKind) -> bool {
     match kind {
         UnicodePropKind::Lu => is_unicode_lu(ch),
@@ -730,10 +733,12 @@ fn build_ascii_class_meta(inner: &[u8]) -> Option<(Box<[bool; 256]>, Option<u8>,
     None
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn build_ascii_class(inner: &[u8]) -> Option<Box<[bool; 256]>> {
     build_ascii_class_meta(inner).map(|(cls, _, _)| cls)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_anchored_class_capture(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -780,6 +785,7 @@ fn extract_anchored_class_capture(pattern: &str, flags: RegexFlags) -> Option<Re
     })
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_class_sep_class_capture(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -928,6 +934,7 @@ fn extract_simple_non_greedy(
     None
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_two_class_capture(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -993,6 +1000,7 @@ fn extract_two_class_capture(pattern: &str, flags: RegexFlags) -> Option<RegexBa
 /// Fast ASCII byte-table matcher for `RegexBackend::TwoClassCapture`.
 /// Returns `(full_span, cap1_span, cap2_span)` matching Perl 5's leftmost-greedy semantics.
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn match_two_class_at(
     hay: &[u8],
     start: usize,
@@ -1037,6 +1045,7 @@ pub fn match_two_class_at(
 /// Fast SIMD-anchored matcher for `RegexBackend::AnchoredClassCapture`.
 /// Returns `(full_span, cap1_span)` matching Perl 5's leftmost-greedy semantics.
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn match_anchored_class(
     hay: &[u8],
     prefix: &[u8],
@@ -1074,6 +1083,7 @@ pub fn match_anchored_class(
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn unescape_literal_bytes(pattern: &str) -> Option<Box<[u8]>> {
     if pattern.is_empty() {
         return None;
@@ -1116,6 +1126,7 @@ fn unescape_literal_bytes(pattern: &str) -> Option<Box<[u8]>> {
     Some(out.into_boxed_slice())
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn unescape_literal_str(pattern: &str) -> Option<String> {
     if pattern.is_empty() {
         return None;
@@ -1177,6 +1188,7 @@ fn unescape_literal_str(pattern: &str) -> Option<String> {
     Some(out)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>> {
     let mut inner_pat = pattern;
     if !flags.case_insensitive {
@@ -1262,6 +1274,7 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
     Some(folded.into_boxed_str())
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBackend, Vec<Option<String>>)> {
     if flags.case_insensitive || flags.multiline || flags.singleline || flags.extended || flags.ascii_aa || flags.no_capture {
         return None;
@@ -1385,6 +1398,7 @@ fn extract_non_greedy_delimited(
     None
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn parse_literal_alts(s: &str) -> Option<Vec<Box<[u8]>>> {
     if s.is_empty() || s.contains('(') {
         return None;
@@ -1547,6 +1561,7 @@ fn extract_alt_repeat(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> 
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn match_signed_int_bytes(
     hay: &[u8],
     allow_minus: bool,
@@ -1723,10 +1738,12 @@ fn try_compile_anchored_g_bytes(
 /// `expr` (for `unicode(false)` byte patterns). Returns `None` if `expr` may match empty or
 /// starts with an unanalyzable atom (`.` / unknown escape / nullable group), never causing
 /// false negatives.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn compute_anchored_first_bytes(expr: &str, ci: bool) -> Option<[u64; 4]> {
     compute_first_bytes_rec(expr.as_bytes(), ci, 0)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn set_fb_byte(mask: &mut [u64; 4], b: u8, ci: bool) {
     let idx = b as usize;
     mask[idx >> 6] |= 1u64 << (idx & 63);
@@ -1736,6 +1753,7 @@ fn set_fb_byte(mask: &mut [u64; 4], b: u8, ci: bool) {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_nullable_quantifier(bytes: &[u8], pos: usize) -> bool {
     if pos >= bytes.len() {
         return false;
@@ -2329,6 +2347,7 @@ fn extract_anchored_token(
     None
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn split_top_level_alts(s: &[u8]) -> Option<Vec<&[u8]>> {
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -2377,6 +2396,7 @@ fn split_top_level_alts(s: &[u8]) -> Option<Vec<&[u8]>> {
     Some(parts)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn find_matching_paren(s: &[u8], open: usize) -> Option<usize> {
     let mut i = open + 1;
     let mut depth = 1usize;
@@ -2608,6 +2628,7 @@ fn parse_lexer_atoms(s: &[u8], consumed_prior: bool) -> Option<(Vec<LexerAtom>, 
     Some((atoms, consumed))
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn atoms_first_bytes(atoms: &[LexerAtom], out: &mut [bool; 256]) -> bool {
     for atom in atoms {
         match atom {
@@ -2830,6 +2851,7 @@ fn try_compile_multi_branch_lexer(
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_lexer_atoms(hay: &[u8], mut pos: usize, atoms: &[LexerAtom]) -> Result<Option<usize>, ()> {
     for atom in atoms {
         match atom {
@@ -2932,6 +2954,7 @@ fn match_lexer_atoms(hay: &[u8], mut pos: usize, atoms: &[LexerAtom]) -> Result<
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn match_multi_branch_lexer(
     hay: &[u8],
     pos: usize,
@@ -3125,6 +3148,7 @@ fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
     ))
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_literal_needle(pattern: &str, flags: RegexFlags) -> Option<Box<[u8]>> {
     if flags.case_insensitive || flags.multiline || flags.singleline || flags.extended {
         return None;
@@ -3132,6 +3156,7 @@ fn extract_literal_needle(pattern: &str, flags: RegexFlags) -> Option<Box<[u8]>>
     unescape_literal_bytes(pattern)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn build_ascii_fast_re(unicode_norm: &str) -> Option<regex::Regex> {
     let ascii_cow: std::borrow::Cow<'_, str> = if unicode_norm.contains(r"\u{200C}") {
         std::borrow::Cow::Owned(unicode_norm.replace(r"[\w\u{200C}\u{200D}]", r"\w"))
@@ -3162,6 +3187,7 @@ fn build_ascii_fast_re(unicode_norm: &str) -> Option<regex::Regex> {
 }
 
 /// Returns `(kind, literal)` where `kind`: 0 = suffix (`lit$`), 1 = prefix (`^lit`), 2 = exact (`^lit$`).
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_anchored_literal(pattern: &str, flags: RegexFlags) -> Option<(u8, Box<[u8]>)> {
     if flags.case_insensitive || flags.multiline || flags.extended {
         return None;
@@ -3234,11 +3260,13 @@ pub struct LitClassSeg {
 }
 
 #[inline(always)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_ascii_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 #[inline(always)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_class_at(
     text: &str,
     hay: &[u8],
@@ -3275,6 +3303,7 @@ fn match_class_at(
 }
 
 #[inline(always)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn scan_class_plus(
     text: &str,
     hay: &[u8],
@@ -3304,6 +3333,7 @@ fn scan_class_plus(
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn rfind_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > hay.len() {
         return None;
@@ -3492,6 +3522,7 @@ fn extract_lit_class_seq(
     ))
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_dot_star_lit(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive || flags.extended || !pattern.is_ascii() {
         return None;
@@ -3527,6 +3558,7 @@ fn extract_dot_star_lit(pattern: &str, flags: RegexFlags) -> Option<RegexBackend
     })
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_trim_ends(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -4228,6 +4260,7 @@ fn find_named_group_index(pattern: &str, target: &str) -> Option<usize> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn needs_preprocess_perl_pattern(pattern: &str, flags: RegexFlags) -> bool {
     flags.is_ascii_aa()
         || pattern.contains("(?[")
@@ -7203,6 +7236,7 @@ pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn next_char_idx(pattern: &str, idx: usize) -> usize {
     if idx >= pattern.len() {
         return pattern.len();
@@ -13730,6 +13764,7 @@ thread_local! {
 /// 0-indexed capture slot (`captures[idx]`) of the most-recently-closed capture group (`$^N`)
 /// from the most recent `find_from` / `find_from_ascii` / `find_all` call.
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn last_closed_capture_slot() -> Option<usize> {
     LAST_MATCH_META.with(|m| m.borrow().last_closed_capture)
 }
@@ -13737,12 +13772,14 @@ pub fn last_closed_capture_slot() -> Option<usize> {
 /// Mark name (`(*MARK:NAME)`, `(*:NAME)`, `(*ACCEPT:NAME)`, etc.) from the most recent
 /// successful match (`$::REGMARK`).
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn last_match_regmark() -> Option<String> {
     LAST_MATCH_META.with(|m| m.borrow().regmark.clone())
 }
 
 /// Last mark name reached before a failed match (`$::REGERROR`).
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn last_failed_regerror() -> Option<String> {
     LAST_MATCH_META.with(|m| m.borrow().failed_regerror.clone())
 }
@@ -13751,6 +13788,7 @@ pub fn last_failed_regerror() -> Option<String> {
 /// Highest end offset wins; ties at equal end offset break by outer group (smallest index)
 /// unless a later group is a zero-width sibling starting at `end`.
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn compute_last_closed_capture(captures: &[Option<(usize, usize)>]) -> Option<usize> {
     let n = captures.len();
     if n == 0 {
@@ -14005,6 +14043,7 @@ fn compute_capture_close_order(pattern: &str, flags: RegexFlags) -> Vec<u32> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn compute_last_closed_for_pattern(
     captures: &[Option<(usize, usize)>],
     pattern: &str,
@@ -14167,6 +14206,7 @@ fn is_non_ascii_ci_cold(pattern: &str, normalized: &str, case_insensitive: bool)
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn needs_pre_validation(pattern: &str) -> bool {
     let b = pattern.as_bytes();
     if matches!(
@@ -15268,6 +15308,7 @@ impl CompiledRegex {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn is_fast(&self) -> bool {
         matches!(
             self.backend,
@@ -15304,10 +15345,12 @@ impl CompiledRegex {
         ) || matches!(&self.backend, RegexBackend::Mini(m) | RegexBackend::AnchoredGMini(m) if m.is_linear)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn deferred_user_props(&self) -> &[String] {
         self.deferred_user_props.as_deref().unwrap_or(&[])
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn to_perl_string(&self) -> String {
         // Perl 5 canonical `(?^...)` flag order puts `m` before `s` (`msix`, not `smix`).
         let raw_pos = self.flags.perl_flag_string();
@@ -15326,6 +15369,7 @@ impl CompiledRegex {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn pattern_ends_in_x_comment(pattern: &str) -> bool {
         let bytes = pattern.as_bytes();
         let len = bytes.len();
@@ -15385,10 +15429,12 @@ impl CompiledRegex {
         in_comment
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn find_from(&self, text: &str, start_byte: usize) -> Option<MatchResult> {
         self.find_from_ascii(text, start_byte, None)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn find_from_ascii(
         &self,
         text: &str,
@@ -15418,6 +15464,7 @@ impl CompiledRegex {
         res
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn find_from_ascii_inner(
         &self,
         text: &str,
@@ -17501,6 +17548,7 @@ impl CompiledRegex {
 
     /// Find all non-overlapping matches (for list-context `m//g`).
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn get_or_upgrade_ascii_re(&self, text_len: usize) -> Option<&regex::Regex> {
         match &self.backend {
             RegexBackend::Fast(re) => Some(re),
@@ -17531,6 +17579,7 @@ impl CompiledRegex {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn find_all(&self, text: &str) -> Vec<MatchResult> {
         match &self.backend {
             RegexBackend::AltRepeat {
@@ -17848,12 +17897,16 @@ pub struct RegexCache {
 }
 
 impl Default for RegexCache {
+    #[inline(always)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn default() -> Self {
         Self::new(MAX_REGEX_CACHE)
     }
 }
 
 impl RegexCache {
+    #[inline(always)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn new(max_entries: usize) -> Self {
         Self {
             map: FxHashMap::default(),
@@ -17862,6 +17915,7 @@ impl RegexCache {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn get_or_compile(
         &mut self,
         pattern: &str,
@@ -17882,14 +17936,17 @@ impl RegexCache {
         Ok(compiled)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
@@ -17897,6 +17954,7 @@ impl RegexCache {
 }
 
 /// Decode one escaped unit in a `tr///` spec (`\n`, `\xHH`, `\\`, etc.).
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn decode_tr_escape_chars(chars: &[char], i: &mut usize) -> char {
     *i += 1;
     match chars[*i] {
@@ -17921,6 +17979,7 @@ fn decode_tr_escape_chars(chars: &[char], i: &mut usize) -> char {
 }
 
 /// Expand a classic Perl transliteration spec (`a-z`, `\n`, `\x00-\x1f`, `\-`, etc.) into a `Vec<char>`.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn expand_tr_spec(spec: &str) -> Vec<char> {
     let mut out = Vec::new();
     let chars: Vec<char> = spec.chars().collect();
@@ -17958,6 +18017,7 @@ pub fn expand_tr_spec(spec: &str) -> Vec<char> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn decode_tr_escape_ascii(bytes: &[u8], i: &mut usize) -> Option<u8> {
     *i += 1;
     let b = match bytes[*i] {
@@ -17992,6 +18052,7 @@ fn decode_tr_escape_ascii(bytes: &[u8], i: &mut usize) -> Option<u8> {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn expand_tr_ascii_stack(spec: &str, out: &mut [u8; 256]) -> Option<usize> {
     let bytes = spec.as_bytes();
     let n = bytes.len();
@@ -18033,6 +18094,7 @@ fn expand_tr_ascii_stack(spec: &str, out: &mut [u8; 256]) -> Option<usize> {
 }
 
 /// Fast zero-allocation count-only `tr/SEARCH//` (no replacement, no `/d`, no `/s`).
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn count_tr_only(input: &str, search: &str, flags: RegexFlags) -> usize {
     if input.is_ascii() && search.is_ascii() {
         let mut s_buf = [0u8; 256];
