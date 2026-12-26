@@ -177,6 +177,9 @@ pub enum PosKey {
 pub struct PosTable {
     pub map: FxHashMap<PosKey, (usize, u64)>,
     pub last: Option<(PosKey, usize, u64)>,
+    /// Tracks the last zero-width `/g` match `(key, byte_pos, sig)` so the next `/g`
+    /// match on the same target retries non-zero-width at `byte_pos` before advancing.
+    pub zero_width: Option<(PosKey, usize, u64)>,
     /// Incremental `(key, sig, byte_pos, char_pos)` cache so repeated `pos($x)` reads/writes
     /// during `/g` loops on large UTF-8 strings run in O(1) amortized instead of O(N^2).
     pub char_cache: Option<(PosKey, u64, usize, usize)>,
@@ -205,6 +208,11 @@ impl PosTable {
     #[inline(always)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn insert(&mut self, key: PosKey, val: (usize, u64)) {
+        if let Some((zk, _, _)) = self.zero_width {
+            if zk == key {
+                self.zero_width = None;
+            }
+        }
         if let Some((lk, lp, lsig)) = self.last {
             if lk == key {
                 self.last = Some((key, val.0, val.1));
@@ -218,6 +226,11 @@ impl PosTable {
     #[inline(always)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn remove(&mut self, key: &PosKey) {
+        if let Some((zk, _, _)) = self.zero_width {
+            if zk == *key {
+                self.zero_width = None;
+            }
+        }
         if let Some((lk, _, _)) = self.last {
             if lk == *key {
                 self.last = None;
@@ -929,6 +942,11 @@ thread_local! {
     static RE_EVAL_TRUSTED_QRS: std::cell::RefCell<FxHashSet<(usize, GcId, u32)>> =
         std::cell::RefCell::new(FxHashSet::default());
     static HAS_RE_EVAL_TRUSTED_QRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_CHARNAME_CACHE: std::cell::RefCell<
+        Option<(usize, String, FxHashMap<String, Result<Option<String>, String>>)>,
+    > = const { std::cell::RefCell::new(None) };
+    static LAST_QR_OVERLOAD_VAL: std::cell::Cell<Option<Value>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub struct Vm {
@@ -943,6 +961,9 @@ pub struct Vm {
     pub sig_hash_id: GcId,
     pub plus_hash_id: GcId,
     pub minus_hash_id: GcId,
+    pub plus_arr_id: GcId,
+    pub minus_arr_id: GcId,
+    pub capture_arr_id: GcId,
     pub a_cell: GcId,
     pub b_cell: GcId,
     pub irs_cell: GcId,
@@ -1097,6 +1118,7 @@ pub struct Vm {
     pub last_read_fh_weak: Option<(GcId, u32)>,
     pub last_successful_regex: Option<Rc<CompiledRegex>>,
     pub last_successful_re_code: Option<(String, Vec<(GcId, bool, bool)>)>,
+    pub last_dyn_match_site: Option<(usize, usize)>,
     pub pending_local_err: Option<String>,
     pub recent_compile_proto_warns: Option<Vec<String>>,
     pub last_hash_assign_order: Option<(GcId, usize, u32, Vec<String>)>,
@@ -1136,6 +1158,9 @@ impl Vm {
             sig_hash_id: GcId(u32::MAX),
             plus_hash_id: GcId(u32::MAX),
             minus_hash_id: GcId(u32::MAX),
+            plus_arr_id: GcId(u32::MAX),
+            minus_arr_id: GcId(u32::MAX),
+            capture_arr_id: GcId(u32::MAX),
             a_cell: GcId(u32::MAX),
             b_cell: GcId(u32::MAX),
             irs_cell: GcId(0),
@@ -1287,6 +1312,7 @@ impl Vm {
             last_read_fh_weak: None,
             last_successful_regex: None,
             last_successful_re_code: None,
+            last_dyn_match_site: None,
             pending_local_err: None,
             recent_compile_proto_warns: None,
             last_hash_assign_order: None,
@@ -2457,6 +2483,7 @@ impl Vm {
                     || pat.contains("(??{")
                     || pat.contains("\\p{")
                     || pat.contains("\\P{")
+                    || (pat.contains("\\N{") && self.active_charname_resolver_cb().is_some())
                     || crate::regex_vm::has_code_eval_sentinel(pat)
                 {
                     continue;
@@ -2514,6 +2541,7 @@ impl Vm {
                     || pat.contains("(??{")
                     || pat.contains("\\p{")
                     || pat.contains("\\P{")
+                    || (pat.contains("\\N{") && self.active_charname_resolver_cb().is_some())
                     || crate::regex_vm::has_code_eval_sentinel(pat)
                 {
                     continue;
@@ -3367,29 +3395,38 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn get_global_array(&mut self, pkg: SymId, name: SymId) -> GcId {
-        if self.pending_match_vars.is_some()
-            && pkg == SymId::MAIN
-            && matches!(name, SymId::MINUS | SymId::PLUS)
-        {
+        let is_main_match_arr = pkg == SymId::MAIN
+            && (matches!(name, SymId::MINUS | SymId::PLUS)
+                || self.interner.resolve(name) == "^CAPTURE");
+        if self.pending_match_vars.is_some() && is_main_match_arr {
             self.flush_pending_match_vars();
         }
         let gid = self.get_or_create_glob(pkg, name);
-        if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
-            if let Some(aid) = g.array {
-                if name == SymId::ISA {
-                    self.isa_array_ids.insert(aid);
-                    self.isa_array_mask |= 1u64 << (aid.0 & 63);
-                    let pkgs = self.isa_array_pkgs.entry(aid).or_default();
-                    if !pkgs.contains(&pkg) {
-                        pkgs.push(pkg);
-                    }
+        let aid = if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+            if let Some(existing) = g.array {
+                existing
+            } else {
+                let a = self.heap.alloc(HeapObj::Array(Vec::new()));
+                if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
+                    gm.array = Some(a);
                 }
-                return aid;
+                a
             }
-        }
-        let aid = self.heap.alloc(HeapObj::Array(Vec::new()));
-        if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
-            g.array = Some(aid);
+        } else {
+            let a = self.heap.alloc(HeapObj::Array(Vec::new()));
+            if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
+                gm.array = Some(a);
+            }
+            a
+        };
+        if is_main_match_arr {
+            if name == SymId::PLUS {
+                self.plus_arr_id = aid;
+            } else if name == SymId::MINUS {
+                self.minus_arr_id = aid;
+            } else {
+                self.capture_arr_id = aid;
+            }
         }
         if name == SymId::ISA {
             self.isa_array_ids.insert(aid);
@@ -5078,6 +5115,12 @@ impl Vm {
 
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    pub fn is_readonly_match_array(&self, id: GcId) -> bool {
+        id == self.plus_arr_id || id == self.minus_arr_id || id == self.capture_arr_id
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn is_readonly(&self, id: GcId) -> bool {
         Some(id) == self.sv_undef_cell
             || Some(id) == self.sv_yes_cell
@@ -5723,6 +5766,9 @@ impl Vm {
     fn deref_lvalue_elem_maybe_tied(&mut self, v: Value, id: GcId) -> VmResult<Value> {
         if let Some(HeapObj::LvalueElem { container, key, is_hash }) = self.heap.get(id) {
             let (container, key, is_hash) = (*container, *key, *is_hash);
+            if !is_hash && self.pending_match_vars.is_some() && self.is_readonly_match_array(container) {
+                self.flush_pending_match_vars();
+            }
             if is_hash {
                 if let Some(tie_obj) = self.tied_hashes.get_live(container, &self.heap) {
                     return match self.call_tied_container_method(tie_obj, SymId::FETCH, &[key], Context::Scalar) {
@@ -7979,6 +8025,9 @@ impl Vm {
         if self.destroy_depth >= 64 {
             return;
         }
+        if !self.qr_interp_closures.is_empty() {
+            self.sweep_dead_qr_interp_closures();
+        }
         if !self.tied_scalars.is_empty()
             || !self.tied_arrays.is_empty()
             || !self.tied_hashes.is_empty()
@@ -8011,6 +8060,9 @@ impl Vm {
     fn drain_destroys_cold(&mut self) {
         if self.destroy_depth >= 64 {
             return;
+        }
+        if !self.qr_interp_closures.is_empty() {
+            self.sweep_dead_qr_interp_closures();
         }
         if !self.tied_scalars.is_empty()
             || !self.tied_arrays.is_empty()
@@ -8558,6 +8610,7 @@ impl Vm {
                             self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, Value::UNDEF);
                         }
                         self.set_match_offset_arrays(&starts, &ends);
+                        self.sync_caret_capture_array();
                     } else {
                         self.last_preserve_match = preserve_match;
                     }
@@ -10894,8 +10947,14 @@ impl Vm {
                         self.reap_dead_temps_after_clear_regs_cold(fidx, base, start, count);
                     }
                 }
+                if !self.qr_interp_closures.is_empty() {
+                    self.sweep_dead_qr_interp_closures();
+                }
                 self.drain_destroys();
                 self.heap.maybe_collect_cycles();
+                if !self.qr_interp_closures.is_empty() {
+                    self.sweep_dead_qr_interp_closures();
+                }
                 if !self.heap.pending_destroys.is_empty() {
                     self.drain_destroys();
                 }
@@ -11167,7 +11226,7 @@ impl Vm {
                             | SymId::MINUS
                     ) || matches!(
                         self.interner.resolve(name),
-                        "^PREMATCH" | "^MATCH" | "^POSTMATCH" | "^N"
+                        "^PREMATCH" | "^MATCH" | "^POSTMATCH" | "^N" | "^CAPTURE"
                     ))
                 {
                     self.flush_pending_match_vars();
@@ -11186,7 +11245,10 @@ impl Vm {
                             return Ok(());
                         }
                         let aid = self.get_global_array(pkg, name);
-                        if !(pkg == SymId::MAIN && matches!(name, SymId::MINUS | SymId::PLUS)) {
+                        if !(pkg == SymId::MAIN
+                            && (matches!(name, SymId::MINUS | SymId::PLUS)
+                                || self.interner.resolve(name) == "^CAPTURE"))
+                        {
                             self.record_container_ic4(sigil, pkg, name, aid);
                         }
                         aid
@@ -15566,7 +15628,7 @@ impl Vm {
         if !pat.contains('\\') && !pat.contains('(') && !pat.contains('[') && !pat.contains('{') && !pat.contains('?') && !pat.contains('*') && !pat.contains('}') && !pat.contains(']') {
             return Ok(());
         }
-        let warnings = crate::regex_engine::collect_regex_compile_warnings(pat, flags);
+        let warnings = self.collect_regex_compile_warnings_with_charname_hook(pat, flags);
         if warnings.is_empty() {
             return Ok(());
         }
@@ -16067,12 +16129,22 @@ impl Vm {
         } else {
             0
         };
-        if let Some(m) = rx.find_from_ascii(text, start, None) {
+        let zw_retry = rx.flags.global
+            && pos_info.is_some_and(|(k, sig)| self.pos_map.zero_width == Some((k, start, sig)));
+        let found = if zw_retry {
+            find_global_nonempty_retry_cold(rx, text, start, None)
+        } else {
+            rx.find_from_ascii(text, start, None)
+        };
+        if let Some(m) = found {
             self.last_successful_regex = Some(Rc::clone(rx));
             self.record_match(text, &m, rx.flags.preserve_match);
             if rx.flags.global {
                 if let Some((k, sig)) = pos_info {
                     self.pos_map.insert(k, (m.full_span.1, sig));
+                    if m.full_span.0 == m.full_span.1 {
+                        self.pos_map.zero_width = Some((k, m.full_span.1, sig));
+                    }
                 }
                 self.last_match_pos = m.full_span.1;
             } else if !rx.flags.keep_pos {
@@ -16392,6 +16464,57 @@ impl Vm {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn collect_regex_compile_warnings_with_charname_hook(
+        &mut self,
+        pat: &str,
+        flags: RegexFlags,
+    ) -> Vec<(&'static str, String)> {
+        let Some(cb) = self.active_charname_resolver_cb() else {
+            return crate::regex_engine::collect_regex_compile_warnings(pat, flags);
+        };
+        let mut per_compile_cache: FxHashMap<String, Result<Option<String>, String>> =
+            LAST_CHARNAME_CACHE
+                .with(|c| c.borrow_mut().take())
+                .filter(|(vk, p, _)| *vk == self.vm_key() && p == pat)
+                .map(|(_, _, m)| m)
+                .unwrap_or_default();
+        self.heap.retain(cb);
+        let mut resolver = |name: &str| -> Result<Option<String>, String> {
+            if let Some(cached) = per_compile_cache.get(name) {
+                return cached.clone();
+            }
+            let arg = self.heap.alloc_str_val(name);
+            let res = self.call_value(cb, vec![arg], Context::Scalar);
+            if arg.is_heap() {
+                self.heap.release(arg);
+            }
+            let out = match res {
+                Ok(val) => {
+                    if !val.is_defined(&self.heap) {
+                        Ok(None)
+                    } else {
+                        let s = val.to_perl_string(&self.heap, &self.interner).into_owned();
+                        if val.is_heap() {
+                            self.heap.release(val);
+                        }
+                        Ok(Some(s))
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            per_compile_cache.insert(name.to_owned(), out.clone());
+            out
+        };
+        let warnings = crate::regex_engine::with_charname_resolver(&mut resolver, || {
+            crate::regex_engine::collect_regex_compile_warnings(pat, flags)
+        });
+        self.heap.release(cb);
+        warnings
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn compile_regex_with_charname_hook(
         &mut self,
         pat: &str,
@@ -16446,6 +16569,10 @@ impl Vm {
             }
         });
         self.heap.release(cb);
+        let vm_key = self.vm_key();
+        LAST_CHARNAME_CACHE.with(|c| {
+            *c.borrow_mut() = Some((vm_key, pat.to_owned(), per_compile_cache));
+        });
         compiled
             .map(Rc::new)
             .map_err(|e| self.format_regex_compile_err(e))
@@ -16723,8 +16850,12 @@ impl Vm {
         let plus_sym = self.interner.intern("+");
         let minus_id = self.get_global_array(SymId::MAIN, minus_sym);
         let plus_id = self.get_global_array(SymId::MAIN, plus_sym);
-        let mut s_vals = Vec::with_capacity(starts.len());
-        for &o in starts {
+        let mut s_len = starts.len();
+        while s_len > 1 && starts[s_len - 1].is_none() {
+            s_len -= 1;
+        }
+        let mut s_vals = Vec::with_capacity(s_len);
+        for &o in &starts[..s_len] {
             s_vals.push(match o {
                 Some(n) => Value::from_i64(n, &mut self.heap),
                 None => Value::UNDEF,
@@ -16746,6 +16877,32 @@ impl Vm {
         if let Some(HeapObj::Array(a)) = self.heap.get_mut(plus_id) {
             let old = std::mem::replace(a, e_vals);
             for v in old {
+                self.heap.release(v);
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn sync_caret_capture_array(&mut self) {
+        let cap_sym = self.interner.intern("^CAPTURE");
+        let cap_id = self.get_global_array(SymId::MAIN, cap_sym);
+        let mut new_len = self.last_captures.len;
+        while new_len > 0 && !self.last_captures.slots[new_len - 1].valid {
+            new_len -= 1;
+        }
+        let mut vals = Vec::with_capacity(new_len);
+        for i in 0..new_len {
+            let v = self.last_captures.load_val(i, &mut self.heap);
+            vals.push(v);
+        }
+        if let Some(HeapObj::Array(a)) = self.heap.get_mut(cap_id) {
+            let old = std::mem::replace(a, vals);
+            for ov in old {
+                self.heap.release(ov);
+            }
+        } else {
+            for v in vals {
                 self.heap.release(v);
             }
         }
@@ -16791,6 +16948,7 @@ impl Vm {
         self.set_caret_match_vars(pm.preserve_match, &pre_s, &m_s, &post_s);
         let (starts, ends) = spans_to_char_offsets(&text, (s, e), &pm.cap_spans);
         self.set_match_offset_arrays(&starts, &ends);
+        self.sync_caret_capture_array();
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
@@ -16955,6 +17113,7 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn apply_match_info_val(&mut self, text_val: Option<Value>, info: MatchInfo) {
+        self.last_dyn_match_site = None;
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
             self.save_match_state_for_scope();
         }
@@ -17000,11 +17159,33 @@ impl Vm {
             } else {
                 self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, Value::UNDEF);
             }
+            self.sync_caret_capture_array();
         }
         if !info.named.is_empty() {
             self.apply_named_captures(&info.named);
         }
         self.update_match_caret_n_and_regmark();
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    fn clear_match_state_for_failed_dyn_match_cold(&mut self) {
+        self.clear_pending_match_vars();
+        self.last_captures.clear();
+        self.last_prematch.clear();
+        self.last_match.clear();
+        self.last_postmatch.clear();
+        self.last_preserve_match = false;
+        self.set_global_scalar(SymId::MAIN, SymId::AMP, Value::UNDEF);
+        self.set_global_scalar(SymId::MAIN, SymId::PREMATCH, Value::UNDEF);
+        self.set_global_scalar(SymId::MAIN, SymId::POSTMATCH, Value::UNDEF);
+        self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, Value::UNDEF);
+        let caret_n_sym = self.interner.intern("^N");
+        self.set_global_scalar(SymId::MAIN, caret_n_sym, Value::UNDEF);
+        if self.uses_match_vars {
+            self.set_match_offset_arrays(&[], &[]);
+            self.sync_caret_capture_array();
+        }
     }
 
     #[inline(never)]
@@ -17032,13 +17213,21 @@ impl Vm {
                 self.heap.release(mv);
             }
         }
+        let re_sym = self.interner.intern("REGERROR");
+        if self.get_global_scalar(SymId::MAIN, re_sym).is_truthy(&self.heap) {
+            let ev = self.heap.alloc_str_val("");
+            self.set_global_scalar(SymId::MAIN, re_sym, ev);
+            if ev.is_heap() {
+                self.heap.release(ev);
+            }
+        }
     }
 
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn update_failed_match_regerror(&mut self) {
+        let re_sym = self.interner.intern("REGERROR");
         if let Some(err) = crate::regex_engine::last_failed_regerror() {
-            let re_sym = self.interner.intern("REGERROR");
             let ev = if err.is_empty() {
                 Value::ONE
             } else {
@@ -17048,11 +17237,18 @@ impl Vm {
             if ev.is_heap() {
                 self.heap.release(ev);
             }
+        } else if self.get_global_scalar(SymId::MAIN, re_sym).is_truthy(&self.heap) {
+            let ev = self.heap.alloc_str_val("");
+            self.set_global_scalar(SymId::MAIN, re_sym, ev);
+            if ev.is_heap() {
+                self.heap.release(ev);
+            }
         }
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn record_match(&mut self, text: &str, m: &crate::regex_engine::MatchResult, preserve_match: bool) {
+        self.last_dyn_match_site = None;
         self.pos_map.capture_gen = self.pos_map.capture_gen.wrapping_add(1);
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
             self.save_match_state_for_scope();
@@ -17101,6 +17297,9 @@ impl Vm {
                 self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, Value::UNDEF);
             }
             self.last_captures.clear();
+        }
+        if self.uses_match_vars {
+            self.sync_caret_capture_array();
         }
         if !m.named.is_empty() {
             self.apply_named_captures(&m.named);
@@ -17245,6 +17444,10 @@ impl Vm {
                     count += 1;
                     pos = m2.full_span.1;
                     last_m = Some(m2);
+                } else if rx.pattern.contains("\\K")
+                    && rx.find_from(text, end).is_some_and(|mk| mk.full_span.1 > end)
+                {
+                    pos = end;
                 } else {
                     let ch = text[end..].chars().next().unwrap();
                     out.push(ch);
@@ -17821,7 +18024,7 @@ impl Vm {
                 let clamped = if nz { Value::ONE } else { Value::ZERO };
                 v = clamped;
                 self.set_reg_owned(base, src, clamped);
-            } else if pkg == SymId::MAIN && self.interner.resolve(name) == "^TAINT" {
+            } else if pkg == SymId::MAIN && matches!(self.interner.resolve(name), "^TAINT" | "^N") {
                 return Err(self.err_at("Modification of a read-only value attempted"));
             } else if pkg == SymId::MAIN && self.interner.resolve(name) == "^O" && self.taint_mode != 0 && self.is_value_tainted(v) {
                 self.check_taint_op("dependency in assignment to $^O")?;
@@ -18246,6 +18449,12 @@ impl Vm {
             }
         });
         if let Some(id) = resolved_id {
+            if self.is_readonly_match_array(id) {
+                for ov in items {
+                    self.heap.release(ov);
+                }
+                return Err(self.err_at("Modification of a read-only value attempted"));
+            }
             if !self.each_iters.is_empty() {
                 self.each_iters.remove(&id.0);
             }
@@ -19269,6 +19478,11 @@ impl Vm {
                 return Ok(Rc::clone(cached));
             }
         }
+        if let Some(prev_ov) = LAST_QR_OVERLOAD_VAL.with(|c| c.take()) {
+            if prev_ov.is_heap() {
+                self.heap.release(prev_ov);
+            }
+        }
         let mut pv = self.reg_at(base + pat_reg as usize);
         let mut pv_owned = false;
         if !self.overloads.is_empty() && self.is_overloaded(pv) {
@@ -19446,7 +19660,15 @@ impl Vm {
         Ok(rx)
         })();
         if pv_owned {
-            self.heap.release(pv);
+            if result.is_ok()
+                && pv
+                    .as_blessable_or_target(&self.heap)
+                    .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))))
+            {
+                LAST_QR_OVERLOAD_VAL.with(|c| c.set(Some(pv)));
+            } else {
+                self.heap.release(pv);
+            }
         }
         result
     }
@@ -23168,7 +23390,8 @@ impl Vm {
             .as_blessable_or_target(&self.heap)
             .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
         let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
-        let rx = if rx_raw.pattern.is_empty() && !pv_is_regex {
+        let ov_qr_val = LAST_QR_OVERLOAD_VAL.with(|c| c.take());
+        let rx = if rx_raw.pattern.is_empty() && !pv_is_regex && ov_qr_val.is_none() {
             self.resolve_empty_regex(rx_raw)
         } else {
             rx_raw
@@ -23227,7 +23450,8 @@ impl Vm {
         if rx.has_code_eval() {
             let text_s = text_owned
                 .unwrap_or_else(|| tv.to_perl_string(&self.heap, &self.interner).into_owned());
-            let qr_id = pv_for_utf8
+            let eff_pat_val = ov_qr_val.unwrap_or(pv_for_utf8);
+            let qr_id = eff_pat_val
                 .as_blessable_or_target(&self.heap)
                 .filter(|id| matches!(self.heap.get(*id), Some(HeapObj::Regex(_))));
             let recode_rx_idx = self
@@ -23235,14 +23459,14 @@ impl Vm {
                 .get(fid)
                 .and_then(|s| s.const_strs.get(flags_str as usize))
                 .and_then(|fs| split_recode_flags(fs).0);
-            let default_utf8 = self.match_default_is_utf8(&rx, tv, Some(pv_for_utf8));
+            let default_utf8 = self.match_default_is_utf8(&rx, tv, Some(eff_pat_val));
             Self::set_default_match_is_utf8_hook(default_utf8);
             let res = self.exec_match_with_eval_cold(
                 fidx,
                 fid,
                 recode_rx_idx,
                 qr_id,
-                Some(pv_for_utf8),
+                Some(eff_pat_val),
                 &rx,
                 &text_s,
                 negated,
@@ -23251,18 +23475,33 @@ impl Vm {
                 Some(tv),
             );
             Self::set_default_match_is_utf8_hook(true);
+            if let Some(ov) = ov_qr_val {
+                if ov.is_heap() {
+                    self.heap.release(ov);
+                }
+            }
             let res = res?;
             let matched_hit = res.is_truthy(&self.heap) ^ negated;
+            let cur_ip = ip.saturating_sub(1);
+            if matched_hit {
+                self.last_dyn_match_site = Some((fid, cur_ip));
+            } else if self.last_dyn_match_site == Some((fid, cur_ip)) {
+                self.clear_match_state_for_failed_dyn_match_cold();
+            }
             if self.taint_mode != 0 && matched_hit {
                 self.apply_match_taint_cold(fidx, tv, Some(pv_for_utf8), &rx, ctx);
             }
             if rx.flags.match_once && matched_hit {
                 let cur_pkg = self.frame_at(fidx).package;
-                let cur_ip = ip.saturating_sub(1);
                 self.match_once_fired.insert((cur_pkg, fid, cur_ip));
             }
             self.set_reg_owned(base, dst, res);
             return Ok(());
+        }
+        if let Some(ov) = ov_qr_val {
+            if ov.is_heap() {
+                self.heap.release(ov);
+            }
         }
         let default_utf8 = self.match_default_is_utf8(&rx, tv, Some(pv_for_utf8));
         Self::set_default_match_is_utf8_hook(default_utf8);
@@ -23309,13 +23548,18 @@ impl Vm {
         };
         Self::set_default_match_is_utf8_hook(true);
         let matched_hit = res.is_truthy(&self.heap) ^ negated;
+        let cur_ip = ip.saturating_sub(1);
+        if matched_hit {
+            self.last_dyn_match_site = Some((fid, cur_ip));
+        } else if self.last_dyn_match_site == Some((fid, cur_ip)) {
+            self.clear_match_state_for_failed_dyn_match_cold();
+        }
         if self.taint_mode != 0 && matched_hit {
             self.apply_match_taint_cold(fidx, tv, Some(pv_for_utf8), &rx, ctx);
         }
         if rx.flags.match_once {
             if matched_hit {
                 let cur_pkg = self.frame_at(fidx).package;
-                let cur_ip = ip.saturating_sub(1);
                 self.match_once_fired.insert((cur_pkg, fid, cur_ip));
             }
         }
@@ -24601,7 +24845,7 @@ impl Vm {
             raw_tid
         };
         if let Some(id) = tid {
-            if self.is_named_capture_hash(id) {
+            if self.is_named_capture_hash(id) || self.is_readonly_match_array(id) {
                 if let Some(ov) = ov_opt {
                     self.heap.release(ov);
                 }
@@ -33222,7 +33466,7 @@ impl Vm {
         let raw_tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
         let tid = self.resolve_sym_array_target(tgt, raw_tid)?;
         if let Some(id) = tid {
-            if self.is_named_capture_hash(id) {
+            if self.is_named_capture_hash(id) || self.is_readonly_match_array(id) {
                 if let Some(ov) = ov_opt {
                     self.heap.release(ov);
                 }
@@ -33725,15 +33969,19 @@ impl Vm {
                 self.heap.release(rv);
                 b
             } else {
-                let idx = kv.to_i64(&self.heap);
-                if idx >= 0 {
-                    let u = idx as usize;
-                    let in_bounds = matches!(self.heap.get(id), Some(HeapObj::Array(a)) if u < a.len());
-                    if in_bounds {
-                        !self.deleted_array_slots.get(&id).is_some_and(|s| s.contains(&u))
-                    } else {
-                        false
-                    }
+                let mut idx = kv.to_i64(&self.heap);
+                let len = match self.heap.get(id) {
+                    Some(HeapObj::Array(a)) => a.len(),
+                    _ => 0,
+                };
+                if idx < 0 {
+                    idx += len as i64;
+                }
+                if idx >= 0 && (idx as usize) < len {
+                    !self
+                        .deleted_array_slots
+                        .get(&id)
+                        .is_some_and(|s| s.contains(&(idx as usize)))
                 } else {
                     false
                 }
@@ -34432,6 +34680,85 @@ pub fn try_fast_substr_3arg_fast(
         }
     }
     Some(out)
+}
+
+struct NonEmptyRetryHook {
+    min_end: usize,
+}
+
+impl crate::regex_vm::ReEvalHook for NonEmptyRetryHook {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn eval_block(
+        &mut self,
+        _idx: u32,
+        _is_postponed: bool,
+        _is_cond: bool,
+        _text: &str,
+        cur_pos: usize,
+        _match_start: usize,
+        _captures: &[Option<(usize, usize)>],
+        _regmark: Option<&str>,
+    ) -> Result<crate::regex_vm::ReEvalStep, String> {
+        Ok(crate::regex_vm::ReEvalStep {
+            truthy: cur_pos >= self.min_end,
+            undo_mark: 0,
+            postponed_token: None,
+            new_reg_val_id: None,
+        })
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn match_postponed(
+        &mut self,
+        _token: u64,
+        _text: &str,
+        _cur_pos: usize,
+        _start_byte: usize,
+    ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
+        Ok(None)
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn unwind_to(&mut self, _undo_mark: usize) {}
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn commit_mark(&mut self, _undo_mark: usize) {}
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn find_global_nonempty_retry_cold(
+    rx: &CompiledRegex,
+    text: &str,
+    start: usize,
+    known_ascii: Option<bool>,
+) -> Option<crate::regex_engine::MatchResult> {
+    if !rx.has_code_eval() && !rx.pattern.contains('\x01') {
+        let mut retry_flags = rx.flags;
+        retry_flags.global = false;
+        let retry_pat = if rx.flags.extended {
+            format!("\\G(?:{}\n)(?(?{{}})|(?!))", rx.pattern)
+        } else {
+            format!("\\G(?:{})(?(?{{}})|(?!))", rx.pattern)
+        };
+        if let Ok(retry_rx) = CompiledRegex::compile_with_eval(&retry_pat, retry_flags, true) {
+            let mut hook = NonEmptyRetryHook { min_end: start + 1 };
+            if let Ok((Some(mm), _)) = retry_rx.exec_mini_with_eval(text, start, &mut hook) {
+                if mm.full_span.0 == start && mm.full_span.1 > start {
+                    return Some(crate::regex_engine::MatchResult {
+                        full_span: mm.full_span,
+                        captures: mm.captures,
+                        named: mm.named,
+                    });
+                }
+            }
+        }
+    }
+    if start >= text.len() {
+        return None;
+    }
+    let step = text[start..].chars().next().map_or(1, |c| c.len_utf8());
+    rx.find_from_ascii(text, start + step, known_ascii)
 }
 
 #[inline(never)]
@@ -38543,6 +38870,7 @@ impl<'a> VmReEvalHook<'a> {
         }
         if self.vm.uses_match_vars {
             self.vm.set_match_offset_arrays(&self.saved_starts, &self.saved_ends);
+            self.vm.sync_caret_capture_array();
         }
         if let Some((plus_entries, minus_entries)) = self.saved_named_hashes.take() {
             let restore_hash = |vm: &mut Vm, sym: SymId, entries: Vec<(String, Value)>| {
@@ -39077,6 +39405,7 @@ impl<'a> VmReEvalHook<'a> {
                 ends.pop();
             }
             self.vm.set_match_offset_arrays(&starts, &ends);
+            self.vm.sync_caret_capture_array();
         }
         let pre = text.get(..lo).unwrap_or("");
         let m = text.get(lo..hi).unwrap_or("");
@@ -39257,6 +39586,18 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
         self.vm.heap.retain(prev_underscore);
         let target_u = self.vm.heap.alloc_str_val(text);
         self.vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, target_u);
+        let u_pos_key = PosKey::Cell(
+            self.vm.underscore_cell,
+            self.vm.heap.slot_gen(self.vm.underscore_cell),
+        );
+        let prev_u_pos = self.vm.pos_map.get_copied(&u_pos_key);
+        let u_sig = self.vm.val_pos_sig(target_u);
+        let u_stored_pos = if self.target_is_ref && !text.is_ascii() {
+            text.get(..cur_pos).unwrap_or("").chars().count()
+        } else {
+            cur_pos
+        };
+        self.vm.pos_map.insert(u_pos_key, (u_stored_pos, u_sig));
         if target_u.is_heap() {
             self.vm.heap.release(target_u);
         }
@@ -39282,6 +39623,10 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
         self.vm.defer_local_undo_depths.push(defer_depth);
         let ret = self.vm.call_value(Value::from_heap(cid), call_args, Context::Scalar);
         self.vm.defer_local_undo_depths.pop();
+        match prev_u_pos {
+            Some(v) => self.vm.pos_map.insert(u_pos_key, v),
+            None => self.vm.pos_map.remove(&u_pos_key),
+        }
         self.vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, prev_underscore);
         if prev_underscore.is_heap() {
             self.vm.heap.release(prev_underscore);
@@ -39345,7 +39690,17 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
                     .unwrap_or_default();
                 (rx_rc, cls)
             } else {
-                let raw_pat = val.to_perl_string(&self.vm.heap, &self.vm.interner).into_owned();
+                let (raw_pat, ov_tainted) = match self.vm.overload_to_perl_string_tainted_cold(val) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        if val.is_heap() {
+                            self.vm.heap.release(val);
+                        }
+                        self.unwind_to(undo_mark);
+                        return Err(e);
+                    }
+                };
+                let val_tainted = val_tainted || ov_tainted;
                 let (eff_flags, eff_a, eff_u) = self.active_inline_flags_at(idx as usize);
                 if let Err(msg) = self.vm.check_dyn_re_eval_allowed_with_flags(
                     &raw_pat,

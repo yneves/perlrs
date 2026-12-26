@@ -124,6 +124,7 @@ impl VmHotExt for Vm {
                 let warn_flag_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
                 let next_call_lvalue = self.next_call_lvalue;
                 let has_deleted_bindings = !self.deleted_call_bindings.is_empty();
+                let has_qr_interp_closures = !self.qr_interp_closures.is_empty();
                 let frames = &mut self.frames;
                 let regs_all = &mut self.regs;
                 let mut regs = &mut regs_all[frames[fidx].base_reg..];
@@ -294,6 +295,7 @@ impl VmHotExt for Vm {
                         Op::DrainDestroys => {
                             if !has_tied_scalars
                                 && !has_tied_containers
+                                && !has_qr_interp_closures
                                 && heap.pending_destroys.is_empty()
                                 && heap.purple_len() < heap.cycle_threshold()
                             {
@@ -10846,9 +10848,15 @@ pub fn exec_match_bytes_global_fast(
         Some((bp, saved_sig)) if saved_sig == sig => bp.min(sb.len()),
         _ => 0,
     };
+    if pos_map.zero_width == Some((pkey, start, sig)) {
+        return None;
+    }
     let matched = if let Some(m) = re.find_at(sb, start) {
         let e = m.end();
         pos_map.insert(pkey, (e, sig));
+        if m.start() == e {
+            pos_map.zero_width = Some((pkey, e, sig));
+        }
         *last_match_pos = e;
         last_captures.clear();
         true
@@ -10891,7 +10899,23 @@ pub fn exec_match_scalar_borrowed_hot(
     let mut handled = false;
 
     let mut cap_spans_out: Vec<Option<(usize, usize)>> = Vec::new();
-    if !uses_match_vars {
+    let zw_retry = rx.flags.global
+        && pos_info.is_some_and(|(k, sig)| pos_map.zero_width == Some((k, start, sig)));
+    if zw_retry {
+        handled = true;
+        if let Some(m) = crate::vm::find_global_nonempty_retry_cold(rx, text, start, known_ascii) {
+            let nc = m.captures.len();
+            last_captures.set_len(nc);
+            for (i, c) in m.captures.iter().enumerate() {
+                set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
+            }
+            if uses_match_vars {
+                cap_spans_out = m.captures;
+            }
+            named_out = m.named;
+            matched_span = Some(m.full_span);
+        }
+    } else if !uses_match_vars {
         match &rx.backend {
         crate::regex_engine::RegexBackend::AnchoredToken(spec)
             if matches!(
@@ -11311,6 +11335,9 @@ pub fn exec_match_scalar_borrowed_hot(
         if rx.flags.global {
             if let Some((k, sig)) = pos_info {
                 pos_map.insert(k, (e, sig));
+                if s == e {
+                    pos_map.zero_width = Some((k, e, sig));
+                }
             }
             *last_match_pos = e;
         } else if !rx.flags.keep_pos {

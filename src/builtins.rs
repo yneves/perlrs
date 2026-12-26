@@ -3011,34 +3011,56 @@ fn call_builtin_rest(
                 .first()
                 .copied()
                 .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            let fval = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                vm.overload_to_f64(v)?
-            } else {
-                v.to_f64(&vm.heap)
-            };
-            if fval.is_nan() || fval.is_infinite() {
-                let label = if fval.is_nan() {
-                    "NaN"
-                } else if fval.is_sign_negative() {
-                    "-Inf"
-                } else {
-                    "Inf"
-                };
-                return Err(format!(
-                    "Cannot chr {} at {} line {}.\n",
-                    label,
-                    vm.current_file(),
-                    vm.current_line()
-                ));
-            }
-            let res = if fval < 0.0 {
-                vm.heap.alloc_str("\u{FFFD}".to_owned())
-            } else {
-                let u = fval as u64;
-                if let Some(ch) = u32::try_from(u).ok().and_then(char::from_u32) {
+            let res = if let Some(n) = v.as_inline_int() {
+                if n < 0 {
+                    vm.heap.alloc_str("\u{FFFD}".to_owned())
+                } else if let Some(ch) = u32::try_from(n as u64).ok().and_then(char::from_u32) {
                     vm.heap.alloc_str(ch.to_string())
                 } else {
-                    vm.heap.alloc_str(format!("{}{:x}{}", EXT_UTF8_PREFIX, u, EXT_UTF8_SUFFIX))
+                    vm.heap.alloc_str(format!("{}{:x}{}", EXT_UTF8_PREFIX, n as u64, EXT_UTF8_SUFFIX))
+                }
+            } else if let Some(n128) = v.as_exact_i128(&vm.heap) {
+                if n128 < 0 {
+                    vm.heap.alloc_str("\u{FFFD}".to_owned())
+                } else if let Ok(u) = u64::try_from(n128) {
+                    if let Some(ch) = u32::try_from(u).ok().and_then(char::from_u32) {
+                        vm.heap.alloc_str(ch.to_string())
+                    } else {
+                        vm.heap.alloc_str(format!("{}{:x}{}", EXT_UTF8_PREFIX, u, EXT_UTF8_SUFFIX))
+                    }
+                } else {
+                    vm.heap.alloc_str(format!("{}{:x}{}", EXT_UTF8_PREFIX, u64::MAX, EXT_UTF8_SUFFIX))
+                }
+            } else {
+                let fval = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                    vm.overload_to_f64(v)?
+                } else {
+                    v.to_f64(&vm.heap)
+                };
+                if fval.is_nan() || fval.is_infinite() {
+                    let label = if fval.is_nan() {
+                        "NaN"
+                    } else if fval.is_sign_negative() {
+                        "-Inf"
+                    } else {
+                        "Inf"
+                    };
+                    return Err(format!(
+                        "Cannot chr {} at {} line {}.\n",
+                        label,
+                        vm.current_file(),
+                        vm.current_line()
+                    ));
+                }
+                if fval < 0.0 {
+                    vm.heap.alloc_str("\u{FFFD}".to_owned())
+                } else {
+                    let u = fval as u64;
+                    if let Some(ch) = u32::try_from(u).ok().and_then(char::from_u32) {
+                        vm.heap.alloc_str(ch.to_string())
+                    } else {
+                        vm.heap.alloc_str(format!("{}{:x}{}", EXT_UTF8_PREFIX, u, EXT_UTF8_SUFFIX))
+                    }
                 }
             };
             Ok(maybe_taint_result(vm, res, &[v]))
@@ -3055,7 +3077,7 @@ fn call_builtin_rest(
             }
             let s = v.to_perl_string(&vm.heap, &vm.interner);
             if let Some((cp, _)) = parse_ext_utf8_sentinel(&s) {
-                return Ok(Value::from_i64(cp as i64, &mut vm.heap));
+                return Ok(Value::from_i128(cp as i128, &mut vm.heap));
             }
             let code = s
                 .chars()
