@@ -13191,6 +13191,7 @@ fn is_pack_arg_temporary(vm: &Vm, pack_arg_idx: usize) -> bool {
             | Op::Div { dst, .. }
             | Op::LoadConst { dst, .. }
             | Op::LoadStr { dst, .. }
+            | Op::LoadVStr { dst, .. }
                 if dst == reg =>
             {
                 return true;

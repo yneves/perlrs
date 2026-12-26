@@ -29,6 +29,7 @@ pub enum TokenKind {
     Int(i64),
     Float(f64),
     Str(String),
+    VStr(String),
     InterpStr(Vec<RawInterpPart>),
     Qw(Vec<String>),
     Qx(Vec<RawInterpPart>),

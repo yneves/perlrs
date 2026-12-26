@@ -310,6 +310,7 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     Str(String),
+    VStr(String),
     InterpStr(Vec<InterpPart>),
     Qw(Vec<String>),
     Qx(Box<Expr>), // backticks / qx//

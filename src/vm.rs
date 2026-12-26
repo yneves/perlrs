@@ -1058,6 +1058,7 @@ pub struct Vm {
     pub utf8_regex_ids: FxHashSet<(GcId, u32)>,
     pub fh_var_labels: FxHashMap<(GcId, u32), String>,
     pub env_hash_id: GcId,
+    pub db_sub_active: bool,
     pub last_read_fh_weak: Option<(GcId, u32)>,
     pub last_successful_regex: Option<Rc<CompiledRegex>>,
     pub pending_local_err: Option<String>,
@@ -1239,6 +1240,7 @@ impl Vm {
             utf8_regex_ids: FxHashSet::default(),
             fh_var_labels: FxHashMap::default(),
             env_hash_id: GcId(u32::MAX),
+            db_sub_active: false,
             last_read_fh_weak: None,
             last_successful_regex: None,
             pending_local_err: None,
@@ -8425,6 +8427,7 @@ impl Vm {
             Op::LoadConst { dst, .. }
             | Op::LoadLvalueCtx { dst }
             | Op::LoadStr { dst, .. }
+            | Op::LoadVStr { dst, .. }
             | Op::LoadUndef { dst }
             | Op::Move { dst, .. }
             | Op::ShiftArg { dst }
@@ -9942,6 +9945,12 @@ impl Vm {
                 let v = self.subs[fid].const_str_vals[idx as usize];
                 self.set_reg(base, dst, v);
             }
+            Op::LoadVStr { dst, idx } => {
+                let s = self.subs[fid].const_strs[idx as usize].clone();
+                let v = self.heap.alloc_vstring(s);
+                self.set_reg_owned(base, dst, v);
+            }
+            Op::DebugLine { .. } => {}
             Op::LoadUndef { dst } => {
                 self.set_reg_owned(base, dst, Value::UNDEF);
             }

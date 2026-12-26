@@ -624,6 +624,7 @@ pub struct Compiler<'a> {
     strict_vars_errors: Vec<String>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
+    pub emit_debug_lines: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -688,6 +689,7 @@ impl<'a> Compiler<'a> {
             hint_scope_stack: Vec::new(),
             next_call_is_lvalue: false,
             allow_bareword_expr: false,
+            emit_debug_lines: false,
             bareword_fh_ptrs: FxHashSet::default(),
             vars_declared: FxHashSet::default(),
             strict_vars_errors: Vec::new(),
@@ -10301,6 +10303,10 @@ impl<'a> Compiler<'a> {
             ExprKind::Str(s) => {
                 let idx = self.add_str_const(s.clone());
                 self.cur().sub.emit(Op::LoadStr { dst, idx }, line);
+            }
+            ExprKind::VStr(s) => {
+                let idx = self.add_str_const(s.clone());
+                self.cur().sub.emit(Op::LoadVStr { dst, idx }, line);
             }
             ExprKind::Bareword(w) => {
                 if w == "shift" && ctx != Context::List && self.stack.len() > 1 {
@@ -25624,6 +25630,7 @@ impl<'a> Compiler<'a> {
             | ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Str(_)
+            | ExprKind::VStr(_)
             | ExprKind::Qw(_)
             | ExprKind::ArrayLastIdx(_)
             | ExprKind::SpecialConst(_) => false,
@@ -29636,6 +29643,7 @@ fn ops_may_leave_heap_in_reg(ops: &[Op], reg: Reg) -> bool {
             }
             Op::Move { dst, .. }
             | Op::LoadStr { dst, .. }
+            | Op::LoadVStr { dst, .. }
             | Op::NewCell { dst, .. }
             | Op::LoadCell { dst, .. }
             | Op::LoadUpval { dst, .. }

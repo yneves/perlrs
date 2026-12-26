@@ -516,6 +516,8 @@ pub enum Op {
     // Constants & moves
     LoadConst { dst: Reg, idx: u32 },
     LoadStr { dst: Reg, idx: u32 },
+    LoadVStr { dst: Reg, idx: u32 },
+    DebugLine { line: u32 },
     LoadUndef { dst: Reg },
     Move { dst: Reg, src: Reg },
     /// Release heap value in `reg` and reset to `undef` (scope exit / pad clearing).
@@ -2210,6 +2212,8 @@ impl Op {
             Op::Nop => "Nop",
             Op::LoadConst { .. } => "LoadConst",
             Op::LoadStr { .. } => "LoadStr",
+            Op::LoadVStr { .. } => "LoadVStr",
+            Op::DebugLine { .. } => "DebugLine",
             Op::LoadUndef { .. } => "LoadUndef",
             Op::Move { .. } => "Move",
             Op::ClearReg { .. } => "ClearReg",
