@@ -1305,6 +1305,7 @@ fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
         || flags.is_locale()
         || flags.non_destructive
         || flags.no_capture
+        || (flags.translit_del && !flags.is_unicode_u())
     {
         return None;
     }
@@ -3029,6 +3030,7 @@ fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
         || flags.is_ascii_a()
         || flags.is_locale()
         || flags.non_destructive
+        || (flags.translit_del && !flags.is_unicode_u())
         || !pattern.is_ascii()
     {
         return None;
@@ -11283,14 +11285,14 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                             } else if lookup_regex_charname(inner).is_none()
                                 && lookup_multi_char_named_sequence(inner).is_none()
                             {
+                                if let Some(bad_end) = find_invalid_charname_char(inner) {
+                                    return Err(perl_re_err(
+                                        r"Invalid character in \N{...}",
+                                        pattern,
+                                        i + 3 + bad_end,
+                                    ));
+                                }
                                 if let Some(resolved) = resolve_custom_charname_str(inner)? {
-                                    if let Some(bad_end) = find_invalid_charname_char(inner) {
-                                        return Err(perl_re_err(
-                                            r"Invalid character in \N{...}",
-                                            pattern,
-                                            i + 3 + bad_end,
-                                        ));
-                                    }
                                     if resolved.is_empty() && pattern[..i].contains("(?[") {
                                         return Err(perl_re_err(
                                             r"Zero length \N{}",
@@ -11661,14 +11663,13 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                             || lookup_multi_char_named_sequence(inner).is_some()
                         {
                             i += 3 + rel + 1;
+                        } else if let Some(bad_end) = find_invalid_charname_char(inner) {
+                            return Err(perl_re_err(
+                                r"Invalid character in \N{...}",
+                                pattern,
+                                i + 3 + bad_end,
+                            ));
                         } else if let Some(resolved) = resolve_custom_charname_str(inner)? {
-                            if let Some(bad_end) = find_invalid_charname_char(inner) {
-                                return Err(perl_re_err(
-                                    r"Invalid character in \N{...}",
-                                    pattern,
-                                    i + 3 + bad_end,
-                                ));
-                            }
                             if resolved.len() > 255 {
                                 return Err(perl_re_err(
                                     &format!("Character name '{}' expansion longer than 255 bytes", inner),
@@ -15573,6 +15574,7 @@ impl CompiledRegex {
             && !flags.is_ascii_aa()
             && !flags.is_locale()
             && !flags.non_destructive
+            && !(flags.translit_del && !flags.is_unicode_u())
             && !flags.extended
             && matches!(pattern, r"(\w+)" | r"(\d+)" | r"(\s+)"))
             || (pattern.len() <= 32
@@ -16204,12 +16206,76 @@ impl CompiledRegex {
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn has_g_anchor(&self) -> bool {
+        match &self.backend {
+            RegexBackend::Mini(prog) | RegexBackend::AnchoredGMini(prog) => prog.has_g_anchor(),
+            RegexBackend::LiteralG(_)
+            | RegexBackend::AnchoredToken(_)
+            | RegexBackend::AnchoredGBytes { .. } => true,
+            RegexBackend::SingleClass { anchor_g, .. }
+            | RegexBackend::SingleClassCapture { anchor_g, .. } => *anchor_g,
+            RegexBackend::TwoClassCapture { anchored_g, .. } => *anchored_g,
+            _ => false,
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn find_from_with_gpos(
+        &self,
+        text: &str,
+        start_byte: usize,
+        g_pos: usize,
+    ) -> Option<MatchResult> {
+        self.find_from_with_gpos_ascii(text, start_byte, g_pos, None)
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn find_from_with_gpos_ascii(
+        &self,
+        text: &str,
+        start_byte: usize,
+        g_pos: usize,
+        text_is_ascii: Option<bool>,
+    ) -> Option<MatchResult> {
+        if start_byte > text.len() || g_pos > text.len() {
+            return None;
+        }
+        if let RegexBackend::Mini(prog) = &self.backend {
+            let mut meta = LastMatchMeta::default();
+            let (m_opt, err) =
+                prog.find_from_with_gpos(text, start_byte, g_pos, &self.capture_names);
+            let res = if let Some(mm) = m_opt {
+                meta.last_closed_capture = mm.last_closed_capture;
+                meta.regmark = mm.regmark;
+                Some(MatchResult {
+                    full_span: mm.full_span,
+                    captures: mm.captures,
+                    named: mm.named,
+                })
+            } else {
+                meta.failed_regerror = err;
+                None
+            };
+            LAST_MATCH_META.with(|slot| *slot.borrow_mut() = meta);
+            return res;
+        }
+        if self.has_g_anchor() {
+            if g_pos < start_byte {
+                return None;
+            }
+            return self.find_from_ascii(text, g_pos, text_is_ascii);
+        }
+        self.find_from_ascii(text, start_byte, text_is_ascii)
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn exec_mini_with_eval(
         &self,
         text: &str,
         start_byte: usize,
         hook: &mut dyn crate::regex_vm::ReEvalHook,
     ) -> Result<(Option<crate::regex_vm::MiniMatch>, Option<String>), String> {
+        let _postponed_suspend = crate::regex_vm::suspend_postponed_collect();
         let res = match &self.backend {
             RegexBackend::Mini(prog) => {
                 prog.find_from_with_eval(text, start_byte, &self.capture_names, hook)

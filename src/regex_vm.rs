@@ -78,7 +78,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-struct PostponedCollectGuard {
+pub(crate) struct PostponedCollectGuard {
     prev: Option<PostponedCollectState>,
 }
 
@@ -95,6 +95,15 @@ impl Drop for PostponedCollectGuard {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn arm_postponed_collect() -> PostponedCollectGuard {
     let prev = POSTPONED_ENDS_SLOT.with(|s| s.borrow_mut().replace(PostponedCollectState::Armed));
+    PostponedCollectGuard { prev }
+}
+
+/// Temporarily suspend any outer postponed end-position collector so nested
+/// regex matches run inside code blocks or `exec_mini_with_eval` cannot steal
+/// or overwrite the outer `(??{...})` slot.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub(crate) fn suspend_postponed_collect() -> PostponedCollectGuard {
+    let prev = POSTPONED_ENDS_SLOT.with(|s| s.borrow_mut().take());
     PostponedCollectGuard { prev }
 }
 
@@ -2180,6 +2189,7 @@ pub struct MiniProg {
     pub is_linear: bool,
     anchored_g: bool,
     anchored_start: bool,
+    has_g_anchor: bool,
     has_branch_reset: bool,
     can_memo_fail: bool,
     named_groups: Vec<(String, usize)>,
@@ -5078,7 +5088,9 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
             .iter()
             .any(|inst| matches!(inst, MiniInst::CodeEval { .. } | MiniInst::CondCode { .. }));
 
+    let has_g_anchor = code.iter().any(|inst| matches!(inst, MiniInst::AnchorG));
     let can_memo_fail = !has_code_eval
+        && !has_g_anchor
         && !code.iter().any(|inst| {
             matches!(
                 inst,
@@ -5107,6 +5119,7 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         is_linear: is_linear && !has_code_eval,
         anchored_g,
         anchored_start,
+        has_g_anchor,
         has_branch_reset: comp.has_branch_reset,
         can_memo_fail,
         named_groups: comp.named_groups,
@@ -5142,6 +5155,7 @@ struct MiniExecState {
     regmark: Option<u32>,
     mark_pos: Vec<(u32, usize)>,
     last_reg_val: Option<usize>,
+    hit_g_anchor: bool,
 }
 
 struct EvalCtx<'a> {
@@ -6277,6 +6291,7 @@ impl MiniProg {
             regmark: None,
             mark_pos: Vec::new(),
             last_reg_val: None,
+            hit_g_anchor: false,
         }
     }
 
@@ -6341,10 +6356,26 @@ impl MiniProg {
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn has_g_anchor(&self) -> bool {
+        self.has_g_anchor
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn find_from_with_error(
         &self,
         text: &str,
         start_byte: usize,
+        capture_names: &[Option<String>],
+    ) -> (Option<MiniMatch>, Option<String>) {
+        self.find_from_with_gpos(text, start_byte, start_byte, capture_names)
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn find_from_with_gpos(
+        &self,
+        text: &str,
+        start_byte: usize,
+        g_pos: usize,
         capture_names: &[Option<String>],
     ) -> (Option<MiniMatch>, Option<String>) {
         let mut steps = 0usize;
@@ -6352,7 +6383,10 @@ impl MiniProg {
         let mut last_failed_mark: Option<u32> = None;
         if self.anchored_g || self.anchored_start {
             let try_pos = if self.anchored_g {
-                start_byte
+                if g_pos < start_byte || g_pos > text.len() {
+                    return (None, None);
+                }
+                g_pos
             } else if start_byte == 0 {
                 0
             } else {
@@ -6363,7 +6397,7 @@ impl MiniProg {
                 text,
                 0,
                 try_pos,
-                start_byte,
+                g_pos,
                 &mut state,
                 &mut steps,
                 &mut fail_memo,
@@ -6400,7 +6434,7 @@ impl MiniProg {
                 text,
                 0,
                 pos,
-                start_byte,
+                g_pos,
                 &mut state,
                 &mut steps,
                 &mut fail_memo,
@@ -6452,6 +6486,9 @@ impl MiniProg {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn code_eval_preflight_impossible(&self, text: &str, start_byte: usize) -> bool {
+        if self.has_g_anchor {
+            return false;
+        }
         let mut pc = 0usize;
         let mut min_len = 0usize;
         let mut max_len: Option<usize> = Some(0);
@@ -6577,6 +6614,18 @@ impl MiniProg {
         capture_names: &[Option<String>],
         hook: &mut dyn ReEvalHook,
     ) -> Result<(Option<MiniMatch>, Option<String>), String> {
+        self.find_from_with_eval_gpos(text, start_byte, start_byte, capture_names, hook)
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn find_from_with_eval_gpos(
+        &self,
+        text: &str,
+        start_byte: usize,
+        g_pos: usize,
+        capture_names: &[Option<String>],
+        hook: &mut dyn ReEvalHook,
+    ) -> Result<(Option<MiniMatch>, Option<String>), String> {
         if self.code_eval_preflight_impossible(text, start_byte) {
             return Ok((None, None));
         }
@@ -6590,7 +6639,10 @@ impl MiniProg {
         };
         if self.anchored_g || self.anchored_start {
             let try_pos = if self.anchored_g {
-                start_byte
+                if g_pos < start_byte || g_pos > text.len() {
+                    return Ok((None, None));
+                }
+                g_pos
             } else if start_byte == 0 {
                 0
             } else {
@@ -6601,7 +6653,7 @@ impl MiniProg {
                 text,
                 0,
                 try_pos,
-                start_byte,
+                g_pos,
                 &mut state,
                 &mut steps,
                 &mut fail_memo,
@@ -6649,7 +6701,7 @@ impl MiniProg {
                 text,
                 0,
                 pos,
-                start_byte,
+                g_pos,
                 &mut state,
                 &mut steps,
                 &mut fail_memo,
@@ -6828,6 +6880,13 @@ impl MiniProg {
                         if out.len() >= 16_384 {
                             return MiniOutcome::Matched(pos);
                         }
+                        break 'exec MiniOutcome::Backtrack;
+                    }
+                    if self.has_g_anchor
+                        && !self.anchored_g
+                        && state.match_start < g_pos
+                        && !state.hit_g_anchor
+                    {
                         break 'exec MiniOutcome::Backtrack;
                     }
                     return MiniOutcome::Matched(pos);
@@ -7283,6 +7342,7 @@ impl MiniProg {
                     if pos != g_pos {
                         break 'exec MiniOutcome::Backtrack;
                     }
+                    state.hit_g_anchor = true;
                     pc += 1;
                 }
                 MiniInst::AnchorAbsEnd => {
@@ -7375,6 +7435,9 @@ impl MiniProg {
                         state.regmark = tmp.regmark;
                         state.mark_pos = tmp.mark_pos;
                         state.last_reg_val = tmp.last_reg_val;
+                        if tmp.hit_g_anchor {
+                            state.hit_g_anchor = true;
+                        }
                     }
                     pc = *end_pc + 1;
                 }
@@ -7426,6 +7489,9 @@ impl MiniProg {
                                             state.regmark = tmp.regmark;
                                             state.mark_pos = tmp.mark_pos;
                                             state.last_reg_val = tmp.last_reg_val;
+                                            if tmp.hit_g_anchor {
+                                                state.hit_g_anchor = true;
+                                            }
                                         }
                                         break;
                                     }
@@ -7617,6 +7683,7 @@ impl MiniProg {
                         .and_then(|id| self.mark_names.get(id as usize).map(|s| s.as_str()));
                     let _last_closed_guard =
                         EvalLastClosedGuard::enter(state.last_closed_capture);
+                    let _postponed_suspend = suspend_postponed_collect();
                     let step = match ctx.hook.eval_block(
                         *idx,
                         *is_postponed,
@@ -7636,6 +7703,7 @@ impl MiniProg {
                             break 'exec MiniOutcome::Error(e);
                         }
                     };
+                    drop(_postponed_suspend);
                     drop(_last_closed_guard);
                     let mark_len = ctx.marks.len();
                     ctx.marks.push(step.undo_mark);
@@ -7743,6 +7811,7 @@ impl MiniProg {
                         .and_then(|id| self.mark_names.get(id as usize).map(|s| s.as_str()));
                     let _last_closed_guard =
                         EvalLastClosedGuard::enter(state.last_closed_capture);
+                    let _postponed_suspend = suspend_postponed_collect();
                     let step = match ctx.hook.eval_block(
                         *idx,
                         is_postponed,
@@ -7762,6 +7831,7 @@ impl MiniProg {
                             break 'exec MiniOutcome::Error(e);
                         }
                     };
+                    drop(_postponed_suspend);
                     drop(_last_closed_guard);
                     let mark_len = ctx.marks.len();
                     ctx.marks.push(step.undo_mark);
@@ -8858,7 +8928,7 @@ pub fn normalize_perl_regex(
     let emit_a_prefix = flags.is_ascii_a()
         && !flags.ascii_aa
         && !flags.is_locale()
-        && has_word_bound;
+        && (has_locale_sensitive || pattern.contains("[:"));
     let emit_d_prefix = flags.translit_del
         && !flags.is_unicode_u()
         && !flags.is_locale()
@@ -9290,6 +9360,15 @@ pub fn normalize_perl_regex(
                     last_atom_start = out.len();
                     out.push_str("(?=\\n?\\z)");
                     needs_fancy = true;
+                    i += 2;
+                    continue;
+                }
+                // Perl \G matches at the start position of the search (`g_pos`)
+                b'G' => {
+                    last_atom_start = out.len();
+                    out.push_str("\\G");
+                    needs_fancy = true;
+                    needs_perl_vm = true;
                     i += 2;
                     continue;
                 }
@@ -10054,7 +10133,7 @@ pub fn normalize_perl_regex(
                                 needs_perl_vm = true;
                                 on.push('l');
                             } else if new_charset == CharsetMode::Ascii
-                                && (has_regex_set || has_word_bound)
+                                && (has_regex_set || has_locale_sensitive || pattern.contains("[:"))
                             {
                                 needs_perl_vm = true;
                                 on.push('a');
@@ -10351,7 +10430,7 @@ pub fn normalize_perl_regex(
                                     needs_perl_vm = true;
                                     on.push('l');
                                 } else if new_charset == CharsetMode::Ascii
-                                    && (has_regex_set || has_word_bound)
+                                    && (has_regex_set || has_locale_sensitive || pattern.contains("[:"))
                                 {
                                     needs_perl_vm = true;
                                     on.push('a');
@@ -15347,6 +15426,46 @@ mod uniprop_tests {
         let mut h_aac = CountHook { calls: 0 };
         assert!(prog.find_from_with_eval("aac", 0, &[], &mut h_aac).unwrap().0.is_some());
         assert!(h_aac.calls >= 1);
+    }
+
+    #[test]
+    fn floating_g_pos_semantics() {
+        let flags = (false, false, false, false, false);
+        let p1 = try_compile_mini(r"^..\G", flags, false).unwrap();
+        assert!(p1.has_g_anchor());
+        assert!(p1.find_from_with_gpos("abcde", 0, 2, &[]).0.is_some());
+        assert!(p1.find_from_with_gpos("abcde", 0, 1, &[]).0.is_none());
+        assert!(p1.find_from_with_gpos("abcde", 0, 3, &[]).0.is_none());
+
+        let p2 = try_compile_mini(r"a+\G(..)", flags, false).unwrap();
+        let m = p2.find_from_with_gpos("aabbccddeeffgg", 0, 1, &[]).0.unwrap();
+        assert_eq!(m.full_span, (0, 3));
+        assert_eq!(m.captures[0], Some((1, 3)));
+
+        let p3 = try_compile_mini(r"(?=a+\G)(..)", flags, false).unwrap();
+        let m = p3.find_from_with_gpos("aabbccddeeffgg", 0, 1, &[]).0.unwrap();
+        assert_eq!(m.full_span, (0, 2));
+        assert_eq!(m.captures[0], Some((0, 2)));
+
+        let p4 = try_compile_mini(r"a(?=a+\G)(..)", flags, false).unwrap();
+        let m = p4.find_from_with_gpos("aabbccddeeffgg", 0, 2, &[]).0.unwrap();
+        assert_eq!(m.full_span, (0, 3));
+        assert_eq!(m.captures[0], Some((1, 3)));
+
+        let p5 = try_compile_mini(r"(?:\G|.)[b]", flags, false).unwrap();
+        let m = p5.find_from_with_gpos("ab", 0, 1, &[]).0.unwrap();
+        assert_eq!(m.full_span, (1, 2));
+
+        let p6 = try_compile_mini(r"(\G|.)[ac]", flags, false).unwrap();
+        let m = p6.find_from_with_gpos("abc", 0, 1, &[]).0.unwrap();
+        assert_eq!(m.full_span, (1, 3));
+
+        // Backwards-compatible find_from passes g_pos = start_byte (no match before start_byte)
+        let p7 = try_compile_mini(r"bc|(.)\G(.)", flags, false).unwrap();
+        assert!(p7.find_from("abcdef", 3, &[]).is_none());
+        assert!(p7.find_from_with_gpos("abcdef", 3, 0, &[]).0.is_none());
+        let m7 = p7.find_from_with_gpos("abcdef", 0, 0, &[]).0.unwrap();
+        assert_eq!(m7.full_span, (1, 3));
     }
 }
 
