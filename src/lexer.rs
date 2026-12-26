@@ -162,7 +162,7 @@ pub struct Lexer {
     pub data_section: Option<String>,
     pending_heredocs: Vec<PendingHeredoc>,
     collected_heredocs: Vec<TokenKind>,
-    collected_heredoc_raw: Vec<(String, bool)>,
+    collected_heredoc_raw: Vec<(String, bool, u32)>,
     next_heredoc_id: usize,
     tokens: Vec<Token>,
     /// Tracks whether the previous token was a word that accepts a bare quote/etc.
@@ -325,7 +325,7 @@ impl Lexer {
         // Patch heredoc placeholders back into tokens (including s///e replacements and InterpStr)
         if !self.collected_heredocs.is_empty() {
             let raw_hd = &self.collected_heredoc_raw;
-            let patch_str_placeholders = |s: &mut String| {
+            let patch_str_placeholders = |s: &mut String, outer_line: u32| {
                 if !s.contains("\x00HEREDOC:") {
                     return;
                 }
@@ -337,7 +337,7 @@ impl Lexer {
                     let dlen = after.bytes().take_while(|b| b.is_ascii_digit()).count();
                     if dlen > 0 {
                         if let Ok(idx) = after[..dlen].parse::<usize>() {
-                            if let Some((body, interp)) = raw_hd.get(idx) {
+                            if let Some((body, interp, body_line)) = raw_hd.get(idx) {
                                 let inside_dq = {
                                     let mut q_open = false;
                                     let mut esc = false;
@@ -369,7 +369,15 @@ impl Lexer {
                                     }
                                     out.push('}');
                                 } else {
-                                    out.push_str(&escape_perl_heredoc_lit(body, *interp));
+                                    let lit = escape_perl_heredoc_lit(body, *interp);
+                                    if *interp && (body.contains("${") || body.contains("@{")) {
+                                        let rel_line = body_line
+                                            .saturating_sub(outer_line)
+                                            .saturating_add(1);
+                                        out.push_str(&format!("(\n#line {}\n{})", rel_line, lit));
+                                    } else {
+                                        out.push_str(&lit);
+                                    }
                                 }
                                 rest = &after[dlen..];
                                 continue;
@@ -383,24 +391,31 @@ impl Lexer {
                 *s = out;
             };
             for tok in &mut self.tokens {
+                let tok_line = tok.line;
                 match &mut tok.kind {
                     TokenKind::Str(ref s) => {
                         if let Some(rest) = s.strip_prefix("\x00HEREDOC:") {
                             if let Ok(idx) = rest.parse::<usize>() {
                                 if let Some(hd) = self.collected_heredocs.get(idx) {
                                     tok.kind = hd.clone();
+                                    if matches!(tok.kind, TokenKind::InterpStr(_) | TokenKind::Qx(_))
+                                    {
+                                        if let Some(&(_, _, body_line)) = raw_hd.get(idx) {
+                                            tok.line = body_line;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                     TokenKind::Subst(st) => {
-                        patch_str_placeholders(&mut st.replace);
+                        patch_str_placeholders(&mut st.replace, 1);
                     }
                     TokenKind::InterpStr(parts) | TokenKind::Qx(parts) => {
                         for p in parts.iter_mut() {
                             match p {
                                 RawInterpPart::Lit(s) | RawInterpPart::ExprCode(s) => {
-                                    patch_str_placeholders(s);
+                                    patch_str_placeholders(s, tok_line);
                                 }
                                 _ => {}
                             }
@@ -548,6 +563,7 @@ impl Lexer {
     fn collect_heredocs(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut self.pending_heredocs);
         for hd in pending {
+            let body_start_line = self.line;
             let mut body = String::new();
             let mut delim_indent = String::new();
             let mut found_delim = false;
@@ -673,9 +689,15 @@ impl Lexer {
             };
             while self.collected_heredocs.len() <= hd.placeholder_idx {
                 self.collected_heredocs.push(TokenKind::Str(String::new()));
-                self.collected_heredoc_raw.push((String::new(), false));
+                self.collected_heredoc_raw.push((String::new(), false, 1));
             }
-            self.set_collected_heredoc(hd.placeholder_idx, tok_kind, body, hd.interpolate);
+            self.set_collected_heredoc(
+                hd.placeholder_idx,
+                tok_kind,
+                body,
+                hd.interpolate,
+                body_start_line,
+            );
         }
         Ok(())
     }
@@ -686,9 +708,10 @@ impl Lexer {
         tok_kind: TokenKind,
         body: String,
         interp: bool,
+        body_start_line: u32,
     ) {
         self.collected_heredocs[idx] = tok_kind;
-        self.collected_heredoc_raw[idx] = (body, interp);
+        self.collected_heredoc_raw[idx] = (body, interp, body_start_line);
     }
 
     #[cold]
@@ -1387,6 +1410,9 @@ impl Lexer {
                     self.expect_term = false;
                     TokenKind::VarHash(name)
                 } else {
+                    if self.chars[self.pos..].iter().all(|c| c.is_ascii_whitespace()) {
+                        return Err(format!("syntax error at - line {}, at EOF", line));
+                    }
                     self.expect_term = true;
                     TokenKind::Percent
                 }
@@ -1735,13 +1761,28 @@ impl Lexer {
                 }
             }
             '\'' => {
-                let s = self.read_single_quoted()?;
-                if s == "signatures" {
-                    self.maybe_update_signatures_mode();
+                if self.prev_word.as_deref() == Some("sub")
+                    && self.peek_at(1).is_some_and(|c| self.is_ident_start(c))
+                {
+                    self.bump();
+                    let name = self.read_qualified_ident();
+                    let full = if name.contains("::") {
+                        name
+                    } else {
+                        format!("main::{}", name)
+                    };
+                    self.expect_term = false;
+                    self.prev_word = Some(full.clone());
+                    TokenKind::Ident(full)
+                } else {
+                    let s = self.read_single_quoted()?;
+                    if s == "signatures" {
+                        self.maybe_update_signatures_mode();
+                    }
+                    self.expect_term = false;
+                    self.prev_word = None;
+                    TokenKind::Str(s)
                 }
-                self.expect_term = false;
-                self.prev_word = None;
-                TokenKind::Str(s)
             }
             '"' => {
                 let raw = self.read_delimited_raw('"', '"', true)?;
@@ -2659,6 +2700,12 @@ impl Lexer {
         let word_start = self.pos;
         let word = self.read_qualified_ident_inner(after_arrow || after_sub);
 
+        if word == "_" && self.is_after_filetest_for_underscore() {
+            self.expect_term = false;
+            self.prev_word = None;
+            return Ok(TokenKind::Str("_".to_owned()));
+        }
+
         if self.prev_word.as_deref() == Some("require") && self.peek() == Some('\0') {
             return Err(format!(
                 "syntax error at - line {}, near \"{}\"",
@@ -3045,6 +3092,11 @@ impl Lexer {
         let Some(open) = self.peek() else {
             return Err(format!("Unexpected EOF after quote-like operator '{}'", op));
         };
+        if open == '\u{10FFFE}' {
+            if let Some(seq_len) = self.try_ext_utf8_sentinel_len_cold() {
+                return self.read_quotelike_ext_delim_cold(op, seq_len);
+            }
+        }
         let (close, paired) = matching_delim(open);
         let interpolate = open != '\'';
 
@@ -3120,6 +3172,7 @@ impl Lexer {
                 })))
             }
             "s" => {
+                let s_line = self.line;
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
                 let (replace, replace_interp) = if paired {
                     if self.peek().map(|c| c.is_ascii_whitespace()).unwrap_or(false) {
@@ -3136,6 +3189,12 @@ impl Lexer {
                     (r, interpolate)
                 };
                 let flags = self.read_regex_flags();
+                if flags.contains('r') && self.prev_token_is_not_match_cold() {
+                    return Err(format!(
+                        "Using !~ with s///r doesn't make sense at - line {}.",
+                        s_line
+                    ));
+                }
                 let mut replace = replace;
                 if flags.contains('e') && replace.contains("<<") {
                     if replace.contains('\n') {
@@ -3168,6 +3227,12 @@ impl Lexer {
                     self.read_until_delim(close, false)?
                 };
                 let flags = self.read_regex_flags();
+                if flags.contains('r') && self.prev_token_is_not_match_cold() {
+                    return Err(format!(
+                        "Using !~ with tr///r doesn't make sense at - line {}.",
+                        tr_line
+                    ));
+                }
                 let search = normalize_and_validate_tr_spec(&raw_search, tr_line)?;
                 let replace = normalize_and_validate_tr_spec(&raw_replace, tr_line)?;
                 Ok(TokenKind::Translit(Box::new(TranslitTok {
@@ -3213,8 +3278,14 @@ impl Lexer {
         self.bump(); // opening delim
         let paired = open != close;
         let mut depth = 1usize;
+        let mut interp_code_depth = 0usize;
+        let mut prev_ch = '\0';
+        let mut at_bol = false;
         let mut out = String::new();
         while let Some(ch) = self.bump() {
+            if keep_escapes && at_bol && interp_code_depth > 0 && ch == '#' {
+                self.maybe_apply_interp_line_directive_cold();
+            }
             if keep_escapes && ch == '\n' && !self.pending_heredocs.is_empty() {
                 self.collect_heredocs()?;
             }
@@ -3233,7 +3304,16 @@ impl Lexer {
                         out.push('\\');
                         out.push(next);
                     }
+                    at_bol = next == '\n';
+                    prev_ch = '\0';
                     continue;
+                }
+            }
+            if keep_escapes {
+                if ch == '{' && (interp_code_depth > 0 || prev_ch == '$' || prev_ch == '@') {
+                    interp_code_depth += 1;
+                } else if ch == '}' && interp_code_depth > 0 {
+                    interp_code_depth -= 1;
                 }
             }
             if paired && ch == open {
@@ -3248,6 +3328,8 @@ impl Lexer {
             } else {
                 out.push(ch);
             }
+            at_bol = ch == '\n';
+            prev_ch = ch;
         }
         if let Some(fh_err) = self.check_print_fh_comma_before_err_cold(start_line) {
             return Err(fh_err);
@@ -3256,6 +3338,224 @@ impl Lexer {
             "Unterminated string starting at line {}",
             start_line
         ))
+    }
+
+    #[inline]
+    fn is_after_filetest_for_underscore(&self) -> bool {
+        if matches!(
+            self.tokens.last().map(|t| &t.kind),
+            Some(TokenKind::FileTest(_))
+        ) {
+            return true;
+        }
+        self.tokens.len() >= 2
+            && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::LParen)
+            && matches!(
+                self.tokens[self.tokens.len() - 2].kind,
+                TokenKind::FileTest(_)
+            )
+            && self.peek_after_ws_at(0) == Some(')')
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn prev_token_is_not_match_cold(&self) -> bool {
+        let mut idx = self.tokens.len();
+        while idx > 0 {
+            idx -= 1;
+            match self.tokens[idx].kind {
+                TokenKind::LParen => continue,
+                TokenKind::NotMatch => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn maybe_apply_interp_line_directive_cold(&mut self) {
+        let start = self.pos.saturating_sub(1);
+        let mut end = start;
+        while end < self.chars.len() && self.chars[end] != '\n' {
+            end += 1;
+        }
+        let comment: String = self.chars[start..end].iter().collect();
+        if let Some((new_line, opt_file)) = parse_line_directive(comment.trim_end_matches('\r')) {
+            self.line = new_line.saturating_sub(1);
+            if let Some(f) = opt_file {
+                self.pending_line_file = Some(f);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_ext_utf8_sentinel_len_cold(&self) -> Option<usize> {
+        let rem = self.chars.get(self.pos..)?;
+        if rem.len() < 5
+            || rem[0] != '\u{10FFFE}'
+            || rem[1] != '\u{10FFFF}'
+            || rem[2] != '\u{10FFFE}'
+        {
+            return None;
+        }
+        let mut j = 3usize;
+        while j < rem.len() && rem[j] != '\u{10FFFF}' {
+            if !rem[j].is_ascii_hexdigit() || j - 3 >= 16 {
+                return None;
+            }
+            j += 1;
+        }
+        if j == 3 || j >= rem.len() || rem[j] != '\u{10FFFF}' {
+            return None;
+        }
+        Some(j + 1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn read_ext_delimited_body_cold(
+        &mut self,
+        delim: &[char],
+        keep_escapes: bool,
+        start_line: u32,
+    ) -> Result<String, String> {
+        let dlen = delim.len();
+        let mut out = String::new();
+        while self.pos < self.chars.len() {
+            if self.chars[self.pos..].starts_with(delim) {
+                for _ in 0..dlen {
+                    self.bump();
+                }
+                return Ok(out);
+            }
+            let ch = self.bump().unwrap();
+            if ch == '\\' {
+                if self.chars[self.pos..].starts_with(delim) {
+                    for _ in 0..dlen {
+                        if let Some(dc) = self.bump() {
+                            out.push(dc);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(next) = self.bump() {
+                    if !keep_escapes && next == '\\' {
+                        out.push('\\');
+                    } else {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                    continue;
+                }
+            }
+            out.push(ch);
+        }
+        let delim_str: String = delim.iter().collect();
+        Err(format!(
+            "Can't find string terminator \"{}\" anywhere before EOF at - line {}.",
+            delim_str, start_line
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn read_quotelike_ext_delim_cold(
+        &mut self,
+        op: &str,
+        seq_len: usize,
+    ) -> Result<TokenKind, String> {
+        let start_line = self.line;
+        let delim: Vec<char> = self.chars[self.pos..self.pos + seq_len].to_vec();
+        for _ in 0..seq_len {
+            self.bump();
+        }
+        match op {
+            "q" => {
+                let s = self.read_ext_delimited_body_cold(&delim, false, start_line)?;
+                Ok(TokenKind::Str(s))
+            }
+            "qq" => {
+                let raw = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
+                if self.begin_charnames != BeginCharnamesState::Default {
+                    self.check_blocked_charnames_in_str_cold(&raw, start_line)?;
+                }
+                check_interp_str_syntax(&raw, start_line, self.utf8_mode, false)?;
+                let mut parts = tokenize_interp_str(&raw);
+                self.extract_heredocs_in_interp_parts(&mut parts);
+                Ok(TokenKind::InterpStr(parts))
+            }
+            "qw" => {
+                let raw = self.read_ext_delimited_body_cold(&delim, false, start_line)?;
+                let words: Vec<String> = raw.split_whitespace().map(|w| w.to_owned()).collect();
+                Ok(TokenKind::Qw(words))
+            }
+            "qx" => {
+                let raw = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
+                Ok(TokenKind::Qx(tokenize_interp_str(&raw)))
+            }
+            "m" => {
+                let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
+                let flags = self.read_regex_flags();
+                Ok(TokenKind::Regex(Box::new(RegexTok {
+                    pattern,
+                    interpolate: true,
+                    flags,
+                })))
+            }
+            "qr" => {
+                let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
+                let flags = self.read_regex_flags();
+                Ok(TokenKind::Qr(Box::new(RegexTok {
+                    pattern,
+                    interpolate: true,
+                    flags,
+                })))
+            }
+            "s" => {
+                let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
+                let replace = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
+                let flags = self.read_regex_flags();
+                if flags.contains('r') && self.prev_token_is_not_match_cold() {
+                    return Err(format!(
+                        "Using !~ with s///r doesn't make sense at - line {}.",
+                        start_line
+                    ));
+                }
+                Ok(TokenKind::Subst(Box::new(SubstTok {
+                    pattern,
+                    pattern_interp: true,
+                    replace,
+                    replace_interp: true,
+                    flags,
+                })))
+            }
+            "tr" | "y" => {
+                let raw_search = self.read_ext_delimited_body_cold(&delim, false, start_line)?;
+                let raw_replace = self.read_ext_delimited_body_cold(&delim, false, start_line)?;
+                let flags = self.read_regex_flags();
+                if flags.contains('r') && self.prev_token_is_not_match_cold() {
+                    return Err(format!(
+                        "Using !~ with tr///r doesn't make sense at - line {}.",
+                        start_line
+                    ));
+                }
+                let search = normalize_and_validate_tr_spec(&raw_search, start_line)?;
+                let replace = normalize_and_validate_tr_spec(&raw_replace, start_line)?;
+                Ok(TokenKind::Translit(Box::new(TranslitTok {
+                    search,
+                    replace,
+                    flags,
+                })))
+            }
+            _ => Err(format!("Unknown quote-like op '{}'", op)),
+        }
     }
 
     #[cold]
@@ -4589,6 +4889,21 @@ fn escape_perl_heredoc_lit(body: &str, interpolate: bool) -> String {
         out.push('\'');
         out
     } else {
+        if !body.ends_with('\\') {
+            for delim in [
+                '\x01', '\x02', '\x03', '\x04', '\x05', '\x06', '\x07', '\x1C', '\x1D', '\x1E',
+                '\x1F',
+            ] {
+                if !body.contains(delim) {
+                    let mut out = String::with_capacity(body.len() + 4);
+                    out.push_str("qq");
+                    out.push(delim);
+                    out.push_str(body);
+                    out.push(delim);
+                    return out;
+                }
+            }
+        }
         let mut out = String::with_capacity(body.len() + 2);
         out.push('"');
         for ch in body.chars() {
@@ -4606,24 +4921,37 @@ fn escape_perl_heredoc_lit(body: &str, interpolate: bool) -> String {
 }
 
 fn parse_line_directive(comment: &str) -> Option<(u32, Option<String>)> {
-    let rest = comment.strip_prefix('#')?.trim_start();
+    let rest = comment
+        .strip_prefix('#')?
+        .trim_start_matches(|c| c == ' ' || c == '\t');
     let rest = rest.strip_prefix("line")?;
-    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+    if !rest.starts_with(|c: char| c == ' ' || c == '\t') {
         return None;
     }
-    let rest = rest.trim_start();
+    let rest = rest.trim_start_matches(|c| c == ' ' || c == '\t');
     let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits_len == 0 {
         return None;
     }
     let line_num = rest[..digits_len].parse::<u32>().ok()?;
-    let after = rest[digits_len..].trim();
+    let tail = &rest[digits_len..];
+    if !tail.is_empty() && !tail.starts_with(|c: char| c == ' ' || c == '\t' || c == '\r') {
+        return None;
+    }
+    let after = tail.trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
     let file = if after.is_empty() {
         None
-    } else if let Some(q) = after.strip_prefix('"') {
-        q.find('"').map(|end| q[..end].to_owned())
+    } else if after.len() >= 2 && after.starts_with('"') && after.ends_with('"') {
+        let inner = &after[1..after.len() - 1];
+        if inner.is_empty() {
+            None
+        } else {
+            Some(inner.to_owned())
+        }
+    } else if after.chars().any(|c| c.is_ascii_whitespace()) {
+        return None;
     } else {
-        Some(after.split_whitespace().next().unwrap_or(after).to_owned())
+        Some(after.to_owned())
     };
     Some((line_num, file))
 }
@@ -5651,27 +5979,86 @@ fn check_interp_str_syntax(
                     line
                 ));
             }
-            if utf8_mode && next == 'N' && chars.get(i + 2) == Some(&'{') {
-                let mut end = i + 3;
-                while end < chars.len() && chars[end] != '}' {
-                    end += 1;
-                }
-                if end < chars.len() {
-                    let has_high_latin1 = chars[i + 3..end]
-                        .iter()
-                        .any(|&c| (0x80..=0xFF).contains(&(c as u32)));
-                    if has_high_latin1
-                        && chars[i + 3..end].iter().all(|&c| (c as u32) <= 0xFF)
-                    {
-                        let raw_bytes: Vec<u8> =
-                            chars[i + 3..end].iter().map(|&c| c as u8).collect();
-                        if std::str::from_utf8(&raw_bytes).is_err() {
+            if !in_diamond {
+                match next {
+                    'x' if chars.get(i + 2) == Some(&'{') => {
+                        let mut end = i + 3;
+                        while end < chars.len() && chars[end] != '}' {
+                            end += 1;
+                        }
+                        if end >= chars.len() {
                             return Err(format!(
-                                "Malformed UTF-8 character (fatal) at - line {}.",
+                                "Missing right brace on \\x{{}} at - line {}, within string",
                                 line
                             ));
                         }
                     }
+                    'o' => {
+                        if chars.get(i + 2) == Some(&'{') {
+                            let mut end = i + 3;
+                            while end < chars.len() && chars[end] != '}' {
+                                end += 1;
+                            }
+                            if end >= chars.len() {
+                                return Err(format!(
+                                    "Missing right brace on \\o{{}} at - line {}, within string",
+                                    line
+                                ));
+                            }
+                        } else {
+                            return Err(format!(
+                                "Missing braces on \\o{{}} at - line {}, within string",
+                                line
+                            ));
+                        }
+                    }
+                    'N' => {
+                        if chars.get(i + 2) == Some(&'{') {
+                            let mut end = i + 3;
+                            while end < chars.len() && chars[end] != '}' {
+                                end += 1;
+                            }
+                            if end >= chars.len() {
+                                return Err(format!(
+                                    "Missing right brace on \\N{{}} at - line {}, within string\nExecution of - aborted due to compilation errors.",
+                                    line
+                                ));
+                            }
+                            if utf8_mode {
+                                let has_high_latin1 = chars[i + 3..end]
+                                    .iter()
+                                    .any(|&c| (0x80..=0xFF).contains(&(c as u32)));
+                                if has_high_latin1
+                                    && chars[i + 3..end].iter().all(|&c| (c as u32) <= 0xFF)
+                                {
+                                    let raw_bytes: Vec<u8> =
+                                        chars[i + 3..end].iter().map(|&c| c as u8).collect();
+                                    if std::str::from_utf8(&raw_bytes).is_err() {
+                                        return Err(format!(
+                                            "Malformed UTF-8 character (fatal) at - line {}.",
+                                            line
+                                        ));
+                                    }
+                                }
+                            }
+                        } else {
+                            return Err(format!(
+                                "Missing braces on \\N{{}} at - line {}, within string",
+                                line
+                            ));
+                        }
+                    }
+                    'c' => {
+                        if i + 2 >= chars.len() {
+                            return Err(format!(
+                                "Missing control char name in \\c at - line {}, within string\nExecution of - aborted due to compilation errors.",
+                                line
+                            ));
+                        }
+                        i += 3;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             i += 2;
