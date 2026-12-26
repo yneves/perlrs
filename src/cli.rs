@@ -405,15 +405,26 @@ impl RunConfig {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn apply_shebang_switches(&mut self, first_line: &str, script_name: &str) -> Result<(), String> {
         let rest = first_line.trim_start_matches("#!").trim();
-        // Only parse shebang switches if the interpreter contains "perl" (classic Perl 5 rule)
+        // Only parse shebang switches if the interpreter contains "perl" (classic Perl 5 rule,
+        // including `#!/usr/bin/env perl ...`).
         let mut parts = rest.split_whitespace();
         let Some(interp) = parts.next() else {
             return Ok(());
         };
         if !interp.contains("perl") {
-            return Ok(());
+            let is_env = interp == "env" || interp.ends_with("/env");
+            if !is_env {
+                return Ok(());
+            }
+            let Some(next_tok) = parts.next() else {
+                return Ok(());
+            };
+            if !next_tok.contains("perl") {
+                return Ok(());
+            }
         }
         let mut sw_args: Vec<String> = Vec::new();
         let mut expect_arg = false;
@@ -649,6 +660,18 @@ impl RunConfig {
             );
         }
 
+        // Lazily read PERL5DB only when bare `-d` is active on real CLI invocations
+        if stdin_override.is_none()
+            && matches!(self.debugger, Some(DebuggerSpec::Default))
+            && self.perl5db_code.is_none()
+        {
+            if let Ok(code) = std::env::var("PERL5DB") {
+                if !code.is_empty() {
+                    self.perl5db_code = Some(code);
+                }
+            }
+        }
+
         // Prepend `-M`/`-m` and `-d` preamble statements (preserving line numbers via `#line`)
         if !self.preload_mods.is_empty() || self.debugger.is_some() {
             body = prepend_cli_preamble(self, &name, body);
@@ -755,6 +778,7 @@ fn format_perl5db_env(mod_name: &str, negated: bool, import_args: Option<&str>) 
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> String {
     let mut pre = String::new();
     for pm in &cfg.preload_mods {
@@ -817,8 +841,24 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
         match dbg {
             DebuggerSpec::Default => {
                 if let Some(ref code) = cfg.perl5db_code {
-                    pre.push_str(code);
-                    pre.push_str("\n;\n");
+                    // In Perl 5, PERL5DB code executes with CopLINE == 0 so warnings omit
+                    // `at <file> line N` and terminate with `.\n`. Preserve user `$SIG{__WARN__}`.
+                    if !code.contains("__WARN__") && !code.contains("SIG") {
+                        pre.push_str(
+                            "my $__perlrs_db_wh;\n\
+                             BEGIN { $__perlrs_db_wh = sub { my $m = shift; $m =~ s/ at \\(PERL5DB\\) line \\d+\\.\\n$/.\\n/; local $\\; print STDERR $m; }; $::SIG{__WARN__} = $__perlrs_db_wh; }\n\
+                             #line 1 \"(PERL5DB)\"\n",
+                        );
+                        pre.push_str(code);
+                        pre.push_str(
+                            "\n;\n\
+                             delete $::SIG{__WARN__} if defined $::SIG{__WARN__} && $::SIG{__WARN__} == $__perlrs_db_wh;\n",
+                        );
+                    } else {
+                        pre.push_str("#line 1 \"(PERL5DB)\"\n");
+                        pre.push_str(code);
+                        pre.push_str("\n;\n");
+                    }
                 } else {
                     pre.push_str("BEGIN { require 'perl5db.pl'; }\n");
                 }
@@ -858,6 +898,13 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
                     pre.push_str(&format!("use {};BEGIN {{}}\n", mod_name));
                 }
             }
+        }
+        if !body.trim().is_empty() {
+            let sq_name = file_name.replace('\\', "\\\\").replace('\'', "\\'");
+            pre.push_str(&format!(
+                "die 'No DB::DB routine defined at {} line 1.' . \"\\n\" if ($^P & 0x02) && !defined(&DB::DB);\n",
+                sq_name
+            ));
         }
     }
     let escaped_name = escape_line_filename(file_name);
@@ -1030,6 +1077,7 @@ fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> 
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
     // 1. PERL5OPT (ignored when -T or -t taint mode is active on CLI;
     //    processed before PERL_UNICODE so PERL5OPT -C overrides PERL_UNICODE)
@@ -1064,14 +1112,7 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
         }
     }
 
-    // 4. PERL5DB (when bare -d is active; honored even under -T)
-    if let Ok(code) = std::env::var("PERL5DB") {
-        if !code.is_empty() {
-            cfg.perl5db_code = Some(code);
-        }
-    }
-
-    // 5. PERL_HASH_SEED_DEBUG diagnostic output
+    // 4. PERL_HASH_SEED_DEBUG diagnostic output (PERL5DB is loaded lazily only under bare -d)
     if let Ok(dbg) = std::env::var("PERL_HASH_SEED_DEBUG") {
         if !dbg.is_empty() && dbg != "0" {
             emit_hash_seed_debug();
@@ -1594,6 +1635,7 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_run_error(err: &str, file_name: &str) -> String {
     let mut out = if err.ends_with('\n') {
         err.to_owned()
@@ -1602,7 +1644,9 @@ fn format_run_error(err: &str, file_name: &str) -> String {
     };
     let already_has_footer = out.contains("aborted due to compilation errors.")
         || out.contains("Compilation failed in require")
-        || out.contains("BEGIN failed--compilation aborted");
+        || out.contains("BEGIN failed--compilation aborted")
+        || out.contains("CHECK failed--call queue aborted")
+        || out.contains("INIT failed--call queue aborted");
     if !already_has_footer {
         let file_marker = format!(" at {} line ", file_name);
         let is_top_level_compile_err = (out.contains("requires explicit package name")
@@ -1613,6 +1657,221 @@ fn format_run_error(err: &str, file_name: &str) -> String {
                 "Execution of {} aborted due to compilation errors.\n",
                 file_name
             ));
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn find_begin_abort_line(source: &str, err: &str, file_name: &str) -> Option<u32> {
+    let escaped_name = escape_line_filename(file_name);
+    let marker = format!("#line 1 \"{}\"\n", escaped_name);
+    let user_src = match source.rfind(&marker) {
+        Some(pos) => &source[pos + marker.len()..],
+        None => source,
+    };
+
+    let file_marker = format!(" at {} line ", file_name);
+    let err_line: Option<u32> = err.rfind(&file_marker).and_then(|pos| {
+        let rest = &err[pos + file_marker.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok()
+    });
+
+    // Scan user source for `BEGIN { ... }` block (start_line, closing_brace_line) pairs.
+    let bytes = user_src.as_bytes();
+    let mut blocks: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            in_comment = false;
+            i += 1;
+            continue;
+        }
+        if in_comment {
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' {
+                    line += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' {
+                    line += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' && (i == 0 || bytes[i - 1] != b'$') {
+            in_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"BEGIN") {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut k = i + 5;
+            let mut l = line;
+            let next_ok = k < bytes.len()
+                && !(bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_');
+            if prev_ok && next_ok {
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    if bytes[k] == b'\n' {
+                        l += 1;
+                    }
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'{' {
+                    let start_line = line;
+                    let mut depth = 1u32;
+                    k += 1;
+                    let mut b_sq = false;
+                    let mut b_dq = false;
+                    let mut b_cmt = false;
+                    while k < bytes.len() && depth > 0 {
+                        let cb = bytes[k];
+                        if cb == b'\n' {
+                            l += 1;
+                            b_cmt = false;
+                            k += 1;
+                            continue;
+                        }
+                        if b_cmt {
+                            k += 1;
+                            continue;
+                        }
+                        if b_sq {
+                            if cb == b'\\' && k + 1 < bytes.len() {
+                                if bytes[k + 1] == b'\n' {
+                                    l += 1;
+                                }
+                                k += 2;
+                                continue;
+                            }
+                            if cb == b'\'' {
+                                b_sq = false;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        if b_dq {
+                            if cb == b'\\' && k + 1 < bytes.len() {
+                                if bytes[k + 1] == b'\n' {
+                                    l += 1;
+                                }
+                                k += 2;
+                                continue;
+                            }
+                            if cb == b'"' {
+                                b_dq = false;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        if cb == b'#' && bytes[k - 1] != b'$' {
+                            b_cmt = true;
+                        } else if cb == b'\'' {
+                            b_sq = true;
+                        } else if cb == b'"' {
+                            b_dq = true;
+                        } else if cb == b'{' {
+                            depth += 1;
+                        } else if cb == b'}' {
+                            depth -= 1;
+                        }
+                        k += 1;
+                    }
+                    blocks.push((start_line, l));
+                    i = k;
+                    line = l;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(el) = err_line {
+        if let Some(&(_, end_l)) = blocks.iter().find(|&&(s, e)| s <= el && el <= e) {
+            return Some(end_l);
+        }
+        return Some(el);
+    }
+    blocks.first().map(|&(_, end_l)| end_l)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &str) -> String {
+    let mut out = format_run_error(err, file_name);
+    let already_has_footer = out.contains("aborted due to compilation errors.")
+        || out.contains("Compilation failed in require")
+        || out.contains("BEGIN failed--compilation aborted")
+        || out.contains("CHECK failed--call queue aborted")
+        || out.contains("INIT failed--call queue aborted");
+    if !already_has_footer {
+        let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
+        let phase_val = vm.get_global_scalar(SymId::MAIN, phase_sym);
+        if phase_val.is_defined(&vm.heap) {
+            let phase = phase_val
+                .to_perl_string(&vm.heap, &vm.interner)
+                .into_owned();
+            match phase.as_str() {
+                "START" => {
+                    if let Some(line) = find_begin_abort_line(source, &out, file_name) {
+                        out.push_str(&format!(
+                            "BEGIN failed--compilation aborted at {} line {}.\n",
+                            file_name, line
+                        ));
+                    } else {
+                        out.push_str("BEGIN failed--compilation aborted.\n");
+                    }
+                }
+                "CHECK" => {
+                    out.push_str("CHECK failed--call queue aborted.\n");
+                }
+                "INIT" => {
+                    out.push_str("INIT failed--call queue aborted.\n");
+                }
+                _ => {}
+            }
         }
     }
     out
@@ -1815,7 +2074,7 @@ pub fn execute_captured(
                 code_str.parse().unwrap_or(0)
             } else {
                 if !stderr_is_closed(&vm) {
-                    stderr.push_str(&format_run_error(&e, &file_name));
+                    stderr.push_str(&format_run_error_with_vm(&mut vm, &source, &e, &file_name));
                 }
                 vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }
@@ -1942,7 +2201,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
                 code_str.parse().unwrap_or(0)
             } else {
                 if !stderr_is_closed(&vm) {
-                    eprint!("{}", format_run_error(&e, &file_name));
+                    eprint!("{}", format_run_error_with_vm(&mut vm, &source, &e, &file_name));
                 }
                 vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }
@@ -2208,11 +2467,74 @@ mod tests {
             Some(DebuggerSpec::Module { ref mod_name, negated: false, .. }) if mod_name == "Devel::switchd_empty"
         ));
 
-        let mut cfg_db = RunConfig::parse(&["-d".to_owned(), "-e".to_owned(), "warn".to_owned()])
-            .expect("parse -d");
+        let mut cfg_db = RunConfig::parse(&[
+            "-ld".to_owned(),
+            "-e".to_owned(),
+            "warn".to_owned(),
+        ])
+        .expect("parse -ld");
         cfg_db.perl5db_code = Some("sub DB::DB{}\nwarn".to_owned());
-        let (src, _) = cfg_db.build_source().expect("build_source");
-        assert!(src.starts_with("sub DB::DB{}\nwarn\n;\n#line 1 \"-e\"\nwarn"));
+        let (src, file_name) = cfg_db.build_source().expect("build_source");
+        assert!(src.contains("#line 1 \"(PERL5DB)\"\nsub DB::DB{}\nwarn\n;\n"));
+        assert!(src.contains("#line 1 \"-e\"\nwarn"));
+        let mut vm = Vm::new();
+        vm.set_program_name(&file_name);
+        vm.capture_stderr = Some(Vec::new());
+        apply_config_to_vm(&mut vm, &cfg_db).expect("apply_config_to_vm");
+        vm.run_source(&src, &file_name).expect("run PERL5DB");
+        let stderr = String::from_utf8_lossy(&vm.capture_stderr.take().unwrap_or_default())
+            .into_owned();
+        assert_eq!(
+            stderr,
+            "Warning: something's wrong.\nWarning: something's wrong at -e line 1.\n"
+        );
+    }
+
+    #[test]
+    fn begin_check_init_failure_footers_and_debugger_nodb_and_env_shebang() {
+        // 1. Single-line BEGIN die
+        let r1 = execute_captured(&["-e".to_owned(), "BEGIN { die \"phooey\\n\" }".to_owned()], b"", Some(4096));
+        assert_ne!(r1.exit_code, 0);
+        assert_eq!(
+            r1.stderr,
+            "phooey\nBEGIN failed--compilation aborted at -e line 1.\n"
+        );
+
+        // 2. Multi-line BEGIN die reports closing brace line
+        let multi_begin = "BEGIN {\n  $| = 1;\n  $SIG{__WARN__} = sub {\n    eval { print $_[0] };\n    die \"bar\\n\";\n  };\n  warn \"foo\\n\";\n}\n";
+        let r2 = execute_captured(&[], multi_begin.as_bytes(), Some(4096));
+        assert_ne!(r2.exit_code, 0);
+        assert_eq!(
+            r2.stderr,
+            "bar\nBEGIN failed--compilation aborted at - line 8.\n"
+        );
+
+        // 3. CHECK and INIT failure footers
+        let r3 = execute_captured(&["-e".to_owned(), "CHECK { die \"c\\n\" }".to_owned()], b"", Some(4096));
+        assert_eq!(r3.stderr, "c\nCHECK failed--call queue aborted.\n");
+        let r4 = execute_captured(&["-e".to_owned(), "INIT { die \"i\\n\" }".to_owned()], b"", Some(4096));
+        assert_eq!(r4.stderr, "i\nINIT failed--call queue aborted.\n");
+
+        // 4. Debugger dies when DB::DB is not defined and $^P & 0x02 is set
+        let mut cfg_nodb = RunConfig::parse(&["-d".to_owned(), "-e".to_owned(), "1".to_owned()]).expect("parse -d");
+        cfg_nodb.perl5db_code = Some("*DB::DB = sub {} if 0;".to_owned());
+        let (src, fname) = cfg_nodb.build_source().expect("build_source");
+        let mut vm = Vm::new();
+        vm.set_program_name(&fname);
+        apply_config_to_vm(&mut vm, &cfg_nodb).expect("apply_config_to_vm");
+        let err = vm.run_source(&src, &fname).expect_err("expected No DB::DB error");
+        assert!(
+            err.starts_with("No DB::DB routine defined at -e line 1."),
+            "unexpected err: {err:?}"
+        );
+
+        // 5. #!/usr/bin/env perl -w parses shebang switches, while #!/bin/sh -e is ignored
+        let r5 = execute_captured(&[], b"#!/usr/bin/env perl -w\nprint $^W\n", Some(4096));
+        assert_eq!(r5.exit_code, 0, "stderr={:?}", r5.stderr);
+        assert_eq!(r5.stdout, "1");
+        let r6 = execute_captured(&[], b"#!/bin/sh -e\nprint $^W\n", Some(4096));
+        assert_eq!(r6.exit_code, 0, "stderr={:?}", r6.stderr);
+        assert_eq!(r6.stdout, "0");
     }
 
     #[test]
