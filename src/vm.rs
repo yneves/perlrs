@@ -14956,6 +14956,9 @@ impl Vm {
                     return Ok(());
                 }
                 let tv = self.reg_at(base + target as usize);
+                if !tv.is_defined(&self.heap) {
+                    self.emit_uninit_op_warning_for_reg(fidx, fid, ip.saturating_sub(1), target, "pattern match (m//)")?;
+                }
                 let pos_info = if rx.flags.global || rx.flags.keep_pos || rx.has_code_eval() || !self.pos_map.is_empty() {
                     let cur_ip = ip.saturating_sub(1);
                     let k = self.resolve_pos_key(fidx, cur_ip, target, tv);
@@ -23421,6 +23424,9 @@ impl Vm {
             }
         }
         let tv = self.reg_at(base + target as usize);
+        if !tv.is_defined(&self.heap) {
+            self.emit_uninit_op_warning_for_reg(fidx, fid, ip.saturating_sub(1), target, "pattern match (m//)")?;
+        }
         let pos_info = if rx.flags.global || rx.flags.keep_pos || rx.has_code_eval() || !self.pos_map.is_empty() {
             let cur_ip = ip.saturating_sub(1);
             let k = self.resolve_pos_key(fidx, cur_ip, target, tv);
@@ -28723,36 +28729,70 @@ impl Vm {
             return Ok(());
         }
         let mut var_desc: Option<String> = None;
-        if let Some(names) = self.subs[fid].local_var_names.as_deref() {
-            if let Some((_, n)) = names.iter().rev().find(|(r, _)| *r == reg) {
-                var_desc = Some(if n.starts_with('$') { format!("{} ", n) } else { format!("${} ", n) });
+        let ops = &self.subs[fid].ops;
+        let cur_pc = ip.min(ops.len());
+        let active_name_for = |r: Reg| -> Option<String> {
+            let names = self.subs[fid].local_var_names.as_deref()?;
+            let mut total = 0usize;
+            let mut before = 0usize;
+            for (pc, op) in ops.iter().enumerate() {
+                if matches!(
+                    *op,
+                    Op::NewCell { dst, .. } | Op::NewArray { dst } | Op::NewHash { dst } if dst == r
+                ) {
+                    total += 1;
+                    if pc <= cur_pc {
+                        before += 1;
+                    }
+                }
+            }
+            let matching: Vec<&str> = names
+                .iter()
+                .filter(|(nr, _)| *nr == r)
+                .map(|(_, n)| n.as_str())
+                .collect();
+            let chosen = if matching.len() == total && before > 0 && before <= matching.len() {
+                matching[before - 1]
+            } else {
+                let mut skip = total.saturating_sub(before);
+                let mut pick = None;
+                for &n in matching.iter().rev() {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    pick = Some(n);
+                    break;
+                }
+                pick.or_else(|| matching.last().copied())?
+            };
+            Some(if chosen.starts_with('$') {
+                format!("{} ", chosen)
+            } else {
+                format!("${} ", chosen)
+            })
+        };
+        let lo = cur_pc.saturating_sub(6);
+        for k in (lo..cur_pc).rev() {
+            match ops[k] {
+                Op::LoadCell { dst, cell } if dst == reg => {
+                    var_desc = active_name_for(cell);
+                    break;
+                }
+                Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name } if dst == reg => {
+                    let ns = self.interner.resolve(name);
+                    var_desc = Some(if pkg == SymId::MAIN {
+                        format!("${} ", ns)
+                    } else {
+                        format!("${}::{} ", self.interner.resolve(pkg), ns)
+                    });
+                    break;
+                }
+                _ => {}
             }
         }
         if var_desc.is_none() {
-            let ops = &self.subs[fid].ops;
-            let lo = ip.saturating_sub(6);
-            for k in (lo..ip.min(ops.len())).rev() {
-                match ops[k] {
-                    Op::LoadCell { dst, cell } if dst == reg => {
-                        if let Some(names) = self.subs[fid].local_var_names.as_deref() {
-                            if let Some((_, n)) = names.iter().rev().find(|(r, _)| *r == cell) {
-                                var_desc = Some(if n.starts_with('$') { format!("{} ", n) } else { format!("${} ", n) });
-                                break;
-                            }
-                        }
-                    }
-                    Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name } if dst == reg => {
-                        let ns = self.interner.resolve(name);
-                        var_desc = Some(if pkg == SymId::MAIN {
-                            format!("${} ", ns)
-                        } else {
-                            format!("${}::{} ", self.interner.resolve(pkg), ns)
-                        });
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            var_desc = active_name_for(reg);
         }
         let msg = format!(
             "Use of uninitialized value {}in {} at {} line {}{}.\n",
@@ -35933,7 +35973,15 @@ pub fn resolve_fast_pos_key(
             PosKey::Cell(cid, heap.slot_gen(cid))
         }
         Some(Op::Move { dst: pd, src }) if pd == target => PosKey::Local(base + src as usize),
-        Some(Op::Deref { .. }) | Some(Op::IndexGet { .. }) | Some(Op::HashGetConst { .. }) | Some(Op::ArrayGetImm { .. }) => return None,
+        Some(Op::Deref { .. })
+        | Some(Op::IndexGet { .. })
+        | Some(Op::HashGetConst { .. })
+        | Some(Op::ArrayGetImm { .. })
+        | Some(Op::ClearReg { .. })
+        | Some(Op::ArrayToList { .. })
+        | Some(Op::CallBuiltin { .. })
+        | Some(Op::JumpIfTrue { .. })
+        | Some(Op::IsDefined { .. }) => return None,
         _ => PosKey::Local(base + target as usize),
     };
     let sig = if let Some(id) = tv.as_heap() {

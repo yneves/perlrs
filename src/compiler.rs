@@ -11832,7 +11832,6 @@ impl<'a> Compiler<'a> {
             } else {
                 self.emit_load_scalar_var("_", tr, line);
             }
-            self.emit_match_uninit_warn(tr, target, ctx != Context::List, line);
             let pr = self.cur().alloc_reg();
             if parts.len() == 1
                 && matches!(
@@ -11880,7 +11879,6 @@ impl<'a> Compiler<'a> {
                 _ => None,
             };
             if let Some(lr) = direct_local {
-                self.emit_match_uninit_warn(lr, target, ctx != Context::List, line);
                 self.cur().sub.emit(
                     Op::MatchRegex {
                         dst,
@@ -11898,7 +11896,6 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.emit_load_scalar_var("_", tr, line);
                 }
-                self.emit_match_uninit_warn(tr, target, ctx != Context::List, line);
                 self.cur().sub.emit(
                     Op::MatchRegex {
                         dst,
@@ -22445,28 +22442,6 @@ impl<'a> Compiler<'a> {
 
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
-    fn emit_match_uninit_warn(
-        &mut self,
-        target_reg: Reg,
-        target_expr: Option<&Expr>,
-        save_list: bool,
-        line: u32,
-    ) {
-        if !self.cur().uses_warnings || (self.cur().warnings_mask & warn_flags::UNINITIALIZED) == 0 {
-            return;
-        }
-        let msg = match target_expr.map(|e| &e.kind) {
-            Some(ExprKind::Var { sigil: VarSigil::Scalar, name }) => {
-                format!("Use of uninitialized value ${name} in pattern match (m//)")
-            }
-            None => "Use of uninitialized value $_ in pattern match (m//)".to_owned(),
-            _ => "Use of uninitialized value in pattern match (m//)".to_owned(),
-        };
-        self.emit_uninit_warn_msg(target_reg, msg, save_list, line);
-    }
-
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_warn_undef_return_if_needed(&mut self, val_reg: Reg, line: u32) {
         if !self.cur().warn_undef_return
             || !self.cur().uses_warnings
@@ -23436,7 +23411,6 @@ impl<'a> Compiler<'a> {
                     } else {
                         self.emit_load_scalar_var("_", tr, line);
                     }
-                    self.emit_match_uninit_warn(tr, target.as_deref(), ctx != Context::List, line);
                     let pr = self.cur().alloc_reg();
                     if parts.len() == 1 {
                         if let InterpPart::Expr(single) = &parts[0] {
@@ -23482,7 +23456,6 @@ impl<'a> Compiler<'a> {
                         _ => None,
                     };
                     if let Some(lr) = direct_local {
-                        self.emit_match_uninit_warn(lr, target.as_deref(), ctx != Context::List, line);
                         self.cur().sub.emit(
                             Op::MatchRegex {
                                 dst,
@@ -23500,7 +23473,6 @@ impl<'a> Compiler<'a> {
                         } else {
                             self.emit_load_scalar_var("_", tr, line);
                         }
-                        self.emit_match_uninit_warn(tr, target.as_deref(), ctx != Context::List, line);
                         self.cur().sub.emit(
                             Op::MatchRegex {
                                 dst,
@@ -34653,8 +34625,6 @@ mod re_code_tests {
         let compiled = compiler.compile_program(&prog, SymId::MAIN).expect("compile ok");
         let main = &compiled.subs[compiled.main_id as usize];
         assert!(main.uses_match_vars);
-        assert!(main.ops.iter().any(|op| matches!(op, Op::IsDefined { .. })));
-        assert!(main.ops.iter().any(|op| matches!(op, Op::CallBuiltin { id, .. } if *id == BuiltinId::Warn as u16)));
         let re_fid = main.re_code_subs.as_ref().expect("rcs")[0][0].func_id as usize;
         let re_sub = &compiled.subs[re_fid];
         assert!(re_sub.ops.iter().any(|op| matches!(op, Op::IsDefined { .. })));
