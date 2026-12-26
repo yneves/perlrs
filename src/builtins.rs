@@ -53,6 +53,7 @@ thread_local! {
     static LAST_STAT: RefCell<LastStatCache> = RefCell::new(LastStatCache::default());
     static DIR_PATHS: RefCell<FxHashMap<u32, String>> = RefCell::new(FxHashMap::default());
     static EACH_HASH_KEYS: RefCell<FxHashMap<u32, FxHashSet<String>>> = RefCell::new(FxHashMap::default());
+    static TIED_EACH_LAST_KEY: RefCell<FxHashMap<(usize, u32), String>> = RefCell::new(FxHashMap::default());
     static TAINTED_EXEC_VMS: RefCell<FxHashSet<usize>> = RefCell::new(FxHashSet::default());
     static ORIG_ENV_IDS: RefCell<FxHashMap<usize, GcId>> = RefCell::new(FxHashMap::default());
     #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -898,6 +899,9 @@ fn find_method_on_obj(vm: &mut Vm, obj: Value, method: SymId) -> Option<Value> {
     vm.find_sub_in_pkg(SymId::UNIVERSAL, method)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn call_tied_method_opt(
     vm: &mut Vm,
     tie_obj: Value,
@@ -905,15 +909,39 @@ pub fn call_tied_method_opt(
     extra: &[Value],
     ctx: Context,
 ) -> Option<VmResult<Value>> {
-    let mval = find_method_on_obj(vm, tie_obj, method)?;
+    let eff_obj = tie_obj.deref_cell(&vm.heap);
+    if !eff_obj.is_defined(&vm.heap) {
+        let mname = vm.interner.resolve(method);
+        if mname == "UNTIE" {
+            return None;
+        }
+        return Some(Err(vm.err_at(&format!(
+            "Can't call method \"{}\" on an undefined value",
+            mname
+        ))));
+    }
+    let mval = find_method_on_obj(vm, eff_obj, method)?;
     let mut call_args = Vec::with_capacity(1 + extra.len());
-    vm.heap.retain(tie_obj);
-    call_args.push(tie_obj);
+    vm.heap.retain(eff_obj);
+    call_args.push(eff_obj);
     for &a in extra {
         vm.heap.retain(a);
         call_args.push(a);
     }
-    Some(vm.call_value(mval, call_args, ctx))
+    if ctx == Context::List {
+        Some(vm.call_value(mval, call_args, ctx))
+    } else {
+        let saved_list = std::mem::take(&mut vm.list_buf);
+        let saved_lw = vm.list_written;
+        vm.list_written = false;
+        let res = vm.call_value(mval, call_args, ctx);
+        for v in vm.list_buf.drain(..) {
+            vm.heap.release(v);
+        }
+        vm.list_buf = saved_list;
+        vm.list_written = saved_lw;
+        Some(res)
+    }
 }
 
 fn read_lvalue_slot(vm: &Vm, v: Value) -> Value {
@@ -4030,7 +4058,7 @@ fn call_builtin_rest(
             if let Some(&v) = args.first() {
                 if let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
                     if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
-                        return tied_hash_scalar_or_firstkey(vm, tie_obj);
+                        return tied_hash_scalar_or_firstkey(vm, id, tie_obj);
                     }
                     if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                         if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
@@ -4065,6 +4093,9 @@ fn call_builtin_rest(
                 EACH_HASH_KEYS.with(|m| {
                     m.borrow_mut().remove(&id.0);
                 });
+                TIED_EACH_LAST_KEY.with(|m| {
+                    m.borrow_mut().remove(&(vm as *const Vm as usize, id.0));
+                });
             }
             if let Some(pkg) = vm.stash_hash_pkg(id) {
                 vm.sync_stash_hash(pkg, id);
@@ -4072,7 +4103,7 @@ fn call_builtin_rest(
             vm.refresh_errno_hash_if_needed(id);
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 if ctx != Context::List && is_builtin_bool_context(vm, false) {
-                    return tied_hash_scalar_or_firstkey(vm, tie_obj);
+                    return tied_hash_scalar_or_firstkey(vm, id, tie_obj);
                 }
                 let mut key_vals = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
@@ -4144,6 +4175,9 @@ fn call_builtin_rest(
                 EACH_HASH_KEYS.with(|m| {
                     m.borrow_mut().remove(&id.0);
                 });
+                TIED_EACH_LAST_KEY.with(|m| {
+                    m.borrow_mut().remove(&(vm as *const Vm as usize, id.0));
+                });
             }
             if let Some(pkg) = vm.stash_hash_pkg(id) {
                 vm.sync_stash_hash(pkg, id);
@@ -4151,7 +4185,7 @@ fn call_builtin_rest(
             vm.refresh_errno_hash_if_needed(id);
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 if ctx != Context::List && is_builtin_bool_context(vm, false) {
-                    return tied_hash_scalar_or_firstkey(vm, tie_obj);
+                    return tied_hash_scalar_or_firstkey(vm, id, tie_obj);
                 }
                 let mut val_list = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
@@ -4235,35 +4269,10 @@ fn call_builtin_rest(
             };
             vm.refresh_errno_hash_if_needed(id);
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
-                let started = vm.each_iters.contains_key(&id.0);
-                let key = if !started {
-                    match call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
-                        Some(r) => r?,
-                        None => Value::UNDEF,
-                    }
-                } else {
-                    match call_tied_method_opt(vm, tie_obj, SymId::NEXTKEY, &[Value::UNDEF], Context::Scalar) {
-                        Some(r) => r?,
-                        None => Value::UNDEF,
-                    }
-                };
-                if !key.is_defined(&vm.heap) {
-                    vm.each_iters.remove(&id.0);
-                    vm.list_buf.clear();
-                    return Ok(Value::UNDEF);
-                }
-                vm.each_iters.insert(id.0, 1);
-                if ctx == Context::List {
-                    let val = match call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[key], Context::Scalar) {
-                        Some(r) => r?,
-                        None => Value::UNDEF,
-                    };
-                    vm.list_buf.clear();
-                    vm.list_buf.push(key);
-                    vm.list_buf.push(val);
-                    return Ok(Value::from_i48_unchecked(2));
-                }
-                return Ok(key);
+                return builtin_each_tied_hash(vm, id, tie_obj, ctx);
+            }
+            if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
+                return builtin_each_tied_array(vm, id, tie_obj, ctx);
             }
             if matches!(vm.heap.get(id), Some(HeapObj::Array(_))) {
                 let idx = vm.each_iters.get(&id.0).copied().unwrap_or(0);
@@ -6049,13 +6058,16 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let old_opt = match target {
         TieTarget::Scalar(cid) => {
             if let Some(obj) = vm.get_tied_scalar(cid) {
-                let inner_refs = count_tied_inner_refs(vm, obj);
+                vm.heap.retain(obj);
+                let inner_refs = count_tied_inner_refs(vm, obj).saturating_sub(1);
                 let cnt_val = Value::from_i48_unchecked(inner_refs as i64);
-                if let Some(res) = call_tied_method_opt(vm, obj, untie_sym, &[cnt_val], Context::Void) {
+                let untie_res = call_tied_method_opt(vm, obj, untie_sym, &[cnt_val], Context::Void);
+                vm.remove_tied_scalar(cid);
+                vm.heap.release(obj);
+                if let Some(res) = untie_res {
                     let r = res?;
                     vm.heap.release(r);
                 }
-                vm.remove_tied_scalar(cid);
                 if inner_refs > 0 {
                     warn_untie_inner_refs(vm, inner_refs);
                 }
@@ -6063,7 +6075,18 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             return Ok(Value::ONE);
         }
         TieTarget::Array(aid) => vm.tied_arrays.remove_live(aid),
-        TieTarget::Hash(hid) => vm.tied_hashes.remove_live(hid),
+        TieTarget::Hash(hid) => {
+            if !vm.each_iters.is_empty() {
+                vm.each_iters.remove(&hid.0);
+                EACH_HASH_KEYS.with(|m| {
+                    m.borrow_mut().remove(&hid.0);
+                });
+                TIED_EACH_LAST_KEY.with(|m| {
+                    m.borrow_mut().remove(&(vm as *const Vm as usize, hid.0));
+                });
+            }
+            vm.tied_hashes.remove_live(hid)
+        }
         TieTarget::Handle(io_id) => vm.tied_handles.remove(&io_id),
     };
     if let Some(old) = old_opt {
@@ -16284,7 +16307,20 @@ fn resolve_fh_format_key(vm: &Vm, fh_opt: Option<Value>) -> (usize, u32, u32) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ensure_default_formfeed_init(vm: &mut Vm) {
+    let formfeed_sym = vm.interner.intern("^L");
+    if !vm.stashes.contains_key(&(SymId::MAIN, formfeed_sym)) {
+        let ff_init = vm.heap.alloc_str("\x0c".to_owned());
+        vm.set_global_scalar(SymId::MAIN, formfeed_sym, ff_init);
+        vm.heap.release(ff_init);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn save_selected_fh_format_state(vm: &mut Vm) -> (usize, u32, u32) {
+    ensure_default_formfeed_init(vm);
     let fh_key = resolve_fh_format_key(vm, None);
     let tilde = vm.interner.intern("~");
     let caret = vm.interner.intern("^");
@@ -16605,6 +16641,7 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
     let pct_sym = vm.interner.intern("%");
     let formfeed_sym = vm.interner.intern("^L");
     let acc_sym = vm.interner.intern("^A");
+    ensure_default_formfeed_init(vm);
     let lpp_v = vm.get_global_scalar(SymId::MAIN, eq_sym);
     let lines_per_page = if !is_selected_fh {
         saved_state
@@ -16620,6 +16657,7 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
     };
 
     let cur_minus_v = vm.get_global_scalar(SymId::MAIN, minus_sym);
+    let cur_pct_v = vm.get_global_scalar(SymId::MAIN, pct_sym);
     let state = saved_state.unwrap_or(FhFormatState {
         lines_left: 0,
         page_num: 0,
@@ -16629,13 +16667,21 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
         lines_per_page: None,
     });
     let mut lines_left = if !state.initialized {
-        0
+        if is_selected_fh && cur_minus_v.is_defined(&vm.heap) {
+            cur_minus_v.to_i64(&vm.heap)
+        } else {
+            0
+        }
     } else if is_selected_fh && cur_minus_v.is_defined(&vm.heap) {
         cur_minus_v.to_i64(&vm.heap)
     } else {
         state.lines_left
     };
-    let mut page_num = state.page_num;
+    let mut page_num = if is_selected_fh && cur_pct_v.is_defined(&vm.heap) {
+        cur_pct_v.to_i64(&vm.heap)
+    } else {
+        state.page_num
+    };
 
     let pre_acc_v = vm.get_global_scalar(SymId::MAIN, acc_sym);
     let pre_acc = if pre_acc_v.is_defined(&vm.heap) {
@@ -16659,43 +16705,90 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
     vm.set_global_scalar(SymId::MAIN, acc_sym, empty_acc);
     vm.heap.release(empty_acc);
 
-    let mut final_out = String::new();
-    for line in full_body.split_inclusive('\n') {
-        if lines_left <= 0 {
-            let mut top_lines = 0i64;
-            if let Some(top_closure) = top_closure_opt {
-                page_num += 1;
-                let pv = Value::from_i64(page_num, &mut vm.heap);
-                vm.set_global_scalar(SymId::MAIN, pct_sym, pv);
-                vm.heap.release(pv);
-                if page_num > 1 {
-                    let ff_v = vm.get_global_scalar(SymId::MAIN, formfeed_sym);
-                    if ff_v.is_defined(&vm.heap) {
-                        final_out.push_str(&ff_v.to_perl_string(&vm.heap, &vm.interner));
-                    } else {
-                        final_out.push('\x0c');
-                    }
-                }
-                let top_rendered = vm.call_value(top_closure, Vec::new(), Context::Scalar)?;
-                let top_str = top_rendered.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                vm.heap.release(top_rendered);
-                let clear_acc = vm.heap.alloc_str(String::new());
-                vm.set_global_scalar(SymId::MAIN, acc_sym, clear_acc);
-                vm.heap.release(clear_acc);
-                top_lines = top_str.bytes().filter(|&b| b == b'\n').count() as i64;
-                final_out.push_str(&top_str);
-            } else if vm.get_global_scalar(SymId::MAIN, pct_sym).is_undef() {
+    let print_fh = fh_arg.or(vm.selected_fh_ret);
+    let mut remaining: &str = &full_body;
+    let mut todo_lines = remaining.bytes().filter(|&b| b == b'\n').count() as i64;
+    let mut did_top = false;
+    while lines_left < todo_lines {
+        let Some(top_closure) = top_closure_opt else {
+            lines_left = lines_per_page;
+            if vm.get_global_scalar(SymId::MAIN, pct_sym).is_undef() {
                 let pv = Value::from_i64(page_num, &mut vm.heap);
                 vm.set_global_scalar(SymId::MAIN, pct_sym, pv);
                 vm.heap.release(pv);
             }
-            lines_left = (lines_per_page - top_lines).max(0);
+            break;
+        };
+        if did_top {
+            if lines_left <= 0 {
+                break;
+            }
+            let mut split_idx = 0usize;
+            let mut rem_n = lines_left;
+            for (idx, b) in remaining.bytes().enumerate() {
+                if b == b'\n' {
+                    rem_n -= 1;
+                    if rem_n == 0 {
+                        split_idx = idx + 1;
+                        break;
+                    }
+                }
+            }
+            if split_idx > 0 {
+                let chunk_val = vm.heap.alloc_str(remaining[..split_idx].to_owned());
+                let pr = call_builtin(vm, BuiltinId::Print, vec![chunk_val], print_fh, Context::Scalar);
+                vm.heap.release(chunk_val);
+                pr?;
+                remaining = &remaining[split_idx..];
+                todo_lines -= lines_left;
+            }
         }
-        final_out.push_str(line);
-        if line.ends_with('\n') && lines_left > 0 {
-            lines_left -= 1;
+        if lines_left >= 0 && page_num > 0 {
+            let ff_v = vm.get_global_scalar(SymId::MAIN, formfeed_sym);
+            let ff_str = if ff_v.is_defined(&vm.heap) {
+                ff_v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            } else {
+                "\x0c".to_owned()
+            };
+            if !ff_str.is_empty() {
+                let ff_val = vm.heap.alloc_str(ff_str);
+                let pr = call_builtin(vm, BuiltinId::Print, vec![ff_val], print_fh, Context::Scalar);
+                vm.heap.release(ff_val);
+                pr?;
+            }
+        }
+        lines_left = lines_per_page;
+        page_num += 1;
+        if is_selected_fh {
+            let mv = Value::from_i64(lines_left, &mut vm.heap);
+            vm.set_global_scalar(SymId::MAIN, minus_sym, mv);
+            vm.heap.release(mv);
+            let pv = Value::from_i64(page_num, &mut vm.heap);
+            vm.set_global_scalar(SymId::MAIN, pct_sym, pv);
+            vm.heap.release(pv);
+        }
+        did_top = true;
+        let top_rendered = vm.call_value(top_closure, Vec::new(), Context::Scalar)?;
+        let top_str = top_rendered.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        vm.heap.release(top_rendered);
+        let clear_acc = vm.heap.alloc_str(String::new());
+        vm.set_global_scalar(SymId::MAIN, acc_sym, clear_acc);
+        vm.heap.release(clear_acc);
+        let top_lines = top_str.bytes().filter(|&b| b == b'\n').count() as i64;
+        lines_left -= top_lines;
+        if is_selected_fh {
+            let mv = Value::from_i64(lines_left, &mut vm.heap);
+            vm.set_global_scalar(SymId::MAIN, minus_sym, mv);
+            vm.heap.release(mv);
+        }
+        if !top_str.is_empty() {
+            let top_val = vm.heap.alloc_str(top_str);
+            let pr = call_builtin(vm, BuiltinId::Print, vec![top_val], print_fh, Context::Scalar);
+            vm.heap.release(top_val);
+            pr?;
         }
     }
+    lines_left -= todo_lines;
 
     PER_FH_WRITE_STATE.with(|m| {
         let mut map = m.borrow_mut();
@@ -16717,8 +16810,7 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
         vm.heap.release(mv);
     }
 
-    let out_val = vm.heap.alloc_str(final_out);
-    let print_fh = fh_arg.or(vm.selected_fh_ret);
+    let out_val = vm.heap.alloc_str(remaining.to_owned());
     let res = call_builtin(vm, BuiltinId::Print, vec![out_val], print_fh, Context::Scalar);
     vm.heap.release(out_val);
     res
@@ -18097,9 +18189,11 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
                     }
                 }
                 Some(HeapObj::Glob(_)) => {
-                    let (old_s, old_a, old_h, old_c, old_i, old_f) =
+                    let (gpkg, gname, old_s, old_a, old_h, old_c, old_i, old_f) =
                         if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(tid) {
                             (
+                                g.package,
+                                g.name,
                                 g.scalar.take(),
                                 g.array.take(),
                                 g.hash.take(),
@@ -18108,7 +18202,7 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
                                 g.format.take(),
                             )
                         } else {
-                            (None, None, None, None, None, None)
+                            (SymId::EMPTY, SymId::EMPTY, None, None, None, None, None, None)
                         };
                     if let Some(id) = old_s { vm.heap.release_id(id); }
                     if let Some(id) = old_a { vm.heap.release_id(id); }
@@ -18116,6 +18210,16 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
                     if let Some(v) = old_c { vm.heap.release(v); }
                     if let Some(id) = old_i { vm.heap.release_id(id); }
                     if let Some(id) = old_f { vm.heap.release_id(id); }
+                    if gpkg == SymId::MAIN && gname == SymId::UNDERSCORE {
+                        let cid = vm.heap.alloc_cell(Value::UNDEF);
+                        if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(tid) {
+                            g.scalar = Some(cid);
+                        } else {
+                            vm.heap.release_id(cid);
+                        }
+                        vm.underscore_cell = cid;
+                        vm.underscore_array_undef = true;
+                    }
                 }
                 _ => {}
             }
@@ -18867,18 +18971,105 @@ fn vivify_selected_glob_io(vm: &mut Vm) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn tied_hash_scalar_or_firstkey(vm: &mut Vm, tie_obj: Value) -> VmResult<Value> {
+fn tied_hash_scalar_or_firstkey(vm: &mut Vm, hash_id: GcId, tie_obj: Value) -> VmResult<Value> {
     let scalar_sym = vm.interner.intern("SCALAR");
     if let Some(res) = call_tied_method_opt(vm, tie_obj, scalar_sym, &[], Context::Scalar) {
         return res;
+    }
+    if vm.each_iters.contains_key(&hash_id.0) {
+        return Ok(Value::ONE);
     }
     if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
         let first = first_res?;
         let has_any = first.is_defined(&vm.heap);
         vm.heap.release(first);
-        return Ok(if has_any { Value::ONE } else { Value::ZERO });
+        return Ok(if has_any { Value::ONE } else { Value::FALSE });
     }
-    Ok(Value::ZERO)
+    Ok(Value::FALSE)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn builtin_each_tied_hash(vm: &mut Vm, id: GcId, tie_obj: Value, ctx: Context) -> VmResult<Value> {
+    let vm_key = (vm as *const Vm as usize, id.0);
+    let started = vm.each_iters.contains_key(&id.0);
+    let key = if !started {
+        match call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
+            Some(r) => r?,
+            None => Value::UNDEF,
+        }
+    } else {
+        let prev_k_opt = TIED_EACH_LAST_KEY.with(|m| m.borrow().get(&vm_key).cloned());
+        let prev_val = match prev_k_opt {
+            Some(s) => vm.heap.alloc_str(s),
+            None => Value::UNDEF,
+        };
+        let next_res = call_tied_method_opt(vm, tie_obj, SymId::NEXTKEY, &[prev_val], Context::Scalar);
+        vm.heap.release(prev_val);
+        match next_res {
+            Some(r) => r?,
+            None => Value::UNDEF,
+        }
+    };
+    if !key.is_defined(&vm.heap) {
+        vm.each_iters.remove(&id.0);
+        TIED_EACH_LAST_KEY.with(|m| {
+            m.borrow_mut().remove(&vm_key);
+        });
+        vm.list_buf.clear();
+        return Ok(Value::UNDEF);
+    }
+    let key_str = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    TIED_EACH_LAST_KEY.with(|m| {
+        m.borrow_mut().insert(vm_key, key_str);
+    });
+    vm.each_iters.insert(id.0, 1);
+    if ctx == Context::List {
+        let val = match call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[key], Context::Scalar) {
+            Some(r) => r?,
+            None => Value::UNDEF,
+        };
+        vm.list_buf.clear();
+        vm.list_buf.push(key);
+        vm.list_buf.push(val);
+        return Ok(Value::from_i48_unchecked(2));
+    }
+    Ok(key)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn builtin_each_tied_array(vm: &mut Vm, id: GcId, tie_obj: Value, ctx: Context) -> VmResult<Value> {
+    let idx = vm.each_iters.get(&id.0).copied().unwrap_or(0);
+    let sz = match call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
+        Some(r) => {
+            let rv = r?;
+            let n = rv.to_i64(&vm.heap).max(0) as usize;
+            vm.heap.release(rv);
+            n
+        }
+        None => 0,
+    };
+    if idx >= sz {
+        vm.each_iters.remove(&id.0);
+        vm.list_buf.clear();
+        return Ok(Value::UNDEF);
+    }
+    vm.each_iters.insert(id.0, idx + 1);
+    let iv = Value::from_i48_unchecked(idx as i64);
+    if ctx == Context::List {
+        let val = match call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[iv], Context::Scalar) {
+            Some(r) => r?,
+            None => Value::UNDEF,
+        };
+        vm.list_buf.clear();
+        vm.list_buf.push(iv);
+        vm.list_buf.push(val);
+        return Ok(Value::from_i48_unchecked(2));
+    }
+    Ok(iv)
 }
 
 #[cold]
