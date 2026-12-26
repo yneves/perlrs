@@ -877,6 +877,32 @@ fn match_shorthand_cp(cp: u64, sh: u8, perl_d: bool) -> bool {
     }
 }
 
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn match_shorthand_cp_locale(cp: u64, sh: u8) -> bool {
+    if cp < 0x80 {
+        let b0 = cp as u8;
+        return match sh {
+            b'd' => b0.is_ascii_digit(),
+            b'D' => !b0.is_ascii_digit(),
+            b'w' => b0.is_ascii_alphanumeric() || b0 == b'_',
+            b'W' => !(b0.is_ascii_alphanumeric() || b0 == b'_'),
+            b's' => matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'),
+            b'S' => !matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'),
+            _ => false,
+        };
+    }
+    if cp <= 0xFF && !is_locale_utf8() {
+        return matches!(sh, b'D' | b'W' | b'S');
+    }
+    if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
+        let ch = unsafe { char::from_u32_unchecked(cp as u32) };
+        match_shorthand_char(ch, sh)
+    } else {
+        matches!(sh, b'D' | b'W' | b'S')
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -1050,6 +1076,8 @@ fn chars_eq_ci(a: char, b: char, mode: FoldMode) -> bool {
 enum BoundaryKind {
     Word,
     WordDefault,
+    WordLocale,
+    WordAscii,
     Grapheme,
     Line,
     Sentence,
@@ -1060,6 +1088,7 @@ enum BoundaryKind {
 enum MiniClassAtom {
     Shorthand(u8),
     ShorthandDefault(u8),
+    ShorthandLocale(u8),
     UnicodeProp(MiniPropKind, bool),
     Nested(Box<MiniClass>),
     /// Wraps a positive Unicode POSIX class under `/d`: suppresses matches for `0x80..=0xFF`
@@ -1074,6 +1103,7 @@ impl MiniClassAtom {
         match self {
             MiniClassAtom::Shorthand(sh) => match_shorthand_char(ch, *sh),
             MiniClassAtom::ShorthandDefault(sh) => match_shorthand_cp(ch as u64, *sh, true),
+            MiniClassAtom::ShorthandLocale(sh) => match_shorthand_cp_locale(ch as u64, *sh),
             MiniClassAtom::UnicodeProp(kind, neg) => match_mini_prop(ch, *kind, ci) != *neg,
             MiniClassAtom::Nested(cls) => cls.matches_char(ch),
             MiniClassAtom::DefaultGuard(cls, neg) => {
@@ -1098,6 +1128,7 @@ impl MiniClassAtom {
         match self {
             MiniClassAtom::Shorthand(sh) => match_shorthand_cp(cp, *sh, false),
             MiniClassAtom::ShorthandDefault(sh) => match_shorthand_cp(cp, *sh, true),
+            MiniClassAtom::ShorthandLocale(sh) => match_shorthand_cp_locale(cp, *sh),
             MiniClassAtom::UnicodeProp(kind, neg) => match_mini_prop_cp(cp, *kind, ci) != *neg,
             MiniClassAtom::Nested(cls) => cls.matches_cp(cp),
             MiniClassAtom::DefaultGuard(cls, neg) => cls.matches_cp(cp) != *neg,
@@ -2101,6 +2132,7 @@ enum MiniInst {
     SetExpr(Box<MiniSetExpr>),
     Shorthand(u8),
     ShorthandDefault(u8),
+    ShorthandLocale(u8),
     UnicodeProp(MiniPropKind, bool, bool), // (kind, neg, ci)
     AssertDefaultUtf8,
     AnchorStart { multiline: bool },
@@ -2362,6 +2394,7 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
             | MiniInst::SetExpr(_)
             | MiniInst::Shorthand(_)
             | MiniInst::ShorthandDefault(_)
+            | MiniInst::ShorthandLocale(_)
             | MiniInst::UnicodeProp(_, _, _) => {
                 min_l += 1;
                 max_l = max_l.map(|m| m.saturating_add(4));
@@ -2502,6 +2535,7 @@ fn measure_mini_max_chars(insts: &[MiniInst], start: usize, end: usize) -> Optio
             | MiniInst::SetExpr(_)
             | MiniInst::Shorthand(_)
             | MiniInst::ShorthandDefault(_)
+            | MiniInst::ShorthandLocale(_)
             | MiniInst::UnicodeProp(_, _, _) => {
                 max_c = max_c.saturating_add(1);
                 pc += 1;
@@ -2610,6 +2644,7 @@ struct MiniFlagFrame {
     x: bool,
     ascii_a: bool,
     perl_d: bool,
+    perl_l: bool,
     fold_mode: FoldMode,
 }
 
@@ -2646,6 +2681,7 @@ impl<'a> MiniCompiler<'a> {
             x: false,
             ascii_a: false,
             perl_d: false,
+            perl_l: false,
             fold_mode: FoldMode::Default,
         })
     }
@@ -2746,6 +2782,7 @@ impl<'a> MiniCompiler<'a> {
                     | MiniInst::SetExpr(_)
                     | MiniInst::Shorthand(_)
                     | MiniInst::ShorthandDefault(_)
+                    | MiniInst::ShorthandLocale(_)
                     | MiniInst::UnicodeProp(..)
             );
         let quant_cap = if is_simple_atom { 65534 } else { 32766 };
@@ -3258,6 +3295,7 @@ impl<'a> MiniCompiler<'a> {
                             x: false,
                             ascii_a: false,
                             perl_d: false,
+                            perl_l: false,
                             fold_mode: FoldMode::Default,
                         };
                     }
@@ -3277,6 +3315,7 @@ impl<'a> MiniCompiler<'a> {
                                     a_cnt = a_cnt.saturating_add(1);
                                     new_f.ascii_a = true;
                                     new_f.perl_d = false;
+                                    new_f.perl_l = false;
                                     if a_cnt >= 2 {
                                         new_f.fold_mode = FoldMode::AsciiAA;
                                     }
@@ -3284,16 +3323,19 @@ impl<'a> MiniCompiler<'a> {
                                 b'u' if !in_off => {
                                     new_f.ascii_a = false;
                                     new_f.perl_d = false;
+                                    new_f.perl_l = false;
                                     new_f.fold_mode = FoldMode::Default;
                                 }
                                 b'd' if !in_off => {
                                     new_f.ascii_a = false;
                                     new_f.perl_d = true;
+                                    new_f.perl_l = false;
                                     new_f.fold_mode = FoldMode::PerlDefault;
                                 }
                                 b'l' if !in_off => {
                                     new_f.ascii_a = false;
                                     new_f.perl_d = false;
+                                    new_f.perl_l = true;
                                     new_f.fold_mode = if is_locale_utf8() {
                                         FoldMode::Default
                                     } else {
@@ -4068,6 +4110,8 @@ impl<'a> MiniCompiler<'a> {
                     b'd' | b'D' | b'w' | b'W' | b's' | b'S' => {
                         if cur.perl_d {
                             atoms.push(MiniClassAtom::ShorthandDefault(next));
+                        } else if cur.perl_l {
+                            atoms.push(MiniClassAtom::ShorthandLocale(next));
                         } else {
                             atoms.push(MiniClassAtom::Shorthand(next));
                         }
@@ -4135,6 +4179,8 @@ impl<'a> MiniCompiler<'a> {
             b'd' | b'D' | b'w' | b'W' | b's' | b'S' => {
                 if cur.perl_d {
                     Some(vec![MiniInst::ShorthandDefault(b)])
+                } else if cur.perl_l {
+                    Some(vec![MiniInst::ShorthandLocale(b)])
                 } else {
                     Some(vec![MiniInst::Shorthand(b)])
                 }
@@ -4155,7 +4201,11 @@ impl<'a> MiniCompiler<'a> {
                     Some(vec![MiniInst::Boundary { kind, negated }])
                 } else {
                     Some(vec![MiniInst::Boundary {
-                        kind: if cur.perl_d {
+                        kind: if cur.ascii_a {
+                            BoundaryKind::WordAscii
+                        } else if cur.perl_l {
+                            BoundaryKind::WordLocale
+                        } else if cur.perl_d {
                             BoundaryKind::WordDefault
                         } else {
                             BoundaryKind::Word
@@ -4857,6 +4907,7 @@ impl<'a> MiniCompiler<'a> {
                             x: false,
                             ascii_a: false,
                             perl_d: false,
+                            perl_l: false,
                             fold_mode: FoldMode::Default,
                         };
                     }
@@ -4877,6 +4928,7 @@ impl<'a> MiniCompiler<'a> {
                                     a_cnt = a_cnt.saturating_add(1);
                                     new_f.ascii_a = true;
                                     new_f.perl_d = false;
+                                    new_f.perl_l = false;
                                     if a_cnt >= 2 {
                                         new_f.fold_mode = FoldMode::AsciiAA;
                                     }
@@ -4884,16 +4936,19 @@ impl<'a> MiniCompiler<'a> {
                                 b'u' if !in_off => {
                                     new_f.ascii_a = false;
                                     new_f.perl_d = false;
+                                    new_f.perl_l = false;
                                     new_f.fold_mode = FoldMode::Default;
                                 }
                                 b'd' if !in_off => {
                                     new_f.ascii_a = false;
                                     new_f.perl_d = true;
+                                    new_f.perl_l = false;
                                     new_f.fold_mode = FoldMode::PerlDefault;
                                 }
                                 b'l' if !in_off => {
                                     new_f.ascii_a = false;
                                     new_f.perl_d = false;
+                                    new_f.perl_l = true;
                                     new_f.fold_mode = if is_locale_utf8() {
                                         FoldMode::Default
                                     } else {
@@ -4963,6 +5018,7 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
             x: flags.3,
             ascii_a: flags.4,
             perl_d: false,
+            perl_l: false,
             fold_mode: if flags.4 { FoldMode::AsciiAA } else { FoldMode::Default },
         }],
         num_caps: 0,
@@ -5997,6 +6053,19 @@ fn is_perl_word_char_default(ch: char) -> bool {
 
 #[inline]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn is_perl_word_char_locale(ch: char) -> bool {
+    let cp = ch as u32;
+    if cp < 0x80 {
+        ch.is_ascii_alphanumeric() || ch == '_'
+    } else if cp <= 0xFF && !is_locale_utf8() {
+        false
+    } else {
+        is_perl_word_char(ch)
+    }
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> bool {
     match kind {
         BoundaryKind::Word => {
@@ -6053,6 +6122,42 @@ fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> boo
                     .map(is_perl_word_char_default)
                     .unwrap_or(false)
             };
+            before != after
+        }
+        BoundaryKind::WordLocale => {
+            if hay.is_empty() {
+                return false;
+            }
+            let before = if pos == 0 {
+                false
+            } else if hay[pos - 1] < 0x80 {
+                hay[pos - 1].is_ascii_alphanumeric() || hay[pos - 1] == b'_'
+            } else {
+                text[..pos]
+                    .chars()
+                    .next_back()
+                    .map(is_perl_word_char_locale)
+                    .unwrap_or(false)
+            };
+            let after = if pos >= hay.len() {
+                false
+            } else if hay[pos] < 0x80 {
+                hay[pos].is_ascii_alphanumeric() || hay[pos] == b'_'
+            } else {
+                text[pos..]
+                    .chars()
+                    .next()
+                    .map(is_perl_word_char_locale)
+                    .unwrap_or(false)
+            };
+            before != after
+        }
+        BoundaryKind::WordAscii => {
+            if hay.is_empty() {
+                return false;
+            }
+            let before = pos > 0 && (hay[pos - 1].is_ascii_alphanumeric() || hay[pos - 1] == b'_');
+            let after = pos < hay.len() && (hay[pos].is_ascii_alphanumeric() || hay[pos] == b'_');
             before != after
         }
         BoundaryKind::UnicodeWord => {
@@ -6409,6 +6514,7 @@ impl MiniProg {
                 | MiniInst::SetExpr(_)
                 | MiniInst::Shorthand(_)
                 | MiniInst::ShorthandDefault(_)
+                | MiniInst::ShorthandLocale(_)
                 | MiniInst::UnicodeProp(..) => {
                     min_len += 1;
                     max_len = max_len.map(|m| m + 4);
@@ -7096,6 +7202,16 @@ impl MiniProg {
                         break 'exec MiniOutcome::Backtrack;
                     };
                     if !match_shorthand_cp(cp, *sh, true) {
+                        break 'exec MiniOutcome::Backtrack;
+                    }
+                    pos += len;
+                    pc += 1;
+                }
+                MiniInst::ShorthandLocale(sh) => {
+                    let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
+                        break 'exec MiniOutcome::Backtrack;
+                    };
+                    if !match_shorthand_cp_locale(cp, *sh) {
                         break 'exec MiniOutcome::Backtrack;
                     }
                     pos += len;
@@ -7915,7 +8031,7 @@ impl RegexFlags {
 
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
-    fn is_locale(&self) -> bool {
+    pub fn is_locale(&self) -> bool {
         self.non_destructive
     }
 
@@ -8647,8 +8763,23 @@ pub fn normalize_perl_regex(
 ) -> (String, Vec<Option<String>>, bool, bool, bool) {
     let mut prefix = String::new();
     let f = flags.flag_string();
+    let has_word_bound = pattern.contains(r"\b") || pattern.contains(r"\B");
+    let has_locale_sensitive = has_word_bound
+        || pattern.contains(r"\w")
+        || pattern.contains(r"\W")
+        || pattern.contains(r"\d")
+        || pattern.contains(r"\D")
+        || pattern.contains(r"\s")
+        || pattern.contains(r"\S");
     let emit_l_prefix = flags.is_locale()
-        && (flags.case_insensitive || pattern.contains("(?i") || pattern.contains("(?^"));
+        && (flags.case_insensitive
+            || pattern.contains("(?i")
+            || pattern.contains("(?^")
+            || has_locale_sensitive);
+    let emit_a_prefix = flags.is_ascii_a()
+        && !flags.ascii_aa
+        && !flags.is_locale()
+        && has_word_bound;
     let emit_d_prefix = flags.translit_del
         && !flags.is_unicode_u()
         && !flags.is_locale()
@@ -8656,13 +8787,15 @@ pub fn normalize_perl_regex(
         && !flags.is_ascii_a()
         && pattern.len() <= 2048
         && !pattern.contains(r"\X");
-    if !f.is_empty() || emit_l_prefix || emit_d_prefix {
+    if !f.is_empty() || emit_l_prefix || emit_d_prefix || emit_a_prefix {
         prefix.push_str("(?");
         prefix.push_str(&f);
         if emit_l_prefix {
             prefix.push('l');
         } else if emit_d_prefix {
             prefix.push('d');
+        } else if emit_a_prefix {
+            prefix.push('a');
         }
         prefix.push(')');
     }
@@ -8709,7 +8842,7 @@ pub fn normalize_perl_regex(
     let mut last_was_keep = false;
     let mut last_atom_start = out.len();
     let mut needs_fancy = false;
-    let mut needs_perl_vm = flags.ascii_aa || emit_l_prefix || emit_d_prefix;
+    let mut needs_perl_vm = flags.ascii_aa || emit_l_prefix || emit_d_prefix || emit_a_prefix;
     let has_regex_set = pattern.contains("(?[");
     let mut has_huge_quant = false;
     let mut in_char_class = false;
@@ -8834,7 +8967,7 @@ pub fn normalize_perl_regex(
                                 b'S' => out.push_str(r"[^\x09\x0a\x0b\x0c\x0d\x20]"),
                                 _ => {}
                             }
-                        } else if cur_charset == CharsetMode::DefaultExplicit {
+                        } else if matches!(cur_charset, CharsetMode::DefaultExplicit | CharsetMode::Locale) {
                             out.push('\\');
                             out.push(next as char);
                         } else if next == b'w' {
@@ -9249,7 +9382,7 @@ pub fn normalize_perl_regex(
                             b'S' => out.push_str(r"[^\x09\x0a\x0b\x0c\x0d\x20]"),
                             _ => {}
                         }
-                    } else if cur_charset == CharsetMode::DefaultExplicit {
+                    } else if matches!(cur_charset, CharsetMode::DefaultExplicit | CharsetMode::Locale) {
                         out.push('\\');
                         out.push(next as char);
                     } else if next == b'w' {
@@ -9822,11 +9955,13 @@ pub fn normalize_perl_regex(
                                 needs_perl_vm = true;
                                 on.push('d');
                             } else if new_charset == CharsetMode::Locale
-                                && (on.contains('i') || pattern.contains("(?i"))
+                                && (on.contains('i') || pattern.contains("(?i") || has_locale_sensitive)
                             {
                                 needs_perl_vm = true;
                                 on.push('l');
-                            } else if new_charset == CharsetMode::Ascii && has_regex_set {
+                            } else if new_charset == CharsetMode::Ascii
+                                && (has_regex_set || has_word_bound)
+                            {
                                 needs_perl_vm = true;
                                 on.push('a');
                             }
@@ -10117,11 +10252,13 @@ pub fn normalize_perl_regex(
                                     needs_perl_vm = true;
                                     on.push('d');
                                 } else if new_charset == CharsetMode::Locale
-                                    && (eff_i || pattern.contains("(?i"))
+                                    && (eff_i || pattern.contains("(?i") || has_locale_sensitive)
                                 {
                                     needs_perl_vm = true;
                                     on.push('l');
-                                } else if new_charset == CharsetMode::Ascii && has_regex_set {
+                                } else if new_charset == CharsetMode::Ascii
+                                    && (has_regex_set || has_word_bound)
+                                {
                                     needs_perl_vm = true;
                                     on.push('a');
                                 }

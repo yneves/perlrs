@@ -1281,6 +1281,7 @@ fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
         || flags.extended
         || flags.ascii_aa
         || flags.is_ascii_a()
+        || flags.is_locale()
         || flags.non_destructive
         || flags.no_capture
     {
@@ -3005,6 +3006,7 @@ fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
         || flags.extended
         || flags.is_ascii_aa()
         || flags.is_ascii_a()
+        || flags.is_locale()
         || flags.non_destructive
         || !pattern.is_ascii()
     {
@@ -4042,6 +4044,8 @@ fn has_large_brace_quant(pattern: &str, max_allowed: usize) -> bool {
 fn can_skip_perl_vm_for_multiline_caret(pattern: &str, flags: RegexFlags) -> bool {
     if !flags.multiline
         || flags.is_ascii_aa()
+        || flags.is_ascii_a()
+        || flags.is_locale()
         || !pattern.contains('^')
         || pattern.contains("(?")
         || pattern.contains("(*")
@@ -15245,6 +15249,7 @@ impl CompiledRegex {
 
         let is_simple_unicode_prop = (!flags.is_ascii_a()
             && !flags.is_ascii_aa()
+            && !flags.is_locale()
             && !flags.non_destructive
             && !flags.extended
             && matches!(pattern, r"(\w+)" | r"(\d+)" | r"(\s+)"))
