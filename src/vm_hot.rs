@@ -4280,31 +4280,38 @@ impl VmHotExt for Vm {
                     self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return)
                 }
             } else {
+                let mut skip_slow = false;
                 let warn_res = match op {
-                    Op::JumpUnlessNumCmp { cmp: 4 | 5, a, b, .. } => {
+                    Op::JumpUnlessNumCmp { cmp: 4 | 5, a, b, .. }
+                    | Op::NumNe { a, b, .. } => {
                         maybe_warn_uninit_num_cmp_cold(self, fidx, fid, ip, base, a, b, op)
                     }
-                    Op::NumEq { a, b, .. } | Op::NumNe { a, b, .. } => {
-                        maybe_warn_uninit_num_cmp_cold(self, fidx, fid, ip, base, a, b, op)
+                    Op::NumEq { dst, a, b } => {
+                        skip_slow = try_num_eq_suppress_uninit_cold(self, fidx, base, dst, a, b);
+                        Ok(())
                     }
                     _ => Ok(()),
                 };
-                match warn_res {
-                    Ok(()) => {
-                        let taint_dst = if self.taint_mode != 0 {
-                            taint_op_dst_if_inputs_tainted_cold(self, base, op)
-                        } else {
-                            None
-                        };
-                        let r = self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return);
-                        if r.is_ok() {
-                            if let Some(tdst) = taint_dst {
-                                apply_taint_to_reg_cold(self, base, tdst);
+                if skip_slow {
+                    Ok(())
+                } else {
+                    match warn_res {
+                        Ok(()) => {
+                            let taint_dst = if self.taint_mode != 0 {
+                                taint_op_dst_if_inputs_tainted_cold(self, base, op)
+                            } else {
+                                None
+                            };
+                            let r = self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return);
+                            if r.is_ok() {
+                                if let Some(tdst) = taint_dst {
+                                    apply_taint_to_reg_cold(self, base, tdst);
+                                }
                             }
+                            r
                         }
-                        r
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
                 }
             };
 
@@ -4645,7 +4652,15 @@ fn try_foreach_iter_hole_alias_cold(
                     if *pkg == SymId::MAIN && *name == SymId::UNDERSCORE
             )
         });
-        if has_save_local && (uidx > 0 || vm.deleted_array_slots.contains_key(&src_arr_id)) {
+        let alias_active = if uidx == 0 {
+            vm.deleted_array_slots.contains_key(&src_arr_id)
+        } else {
+            matches!(
+                vm.heap.get(vm.underscore_cell),
+                Some(HeapObj::LvalueElem { container, is_hash: false, .. }) if *container == src_arr_id
+            )
+        };
+        if has_save_local && alias_active {
             let list_v = vm.reg_at(base + list_arr as usize);
             let list_len = list_v
                 .as_ref_target(&vm.heap)
@@ -4807,6 +4822,69 @@ fn try_jump_unwind_locals_cold(
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn should_warn_uninit_num_cmp_cold(vm: &Vm, fidx: usize) -> bool {
+    if vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap) {
+        return true;
+    }
+    if (vm.frame_at(fidx).warnings_mask & warn_flags::UNINITIALIZED) == 0 {
+        return false;
+    }
+    // `$^W` is false (e.g. `local $^W = 0;` under `-w`), yet `warnings_mask` still has
+    // `UNINITIALIZED` from `-w` compile-time initialization. Only warn if lexical
+    // `use warnings` actually emitted `Op::SetWarnings` enabling `UNINITIALIZED` in the
+    // current sub's file (or an enclosing eval caller's file).
+    let mut cur = fidx;
+    loop {
+        let cfid = vm.frames[cur].func_id as usize;
+        let sub = &vm.subs[cfid];
+        let file = sub.file;
+        let has_lex_warn = vm.subs.iter().any(|s| {
+            s.file == file
+                && s.ops.iter().any(|o| {
+                    matches!(o, Op::SetWarnings { mask } if (*mask & warn_flags::UNINITIALIZED) != 0)
+                })
+        });
+        if has_lex_warn {
+            return true;
+        }
+        if !sub.is_eval || cur == 0 {
+            break;
+        }
+        cur -= 1;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn try_num_eq_suppress_uninit_cold(
+    vm: &mut Vm,
+    fidx: usize,
+    base: usize,
+    dst: Reg,
+    a: Reg,
+    b: Reg,
+) -> bool {
+    let va = vm.reg_at(base + a as usize);
+    let vb = vm.reg_at(base + b as usize);
+    if !va.is_undef() && !vb.is_undef() {
+        return false;
+    }
+    if !vm.overloads.is_empty() && (va.is_heap() || vb.is_heap()) {
+        return false;
+    }
+    if should_warn_uninit_num_cmp_cold(vm, fidx) {
+        return false;
+    }
+    let eq = va.to_f64(&vm.heap) == vb.to_f64(&vm.heap);
+    vm.set_reg_owned(base, dst, if eq { Value::ONE } else { Value::FALSE });
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn maybe_warn_uninit_num_cmp_cold(
     vm: &mut Vm,
     fidx: usize,
@@ -4822,9 +4900,7 @@ fn maybe_warn_uninit_num_cmp_cold(
     if !va.is_undef() && !vb.is_undef() {
         return Ok(());
     }
-    let warn_on = (vm.frame_at(fidx).warnings_mask & warn_flags::UNINITIALIZED) != 0
-        || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
-    if !warn_on {
+    if !should_warn_uninit_num_cmp_cold(vm, fidx) {
         return Ok(());
     }
     let op_desc = match op {
