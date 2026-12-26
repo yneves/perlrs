@@ -174,6 +174,7 @@ pub struct Lexer {
     paren_is_cond: Vec<bool>,
     last_rparen_was_cond: bool,
     pending_line_file: Option<String>,
+    pending_semi: bool,
     utf8_mode: bool,
     pub warnings: Vec<(u32, String)>,
 }
@@ -209,6 +210,7 @@ impl Lexer {
             paren_is_cond: Vec::new(),
             last_rparen_was_cond: false,
             pending_line_file: None,
+            pending_semi: false,
             utf8_mode,
             warnings: Vec::new(),
         }
@@ -795,6 +797,15 @@ impl Lexer {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn next_token(&mut self) -> Result<Token, String> {
+        if self.pending_semi {
+            self.pending_semi = false;
+            self.expect_term = true;
+            self.prev_word = None;
+            return Ok(Token {
+                kind: TokenKind::Semi,
+                line: self.line,
+            });
+        }
         let pos_before_ws = self.pos;
         self.skip_ws_and_comments()?;
         let had_ws = self.pos > pos_before_ws;
@@ -856,6 +867,12 @@ impl Lexer {
         };
 
         let expect = self.expect_term;
+        if let Some(punct_ident) = self.try_lex_braced_punct_var(ch) {
+            return Ok(Token {
+                kind: punct_ident,
+                line,
+            });
+        }
         let kind = match ch {
             '(' => {
                 self.bump();
@@ -933,6 +950,19 @@ impl Lexer {
                     )
                 );
                 let is_stmt = self.last_rparen_was_cond || (!prev_tok_is_expr && !prev_word_is_expr);
+                if matches!(
+                    self.tokens.last().map(|t| &t.kind),
+                    Some(
+                        TokenKind::Dollar
+                            | TokenKind::At
+                            | TokenKind::Percent
+                            | TokenKind::Amp
+                            | TokenKind::Star
+                    )
+                ) && self.starts_with_block_label()
+                {
+                    self.pending_semi = true;
+                }
                 self.brace_is_stmt.push(is_stmt);
                 self.lex_sub_scopes.push(Vec::new());
                 self.last_rparen_was_cond = false;
@@ -985,6 +1015,16 @@ impl Lexer {
                     self.expect_term = true;
                     TokenKind::DoubleColon
                 } else {
+                    if expect
+                        && matches!(
+                            self.tokens.last().map(|t| &t.kind),
+                            None | Some(TokenKind::Semi | TokenKind::LBrace | TokenKind::LineFile(_))
+                        )
+                        && self.brace_is_stmt.last().copied().unwrap_or(true)
+                    {
+                        self.expect_term = true;
+                        return self.next_token();
+                    }
                     self.expect_term = true;
                     TokenKind::Colon
                 }
@@ -1157,7 +1197,15 @@ impl Lexer {
                         }))
                 {
                     let nc = self.peek().unwrap();
-                    if nc == '{' || nc == '$' {
+                    if nc == '{' {
+                        if let Some(ctrl_glob) = self.try_lex_braced_ctrl_glob() {
+                            self.expect_term = false;
+                            TokenKind::VarGlob(ctrl_glob)
+                        } else {
+                            self.expect_term = true;
+                            TokenKind::Star
+                        }
+                    } else if nc == '$' {
                         self.expect_term = true;
                         TokenKind::Star
                     } else if self.is_ident_start(nc) || nc == ':' {
@@ -1234,6 +1282,8 @@ impl Lexer {
                 }
             }
             '%' => {
+                let after_arrow =
+                    matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
                 let allow_unexpect_hash =
                     !expect && self.prev_allows_unexpect_sigil(had_ws, was_indirect_var);
                 self.bump();
@@ -1248,6 +1298,7 @@ impl Lexer {
                 } else if self.peek() == Some('{')
                     || self.peek() == Some('$')
                     || self.peek_after_ws_at(0) == Some('{')
+                    || (after_arrow && matches!(self.peek(), Some('[' | '*')))
                 {
                     self.expect_term = true;
                     TokenKind::Percent
@@ -1256,11 +1307,12 @@ impl Lexer {
                         .peek()
                         .map(|c| {
                             self.is_ident_start(c)
-                                || c == '!'
-                                || c == '+'
-                                || c == '-'
-                                || c == ':'
-                                || c == '^'
+                                || matches!(
+                                    c,
+                                    '!' | '+' | '-' | ':' | '^' | ';' | '_' | '?' | '@' | '"'
+                                        | '/' | '\\' | ',' | '.' | '|' | '&' | '`' | '\'' | '<'
+                                        | '>' | '~' | '[' | ']' | '}'
+                                )
                         })
                         .unwrap_or(false))
                     || (allow_unexpect_hash
@@ -1365,7 +1417,13 @@ impl Lexer {
                     // Check `$$` (PID) vs `$$ref` (deref)
                     if self.peek() == Some('$') {
                         let after = self.peek_at(1);
-                        let is_deref = matches!(after, Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '{' || c == '$');
+                        if after == Some('@') && self.paren_is_cond.is_empty() {
+                            return Err(format!(
+                                "syntax error at - line {}, near \"$$@\"",
+                                line
+                            ));
+                        }
+                        let is_deref = matches!(after, Some(c) if self.is_ident_start(c) || c.is_ascii_digit() || c == '{' || c == '$');
                         if is_deref {
                             self.expect_term = true;
                             TokenKind::Dollar
@@ -1375,12 +1433,16 @@ impl Lexer {
                             TokenKind::VarScalar("$".to_owned())
                         }
                     } else {
+                        if self.peek() == Some('{') {
+                            self.check_unclosed_or_invalid_dollar_brace(line)?;
+                        }
                         self.expect_term = true;
                         TokenKind::Dollar
                     }
                 } else {
                     let name = self.read_var_name('$');
                     if name.is_empty() {
+                        self.check_bare_dollar_syntax_err(line)?;
                         self.expect_term = true;
                         TokenKind::Dollar
                     } else {
@@ -1599,6 +1661,12 @@ impl Lexer {
                         TokenKind::Shl
                     }
                 } else if expect && self.looks_like_diamond() {
+                    if self.prev_word.as_deref() == Some("require") {
+                        return Err(format!(
+                            "<> at require-statement should be quotes at - line {}.",
+                            line
+                        ));
+                    }
                     let inner = self.read_diamond()?;
                     self.expect_term = false;
                     self.prev_word = None;
@@ -1692,7 +1760,7 @@ impl Lexer {
                 let before: String = self.chars[ls..self.pos].iter().collect();
                 let col = self.pos - ls + 1;
                 let code = other as u32;
-                let hex = if self.utf8_mode || code > 0xFF {
+                let hex = if (self.utf8_mode && (code == 0 || code >= 0x80)) || code > 0xFF {
                     format!("\\x{{{:x}}}", code)
                 } else {
                     format!("\\x{:02X}", code)
@@ -2275,11 +2343,12 @@ impl Lexer {
             }
             return "^".to_owned();
         }
-        // Single punctuation variable (`$_`, `$!`, `$@`, `$$`, `$/`, `$\`, `$,`, `$"`, `$|`, `$.`, `$&`, `` $` ``, `$'`, `$+`, `$?`, `$]`, `$(`, `$)`, etc.)
+        // Single punctuation variable (`$_`, `$!`, `$@`, `$$`, `$/`, `$\`, `$,`, `$"`, `$|`, `$.`, `$&`, `` $` ``, `$'`, `$+`, `$?`, `$]`, `$(`, `$)`, `$}`, etc.)
         if matches!(
             ch,
             '_' | '!' | '@' | '?' | '$' | '.' | '/' | '\\' | ',' | '"' | '|' | '&' | '`' | '\''
                 | '+' | '-' | ']' | '[' | ';' | ':' | '<' | '>' | '%' | '=' | '~' | '#' | '*'
+                | '}'
         ) || (sigil == '$' && matches!(ch, '(' | ')'))
             || (!self.utf8_mode && (0xA1..=0xFF).contains(&(ch as u32)) && ch != '\u{00AD}')
         {
@@ -2381,6 +2450,13 @@ impl Lexer {
         let word_start = self.pos;
         let word = self.read_qualified_ident_inner(after_arrow || after_sub);
 
+        if self.prev_word.as_deref() == Some("require") && self.peek() == Some('\0') {
+            return Err(format!(
+                "syntax error at - line {}, near \"{}\"",
+                self.line, word
+            ));
+        }
+
         if word.ends_with("::") && matches!(self.peek(), Some('$' | '@' | '%' | '&' | '*')) {
             return Err(format!("Bad name after {} at - line {}.", word, self.line));
         }
@@ -2478,7 +2554,15 @@ impl Lexer {
                     match after_ws_char {
                         Some('=') => self.peek_after_ws_at(1) != Some('>') && self.peek_after_ws_at(1) != Some('='),
                         Some('-') => self.peek_after_ws_at(1) != Some('>'),
-                        Some(';') => matches!(word.as_str(), "q" | "qq" | "qw" | "qx") || had_comment_or_nl,
+                        Some(';') => {
+                            matches!(word.as_str(), "q" | "qq" | "qw" | "qx")
+                                || had_comment_or_nl
+                                || (self.peek() == Some(';')
+                                    && self.has_enough_closing_delims(
+                                        ';',
+                                        if matches!(word.as_str(), "s" | "tr" | "y") { 2 } else { 1 },
+                                    ))
+                        }
                         Some(',') => self.peek() == Some(','),
                         Some(':') => {
                             let at_stmt_start = matches!(
@@ -2488,16 +2572,22 @@ impl Lexer {
                             let is_label = at_stmt_start
                                 && self.peek() == Some(':')
                                 && self.peek_at(1).map(|c| c.is_ascii_whitespace() || c == '{').unwrap_or(false);
-                            self.peek() == Some(':') && !is_label
+                            (self.peek() == Some(':')
+                                || matches!(
+                                    self.tokens.last().map(|t| &t.kind),
+                                    Some(TokenKind::MatchOp | TokenKind::NotMatch)
+                                ))
+                                && !is_label
                         }
                         Some(')') | Some('}') | Some(']') => false,
                         Some(c) if c.is_ascii_alphanumeric() || c == '_' => {
-                            matches!(word.as_str(), "m" | "s" | "tr" | "y" | "qr")
-                                && self.peek().map(|ch| ch.is_ascii_whitespace()).unwrap_or(false)
-                                && matches!(
-                                    self.tokens.last().map(|t| &t.kind),
-                                    Some(TokenKind::MatchOp | TokenKind::NotMatch)
-                                )
+                            self.peek().map(|ch| ch.is_ascii_whitespace()).unwrap_or(false)
+                                && ((matches!(word.as_str(), "m" | "s" | "tr" | "y" | "qr")
+                                    && matches!(
+                                        self.tokens.last().map(|t| &t.kind),
+                                        Some(TokenKind::MatchOp | TokenKind::NotMatch)
+                                    ))
+                                    || (expect && self.is_alnum_quotelike_delim(word.as_str(), c)))
                         }
                         Some(_) => true,
                         None => false,
@@ -2545,7 +2635,7 @@ impl Lexer {
             && word.as_bytes()[1].is_ascii_digit()
             && word[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
             && !followed_by_fat_arrow
-            && !matches!(self.prev_word.as_deref(), Some("goto" | "package" | "use" | "no" | "require" | "sub"))
+            && !matches!(self.prev_word.as_deref(), Some("goto" | "package" | "use" | "no" | "sub"))
         {
             let at_stmt_start = matches!(
                 self.tokens.last().map(|t| &t.kind),
@@ -2554,12 +2644,13 @@ impl Lexer {
             let is_label = at_stmt_start && after_ws_char == Some(':');
             let has_dot = self.peek() == Some('.')
                 && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false);
+            let is_require_bare_v = !has_dot && self.prev_word.as_deref() == Some("require");
             let is_hash_key_v = !has_dot
                 && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::LBrace))
                 && self.brace_is_stmt.last() == Some(&false)
                 && after_ws_char == Some('}');
             let is_declared_v_sub = !has_dot && self.declared_v_subs.iter().any(|s| s == &word);
-            if !is_label && !is_hash_key_v && !is_declared_v_sub && !word.contains("::") {
+            if !is_label && !is_require_bare_v && !is_hash_key_v && !is_declared_v_sub && !word.contains("::") {
                 let mut vs = String::new();
                 let first_seg: String = word[1..].chars().filter(|&c| c != '_').collect();
                 if let Ok(n) = first_seg.parse::<u32>() {
@@ -2989,7 +3080,7 @@ impl Lexer {
                     ));
                 }
             }
-            if ch == '{' && (code_brace_depth > 0 || out.ends_with("(?")) {
+            if ch == '{' && (code_brace_depth > 0 || out.ends_with("(?") || out.ends_with("(??")) {
                 code_brace_depth += 1;
             } else if ch == '}' && code_brace_depth > 0 {
                 code_brace_depth -= 1;
@@ -3055,6 +3146,12 @@ impl Lexer {
             return Err(format!(
                 "syntax error at - line {}, near \"{{}}\"\nExecution of - aborted due to compilation errors.",
                 rx_line
+            ));
+        }
+        if has_unclosed_var_bracket_subscript(&pattern) {
+            return Err(format!(
+                "Missing right curly or square bracket at - line {}, within pattern\nsyntax error at - line {}, at EOF\nExecution of - aborted due to compilation errors.",
+                rx_line, rx_line
             ));
         }
         let flags = self.read_regex_flags();
@@ -3518,9 +3615,14 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         if c == '"' {
                             in_dq = false;
                         }
-                    } else if c == '\'' {
+                    } else if c == '#' {
+                        while j < chars.len() && chars[j] != '\n' {
+                            j += 1;
+                        }
+                        continue;
+                    } else if c == '\'' && chars.get(j.wrapping_sub(1)) != Some(&'$') {
                         in_sq = true;
-                    } else if c == '"' {
+                    } else if c == '"' && chars.get(j.wrapping_sub(1)) != Some(&'$') {
                         in_dq = true;
                     } else if c == '{' {
                         depth += 1;
@@ -4996,6 +5098,319 @@ fn has_final_unescaped_dollar(raw: &str) -> bool {
             if bytes[i + 1] == b'$' {
                 i += 2;
                 continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+impl Lexer {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_lex_braced_punct_var(&mut self, ch: char) -> Option<TokenKind> {
+        if self.tokens.len() < 2
+            || !matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::LBrace)
+            || !matches!(
+                self.tokens[self.tokens.len() - 2].kind,
+                TokenKind::Dollar | TokenKind::At | TokenKind::Percent
+            )
+            || !matches!(
+                ch,
+                '$' | '@' | '%' | '*' | '&' | '+' | '-' | '!' | '?' | '/' | '\\' | ',' | '"'
+                    | '\'' | '`' | '|' | ';' | ':' | '=' | '~' | '<' | '>' | '[' | ']' | '('
+                    | ')' | '.'
+            )
+        {
+            return None;
+        }
+        let mut i = self.pos + 1;
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if self.chars.get(i) == Some(&'}') {
+            self.bump();
+            self.expect_term = false;
+            self.prev_word = None;
+            return Some(TokenKind::Ident(ch.to_string()));
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn starts_with_block_label(&self) -> bool {
+        let mut i = self.pos;
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(&first) = self.chars.get(i) else {
+            return false;
+        };
+        if !self.is_ident_start(first) {
+            return false;
+        }
+        let start = i;
+        i += 1;
+        while let Some(&c) = self.chars.get(i) {
+            if self.is_ident_cont(c) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let label_len = i - start;
+        if label_len == 2 || label_len == 3 || label_len == 5 {
+            let word: String = self.chars[start..i].iter().collect();
+            if matches!(word.as_str(), "sub" | "my" | "our" | "state") {
+                return false;
+            }
+        }
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        self.chars.get(i) == Some(&':') && self.chars.get(i + 1) != Some(&':')
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_lex_braced_ctrl_glob(&mut self) -> Option<String> {
+        let saved_pos = self.pos;
+        let saved_line = self.line;
+        if self.bump() != Some('{') {
+            return None;
+        }
+        while let Some(c) = self.peek() {
+            if c.is_ascii_whitespace() {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if self.peek() == Some('^') {
+            self.bump();
+            if let Some(c) = self.peek() {
+                if c.is_ascii_alphabetic() || matches!(c, '[' | '\\' | ']' | '^' | '_' | '?') {
+                    self.bump();
+                    let ctrl = if c == '?' {
+                        '\x7f'
+                    } else {
+                        ((c.to_ascii_uppercase() as u8) ^ 64) as char
+                    };
+                    let mut name = String::new();
+                    name.push(ctrl);
+                    while let Some(nc) = self.peek() {
+                        if self.is_ident_cont(nc) {
+                            name.push(nc);
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    while let Some(ws) = self.peek() {
+                        if ws.is_ascii_whitespace() {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    if self.peek() == Some('}') {
+                        self.bump();
+                        return Some(name);
+                    }
+                }
+            }
+        }
+        self.pos = saved_pos;
+        self.line = saved_line;
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_unclosed_or_invalid_dollar_brace(&self, line: u32) -> Result<(), String> {
+        let mut i = self.pos + 1;
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        match self.chars.get(i) {
+            None => Err(format!("syntax error at - line {}, at EOF", line)),
+            Some(&'=') => {
+                // POD directive inside `${ \n =pod ... =cut \n foo }` starts at column 0 (`\n=word`).
+                let preceded_by_nl = i > 0 && self.chars[i - 1] == '\n';
+                let followed_by_alpha = self
+                    .chars
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_alphabetic());
+                if preceded_by_nl && followed_by_alpha {
+                    return Ok(());
+                }
+                let mut j = i + 1;
+                while let Some(&c) = self.chars.get(j) {
+                    if c.is_ascii_whitespace() {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.chars.get(j) == Some(&'}') {
+                    Ok(())
+                } else {
+                    Err(format!("syntax error at - line {}, near \"${{ =\"", line))
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_bare_dollar_syntax_err(&self, line: u32) -> Result<(), String> {
+        let mut i = self.pos;
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        match self.chars.get(i) {
+            None => Err(format!("syntax error at - line {}, at EOF", line)),
+            Some(&'=') => Err(format!("syntax error at - line {}, near \"$ =\"", line)),
+            _ => Ok(()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn has_enough_closing_delims(&self, delim: char, needed: usize) -> bool {
+        let mut i = self.pos;
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if self.chars.get(i) != Some(&delim) {
+            return false;
+        }
+        i += 1;
+        let mut found = 0usize;
+        while let Some(&c) = self.chars.get(i) {
+            if c == '\\' && i + 1 < self.chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == delim {
+                found += 1;
+                if found >= needed {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn is_alnum_quotelike_delim(&self, op: &str, delim: char) -> bool {
+        let mut i = self.pos;
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if self.chars.get(i) != Some(&delim) {
+            return false;
+        }
+        if delim.is_ascii_alphabetic() {
+            let mut j = i;
+            while let Some(&c) = self.chars.get(j) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let next_word: String = self.chars[i..j].iter().collect();
+            if matches!(
+                next_word.as_str(),
+                "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or"
+                    | "xor" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "isa"
+            ) {
+                return false;
+            }
+        }
+        let needed = if matches!(op, "s" | "tr" | "y") { 2 } else { 1 };
+        self.has_enough_closing_delims(delim, needed)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn has_unclosed_var_bracket_subscript(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if matches!(chars[i], '$' | '@') && i + 2 < chars.len() {
+            let mut j = i + 1;
+            if chars[j].is_ascii_alphabetic() || chars[j] == '_' {
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&'[')
+                    && !matches!(chars.get(j + 1), Some('^' | ':' | '['))
+                {
+                    let mut k = j + 1;
+                    let mut depth = 1usize;
+                    while k < chars.len() && depth > 0 {
+                        if chars[k] == '\\' {
+                            k += 2;
+                            continue;
+                        }
+                        if chars[k] == '[' {
+                            depth += 1;
+                        } else if chars[k] == ']' {
+                            depth -= 1;
+                        }
+                        k += 1;
+                    }
+                    if depth > 0 {
+                        return true;
+                    }
+                }
             }
         }
         i += 1;

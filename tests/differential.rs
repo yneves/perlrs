@@ -3484,3 +3484,55 @@ fn wave2_round3_tz_nul_and_coderef_lvalue() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round4_svreadonly_threads_and_lvalue_chains() {
+    assert_matches_perl(
+        "wave2_round4_svreadonly_threads_and_lvalue_chains",
+        r#"
+            use strict;
+            use warnings;
+            use threads;
+            use threads::shared;
+
+            # GAP-10: Internals::SvREADONLY on uncaptured lexical scalar
+            my $ro_lex = "hi";
+            Internals::SvREADONLY($ro_lex, 1);
+            my $ro_flag = Internals::SvREADONLY($ro_lex) ? 1 : 0;
+            eval { $ro_lex = "no" };
+            my $ro_err = ($@ =~ /Modification of a read-only value attempted/) ? 1 : 0;
+            Internals::SvREADONLY($ro_lex, 0);
+            $ro_lex = "ok";
+
+            # GAP-04: threads parent/child global isolation, non-stalling lock(), share/is_shared on uncaptured lexical
+            our $iso_x = 1;
+            my $child_ret = threads->create(sub { $iso_x = 99; return $iso_x })->join;
+            my $parent_after = $iso_x;
+
+            my $v :shared = 10;
+            { lock($v); $v = 11; }
+            my $after_lock = threads->create(sub { $v + 31 })->join;
+
+            my $lex_sh = "hello";
+            share($lex_sh);
+            my $lex_is_sh = is_shared($lex_sh) ? 1 : 0;
+
+            # GAP-06: chained :lvalue argument aliasing
+            my $st = 20;
+            sub w2r4_get :lvalue { $st }
+            sub w2r4_id  :lvalue { ${\shift} }
+            sub w2r4_id1 :lvalue { $_[0] }
+            sub w2r4_inc :lvalue { ${\++$_[0]} }
+            w2r4_inc(w2r4_id(w2r4_get()));
+            my $lv1 = $st;
+            ++w2r4_inc(w2r4_id1(w2r4_id(w2r4_get())));
+            my $lv2 = $st;
+
+            print join("|",
+                "RO=$ro_flag:$ro_err:$ro_lex",
+                "THR=$child_ret:$parent_after:$after_lock:$lex_is_sh",
+                "LV=$lv1:$lv2",
+            ), "\n";
+        "#,
+    );
+}

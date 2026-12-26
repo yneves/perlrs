@@ -37,11 +37,13 @@ struct Latin1CacheSlot {
 #[derive(Clone, Default)]
 struct LastStatCache {
     valid: bool,
+    has_stat_type: bool,
     was_lstat: bool,
     errno: i32,
     fields: [i64; 13],
     last_path: Option<String>,
     last_io_id: Option<GcId>,
+    last_overloaded_obj: Option<Value>,
 }
 
 thread_local! {
@@ -276,6 +278,36 @@ pub(crate) fn resolve_io_id_ext(vm: &Vm, v: Value) -> Option<GcId> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn extract_glob_gc_id(vm: &Vm, v: Value) -> Option<GcId> {
+    let id = v.as_heap()?;
+    match vm.heap.get(id) {
+        Some(HeapObj::Glob(_)) => Some(id),
+        Some(HeapObj::Ref(tid) | HeapObj::WeakRef(tid, _)) => match vm.heap.get(*tid) {
+            Some(HeapObj::Glob(_)) => Some(*tid),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn set_glob_obj_io(vm: &mut Vm, gid: GcId, io_id: GcId) {
+    vm.heap.retain_id(io_id);
+    let old = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(gid) {
+        g.io.replace(io_id)
+    } else {
+        None
+    };
+    if let Some(o) = old {
+        vm.heap.release_id(o);
+    }
+}
+
 pub(crate) fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
     let io_val = Value::from_heap(io_id);
     if let Some((b, l)) = fh_arg.as_small_str() {
@@ -288,6 +320,10 @@ pub(crate) fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
         match vm.heap.get(id) {
             Some(HeapObj::ScalarCell(inner)) => {
                 let inner = *inner;
+                if let Some(gid) = extract_glob_gc_id(vm, inner) {
+                    set_glob_obj_io(vm, gid, io_id);
+                    return;
+                }
                 let sym_name = if inner.is_defined(&vm.heap)
                     && inner.as_ref_target(&vm.heap).is_none()
                     && !matches!(
@@ -312,6 +348,10 @@ pub(crate) fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
                 match vm.heap.get(tid) {
                     Some(HeapObj::ScalarCell(inner)) => {
                         let inner = *inner;
+                        if let Some(gid) = extract_glob_gc_id(vm, inner) {
+                            set_glob_obj_io(vm, gid, io_id);
+                            return;
+                        }
                         let sym_name = if inner.is_defined(&vm.heap)
                             && inner.as_ref_target(&vm.heap).is_none()
                             && !matches!(
@@ -436,6 +476,16 @@ fn read_lvalue_slot(vm: &Vm, v: Value) -> Value {
             let container = *container;
             let key = *key;
             let is_hash = *is_hash;
+            if !is_hash {
+                if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(container) {
+                    return *inner;
+                }
+                if let Some(HeapObj::Ref(tid)) = vm.heap.get(container) {
+                    if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(*tid) {
+                        return *inner;
+                    }
+                }
+            }
             if is_hash {
                 if key.is_small_str() {
                     return match vm.heap.get(container) {
@@ -481,6 +531,19 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
             let container = *container;
             let key = *key;
             let is_hash = *is_hash;
+            if !is_hash {
+                if matches!(vm.heap.get(container), Some(HeapObj::ScalarCell(_))) {
+                    vm.heap.cell_set(container, new_val);
+                    return;
+                }
+                if let Some(HeapObj::Ref(tid)) = vm.heap.get(container) {
+                    let tid = *tid;
+                    if matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_))) {
+                        vm.heap.cell_set(tid, new_val);
+                        return;
+                    }
+                }
+            }
             if is_hash {
                 let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
                 vm.heap.retain(new_val);
@@ -687,6 +750,7 @@ pub fn call_builtin(
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_print_slow(
     vm: &mut Vm,
     add_nl: bool,
@@ -757,6 +821,7 @@ fn builtin_print_slow(
     } else if !ors.is_empty() {
         out.push_str(&ors);
     }
+    warn_wide_char_in_print(vm, fh_val, &out);
     let bytes = format_bytes_for_io(vm, fh_val, &out, any_utf8);
     let fwd_fh = if let Some(f) = fh_val {
         let Some(io_id) = resolve_io_id_ext(vm, f) else {
@@ -830,6 +895,7 @@ fn builtin_bless_slow(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn call_builtin_rest(
     vm: &mut Vm,
     id: BuiltinId,
@@ -1171,6 +1237,8 @@ fn call_builtin_rest(
                             vm.heap.release(lno);
                         }
                     }
+                } else {
+                    vivify_unopened_tell_fh(vm, fh);
                 }
                 resolved
             } else {
@@ -1994,7 +2062,10 @@ fn call_builtin_rest(
         BuiltinId::Lc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let raw = v.to_perl_string(&vm.heap, &vm.interner);
-            let s = if vm.cur_use_locale() && !crate::stdlib::is_utf8_flagged(vm, v) {
+            let s = if vm.cur_use_locale()
+                && !crate::regex_engine::is_locale_utf8()
+                && !crate::stdlib::is_utf8_flagged(vm, v)
+            {
                 raw.to_ascii_lowercase()
             } else {
                 raw.to_lowercase()
@@ -2004,12 +2075,23 @@ fn call_builtin_rest(
         BuiltinId::Fc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            Ok(vm.heap.alloc_str(crate::value::perl_fc(&s)))
+            let out = if vm.cur_use_locale()
+                && !crate::regex_engine::is_locale_utf8()
+                && !crate::stdlib::is_utf8_flagged(vm, v)
+            {
+                s.to_ascii_lowercase()
+            } else {
+                crate::value::perl_fc(&s)
+            };
+            Ok(vm.heap.alloc_str(out))
         }
         BuiltinId::Uc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            let out = if vm.cur_use_locale() && !crate::stdlib::is_utf8_flagged(vm, v) {
+            let out = if vm.cur_use_locale()
+                && !crate::regex_engine::is_locale_utf8()
+                && !crate::stdlib::is_utf8_flagged(vm, v)
+            {
                 s.to_ascii_uppercase()
             } else if s.contains('\u{0345}') {
                 // Greek YPOGEGRAMMENI (\x{345}) moves after following combining marks before uppercasing to \x{399}
@@ -4019,16 +4101,18 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Sysopen => builtin_sysopen(vm, &args),
-        other => call_builtin_ext(vm, other, args, ctx),
+        other => call_builtin_ext(vm, other, args, fh_val, ctx),
     }
 }
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn call_builtin_ext(
     vm: &mut Vm,
     id: BuiltinId,
     args: Vec<Value>,
+    fh_val: Option<Value>,
     ctx: Context,
 ) -> VmResult<Value> {
     match id {
@@ -4429,7 +4513,7 @@ fn call_builtin_ext(
             Ok(Value::ONE)
         }
         BuiltinId::Formline => builtin_formline(vm, &args),
-        BuiltinId::Write => builtin_write(vm, &args),
+        BuiltinId::Write => builtin_write(vm, &args, fh_val),
         BuiltinId::Dbmopen => builtin_dbmopen(vm, &args),
         BuiltinId::Dbmclose => builtin_untie(vm, &args),
         BuiltinId::Readpipe => builtin_readpipe(vm, &args, ctx),
@@ -5009,6 +5093,7 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -5285,6 +5370,7 @@ fn extract_select_buf(vm: &Vm, arg: Value) -> SelectBuf {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
     let check_select_writable = |vm: &Vm, arg: Value, buf: &SelectBuf| -> VmResult<()> {
         if buf.as_slice().is_empty() {
@@ -6198,6 +6284,7 @@ pub fn perl_vec_set(s: &mut String, off: usize, bits: usize, val: u64) {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::ZERO);
@@ -6857,10 +6944,97 @@ enum StatOutcome {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn warn_wide_char_in_print(vm: &mut Vm, fh_val: Option<Value>, text: &str) {
+    if text.is_ascii() || !text.chars().any(|c| (c as u32) > 0xFF) {
+        return;
+    }
+    let io_id = fh_val
+        .and_then(|f| resolve_io_id_ext(vm, f))
+        .or(vm.selected_fh)
+        .or_else(|| vm.get_std_io(SymId::STDOUT));
+    let utf8_layer = io_id
+        .and_then(|id| match vm.heap.get(id) {
+            Some(HeapObj::Io(io)) => Some(io.utf8_layer),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let is_std_utf8 = (io_id.is_some()
+        && io_id == vm.get_std_io(SymId::STDOUT)
+        && (vm.unicode_flags & 2) != 0)
+        || (io_id.is_some()
+            && io_id == vm.get_std_io(SymId::STDERR)
+            && (vm.unicode_flags & 4) != 0);
+    if !utf8_layer && !is_std_utf8 {
+        let msg = format!(
+            "Wide character in print at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        );
+        let saved_list = std::mem::take(&mut vm.list_buf);
+        let saved_lw = vm.list_written;
+        let _ = vm.emit_runtime_warning(msg);
+        vm.list_buf = saved_list;
+        vm.list_written = saved_lw;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn vivify_unopened_tell_fh(vm: &mut Vm, fh: Value) {
+    let target = if let Some(id) = fh.as_heap() {
+        match vm.heap.get(id) {
+            Some(HeapObj::Glob(g)) => Some((g.package, g.name, vm.interner.resolve(g.name).to_owned())),
+            Some(HeapObj::Ref(tid)) => match vm.heap.get(*tid) {
+                Some(HeapObj::Glob(g)) => Some((g.package, g.name, vm.interner.resolve(g.name).to_owned())),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (pkg, sym, disp) = if let Some(t) = target {
+        t
+    } else {
+        let s = fh.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if s.is_empty() {
+            return;
+        }
+        let (p, n) = split_pkg_sym(vm, &s);
+        let d = vm.interner.resolve(n).to_owned();
+        (p, n, d)
+    };
+    let mut closed_io = IoObj::from_in_memory_read(Vec::new());
+    let _ = closed_io.close_io();
+    let io_id = vm.heap.alloc_io(closed_io);
+    vm.set_glob_io(pkg, sym, io_id);
+    vm.heap.release_id(io_id);
+    let warn_on = vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap)
+        || (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::IO) != 0;
+    if warn_on {
+        let w = format!(
+            "tell() on unopened filehandle {} at {} line {}.\n",
+            disp,
+            vm.current_file(),
+            vm.current_line()
+        );
+        let saved_list = std::mem::take(&mut vm.list_buf);
+        let saved_lw = vm.list_written;
+        let _ = vm.emit_runtime_warning(w);
+        vm.list_buf = saved_list;
+        vm.list_written = saved_lw;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> StatOutcome {
     if is_underscore_handle(vm, operand) {
         let cached = LAST_STAT.with(|c| c.borrow().clone());
-        if is_lstat && cached.valid && !cached.was_lstat {
+        if is_lstat && cached.has_stat_type && !cached.was_lstat {
             return StatOutcome::Croak(vm.err_at("The stat preceding lstat() wasn't an lstat"));
         }
         if !cached.valid {
@@ -6918,11 +7092,13 @@ fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> 
                 LAST_STAT.with(|c| {
                     *c.borrow_mut() = LastStatCache {
                         valid: true,
+                        has_stat_type: true,
                         was_lstat: false,
                         errno: 0,
                         fields,
                         last_path: None,
                         last_io_id: Some(io_id),
+                        last_overloaded_obj: None,
                     };
                 });
                 StatOutcome::Ok {
@@ -6935,11 +7111,13 @@ fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> 
                 LAST_STAT.with(|c| {
                     *c.borrow_mut() = LastStatCache {
                         valid: false,
+                        has_stat_type: true,
                         was_lstat: false,
                         errno: eno,
                         fields: [0; 13],
                         last_path: None,
                         last_io_id: None,
+                        last_overloaded_obj: None,
                     };
                 });
                 StatOutcome::Err(eno)
@@ -6951,11 +7129,13 @@ fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> 
         LAST_STAT.with(|c| {
             *c.borrow_mut() = LastStatCache {
                 valid: false,
+                has_stat_type: true,
                 was_lstat: false,
                 errno: 9,
                 fields: [0; 13],
                 last_path: None,
                 last_io_id: None,
+                last_overloaded_obj: None,
             };
         });
         return StatOutcome::Err(9);
@@ -6966,11 +7146,13 @@ fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> 
         LAST_STAT.with(|c| {
             *c.borrow_mut() = LastStatCache {
                 valid: false,
+                has_stat_type: true,
                 was_lstat: is_lstat,
                 errno: 2,
                 fields: [0; 13],
                 last_path: Some(path),
                 last_io_id: None,
+                last_overloaded_obj: None,
             };
         });
         return StatOutcome::Err(2);
@@ -6987,11 +7169,13 @@ fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> 
             LAST_STAT.with(|c| {
                 *c.borrow_mut() = LastStatCache {
                     valid: true,
+                    has_stat_type: true,
                     was_lstat: is_lstat,
                     errno: 0,
                     fields,
                     last_path: Some(path.clone()),
                     last_io_id: None,
+                    last_overloaded_obj: None,
                 };
             });
             StatOutcome::Ok {
@@ -7009,11 +7193,13 @@ fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> 
             LAST_STAT.with(|c| {
                 *c.borrow_mut() = LastStatCache {
                     valid: false,
+                    has_stat_type: true,
                     was_lstat: is_lstat,
                     errno: eno,
                     fields: [0; 13],
                     last_path: Some(path),
                     last_io_id: None,
+                    last_overloaded_obj: None,
                 };
             });
             StatOutcome::Err(eno)
@@ -7038,6 +7224,7 @@ fn builtin_stat_or_lstat(
                 vm.list_buf.push(Value::from_i64(f, &mut vm.heap));
             }
             if ctx == Context::List {
+                vm.list_written = true;
                 Ok(Value::from_i48_unchecked(13))
             } else {
                 Ok(Value::ONE)
@@ -7048,6 +7235,7 @@ fn builtin_stat_or_lstat(
             set_os_errno(vm, eno);
             vm.list_buf.clear();
             if ctx == Context::List {
+                vm.list_written = true;
                 Ok(Value::ZERO)
             } else {
                 Ok(Value::FALSE)
@@ -7058,9 +7246,27 @@ fn builtin_stat_or_lstat(
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn chdir_env_home_or_logdir(vm: &mut Vm) -> Option<String> {
+    let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
+    let HeapObj::Hash(m) = vm.heap.get(env_id)? else {
+        return None;
+    };
+    for key in ["HOME", "LOGDIR"] {
+        if let Some(v) = m.get_str(key) {
+            if v.is_defined(&vm.heap) {
+                return Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
 fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&arg) = args.first().filter(|v| v.is_defined(&vm.heap)) else {
-        let Ok(path) = std::env::var("HOME").or_else(|_| std::env::var("LOGDIR")) else {
+        let Some(path) = chdir_env_home_or_logdir(vm) else {
             set_os_errno(vm, 22);
             return Ok(Value::FALSE);
         };
@@ -7095,18 +7301,7 @@ fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             return Ok(Value::FALSE);
         }
         if is_dir {
-            let dir_path = DIR_PATHS.with(|m| m.borrow().get(&io_id.0).cloned());
-            if let Some(p) = dir_path {
-                return match std::env::set_current_dir(&p) {
-                    Ok(()) => Ok(Value::ONE),
-                    Err(e) => {
-                        set_os_errno(vm, e.raw_os_error().unwrap_or(9));
-                        Ok(Value::FALSE)
-                    }
-                };
-            }
-            set_os_errno(vm, 9);
-            return Ok(Value::FALSE);
+            return Err(vm.err_at("The dirfd function is unimplemented"));
         }
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         if let Some(fd) = fd_opt.filter(|&fd| fd >= 0) {
@@ -7159,6 +7354,7 @@ fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::ZERO);
@@ -7294,7 +7490,168 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn find_filetest_overload(vm: &mut Vm, v: Value, op: &str) -> Option<Value> {
+    if vm.overloads.is_empty() {
+        return None;
+    }
+    let tid = v.as_blessable_or_target(&vm.heap)?;
+    let pkg = vm.heap.blessed(tid)?;
+    let mro = vm.linear_isa(pkg);
+    for cls in mro {
+        if let Some(&h) = vm.overloads.get(&(cls, op.to_owned())) {
+            return Some(h);
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn invoke_filetest_x_overload(vm: &mut Vm, obj: Value, handler: Value, flag: char) -> Value {
+    let saved_list = std::mem::take(&mut vm.list_buf);
+    let saved_lw = vm.list_written;
+    vm.list_written = false;
+    let mut fbuf = [0u8; 4];
+    let fstr = flag.encode_utf8(&mut fbuf);
+    let flag_val = vm.heap.alloc_str(fstr.to_owned());
+    let is_clos = handler
+        .as_heap()
+        .and_then(|id| vm.heap.get(id))
+        .is_some_and(|o| matches!(o, HeapObj::Closure { .. }));
+    let res = if is_clos {
+        vm.heap.retain(obj);
+        vm.heap.retain(handler);
+        let r = vm.call_value(handler, vec![obj, flag_val, Value::UNDEF], Context::Scalar);
+        vm.heap.release(handler);
+        r
+    } else {
+        let mname = handler.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let msym = vm.interner.intern(&mname);
+        let r = call_tied_method_opt(vm, obj, msym, &[flag_val, Value::UNDEF], Context::Scalar)
+            .unwrap_or(Ok(Value::UNDEF));
+        vm.heap.release(flag_val);
+        r
+    };
+    for v in vm.list_buf.drain(..) {
+        vm.heap.release(v);
+    }
+    vm.list_buf = saved_list;
+    vm.list_written = saved_lw;
+    res.unwrap_or(Value::UNDEF)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn classify_filetest_fh(vm: &Vm, v: Value) -> Option<(bool, Option<String>)> {
+    let id = v.as_heap()?;
+    match vm.heap.get(id) {
+        Some(HeapObj::Glob(g)) => Some((true, Some(vm.interner.resolve(g.name).to_owned()))),
+        // Lexical fh (`open my $gv`) stores `HeapObj::Io` directly (`ref($gv) eq 'GLOB'`),
+        // whereas `*FH{IO}` stores `HeapObj::Ref(Io)` (`ref($io) eq 'IO'`).
+        Some(HeapObj::Io(_)) => Some((true, None)),
+        Some(HeapObj::Ref(tid) | HeapObj::WeakRef(tid, _)) => match vm.heap.get(*tid) {
+            Some(HeapObj::Glob(g)) => Some((true, Some(vm.interner.resolve(g.name).to_owned()))),
+            Some(HeapObj::Io(_)) => Some((false, None)),
+            Some(HeapObj::ScalarCell(inner)) => match inner.as_heap().and_then(|iid| vm.heap.get(iid)) {
+                Some(HeapObj::Glob(g)) => Some((true, Some(vm.interner.resolve(g.name).to_owned()))),
+                Some(HeapObj::Io(_)) => Some((false, None)),
+                _ => None,
+            },
+            _ => None,
+        },
+        Some(HeapObj::ScalarCell(inner)) => classify_filetest_fh(vm, *inner),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn eval_file_test_l_on_fh(vm: &mut Vm, operand: Value, fh_name: Option<String>) -> Value {
+    let warn_on = vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap)
+        || (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::IO) != 0;
+    if warn_on {
+        let w = if let Some(name) = fh_name {
+            format!(
+                "-l on filehandle {} at {} line {}.\n",
+                name,
+                vm.current_file(),
+                vm.current_line()
+            )
+        } else {
+            format!(
+                "-l on filehandle at {} line {}.\n",
+                vm.current_file(),
+                vm.current_line()
+            )
+        };
+        let saved_list = std::mem::take(&mut vm.list_buf);
+        let saved_lw = vm.list_written;
+        let _ = vm.emit_runtime_warning(w);
+        vm.list_buf = saved_list;
+        vm.list_written = saved_lw;
+    }
+    let path = operand.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let sv = vm.heap.alloc_str(path);
+    let r = eval_file_test_core(vm, 'l', sv);
+    vm.heap.release(sv);
+    r
+}
+
+#[cold]
+#[inline(never)]
 pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
+    if is_underscore_handle(vm, operand) {
+        let prev_ov = LAST_STAT.with(|c| c.borrow().last_overloaded_obj);
+        if let Some(prev_obj) = prev_ov {
+            if let Some(h) = find_filetest_overload(vm, prev_obj, "-X") {
+                return invoke_filetest_x_overload(vm, prev_obj, h, flag);
+            }
+        }
+    } else if !vm.overloads.is_empty() && vm.is_overloaded(operand) {
+        if let Some(h) = find_filetest_overload(vm, operand, "-X") {
+            LAST_STAT.with(|c| {
+                let mut b = c.borrow_mut();
+                b.valid = false;
+                b.last_overloaded_obj = Some(operand);
+            });
+            return invoke_filetest_x_overload(vm, operand, h, flag);
+        }
+        let fh_kind = classify_filetest_fh(vm, operand);
+        let should_stringify = match fh_kind {
+            None => true,
+            // Blessed GLOB: only -l stringifies; all other ops test the handle
+            Some((true, _)) => flag == 'l',
+            // Blessed IO: -l, -t, -T, -B stringify; other ops test the handle
+            Some((false, _)) => matches!(flag, 'l' | 't' | 'T' | 'B'),
+        };
+        if should_stringify {
+            if let Ok(s) = vm.overload_to_perl_string(operand) {
+                let sv = vm.heap.alloc_str(s);
+                let r = eval_file_test_core(vm, flag, sv);
+                vm.heap.release(sv);
+                return r;
+            }
+            return Value::UNDEF;
+        }
+    }
+
+    if flag == 'l' && !is_underscore_handle(vm, operand) {
+        if let Some((_, fh_name)) = classify_filetest_fh(vm, operand) {
+            return eval_file_test_l_on_fh(vm, operand, fh_name);
+        }
+    }
+
+    eval_file_test_core(vm, flag, operand)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn eval_file_test_core(vm: &mut Vm, flag: char, operand: Value) -> Value {
     if flag == 't' {
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         {
@@ -7479,13 +7836,32 @@ pub fn eval_file_test(vm: &mut Vm, flag: char, operand: Value) -> Value {
                         _ => (None, None),
                     };
                     if let (Some(fd), Some(pos)) = (fd_opt, pos_opt) {
-                        let mut buf = [0u8; 512];
-                        let n = unsafe { pread(fd, buf.as_mut_ptr(), buf.len(), pos as i64) };
-                        if n >= 0 {
-                            Ok(buf[..n as usize].to_vec())
+                        let same_file = if used_underscore {
+                            use std::os::unix::io::FromRawFd;
+                            let f = unsafe { fs::File::from_raw_fd(fd) };
+                            let ok = f
+                                .metadata()
+                                .map(|m| m.dev() as i64 == fields[0] && m.ino() as i64 == fields[1])
+                                .unwrap_or(false);
+                            std::mem::forget(f);
+                            ok
                         } else {
-                            // Non-seekable fd (e.g. /dev/null or pipe)
-                            Ok(Vec::new())
+                            true
+                        };
+                        if !same_file {
+                            LAST_STAT.with(|c| {
+                                c.borrow_mut().valid = false;
+                            });
+                            Err(9)
+                        } else {
+                            let mut buf = [0u8; 512];
+                            let n = unsafe { pread(fd, buf.as_mut_ptr(), buf.len(), pos as i64) };
+                            if n >= 0 {
+                                Ok(buf[..n as usize].to_vec())
+                            } else {
+                                // Non-seekable fd (e.g. /dev/null or pipe)
+                                Ok(Vec::new())
+                            }
                         }
                     } else {
                         Err(9)
@@ -7624,6 +8000,7 @@ fn parse_checked_fmt_u64(bytes: &[u8], i: &mut usize) -> Result<Option<u64>, ()>
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_int_with_prec(
     spec: char,
     val_u: u64,
@@ -7817,6 +8194,7 @@ pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> 
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmResult<String> {
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len() + 16);
@@ -8474,6 +8852,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_hex_float(f: f64, prec: Option<usize>, alt_form: bool, plus_sign: bool, space_sign: bool) -> String {
     let sign = if f.is_sign_negative() {
         "-"
@@ -8784,6 +9163,7 @@ fn promote_bytes_to_utf8_chars(out_bytes: &mut Vec<u8>, out_chars: &mut String, 
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_pack_slice(
     vm: &Vm,
     chars: &[char],
@@ -9139,6 +9519,7 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn unpack_one_int(bytes: &[u8], pos: &mut usize, ch: char, endian: PackEndian) -> Option<i128> {
     match ch {
         'C' => {
@@ -9266,6 +9647,7 @@ fn unpack_one_int(bytes: &[u8], pos: &mut usize, ch: char, endian: PackEndian) -
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_unpack_slice(
     vm: &mut Vm,
     chars: &[char],
@@ -10285,23 +10667,54 @@ fn builtin_msgrcv(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&pic_v) = args.first() else {
         return Ok(Value::ONE);
     };
-    let pic = pic_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let mut vals: Vec<String> = args
-        .iter()
-        .skip(1)
-        .map(|&v| read_lvalue_slot(vm, v).to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .collect();
+    let pic = if !vm.overloads.is_empty() && vm.is_overloaded(pic_v) {
+        vm.overload_to_perl_string(pic_v)?
+    } else {
+        pic_v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    };
+    let mut vals: Vec<String> = Vec::with_capacity(args.len().saturating_sub(1));
+    for &v in args.iter().skip(1) {
+        let fetched = if let Some(cid) = v.as_heap().filter(|&id| {
+            matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_)))
+                && vm.get_tied_scalar(id).is_some()
+        }) {
+            Some(vm.read_cell_maybe_tied(cid)?)
+        } else {
+            None
+        };
+        let eff = fetched.unwrap_or_else(|| read_lvalue_slot(vm, v));
+        let s = if !vm.overloads.is_empty() && vm.is_overloaded(eff) {
+            vm.overload_to_perl_string(eff)?
+        } else {
+            eff.to_perl_string(&vm.heap, &vm.interner).into_owned()
+        };
+        if let Some(fv) = fetched {
+            vm.heap.release(fv);
+        }
+        vals.push(s);
+    }
     let orig_vals = vals.clone();
     let formatted = crate::perlfunc_ext::format_picture(&pic, &mut vals);
     // Write back any mutated `^<<<`/`^>>>`/`^|||` fill-mode remainders to Perl lvalues
     for (idx, (&arg_v, new_s)) in args.iter().skip(1).zip(vals.into_iter()).enumerate() {
         if new_s != orig_vals[idx] {
             let nv = vm.heap.alloc_str(new_s);
-            write_lvalue_slot(vm, arg_v, nv);
+            let is_tied = arg_v.as_heap().is_some_and(|id| {
+                matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_)))
+                    && vm.get_tied_scalar(id).is_some()
+            });
+            if is_tied {
+                vm.write_lvalue_target(arg_v, nv)?;
+            } else {
+                write_lvalue_slot(vm, arg_v, nv);
+            }
             vm.heap.release(nv);
         }
     }
@@ -10319,19 +10732,50 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
-fn builtin_write(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
-    let fh_arg = args.first().copied();
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn extract_write_glob_name(vm: &Vm, v: Value) -> Option<String> {
+    let id = v.as_heap()?;
+    match vm.heap.get(id) {
+        Some(HeapObj::Glob(g)) => Some(format!(
+            "{}::{}",
+            vm.interner.resolve(g.package),
+            vm.interner.resolve(g.name)
+        )),
+        Some(HeapObj::Ref(tid) | HeapObj::WeakRef(tid, _)) => match vm.heap.get(*tid) {
+            Some(HeapObj::Glob(g)) => Some(format!(
+                "{}::{}",
+                vm.interner.resolve(g.package),
+                vm.interner.resolve(g.name)
+            )),
+            Some(HeapObj::ScalarCell(inner)) => extract_write_glob_name(vm, *inner),
+            _ => None,
+        },
+        Some(HeapObj::ScalarCell(inner)) => extract_write_glob_name(vm, *inner),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult<Value> {
+    let fh_arg = fh_val.or_else(|| args.first().copied());
     let fmt_name = if let Some(fh) = fh_arg {
-        let s = fh.to_perl_string(&vm.heap, &vm.interner).into_owned();
-        if !s.is_empty() && !s.starts_with("GLOB(") && !s.starts_with("IO::") {
-            s
+        if let Some(gname) = extract_write_glob_name(vm, fh) {
+            gname
         } else {
-            let tilde = vm.interner.intern("~");
-            let v = vm.get_global_scalar(SymId::MAIN, tilde);
-            if v.is_undef() {
-                "STDOUT".to_owned()
+            let s = fh.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let s_clean = s.strip_prefix('*').unwrap_or(&s);
+            if !s_clean.is_empty() && !s_clean.starts_with("GLOB(") && !s_clean.starts_with("IO::") {
+                s_clean.to_owned()
             } else {
-                v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                let tilde = vm.interner.intern("~");
+                let v = vm.get_global_scalar(SymId::MAIN, tilde);
+                if v.is_undef() {
+                    "STDOUT".to_owned()
+                } else {
+                    v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                }
             }
         }
     } else {
@@ -10349,7 +10793,9 @@ fn builtin_write(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let top_v = vm.get_global_scalar(SymId::MAIN, caret);
     if !top_v.is_undef() {
         let top_name = top_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-        if !top_name.is_empty() && top_name != "STDOUT_TOP" && !top_name.ends_with("_TOP") {
+        if top_name.is_empty() {
+            return Err("Undefined top format \"\"".to_owned());
+        } else if top_name != "STDOUT_TOP" && !top_name.ends_with("_TOP") {
             let (tpkg, tsym) = split_pkg_sym(vm, &top_name);
             let has_top = vm.formats.contains_key(&(tpkg, tsym))
                 || vm.formats.contains_key(&(cur_pkg, tsym))
@@ -10760,6 +11206,9 @@ fn builtin_utime(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::from_i64(count, &mut vm.heap))
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_readpipe(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
     let cmd = if let Some(&a) = args.first() {
         a.to_perl_string(&vm.heap, &vm.interner).into_owned()

@@ -1425,15 +1425,31 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                 if c == '@' || c == '^' {
                     let is_fill = c == '^';
                     let next = chars.get(i + 1).copied();
-                    if !is_fill && next == Some('*') {
-                        let v = values.get(val_idx).cloned().unwrap_or_default();
-                        if !v.trim().is_empty() {
-                            any_nonblank_field = true;
-                        }
-                        if let Some(stripped) = v.strip_suffix('\n') {
-                            rendered.push_str(stripped);
+                    if next == Some('*') {
+                        if is_fill {
+                            any_fill_field = true;
+                            if let Some(slot) = values.get_mut(val_idx) {
+                                if !slot.is_empty() {
+                                    any_nonblank_field = true;
+                                    if let Some(nl) = slot.find('\n') {
+                                        rendered.push_str(&slot[..nl]);
+                                        *slot = slot[nl + 1..].to_owned();
+                                    } else {
+                                        rendered.push_str(slot);
+                                        slot.clear();
+                                    }
+                                }
+                            }
                         } else {
-                            rendered.push_str(&v);
+                            let v = values.get(val_idx).cloned().unwrap_or_default();
+                            if !v.trim().is_empty() {
+                                any_nonblank_field = true;
+                            }
+                            if let Some(stripped) = v.strip_suffix('\n') {
+                                rendered.push_str(stripped);
+                            } else {
+                                rendered.push_str(&v);
+                            }
                         }
                         val_idx += 1;
                         i += 2;

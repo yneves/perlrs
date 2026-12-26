@@ -60,6 +60,7 @@ pub struct RunConfig {
     pub version_query: Option<String>,
     pub gc_stats: bool,
     pub disasm: bool,
+    pub debug_flags: u32,
     pub perl5db_code: Option<String>,
 }
 
@@ -168,7 +169,11 @@ impl RunConfig {
                             }
                             args[i].clone()
                         };
-                        let sep = if sep.starts_with('/') && sep.ends_with('/') && sep.len() >= 2 {
+                        let sep = if sep.len() >= 2
+                            && ((sep.starts_with('/') && sep.ends_with('/'))
+                                || (sep.starts_with('\'') && sep.ends_with('\''))
+                                || (sep.starts_with('"') && sep.ends_with('"')))
+                        {
                             sep[1..sep.len() - 1].to_owned()
                         } else {
                             sep
@@ -362,7 +367,11 @@ impl RunConfig {
                         j = k;
                         continue;
                     }
-                    'D' => break,
+                    'D' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        cfg.debug_flags |= parse_debug_switch(&rest);
+                        break;
+                    }
                     other => {
                         if in_shebang {
                             let sname = shebang_script.unwrap_or("-e");
@@ -405,15 +414,36 @@ impl RunConfig {
             return Ok(());
         }
         let mut sw_args: Vec<String> = Vec::new();
+        let mut expect_arg = false;
         for tok in parts {
-            if tok.starts_with('#') {
-                break;
-            }
-            if tok == "--" {
-                break;
-            }
-            if tok.starts_with('-') {
+            if !expect_arg {
+                if tok.starts_with('#') || tok == "--" {
+                    break;
+                }
+                if !tok.starts_with('-') {
+                    continue;
+                }
+                if let Some(last) = tok[1..].chars().last() {
+                    if matches!(last, 'I' | 'F') && !tok[1..].contains(':') {
+                        let prefix = &tok[1..tok.len() - last.len_utf8()];
+                        if !prefix.contains('I')
+                            && !prefix.contains('F')
+                            && !prefix.contains('i')
+                            && !prefix.contains('x')
+                            && !prefix.contains('C')
+                            && !prefix.contains('D')
+                            && !prefix.contains('d')
+                            && !prefix.contains('M')
+                            && !prefix.contains('m')
+                        {
+                            expect_arg = true;
+                        }
+                    }
+                }
                 sw_args.push(tok.to_owned());
+            } else {
+                sw_args.push(tok.to_owned());
+                expect_arg = false;
             }
         }
         if sw_args.is_empty() {
@@ -486,6 +516,7 @@ impl RunConfig {
         if sb.debugger_threaded {
             self.debugger_threaded = true;
         }
+        self.debug_flags |= sb.debug_flags;
         self.inc_dirs.extend(sb.inc_dirs);
         self.preload_mods.extend(sb.preload_mods);
         Ok(())
@@ -569,10 +600,8 @@ impl RunConfig {
 
         // Wrap body in `-n` / `-p` / `-a` / `-l` loop if requested (preserving __DATA__/__END__)
         if self.loop_n || self.loop_p {
-            let (code_part, data_tail) = if let Some(pos) =
-                body.find("\n__DATA__").or_else(|| body.find("\n__END__"))
-            {
-                (&body[..pos], &body[pos..])
+            let (code_part, data_tail) = if body.contains("__DATA__") || body.contains("__END__") {
+                split_data_section(&body)
             } else {
                 (body.as_str(), "")
             };
@@ -595,14 +624,19 @@ impl RunConfig {
                 }
             }
             let cont = if self.loop_p {
-                " continue { print; }"
+                " continue { die \"-p destination: $!\\n\" unless print; }"
+            } else {
+                ""
+            };
+            let data_sep = if !data_tail.is_empty() && !data_tail.starts_with('\n') {
+                "\n"
             } else {
                 ""
             };
             let escaped_name = escape_line_filename(&name);
             body = format!(
-                "{}LINE: while (<>) {{\n{}#line 1 \"{}\"\n{}\n}}{}{}",
-                loop_prefix, preamble, escaped_name, code_part, cont, data_tail
+                "{}LINE: while (<>) {{\n{}#line 1 \"{}\"\n{}\n}}{}{}{}",
+                loop_prefix, preamble, escaped_name, code_part, cont, data_sep, data_tail
             );
         }
 
@@ -613,6 +647,23 @@ impl RunConfig {
 
         Ok((body, name))
     }
+}
+
+#[cold]
+#[inline(never)]
+fn split_data_section(body: &str) -> (&str, &str) {
+    let mut offset = 0usize;
+    for line in body.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(&['\r', '\n'][..]);
+        if stripped == "__DATA__" || stripped == "__END__" {
+            if offset > 0 && body.as_bytes()[offset - 1] == b'\n' {
+                return (&body[..offset - 1], &body[offset - 1..]);
+            }
+            return (&body[..offset], &body[offset..]);
+        }
+        offset += line.len();
+    }
+    (body, "")
 }
 
 #[cold]
@@ -890,6 +941,7 @@ fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> 
     if opt.debugger_threaded {
         cfg.debugger_threaded = true;
     }
+    cfg.debug_flags |= opt.debug_flags;
     cfg.inc_dirs.extend(opt.inc_dirs);
     cfg.preload_mods.extend(opt.preload_mods);
     Ok(())
@@ -1233,27 +1285,28 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
             }
             let body = &a[1..];
             if let Some((name, val)) = body.split_once('=') {
-                let sym = vm.interner.intern(name);
+                let norm = name.replace('-', "_");
+                let sym = vm.interner.intern(&norm);
                 let sv = vm.heap.alloc_str(val.to_owned());
                 vm.set_global_scalar(SymId::MAIN, sym, sv);
                 vm.heap.release(sv);
             } else {
-                let sym = vm.interner.intern(body);
+                let norm = body.replace('-', "_");
+                let sym = vm.interner.intern(&norm);
                 vm.set_global_scalar(SymId::MAIN, sym, crate::value::Value::from_i48_unchecked(1));
             }
             arg_idx += 1;
         }
     }
-    vm.set_argv(&cfg.script_args[arg_idx..]);
+    if arg_idx < cfg.script_args.len() {
+        vm.set_argv(&cfg.script_args[arg_idx..]);
+    }
 
     for dir in cfg.inc_dirs.iter().rev() {
         vm.prepend_inc(dir);
     }
 
-    // Populate $^V (v5.34.1) so `sprintf "%vd", $^V` works cleanly
-    let pv = vm.heap.alloc_str_slice("\x05\x22\x01");
-    vm.set_global_scalar(SymId::MAIN, SymId::PERL_V, pv);
-    vm.heap.release(pv);
+    // $^V (v5.34.1), $^W (0), $^TAINT (0), $^UNICODE (0) are lazily provided by Vm on access.
 
     // Sync `-i[ext]` into `$^I`
     if let Some(ref ext) = cfg.inplace_ext {
@@ -1287,24 +1340,50 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         }
     }
 
-    let warn_val = crate::value::Value::from_i48_unchecked(if cfg.warnings { 1 } else { 0 });
-    vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, warn_val);
+    // Initialize `$^D` (and `$re::_DEBUG = 1` when `-Dr` / bit 512 is set)
+    if cfg.debug_flags != 0 {
+        let d_sym = vm.interner.intern("^D");
+        vm.set_global_scalar(
+            SymId::MAIN,
+            d_sym,
+            crate::value::Value::from_i48_unchecked(cfg.debug_flags as i64),
+        );
+        if (cfg.debug_flags & 512) != 0 {
+            vm.re_debug = true;
+            let re_pkg = vm.interner.intern("re");
+            let dbg_sym = vm.interner.intern("_DEBUG");
+            vm.set_global_scalar(
+                re_pkg,
+                dbg_sym,
+                crate::value::Value::from_i48_unchecked(1),
+            );
+        }
+    }
+
+    if cfg.warnings {
+        let warn_val = crate::value::Value::from_i48_unchecked(1);
+        vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, warn_val);
+    }
     vm.taint_mode = cfg.taint_mode;
-    let taint_sym = vm.interner.intern("^TAINT");
-    vm.set_global_scalar(
-        SymId::MAIN,
-        taint_sym,
-        crate::value::Value::from_i48_unchecked(cfg.taint_mode as i64),
-    );
+    if cfg.taint_mode != 0 {
+        let taint_sym = vm.interner.intern("^TAINT");
+        vm.set_global_scalar(
+            SymId::MAIN,
+            taint_sym,
+            crate::value::Value::from_i48_unchecked(cfg.taint_mode as i64),
+        );
+    }
     let uni_mask = cfg.unicode_flags.unwrap_or(0);
     vm.unicode_flags = uni_mask;
     vm.main_file_name = cfg.script_path.clone().unwrap_or_else(|| "-e".to_owned());
-    let uni_sym = vm.interner.intern("^UNICODE");
-    vm.set_global_scalar(
-        SymId::MAIN,
-        uni_sym,
-        crate::value::Value::from_i48_unchecked(uni_mask as i64),
-    );
+    if uni_mask != 0 {
+        let uni_sym = vm.interner.intern("^UNICODE");
+        vm.set_global_scalar(
+            SymId::MAIN,
+            uni_sym,
+            crate::value::Value::from_i48_unchecked(uni_mask as i64),
+        );
+    }
     if (uni_mask & 1) != 0 {
         let sym = vm.interner.intern("STDIN");
         if let Some(io_id) = vm.get_std_io(sym) {
@@ -1696,17 +1775,52 @@ pub fn execute_cli(args: &[String]) -> i32 {
         return execute_cli_check_only(&cfg, &source, &file_name);
     }
 
-    let mut vm = Vm::new();
-    vm.skip_exit_gc = !cfg.gc_stats;
-    vm.set_program_name(&file_name);
-    vm.inplace_ext = cfg.inplace_ext.clone();
+    let can_precompile = cfg.preload_mods.is_empty() && cfg.debugger.is_none();
+    let (mut vm, res) = if can_precompile {
+        // Parse & compile before allocating Vm/Heap so transient lexer/AST/compiler
+        // buffers are freed and reused by Vm::new() instead of stacking peak RSS.
+        let mut interner = Interner::new();
+        let precompiled = match Parser::parse_source_partial(&source) {
+            Ok(prog) => {
+                let mut compiler = Compiler::new(&mut interner, &file_name);
+                if cfg.enable_features {
+                    compiler.set_initial_pragmas(true, false, false);
+                }
+                match compiler.compile_program_with_warnings(&prog, SymId::MAIN, cfg.warnings) {
+                    Ok(c) => Some(Ok(c)),
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            Err(_) => None,
+        };
+        let mut vm = Vm::new_with_interner(interner);
+        vm.skip_exit_gc = !cfg.gc_stats;
+        vm.set_program_name(&file_name);
+        vm.inplace_ext = cfg.inplace_ext.clone();
+        if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
+            eprintln!("{}", e);
+            return 2;
+        }
+        let res = match precompiled {
+            Some(Ok(compiled)) => vm.run_compiled_source(compiled, &source, &file_name),
+            Some(Err(e)) => Err(e),
+            None => vm.run_source(&source, &file_name),
+        };
+        (vm, res)
+    } else {
+        let mut vm = Vm::new();
+        vm.skip_exit_gc = !cfg.gc_stats;
+        vm.set_program_name(&file_name);
+        vm.inplace_ext = cfg.inplace_ext.clone();
 
-    if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
-        eprintln!("{}", e);
-        return 2;
-    }
+        if let Err(e) = apply_config_to_vm(&mut vm, &cfg) {
+            eprintln!("{}", e);
+            return 2;
+        }
 
-    let res = vm.run_source(&source, &file_name);
+        let res = vm.run_source(&source, &file_name);
+        (vm, res)
+    };
     if cfg.gc_stats {
         let st = vm.heap.stats;
         eprintln!(
@@ -1797,6 +1911,62 @@ fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32
             }
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_debug_switch(rest: &str) -> u32 {
+    if rest.is_empty() {
+        return 0;
+    }
+    let bytes = rest.as_bytes();
+    if bytes[0].is_ascii_digit() {
+        if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            return u32::from_str_radix(hex, 16).unwrap_or(0);
+        }
+        if rest.len() > 1 && bytes[0] == b'0' {
+            return u32::from_str_radix(&rest[1..], 8).unwrap_or(0);
+        }
+        return rest.parse::<u32>().unwrap_or(0);
+    }
+    let mut mask: u32 = 0;
+    for ch in rest.chars() {
+        mask |= match ch {
+            'p' => 1,
+            's' => 2,
+            'l' => 4,
+            't' => 8,
+            'o' => 16,
+            'c' => 32,
+            'P' => 64,
+            'm' => 128,
+            'f' => 256,
+            'r' => 512,
+            'x' => 1024,
+            'u' => 2048,
+            'U' => 4096,
+            'H' => 8192,
+            'X' => 16384,
+            'D' => 32768,
+            'S' => 65536,
+            'T' => 131072,
+            'R' => 262144,
+            'J' => 524288,
+            'v' => 1048576,
+            'C' => 2097152,
+            'A' => 4194304,
+            'q' => 8388608,
+            'M' => 16777216,
+            'B' => 33554432,
+            'L' => 67108864,
+            'i' => 134217728,
+            'y' => 268435456,
+            'h' => 536870912,
+            _ => 0,
+        };
+    }
+    mask
 }
 
 #[cold]
@@ -1956,5 +2126,98 @@ mod tests {
         // Module compile errors must not get top-level -e footer
         let mod_err = "Global symbol \"$x\" requires explicit package name (did you forget to declare \"my $x\"?) at run/flib/broken.pm line 6.\n";
         assert_eq!(format_run_error(mod_err, "-e"), mod_err);
+    }
+
+    #[test]
+    fn debug_flag_dr_sets_caret_d_and_re_debug() {
+        let run = execute_captured(
+            &[
+                "-Dr".to_owned(),
+                "-e".to_owned(),
+                "print qq($re::_DEBUG:$^D)".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(run.exit_code, 0);
+        assert_eq!(run.stderr, "");
+        assert_eq!(run.stdout, "1:512");
+
+        let run_num = execute_captured(
+            &[
+                "-D512".to_owned(),
+                "-e".to_owned(),
+                "print qq($re::_DEBUG:$^D)".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(run_num.exit_code, 0);
+        assert_eq!(run_num.stdout, "1:512");
+
+        let mut cfg = RunConfig::default();
+        apply_perl5opt_str(&mut cfg, "-Dr").expect("PERL5OPT=-Dr should parse");
+        assert_eq!(cfg.debug_flags, 512);
+    }
+
+    #[test]
+    fn eskimo_greeting_and_data_section_in_loop_switches() {
+        let cases: &[(&[&str], &str, &[u8], &str)] = &[
+            (&["-pe"], "}{ print \"ok\"", b"a\nb\n", "ok"),
+            (&["-wlp", "-e"], "}{$_=$.", b"a\nb\nc\n", "3\n"),
+            (&["-wlp", "-e"], "}$_=$.;{", b"a\nb\nc\n", "3\n"),
+            (&["-wlp", "-e"], "}{$_=$.}{", b"a\nb\nc\n", "3\n"),
+            (&["-wln", "-e"], "}for($.){print", b"a\nb\nc\n", "3\n"),
+            (&["-wln", "-e"], "}{print$.", b"a\nb\nc\n", "3\n"),
+            (&["-wln", "-e"], "}print$.;{", b"a\nb\nc\n", "3\n"),
+            (&["-p", "-e"], "__END__\nignored", b"hi\n", "hi\n"),
+        ];
+        for (flags, code, input, expected) in cases {
+            let mut args: Vec<String> = flags.iter().map(|s| (*s).to_owned()).collect();
+            args.push((*code).to_owned());
+            let run = execute_captured(&args, input, Some(4096));
+            assert_eq!(
+                run.exit_code, 0,
+                "flags={flags:?} code={code:?} stderr={:?}",
+                run.stderr
+            );
+            assert_eq!(
+                run.stdout, *expected,
+                "flags={flags:?} code={code:?} stderr={:?}",
+                run.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn field_sep_quotes_and_switch_vars_hyphens() {
+        for flag in ["-F:", "-F/:/", "-F':'", "-F\":\""] {
+            let run = execute_captured(
+                &[
+                    flag.to_owned(),
+                    "-ane".to_owned(),
+                    "print join('|', @F)".to_owned(),
+                ],
+                b"a:b",
+                Some(4096),
+            );
+            assert_eq!(run.exit_code, 0, "flag={flag} stderr={:?}", run.stderr);
+            assert_eq!(run.stdout, "a|b", "flag={flag}");
+        }
+
+        let run = execute_captured(
+            &[
+                "-s".to_owned(),
+                "-e".to_owned(),
+                "print qq($foo_bar:$baz)".to_owned(),
+                "--".to_owned(),
+                "-foo-bar=42".to_owned(),
+                "-baz".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(run.exit_code, 0);
+        assert_eq!(run.stdout, "42:1");
     }
 }

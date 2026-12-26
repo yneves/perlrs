@@ -889,6 +889,9 @@ mod posix_imp {
             words
         }
 
+        #[cold]
+        #[inline(never)]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         pub fn try_select_kqueue(
             max_fd: usize,
             r: Option<&mut [u8]>,

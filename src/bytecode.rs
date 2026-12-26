@@ -994,19 +994,22 @@ impl CompiledSub {
     /// Detect 1..=4 straight-line leaf hash/array operations on `$_[0]` (or `my $self = $_[0]` / `my $self = shift`)
     /// (`HashInc`, `HashAddArg`, `HashGet`, `ArrayInc`, `ArrayGet`) for zero-frame inline dispatch.
     pub fn detect_leaf_method(&mut self) {
-        let mut active: Vec<Op> = Vec::with_capacity(24);
+        let mut active_buf = [Op::Nop; 24];
+        let mut active_len = 0usize;
         for &op in &self.ops {
             if matches!(op, Op::Nop | Op::DrainDestroys | Op::ClearReg { .. } | Op::ClearRegs { .. }) {
                 continue;
             }
-            active.push(op);
-            if active.len() > 24 {
+            if active_len >= 24 {
                 return;
             }
+            active_buf[active_len] = op;
+            active_len += 1;
         }
-        if active.is_empty() {
+        if active_len == 0 {
             return;
         }
+        let active = &active_buf[..active_len];
         // Detect pure 0-arg or 1-arg forwarding method:
         //   `sub inc { $_[0]->_bump() }`
         //   `sub add { $_[0]->_add($_[1]) }` / `my ($s,$x)=@_; $s->_add($x)` / `my $s=shift; my $x=shift; $s->_add($x)`

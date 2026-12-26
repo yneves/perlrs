@@ -23,7 +23,8 @@ fi
 
 mkdir -p "$(dirname "$REPORT_OUT")"
 
-python3 - "$BIN" "$PERL" "$TEST_ROOT/t" "$REPORT_OUT" "$GATE" <<'PY'
+python3 - "$BIN" "$PERL" "$TEST_ROOT/t" "$REPORT_OUT" "$GATE" "$ROOT" <<'PY'
+import atexit
 import glob
 import json
 import os
@@ -33,10 +34,70 @@ import subprocess
 import sys
 import time
 
-bin_path, perl_path, t_dir, report_path, gate_flag = (
-    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+bin_path, perl_path, t_dir, report_path, gate_flag, repo_root = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6]
 )
 perl_path = shutil.which(perl_path) or perl_path
+test_root_dir = os.path.dirname(os.path.abspath(t_dir))
+t_perl_link = os.path.join(t_dir, "perl")
+
+_T_TMP_PAT = re.compile(
+    r"^(?:tmp(?:\$\$|[0-9]+)[A-Za-z0-9]*(?:\.(?:db|pm|bak|out|err|tmp|dir|pag))?"
+    r"|bleah\.(?:pm|do|pmc)|urkkk\.pm|tmpswitches(?:\.bak)?|tmpOooof\.pm"
+    r"|datatmp[0-9]+|progtmp[0-9]+)$"
+)
+_PARENT_TMP_PAT = re.compile(r"^tmp(?:\$\$|[0-9]+)[A-Za-z0-9]*(?:\.(?:db|pm|bak|out|err|tmp))?$")
+_ROOT_TMP_PAT = re.compile(r"^tmp[0-9]+[A-Z][A-Za-z0-9]*$")
+
+def cleanup_stale_tmp():
+    for fn in os.listdir(t_dir):
+        if _T_TMP_PAT.match(fn):
+            fp = os.path.join(t_dir, fn)
+            try:
+                if os.path.isdir(fp) and not os.path.islink(fp):
+                    shutil.rmtree(fp, ignore_errors=True)
+                elif os.path.isfile(fp) or os.path.islink(fp):
+                    os.unlink(fp)
+            except OSError:
+                pass
+    if os.path.isdir(test_root_dir):
+        for fn in os.listdir(test_root_dir):
+            if _PARENT_TMP_PAT.match(fn):
+                fp = os.path.join(test_root_dir, fn)
+                if os.path.isfile(fp):
+                    try:
+                        os.unlink(fp)
+                    except OSError:
+                        pass
+    if os.path.isdir(repo_root):
+        for fn in os.listdir(repo_root):
+            if _ROOT_TMP_PAT.match(fn):
+                fp = os.path.join(repo_root, fn)
+                if os.path.isfile(fp):
+                    try:
+                        os.unlink(fp)
+                    except OSError:
+                        pass
+
+def set_t_perl_symlink(target):
+    try:
+        if os.path.lexists(t_perl_link):
+            if os.path.islink(t_perl_link):
+                os.unlink(t_perl_link)
+            else:
+                return
+        if target and os.path.exists(target):
+            os.symlink(os.path.abspath(target), t_perl_link)
+    except OSError:
+        pass
+
+def _cleanup_on_exit():
+    cleanup_stale_tmp()
+    set_t_perl_symlink(None)
+
+atexit.register(_cleanup_on_exit)
+cleanup_stale_tmp()
+set_t_perl_symlink(bin_path)
 
 def run_tap_file(exe, path, cwd):
     t0 = time.monotonic()
@@ -405,11 +466,14 @@ suites = [
     run_suite("t/op (sample)", op_files),
     run_suite("t/re (sample)", re_files),
 ]
+cleanup_stale_tmp()
 
+set_t_perl_symlink(perl_path)
 perl_baseline = {
     "t/base": run_suite("t/base (perl)", base_files, exe=perl_path),
     "t/cmd": run_suite("t/cmd (perl)", cmd_files, exe=perl_path),
 }
+set_t_perl_symlink(bin_path)
 
 # Propagate unrun planned assertions from perl_baseline into compile-failing/empty files (GAP-06)
 for s_idx, bl_key in ((0, "t/base"), (1, "t/cmd")):
@@ -428,6 +492,7 @@ for s_idx, bl_key in ((0, "t/base"), (1, "t/cmd")):
 from concurrent.futures import ThreadPoolExecutor
 
 def run_tap_fast(path, exe=bin_path):
+    rel_path = os.path.relpath(path, t_dir)
     try:
         proc = subprocess.run(
             [exe, "-I.", path],
@@ -441,7 +506,17 @@ def run_tap_fast(path, exe=bin_path):
         err = proc.stderr
         rc = proc.returncode
     except subprocess.TimeoutExpired:
-        return (os.path.relpath(path, t_dir), "TIMEOUT", 0, 1, 0, -999, False, "timeout>12.0s")
+        return (rel_path, "TIMEOUT", 0, 1, 0, -999, False, "timeout>12.0s")
+    finally:
+        if rel_path == "op/chdir.t" and os.path.isdir(repo_root):
+            for fn in os.listdir(repo_root):
+                if _ROOT_TMP_PAT.match(fn):
+                    fp = os.path.join(repo_root, fn)
+                    if os.path.isfile(fp):
+                        try:
+                            os.unlink(fp)
+                        except OSError:
+                            pass
     crashed = (
         (rc < 0)
         or (rc == 101)
@@ -526,17 +601,6 @@ for d in pure_perl_dirs:
                 if fn.endswith(".t"):
                     sweep_files.append(os.path.join(rd, fn))
 
-def cleanup_stale_tmp():
-    pat = re.compile(r"^(?:tmp(\$\$|[0-9]+)[A-Za-z0-9]*|bleah\.(?:pm|do|pmc)|urkkk\.pm)$")
-    for fn in os.listdir(t_dir):
-        if pat.match(fn):
-            fp = os.path.join(t_dir, fn)
-            if os.path.isfile(fp):
-                try:
-                    os.unlink(fp)
-                except OSError:
-                    pass
-
 cleanup_stale_tmp()
 by_dir = {}
 timeout_files = []
@@ -575,6 +639,7 @@ legit_skip_all = []
 false_skip_all = []
 perl_probe_errors = []
 if skip_all_files:
+    set_t_perl_symlink(perl_path)
     _inc_pat = re.compile(r"(@INC\s*=\s*[^;}\n]+|set_up_inc\([^)]+\)[^;}\n]*)")
     def _probe_perl_skip(item):
         rel, reason = item

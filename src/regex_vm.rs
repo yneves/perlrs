@@ -160,6 +160,13 @@ enum MiniPropKind {
     Thai,
     Lao,
     Arabic,
+    Latin,
+    Greek,
+    Han,
+    Hiragana,
+    Katakana,
+    Cyrillic,
+    Emoji,
     LbCr,
 }
 
@@ -199,54 +206,145 @@ fn is_unicode_lt(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn in_u16_ranges(cp: u32, ranges: &[(u16, u16)]) -> bool {
+    if cp > 0xFFFF {
+        return false;
+    }
+    let v = cp as u16;
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if v < lo {
+                std::cmp::Ordering::Greater
+            } else if v > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_unicode_script(cp: u32, kind: MiniPropKind) -> bool {
+    static LAO_BMP: [(u16, u16); 11] = [
+        (0x0E81, 0x0E82), (0x0E84, 0x0E84), (0x0E86, 0x0E8A), (0x0E8C, 0x0EA3),
+        (0x0EA5, 0x0EA5), (0x0EA7, 0x0EBD), (0x0EC0, 0x0EC4), (0x0EC6, 0x0EC6),
+        (0x0EC8, 0x0ECE), (0x0ED0, 0x0ED9), (0x0EDC, 0x0EDF),
+    ];
+    static ARABIC_BMP: [(u16, u16); 22] = [
+        (0x0600, 0x0604), (0x0606, 0x060B), (0x060D, 0x061A), (0x061C, 0x061E),
+        (0x0620, 0x063F), (0x0641, 0x064A), (0x0656, 0x066F), (0x0671, 0x06DC),
+        (0x06DE, 0x06FF), (0x0750, 0x077F), (0x0870, 0x088E), (0x0890, 0x0891),
+        (0x0898, 0x08E1), (0x08E3, 0x08FF), (0xFB50, 0xFBC2), (0xFBD3, 0xFD3D),
+        (0xFD40, 0xFD8F), (0xFD92, 0xFDC7), (0xFDCF, 0xFDCF), (0xFDF0, 0xFDFF),
+        (0xFE70, 0xFE74), (0xFE76, 0xFEFC),
+    ];
+    static LATIN_BMP: [(u16, u16); 31] = [
+        (0x0041, 0x005A), (0x0061, 0x007A), (0x00AA, 0x00AA), (0x00BA, 0x00BA),
+        (0x00C0, 0x00D6), (0x00D8, 0x00F6), (0x00F8, 0x02B8), (0x02E0, 0x02E4),
+        (0x1D00, 0x1D25), (0x1D2C, 0x1D5C), (0x1D62, 0x1D65), (0x1D6B, 0x1D77),
+        (0x1D79, 0x1DBE), (0x1E00, 0x1EFF), (0x2071, 0x2071), (0x207F, 0x207F),
+        (0x2090, 0x209C), (0x212A, 0x212B), (0x2132, 0x2132), (0x214E, 0x214E),
+        (0x2160, 0x2188), (0x2C60, 0x2C7F), (0xA722, 0xA787), (0xA78B, 0xA7BF),
+        (0xA7C2, 0xA7CA), (0xA7F5, 0xA7FF), (0xAB30, 0xAB5A), (0xAB5C, 0xAB68),
+        (0xFB00, 0xFB06), (0xFF21, 0xFF3A), (0xFF41, 0xFF5A),
+    ];
+    static GREEK_BMP: [(u16, u16); 33] = [
+        (0x0370, 0x0373), (0x0375, 0x0377), (0x037A, 0x037D), (0x037F, 0x037F),
+        (0x0384, 0x0384), (0x0386, 0x0386), (0x0388, 0x038A), (0x038C, 0x038C),
+        (0x038E, 0x03A1), (0x03A3, 0x03E1), (0x03F0, 0x03FF), (0x1D26, 0x1D2A),
+        (0x1D5D, 0x1D61), (0x1D66, 0x1D6A), (0x1DBF, 0x1DBF), (0x1F00, 0x1F15),
+        (0x1F18, 0x1F1D), (0x1F20, 0x1F45), (0x1F48, 0x1F4D), (0x1F50, 0x1F57),
+        (0x1F59, 0x1F59), (0x1F5B, 0x1F5B), (0x1F5D, 0x1F5D), (0x1F5F, 0x1F7D),
+        (0x1F80, 0x1FB4), (0x1FB6, 0x1FC4), (0x1FC6, 0x1FD3), (0x1FD6, 0x1FDB),
+        (0x1FDD, 0x1FEF), (0x1FF2, 0x1FF4), (0x1FF6, 0x1FFE), (0x2126, 0x2126),
+        (0xAB65, 0xAB65),
+    ];
+    static HAN_BMP: [(u16, u16); 11] = [
+        (0x2E80, 0x2E99), (0x2E9B, 0x2EF3), (0x2F00, 0x2FD5), (0x3005, 0x3005),
+        (0x3007, 0x3007), (0x3021, 0x3029), (0x3038, 0x303B), (0x3400, 0x4DBF),
+        (0x4E00, 0x9FFC), (0xF900, 0xFA6D), (0xFA70, 0xFAD9),
+    ];
+    static KATAKANA_BMP: [(u16, u16); 7] = [
+        (0x30A1, 0x30FA), (0x30FD, 0x30FF), (0x31F0, 0x31FF), (0x32D0, 0x32FE),
+        (0x3300, 0x3357), (0xFF66, 0xFF6F), (0xFF71, 0xFF9D),
+    ];
+    static CYRILLIC_BMP: [(u16, u16); 8] = [
+        (0x0400, 0x0484), (0x0487, 0x052F), (0x1C80, 0x1C88), (0x1D2B, 0x1D2B),
+        (0x1D78, 0x1D78), (0x2DE0, 0x2DFF), (0xA640, 0xA69F), (0xFE2E, 0xFE2F),
+    ];
+    static EMOJI_BMP: [(u16, u16); 90] = [
+        (0x0023, 0x0023), (0x002A, 0x002A), (0x0030, 0x0039), (0x00A9, 0x00A9),
+        (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049), (0x2122, 0x2122),
+        (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA), (0x231A, 0x231B),
+        (0x2328, 0x2328), (0x23CF, 0x23CF), (0x23E9, 0x23F3), (0x23F8, 0x23FA),
+        (0x24C2, 0x24C2), (0x25AA, 0x25AB), (0x25B6, 0x25B6), (0x25C0, 0x25C0),
+        (0x25FB, 0x25FE), (0x2600, 0x2604), (0x260E, 0x260E), (0x2611, 0x2611),
+        (0x2614, 0x2615), (0x2618, 0x2618), (0x261D, 0x261D), (0x2620, 0x2620),
+        (0x2622, 0x2623), (0x2626, 0x2626), (0x262A, 0x262A), (0x262E, 0x262F),
+        (0x2638, 0x263A), (0x2640, 0x2640), (0x2642, 0x2642), (0x2648, 0x2653),
+        (0x265F, 0x2660), (0x2663, 0x2663), (0x2665, 0x2666), (0x2668, 0x2668),
+        (0x267B, 0x267B), (0x267E, 0x267F), (0x2692, 0x2697), (0x2699, 0x2699),
+        (0x269B, 0x269C), (0x26A0, 0x26A1), (0x26A7, 0x26A7), (0x26AA, 0x26AB),
+        (0x26B0, 0x26B1), (0x26BD, 0x26BE), (0x26C4, 0x26C5), (0x26C8, 0x26C8),
+        (0x26CE, 0x26CF), (0x26D1, 0x26D1),
+        (0x26D3, 0x26D4), (0x26E9, 0x26EA), (0x26F0, 0x26F5), (0x26F7, 0x26FA),
+        (0x26FD, 0x26FD), (0x2702, 0x2702), (0x2705, 0x2705), (0x2708, 0x270D),
+        (0x270F, 0x270F), (0x2712, 0x2712), (0x2714, 0x2714), (0x2716, 0x2716),
+        (0x271D, 0x271D), (0x2721, 0x2721), (0x2728, 0x2728), (0x2733, 0x2734),
+        (0x2744, 0x2744), (0x2747, 0x2747), (0x274C, 0x274C), (0x274E, 0x274E),
+        (0x2753, 0x2755), (0x2757, 0x2757), (0x2763, 0x2764), (0x2795, 0x2797),
+        (0x27A1, 0x27A1), (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2934, 0x2935),
+        (0x2B05, 0x2B07), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55),
+        (0x3030, 0x3030), (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299),
+    ];
+    static EMOJI_SMP: [(u32, u32); 19] = [
+        (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF), (0x1F170, 0x1F171), (0x1F17E, 0x1F17F),
+        (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A), (0x1F1E6, 0x1F1FF), (0x1F201, 0x1F202),
+        (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F), (0x1F232, 0x1F23A), (0x1F250, 0x1F251),
+        (0x1F300, 0x1F3FA), (0x1F400, 0x1F6D7), (0x1F6E0, 0x1F6EC), (0x1F6F0, 0x1F6FC),
+        (0x1F7E0, 0x1F7EB), (0x1F90C, 0x1F9FF), (0x1FA70, 0x1FAFF),
+    ];
     match kind {
         MiniPropKind::Thai => matches!(cp, 0x0E01..=0x0E3A | 0x0E40..=0x0E5B),
-        MiniPropKind::Lao => matches!(
+        MiniPropKind::Lao => in_u16_ranges(cp, &LAO_BMP),
+        MiniPropKind::Arabic => {
+            in_u16_ranges(cp, &ARABIC_BMP)
+                || matches!(
+                    cp,
+                    0x10E60..=0x10E7E | 0x10EC2..=0x10EC4 | 0x10EFC..=0x10EFF | 0x1EE00..=0x1EEBB
+                )
+        }
+        MiniPropKind::Latin => in_u16_ranges(cp, &LATIN_BMP),
+        MiniPropKind::Greek => {
+            in_u16_ranges(cp, &GREEK_BMP)
+                || matches!(cp, 0x10140..=0x1018E | 0x101A0 | 0x1D200..=0x1D245)
+        }
+        MiniPropKind::Han => {
+            in_u16_ranges(cp, &HAN_BMP)
+                || matches!(
+                    cp,
+                    0x20000..=0x2A6DD
+                        | 0x2A700..=0x2B734
+                        | 0x2B740..=0x2B81D
+                        | 0x2B820..=0x2CEA1
+                        | 0x2CEB0..=0x2EBE0
+                        | 0x2F800..=0x2FA1D
+                        | 0x30000..=0x3134A
+                )
+        }
+        MiniPropKind::Hiragana => matches!(
             cp,
-            0x0E81..=0x0E82
-                | 0x0E84
-                | 0x0E86..=0x0E8A
-                | 0x0E8C..=0x0EA3
-                | 0x0EA5
-                | 0x0EA7..=0x0EBD
-                | 0x0EC0..=0x0EC4
-                | 0x0EC6
-                | 0x0EC8..=0x0ECE
-                | 0x0ED0..=0x0ED9
-                | 0x0EDC..=0x0EDF
+            0x3041..=0x3096 | 0x309D..=0x309F | 0x1B001..=0x1B11E | 0x1B150..=0x1B152 | 0x1F200
         ),
-        MiniPropKind::Arabic => matches!(
-            cp,
-            0x0600..=0x0604
-                | 0x0606..=0x060B
-                | 0x060D..=0x061A
-                | 0x061C..=0x061E
-                | 0x0620..=0x063F
-                | 0x0641..=0x064A
-                | 0x0656..=0x066F
-                | 0x0671..=0x06DC
-                | 0x06DE..=0x06FF
-                | 0x0750..=0x077F
-                | 0x0870..=0x088E
-                | 0x0890..=0x0891
-                | 0x0898..=0x08E1
-                | 0x08E3..=0x08FF
-                | 0xFB50..=0xFBC2
-                | 0xFBD3..=0xFD3D
-                | 0xFD40..=0xFD8F
-                | 0xFD92..=0xFDC7
-                | 0xFDCF
-                | 0xFDF0..=0xFDFF
-                | 0xFE70..=0xFE74
-                | 0xFE76..=0xFEFC
-                | 0x10E60..=0x10E7E
-                | 0x10EC2..=0x10EC4
-                | 0x10EFC..=0x10EFF
-                | 0x1EE00..=0x1EEBB
-        ),
+        MiniPropKind::Katakana => {
+            in_u16_ranges(cp, &KATAKANA_BMP) || matches!(cp, 0x1B000 | 0x1B164..=0x1B167)
+        }
+        MiniPropKind::Cyrillic => in_u16_ranges(cp, &CYRILLIC_BMP),
+        MiniPropKind::Emoji => in_u16_ranges(cp, &EMOJI_BMP) || in_cp_ranges(cp, &EMOJI_SMP),
         _ => false,
     }
 }
@@ -317,7 +415,16 @@ fn match_mini_prop_raw(ch: char, kind: MiniPropKind) -> bool {
         MiniPropKind::Assigned => !matches!(cp, 0xFDD0..=0xFDEF) && (cp & 0xFFFF) < 0xFFFE,
         MiniPropKind::Word => is_perl_word_char(ch) || is_unicode_mark(ch),
         MiniPropKind::Space => is_perl_space_char(ch),
-        MiniPropKind::Thai | MiniPropKind::Lao | MiniPropKind::Arabic => match_unicode_script(cp, kind),
+        MiniPropKind::Thai
+        | MiniPropKind::Lao
+        | MiniPropKind::Arabic
+        | MiniPropKind::Latin
+        | MiniPropKind::Greek
+        | MiniPropKind::Han
+        | MiniPropKind::Hiragana
+        | MiniPropKind::Katakana
+        | MiniPropKind::Cyrillic
+        | MiniPropKind::Emoji => match_unicode_script(cp, kind),
         MiniPropKind::LbCr => ch == '\r',
     }
 }
@@ -353,38 +460,61 @@ fn match_mini_prop(ch: char, kind: MiniPropKind, ci: bool) -> bool {
     false
 }
 
+static LOCALE_IS_UTF8: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_locale_is_utf8(is_utf8: bool) {
+    LOCALE_IS_UTF8.store(is_utf8, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_locale_utf8() -> bool {
+    LOCALE_IS_UTF8.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn parse_mini_prop_name(prop: &str) -> Option<MiniPropKind> {
     let trimmed = prop.trim();
-    match trimmed {
-        "Lu" | "Uppercase_Letter" => Some(MiniPropKind::Lu),
-        "Ll" | "Lowercase_Letter" => Some(MiniPropKind::Ll),
-        "L" | "Letter" => Some(MiniPropKind::L),
-        "LC" | "L&" | "L_" | "Cased_Letter" => Some(MiniPropKind::LC),
-        "M" | "Mark" => Some(MiniPropKind::M),
-        "Nd" | "Decimal_Number" | "Digit" | "XPosixDigit" => Some(MiniPropKind::Nd),
-        "N" | "Number" => Some(MiniPropKind::N),
-        "Pc" | "Connector_Punctuation" => Some(MiniPropKind::Pc),
-        "P" | "Punct" | "Punctuation" | "XPosixPunct" => Some(MiniPropKind::P),
-        "S" | "Symbol" => Some(MiniPropKind::S),
-        "Cc" | "Control" | "Cntrl" | "XPosixCntrl" => Some(MiniPropKind::Cc),
-        "Z" | "Separator" => Some(MiniPropKind::Z),
-        "Zs" | "Space_Separator" => Some(MiniPropKind::Zs),
-        "Zl" | "Line_Separator" => Some(MiniPropKind::Zl),
-        "Zp" | "Paragraph_Separator" => Some(MiniPropKind::Zp),
-        "Alphabetic" | "Alpha" | "XPosixAlpha" => Some(MiniPropKind::Alphabetic),
-        "Lowercase" | "Lower" | "XPosixLower" => Some(MiniPropKind::Lowercase),
-        "Uppercase" | "Upper" | "XPosixUpper" => Some(MiniPropKind::Uppercase),
-        "ASCII" | "Ascii" | "Blk=ASCII" | "Block=ASCII" | "InBasicLatin" | "Block=Basic_Latin" => {
+    match trimmed.to_ascii_lowercase().as_str() {
+        "lu" | "uppercase_letter" => Some(MiniPropKind::Lu),
+        "ll" | "lowercase_letter" => Some(MiniPropKind::Ll),
+        "l" | "letter" => Some(MiniPropKind::L),
+        "lc" | "l&" | "l_" | "cased_letter" => Some(MiniPropKind::LC),
+        "m" | "mark" => Some(MiniPropKind::M),
+        "nd" | "decimal_number" | "digit" | "xposixdigit" => Some(MiniPropKind::Nd),
+        "n" | "number" => Some(MiniPropKind::N),
+        "pc" | "connector_punctuation" => Some(MiniPropKind::Pc),
+        "p" | "punct" | "punctuation" | "xposixpunct" => Some(MiniPropKind::P),
+        "s" | "symbol" => Some(MiniPropKind::S),
+        "cc" | "control" | "cntrl" | "xposixcntrl" => Some(MiniPropKind::Cc),
+        "c" | "other" => Some(MiniPropKind::C),
+        "z" | "separator" => Some(MiniPropKind::Z),
+        "zs" | "space_separator" => Some(MiniPropKind::Zs),
+        "zl" | "line_separator" => Some(MiniPropKind::Zl),
+        "zp" | "paragraph_separator" => Some(MiniPropKind::Zp),
+        "alphabetic" | "alpha" | "xposixalpha" => Some(MiniPropKind::Alphabetic),
+        "lowercase" | "lower" | "xposixlower" => Some(MiniPropKind::Lowercase),
+        "uppercase" | "upper" | "xposixupper" => Some(MiniPropKind::Uppercase),
+        "ascii" | "blk=ascii" | "block=ascii" | "inbasiclatin" | "block=basic_latin" => {
             Some(MiniPropKind::Ascii)
         }
-        "Any" | "All" => Some(MiniPropKind::Any),
-        "Assigned" => Some(MiniPropKind::Assigned),
-        "Word" | "XPosixWord" => Some(MiniPropKind::Word),
-        "Space" | "XPosixSpace" | "White_Space" | "WSpace" => Some(MiniPropKind::Space),
-        "Thai" | "Script=Thai" | "sc=Thai" | "IsThai" => Some(MiniPropKind::Thai),
-        "Lao" | "Script=Lao" | "sc=Lao" | "IsLao" => Some(MiniPropKind::Lao),
-        "Arabic" | "Script=Arabic" | "sc=Arabic" | "IsArabic" => Some(MiniPropKind::Arabic),
-        "lb=cr" | "lb=CR" | "Line_Break=CR" | "Line_Break=Carriage_Return" => {
+        "any" | "all" => Some(MiniPropKind::Any),
+        "assigned" => Some(MiniPropKind::Assigned),
+        "word" | "xposixword" => Some(MiniPropKind::Word),
+        "space" | "xposixspace" | "white_space" | "wspace" => Some(MiniPropKind::Space),
+        "thai" | "script=thai" | "sc=thai" | "isthai" => Some(MiniPropKind::Thai),
+        "lao" | "script=lao" | "sc=lao" | "islao" => Some(MiniPropKind::Lao),
+        "arabic" | "script=arabic" | "sc=arabic" | "isarabic" => Some(MiniPropKind::Arabic),
+        "latin" | "script=latin" | "sc=latin" | "islatin" => Some(MiniPropKind::Latin),
+        "greek" | "script=greek" | "sc=greek" | "isgreek" => Some(MiniPropKind::Greek),
+        "han" | "script=han" | "sc=han" | "ishan" => Some(MiniPropKind::Han),
+        "hiragana" | "script=hiragana" | "sc=hiragana" | "ishiragana" => Some(MiniPropKind::Hiragana),
+        "katakana" | "script=katakana" | "sc=katakana" | "iskatakana" => Some(MiniPropKind::Katakana),
+        "cyrillic" | "script=cyrillic" | "sc=cyrillic" | "iscyrillic" => Some(MiniPropKind::Cyrillic),
+        "emoji" => Some(MiniPropKind::Emoji),
+        "lb=cr" | "line_break=cr" | "line_break=carriage_return" => {
             Some(MiniPropKind::LbCr)
         }
         _ => None,
@@ -445,6 +575,7 @@ fn simple_casefold_non_ascii(ch: char) -> char {
 enum FoldMode {
     Default,
     AsciiAA,
+    Locale,
 }
 
 #[inline]
@@ -457,6 +588,19 @@ fn chars_eq_ci(a: char, b: char, mode: FoldMode) -> bool {
     }
     if mode == FoldMode::AsciiAA && a.is_ascii() != b.is_ascii() {
         return false;
+    }
+    if mode == FoldMode::Locale && !is_locale_utf8() {
+        let ca = a as u32;
+        let cb = b as u32;
+        if ca < 256 || cb < 256 {
+            return false;
+        }
+        let fa = simple_casefold_non_ascii(a);
+        let fb = simple_casefold_non_ascii(b);
+        if (fa as u32) < 256 || (fb as u32) < 256 {
+            return false;
+        }
+        return fa == fb;
     }
     let fa = if a.is_ascii() {
         a.to_ascii_lowercase()
@@ -516,7 +660,8 @@ impl MiniClass {
             if self.table[b as usize] {
                 true
             } else if self.ci
-                && self.fold_mode == FoldMode::Default
+                && (self.fold_mode == FoldMode::Default
+                    || (self.fold_mode == FoldMode::Locale && is_locale_utf8()))
                 && !self.ranges.is_empty()
                 && matches!(b, b'k' | b'K' | b's' | b'S')
             {
@@ -530,26 +675,56 @@ impl MiniClass {
             let cp = ch as u32;
             let in_range = self.ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi);
             let in_ci = if !in_range && self.ci {
-                let ascii_fold = self.fold_mode == FoldMode::Default
-                    && ((ch == '\u{017F}'
-                        && (self.table[b's' as usize] || self.table[b'S' as usize]))
-                        || (ch == '\u{212A}'
-                            && (self.table[b'k' as usize] || self.table[b'K' as usize])));
-                ascii_fold || {
-                    let lc = ch.to_lowercase().next().unwrap_or(ch) as u32;
-                    let uc = ch.to_uppercase().next().unwrap_or(ch) as u32;
-                    let scf = simple_casefold_non_ascii(ch) as u32;
-                    let peers = simple_casefold_peers(cp);
-                    self.ranges.iter().any(|&(lo, hi)| {
-                        (lc >= lo && lc <= hi)
-                            || (uc >= lo && uc <= hi)
-                            || (scf >= lo && scf <= hi)
-                            || peers.iter().any(|&p| p >= lo && p <= hi)
-                            || (lo == hi
-                                && char::from_u32(lo)
-                                    .map(|c| simple_casefold_non_ascii(c) as u32 == scf)
-                                    .unwrap_or(false))
-                    })
+                if self.fold_mode == FoldMode::Locale && !is_locale_utf8() {
+                    if cp < 256 {
+                        false
+                    } else {
+                        let scf = simple_casefold_non_ascii(ch) as u32;
+                        if scf < 256 {
+                            false
+                        } else {
+                            let lc = ch.to_lowercase().next().unwrap_or(ch) as u32;
+                            let uc = ch.to_uppercase().next().unwrap_or(ch) as u32;
+                            let peers = simple_casefold_peers(cp);
+                            self.ranges.iter().any(|&(lo, hi)| {
+                                (lc >= 256 && lc >= lo && lc <= hi)
+                                    || (uc >= 256 && uc >= lo && uc <= hi)
+                                    || (scf >= lo && scf <= hi)
+                                    || peers.iter().any(|&p| p >= 256 && p >= lo && p <= hi)
+                                    || (lo == hi
+                                        && lo >= 256
+                                        && char::from_u32(lo)
+                                            .map(|c| {
+                                                let c_scf = simple_casefold_non_ascii(c) as u32;
+                                                c_scf >= 256 && c_scf == scf
+                                            })
+                                            .unwrap_or(false))
+                            })
+                        }
+                    }
+                } else {
+                    let ascii_fold = (self.fold_mode == FoldMode::Default
+                        || (self.fold_mode == FoldMode::Locale && is_locale_utf8()))
+                        && ((ch == '\u{017F}'
+                            && (self.table[b's' as usize] || self.table[b'S' as usize]))
+                            || (ch == '\u{212A}'
+                                && (self.table[b'k' as usize] || self.table[b'K' as usize])));
+                    ascii_fold || {
+                        let lc = ch.to_lowercase().next().unwrap_or(ch) as u32;
+                        let uc = ch.to_uppercase().next().unwrap_or(ch) as u32;
+                        let scf = simple_casefold_non_ascii(ch) as u32;
+                        let peers = simple_casefold_peers(cp);
+                        self.ranges.iter().any(|&(lo, hi)| {
+                            (lc >= lo && lc <= hi)
+                                || (uc >= lo && uc <= hi)
+                                || (scf >= lo && scf <= hi)
+                                || peers.iter().any(|&p| p >= lo && p <= hi)
+                                || (lo == hi
+                                    && char::from_u32(lo)
+                                        .map(|c| simple_casefold_non_ascii(c) as u32 == scf)
+                                        .unwrap_or(false))
+                        })
+                    }
                 }
             } else {
                 false
@@ -666,11 +841,39 @@ fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn full_casefold_char_locale(ch: char, out: &mut Vec<char>) {
+    if is_locale_utf8() {
+        full_casefold_char(ch, out);
+        return;
+    }
+    let cp = ch as u32;
+    if cp < 128 {
+        out.push(ch.to_ascii_lowercase());
+        return;
+    }
+    if cp < 256 {
+        // Under C locale /il, Latin-1 non-ASCII (128..=255) has no casefold.
+        out.push(ch);
+        return;
+    }
+    match cp {
+        0x1E9E => out.extend_from_slice(&['\u{017F}', '\u{017F}']),
+        0x0178 | 0x017F | 0x212A | 0x212B
+        | 0x0130 | 0x0149 | 0x01F0 | 0x1E96..=0x1E9A | 0xFB00..=0xFB04 => out.push(ch),
+        0xFB05 | 0xFB06 => out.push('\u{FB05}'),
+        _ => full_casefold_char(ch, out),
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> Option<usize> {
     let mut sub_folded: Vec<char> = Vec::with_capacity(sub.len());
     for sc in sub.chars() {
         match mode {
             FoldMode::AsciiAA => full_casefold_char_aa(sc, &mut sub_folded),
+            FoldMode::Locale => full_casefold_char_locale(sc, &mut sub_folded),
             FoldMode::Default => full_casefold_char(sc, &mut sub_folded),
         }
     }
@@ -682,6 +885,7 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> O
         tc_buf.clear();
         match mode {
             FoldMode::AsciiAA => full_casefold_char_aa(tc, &mut tc_buf),
+            FoldMode::Locale => full_casefold_char_locale(tc, &mut tc_buf),
             FoldMode::Default => full_casefold_char(tc, &mut tc_buf),
         }
         if idx + tc_buf.len() > sub_folded.len()
@@ -697,7 +901,10 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> O
 
 #[cold]
 #[inline(never)]
-fn multifold_peer_for_cp(cp: u32) -> Option<&'static str> {
+fn multifold_peer_for_cp(cp: u32, mode: FoldMode) -> Option<&'static str> {
+    if mode == FoldMode::Locale && !is_locale_utf8() && matches!(cp, 0x00DF | 0x1E9E) {
+        return None;
+    }
     match cp {
         0x00DF => Some("\u{1E9E}"),
         0x1E9E => Some("\u{00DF}"),
@@ -708,6 +915,24 @@ fn multifold_peer_for_cp(cp: u32) -> Option<&'static str> {
         0xFB05 => Some("\u{FB06}"),
         0xFB06 => Some("\u{FB05}"),
         _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn multifold_expansion_for_cp_locale(cp: u32) -> Option<(&'static str, &'static str)> {
+    if is_locale_utf8() {
+        return multifold_expansion_for_cp(cp);
+    }
+    if cp < 256 {
+        return None;
+    }
+    match cp {
+        0x1E9E => Some(("\u{017F}\u{017F}", "(?:\u{017F}\u{017F}|\u{1E9E})")),
+        0xFB05 | 0xFB06 => Some(("", "(?:\u{FB05}|\u{FB06})")),
+        0x0130 | 0x0149 | 0x01F0 | 0x1E96..=0x1E9A | 0xFB00..=0xFB04 => None,
+        _ => multifold_expansion_for_cp(cp),
     }
 }
 
@@ -840,6 +1065,7 @@ fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static str> {
     let f = |cp: u32| -> u32 {
         char::from_u32(cp)
@@ -943,6 +1169,31 @@ fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static
 fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Option<(&'static str, usize)> {
     let bytes = pattern.as_bytes();
     let (c1, e1) = parse_pat_atom_cp(pattern, i)?;
+    if mode == FoldMode::Locale && !is_locale_utf8() {
+        if let Some((c2, e2)) = parse_pat_atom_cp(pattern, e1) {
+            if c1 == 0x017F && c2 == 0x017F && !is_quantifier_byte(bytes.get(e2).copied()) {
+                return Some(("(?:\u{017F}\u{017F}|\u{1E9E})", e2));
+            }
+            if c1 >= 0x100 && c2 >= 0x100 && c1 != 0x017F && c2 != 0x017F {
+                if let Some((c3, e3)) = parse_pat_atom_cp(pattern, e2) {
+                    if c3 >= 0x100 && !is_quantifier_byte(bytes.get(e3).copied()) {
+                        if let Some(exp) = multifold_seq_expansion(c1, c2, Some(c3)) {
+                            return Some((exp, e3));
+                        }
+                    }
+                }
+                if !is_quantifier_byte(bytes.get(e2).copied()) {
+                    if let Some(exp) = multifold_seq_expansion(c1, c2, None) {
+                        return Some((exp, e2));
+                    }
+                }
+            }
+        }
+        if let Some((_, full)) = multifold_expansion_for_cp_locale(c1) {
+            return Some((full, e1));
+        }
+        return None;
+    }
     if mode == FoldMode::AsciiAA {
         if let Some((c2, e2)) = parse_pat_atom_cp(pattern, e1) {
             if c1 == 0x017F && c2 == 0x017F && !is_quantifier_byte(bytes.get(e2).copied()) {
@@ -990,6 +1241,7 @@ fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Optio
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) -> Option<(String, usize)> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'[') {
@@ -1021,6 +1273,7 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) ->
                 if let Some(cp) = single_cp {
                     let exp = match mode {
                         FoldMode::AsciiAA => multifold_expansion_for_cp_aa(cp),
+                        FoldMode::Locale => multifold_expansion_for_cp_locale(cp),
                         FoldMode::Default => multifold_expansion_for_cp(cp),
                     };
                     if let Some((_, full)) = exp {
@@ -1109,13 +1362,14 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) ->
         item_count += 1;
         if let Some(cp) = parsed_cp {
             if !is_range_start && !is_range_end {
-                if let Some(peer) = multifold_peer_for_cp(cp) {
+                if let Some(peer) = multifold_peer_for_cp(cp, mode) {
                     normalized_body.push_str(peer);
                     added_peer = true;
                 }
                 if !negated {
                     let exp = match mode {
                         FoldMode::AsciiAA => multifold_expansion_for_cp_aa(cp),
+                        FoldMode::Locale => multifold_expansion_for_cp_locale(cp),
                         FoldMode::Default => multifold_expansion_for_cp(cp),
                     };
                     if let Some((alt, _)) = exp {
@@ -1310,6 +1564,7 @@ fn shift_mini_pcs(insts: &mut [MiniInst], delta: usize) {
 }
 
 /// Conservative UTF-8 byte length bounds `(min_bytes, max_bytes_opt)` for lookbehind scanning.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Option<usize>) {
     let mut pc = start;
     let mut min_l = 0usize;
@@ -1456,6 +1711,7 @@ fn find_direct_cap_range(atom: &[MiniInst]) -> Option<(usize, usize)> {
     Some((first, max_g))
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn measure_mini_max_chars(insts: &[MiniInst], start: usize, end: usize) -> Option<(usize, bool)> {
     // Returns Some((max_chars, has_subcall)) or None if unbounded loop.
     let mut pc = start;
@@ -1673,6 +1929,7 @@ impl<'a> MiniCompiler<'a> {
         Some(out)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn wrap_quant(
         &mut self,
         atom: Vec<MiniInst>,
@@ -1681,11 +1938,11 @@ impl<'a> MiniCompiler<'a> {
         lazy: bool,
         possessive: bool,
     ) -> Option<Vec<MiniInst>> {
-        if atom.is_empty() {
-            return None;
-        }
         if min_rep > 32766 || max_opt.map(|m| m > 32766 || m < min_rep).unwrap_or(false) {
             return None;
+        }
+        if atom.is_empty() {
+            return Some(Vec::new());
         }
         let clear_caps = if min_rep == 0 {
             find_direct_cap_range(&atom)
@@ -1891,6 +2148,7 @@ impl<'a> MiniCompiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn build_posix_class(&self, pname: &str, pneg: bool, ci: bool, ascii_only: bool, fold_mode: FoldMode) -> Option<MiniClass> {
         if !is_valid_posix_name(pname) {
             return None;
@@ -2011,7 +2269,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn skip_set_ws(&mut self) {
         loop {
             if self.pos >= self.bytes.len() {
@@ -2064,7 +2322,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_regex_set(&mut self) -> Option<MiniSetExpr> {
         // `self.pos` points right after `(?[`
         let expr = self.parse_set_expr()?;
@@ -2079,7 +2337,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_set_expr(&mut self) -> Option<MiniSetExpr> {
         let mut lhs = self.parse_set_inter()?;
         loop {
@@ -2104,7 +2362,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_set_inter(&mut self) -> Option<MiniSetExpr> {
         let mut lhs = self.parse_set_unary()?;
         loop {
@@ -2122,7 +2380,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_set_unary(&mut self) -> Option<MiniSetExpr> {
         self.skip_set_ws();
         if self.bytes.get(self.pos) == Some(&b'!') {
@@ -2135,7 +2393,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_set_primary(&mut self) -> Option<MiniSetExpr> {
         self.skip_set_ws();
         let b = *self.bytes.get(self.pos)?;
@@ -2183,9 +2441,17 @@ impl<'a> MiniCompiler<'a> {
                                         new_f.fold_mode = FoldMode::AsciiAA;
                                     }
                                 }
-                                b'u' | b'd' | b'l' if !in_off => {
+                                b'u' | b'd' if !in_off => {
                                     new_f.ascii_a = false;
                                     new_f.fold_mode = FoldMode::Default;
+                                }
+                                b'l' if !in_off => {
+                                    new_f.ascii_a = false;
+                                    new_f.fold_mode = if is_locale_utf8() {
+                                        FoldMode::Default
+                                    } else {
+                                        FoldMode::Locale
+                                    };
                                 }
                                 _ => {}
                             }
@@ -2258,6 +2524,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_set_escape(&mut self) -> Option<MiniSetExpr> {
         let cur = self.cur_flags();
         let ascii_mode = cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA;
@@ -2479,6 +2746,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_set_bracket_class(&mut self) -> Option<MiniClass> {
         let cur = self.cur_flags();
         let ascii_mode = cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA;
@@ -2800,6 +3068,7 @@ impl<'a> MiniCompiler<'a> {
         None
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_class(&mut self) -> Option<MiniClass> {
         let cur = self.cur_flags();
         let (cur_i, cur_fm) = (cur.ci, cur.fold_mode);
@@ -2988,6 +3257,7 @@ impl<'a> MiniCompiler<'a> {
         None
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_escape(&mut self) -> Option<Vec<MiniInst>> {
         let cur = self.cur_flags();
         let (cur_i, cur_fm) = (cur.ci, cur.fold_mode);
@@ -3127,7 +3397,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_conditional(&mut self) -> Option<Vec<MiniInst>> {
         let cur = self.cur_flags();
         // `self.pos` points right after `(?(`
@@ -3299,6 +3569,7 @@ impl<'a> MiniCompiler<'a> {
         Some(out)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_group(&mut self) -> Option<Vec<MiniInst>> {
         self.pos += 1; // skip `(`
         let cur = self.cur_flags();
@@ -3586,9 +3857,17 @@ impl<'a> MiniCompiler<'a> {
                                         new_f.fold_mode = FoldMode::AsciiAA;
                                     }
                                 }
-                                b'u' | b'd' | b'l' if !in_off => {
+                                b'u' | b'd' if !in_off => {
                                     new_f.ascii_a = false;
                                     new_f.fold_mode = FoldMode::Default;
+                                }
+                                b'l' if !in_off => {
+                                    new_f.ascii_a = false;
+                                    new_f.fold_mode = if is_locale_utf8() {
+                                        FoldMode::Default
+                                    } else {
+                                        FoldMode::Locale
+                                    };
                                 }
                                 _ => {}
                             }
@@ -3640,6 +3919,7 @@ impl<'a> MiniCompiler<'a> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool), is_linear: bool) -> Option<MiniProg> {
     let mut comp = MiniCompiler {
         pat: normalized,
@@ -3758,6 +4038,248 @@ enum MiniOutcome {
     Then,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum GcbClass {
+    Other,
+    Cr,
+    Lf,
+    Control,
+    Extend,
+    Zwj,
+    Ri,
+    Prepend,
+    SpacingMark,
+    L,
+    V,
+    T,
+    Lv,
+    Lvt,
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn gcb_class(ch: char) -> GcbClass {
+    let cp = ch as u32;
+    match cp {
+        0x000D => GcbClass::Cr,
+        0x000A => GcbClass::Lf,
+        0x200D => GcbClass::Zwj,
+        0x1F1E6..=0x1F1FF => GcbClass::Ri,
+        // Hangul L, V, T, LV, LVT (exact Unicode 13.0)
+        0x1100..=0x115F | 0xA960..=0xA97C => GcbClass::L,
+        0x1160..=0x11A7 | 0xD7B0..=0xD7C6 => GcbClass::V,
+        0x11A8..=0x11FF | 0xD7CB..=0xD7FB => GcbClass::T,
+        0xAC00..=0xD7A3 => {
+            if (cp - 0xAC00) % 28 == 0 {
+                GcbClass::Lv
+            } else {
+                GcbClass::Lvt
+            }
+        }
+        // Prepend
+        0x0600..=0x0605
+        | 0x06DD
+        | 0x070F
+        | 0x08E2
+        | 0x0D4E
+        | 0x110BD
+        | 0x110CD
+        | 0x111C2..=0x111C3
+        | 0x1193F
+        | 0x11941
+        | 0x11A3A
+        | 0x11A84..=0x11A89
+        | 0x11D46 => GcbClass::Prepend,
+        // Control
+        0x0000..=0x0009
+        | 0x000B..=0x000C
+        | 0x000E..=0x001F
+        | 0x007F..=0x009F
+        | 0x00AD
+        | 0x061C
+        | 0x180E
+        | 0x200B
+        | 0x200E..=0x200F
+        | 0x2028..=0x202E
+        | 0x2060..=0x206F
+        | 0xFEFF
+        | 0xFFF0..=0xFFFB
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A
+        | 0xE0000..=0xE001F
+        | 0xE0080..=0xE00FF
+        | 0xE01F0..=0xE0FFF => GcbClass::Control,
+        // Extend (marks, ZWJ-adjacent extenders, variation selectors, emoji modifiers, etc.)
+        0x034F
+        | 0x200C
+        | 0x1F3FB..=0x1F3FF
+        | 0xE0020..=0xE007F
+        | 0xE0100..=0xE01EF
+        | 0xFF9E..=0xFF9F => GcbClass::Extend,
+        // SpacingMark (common Indic/SE Asian spacing marks)
+        0x0903
+        | 0x093B
+        | 0x093E..=0x0940
+        | 0x0949..=0x094C
+        | 0x094E..=0x094F
+        | 0x0982..=0x0983
+        | 0x09BF..=0x09C0
+        | 0x09C7..=0x09C8
+        | 0x09CB..=0x09CC
+        | 0x0A03
+        | 0x0A3E..=0x0A40
+        | 0x0A83
+        | 0x0ABE..=0x0AC0
+        | 0x0AC9
+        | 0x0ACB..=0x0ACC
+        | 0x0B02..=0x0B03
+        | 0x0B40
+        | 0x0B47..=0x0B48
+        | 0x0B4B..=0x0B4C
+        | 0x0BBF
+        | 0x0BC1..=0x0BC2
+        | 0x0BC6..=0x0BC8
+        | 0x0BCA..=0x0BCC
+        | 0x0C01..=0x0C03
+        | 0x0C41..=0x0C44
+        | 0x0C82..=0x0C83
+        | 0x0CBE
+        | 0x0CC0..=0x0CC1
+        | 0x0CC3..=0x0CC4
+        | 0x0CC7..=0x0CC8
+        | 0x0CCA..=0x0CCB
+        | 0x0D02..=0x0D03
+        | 0x0D3F..=0x0D40
+        | 0x0D46..=0x0D48
+        | 0x0D4A..=0x0D4C
+        | 0x0D82..=0x0D83
+        | 0x0DD0..=0x0DD1
+        | 0x0DD8..=0x0DDE
+        | 0x0DF2..=0x0DF3
+        | 0x0E33
+        | 0x0EB3 => GcbClass::SpacingMark,
+        _ if is_unicode_mark(ch) => GcbClass::Extend,
+        _ => GcbClass::Other,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn is_gcb_extpict(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x00A9
+            | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x2199
+            | 0x21A9..=0x21AA
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2600..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn is_gcb_break_unicode(text: &str, pos: usize) -> bool {
+    let Some(prev_ch) = text[..pos].chars().next_back() else {
+        return true;
+    };
+    let Some(next_ch) = text[pos..].chars().next() else {
+        return true;
+    };
+    let a = gcb_class(prev_ch);
+    let b = gcb_class(next_ch);
+    // GB3: CR × LF
+    if a == GcbClass::Cr && b == GcbClass::Lf {
+        return false;
+    }
+    // GB4 / GB5: (Control | CR | LF) ÷ Any, Any ÷ (Control | CR | LF)
+    if matches!(a, GcbClass::Control | GcbClass::Cr | GcbClass::Lf)
+        || matches!(b, GcbClass::Control | GcbClass::Cr | GcbClass::Lf)
+    {
+        return true;
+    }
+    // GB6: L × (L | V | LV | LVT)
+    if a == GcbClass::L && matches!(b, GcbClass::L | GcbClass::V | GcbClass::Lv | GcbClass::Lvt) {
+        return false;
+    }
+    // GB7: (LV | V) × (V | T)
+    if matches!(a, GcbClass::Lv | GcbClass::V) && matches!(b, GcbClass::V | GcbClass::T) {
+        return false;
+    }
+    // GB8: (LVT | T) × T
+    if matches!(a, GcbClass::Lvt | GcbClass::T) && b == GcbClass::T {
+        return false;
+    }
+    // GB9: × (Extend | ZWJ)
+    if matches!(b, GcbClass::Extend | GcbClass::Zwj) {
+        return false;
+    }
+    // GB9a: × SpacingMark
+    if b == GcbClass::SpacingMark {
+        return false;
+    }
+    // GB9b: Prepend ×
+    if a == GcbClass::Prepend {
+        return false;
+    }
+    // GB11: ExtPict Extend* ZWJ × ExtPict
+    if a == GcbClass::Zwj && is_gcb_extpict(next_ch) {
+        let mut it = text[..pos].chars().rev();
+        let _ = it.next(); // skip ZWJ
+        for c in it {
+            if gcb_class(c) == GcbClass::Extend {
+                continue;
+            }
+            if is_gcb_extpict(c) {
+                return false;
+            }
+            break;
+        }
+    }
+    // GB12 / GB13: RI × RI when odd number of RIs precede pos
+    if a == GcbClass::Ri && b == GcbClass::Ri {
+        let mut ri_count = 0usize;
+        for c in text[..pos].chars().rev() {
+            if gcb_class(c) == GcbClass::Ri {
+                ri_count += 1;
+            } else {
+                break;
+            }
+        }
+        if ri_count % 2 == 1 {
+            return false;
+        }
+    }
+    true
+}
+
 #[inline]
 fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> bool {
     match kind {
@@ -3799,15 +4321,10 @@ fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> boo
             if pos == 0 || pos == hay.len() {
                 return true;
             }
-            if hay[pos - 1] == b'\r' && hay[pos] == b'\n' {
-                return false;
+            if hay[pos - 1] < 0x80 && hay[pos] < 0x80 {
+                return !(hay[pos - 1] == b'\r' && hay[pos] == b'\n');
             }
-            if let Some(next_ch) = text[pos..].chars().next() {
-                if is_unicode_mark(next_ch) {
-                    return false;
-                }
-            }
-            true
+            is_gcb_break_unicode(text, pos)
         }
         BoundaryKind::Line => {
             if hay.is_empty() {
@@ -3957,6 +4474,7 @@ impl MiniProg {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn exec_at(
         &self,
         text: &str,
@@ -4364,7 +4882,9 @@ impl MiniProg {
                         } else {
                             return MiniOutcome::Backtrack;
                         }
-                    } else if *fold_mode == FoldMode::Default {
+                    } else if *fold_mode == FoldMode::Default
+                        || (*fold_mode == FoldMode::Locale && is_locale_utf8())
+                    {
                         let Some(ch) = text[pos..].chars().next() else {
                             return MiniOutcome::Backtrack;
                         };
@@ -4911,7 +5431,7 @@ impl RegexFlags {
                     f.translit_comp = true;
                 }
                 'o' => f.compile_once = true,
-                'r' => f.non_destructive = true,
+                'l' => f.non_destructive = true,
                 'e' => f.eval_replace = true,
                 'd' => f.translit_del = true,
                 'n' => f.no_capture = true,
@@ -4931,7 +5451,12 @@ impl RegexFlags {
 
     #[inline]
     pub fn is_ascii_aa(&self) -> bool {
-        self.ascii_aa
+        self.ascii_aa || (self.non_destructive && self.case_insensitive)
+    }
+
+    #[inline]
+    fn is_locale(&self) -> bool {
+        self.non_destructive
     }
 
     #[inline]
@@ -4961,8 +5486,10 @@ impl RegexFlags {
 
     pub fn perl_flag_string(&self) -> String {
         let mut out = String::new();
-        if self.is_ascii_aa() {
+        if self.ascii_aa {
             out.push_str("aa");
+        } else if self.is_locale() {
+            out.push('l');
         }
         if self.preserve_match {
             out.push('p');
@@ -4980,12 +5507,13 @@ impl RegexFlags {
             | ((self.singleline as u16) << 2)
             | ((self.extended as u16) << 3)
             | ((self.global as u16) << 4)
-            | ((self.is_ascii_aa() as u16) << 5)
+            | ((self.ascii_aa as u16) << 5)
             | ((self.is_extended_xx() as u16) << 6)
             | ((self.translit_del as u16) << 7)
             | ((self.no_capture as u16) << 8)
             | ((self.preserve_match as u16) << 9)
             | ((self.match_once as u16) << 10)
+            | ((self.is_locale() as u16) << 11)
     }
 }
 
@@ -5148,6 +5676,7 @@ enum CharsetMode {
     Unicode,
     Ascii,
     AsciiAA,
+    Locale,
 }
 
 impl CharsetMode {
@@ -5155,6 +5684,13 @@ impl CharsetMode {
     fn fold_mode(self) -> FoldMode {
         match self {
             CharsetMode::AsciiAA => FoldMode::AsciiAA,
+            CharsetMode::Locale => {
+                if is_locale_utf8() {
+                    FoldMode::Default
+                } else {
+                    FoldMode::Locale
+                }
+            }
             _ => FoldMode::Default,
         }
     }
@@ -5210,7 +5746,7 @@ struct NormFlagFrame {
 /// returning `(normalized_pattern, perl_capture_names, needs_fancy, needs_perl_vm, has_huge_quant)`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
     if after.starts_with("pla:") {
         Some(("(?=", 4))
@@ -5332,6 +5868,7 @@ fn parse_n_uplus_str(raw: &str) -> Option<char> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn scan_regex_set_end(pattern: &str, start: usize) -> Option<usize> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'(')
@@ -5495,15 +6032,21 @@ fn scan_regex_set_end(pattern: &str, start: usize) -> Option<usize> {
     None
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn normalize_perl_regex(
     pattern: &str,
     flags: RegexFlags,
 ) -> (String, Vec<Option<String>>, bool, bool, bool) {
     let mut prefix = String::new();
     let f = flags.flag_string();
-    if !f.is_empty() {
+    let emit_l_prefix = flags.is_locale()
+        && (flags.case_insensitive || pattern.contains("(?i") || pattern.contains("(?^"));
+    if !f.is_empty() || emit_l_prefix {
         prefix.push_str("(?");
         prefix.push_str(&f);
+        if emit_l_prefix {
+            prefix.push('l');
+        }
         prefix.push(')');
     }
 
@@ -5518,7 +6061,9 @@ pub fn normalize_perl_regex(
     let mut branch_reset_stack: Vec<(usize, usize, usize)> = Vec::new();
     let mut referenced_backrefs: Vec<usize> = Vec::new();
 
-    let init_charset = if flags.is_ascii_aa() {
+    let init_charset = if flags.is_locale() {
+        CharsetMode::Locale
+    } else if flags.ascii_aa {
         CharsetMode::AsciiAA
     } else {
         CharsetMode::Default
@@ -5541,7 +6086,7 @@ pub fn normalize_perl_regex(
     let mut last_was_keep = false;
     let mut last_atom_start = out.len();
     let mut needs_fancy = false;
-    let mut needs_perl_vm = flags.is_ascii_aa();
+    let mut needs_perl_vm = flags.ascii_aa || emit_l_prefix;
     let has_regex_set = pattern.contains("(?[");
     let mut has_huge_quant = false;
     let mut in_char_class = false;
@@ -5708,18 +6253,17 @@ pub fn normalize_perl_regex(
                         return make_err("\\N in a character class must be a named character");
                     }
                     b'p' | b'P' if bytes.get(i + 2) == Some(&b'{') => {
-                        if let Some(rel_end) = pattern[i + 3..].find('}') {
-                            let prop = &pattern[i + 3..i + 3 + rel_end];
-                            if matches!(prop.trim(), "L_" | "L&" | "LC" | "Cased_Letter") {
-                                if next == b'p' {
-                                    out.push_str(r"\p{Lu}\p{Ll}\p{Lt}");
-                                } else {
-                                    out.push_str(r"[^\p{Lu}\p{Ll}\p{Lt}]");
-                                }
-                                i = i + 3 + rel_end + 1;
+                        if let Some(close_brace) = scan_braced_prop_end(pattern, i + 2) {
+                            let prop = &pattern[i + 3..close_brace];
+                            if normalize_perl_uniprop(prop, next == b'P', true, &mut out) {
+                                i = close_brace + 1;
                                 class_start = false;
                                 continue;
                             }
+                            out.push_str(&pattern[i..=close_brace]);
+                            i = close_brace + 1;
+                            class_start = false;
+                            continue;
                         }
                     }
                     b'p' | b'P'
@@ -5951,7 +6495,7 @@ pub fn normalize_perl_regex(
                 // Perl \X matches an extended grapheme cluster
                 b'X' => {
                     last_atom_start = out.len();
-                    out.push_str(r"(?>\r\n|(?:(?s:.)\p{M}*))");
+                    out.push_str(r"(?>(?s:.)(?:\B{gcb}(?s:.))*)");
                     needs_fancy = true;
                     needs_perl_vm = true;
                     i += 2;
@@ -6112,19 +6656,12 @@ pub fn normalize_perl_regex(
                 // \p{...}, \P{...} are single atoms; also single-letter \pL / \PL
                 b'p' | b'P' if bytes.get(i + 2) == Some(&b'{') => {
                     last_atom_start = out.len();
-                    if let Some(rel_end) = pattern[i + 3..].find('}') {
-                        let end = i + 3 + rel_end + 1;
-                        let prop = &pattern[i + 3..i + 3 + rel_end];
-                        if matches!(prop.trim(), "L_" | "L&" | "LC" | "Cased_Letter") {
-                            if next == b'p' {
-                                out.push_str(r"[\p{Lu}\p{Ll}\p{Lt}]");
-                            } else {
-                                out.push_str(r"[^\p{Lu}\p{Ll}\p{Lt}]");
-                            }
-                        } else {
-                            out.push_str(&pattern[i..end]);
+                    if let Some(close_brace) = scan_braced_prop_end(pattern, i + 2) {
+                        let prop = &pattern[i + 3..close_brace];
+                        if !normalize_perl_uniprop(prop, next == b'P', false, &mut out) {
+                            out.push_str(&pattern[i..=close_brace]);
                         }
-                        i = end;
+                        i = close_brace + 1;
                         continue;
                     }
                     out.push('\\');
@@ -6557,7 +7094,8 @@ pub fn normalize_perl_regex(
                                         };
                                     }
                                     'u' => new_charset = CharsetMode::Unicode,
-                                    'd' | 'l' => new_charset = CharsetMode::Default,
+                                    'd' => new_charset = CharsetMode::Default,
+                                    'l' => new_charset = CharsetMode::Locale,
                                     _ => {}
                                 }
                                 j += 1;
@@ -6565,6 +7103,11 @@ pub fn normalize_perl_regex(
                             if new_charset == CharsetMode::AsciiAA {
                                 needs_perl_vm = true;
                                 on.push_str("aa");
+                            } else if new_charset == CharsetMode::Locale
+                                && (on.contains('i') || pattern.contains("(?i"))
+                            {
+                                needs_perl_vm = true;
+                                on.push('l');
                             } else if new_charset == CharsetMode::Ascii && has_regex_set {
                                 needs_perl_vm = true;
                                 on.push('a');
@@ -6821,7 +7364,8 @@ pub fn normalize_perl_regex(
                                             };
                                         }
                                         b'u' if !in_off => new_charset = CharsetMode::Unicode,
-                                        b'd' | b'l' if !in_off => new_charset = CharsetMode::Default,
+                                        b'd' if !in_off => new_charset = CharsetMode::Default,
+                                        b'l' if !in_off => new_charset = CharsetMode::Locale,
                                         _ => {}
                                     }
                                     j += 1;
@@ -6833,9 +7377,21 @@ pub fn normalize_perl_regex(
                                 }
                             }
                             if valid {
+                                let eff_i = if on.contains('i') {
+                                    true
+                                } else if off.contains('i') {
+                                    false
+                                } else {
+                                    cur.i
+                                };
                                 if new_charset == CharsetMode::AsciiAA {
                                     needs_perl_vm = true;
                                     on.push_str("aa");
+                                } else if new_charset == CharsetMode::Locale
+                                    && (eff_i || pattern.contains("(?i"))
+                                {
+                                    needs_perl_vm = true;
+                                    on.push('l');
                                 } else if new_charset == CharsetMode::Ascii && has_regex_set {
                                     needs_perl_vm = true;
                                     on.push('a');
@@ -7015,6 +7571,10 @@ pub fn normalize_perl_regex(
                 }
             }
             if bytes.get(mod_pos) == Some(&b'+') && last_atom_start < out.len() {
+                if out[last_atom_start..] == *"(?:)" {
+                    i = mod_pos + 1;
+                    continue;
+                }
                 let atom = out[last_atom_start..].to_owned();
                 out.truncate(last_atom_start);
                 out.push_str("(?>");
@@ -7023,6 +7583,14 @@ pub fn normalize_perl_regex(
                 out.push(')');
                 needs_fancy = true;
                 i = mod_pos + 1;
+                continue;
+            }
+            if last_atom_start < out.len() && out[last_atom_start..] == *"(?:)" {
+                if bytes.get(mod_pos) == Some(&b'?') {
+                    i = mod_pos + 1;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             out.push(q);
@@ -7133,6 +7701,10 @@ pub fn normalize_perl_regex(
                         }
                     }
                     if bytes.get(mod_pos) == Some(&b'+') && last_atom_start < out.len() {
+                        if out[last_atom_start..] == *"(?:)" {
+                            i = mod_pos + 1;
+                            continue;
+                        }
                         let atom = out[last_atom_start..].to_owned();
                         out.truncate(last_atom_start);
                         out.push_str("(?>");
@@ -7141,6 +7713,14 @@ pub fn normalize_perl_regex(
                         out.push(')');
                         needs_fancy = true;
                         i = mod_pos + 1;
+                        continue;
+                    }
+                    if last_atom_start < out.len() && out[last_atom_start..] == *"(?:)" {
+                        if bytes.get(mod_pos) == Some(&b'?') {
+                            i = mod_pos + 1;
+                        } else {
+                            i = j + 1;
+                        }
                         continue;
                     }
                     out.push_str(&norm_q);
@@ -7189,3 +7769,1610 @@ pub fn normalize_perl_regex(
     (out, capture_names, needs_fancy, needs_perl_vm, has_huge_quant)
 }
 
+
+// ============================================================================
+// Cold Perl Unicode Property Normalization, Blocks & Numeric_Value (Unicode 13.0)
+// ============================================================================
+
+#[inline]
+fn scan_braced_prop_end(pattern: &str, open_brace: usize) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = open_brace + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'x' && bytes.get(i + 2) == Some(&b'{') {
+                depth += 1;
+                i += 3;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn unescape_prop_hex(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains(r"\x{") {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'x') && bytes.get(i + 2) == Some(&b'{') {
+            if let Some(rel) = raw[i + 3..].find('}') {
+                let hex = &raw[i + 3..i + 3 + rel];
+                let cleaned: String = hex
+                    .chars()
+                    .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                    .collect();
+                if let Ok(cp) = u32::from_str_radix(&cleaned, 16) {
+                    if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                        i = i + 3 + rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn canonicalize_prop_token(s: &str, allow_amp: bool) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b.to_ascii_lowercase() as char);
+        } else if b == b'&' && allow_amp {
+            out.push('&');
+        } else if b.is_ascii_whitespace() || b == b'_' || b == b'-' {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn parse_perl_nv(raw: &str) -> Option<(i64, i64)> {
+    // Check NaN (allows loose whitespace, `_`, `-`)
+    if let Some(c) = canonicalize_prop_token(raw, false) {
+        if c == "nan" {
+            return Some((i64::MIN, 0));
+        }
+    }
+    let mut cleaned = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_whitespace() || b == b'_' {
+            continue;
+        }
+        if b.is_ascii() {
+            cleaned.push(b as char);
+        } else {
+            return None;
+        }
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(slash) = cleaned.find('/') {
+        let a_s = &cleaned[..slash];
+        let b_s = &cleaned[slash + 1..];
+        let parse_signed = |part: &str| -> Option<i128> {
+            let pb = part.as_bytes();
+            let (neg, rest) = if pb.first() == Some(&b'-') {
+                (true, &part[1..])
+            } else if pb.first() == Some(&b'+') {
+                (false, &part[1..])
+            } else {
+                (false, part)
+            };
+            if rest.is_empty() || !rest.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let v: i128 = rest.trim_start_matches('0').parse::<i128>().unwrap_or(0);
+            Some(if neg { -v } else { v })
+        };
+        let mut a = parse_signed(a_s)?;
+        let mut b = parse_signed(b_s)?;
+        if b == 0 {
+            return None;
+        }
+        if b < 0 {
+            a = -a;
+            b = -b;
+        }
+        let g = gcd_u128(a.unsigned_abs(), b.unsigned_abs()) as i128;
+        let num = i64::try_from(a / g).ok()?;
+        let den = i64::try_from(b / g).ok()?;
+        return if lookup_nv_slice(num, den).is_some() {
+            Some((num, den))
+        } else {
+            None
+        };
+    }
+    // Decimal or scientific notation
+    let cb = cleaned.as_bytes();
+    let mut idx = 0usize;
+    let neg = if cb.get(idx) == Some(&b'-') {
+        idx += 1;
+        true
+    } else if cb.get(idx) == Some(&b'+') {
+        idx += 1;
+        false
+    } else {
+        false
+    };
+    let int_start = idx;
+    while idx < cb.len() && cb[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    let int_part = &cleaned[int_start..idx];
+    let frac_part = if cb.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while idx < cb.len() && cb[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        &cleaned[frac_start..idx]
+    } else {
+        ""
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let exp: i32 = if matches!(cb.get(idx), Some(b'e') | Some(b'E')) {
+        idx += 1;
+        let exp_neg = if cb.get(idx) == Some(&b'-') {
+            idx += 1;
+            true
+        } else if cb.get(idx) == Some(&b'+') {
+            idx += 1;
+            false
+        } else {
+            false
+        };
+        let exp_start = idx;
+        while idx < cb.len() && cb[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == exp_start {
+            return None;
+        }
+        let ev: i32 = cleaned[exp_start..idx].parse().ok()?;
+        if exp_neg { -ev } else { ev }
+    } else {
+        0
+    };
+    if idx != cb.len() || exp.abs() > 30 {
+        return None;
+    }
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let orig_scale = exp - frac_part.len() as i32;
+    let sig_str = digits.trim_start_matches('0');
+    let sig_figs = sig_str.len();
+    // Exact rational check
+    let trimmed_sig = sig_str.trim_end_matches('0');
+    let tz = sig_str.len() - trimmed_sig.len();
+    let trimmed_scale = orig_scale + tz as i32;
+    let (exact_num, exact_den) = if trimmed_sig.is_empty() {
+        (0i128, 1i128)
+    } else if trimmed_sig.len() <= 30 {
+        let base_val: i128 = trimmed_sig.parse().ok()?;
+        let signed = if neg { -base_val } else { base_val };
+        if trimmed_scale >= 0 && trimmed_scale <= 18 {
+            let p10 = 10i128.checked_pow(trimmed_scale as u32)?;
+            (signed.checked_mul(p10)?, 1i128)
+        } else if trimmed_scale < 0 && trimmed_scale >= -18 {
+            let p10 = 10i128.checked_pow((-trimmed_scale) as u32)?;
+            (signed, p10)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let g = gcd_u128(exact_num.unsigned_abs(), exact_den.unsigned_abs()) as i128;
+    if let (Ok(rn), Ok(rd)) = (i64::try_from(exact_num / g), i64::try_from(exact_den / g)) {
+        if lookup_nv_slice(rn, rd).is_some() {
+            return Some((rn, rd));
+        }
+    }
+    // Rounded decimal approximation for Unicode fractions (requires >= 3 sig figs)
+    if sig_figs >= 3 && orig_scale <= 0 && orig_scale >= -18 && sig_str.len() <= 20 {
+        let orig_val_u: i128 = sig_str.parse().ok()?;
+        let orig_val = if neg { -orig_val_u } else { orig_val_u };
+        let pow10 = 10i128.checked_pow((-orig_scale) as u32)?;
+        let mut hit: Option<(i64, i64)> = None;
+        for &(fn_, fd) in NV_FRACTIONS {
+            let lhs = (fn_ as i128).checked_mul(pow10)?;
+            let rhs = orig_val.checked_mul(fd as i128)?;
+            let diff = (lhs - rhs).abs();
+            if diff.checked_mul(2)? <= fd as i128 {
+                if hit.is_some() {
+                    return None; // ambiguous
+                }
+                hit = Some((fn_, fd));
+            }
+        }
+        return hit;
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn emit_class_body(body: &str, neg: bool, in_char_class: bool, out: &mut String) {
+    if neg {
+        out.push_str("[^");
+        out.push_str(body);
+        out.push(']');
+    } else if in_char_class {
+        out.push_str(body);
+    } else {
+        out.push('[');
+        out.push_str(body);
+        out.push(']');
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, out: &mut String) {
+    // Surrogate-only blocks (D800..=DFFF) contain no valid Rust UTF-8 scalar values.
+    if lo >= 0xD800 && hi <= 0xDFFF {
+        if neg {
+            emit_class_body(r"\s\S", false, in_char_class, out);
+        } else {
+            out.push_str(r"[^\s\S]");
+        }
+        return;
+    }
+    let mut body = String::with_capacity(24);
+    let push_r = |a: u32, b: u32, dst: &mut String| {
+        if a == b {
+            dst.push_str(&format!("\\x{{{:X}}}", a));
+        } else {
+            dst.push_str(&format!("\\x{{{:X}}}-\\x{{{:X}}}", a, b));
+        }
+    };
+    if hi < 0xD800 || lo > 0xDFFF {
+        push_r(lo, hi, &mut body);
+    } else {
+        if lo < 0xD800 {
+            push_r(lo, 0xD7FF, &mut body);
+        }
+        if hi > 0xDFFF {
+            push_r(0xE000, hi, &mut body);
+        }
+    }
+    emit_class_body(&body, neg, in_char_class, out);
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn emit_packed_ranges(slice: (usize, usize), neg: bool, in_char_class: bool, out: &mut String) {
+    let data = &NV_PACKED_RANGES[slice.0..slice.0 + slice.1];
+    let mut body = String::with_capacity(data.len() * 8);
+    let mut k = 0usize;
+    while k < data.len() {
+        let v = data[k];
+        if (v & 0x8000_0000) != 0 {
+            let lo = v & 0x7FFF_FFFF;
+            let hi = data[k + 1];
+            body.push_str(&format!("\\x{{{:X}}}-\\x{{{:X}}}", lo, hi));
+            k += 2;
+        } else {
+            body.push_str(&format!("\\x{{{:X}}}", v));
+            k += 1;
+        }
+    }
+    emit_class_body(&body, neg, in_char_class, out);
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn emit_prop_name(name: &str, neg: bool, out: &mut String) {
+    out.push_str(if neg { r"\P{" } else { r"\p{" });
+    out.push_str(name);
+    out.push('}');
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out: &mut String) -> bool {
+    let unescaped = unescape_prop_hex(raw);
+    let s = unescaped.as_ref();
+    if s.is_empty() {
+        return false;
+    }
+    let (mut neg, s) = if let Some(rest) = s.strip_prefix('^') {
+        (!is_upper_p, rest)
+    } else {
+        (is_upper_p, s)
+    };
+    if s.is_empty() {
+        return false;
+    }
+
+    // Key=Val or Key:Val property
+    if let Some(sep_pos) = s.find(|c| c == '=' || c == ':') {
+        let key_raw = &s[..sep_pos];
+        let mut val_raw = &s[sep_pos + 1..];
+        if key_raw.is_empty() || val_raw.is_empty() {
+            return false;
+        }
+        // Perl wildcard value: `=:\A<literal>\z:` or `=:(?aa)s:` / `=:(?-s)s:`
+        let mut is_gc_s_wildcard = false;
+        if val_raw.len() >= 2 && val_raw.starts_with(':') && val_raw.ends_with(':') {
+            let w = &val_raw[1..val_raw.len() - 1];
+            if w == "(?aa)s" || w == "(?-s)s" {
+                is_gc_s_wildcard = true;
+            } else if let Some(inner) = w.strip_prefix(r"\A").and_then(|x| x.strip_suffix(r"\z")) {
+                if !inner.contains('\\') {
+                    val_raw = inner;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        let Some(key_c) = canonicalize_prop_token(key_raw, false) else {
+            return false;
+        };
+        let key = if key_c.starts_with("is")
+            && key_c.len() > 2
+            && !key_c.starts_with("isis")
+            && key_c.as_bytes()[2].is_ascii_alphabetic()
+        {
+            &key_c[2..]
+        } else {
+            key_c.as_str()
+        };
+        if is_gc_s_wildcard && matches!(key, "gc" | "generalcategory" | "category") {
+            emit_class_body(r"\p{Z}\p{S}", neg, in_char_class, out);
+            return true;
+        }
+        match key {
+            "nv" | "numericvalue" => {
+                let Some((num, den)) = parse_perl_nv(val_raw) else {
+                    return false;
+                };
+                if num == i64::MIN && den == 0 {
+                    emit_packed_ranges(ALL_NV_SLICE, !neg, in_char_class, out);
+                    return true;
+                }
+                if let Some(sl) = lookup_nv_slice(num, den) {
+                    emit_packed_ranges(sl, neg, in_char_class, out);
+                    return true;
+                }
+                return false;
+            }
+            "blk" | "block" => {
+                let Some(vc) = canonicalize_prop_token(val_raw, false) else {
+                    return false;
+                };
+                if vc == "noblock" || vc == "nb" {
+                    emit_packed_ranges(NO_BLOCK_SLICE, neg, in_char_class, out);
+                    return true;
+                }
+                if let Some((lo, hi)) = lookup_unicode_block(&vc) {
+                    emit_single_range(lo, hi, neg, in_char_class, out);
+                    return true;
+                }
+                return false;
+            }
+            "gc" | "generalcategory" | "category" => {
+                let Some(vc) = canonicalize_prop_token(val_raw, true) else {
+                    return false;
+                };
+                match vc.as_str() {
+                    "l&" | "lc" | "casedletter" => {
+                        emit_class_body(r"\p{Lu}\p{Ll}\p{Lt}", neg, in_char_class, out);
+                        return true;
+                    }
+                    "combiningmark" => {
+                        emit_prop_name("gc=M", neg, out);
+                        return true;
+                    }
+                    _ => {
+                        let mut p = String::with_capacity(3 + vc.len());
+                        p.push_str("gc=");
+                        p.push_str(&vc);
+                        emit_prop_name(&p, neg, out);
+                        return true;
+                    }
+                }
+            }
+            "sc" | "script" => {
+                let Some(vc) = canonicalize_prop_token(val_raw, false) else {
+                    return false;
+                };
+                let mut p = String::with_capacity(3 + vc.len());
+                p.push_str("sc=");
+                p.push_str(&vc);
+                emit_prop_name(&p, neg, out);
+                return true;
+            }
+            "scx" | "scriptextensions" => {
+                let Some(vc) = canonicalize_prop_token(val_raw, false) else {
+                    return false;
+                };
+                let mut p = String::with_capacity(4 + vc.len());
+                p.push_str("scx=");
+                p.push_str(&vc);
+                emit_prop_name(&p, neg, out);
+                return true;
+            }
+            _ => {
+                // Binary property with =Yes/=No/=Y/=N/=True/=False/=T/=F
+                let Some(vc) = canonicalize_prop_token(val_raw, false) else {
+                    return false;
+                };
+                match vc.as_str() {
+                    "y" | "yes" | "t" | "true" => {
+                        emit_prop_name(key, neg, out);
+                        return true;
+                    }
+                    "n" | "no" | "f" | "false" => {
+                        neg = !neg;
+                        emit_prop_name(key, neg, out);
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+
+    // Bare property name (no `=` or `:`)
+    let Some(canon) = canonicalize_prop_token(s, true) else {
+        return false;
+    };
+    // Check non-colliding bare block names BEFORE stripping `in` prefix
+    // (handles blocks starting with "In", e.g. `Indic_Number_Forms`, `Indic_Siyaq_Numbers`).
+    if !is_block_colliding_name(&canon) {
+        if let Some((lo, hi)) = lookup_unicode_block(&canon) {
+            emit_single_range(lo, hi, neg, in_char_class, out);
+            return true;
+        }
+    }
+    // `In...` prefix refers ONLY to Unicode Blocks (except `Inherited`, `Inscriptional_*` scripts).
+    if canon.starts_with("in")
+        && canon.len() > 2
+        && canon != "inherited"
+        && !canon.starts_with("is")
+        && !is_block_colliding_name(&canon)
+    {
+        let blk = &canon[2..];
+        if blk == "noblock" || blk == "nb" {
+            emit_packed_ranges(NO_BLOCK_SLICE, neg, in_char_class, out);
+            return true;
+        }
+        if let Some((lo, hi)) = lookup_unicode_block(blk) {
+            emit_single_range(lo, hi, neg, in_char_class, out);
+            return true;
+        }
+        return false;
+    }
+
+    let bare = if canon.starts_with("is")
+        && canon.len() > 2
+        && !canon.starts_with("isis")
+        && canon.as_bytes()[2].is_ascii_alphabetic()
+    {
+        &canon[2..]
+    } else {
+        canon.as_str()
+    };
+
+    // Special Perl / POSIX / XPosix Unicode properties
+    match bare {
+        "l&" | "lc" | "casedletter" => {
+            emit_class_body(r"\p{Lu}\p{Ll}\p{Lt}", neg, in_char_class, out);
+            return true;
+        }
+        "combiningmark" => {
+            emit_prop_name("M", neg, out);
+            return true;
+        }
+        "title" | "titlecase" => {
+            emit_prop_name("Lt", neg, out);
+            return true;
+        }
+        "all" | "any" | "unicode" => {
+            emit_prop_name("Any", neg, out);
+            return true;
+        }
+        "assigned" => {
+            emit_prop_name("Assigned", neg, out);
+            return true;
+        }
+        "ascii" => {
+            emit_prop_name("ASCII", neg, out);
+            return true;
+        }
+        "print" | "xposixprint" => {
+            emit_class_body(r"\p{Cc}\p{Cf}\p{Cn}\p{Zl}\p{Zp}", !neg, in_char_class, out);
+            return true;
+        }
+        "graph" | "xposixgraph" => {
+            emit_class_body(r"\p{Cc}\p{Cf}\p{Cn}\p{Z}\s", !neg, in_char_class, out);
+            return true;
+        }
+        "xdigit" | "xposixxdigit" => {
+            emit_class_body(
+                r"0-9A-Fa-f\x{FF10}-\x{FF19}\x{FF21}-\x{FF26}\x{FF41}-\x{FF46}",
+                neg,
+                in_char_class,
+                out,
+            );
+            return true;
+        }
+        "alnum" | "xposixalnum" => {
+            emit_class_body(r"\p{Alphabetic}\p{Nd}", neg, in_char_class, out);
+            return true;
+        }
+        "blank" | "xposixblank" | "horizspace" => {
+            emit_class_body(
+                r"\x09\x20\xA0\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}",
+                neg,
+                in_char_class,
+                out,
+            );
+            return true;
+        }
+        "vertspace" => {
+            emit_class_body(r"\x0A-\x0D\x85\x{2028}\x{2029}", neg, in_char_class, out);
+            return true;
+        }
+        "xposixpunct" => {
+            emit_class_body(
+                r"\p{P}\x24\x2B\x3C-\x3E\x5E\x60\x7C\x7E",
+                neg,
+                in_char_class,
+                out,
+            );
+            return true;
+        }
+        "xposixword" | "word" => {
+            emit_class_body(
+                r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\x{200C}\x{200D}",
+                neg,
+                in_char_class,
+                out,
+            );
+            return true;
+        }
+        "xposixalpha" | "alpha" => {
+            emit_prop_name("Alphabetic", neg, out);
+            return true;
+        }
+        "xposixcntrl" | "cntrl" => {
+            emit_prop_name("Cc", neg, out);
+            return true;
+        }
+        "xposixdigit" | "digit" => {
+            emit_prop_name("Nd", neg, out);
+            return true;
+        }
+        "xposixlower" | "lower" => {
+            emit_prop_name("Lowercase", neg, out);
+            return true;
+        }
+        "xposixupper" | "upper" => {
+            emit_prop_name("Uppercase", neg, out);
+            return true;
+        }
+        "xposixspace" | "space" | "spaceperl" | "perlspace" => {
+            emit_prop_name("White_Space", neg, out);
+            return true;
+        }
+        "posixalnum" => {
+            emit_class_body("0-9A-Za-z", neg, in_char_class, out);
+            return true;
+        }
+        "posixalpha" => {
+            emit_class_body("A-Za-z", neg, in_char_class, out);
+            return true;
+        }
+        "posixblank" => {
+            emit_class_body(r"\x09\x20", neg, in_char_class, out);
+            return true;
+        }
+        "posixcntrl" => {
+            emit_class_body(r"\x00-\x1F\x7F", neg, in_char_class, out);
+            return true;
+        }
+        "posixdigit" => {
+            emit_class_body("0-9", neg, in_char_class, out);
+            return true;
+        }
+        "posixgraph" => {
+            emit_class_body(r"\x21-\x7E", neg, in_char_class, out);
+            return true;
+        }
+        "posixlower" => {
+            emit_class_body("a-z", neg, in_char_class, out);
+            return true;
+        }
+        "posixprint" => {
+            emit_class_body(r"\x20-\x7E", neg, in_char_class, out);
+            return true;
+        }
+        "posixpunct" => {
+            emit_class_body(r"\x21-\x2F\x3A-\x40\x5B-\x60\x7B-\x7E", neg, in_char_class, out);
+            return true;
+        }
+        "posixspace" => {
+            emit_class_body(r"\x09-\x0D\x20", neg, in_char_class, out);
+            return true;
+        }
+        "posixupper" => {
+            emit_class_body("A-Z", neg, in_char_class, out);
+            return true;
+        }
+        "posixword" | "perlword" => {
+            emit_class_body("0-9A-Za-z_", neg, in_char_class, out);
+            return true;
+        }
+        "posixxdigit" => {
+            emit_class_body("0-9A-Fa-f", neg, in_char_class, out);
+            return true;
+        }
+        _ => {}
+    }
+
+    // Fast-path common General_Category & binary properties before touching UNICODE_BLOCKS table.
+    if matches!(
+        bare,
+        "l" | "lu" | "ll" | "lt" | "lm" | "lo" | "m" | "mn" | "mc" | "me"
+            | "n" | "nd" | "nl" | "no" | "p" | "pc" | "pd" | "ps" | "pe" | "pi" | "pf" | "po"
+            | "s" | "sm" | "sc" | "sk" | "so" | "z" | "zs" | "zl" | "zp"
+            | "c" | "cc" | "cf" | "cs" | "co" | "cn" | "alphabetic" | "lowercase" | "uppercase"
+    ) {
+        emit_prop_name(bare, neg, out);
+        return true;
+    }
+
+    // Non-colliding bare Unicode Block names (e.g. `Basic_Latin`, `CJK_Unified_Ideographs`, `IPA_Ext`)
+    if !is_block_colliding_name(bare) {
+        if bare == "noblock" || bare == "nb" {
+            emit_packed_ranges(NO_BLOCK_SLICE, neg, in_char_class, out);
+            return true;
+        }
+        if let Some((lo, hi)) = lookup_unicode_block(bare) {
+            emit_single_range(lo, hi, neg, in_char_class, out);
+            return true;
+        }
+    }
+
+    // Standard Unicode Script / General_Category / Binary property delegated to regex-syntax
+    emit_prop_name(bare, neg, out);
+    true
+}
+
+const NV_PACKED_RANGES: &[u32] = &[
+    0x80000870, 0x89F, 0x80002FE0, 0x2FEF, 0x80010200, 0x1027F, 0x800103E0, 0x103FF, 0x80010570, 0x105FF,
+    0x80010780, 0x107FF, 0x800108B0, 0x108DF, 0x80010940, 0x1097F, 0x80010AA0, 0x10ABF, 0x80010BB0, 0x10BFF,
+    0x80010C50, 0x10C7F, 0x80010D40, 0x10E5F, 0x80010EC0, 0x10EFF, 0x80010F70, 0x10FAF, 0x80011250, 0x1127F,
+    0x80011380, 0x113FF, 0x800114E0, 0x1157F, 0x800116D0, 0x116FF, 0x80011740, 0x117FF, 0x80011850, 0x1189F,
+    0x80011960, 0x1199F, 0x80011AB0, 0x11ABF, 0x80011B00, 0x11BFF, 0x80011CC0, 0x11CFF, 0x80011DB0, 0x11EDF,
+    0x80011F00, 0x11FAF, 0x80012550, 0x12FFF, 0x80013440, 0x143FF, 0x80014680, 0x167FF, 0x80016A70, 0x16ACF,
+    0x80016B90, 0x16E3F, 0x80016EA0, 0x16EFF, 0x80016FA0, 0x16FDF, 0x80018D90, 0x1AFFF, 0x8001B300, 0x1BBFF,
+    0x8001BCB0, 0x1CFFF, 0x8001D250, 0x1D2DF, 0x8001D380, 0x1D3FF, 0x8001DAB0, 0x1DFFF, 0x8001E030, 0x1E0FF,
+    0x8001E150, 0x1E2BF, 0x8001E300, 0x1E7FF, 0x8001E8E0, 0x1E8FF, 0x8001E960, 0x1EC6F, 0x8001ECC0, 0x1ECFF,
+    0x8001ED50, 0x1EDFF, 0x8001EF00, 0x1EFFF, 0x8001FC00, 0x1FFFF, 0x8002A6E0, 0x2A6FF, 0x8002EBF0, 0x2F7FF,
+    0x8002FA20, 0x2FFFF, 0x80031350, 0xDFFFF, 0x800E0080, 0xE00FF, 0x800E01F0, 0xEFFFF, 0x80000030, 0x39,
+    0x800000B2, 0xB3, 0xB9, 0x800000BC, 0xBE, 0x80000660, 0x669, 0x800006F0, 0x6F9, 0x800007C0,
+    0x7C9, 0x80000966, 0x96F, 0x800009E6, 0x9EF, 0x800009F4, 0x9F9, 0x80000A66, 0xA6F, 0x80000AE6,
+    0xAEF, 0x80000B66, 0xB6F, 0x80000B72, 0xB77, 0x80000BE6, 0xBF2, 0x80000C66, 0xC6F, 0x80000C78,
+    0xC7E, 0x80000CE6, 0xCEF, 0x80000D58, 0xD5E, 0x80000D66, 0xD78, 0x80000DE6, 0xDEF, 0x80000E50,
+    0xE59, 0x80000ED0, 0xED9, 0x80000F20, 0xF33, 0x80001040, 0x1049, 0x80001090, 0x1099, 0x80001369,
+    0x137C, 0x800016EE, 0x16F0, 0x800017E0, 0x17E9, 0x800017F0, 0x17F9, 0x80001810, 0x1819, 0x80001946,
+    0x194F, 0x800019D0, 0x19DA, 0x80001A80, 0x1A89, 0x80001A90, 0x1A99, 0x80001B50, 0x1B59, 0x80001BB0,
+    0x1BB9, 0x80001C40, 0x1C49, 0x80001C50, 0x1C59, 0x2070, 0x80002074, 0x2079, 0x80002080, 0x2089,
+    0x80002150, 0x2182, 0x80002185, 0x2189, 0x80002460, 0x249B, 0x800024EA, 0x24FF, 0x80002776, 0x2793,
+    0x2CFD, 0x3007, 0x80003021, 0x3029, 0x80003038, 0x303A, 0x80003192, 0x3195, 0x80003220, 0x3229,
+    0x80003248, 0x324F, 0x80003251, 0x325F, 0x80003280, 0x3289, 0x800032B1, 0x32BF, 0x3405, 0x3483,
+    0x382A, 0x3B4D, 0x4E00, 0x4E03, 0x4E07, 0x4E09, 0x4E5D, 0x4E8C, 0x4E94, 0x4E96,
+    0x80004EBF, 0x4EC0, 0x4EDF, 0x4EE8, 0x4F0D, 0x4F70, 0x5104, 0x5146, 0x5169, 0x516B,
+    0x516D, 0x5341, 0x80005343, 0x5345, 0x534C, 0x800053C1, 0x53C4, 0x56DB, 0x58F1, 0x58F9,
+    0x5E7A, 0x80005EFE, 0x5EFF, 0x80005F0C, 0x5F0E, 0x5F10, 0x62FE, 0x634C, 0x67D2, 0x6F06,
+    0x7396, 0x767E, 0x8086, 0x842C, 0x8CAE, 0x8CB3, 0x8D30, 0x9621, 0x9646, 0x964C,
+    0x9678, 0x96F6, 0x8000A620, 0xA629, 0x8000A6E6, 0xA6EF, 0x8000A830, 0xA835, 0x8000A8D0, 0xA8D9,
+    0x8000A900, 0xA909, 0x8000A9D0, 0xA9D9, 0x8000A9F0, 0xA9F9, 0x8000AA50, 0xAA59, 0x8000ABF0, 0xABF9,
+    0xF96B, 0xF973, 0xF978, 0xF9B2, 0xF9D1, 0xF9D3, 0xF9FD, 0x8000FF10, 0xFF19, 0x80010107,
+    0x10133, 0x80010140, 0x10178, 0x8001018A, 0x1018B, 0x800102E1, 0x102FB, 0x80010320, 0x10323, 0x10341,
+    0x1034A, 0x800103D1, 0x103D5, 0x800104A0, 0x104A9, 0x80010858, 0x1085F, 0x80010879, 0x1087F, 0x800108A7,
+    0x108AF, 0x800108FB, 0x108FF, 0x80010916, 0x1091B, 0x800109BC, 0x109BD, 0x800109C0, 0x109CF, 0x800109D2,
+    0x109FF, 0x80010A40, 0x10A48, 0x80010A7D, 0x10A7E, 0x80010A9D, 0x10A9F, 0x80010AEB, 0x10AEF, 0x80010B58,
+    0x10B5F, 0x80010B78, 0x10B7F, 0x80010BA9, 0x10BAF, 0x80010CFA, 0x10CFF, 0x80010D30, 0x10D39, 0x80010E60,
+    0x10E7E, 0x80010F1D, 0x10F26, 0x80010F51, 0x10F54, 0x80010FC5, 0x10FCB, 0x80011052, 0x1106F, 0x800110F0,
+    0x110F9, 0x80011136, 0x1113F, 0x800111D0, 0x111D9, 0x800111E1, 0x111F4, 0x800112F0, 0x112F9, 0x80011450,
+    0x11459, 0x800114D0, 0x114D9, 0x80011650, 0x11659, 0x800116C0, 0x116C9, 0x80011730, 0x1173B, 0x800118E0,
+    0x118F2, 0x80011950, 0x11959, 0x80011C50, 0x11C6C, 0x80011D50, 0x11D59, 0x80011DA0, 0x11DA9, 0x80011FC0,
+    0x11FD4, 0x80012400, 0x1246E, 0x80016A60, 0x16A69, 0x80016B50, 0x16B59, 0x80016B5B, 0x16B61, 0x80016E80,
+    0x16E96, 0x8001D2E0, 0x1D2F3, 0x8001D360, 0x1D378, 0x8001D7CE, 0x1D7FF, 0x8001E140, 0x1E149, 0x8001E2F0,
+    0x1E2F9, 0x8001E8C7, 0x1E8CF, 0x8001E950, 0x1E959, 0x8001EC71, 0x1ECAB, 0x8001ECAD, 0x1ECAF, 0x8001ECB1,
+    0x1ECB4, 0x8001ED01, 0x1ED2D, 0x8001ED2F, 0x1ED3D, 0x8001F100, 0x1F10C, 0x8001FBF0, 0x1FBF9, 0x20001,
+    0x20064, 0x200E2, 0x20121, 0x2092A, 0x20983, 0x2098C, 0x2099C, 0x20AEA, 0x20AFD, 0x20B19,
+    0x22390, 0x22998, 0x23B1B, 0x2626D, 0x2F890, 0x30, 0x660, 0x6F0, 0x7C0, 0x966,
+    0x9E6, 0xA66, 0xAE6, 0xB66, 0xBE6, 0xC66, 0xC78, 0xCE6, 0xD66, 0xDE6,
+    0xE50, 0xED0, 0xF20, 0x1040, 0x1090, 0x17E0, 0x17F0, 0x1810, 0x1946, 0x19D0,
+    0x1A80, 0x1A90, 0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0x2070, 0x2080, 0x2189, 0x24EA,
+    0x24FF, 0x3007, 0x96F6, 0xA620, 0xA6EF, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50,
+    0xABF0, 0xF9B2, 0xFF10, 0x1018A, 0x104A0, 0x10D30, 0x11066, 0x110F0, 0x11136, 0x111D0,
+    0x112F0, 0x11450, 0x114D0, 0x11650, 0x116C0, 0x11730, 0x118E0, 0x11950, 0x11C50, 0x11D50,
+    0x11DA0, 0x16A60, 0x16B50, 0x16E80, 0x1D2E0, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6,
+    0x1E140, 0x1E2F0, 0x1E950, 0x8001F100, 0x1F101, 0x8001F10B, 0x1F10C, 0x1FBF0, 0x31, 0xB9,
+    0x661, 0x6F1, 0x7C1, 0x967, 0x9E7, 0xA67, 0xAE7, 0xB67, 0xBE7, 0xC67,
+    0xC79, 0xC7C, 0xCE7, 0xD67, 0xDE7, 0xE51, 0xED1, 0xF21, 0x1041, 0x1091,
+    0x1369, 0x17E1, 0x17F1, 0x1811, 0x1947, 0x19D1, 0x19DA, 0x1A81, 0x1A91, 0x1B51,
+    0x1BB1, 0x1C41, 0x1C51, 0x2081, 0x8000215F, 0x2160, 0x2170, 0x2460, 0x2474, 0x2488,
+    0x24F5, 0x2776, 0x2780, 0x278A, 0x3021, 0x3192, 0x3220, 0x3280, 0x4E00, 0x58F1,
+    0x58F9, 0x5E7A, 0x5F0C, 0xA621, 0xA6E6, 0xA8D1, 0xA901, 0xA9D1, 0xA9F1, 0xAA51,
+    0xABF1, 0xFF11, 0x10107, 0x10142, 0x80010158, 0x1015A, 0x102E1, 0x10320, 0x103D1, 0x104A1,
+    0x10858, 0x10879, 0x108A7, 0x108FB, 0x10916, 0x109C0, 0x10A40, 0x10A7D, 0x10A9D, 0x10AEB,
+    0x10B58, 0x10B78, 0x10BA9, 0x10CFA, 0x10D31, 0x10E60, 0x10F1D, 0x10F51, 0x10FC5, 0x11052,
+    0x11067, 0x110F1, 0x11137, 0x111D1, 0x111E1, 0x112F1, 0x11451, 0x114D1, 0x11651, 0x116C1,
+    0x11731, 0x118E1, 0x11951, 0x11C51, 0x11C5A, 0x11D51, 0x11DA1, 0x12415, 0x1241E, 0x1242C,
+    0x12434, 0x1244F, 0x12458, 0x16A61, 0x16B51, 0x16E81, 0x16E94, 0x1D2E1, 0x1D360, 0x1D372,
+    0x1D377, 0x1D7CF, 0x1D7D9, 0x1D7E3, 0x1D7ED, 0x1D7F7, 0x1E141, 0x1E2F1, 0x1E8C7, 0x1E951,
+    0x1EC71, 0x1ECA3, 0x1ECB1, 0x1ED01, 0x1F102, 0x1FBF1, 0x2092A, 0x32, 0xB2, 0x662,
+    0x6F2, 0x7C2, 0x968, 0x9E8, 0xA68, 0xAE8, 0xB68, 0xBE8, 0xC68, 0xC7A,
+    0xC7D, 0xCE8, 0xD68, 0xDE8, 0xE52, 0xED2, 0xF22, 0x1042, 0x1092, 0x136A,
+    0x17E2, 0x17F2, 0x1812, 0x1948, 0x19D2, 0x1A82, 0x1A92, 0x1B52, 0x1BB2, 0x1C42,
+    0x1C52, 0x2082, 0x2161, 0x2171, 0x2461, 0x2475, 0x2489, 0x24F6, 0x2777, 0x2781,
+    0x278B, 0x3022, 0x3193, 0x3221, 0x3281, 0x3483, 0x4E8C, 0x5169, 0x5F0D, 0x5F10,
+    0x8CAE, 0x8CB3, 0x8D30, 0xA622, 0xA6E7, 0xA8D2, 0xA902, 0xA9D2, 0xA9F2, 0xAA52,
+    0xABF2, 0xF978, 0xFF12, 0x10108, 0x8001015B, 0x1015E, 0x102E2, 0x103D2, 0x104A2, 0x10859,
+    0x1087A, 0x108A8, 0x1091A, 0x109C1, 0x10A41, 0x10B59, 0x10B79, 0x10BAA, 0x10D32, 0x10E61,
+    0x10F1E, 0x10FC6, 0x11053, 0x11068, 0x110F2, 0x11138, 0x111D2, 0x111E2, 0x112F2, 0x11452,
+    0x114D2, 0x11652, 0x116C2, 0x11732, 0x118E2, 0x11952, 0x11C52, 0x11C5B, 0x11D52, 0x11DA2,
+    0x12400, 0x12416, 0x1241F, 0x12423, 0x1242D, 0x12435, 0x1244A, 0x12450, 0x12456, 0x12459,
+    0x16A62, 0x16B52, 0x16E82, 0x16E95, 0x1D2E2, 0x1D361, 0x1D373, 0x1D7D0, 0x1D7DA, 0x1D7E4,
+    0x1D7EE, 0x1D7F8, 0x1E142, 0x1E2F2, 0x1E8C8, 0x1E952, 0x1EC72, 0x1ECA4, 0x1ECB2, 0x1ED02,
+    0x1ED2F, 0x1F103, 0x1FBF2, 0x22390, 0x33, 0xB3, 0x663, 0x6F3, 0x7C3, 0x969,
+    0x9E9, 0xA69, 0xAE9, 0xB69, 0xBE9, 0xC69, 0xC7B, 0xC7E, 0xCE9, 0xD69,
+    0xDE9, 0xE53, 0xED3, 0xF23, 0x1043, 0x1093, 0x136B, 0x17E3, 0x17F3, 0x1813,
+    0x1949, 0x19D3, 0x1A83, 0x1A93, 0x1B53, 0x1BB3, 0x1C43, 0x1C53, 0x2083, 0x2162,
+    0x2172, 0x2462, 0x2476, 0x248A, 0x24F7, 0x2778, 0x2782, 0x278C, 0x3023, 0x3194,
+    0x3222, 0x3282, 0x4E09, 0x4EE8, 0x800053C1, 0x53C4, 0x5F0E, 0xA623, 0xA6E8, 0xA8D3,
+    0xA903, 0xA9D3, 0xA9F3, 0xAA53, 0xABF3, 0xF96B, 0xFF13, 0x10109, 0x102E3, 0x104A3,
+    0x1085A, 0x1087B, 0x108A9, 0x1091B, 0x109C2, 0x10A42, 0x10B5A, 0x10B7A, 0x10BAB, 0x10D33,
+    0x10E62, 0x10F1F, 0x10FC7, 0x11054, 0x11069, 0x110F3, 0x11139, 0x111D3, 0x111E3, 0x112F3,
+    0x11453, 0x114D3, 0x11653, 0x116C3, 0x11733, 0x118E3, 0x11953, 0x11C53, 0x11C5C, 0x11D53,
+    0x11DA3, 0x12401, 0x12408, 0x12417, 0x12420, 0x80012424, 0x12425, 0x8001242E, 0x1242F, 0x80012436,
+    0x12437, 0x8001243A, 0x1243B, 0x1244B, 0x12451, 0x12457, 0x16A63, 0x16B53, 0x16E83, 0x16E96,
+    0x1D2E3, 0x1D362, 0x1D374, 0x1D7D1, 0x1D7DB, 0x1D7E5, 0x1D7EF, 0x1D7F9, 0x1E143, 0x1E2F3,
+    0x1E8C9, 0x1E953, 0x1EC73, 0x1ECA5, 0x1ED03, 0x1ED30, 0x1F104, 0x1FBF3, 0x20AFD, 0x20B19,
+    0x22998, 0x23B1B, 0x34, 0x664, 0x6F4, 0x7C4, 0x96A, 0x9EA, 0xA6A, 0xAEA,
+    0xB6A, 0xBEA, 0xC6A, 0xCEA, 0xD6A, 0xDEA, 0xE54, 0xED4, 0xF24, 0x1044,
+    0x1094, 0x136C, 0x17E4, 0x17F4, 0x1814, 0x194A, 0x19D4, 0x1A84, 0x1A94, 0x1B54,
+    0x1BB4, 0x1C44, 0x1C54, 0x2074, 0x2084, 0x2163, 0x2173, 0x2463, 0x2477, 0x248B,
+    0x24F8, 0x2779, 0x2783, 0x278D, 0x3024, 0x3195, 0x3223, 0x3283, 0x4E96, 0x56DB,
+    0x8086, 0xA624, 0xA6E9, 0xA8D4, 0xA904, 0xA9D4, 0xA9F4, 0xAA54, 0xABF4, 0xFF14,
+    0x1010A, 0x102E4, 0x104A4, 0x1087C, 0x800108AA, 0x108AB, 0x109C3, 0x10A43, 0x10B5B, 0x10B7B,
+    0x10BAC, 0x10D34, 0x10E63, 0x10F20, 0x10FC8, 0x11055, 0x1106A, 0x110F4, 0x1113A, 0x111D4,
+    0x111E4, 0x112F4, 0x11454, 0x114D4, 0x11654, 0x116C4, 0x11734, 0x118E4, 0x11954, 0x11C54,
+    0x11C5D, 0x11D54, 0x11DA4, 0x12402, 0x12409, 0x1240F, 0x12418, 0x12421, 0x12426, 0x12430,
+    0x12438, 0x8001243C, 0x1243F, 0x1244C, 0x80012452, 0x12453, 0x12469, 0x16A64, 0x16B54, 0x16E84,
+    0x1D2E4, 0x1D363, 0x1D375, 0x1D7D2, 0x1D7DC, 0x1D7E6, 0x1D7F0, 0x1D7FA, 0x1E144, 0x1E2F4,
+    0x1E8CA, 0x1E954, 0x1EC74, 0x1ECA6, 0x1ED04, 0x1ED31, 0x1F105, 0x1FBF4, 0x20064, 0x200E2,
+    0x2626D, 0x35, 0x665, 0x6F5, 0x7C5, 0x96B, 0x9EB, 0xA6B, 0xAEB, 0xB6B,
+    0xBEB, 0xC6B, 0xCEB, 0xD6B, 0xDEB, 0xE55, 0xED5, 0xF25, 0x1045, 0x1095,
+    0x136D, 0x17E5, 0x17F5, 0x1815, 0x194B, 0x19D5, 0x1A85, 0x1A95, 0x1B55, 0x1BB5,
+    0x1C45, 0x1C55, 0x2075, 0x2085, 0x2164, 0x2174, 0x2464, 0x2478, 0x248C, 0x24F9,
+    0x277A, 0x2784, 0x278E, 0x3025, 0x3224, 0x3284, 0x3405, 0x382A, 0x4E94, 0x4F0D,
+    0xA625, 0xA6EA, 0xA8D5, 0xA905, 0xA9D5, 0xA9F5, 0xAA55, 0xABF5, 0xFF15, 0x1010B,
+    0x10143, 0x10148, 0x1014F, 0x1015F, 0x10173, 0x102E5, 0x10321, 0x104A5, 0x1087D, 0x108AC,
+    0x108FC, 0x109C4, 0x10AEC, 0x10CFB, 0x10D35, 0x10E64, 0x10F21, 0x11056, 0x1106B, 0x110F5,
+    0x1113B, 0x111D5, 0x111E5, 0x112F5, 0x11455, 0x114D5, 0x11655, 0x116C5, 0x11735, 0x118E5,
+    0x11955, 0x11C55, 0x11C5E, 0x11D55, 0x11DA5, 0x12403, 0x1240A, 0x12410, 0x12419, 0x12422,
+    0x12427, 0x12431, 0x12439, 0x1244D, 0x80012454, 0x12455, 0x1246A, 0x16A65, 0x16B55, 0x16E85,
+    0x1D2E5, 0x1D364, 0x1D376, 0x1D378, 0x1D7D3, 0x1D7DD, 0x1D7E7, 0x1D7F1, 0x1D7FB, 0x1E145,
+    0x1E2F5, 0x1E8CB, 0x1E955, 0x1EC75, 0x1ECA7, 0x1ED05, 0x1ED32, 0x1F106, 0x1FBF5, 0x20121,
+    0x36, 0x666, 0x6F6, 0x7C6, 0x96C, 0x9EC, 0xA6C, 0xAEC, 0xB6C, 0xBEC,
+    0xC6C, 0xCEC, 0xD6C, 0xDEC, 0xE56, 0xED6, 0xF26, 0x1046, 0x1096, 0x136E,
+    0x17E6, 0x17F6, 0x1816, 0x194C, 0x19D6, 0x1A86, 0x1A96, 0x1B56, 0x1BB6, 0x1C46,
+    0x1C56, 0x2076, 0x2086, 0x2165, 0x2175, 0x2185, 0x2465, 0x2479, 0x248D, 0x24FA,
+    0x277B, 0x2785, 0x278F, 0x3026, 0x3225, 0x3285, 0x516D, 0x9646, 0x9678, 0xA626,
+    0xA6EB, 0xA8D6, 0xA906, 0xA9D6, 0xA9F6, 0xAA56, 0xABF6, 0xF9D1, 0xF9D3, 0xFF16,
+    0x1010C, 0x102E6, 0x104A6, 0x109C5, 0x10D36, 0x10E65, 0x11057, 0x1106C, 0x110F6, 0x1113C,
+    0x111D6, 0x111E6, 0x112F6, 0x11456, 0x114D6, 0x11656, 0x116C6, 0x11736, 0x118E6, 0x11956,
+    0x11C56, 0x11C5F, 0x11D56, 0x11DA6, 0x12404, 0x1240B, 0x12411, 0x1241A, 0x12428, 0x12440,
+    0x1244E, 0x1246B, 0x16A66, 0x16B56, 0x16E86, 0x1D2E6, 0x1D365, 0x1D7D4, 0x1D7DE, 0x1D7E8,
+    0x1D7F2, 0x1D7FC, 0x1E146, 0x1E2F6, 0x1E8CC, 0x1E956, 0x1EC76, 0x1ECA8, 0x1ED06, 0x1ED33,
+    0x1F107, 0x1FBF6, 0x20AEA, 0x37, 0x667, 0x6F7, 0x7C7, 0x96D, 0x9ED, 0xA6D,
+    0xAED, 0xB6D, 0xBED, 0xC6D, 0xCED, 0xD6D, 0xDED, 0xE57, 0xED7, 0xF27,
+    0x1047, 0x1097, 0x136F, 0x17E7, 0x17F7, 0x1817, 0x194D, 0x19D7, 0x1A87, 0x1A97,
+    0x1B57, 0x1BB7, 0x1C47, 0x1C57, 0x2077, 0x2087, 0x2166, 0x2176, 0x2466, 0x247A,
+    0x248E, 0x24FB, 0x277C, 0x2786, 0x2790, 0x3027, 0x3226, 0x3286, 0x3B4D, 0x4E03,
+    0x67D2, 0x6F06, 0xA627, 0xA6EC, 0xA8D7, 0xA907, 0xA9D7, 0xA9F7, 0xAA57, 0xABF7,
+    0xFF17, 0x1010D, 0x102E7, 0x104A7, 0x109C6, 0x10D37, 0x10E66, 0x11058, 0x1106D, 0x110F7,
+    0x1113D, 0x111D7, 0x111E7, 0x112F7, 0x11457, 0x114D7, 0x11657, 0x116C7, 0x11737, 0x118E7,
+    0x11957, 0x11C57, 0x11C60, 0x11D57, 0x11DA7, 0x12405, 0x1240C, 0x12412, 0x1241B, 0x12429,
+    0x80012441, 0x12443, 0x1246C, 0x16A67, 0x16B57, 0x16E87, 0x1D2E7, 0x1D366, 0x1D7D5, 0x1D7DF,
+    0x1D7E9, 0x1D7F3, 0x1D7FD, 0x1E147, 0x1E2F7, 0x1E8CD, 0x1E957, 0x1EC77, 0x1ECA9, 0x1ED07,
+    0x1ED34, 0x1F108, 0x1FBF7, 0x20001, 0x38, 0x668, 0x6F8, 0x7C8, 0x96E, 0x9EE,
+    0xA6E, 0xAEE, 0xB6E, 0xBEE, 0xC6E, 0xCEE, 0xD6E, 0xDEE, 0xE58, 0xED8,
+    0xF28, 0x1048, 0x1098, 0x1370, 0x17E8, 0x17F8, 0x1818, 0x194E, 0x19D8, 0x1A88,
+    0x1A98, 0x1B58, 0x1BB8, 0x1C48, 0x1C58, 0x2078, 0x2088, 0x2167, 0x2177, 0x2467,
+    0x247B, 0x248F, 0x24FC, 0x277D, 0x2787, 0x2791, 0x3028, 0x3227, 0x3287, 0x516B,
+    0x634C, 0xA628, 0xA6ED, 0xA8D8, 0xA908, 0xA9D8, 0xA9F8, 0xAA58, 0xABF8, 0xFF18,
+    0x1010E, 0x102E8, 0x104A8, 0x109C7, 0x10D38, 0x10E67, 0x11059, 0x1106E, 0x110F8, 0x1113E,
+    0x111D8, 0x111E8, 0x112F8, 0x11458, 0x114D8, 0x11658, 0x116C8, 0x11738, 0x118E8, 0x11958,
+    0x11C58, 0x11C61, 0x11D58, 0x11DA8, 0x12406, 0x1240D, 0x12413, 0x1241C, 0x1242A, 0x80012444,
+    0x12445, 0x1246D, 0x16A68, 0x16B58, 0x16E88, 0x1D2E8, 0x1D367, 0x1D7D6, 0x1D7E0, 0x1D7EA,
+    0x1D7F4, 0x1D7FE, 0x1E148, 0x1E2F8, 0x1E8CE, 0x1E958, 0x1EC78, 0x1ECAA, 0x1ED08, 0x1ED35,
+    0x1F109, 0x1FBF8, 0x39, 0x669, 0x6F9, 0x7C9, 0x96F, 0x9EF, 0xA6F, 0xAEF,
+    0xB6F, 0xBEF, 0xC6F, 0xCEF, 0xD6F, 0xDEF, 0xE59, 0xED9, 0xF29, 0x1049,
+    0x1099, 0x1371, 0x17E9, 0x17F9, 0x1819, 0x194F, 0x19D9, 0x1A89, 0x1A99, 0x1B59,
+    0x1BB9, 0x1C49, 0x1C59, 0x2079, 0x2089, 0x2168, 0x2178, 0x2468, 0x247C, 0x2490,
+    0x24FD, 0x277E, 0x2788, 0x2792, 0x3029, 0x3228, 0x3288, 0x4E5D, 0x5EFE, 0x7396,
+    0xA629, 0xA6EE, 0xA8D9, 0xA909, 0xA9D9, 0xA9F9, 0xAA59, 0xABF9, 0xFF19, 0x1010F,
+    0x102E9, 0x104A9, 0x109C8, 0x10D39, 0x10E68, 0x1105A, 0x1106F, 0x110F9, 0x1113F, 0x111D9,
+    0x111E9, 0x112F9, 0x11459, 0x114D9, 0x11659, 0x116C9, 0x11739, 0x118E9, 0x11959, 0x11C59,
+    0x11C62, 0x11D59, 0x11DA9, 0x12407, 0x1240E, 0x12414, 0x1241D, 0x1242B, 0x80012446, 0x12449,
+    0x1246E, 0x16A69, 0x16B59, 0x16E89, 0x1D2E9, 0x1D368, 0x1D7D7, 0x1D7E1, 0x1D7EB, 0x1D7F5,
+    0x1D7FF, 0x1E149, 0x1E2F9, 0x1E8CF, 0x1E959, 0x1EC79, 0x1ECAB, 0x1ED09, 0x1ED36, 0x1F10A,
+    0x1FBF9, 0x2F890, 0xBF0, 0xD70, 0x1372, 0x2169, 0x2179, 0x2469, 0x247D, 0x2491,
+    0x24FE, 0x277F, 0x2789, 0x2793, 0x3038, 0x3229, 0x3248, 0x3289, 0x4EC0, 0x5341,
+    0x62FE, 0xF973, 0xF9FD, 0x10110, 0x10149, 0x10150, 0x10157, 0x80010160, 0x10164, 0x102EA,
+    0x10322, 0x103D3, 0x1085B, 0x1087E, 0x108AD, 0x108FD, 0x10917, 0x109C9, 0x10A44, 0x10A9E,
+    0x10AED, 0x10B5C, 0x10B7C, 0x10BAD, 0x10CFC, 0x10E69, 0x10F22, 0x10F52, 0x10FC9, 0x1105B,
+    0x111EA, 0x1173A, 0x118EA, 0x11C63, 0x16B5B, 0x16E8A, 0x1D2EA, 0x1D369, 0x1EC7A, 0x1ED0A,
+    0x1ED37, 0x216A, 0x217A, 0x246A, 0x247E, 0x2492, 0x24EB, 0x16E8B, 0x1D2EB, 0x216B,
+    0x217B, 0x246B, 0x247F, 0x2493, 0x24EC, 0x16E8C, 0x1D2EC, 0x246C, 0x2480, 0x2494,
+    0x24ED, 0x16E8D, 0x1D2ED, 0x246D, 0x2481, 0x2495, 0x24EE, 0x16E8E, 0x1D2EE, 0x246E,
+    0x2482, 0x2496, 0x24EF, 0x16E8F, 0x1D2EF, 0x9F9, 0x246F, 0x2483, 0x2497, 0x24F0,
+    0x16E90, 0x1D2F0, 0x16EE, 0x2470, 0x2484, 0x2498, 0x24F1, 0x16E91, 0x1D2F1, 0x16EF,
+    0x2471, 0x2485, 0x2499, 0x24F2, 0x16E92, 0x1D2F2, 0x16F0, 0x2472, 0x2486, 0x249A,
+    0x24F3, 0x16E93, 0x1D2F3, 0x1373, 0x2473, 0x2487, 0x249B, 0x24F4, 0x3039, 0x3249,
+    0x5344, 0x5EFF, 0x10111, 0x102EB, 0x103D4, 0x1085C, 0x1087F, 0x108AE, 0x108FE, 0x10918,
+    0x109CA, 0x10A45, 0x10A9F, 0x10AEE, 0x10B5D, 0x10B7D, 0x10BAE, 0x10E6A, 0x10F23, 0x10F53,
+    0x10FCA, 0x1105C, 0x111EB, 0x1173B, 0x118EB, 0x11C64, 0x1D36A, 0x1EC7B, 0x1ED0B, 0x3251,
+    0x3252, 0x3253, 0x3254, 0x3255, 0x3256, 0x3257, 0x3258, 0x3259, 0x1374, 0x303A,
+    0x324A, 0x325A, 0x5345, 0x10112, 0x10165, 0x102EC, 0x109CB, 0x10E6B, 0x10F24, 0x1105D,
+    0x111EC, 0x118EC, 0x11C65, 0x1D36B, 0x1EC7C, 0x1ED0C, 0x20983, 0x325B, 0x325C, 0x325D,
+    0x325E, 0x325F, 0x32B1, 0x32B2, 0x32B3, 0x32B4, 0x1375, 0x324B, 0x32B5, 0x534C,
+    0x10113, 0x102ED, 0x109CC, 0x10E6C, 0x1105E, 0x111ED, 0x118ED, 0x11C66, 0x12467, 0x1D36C,
+    0x1EC7D, 0x1ED0D, 0x2098C, 0x2099C, 0x32B6, 0x32B7, 0x32B8, 0x32B9, 0x32BA, 0x32BB,
+    0x32BC, 0x32BD, 0x32BE, 0x1376, 0x216C, 0x217C, 0x2186, 0x324C, 0x32BF, 0x10114,
+    0x10144, 0x1014A, 0x10151, 0x80010166, 0x10169, 0x10174, 0x102EE, 0x10323, 0x109CD, 0x10A7E,
+    0x10CFD, 0x10E6D, 0x1105F, 0x111EE, 0x118EE, 0x11C67, 0x12468, 0x1D36D, 0x1EC7E, 0x1ED0E,
+    0x1377, 0x324D, 0x10115, 0x102EF, 0x109CE, 0x10E6E, 0x11060, 0x111EF, 0x118EF, 0x11C68,
+    0x1D36E, 0x1EC7F, 0x1ED0F, 0x1378, 0x324E, 0x10116, 0x102F0, 0x109CF, 0x10E6F, 0x11061,
+    0x111F0, 0x118F0, 0x11C69, 0x1D36F, 0x1EC80, 0x1ED10, 0x1379, 0x324F, 0x10117, 0x102F1,
+    0x10E70, 0x11062, 0x111F1, 0x118F1, 0x11C6A, 0x1D370, 0x1EC81, 0x1ED11, 0x137A, 0x10118,
+    0x102F2, 0x10341, 0x10E71, 0x11063, 0x111F2, 0x118F2, 0x11C6B, 0x1D371, 0x1EC82, 0x1ED12,
+    0xBF1, 0xD71, 0x137B, 0x216D, 0x217D, 0x4F70, 0x767E, 0x964C, 0x10119, 0x1014B,
+    0x10152, 0x1016A, 0x102F3, 0x103D5, 0x1085D, 0x108AF, 0x108FF, 0x10919, 0x109D2, 0x10A46,
+    0x10AEF, 0x10B5E, 0x10B7E, 0x10BAF, 0x10CFE, 0x10E72, 0x10F25, 0x10F54, 0x10FCB, 0x11064,
+    0x111F3, 0x11C6C, 0x16B5C, 0x1EC83, 0x1ED13, 0x1011A, 0x102F4, 0x109D3, 0x10E73, 0x1EC84,
+    0x1ED14, 0x1011B, 0x1016B, 0x102F5, 0x109D4, 0x10E74, 0x1EC85, 0x1ED15, 0x1011C, 0x102F6,
+    0x109D5, 0x10E75, 0x1EC86, 0x1ED16, 0x1ED38, 0x216E, 0x217E, 0x1011D, 0x10145, 0x1014C,
+    0x10153, 0x8001016C, 0x10170, 0x102F7, 0x109D6, 0x10E76, 0x1EC87, 0x1ED17, 0x1011E, 0x102F8,
+    0x109D7, 0x10E77, 0x1EC88, 0x1ED18, 0x1ED39, 0x1011F, 0x102F9, 0x109D8, 0x10E78, 0x1EC89,
+    0x1ED19, 0x10120, 0x102FA, 0x109D9, 0x10E79, 0x1EC8A, 0x1ED1A, 0x10121, 0x102FB, 0x1034A,
+    0x109DA, 0x10E7A, 0x1EC8B, 0x1ED1B, 0xBF2, 0xD72, 0x216F, 0x8000217F, 0x2180, 0x4EDF,
+    0x5343, 0x9621, 0x10122, 0x1014D, 0x10154, 0x10171, 0x1085E, 0x109DB, 0x10A47, 0x10B5F,
+    0x10B7F, 0x10CFF, 0x11065, 0x111F4, 0x1EC8C, 0x1ED1C, 0x10123, 0x109DC, 0x1EC8D, 0x1ED1D,
+    0x1ED3A, 0x10124, 0x109DD, 0x1EC8E, 0x1ED1E, 0x10125, 0x109DE, 0x1EC8F, 0x1ED1F, 0x2181,
+    0x10126, 0x10146, 0x1014E, 0x10172, 0x109DF, 0x1EC90, 0x1ED20, 0x10127, 0x109E0, 0x1EC91,
+    0x1ED21, 0x10128, 0x109E1, 0x1EC92, 0x1ED22, 0x10129, 0x109E2, 0x1EC93, 0x1ED23, 0x1012A,
+    0x109E3, 0x1EC94, 0x1ED24, 0x137C, 0x2182, 0x4E07, 0x842C, 0x1012B, 0x10155, 0x1085F,
+    0x109E4, 0x16B5D, 0x1EC95, 0x1ECB3, 0x1ED25, 0x1ED3B, 0x1012C, 0x109E5, 0x1EC96, 0x1ED26,
+    0x1012D, 0x109E6, 0x1EC97, 0x1ED27, 0x1012E, 0x109E7, 0x1EC98, 0x1ED28, 0x2187, 0x1012F,
+    0x10147, 0x10156, 0x109E8, 0x1EC99, 0x1ED29, 0x10130, 0x109E9, 0x1EC9A, 0x1ED2A, 0x10131,
+    0x109EA, 0x1EC9B, 0x1ED2B, 0x10132, 0x109EB, 0x1EC9C, 0x1ED2C, 0x10133, 0x109EC, 0x1EC9D,
+    0x1ED2D, 0x2188, 0x109ED, 0x1EC9E, 0x1ECA0, 0x1ECB4, 0x109EE, 0x1EC9F, 0x12432, 0x109EF,
+    0x109F0, 0x12433, 0x109F1, 0x109F2, 0x109F3, 0x109F4, 0x109F5, 0x16B5E, 0x1ECA1, 0x1ECA2,
+    0x4EBF, 0x5104, 0x16B5F, 0x16B60, 0x5146, 0x16B61, 0xF33, 0xBD, 0xB73, 0xD74,
+    0xF2A, 0x2CFD, 0xA831, 0x10141, 0x80010175, 0x10176, 0x109BD, 0x109FB, 0x10A48, 0x10E7B,
+    0x10F26, 0x80011FD1, 0x11FD2, 0x12464, 0x1ECAE, 0x1ED3C, 0xF2B, 0xF2C, 0xF2D, 0xF2E,
+    0xF2F, 0xF30, 0xF31, 0xF32, 0x2153, 0x109F9, 0x10E7D, 0x1245A, 0x1245D, 0x12465,
+    0x2154, 0x10177, 0x109FD, 0x10E7E, 0x1245B, 0x1245E, 0x12466, 0xBC, 0x9F7, 0xB72,
+    0xD73, 0xA830, 0x10140, 0x1018B, 0x109F8, 0x10E7C, 0x11FD0, 0x12460, 0x80012462, 0x12463,
+    0x1ECAD, 0xBE, 0x9F8, 0xB74, 0xD75, 0xA832, 0x10178, 0x109FE, 0x11FD3, 0x1ECAF,
+    0xD5E, 0x2155, 0x11FCF, 0x2156, 0x2157, 0x2158, 0x2159, 0x109F7, 0x12461, 0x1ED3D,
+    0x215A, 0x109FF, 0x1245C, 0x2150, 0x9F5, 0xB76, 0xD77, 0x215B, 0xA834, 0x11FCC,
+    0x1245F, 0x215C, 0x215D, 0x215E, 0x2151, 0xD5C, 0x2152, 0x11FCB, 0x109F6, 0x109FA,
+    0x109FC, 0x109BC, 0x9F4, 0xB75, 0xD76, 0xA833, 0x80011FC9, 0x11FCA, 0x9F6, 0xB77,
+    0xD78, 0xA835, 0x11FCE, 0xD5B, 0x11FC8, 0xD5D, 0x11FCD, 0x11FC5, 0xD59, 0x11FC4,
+    0x11FC3, 0x11FC7, 0x11FC2, 0xD5A, 0x11FC6, 0xD58, 0x11FC1, 0x11FC0, 0x11FD4,
+];
+
+const NO_BLOCK_SLICE: (usize, usize) = (0, 108);
+const ALL_NV_SLICE: (usize, usize) = (108, 337);
+
+const NV_FRACTIONS: &[(i64, i64)] = &[
+    (-1, 2), (1, 2), (3, 2), (5, 2), (7, 2), (9, 2),
+    (11, 2), (13, 2), (15, 2), (17, 2), (1, 3), (2, 3),
+    (1, 4), (3, 4), (1, 5), (2, 5), (3, 5), (4, 5),
+    (1, 6), (5, 6), (1, 7), (1, 8), (3, 8), (5, 8),
+    (7, 8), (1, 9), (1, 10), (1, 12), (5, 12), (7, 12),
+    (11, 12), (1, 16), (3, 16), (1, 20), (3, 20), (1, 32),
+    (1, 40), (1, 64), (3, 64), (1, 80), (3, 80), (1, 160),
+    (1, 320),
+];
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn lookup_nv_slice(num: i64, den: i64) -> Option<(usize, usize)> {
+    match (num, den) {
+        (0, 1) => Some((445, 83)),
+        (1, 1) => Some((528, 139)),
+        (2, 1) => Some((667, 137)),
+        (3, 1) => Some((804, 138)),
+        (4, 1) => Some((942, 129)),
+        (5, 1) => Some((1071, 129)),
+        (6, 1) => Some((1200, 113)),
+        (7, 1) => Some((1313, 111)),
+        (8, 1) => Some((1424, 108)),
+        (9, 1) => Some((1532, 110)),
+        (10, 1) => Some((1642, 59)),
+        (11, 1) => Some((1701, 8)),
+        (12, 1) => Some((1709, 8)),
+        (13, 1) => Some((1717, 6)),
+        (14, 1) => Some((1723, 6)),
+        (15, 1) => Some((1729, 6)),
+        (16, 1) => Some((1735, 7)),
+        (17, 1) => Some((1742, 7)),
+        (18, 1) => Some((1749, 7)),
+        (19, 1) => Some((1756, 7)),
+        (20, 1) => Some((1763, 36)),
+        (21, 1) => Some((1799, 1)),
+        (22, 1) => Some((1800, 1)),
+        (23, 1) => Some((1801, 1)),
+        (24, 1) => Some((1802, 1)),
+        (25, 1) => Some((1803, 1)),
+        (26, 1) => Some((1804, 1)),
+        (27, 1) => Some((1805, 1)),
+        (28, 1) => Some((1806, 1)),
+        (29, 1) => Some((1807, 1)),
+        (30, 1) => Some((1808, 19)),
+        (31, 1) => Some((1827, 1)),
+        (32, 1) => Some((1828, 1)),
+        (33, 1) => Some((1829, 1)),
+        (34, 1) => Some((1830, 1)),
+        (35, 1) => Some((1831, 1)),
+        (36, 1) => Some((1832, 1)),
+        (37, 1) => Some((1833, 1)),
+        (38, 1) => Some((1834, 1)),
+        (39, 1) => Some((1835, 1)),
+        (40, 1) => Some((1836, 18)),
+        (41, 1) => Some((1854, 1)),
+        (42, 1) => Some((1855, 1)),
+        (43, 1) => Some((1856, 1)),
+        (44, 1) => Some((1857, 1)),
+        (45, 1) => Some((1858, 1)),
+        (46, 1) => Some((1859, 1)),
+        (47, 1) => Some((1860, 1)),
+        (48, 1) => Some((1861, 1)),
+        (49, 1) => Some((1862, 1)),
+        (50, 1) => Some((1863, 27)),
+        (60, 1) => Some((1890, 13)),
+        (70, 1) => Some((1903, 13)),
+        (80, 1) => Some((1916, 12)),
+        (90, 1) => Some((1928, 12)),
+        (100, 1) => Some((1940, 35)),
+        (200, 1) => Some((1975, 6)),
+        (300, 1) => Some((1981, 7)),
+        (400, 1) => Some((1988, 7)),
+        (500, 1) => Some((1995, 13)),
+        (600, 1) => Some((2008, 7)),
+        (700, 1) => Some((2015, 6)),
+        (800, 1) => Some((2021, 6)),
+        (900, 1) => Some((2027, 7)),
+        (1000, 1) => Some((2034, 22)),
+        (2000, 1) => Some((2056, 5)),
+        (3000, 1) => Some((2061, 4)),
+        (4000, 1) => Some((2065, 4)),
+        (5000, 1) => Some((2069, 8)),
+        (6000, 1) => Some((2077, 4)),
+        (7000, 1) => Some((2081, 4)),
+        (8000, 1) => Some((2085, 4)),
+        (9000, 1) => Some((2089, 4)),
+        (10000, 1) => Some((2093, 13)),
+        (20000, 1) => Some((2106, 4)),
+        (30000, 1) => Some((2110, 4)),
+        (40000, 1) => Some((2114, 4)),
+        (50000, 1) => Some((2118, 7)),
+        (60000, 1) => Some((2125, 4)),
+        (70000, 1) => Some((2129, 4)),
+        (80000, 1) => Some((2133, 4)),
+        (90000, 1) => Some((2137, 4)),
+        (100000, 1) => Some((2141, 5)),
+        (200000, 1) => Some((2146, 2)),
+        (216000, 1) => Some((2148, 1)),
+        (300000, 1) => Some((2149, 1)),
+        (400000, 1) => Some((2150, 1)),
+        (432000, 1) => Some((2151, 1)),
+        (500000, 1) => Some((2152, 1)),
+        (600000, 1) => Some((2153, 1)),
+        (700000, 1) => Some((2154, 1)),
+        (800000, 1) => Some((2155, 1)),
+        (900000, 1) => Some((2156, 1)),
+        (1000000, 1) => Some((2157, 1)),
+        (10000000, 1) => Some((2158, 1)),
+        (20000000, 1) => Some((2159, 1)),
+        (100000000, 1) => Some((2160, 3)),
+        (10000000000, 1) => Some((2163, 1)),
+        (1000000000000, 1) => Some((2164, 2)),
+        (-1, 2) => Some((2166, 1)),
+        (1, 2) => Some((2167, 19)),
+        (3, 2) => Some((2186, 1)),
+        (5, 2) => Some((2187, 1)),
+        (7, 2) => Some((2188, 1)),
+        (9, 2) => Some((2189, 1)),
+        (11, 2) => Some((2190, 1)),
+        (13, 2) => Some((2191, 1)),
+        (15, 2) => Some((2192, 1)),
+        (17, 2) => Some((2193, 1)),
+        (1, 3) => Some((2194, 6)),
+        (2, 3) => Some((2200, 7)),
+        (1, 4) => Some((2207, 14)),
+        (3, 4) => Some((2221, 9)),
+        (1, 5) => Some((2230, 3)),
+        (2, 5) => Some((2233, 1)),
+        (3, 5) => Some((2234, 1)),
+        (4, 5) => Some((2235, 1)),
+        (1, 6) => Some((2236, 4)),
+        (5, 6) => Some((2240, 3)),
+        (1, 7) => Some((2243, 1)),
+        (1, 8) => Some((2244, 7)),
+        (3, 8) => Some((2251, 1)),
+        (5, 8) => Some((2252, 1)),
+        (7, 8) => Some((2253, 1)),
+        (1, 9) => Some((2254, 1)),
+        (1, 10) => Some((2255, 3)),
+        (1, 12) => Some((2258, 1)),
+        (5, 12) => Some((2259, 1)),
+        (7, 12) => Some((2260, 1)),
+        (11, 12) => Some((2261, 1)),
+        (1, 16) => Some((2262, 6)),
+        (3, 16) => Some((2268, 5)),
+        (1, 20) => Some((2273, 2)),
+        (3, 20) => Some((2275, 2)),
+        (1, 32) => Some((2277, 1)),
+        (1, 40) => Some((2278, 2)),
+        (1, 64) => Some((2280, 1)),
+        (3, 64) => Some((2281, 1)),
+        (1, 80) => Some((2282, 1)),
+        (3, 80) => Some((2283, 2)),
+        (1, 160) => Some((2285, 2)),
+        (1, 320) => Some((2287, 2)),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn is_block_colliding_name(canon: &str) -> bool {
+    matches!(
+        canon,
+        "adlam"
+        | "ahom"
+        | "anatolianhieroglyphs"
+        | "arabic"
+        | "armenian"
+        | "avestan"
+        | "balinese"
+        | "bamum"
+        | "bassavah"
+        | "batak"
+        | "bengali"
+        | "bhaiksuki"
+        | "bopomofo"
+        | "brahmi"
+        | "braille"
+        | "buginese"
+        | "buhid"
+        | "carian"
+        | "caucasianalbanian"
+        | "chakma"
+        | "cham"
+        | "cherokee"
+        | "chorasmian"
+        | "coptic"
+        | "cuneiform"
+        | "cyrillic"
+        | "deseret"
+        | "devanagari"
+        | "divesakuru"
+        | "dogra"
+        | "duployan"
+        | "egyptianhieroglyphs"
+        | "elbasan"
+        | "elymaic"
+        | "ethiopic"
+        | "georgian"
+        | "glagolitic"
+        | "gothic"
+        | "grantha"
+        | "greek"
+        | "gujarati"
+        | "gunjalagondi"
+        | "gurmukhi"
+        | "hangul"
+        | "hanifirohingya"
+        | "hanunoo"
+        | "hatran"
+        | "hebrew"
+        | "hiragana"
+        | "idc"
+        | "imperialaramaic"
+        | "inscriptionalpahlavi"
+        | "inscriptionalparthian"
+        | "javanese"
+        | "kaithi"
+        | "kannada"
+        | "katakana"
+        | "kayahli"
+        | "kharoshthi"
+        | "khitansmallscript"
+        | "khmer"
+        | "khojki"
+        | "khudawadi"
+        | "lao"
+        | "lepcha"
+        | "limbu"
+        | "lineara"
+        | "lisu"
+        | "lycian"
+        | "lydian"
+        | "mahajani"
+        | "makasar"
+        | "malayalam"
+        | "mandaic"
+        | "manichaean"
+        | "marchen"
+        | "masaramgondi"
+        | "medefaidrin"
+        | "meeteimayek"
+        | "mendekikakui"
+        | "meroiticcursive"
+        | "meroitichieroglyphs"
+        | "miao"
+        | "modi"
+        | "mongolian"
+        | "mro"
+        | "multani"
+        | "myanmar"
+        | "nabataean"
+        | "nandinagari"
+        | "newa"
+        | "newtailue"
+        | "nko"
+        | "nushu"
+        | "nyiakengpuachuehmong"
+        | "ogham"
+        | "olchiki"
+        | "oldhungarian"
+        | "olditalic"
+        | "oldnortharabian"
+        | "oldpermic"
+        | "oldpersian"
+        | "oldsogdian"
+        | "oldsoutharabian"
+        | "oldturkic"
+        | "oriya"
+        | "osage"
+        | "osmanya"
+        | "pahawhhmong"
+        | "palmyrene"
+        | "paucinhau"
+        | "phagspa"
+        | "phoenician"
+        | "privateuse"
+        | "psalterpahlavi"
+        | "punctuation"
+        | "rejang"
+        | "runic"
+        | "samaritan"
+        | "saurashtra"
+        | "sharada"
+        | "shavian"
+        | "siddham"
+        | "sinhala"
+        | "sogdian"
+        | "sorasompeng"
+        | "soyombo"
+        | "sundanese"
+        | "sylotinagri"
+        | "syriac"
+        | "tagalog"
+        | "tagbanwa"
+        | "taile"
+        | "taitham"
+        | "taiviet"
+        | "takri"
+        | "tamil"
+        | "tangut"
+        | "telugu"
+        | "thaana"
+        | "thai"
+        | "tibetan"
+        | "tifinagh"
+        | "tirhuta"
+        | "ugaritic"
+        | "vai"
+        | "vs"
+        | "wancho"
+        | "warangciti"
+        | "yezidi"
+        | "zanabazarsquare"
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn lookup_unicode_block(canon: &str) -> Option<(u32, u32)> {
+    match canon {
+        "ascii" | "basiclatin" => Some((0x0, 0x7F)),
+        "latin1" | "latin1sup" | "latin1supplement" => Some((0x80, 0xFF)),
+        "latinexta" | "latinextendeda" => Some((0x100, 0x17F)),
+        "latinextb" | "latinextendedb" => Some((0x180, 0x24F)),
+        "ipaext" | "ipaextensions" => Some((0x250, 0x2AF)),
+        "modifierletters" | "spacingmodifierletters" => Some((0x2B0, 0x2FF)),
+        "combiningdiacriticalmarks" | "diacriticals" => Some((0x300, 0x36F)),
+        "greek" | "greekandcoptic" => Some((0x370, 0x3FF)),
+        "cyrillic" => Some((0x400, 0x4FF)),
+        "cyrillicsup" | "cyrillicsupplement" | "cyrillicsupplementary" => Some((0x500, 0x52F)),
+        "armenian" => Some((0x530, 0x58F)),
+        "hebrew" => Some((0x590, 0x5FF)),
+        "arabic" => Some((0x600, 0x6FF)),
+        "syriac" => Some((0x700, 0x74F)),
+        "arabicsup" | "arabicsupplement" => Some((0x750, 0x77F)),
+        "thaana" => Some((0x780, 0x7BF)),
+        "nko" => Some((0x7C0, 0x7FF)),
+        "samaritan" => Some((0x800, 0x83F)),
+        "mandaic" => Some((0x840, 0x85F)),
+        "syriacsup" | "syriacsupplement" => Some((0x860, 0x86F)),
+        "arabicexta" | "arabicextendeda" => Some((0x8A0, 0x8FF)),
+        "devanagari" => Some((0x900, 0x97F)),
+        "bengali" => Some((0x980, 0x9FF)),
+        "gurmukhi" => Some((0xA00, 0xA7F)),
+        "gujarati" => Some((0xA80, 0xAFF)),
+        "oriya" => Some((0xB00, 0xB7F)),
+        "tamil" => Some((0xB80, 0xBFF)),
+        "telugu" => Some((0xC00, 0xC7F)),
+        "kannada" => Some((0xC80, 0xCFF)),
+        "malayalam" => Some((0xD00, 0xD7F)),
+        "sinhala" => Some((0xD80, 0xDFF)),
+        "thai" => Some((0xE00, 0xE7F)),
+        "lao" => Some((0xE80, 0xEFF)),
+        "tibetan" => Some((0xF00, 0xFFF)),
+        "myanmar" => Some((0x1000, 0x109F)),
+        "georgian" => Some((0x10A0, 0x10FF)),
+        "hanguljamo" | "jamo" => Some((0x1100, 0x11FF)),
+        "ethiopic" => Some((0x1200, 0x137F)),
+        "ethiopicsup" | "ethiopicsupplement" => Some((0x1380, 0x139F)),
+        "cherokee" => Some((0x13A0, 0x13FF)),
+        "canadiansyllabics" | "ucas" | "unifiedcanadianaboriginalsyllabics" => Some((0x1400, 0x167F)),
+        "ogham" => Some((0x1680, 0x169F)),
+        "runic" => Some((0x16A0, 0x16FF)),
+        "tagalog" => Some((0x1700, 0x171F)),
+        "hanunoo" => Some((0x1720, 0x173F)),
+        "buhid" => Some((0x1740, 0x175F)),
+        "tagbanwa" => Some((0x1760, 0x177F)),
+        "khmer" => Some((0x1780, 0x17FF)),
+        "mongolian" => Some((0x1800, 0x18AF)),
+        "ucasext" | "unifiedcanadianaboriginalsyllabicsextended" => Some((0x18B0, 0x18FF)),
+        "limbu" => Some((0x1900, 0x194F)),
+        "taile" => Some((0x1950, 0x197F)),
+        "newtailue" => Some((0x1980, 0x19DF)),
+        "khmersymbols" => Some((0x19E0, 0x19FF)),
+        "buginese" => Some((0x1A00, 0x1A1F)),
+        "taitham" => Some((0x1A20, 0x1AAF)),
+        "combiningdiacriticalmarksextended" | "diacriticalsext" => Some((0x1AB0, 0x1AFF)),
+        "balinese" => Some((0x1B00, 0x1B7F)),
+        "sundanese" => Some((0x1B80, 0x1BBF)),
+        "batak" => Some((0x1BC0, 0x1BFF)),
+        "lepcha" => Some((0x1C00, 0x1C4F)),
+        "olchiki" => Some((0x1C50, 0x1C7F)),
+        "cyrillicextc" | "cyrillicextendedc" => Some((0x1C80, 0x1C8F)),
+        "georgianext" | "georgianextended" => Some((0x1C90, 0x1CBF)),
+        "sundanesesup" | "sundanesesupplement" => Some((0x1CC0, 0x1CCF)),
+        "vedicext" | "vedicextensions" => Some((0x1CD0, 0x1CFF)),
+        "phoneticext" | "phoneticextensions" => Some((0x1D00, 0x1D7F)),
+        "phoneticextensionssupplement" | "phoneticextsup" => Some((0x1D80, 0x1DBF)),
+        "combiningdiacriticalmarkssupplement" | "diacriticalssup" => Some((0x1DC0, 0x1DFF)),
+        "latinextadditional" | "latinextendedadditional" => Some((0x1E00, 0x1EFF)),
+        "greekext" | "greekextended" => Some((0x1F00, 0x1FFF)),
+        "generalpunctuation" | "punctuation" => Some((0x2000, 0x206F)),
+        "superandsub" | "superscriptsandsubscripts" => Some((0x2070, 0x209F)),
+        "currencysymbols" => Some((0x20A0, 0x20CF)),
+        "combiningdiacriticalmarksforsymbols" | "combiningmarksforsymbols" | "diacriticalsforsymbols" => Some((0x20D0, 0x20FF)),
+        "letterlikesymbols" => Some((0x2100, 0x214F)),
+        "numberforms" => Some((0x2150, 0x218F)),
+        "arrows" => Some((0x2190, 0x21FF)),
+        "mathematicaloperators" | "mathoperators" => Some((0x2200, 0x22FF)),
+        "miscellaneoustechnical" | "misctechnical" => Some((0x2300, 0x23FF)),
+        "controlpictures" => Some((0x2400, 0x243F)),
+        "ocr" | "opticalcharacterrecognition" => Some((0x2440, 0x245F)),
+        "enclosedalphanum" | "enclosedalphanumerics" => Some((0x2460, 0x24FF)),
+        "boxdrawing" => Some((0x2500, 0x257F)),
+        "blockelements" => Some((0x2580, 0x259F)),
+        "geometricshapes" => Some((0x25A0, 0x25FF)),
+        "miscellaneoussymbols" | "miscsymbols" => Some((0x2600, 0x26FF)),
+        "dingbats" => Some((0x2700, 0x27BF)),
+        "miscellaneousmathematicalsymbolsa" | "miscmathsymbolsa" => Some((0x27C0, 0x27EF)),
+        "suparrowsa" | "supplementalarrowsa" => Some((0x27F0, 0x27FF)),
+        "braille" | "braillepatterns" => Some((0x2800, 0x28FF)),
+        "suparrowsb" | "supplementalarrowsb" => Some((0x2900, 0x297F)),
+        "miscellaneousmathematicalsymbolsb" | "miscmathsymbolsb" => Some((0x2980, 0x29FF)),
+        "supmathoperators" | "supplementalmathematicaloperators" => Some((0x2A00, 0x2AFF)),
+        "miscarrows" | "miscellaneoussymbolsandarrows" => Some((0x2B00, 0x2BFF)),
+        "glagolitic" => Some((0x2C00, 0x2C5F)),
+        "latinextc" | "latinextendedc" => Some((0x2C60, 0x2C7F)),
+        "coptic" => Some((0x2C80, 0x2CFF)),
+        "georgiansup" | "georgiansupplement" => Some((0x2D00, 0x2D2F)),
+        "tifinagh" => Some((0x2D30, 0x2D7F)),
+        "ethiopicext" | "ethiopicextended" => Some((0x2D80, 0x2DDF)),
+        "cyrillicexta" | "cyrillicextendeda" => Some((0x2DE0, 0x2DFF)),
+        "supplementalpunctuation" | "suppunctuation" => Some((0x2E00, 0x2E7F)),
+        "cjkradicalssup" | "cjkradicalssupplement" => Some((0x2E80, 0x2EFF)),
+        "kangxi" | "kangxiradicals" => Some((0x2F00, 0x2FDF)),
+        "idc" | "ideographicdescriptioncharacters" => Some((0x2FF0, 0x2FFF)),
+        "cjksymbols" | "cjksymbolsandpunctuation" => Some((0x3000, 0x303F)),
+        "hiragana" => Some((0x3040, 0x309F)),
+        "katakana" => Some((0x30A0, 0x30FF)),
+        "bopomofo" => Some((0x3100, 0x312F)),
+        "compatjamo" | "hangulcompatibilityjamo" => Some((0x3130, 0x318F)),
+        "kanbun" => Some((0x3190, 0x319F)),
+        "bopomofoext" | "bopomofoextended" => Some((0x31A0, 0x31BF)),
+        "cjkstrokes" => Some((0x31C0, 0x31EF)),
+        "katakanaext" | "katakanaphoneticextensions" => Some((0x31F0, 0x31FF)),
+        "enclosedcjk" | "enclosedcjklettersandmonths" => Some((0x3200, 0x32FF)),
+        "cjkcompat" | "cjkcompatibility" => Some((0x3300, 0x33FF)),
+        "cjkexta" | "cjkunifiedideographsextensiona" => Some((0x3400, 0x4DBF)),
+        "yijing" | "yijinghexagramsymbols" => Some((0x4DC0, 0x4DFF)),
+        "cjk" | "cjkunifiedideographs" => Some((0x4E00, 0x9FFF)),
+        "yisyllables" => Some((0xA000, 0xA48F)),
+        "yiradicals" => Some((0xA490, 0xA4CF)),
+        "lisu" => Some((0xA4D0, 0xA4FF)),
+        "vai" => Some((0xA500, 0xA63F)),
+        "cyrillicextb" | "cyrillicextendedb" => Some((0xA640, 0xA69F)),
+        "bamum" => Some((0xA6A0, 0xA6FF)),
+        "modifiertoneletters" => Some((0xA700, 0xA71F)),
+        "latinextd" | "latinextendedd" => Some((0xA720, 0xA7FF)),
+        "sylotinagri" => Some((0xA800, 0xA82F)),
+        "commonindicnumberforms" | "indicnumberforms" => Some((0xA830, 0xA83F)),
+        "phagspa" => Some((0xA840, 0xA87F)),
+        "saurashtra" => Some((0xA880, 0xA8DF)),
+        "devanagariext" | "devanagariextended" => Some((0xA8E0, 0xA8FF)),
+        "kayahli" => Some((0xA900, 0xA92F)),
+        "rejang" => Some((0xA930, 0xA95F)),
+        "hanguljamoextendeda" | "jamoexta" => Some((0xA960, 0xA97F)),
+        "javanese" => Some((0xA980, 0xA9DF)),
+        "myanmarextb" | "myanmarextendedb" => Some((0xA9E0, 0xA9FF)),
+        "cham" => Some((0xAA00, 0xAA5F)),
+        "myanmarexta" | "myanmarextendeda" => Some((0xAA60, 0xAA7F)),
+        "taiviet" => Some((0xAA80, 0xAADF)),
+        "meeteimayekext" | "meeteimayekextensions" => Some((0xAAE0, 0xAAFF)),
+        "ethiopicexta" | "ethiopicextendeda" => Some((0xAB00, 0xAB2F)),
+        "latinexte" | "latinextendede" => Some((0xAB30, 0xAB6F)),
+        "cherokeesup" | "cherokeesupplement" => Some((0xAB70, 0xABBF)),
+        "meeteimayek" => Some((0xABC0, 0xABFF)),
+        "hangul" | "hangulsyllables" => Some((0xAC00, 0xD7AF)),
+        "hanguljamoextendedb" | "jamoextb" => Some((0xD7B0, 0xD7FF)),
+        "highsurrogates" => Some((0xD800, 0xDB7F)),
+        "highprivateusesurrogates" | "highpusurrogates" => Some((0xDB80, 0xDBFF)),
+        "lowsurrogates" => Some((0xDC00, 0xDFFF)),
+        "privateuse" | "privateusearea" | "pua" => Some((0xE000, 0xF8FF)),
+        "cjkcompatibilityideographs" | "cjkcompatideographs" => Some((0xF900, 0xFAFF)),
+        "alphabeticpf" | "alphabeticpresentationforms" => Some((0xFB00, 0xFB4F)),
+        "arabicpfa" | "arabicpresentationformsa" => Some((0xFB50, 0xFDFF)),
+        "variationselectors" | "vs" => Some((0xFE00, 0xFE0F)),
+        "verticalforms" => Some((0xFE10, 0xFE1F)),
+        "combininghalfmarks" | "halfmarks" => Some((0xFE20, 0xFE2F)),
+        "cjkcompatforms" | "cjkcompatibilityforms" => Some((0xFE30, 0xFE4F)),
+        "smallforms" | "smallformvariants" => Some((0xFE50, 0xFE6F)),
+        "arabicpfb" | "arabicpresentationformsb" => Some((0xFE70, 0xFEFF)),
+        "halfandfullforms" | "halfwidthandfullwidthforms" => Some((0xFF00, 0xFFEF)),
+        "specials" => Some((0xFFF0, 0xFFFF)),
+        "linearbsyllabary" => Some((0x10000, 0x1007F)),
+        "linearbideograms" => Some((0x10080, 0x100FF)),
+        "aegeannumbers" => Some((0x10100, 0x1013F)),
+        "ancientgreeknumbers" => Some((0x10140, 0x1018F)),
+        "ancientsymbols" => Some((0x10190, 0x101CF)),
+        "phaistos" | "phaistosdisc" => Some((0x101D0, 0x101FF)),
+        "lycian" => Some((0x10280, 0x1029F)),
+        "carian" => Some((0x102A0, 0x102DF)),
+        "copticepactnumbers" => Some((0x102E0, 0x102FF)),
+        "olditalic" => Some((0x10300, 0x1032F)),
+        "gothic" => Some((0x10330, 0x1034F)),
+        "oldpermic" => Some((0x10350, 0x1037F)),
+        "ugaritic" => Some((0x10380, 0x1039F)),
+        "oldpersian" => Some((0x103A0, 0x103DF)),
+        "deseret" => Some((0x10400, 0x1044F)),
+        "shavian" => Some((0x10450, 0x1047F)),
+        "osmanya" => Some((0x10480, 0x104AF)),
+        "osage" => Some((0x104B0, 0x104FF)),
+        "elbasan" => Some((0x10500, 0x1052F)),
+        "caucasianalbanian" => Some((0x10530, 0x1056F)),
+        "lineara" => Some((0x10600, 0x1077F)),
+        "cypriotsyllabary" => Some((0x10800, 0x1083F)),
+        "imperialaramaic" => Some((0x10840, 0x1085F)),
+        "palmyrene" => Some((0x10860, 0x1087F)),
+        "nabataean" => Some((0x10880, 0x108AF)),
+        "hatran" => Some((0x108E0, 0x108FF)),
+        "phoenician" => Some((0x10900, 0x1091F)),
+        "lydian" => Some((0x10920, 0x1093F)),
+        "meroitichieroglyphs" => Some((0x10980, 0x1099F)),
+        "meroiticcursive" => Some((0x109A0, 0x109FF)),
+        "kharoshthi" => Some((0x10A00, 0x10A5F)),
+        "oldsoutharabian" => Some((0x10A60, 0x10A7F)),
+        "oldnortharabian" => Some((0x10A80, 0x10A9F)),
+        "manichaean" => Some((0x10AC0, 0x10AFF)),
+        "avestan" => Some((0x10B00, 0x10B3F)),
+        "inscriptionalparthian" => Some((0x10B40, 0x10B5F)),
+        "inscriptionalpahlavi" => Some((0x10B60, 0x10B7F)),
+        "psalterpahlavi" => Some((0x10B80, 0x10BAF)),
+        "oldturkic" => Some((0x10C00, 0x10C4F)),
+        "oldhungarian" => Some((0x10C80, 0x10CFF)),
+        "hanifirohingya" => Some((0x10D00, 0x10D3F)),
+        "rumi" | "ruminumeralsymbols" => Some((0x10E60, 0x10E7F)),
+        "yezidi" => Some((0x10E80, 0x10EBF)),
+        "oldsogdian" => Some((0x10F00, 0x10F2F)),
+        "sogdian" => Some((0x10F30, 0x10F6F)),
+        "chorasmian" => Some((0x10FB0, 0x10FDF)),
+        "elymaic" => Some((0x10FE0, 0x10FFF)),
+        "brahmi" => Some((0x11000, 0x1107F)),
+        "kaithi" => Some((0x11080, 0x110CF)),
+        "sorasompeng" => Some((0x110D0, 0x110FF)),
+        "chakma" => Some((0x11100, 0x1114F)),
+        "mahajani" => Some((0x11150, 0x1117F)),
+        "sharada" => Some((0x11180, 0x111DF)),
+        "sinhalaarchaicnumbers" => Some((0x111E0, 0x111FF)),
+        "khojki" => Some((0x11200, 0x1124F)),
+        "multani" => Some((0x11280, 0x112AF)),
+        "khudawadi" => Some((0x112B0, 0x112FF)),
+        "grantha" => Some((0x11300, 0x1137F)),
+        "newa" => Some((0x11400, 0x1147F)),
+        "tirhuta" => Some((0x11480, 0x114DF)),
+        "siddham" => Some((0x11580, 0x115FF)),
+        "modi" => Some((0x11600, 0x1165F)),
+        "mongoliansup" | "mongoliansupplement" => Some((0x11660, 0x1167F)),
+        "takri" => Some((0x11680, 0x116CF)),
+        "ahom" => Some((0x11700, 0x1173F)),
+        "dogra" => Some((0x11800, 0x1184F)),
+        "warangciti" => Some((0x118A0, 0x118FF)),
+        "divesakuru" => Some((0x11900, 0x1195F)),
+        "nandinagari" => Some((0x119A0, 0x119FF)),
+        "zanabazarsquare" => Some((0x11A00, 0x11A4F)),
+        "soyombo" => Some((0x11A50, 0x11AAF)),
+        "paucinhau" => Some((0x11AC0, 0x11AFF)),
+        "bhaiksuki" => Some((0x11C00, 0x11C6F)),
+        "marchen" => Some((0x11C70, 0x11CBF)),
+        "masaramgondi" => Some((0x11D00, 0x11D5F)),
+        "gunjalagondi" => Some((0x11D60, 0x11DAF)),
+        "makasar" => Some((0x11EE0, 0x11EFF)),
+        "lisusup" | "lisusupplement" => Some((0x11FB0, 0x11FBF)),
+        "tamilsup" | "tamilsupplement" => Some((0x11FC0, 0x11FFF)),
+        "cuneiform" => Some((0x12000, 0x123FF)),
+        "cuneiformnumbers" | "cuneiformnumbersandpunctuation" => Some((0x12400, 0x1247F)),
+        "earlydynasticcuneiform" => Some((0x12480, 0x1254F)),
+        "egyptianhieroglyphs" => Some((0x13000, 0x1342F)),
+        "egyptianhieroglyphformatcontrols" => Some((0x13430, 0x1343F)),
+        "anatolianhieroglyphs" => Some((0x14400, 0x1467F)),
+        "bamumsup" | "bamumsupplement" => Some((0x16800, 0x16A3F)),
+        "mro" => Some((0x16A40, 0x16A6F)),
+        "bassavah" => Some((0x16AD0, 0x16AFF)),
+        "pahawhhmong" => Some((0x16B00, 0x16B8F)),
+        "medefaidrin" => Some((0x16E40, 0x16E9F)),
+        "miao" => Some((0x16F00, 0x16F9F)),
+        "ideographicsymbols" | "ideographicsymbolsandpunctuation" => Some((0x16FE0, 0x16FFF)),
+        "tangut" => Some((0x17000, 0x187FF)),
+        "tangutcomponents" => Some((0x18800, 0x18AFF)),
+        "khitansmallscript" => Some((0x18B00, 0x18CFF)),
+        "tangutsup" | "tangutsupplement" => Some((0x18D00, 0x18D8F)),
+        "kanasup" | "kanasupplement" => Some((0x1B000, 0x1B0FF)),
+        "kanaexta" | "kanaextendeda" => Some((0x1B100, 0x1B12F)),
+        "smallkanaext" | "smallkanaextension" => Some((0x1B130, 0x1B16F)),
+        "nushu" => Some((0x1B170, 0x1B2FF)),
+        "duployan" => Some((0x1BC00, 0x1BC9F)),
+        "shorthandformatcontrols" => Some((0x1BCA0, 0x1BCAF)),
+        "byzantinemusic" | "byzantinemusicalsymbols" => Some((0x1D000, 0x1D0FF)),
+        "music" | "musicalsymbols" => Some((0x1D100, 0x1D1FF)),
+        "ancientgreekmusic" | "ancientgreekmusicalnotation" => Some((0x1D200, 0x1D24F)),
+        "mayannumerals" => Some((0x1D2E0, 0x1D2FF)),
+        "taixuanjing" | "taixuanjingsymbols" => Some((0x1D300, 0x1D35F)),
+        "countingrod" | "countingrodnumerals" => Some((0x1D360, 0x1D37F)),
+        "mathalphanum" | "mathematicalalphanumericsymbols" => Some((0x1D400, 0x1D7FF)),
+        "suttonsignwriting" => Some((0x1D800, 0x1DAAF)),
+        "glagoliticsup" | "glagoliticsupplement" => Some((0x1E000, 0x1E02F)),
+        "nyiakengpuachuehmong" => Some((0x1E100, 0x1E14F)),
+        "wancho" => Some((0x1E2C0, 0x1E2FF)),
+        "mendekikakui" => Some((0x1E800, 0x1E8DF)),
+        "adlam" => Some((0x1E900, 0x1E95F)),
+        "indicsiyaqnumbers" => Some((0x1EC70, 0x1ECBF)),
+        "ottomansiyaqnumbers" => Some((0x1ED00, 0x1ED4F)),
+        "arabicmath" | "arabicmathematicalalphabeticsymbols" => Some((0x1EE00, 0x1EEFF)),
+        "mahjong" | "mahjongtiles" => Some((0x1F000, 0x1F02F)),
+        "domino" | "dominotiles" => Some((0x1F030, 0x1F09F)),
+        "playingcards" => Some((0x1F0A0, 0x1F0FF)),
+        "enclosedalphanumericsupplement" | "enclosedalphanumsup" => Some((0x1F100, 0x1F1FF)),
+        "enclosedideographicsup" | "enclosedideographicsupplement" => Some((0x1F200, 0x1F2FF)),
+        "miscellaneoussymbolsandpictographs" | "miscpictographs" => Some((0x1F300, 0x1F5FF)),
+        "emoticons" => Some((0x1F600, 0x1F64F)),
+        "ornamentaldingbats" => Some((0x1F650, 0x1F67F)),
+        "transportandmap" | "transportandmapsymbols" => Some((0x1F680, 0x1F6FF)),
+        "alchemical" | "alchemicalsymbols" => Some((0x1F700, 0x1F77F)),
+        "geometricshapesext" | "geometricshapesextended" => Some((0x1F780, 0x1F7FF)),
+        "suparrowsc" | "supplementalarrowsc" => Some((0x1F800, 0x1F8FF)),
+        "supplementalsymbolsandpictographs" | "supsymbolsandpictographs" => Some((0x1F900, 0x1F9FF)),
+        "chesssymbols" => Some((0x1FA00, 0x1FA6F)),
+        "symbolsandpictographsexta" | "symbolsandpictographsextendeda" => Some((0x1FA70, 0x1FAFF)),
+        "symbolsforlegacycomputing" => Some((0x1FB00, 0x1FBFF)),
+        "cjkextb" | "cjkunifiedideographsextensionb" => Some((0x20000, 0x2A6DF)),
+        "cjkextc" | "cjkunifiedideographsextensionc" => Some((0x2A700, 0x2B73F)),
+        "cjkextd" | "cjkunifiedideographsextensiond" => Some((0x2B740, 0x2B81F)),
+        "cjkexte" | "cjkunifiedideographsextensione" => Some((0x2B820, 0x2CEAF)),
+        "cjkextf" | "cjkunifiedideographsextensionf" => Some((0x2CEB0, 0x2EBEF)),
+        "cjkcompatibilityideographssupplement" | "cjkcompatideographssup" => Some((0x2F800, 0x2FA1F)),
+        "cjkextg" | "cjkunifiedideographsextensiong" => Some((0x30000, 0x3134F)),
+        "tags" => Some((0xE0000, 0xE007F)),
+        "variationselectorssupplement" | "vssup" => Some((0xE0100, 0xE01EF)),
+        "supplementaryprivateuseareaa" | "suppuaa" => Some((0xF0000, 0xFFFFF)),
+        "supplementaryprivateuseareab" | "suppuab" => Some((0x100000, 0x10FFFF)),
+        _ => None,
+    }
+}

@@ -343,34 +343,12 @@ impl Value {
         }
         if let Some((bytes, len)) = self.as_small_str() {
             let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
-            let trimmed = s.trim_start();
-            if let Ok(i) = trimmed.parse::<i64>() {
-                return i;
-            }
-            if let Ok(u) = trimmed.parse::<u64>() {
-                return u as i64;
-            }
-            let f = perl_str_to_f64(s);
-            return if f.is_finite() { float_to_i64(f) } else { 0 };
+            return perl_str_to_i64(s);
         }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
                 None => 0,
-                Some(HeapObj::Str(s)) => {
-                    let trimmed = s.trim_start();
-                    if let Ok(i) = trimmed.parse::<i64>() {
-                        return i;
-                    }
-                    if let Ok(u) = trimmed.parse::<u64>() {
-                        return u as i64;
-                    }
-                    let f = perl_str_to_f64(s);
-                    if f.is_finite() {
-                        float_to_i64(f)
-                    } else {
-                        0
-                    }
-                }
+                Some(HeapObj::Str(s)) => perl_str_to_i64(s),
                 Some(HeapObj::DualVar { iv, num, .. }) => iv.unwrap_or_else(|| float_to_i64(*num)),
                 Some(HeapObj::BigInt(i)) => *i as i64,
                 Some(HeapObj::ScalarCell(inner)) => inner.to_i64(heap),
@@ -390,66 +368,24 @@ impl Value {
             return i as u64;
         }
         if let Some(f) = self.as_float() {
-            if !f.is_finite() {
-                return if f.is_sign_positive() && f.is_infinite() { u64::MAX } else { 0 };
-            }
-            if f >= 0.0 {
-                if f >= 18446744073709551616.0 {
-                    return u64::MAX;
-                }
-                return f as u64;
-            }
-            return float_to_i64(f) as u64;
+            return float_to_u64(f);
         }
         if self.is_undef() || self.is_false_singleton() {
             return 0;
         }
         if let Some((bytes, len)) = self.as_small_str() {
             let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
-            let trimmed = s.trim_start();
-            if let Ok(u) = trimmed.parse::<u64>() {
-                return u;
-            }
-            if let Ok(i) = trimmed.parse::<i64>() {
-                return i as u64;
-            }
-            let f = perl_str_to_f64(s);
-            if !f.is_finite() {
-                return 0;
-            }
-            if f >= 0.0 {
-                return if f >= 18446744073709551616.0 { u64::MAX } else { f as u64 };
-            }
-            return float_to_i64(f) as u64;
+            return perl_str_to_u64(s);
         }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
                 None => 0,
-                Some(HeapObj::Str(s)) => {
-                    let trimmed = s.trim_start();
-                    if let Ok(u) = trimmed.parse::<u64>() {
-                        return u;
-                    }
-                    if let Ok(i) = trimmed.parse::<i64>() {
-                        return i as u64;
-                    }
-                    let f = perl_str_to_f64(s);
-                    if !f.is_finite() {
-                        return 0;
-                    }
-                    if f >= 0.0 {
-                        if f >= 18446744073709551616.0 { u64::MAX } else { f as u64 }
-                    } else {
-                        float_to_i64(f) as u64
-                    }
-                }
+                Some(HeapObj::Str(s)) => perl_str_to_u64(s),
                 Some(HeapObj::DualVar { iv, num, .. }) => {
                     if let Some(i) = iv {
                         *i as u64
-                    } else if *num >= 0.0 {
-                        if *num >= 18446744073709551616.0 { u64::MAX } else { *num as u64 }
                     } else {
-                        float_to_i64(*num) as u64
+                        float_to_u64(*num)
                     }
                 }
                 Some(HeapObj::BigInt(i)) => {
@@ -653,14 +589,20 @@ fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
     if b.is_empty() {
         return Some(0);
     }
-    let (neg, digs) = if b[0] == b'-' {
+    let (neg, mut digs) = if b[0] == b'-' {
         (true, &b[1..])
     } else if b[0] == b'+' {
         (false, &b[1..])
     } else {
         (false, b)
     };
-    if digs.is_empty() || digs.len() > 20 {
+    if digs.is_empty() {
+        return None;
+    }
+    while digs.len() > 1 && digs[0] == b'0' {
+        digs = &digs[1..];
+    }
+    if digs.len() > 20 {
         return None;
     }
     let mut acc: i128 = 0;
@@ -684,24 +626,31 @@ fn parse_exact_i64_bytes(bytes: &[u8]) -> Option<i64> {
     if b.is_empty() {
         return Some(0);
     }
-    let (neg, digs) = if b[0] == b'-' {
+    let (neg, mut digs) = if b[0] == b'-' {
         (true, &b[1..])
     } else if b[0] == b'+' {
         (false, &b[1..])
     } else {
         (false, b)
     };
-    if digs.is_empty() || digs.len() > 18 {
+    if digs.is_empty() {
         return None;
     }
-    let mut acc: i64 = 0;
+    while digs.len() > 1 && digs[0] == b'0' {
+        digs = &digs[1..];
+    }
+    if digs.len() > 19 {
+        return None;
+    }
+    let mut acc: i128 = 0;
     for &d in digs {
         if !d.is_ascii_digit() {
             return None;
         }
-        acc = acc.checked_mul(10)?.checked_add((d - b'0') as i64)?;
+        acc = acc * 10 + (d - b'0') as i128;
     }
-    if neg { acc.checked_neg() } else { Some(acc) }
+    let v = if neg { -acc } else { acc };
+    i64::try_from(v).ok()
 }
 
 impl Value {
@@ -730,6 +679,95 @@ fn float_to_i64(f: f64) -> i64 {
     } else {
         f as i64
     }
+}
+
+#[inline]
+fn float_to_u64(f: f64) -> u64 {
+    if !f.is_finite() {
+        return if f.is_sign_positive() && f.is_infinite() {
+            u64::MAX
+        } else {
+            0
+        };
+    }
+    if f >= 0.0 {
+        if f >= 18446744073709551616.0 {
+            u64::MAX
+        } else {
+            f as u64
+        }
+    } else {
+        float_to_i64(f) as u64
+    }
+}
+
+/// Extract an exact integer prefix `(neg, unsigned_value)` when the string starts with
+/// optional ASCII whitespace, optional `+`/`-`, and ASCII digits NOT followed by `.`, `e`, `E`,
+/// or `#` (which may denote floats, exponents, or `1#INF`/`1#IND`).
+#[inline]
+fn parse_perl_int_prefix(s: &str) -> Option<(bool, u64)> {
+    let bytes = s.trim_start().as_bytes();
+    if bytes.is_empty() {
+        return Some((false, 0));
+    }
+    let mut i = 0;
+    let neg = if bytes[i] == b'-' {
+        i += 1;
+        true
+    } else if bytes[i] == b'+' {
+        i += 1;
+        false
+    } else {
+        false
+    };
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'.' | b'e' | b'E' | b'#') {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in &bytes[start..i] {
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some((neg, acc))
+}
+
+#[inline]
+fn perl_str_to_i64(s: &str) -> i64 {
+    if let Some((neg, u)) = parse_perl_int_prefix(s) {
+        if neg {
+            if u >= (i64::MIN as u64) {
+                return i64::MIN;
+            }
+            return (u as i64).wrapping_neg();
+        }
+        return u as i64;
+    }
+    let f = perl_str_to_f64(s);
+    if f.is_finite() {
+        float_to_i64(f)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn perl_str_to_u64(s: &str) -> u64 {
+    if let Some((neg, u)) = parse_perl_int_prefix(s) {
+        if neg {
+            if u >= (i64::MIN as u64) {
+                return i64::MIN as u64;
+            }
+            return (u as i64).wrapping_neg() as u64;
+        }
+        return u;
+    }
+    float_to_u64(perl_str_to_f64(s))
 }
 
 pub fn format_ref(target: GcId, heap: &Heap, interner: &Interner) -> String {
@@ -804,11 +842,18 @@ fn parse_perl_special_f64_prefix(rest: &[u8], neg: bool) -> Option<f64> {
     {
         return None;
     }
+    if b0 == b'1' {
+        let b1 = *rest.get(1)?;
+        if b1 != b'#' && !(b1 == b'.' && rest.get(2) == Some(&b'#')) {
+            return None;
+        }
+    }
     parse_perl_special_f64_prefix_cold(rest, neg)
 }
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_perl_special_f64_prefix_cold(rest: &[u8], neg: bool) -> Option<f64> {
     if rest.len() >= 3 {
         if rest[..3].eq_ignore_ascii_case(b"inf") {
@@ -823,16 +868,18 @@ fn parse_perl_special_f64_prefix_cold(rest: &[u8], neg: bool) -> Option<f64> {
     {
         return Some(f64::NAN);
     }
-    if rest.len() >= 6 && rest[..3] == *b"1.#" {
-        if rest[3..6].eq_ignore_ascii_case(b"inf") {
-            return Some(if neg { f64::NEG_INFINITY } else { f64::INFINITY });
+    if let Some(tail) = rest.strip_prefix(b"1.#").or_else(|| rest.strip_prefix(b"1#")) {
+        if tail.len() >= 3 {
+            if tail[..3].eq_ignore_ascii_case(b"inf") {
+                return Some(if neg { f64::NEG_INFINITY } else { f64::INFINITY });
+            }
+            if tail[..3].eq_ignore_ascii_case(b"ind") || tail[..3].eq_ignore_ascii_case(b"nan") {
+                return Some(f64::NAN);
+            }
         }
-        if rest[3..6].eq_ignore_ascii_case(b"ind") {
-            return Some(f64::NAN);
-        }
-        if rest.len() >= 7
-            && (rest[3..7].eq_ignore_ascii_case(b"qnan")
-                || rest[3..7].eq_ignore_ascii_case(b"snan"))
+        if tail.len() >= 4
+            && (tail[..4].eq_ignore_ascii_case(b"qnan")
+                || tail[..4].eq_ignore_ascii_case(b"snan"))
         {
             return Some(f64::NAN);
         }
@@ -842,6 +889,7 @@ fn parse_perl_special_f64_prefix_cold(rest: &[u8], neg: bool) -> Option<f64> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_perl_special_f64_exact(rest: &[u8]) -> bool {
     if rest.eq_ignore_ascii_case(b"inf")
         || rest.eq_ignore_ascii_case(b"infinity")
@@ -853,26 +901,46 @@ fn is_perl_special_f64_exact(rest: &[u8]) -> bool {
     {
         return true;
     }
-    if rest.len() >= 6
-        && rest[..4].eq_ignore_ascii_case(b"nan(")
-        && *rest.last().unwrap() == b')'
-    {
-        let inner = &rest[4..rest.len() - 1];
-        if !inner.is_empty() && inner.iter().all(|b| b.is_ascii_digit()) {
-            return true;
+    if rest.last() == Some(&b')') {
+        let inner_opt = if rest.len() >= 6 && rest[..4].eq_ignore_ascii_case(b"nan(") {
+            Some(&rest[4..rest.len() - 1])
+        } else if rest.len() >= 7
+            && (rest[..5].eq_ignore_ascii_case(b"nanq(")
+                || rest[..5].eq_ignore_ascii_case(b"nans(")
+                || rest[..5].eq_ignore_ascii_case(b"qnan(")
+                || rest[..5].eq_ignore_ascii_case(b"snan("))
+        {
+            Some(&rest[5..rest.len() - 1])
+        } else {
+            None
+        };
+        if let Some(inner) = inner_opt {
+            if !inner.is_empty()
+                && (inner.iter().all(|b| b.is_ascii_digit())
+                    || (inner.len() >= 3
+                        && inner[0] == b'0'
+                        && (inner[1] == b'x' || inner[1] == b'X')
+                        && inner[2..].iter().all(|b| b.is_ascii_hexdigit())))
+            {
+                return true;
+            }
         }
     }
-    if rest.len() >= 6 && rest[..3] == *b"1.#" {
-        let tail = &rest[3..];
-        if tail.len() >= 3
-            && (tail[..3].eq_ignore_ascii_case(b"inf") || tail[..3].eq_ignore_ascii_case(b"ind"))
-            && tail[3..].iter().all(|&b| b == b'0')
+    if let Some(tail) = rest.strip_prefix(b"1.#").or_else(|| rest.strip_prefix(b"1#")) {
+        if tail.len() >= 4
+            && (tail[..4].eq_ignore_ascii_case(b"qnan")
+                || tail[..4].eq_ignore_ascii_case(b"snan")
+                || tail[..4].eq_ignore_ascii_case(b"nanq")
+                || tail[..4].eq_ignore_ascii_case(b"nans"))
+            && tail[4..].iter().all(|&b| b == b'0')
         {
             return true;
         }
-        if tail.len() >= 4
-            && (tail[..4].eq_ignore_ascii_case(b"qnan") || tail[..4].eq_ignore_ascii_case(b"snan"))
-            && tail[4..].iter().all(|&b| b == b'0')
+        if tail.len() >= 3
+            && (tail[..3].eq_ignore_ascii_case(b"inf")
+                || tail[..3].eq_ignore_ascii_case(b"ind")
+                || tail[..3].eq_ignore_ascii_case(b"nan"))
+            && tail[3..].iter().all(|&b| b == b'0')
         {
             return true;
         }
@@ -1154,31 +1222,50 @@ pub fn perl_fc(s: &str) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
     }
+    perl_fc_unicode(s)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn perl_fc_unicode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for c in s.chars() {
         match c {
-            '\u{00B5}' => out.push('\u{03BC}'),         // µ -> μ
+            '\u{00B5}' => out.push('\u{03BC}'),            // µ -> μ
             '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"), // ß / ẞ -> ss
-            '\u{0130}' => out.push_str("i\u{0307}"),    // İ -> i̇
-            '\u{0149}' => out.push_str("\u{02BC}n"),    // ŉ
-            '\u{017F}' => out.push('s'),                // ſ -> s
-            '\u{01F0}' => out.push_str("j\u{030C}"),    // ǰ
-            '\u{0345}' => out.push('\u{03B9}'),         // combining ypogegrammeni -> ι
-            '\u{03C2}' => out.push('\u{03C3}'),         // ς (final sigma) -> σ
-            '\u{03D0}' => out.push('\u{03B2}'),         // ϐ -> β
-            '\u{03D1}' => out.push('\u{03B8}'),         // ϑ -> θ
-            '\u{03D5}' => out.push('\u{03C6}'),         // ϕ -> φ
-            '\u{03D6}' => out.push('\u{03C0}'),         // ϖ -> π
-            '\u{03F0}' => out.push('\u{03BA}'),         // ϰ -> κ
-            '\u{03F1}' => out.push('\u{03C1}'),         // ϱ -> ρ
-            '\u{03F4}' => out.push('\u{03B8}'),         // ϴ -> θ
-            '\u{03F5}' => out.push('\u{03B5}'),         // ϵ -> ε
-            '\u{1E96}' => out.push_str("h\u{0331}"),    // ẖ
-            '\u{1E97}' => out.push_str("t\u{0308}"),    // ẗ
-            '\u{1E98}' => out.push_str("w\u{030A}"),    // ẘ
-            '\u{1E99}' => out.push_str("y\u{030A}"),    // ẙ
-            '\u{1E9A}' => out.push_str("a\u{02BE}"),    // ẚ
-            '\u{1E9B}' => out.push('\u{1E61}'),         // ẛ -> ṡ
+            '\u{0130}' => out.push_str("i\u{0307}"),       // İ -> i̇
+            '\u{0149}' => out.push_str("\u{02BC}n"),       // ŉ
+            '\u{017F}' => out.push('s'),                   // ſ -> s
+            '\u{01F0}' => out.push_str("j\u{030C}"),       // ǰ
+            '\u{0345}' => out.push('\u{03B9}'),            // combining ypogegrammeni -> ι
+            '\u{0390}' => out.push_str("\u{03B9}\u{0308}\u{0301}"), // ΐ
+            '\u{03B0}' => out.push_str("\u{03C5}\u{0308}\u{0301}"), // ΰ
+            '\u{03C2}' => out.push('\u{03C3}'),            // ς (final sigma) -> σ
+            '\u{03D0}' => out.push('\u{03B2}'),            // ϐ -> β
+            '\u{03D1}' => out.push('\u{03B8}'),            // ϑ -> θ
+            '\u{03D5}' => out.push('\u{03C6}'),            // ϕ -> φ
+            '\u{03D6}' => out.push('\u{03C0}'),            // ϖ -> π
+            '\u{03F0}' => out.push('\u{03BA}'),            // ϰ -> κ
+            '\u{03F1}' => out.push('\u{03C1}'),            // ϱ -> ρ
+            '\u{03F4}' => out.push('\u{03B8}'),            // ϴ -> θ
+            '\u{03F5}' => out.push('\u{03B5}'),            // ϵ -> ε
+            '\u{0587}' => out.push_str("\u{0565}\u{0582}"), // և -> եւ
+            // Historic Cyrillic lowercase variants
+            '\u{1C80}' => out.push('\u{0432}'),
+            '\u{1C81}' => out.push('\u{0434}'),
+            '\u{1C82}' => out.push('\u{043E}'),
+            '\u{1C83}' => out.push('\u{0441}'),
+            '\u{1C84}' | '\u{1C85}' => out.push('\u{0442}'),
+            '\u{1C86}' => out.push('\u{044A}'),
+            '\u{1C87}' => out.push('\u{0463}'),
+            '\u{1C88}' => out.push('\u{A64B}'),
+            '\u{1E96}' => out.push_str("h\u{0331}"),       // ẖ
+            '\u{1E97}' => out.push_str("t\u{0308}"),       // ẗ
+            '\u{1E98}' => out.push_str("w\u{030A}"),       // ẘ
+            '\u{1E99}' => out.push_str("y\u{030A}"),       // ẙ
+            '\u{1E9A}' => out.push_str("a\u{02BE}"),       // ẚ
+            '\u{1E9B}' => out.push('\u{1E61}'),            // ẛ -> ṡ
             '\u{1F50}' => out.push_str("\u{03C5}\u{0313}"), // ὐ
             '\u{1F52}' => out.push_str("\u{03C5}\u{0313}\u{0300}"),
             '\u{1F54}' => out.push_str("\u{03C5}\u{0313}\u{0301}"),

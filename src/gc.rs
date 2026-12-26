@@ -139,6 +139,7 @@ pub struct IoObj {
     pub raw_pos: usize,
     pub raw_is_ascii: bool,
     pub is_eof_reached: bool,
+    pub had_read: bool,
     read_chunk_cap: usize,
     #[cfg(not(target_arch = "wasm32"))]
     pub pending_perms: Option<std::fs::Permissions>,
@@ -185,6 +186,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -208,6 +210,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -231,6 +234,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -257,6 +261,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -286,6 +291,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -309,6 +315,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -334,6 +341,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -368,6 +376,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -401,6 +410,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -425,6 +435,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -449,6 +460,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -473,6 +485,7 @@ impl IoObj {
             raw_pos: 0,
             raw_is_ascii: false,
             is_eof_reached: false,
+            had_read: false,
             read_chunk_cap: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
@@ -734,6 +747,7 @@ impl IoObj {
             self.raw_is_ascii = false;
             self.eof = false;
             self.is_eof_reached = false;
+        self.had_read = false;
             return Ok(());
         }
         Err(std::io::Error::new(
@@ -1018,6 +1032,7 @@ impl IoObj {
         let off = self.sysseek(adj_pos, whence)?;
         self.eof = false;
         self.is_eof_reached = false;
+        self.had_read = false;
         Ok(off)
     }
 
@@ -1257,8 +1272,9 @@ impl IoObj {
                 all.extend_from_slice(&chunk);
             }
             if all.is_empty() {
-                if !was_eof && self.lineno == 0 {
-                    self.lineno += 1;
+                if !was_eof && !self.had_read {
+                    self.had_read = true;
+                    self.lineno += 1; self.had_read = true;
                     self.eof = true;
                     self.is_eof_reached = true;
                     return Ok(Some(String::new()));
@@ -1267,7 +1283,8 @@ impl IoObj {
                 self.is_eof_reached = true;
                 return Ok(None);
             }
-            self.lineno += 1;
+            self.had_read = true;
+            self.lineno += 1; self.had_read = true;
             self.eof = true;
             self.is_eof_reached = true;
             return Ok(Some(self.decode_bytes_vec(all)));
@@ -1290,7 +1307,7 @@ impl IoObj {
                         self.raw_pos = 0;
                         self.raw_is_ascii = false;
                     }
-                    self.lineno += 1;
+                    self.lineno += 1; self.had_read = true;
                     return Ok(Some(s));
                 }
             }
@@ -1362,7 +1379,7 @@ impl IoObj {
                 }
                 if self.is_eof_reached || self.fill_raw_buf()? == 0 {
                     self.eof = true;
-                    self.lineno += 1;
+                    self.lineno += 1; self.had_read = true;
                     return Ok(Some(self.decode_bytes_vec(out)));
                 }
             }
@@ -1382,7 +1399,7 @@ impl IoObj {
                 }
             }
 
-            self.lineno += 1;
+            self.lineno += 1; self.had_read = true;
             return Ok(Some(self.decode_bytes_vec(out)));
         }
 
@@ -1406,7 +1423,7 @@ impl IoObj {
                         self.raw_pos = 0;
                         self.raw_is_ascii = false;
                     }
-                    self.lineno += 1;
+                    self.lineno += 1; self.had_read = true;
                     return Ok(Some(result));
                 }
                 result.extend_from_slice(avail);
@@ -1420,7 +1437,7 @@ impl IoObj {
                 return if result.is_empty() {
                     Ok(None)
                 } else {
-                    self.lineno += 1;
+                    self.lineno += 1; self.had_read = true;
                     Ok(Some(result))
                 };
             }
@@ -1440,7 +1457,7 @@ impl IoObj {
                 return if result.is_empty() {
                     Ok(None)
                 } else {
-                    self.lineno += 1;
+                    self.lineno += 1; self.had_read = true;
                     Ok(Some(result))
                 };
             }
@@ -1516,7 +1533,7 @@ impl IoObj {
                         self.raw_pos = 0;
                         self.raw_is_ascii = false;
                     }
-                    self.lineno += 1;
+                    self.lineno += 1; self.had_read = true;
                     return Ok(true);
                 }
                 self.push_decoded_slice(dst, avail);
@@ -1529,14 +1546,14 @@ impl IoObj {
                 if dst.is_empty() {
                     return Ok(false);
                 }
-                self.lineno += 1;
+                self.lineno += 1; self.had_read = true;
                 return Ok(true);
             }
             if self.fill_raw_buf()? == 0 {
                 if dst.is_empty() {
                     return Ok(false);
                 }
-                self.lineno += 1;
+                self.lineno += 1; self.had_read = true;
                 return Ok(true);
             }
         }
@@ -1611,7 +1628,7 @@ impl IoObj {
             self.eof = true;
             return Ok(None);
         }
-        self.lineno += 1;
+        self.lineno += 1; self.had_read = true;
         Ok(Some((out, all_valid)))
     }
 
@@ -1630,7 +1647,7 @@ impl IoObj {
                 self.eof = true;
                 return Ok(None);
             }
-            self.lineno += 1;
+            self.lineno += 1; self.had_read = true;
             return Ok(Some(self.decode_bytes_vec(out)));
         }
         while out.len() < max_bytes {
@@ -1663,7 +1680,7 @@ impl IoObj {
             self.eof = true;
             return Ok(None);
         }
-        self.lineno += 1;
+        self.lineno += 1; self.had_read = true;
         Ok(Some(self.decode_bytes_vec(out)))
     }
 }
@@ -4726,6 +4743,29 @@ impl Heap {
                                 {
                                     arr.clear();
                                     self.free_vecs.push(arr);
+                                }
+                            }
+                            HeapObj::Io(mut io) => {
+                                if let Some((cell_id, buf)) = io.close_io() {
+                                    let s = bytes_to_string_lossy(buf);
+                                    let sv = self.alloc_str(s);
+                                    self.cell_set(cell_id, sv);
+                                    self.release(sv);
+                                    if sp < 64 {
+                                        stack_buf[sp] = cell_id;
+                                        sp += 1;
+                                    } else {
+                                        overflow.push(cell_id);
+                                    }
+                                } else {
+                                    HeapObj::Io(io).for_each_child(|child| {
+                                        if sp < 64 {
+                                            stack_buf[sp] = child;
+                                            sp += 1;
+                                        } else {
+                                            overflow.push(child);
+                                        }
+                                    });
                                 }
                             }
                             other => {
