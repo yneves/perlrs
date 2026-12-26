@@ -8948,7 +8948,7 @@ fn emit_posix_unicode_class(name: &str, neg: bool, out: &mut String) -> bool {
         }
         "punct" => {
             // Perl 5.34 /u [:punct:]: ASCII punctuation (including $+<=>^`|~) U gc=P
-            body.push_str(r##"!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~"##);
+            body.push_str(r"\x21-\x2F\x3A-\x40\x5B-\x60\x7B-\x7E");
             if let Some(m) = crate::unidata::lookup_gc_mask("p") {
                 append_gc_mask_body(m, &mut body);
             }

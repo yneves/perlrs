@@ -19162,8 +19162,8 @@ impl CompiledRegex {
 
 /// Bounded LRU-ish FIFO regex cache so dynamic `/$var/` loops never leak memory.
 pub struct RegexCache {
-    map: FxHashMap<(String, u16), Rc<CompiledRegex>>,
-    order: VecDeque<(String, u16)>,
+    map: FxHashMap<(String, u32), Rc<CompiledRegex>>,
+    order: VecDeque<(String, u32)>,
     max_entries: usize,
 }
 
@@ -19192,7 +19192,9 @@ impl RegexCache {
         pattern: &str,
         flags: RegexFlags,
     ) -> Result<Rc<CompiledRegex>, String> {
-        let key = (pattern.to_owned(), flags.cache_key());
+        let cache_key =
+            (flags.cache_key() as u32) | ((crate::regex_vm::is_locale_utf8() as u32) << 16);
+        let key = (pattern.to_owned(), cache_key);
         if let Some(rx) = self.map.get(&key) {
             return Ok(Rc::clone(rx));
         }
@@ -23029,5 +23031,42 @@ $x })b"#,
         // Uniprop wildcard termination diagnostic triggers via needs_pre_validation.
         let e = CompiledRegex::compile(r"\p{upper:]}|\337(?|ss)|)(?0", empty).err().unwrap();
         assert!(e.contains("Unicode property wildcard not terminated"), "got: {e}");
+    }
+
+    #[test]
+    fn r39_unicode_punct_and_locale_cache_key() {
+        let empty = RegexFlags::default();
+        let rx_punct = CompiledRegex::compile(r"(?u: [_[:punct:]] )", RegexFlags::from_str("x")).unwrap();
+        let rx_npunct = CompiledRegex::compile(r"(?u: [_[:^punct:]] )", RegexFlags::from_str("x")).unwrap();
+        for ch in '!'..='~' {
+            let s = ch.to_string();
+            let is_punct = ch.is_ascii_punctuation();
+            assert_eq!(rx_punct.find_from(&s, 0).is_some(), is_punct, "punct mismatch for {ch:?}");
+            assert_eq!(rx_npunct.find_from(&s, 0).is_some(), !is_punct || ch == '_', "^punct mismatch for {ch:?}");
+        }
+
+        // RegexCache must isolate /l compilations across is_locale_utf8() transitions.
+        struct LocaleGuard(bool);
+        impl Drop for LocaleGuard {
+            fn drop(&mut self) {
+                set_locale_is_utf8(self.0);
+            }
+        }
+        let _lg = LocaleGuard(is_locale_utf8());
+        let mut cache = RegexCache::default();
+        let pat = r"(?il)\x{FB00}";
+
+        set_locale_is_utf8(false);
+        let r_c = cache.get_or_compile(pat, empty).unwrap();
+        assert!(r_c.find_from("ff", 0).is_none());
+
+        set_locale_is_utf8(true);
+        let r_u = cache.get_or_compile(pat, empty).unwrap();
+        assert!(r_u.find_from("ff", 0).is_some());
+
+        set_locale_is_utf8(false);
+        let r_c2 = cache.get_or_compile(pat, empty).unwrap();
+        assert!(r_c2.find_from("ff", 0).is_none());
+        assert_eq!(cache.len(), 2);
     }
 }
