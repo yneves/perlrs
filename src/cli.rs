@@ -569,14 +569,14 @@ impl RunConfig {
         } else if let Some(ref p) = self.script_path {
             if p == "-" {
                 if let Some(bytes) = stdin_override {
-                    (String::from_utf8_lossy(bytes).into_owned(), "-".to_owned())
+                    (crate::vm::decode_perl_source_bytes(bytes), "-".to_owned())
                 } else {
                     use std::io::Read;
-                    let mut s = String::new();
+                    let mut bytes = Vec::new();
                     std::io::stdin()
-                        .read_to_string(&mut s)
+                        .read_to_end(&mut bytes)
                         .map_err(|e| format!("Failed reading stdin: {}", e))?;
-                    (s, "-".to_owned())
+                    (crate::vm::decode_perl_source_bytes(&bytes), "-".to_owned())
                 }
             } else {
                 let resolved = if self.search_path && !p.contains('/') && !p.contains('\\') {
@@ -1662,6 +1662,16 @@ fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_compile_time_croak_no_footer(msg: &str) -> bool {
+    msg.contains("No such class field ")
+        || msg.contains("Can't localize lexical variable ")
+        || msg.contains("exists argument is not a ")
+        || msg.contains("delete argument is not a ")
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_check_error(err: &str, file_name: &str) -> String {
     let trimmed = err.trim_end();
     if let Some(line_str) = trimmed.strip_prefix("Unexpected token Eof at line ") {
@@ -1684,7 +1694,7 @@ fn format_check_error(err: &str, file_name: &str) -> String {
             }
         }
     }
-    if trimmed.contains("had compilation errors.") {
+    if trimmed.contains("had compilation errors.") || is_compile_time_croak_no_footer(trimmed) {
         format!("{}\n", trimmed)
     } else {
         format!("{}\n{} had compilation errors.\n", trimmed, file_name)
@@ -1993,7 +2003,7 @@ fn format_run_error(err: &str, file_name: &str) -> String {
         || out.contains("BEGIN failed--compilation aborted")
         || out.contains("CHECK failed--call queue aborted")
         || out.contains("INIT failed--call queue aborted")
-        || out.contains("No such class field ");
+        || is_compile_time_croak_no_footer(&out);
     if !already_has_footer && !out.contains(" at (eval ") {
         let file_marker = format!(" at {} line ", file_name);
         let is_top_level_compile_err = out.contains(&file_marker)
@@ -2211,7 +2221,7 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
         || out.contains("UNITCHECK failed--compilation aborted")
         || out.contains("CHECK failed--call queue aborted")
         || out.contains("INIT failed--call queue aborted")
-        || out.contains("No such class field ");
+        || is_compile_time_croak_no_footer(&out);
     if !already_has_footer {
         let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
         let phase_val = vm.get_global_scalar(SymId::MAIN, phase_sym);
@@ -2583,8 +2593,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
                     if is_precompile_err
                         && !formatted.is_empty()
                         && !formatted.contains("aborted due to compilation errors.")
-                        && !formatted.contains("No such class field ")
-                        && !formatted.contains("Can't localize lexical variable ")
+                        && !is_compile_time_croak_no_footer(&formatted)
                         && !formatted.contains("BEGIN failed--compilation aborted")
                         && !formatted.contains("UNITCHECK failed--compilation aborted")
                         && !formatted.contains("Compilation failed in require")
@@ -3405,5 +3414,45 @@ mod tests {
         );
         assert_eq!(res4.exit_code, 0, "stderr: {}", res4.stderr);
         assert!(res4.stderr.contains("-e syntax OK"), "stderr: {}", res4.stderr);
+    }
+
+    #[test]
+    fn dash_stdin_decodes_latin1_source_bytes_and_exists_delete_croak_has_no_footer() {
+        // 1. Explicit `-` stdin decodes raw Latin-1 / invalid UTF-8 bytes without U+FFFD corruption
+        let raw_toke_l1 = b"BEGIN{{};$^H=-1}0\xc3\n";
+        let res_dash = execute_captured(&["-".to_owned()], raw_toke_l1, Some(4096));
+        assert_ne!(res_dash.exit_code, 0);
+        assert_eq!(
+            res_dash.stderr,
+            "Malformed UTF-8 character: \\xc3\\x0a (unexpected non-continuation byte 0x0a, immediately after start byte 0xc3; need 2 bytes, got 1) at - line 1.\nMalformed UTF-8 character (fatal) at - line 1.\n"
+        );
+
+        // 2. Compile-time croaks for `exists` / `delete` omit compilation-errors footer
+        assert!(is_compile_time_croak_no_footer(
+            "exists argument is not a subroutine name at - line 1.\n"
+        ));
+        assert!(is_compile_time_croak_no_footer(
+            "delete argument is not a HASH or ARRAY element or slice at - line 1.\n"
+        ));
+        let res_exists = execute_captured(
+            &["-e".to_owned(), "exists &foo()".to_owned()],
+            b"",
+            Some(4096),
+        );
+        assert_ne!(res_exists.exit_code, 0);
+        assert_eq!(
+            res_exists.stderr,
+            "exists argument is not a subroutine name at -e line 1.\n"
+        );
+        let res_exists_c = execute_captured(
+            &["-c".to_owned(), "-e".to_owned(), "exists &foo()".to_owned()],
+            b"",
+            Some(4096),
+        );
+        assert_ne!(res_exists_c.exit_code, 0);
+        assert_eq!(
+            res_exists_c.stderr,
+            "exists argument is not a subroutine name at -e line 1.\n"
+        );
     }
 }
