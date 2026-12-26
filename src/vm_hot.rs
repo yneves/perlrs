@@ -342,7 +342,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::ModImm { dst, src, imm } => {
+                        Op::ModImm { dst, src, imm } if !has_overloads => {
                             let va = regs[src as usize];
                             if let Some(ia) = va.as_inline_int() {
                                 let m = imm as i64;
@@ -548,7 +548,7 @@ impl VmHotExt for Vm {
                             };
                             if let Some(rv) = rv_opt {
                                 if let Some(rid) = rv.as_heap() {
-                                    if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. })) {
+                                    if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
                                         break Some(cur_op);
                                     }
                                     heap.retain(rv);
@@ -579,7 +579,7 @@ impl VmHotExt for Vm {
                                         break Some(cur_op);
                                     };
                                     if let Some(rid) = rv.as_heap() {
-                                        if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. })) {
+                                        if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
                                             break Some(cur_op);
                                         }
                                         heap.retain(rv);
@@ -596,7 +596,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::IndexSet { target, key, val, is_hash: false } => {
-                            if key == u16::MAX || has_tied_containers || has_overloads || !pos_map.is_empty() {
+                            if key == u16::MAX || has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -608,7 +608,7 @@ impl VmHotExt for Vm {
                                 if idx >= 0 && (idx as usize) < 1_048_576 {
                                     let u = idx as usize;
                                     let is_lv = match heap.get(tid) {
-                                        Some(HeapObj::Array(arr)) => arr.get(u).and_then(|v| v.as_heap()).map(|eid| matches!(heap.get(eid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. }))).unwrap_or(false),
+                                        Some(HeapObj::Array(arr)) => arr.get(u).and_then(|v| v.as_heap()).map(|eid| matches!(heap.get(eid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. }))).unwrap_or(false),
                                         _ => false,
                                     };
                                     if is_lv {
@@ -642,7 +642,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ArraySetImm { target, idx, val } => {
-                            if has_tied_containers || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
+                            if has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -673,7 +673,7 @@ impl VmHotExt for Vm {
                                     }
                                 }
                                 if let Some(eid) = need_lv_check {
-                                    if matches!(heap.get(eid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
+                                    if matches!(heap.get(eid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
                                         break Some(cur_op);
                                     }
                                     if let Some(HeapObj::Array(arr)) = heap.get_mut(tid) {
@@ -697,7 +697,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashSetConst { target, key_idx, val } => {
-                            if has_tied_containers || has_overloads || has_stash_hashes || !pos_map.is_empty() {
+                            if has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let kv = sub.const_str_vals[key_idx as usize];
@@ -764,7 +764,7 @@ impl VmHotExt for Vm {
                                 if let Some(arr) = arr_opt {
                                     let rv = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
                                     if let Some(rid) = rv.as_heap() {
-                                        if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. })) {
+                                        if matches!(heap.get(rid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
                                             break Some(cur_op);
                                         }
                                         heap.retain(rv);
@@ -791,7 +791,7 @@ impl VmHotExt for Vm {
                                     if let Some(HeapObj::Array(arr)) = heap.get(tid) {
                                         let rv = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
                                         if let Some(rid) = rv.as_heap() {
-                                            if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. })) {
+                                            if matches!(heap.get(rid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
                                                 break Some(cur_op);
                                             }
                                             heap.retain(rv);
@@ -832,7 +832,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::IndexSet { target, key, val, is_hash: true } => {
-                            if has_tied_containers || has_overloads || has_stash_hashes || !pos_map.is_empty() {
+                            if has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let kv = regs[key as usize];
@@ -992,7 +992,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Mul { dst, a, b } => {
+                        Op::Mul { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
@@ -1031,7 +1031,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b } => {
+                        Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
@@ -1072,7 +1072,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::AddImm { dst, src, imm } => {
+                        Op::AddImm { dst, src, imm } if !has_overloads => {
                             let va = regs[src as usize];
                             if let Some(ia) = va.as_inline_int() {
                                 let s = ia + imm as i64;
@@ -1096,7 +1096,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Sub { dst, a, b } => {
+                        Op::Sub { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
@@ -1121,7 +1121,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Div { dst, a, b } => {
+                        Op::Div { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(fa), Some(fb)) = (fast_as_f64(va), fast_as_f64(vb)) {
@@ -1135,7 +1135,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Neg { dst, src } => {
+                        Op::Neg { dst, src } if !has_overloads => {
                             let va = regs[src as usize];
                             if let Some(ia) = va.as_inline_int() {
                                 let n = -ia;
@@ -1208,7 +1208,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Shr { dst, a, b } => {
+                        Op::Shr { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
@@ -1223,7 +1223,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Shl { dst, a, b } => {
+                        Op::Shl { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
@@ -1242,7 +1242,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Inc { reg } => {
+                        Op::Inc { reg } if !has_overloads => {
                             let slot = &mut regs[reg as usize];
                             if let Some(i) = slot.as_inline_int() {
                                 if i < INT48_MAX {
@@ -1252,7 +1252,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Dec { reg } => {
+                        Op::Dec { reg } if !has_overloads => {
                             let slot = &mut regs[reg as usize];
                             if let Some(i) = slot.as_inline_int() {
                                 if i > INT48_MIN {
@@ -1528,6 +1528,8 @@ impl VmHotExt for Vm {
                                         }
                                     }
                                 }
+                            } else if has_lvalue_substr && tgt > ip && local_marks.len() > frames[fidx].local_marks_len {
+                                break Some(cur_op);
                             }
                             ip = tgt;
                         }
@@ -1750,6 +1752,12 @@ impl VmHotExt for Vm {
                                 }
                                 continue;
                             } else if let (Some(ia), Some(ib)) = (fast_val_as_i48(va, heap), fast_val_as_i48(vb, heap)) {
+                                if (va.is_undef() || vb.is_undef())
+                                    && (cmp == 4 || cmp == 5)
+                                    && ((frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on)
+                                {
+                                    break Some(cur_op);
+                                }
                                 let ok = match cmp {
                                     0 => ia < ib,
                                     1 => ia <= ib,
@@ -1928,7 +1936,7 @@ impl VmHotExt for Vm {
                             }
                             continue;
                         }
-                        Op::Readline { dst, fh_reg: u16::MAX, ctx } if ctx != Context::List => {
+                        Op::Readline { dst, fh_reg: u16::MAX, ctx } if ctx != Context::List && !has_overloads => {
                             if let Some(io_id) = argv_io_opt {
                                 let mut rl_ctx = FastReadlineCtx {
                                     hot_cells: [irs_cell, underscore_cell, lineno_cell],
@@ -1970,7 +1978,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Mod { dst, a, b } => {
+                        Op::Mod { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
@@ -1997,7 +2005,7 @@ impl VmHotExt for Vm {
                                             break Some(cur_op);
                                         }
                                         if matches!(heap.get(id), Some(HeapObj::LvalueElem { .. })) {
-                                            if !has_tied_containers && !has_overloads {
+                                            if !has_tied_containers && !has_tied_scalars && !has_overloads {
                                                 if let Some(dv) = fast_deref_lvalue_elem(heap, id) {
                                                     v = dv;
                                                 } else {
@@ -2059,7 +2067,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashInc { target, key, delta, dst, is_post, want_val, .. } => {
-                            if has_tied_containers || has_overloads || has_stash_hashes {
+                            if has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes {
                                 break Some(cur_op);
                             }
                             let kv = regs[key as usize];
@@ -2161,6 +2169,7 @@ impl VmHotExt for Vm {
                         }
                         Op::HashAddVal { target, key, rhs, dst, want_val } => {
                             if !has_tied_containers
+                                && !has_tied_scalars
                                 && !has_overloads
                                 && !has_stash_hashes
                                 && fast_hash_add_val(heap, regs, sig_hash_id, env_hash_id, target, key, rhs, dst, want_val)
@@ -2170,7 +2179,11 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashIncConcatConst { target, str_idx, src, delta, dst, is_post, want_val, is_suffix, .. } => {
-                            if fast_hash_inc_concat_const(
+                            if !has_tied_containers
+                                && !has_tied_scalars
+                                && !has_overloads
+                                && !has_stash_hashes
+                                && fast_hash_inc_concat_const(
                                 heap,
                                 regs,
                                 &sub.const_str_vals,
@@ -2189,6 +2202,9 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashIncConcat2 { target, a, sep_idx, b, delta, dst, is_post, want_val, .. } => {
+                            if has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes {
+                                break Some(cur_op);
+                            }
                             let tv = regs[target as usize];
                             if let Some(id) = tv.as_heap() {
                                 let va = regs[a as usize];
@@ -3043,7 +3059,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::SaveLocalGlobal { sigil: GlobalSigil::Scalar, pkg, name }
-                            if pkg == SymId::MAIN && name == SymId::UNDERSCORE && !has_tied_scalars && pos_map.is_empty() =>
+                            if pkg == SymId::MAIN && name == SymId::UNDERSCORE && !has_tied_scalars && !has_lvalue_substr && pos_map.is_empty() =>
                         {
                             let old = heap.cell_get(underscore_cell);
                             if old.is_heap() {
@@ -3078,6 +3094,8 @@ impl VmHotExt for Vm {
                                 && !has_tied_containers
                                 && !has_overloads
                                 && !has_readonly_ids
+                                && !has_arg_lvalue_writer
+                                && !has_lvalue_substr
                                 && fast_load_args_to_array(
                                     ops, ip, ops_len, dst, regs, arg_stack, *arg_base, *arg_len,
                                     isa_array_mask, heap,
@@ -3248,7 +3266,19 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ArrayToList { arr } => {
-                            if has_tied_containers || has_overloads {
+                            if has_tied_containers
+                                || has_overloads
+                                || (has_arg_lvalue_writer
+                                    && matches!(
+                                        ops.get(ip),
+                                        Some(
+                                            Op::CallNamed { .. }
+                                                | Op::CallValue { .. }
+                                                | Op::CallMethod { .. }
+                                                | Op::CallMethodDyn { .. }
+                                        )
+                                    ))
+                            {
                                 break Some(cur_op);
                             }
                             let v = regs[arr as usize];
@@ -3282,7 +3312,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ListBufTailToArray { dst, from } => {
-                            if has_tied_containers || has_overloads || has_lvalue_substr {
+                            if has_tied_containers || has_overloads || has_lvalue_substr || has_deleted_array_slots {
                                 break Some(cur_op);
                             }
                             let f = from as usize;
@@ -3327,7 +3357,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::AssignListToArray { dst } => {
-                            if has_tied_containers || has_overloads || has_lvalue_substr || !self.each_iters.is_empty() {
+                            if has_tied_containers || has_overloads || has_lvalue_substr || has_deleted_array_slots || !self.each_iters.is_empty() {
                                 break Some(cur_op);
                             }
                             list_written_out = false;
@@ -3416,7 +3446,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ForeachIter { idx_reg, list_arr, item_dst, end_target } => {
-                            if has_tied_containers || has_overloads {
+                            if has_tied_containers || has_overloads || has_deleted_array_slots || has_lvalue_substr {
                                 break Some(cur_op);
                             }
                             if let Some(idx) = regs[idx_reg as usize].as_inline_int() {
@@ -3466,6 +3496,11 @@ impl VmHotExt for Vm {
                                 if old.is_heap() { heap.release(old); }
                                 continue;
                             } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
+                                if (va.is_undef() || vb.is_undef())
+                                    && ((frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on)
+                                {
+                                    break Some(cur_op);
+                                }
                                 let slot = &mut regs[dst as usize]; let old = *slot;
                                 *slot = if ia == ib { Value::ONE } else { Value::FALSE };
                                 if old.is_heap() { heap.release(old); }
@@ -3490,6 +3525,11 @@ impl VmHotExt for Vm {
                                 if old.is_heap() { heap.release(old); }
                                 continue;
                             } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
+                                if (va.is_undef() || vb.is_undef())
+                                    && ((frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on)
+                                {
+                                    break Some(cur_op);
+                                }
                                 let slot = &mut regs[dst as usize]; let old = *slot;
                                 *slot = if ia != ib { Value::ONE } else { Value::FALSE };
                                 if old.is_heap() { heap.release(old); }
@@ -4053,6 +4093,25 @@ impl VmHotExt for Vm {
 
             // Ultra-fast bypass for monomorphic OO method calls & leaf returns (skips Result closure).
             match op {
+                Op::ArrayToList { arr } if self.has_arg_lvalue_writer && self.taint_mode == 0 => {
+                    if try_array_to_list_call_lvalues_cold(self, fidx, fid, ip, base, arr) {
+                        continue;
+                    }
+                }
+                Op::ForeachIter { idx_reg, list_arr, item_dst, end_target }
+                    if (!self.deleted_array_slots.is_empty() || self.has_lvalue_substr) && self.taint_mode == 0 =>
+                {
+                    if try_foreach_iter_hole_alias_cold(
+                        self, fidx, fid, ip, base, idx_reg, list_arr, item_dst, end_target,
+                    ) {
+                        continue;
+                    }
+                }
+                Op::Jump { target } if self.has_lvalue_substr && self.taint_mode == 0 => {
+                    if try_jump_unwind_locals_cold(self, fidx, fid, ip, target) {
+                        continue;
+                    }
+                }
                 Op::LoopCtlNonLocal { kind, label } => {
                     match self.exec_loop_ctl_non_local_op(fidx, fid, ip, stop_depth, kind, label) {
                         Ok(true) => continue,
@@ -4109,6 +4168,7 @@ impl VmHotExt for Vm {
                         && self.local_undo.len() == f.local_undo_mark
                         && self.local_marks.len() == f.local_marks_len
                         && self.heap.pending_destroys.is_empty()
+                        && self.try_stack.last().map(|t| t.frame_depth <= fidx).unwrap_or(true)
                     {
                         let call_ctx = f.call_ctx;
                         let val = if !has_val {
@@ -4187,7 +4247,10 @@ impl VmHotExt for Vm {
                 if (id == BuiltinId::Print as u16
                     || id == BuiltinId::Say as u16
                     || id == BuiltinId::Bless as u16
-                    || id == BuiltinId::Shift as u16)
+                    || (id == BuiltinId::Shift as u16
+                        && !self.has_lvalue_substr
+                        && self.deleted_array_slots.is_empty()))
+                    && self.taint_mode == 0
                     && self.overloads.is_empty()
                     && self.tied_scalars.is_empty()
                     && self.tied_arrays.is_empty()
@@ -4217,7 +4280,32 @@ impl VmHotExt for Vm {
                     self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return)
                 }
             } else {
-                self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return)
+                let warn_res = match op {
+                    Op::JumpUnlessNumCmp { cmp: 4 | 5, a, b, .. } => {
+                        maybe_warn_uninit_num_cmp_cold(self, fidx, fid, ip, base, a, b, op)
+                    }
+                    Op::NumEq { a, b, .. } | Op::NumNe { a, b, .. } => {
+                        maybe_warn_uninit_num_cmp_cold(self, fidx, fid, ip, base, a, b, op)
+                    }
+                    _ => Ok(()),
+                };
+                match warn_res {
+                    Ok(()) => {
+                        let taint_dst = if self.taint_mode != 0 {
+                            taint_op_dst_if_inputs_tainted_cold(self, base, op)
+                        } else {
+                            None
+                        };
+                        let r = self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return);
+                        if r.is_ok() {
+                            if let Some(tdst) = taint_dst {
+                                apply_taint_to_reg_cold(self, base, tdst);
+                            }
+                        }
+                        r
+                    }
+                    Err(e) => Err(e),
+                }
             };
 
             if host_return {
@@ -4406,6 +4494,481 @@ impl VmHotExt for Vm {
         f
     }
 
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn try_array_to_list_call_lvalues_cold(
+    vm: &mut Vm,
+    fidx: usize,
+    fid: usize,
+    ip: usize,
+    base: usize,
+    arr: Reg,
+) -> bool {
+    if !vm.overloads.is_empty() || !vm.tied_arrays.is_empty() {
+        return false;
+    }
+    if !matches!(
+        vm.subs[fid].ops.get(ip),
+        Some(
+            Op::CallNamed { .. }
+                | Op::CallValue { .. }
+                | Op::CallMethod { .. }
+                | Op::CallMethodDyn { .. }
+        )
+    ) {
+        return false;
+    }
+    let v = vm.reg_at(base + arr as usize);
+    let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
+        return false;
+    };
+    if vm.frames[fidx].args_id == Some(id) {
+        return false;
+    }
+    let items: Vec<Value> = match vm.heap.get(id) {
+        Some(HeapObj::Array(a)) => a.clone(),
+        _ => return false,
+    };
+    vm.has_lvalue_substr = true;
+    vm.list_buf.reserve(items.len());
+    for (i, elem) in items.into_iter().enumerate() {
+        if elem.as_heap().is_some_and(|eid| {
+            matches!(
+                vm.heap.get(eid),
+                Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+            )
+        }) {
+            vm.heap.retain(elem);
+            vm.list_buf.push(elem);
+        } else {
+            vm.heap.retain_id(id);
+            let eid = vm.heap.alloc(HeapObj::LvalueElem {
+                container: id,
+                key: Value::from_i48_unchecked(i as i64),
+                is_hash: false,
+            });
+            vm.list_buf.push(Value::from_heap(eid));
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn try_foreach_iter_hole_alias_cold(
+    vm: &mut Vm,
+    fidx: usize,
+    fid: usize,
+    ip: usize,
+    base: usize,
+    idx_reg: Reg,
+    list_arr: Reg,
+    item_dst: Reg,
+    end_target: u32,
+) -> bool {
+    if !vm.overloads.is_empty() || !vm.tied_arrays.is_empty() {
+        return false;
+    }
+    let cur_ip = ip.saturating_sub(1);
+    let ops = &vm.subs[fid].ops;
+    let search_lo = cur_ip.saturating_sub(8);
+    let mut na_ip = None;
+    for j in (search_lo..cur_ip).rev() {
+        if matches!(ops[j], Op::NewArrayFromList { dst } if dst == list_arr) {
+            na_ip = Some(j);
+            break;
+        }
+    }
+    let Some(na_idx) = na_ip else { return false };
+    if na_idx < 2 {
+        return false;
+    }
+    let Op::ArrayToList { arr: arr_tmp } = ops[na_idx - 1] else {
+        return false;
+    };
+    let (cl_idx, src_arr_reg_opt, src_arr_id) = if matches!(ops[na_idx - 2], Op::ClearList) {
+        let src_v = vm.reg_at(base + arr_tmp as usize);
+        let Some(id) = src_v.as_ref_target(&vm.heap).or_else(|| src_v.as_heap()) else {
+            return false;
+        };
+        (na_idx - 2, Some(arr_tmp), id)
+    } else if na_idx >= 3 && matches!(ops[na_idx - 3], Op::ClearList) {
+        match ops[na_idx - 2] {
+            Op::Move { dst, src } if dst == arr_tmp => {
+                let src_v = vm.reg_at(base + src as usize);
+                let Some(id) = src_v.as_ref_target(&vm.heap).or_else(|| src_v.as_heap()) else {
+                    return false;
+                };
+                (na_idx - 3, Some(src), id)
+            }
+            Op::GetGlobalContainer { dst, sigil: GlobalSigil::Array, pkg, name } if dst == arr_tmp => {
+                let Some(id) = vm.get_global_array_opt(pkg, name) else {
+                    return false;
+                };
+                (na_idx - 3, None, id)
+            }
+            Op::GetUpvalContainer { dst, idx: uidx } if dst == arr_tmp => {
+                let Some(&id) = vm.frames[fidx].upvalues.get(uidx as usize) else {
+                    return false;
+                };
+                (na_idx - 3, None, id)
+            }
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    if !matches!(vm.heap.get(src_arr_id), Some(HeapObj::Array(_))) {
+        return false;
+    }
+    let idx = vm.reg_at(base + idx_reg as usize).as_inline_int().unwrap_or(0);
+    if idx < 0 {
+        return false;
+    }
+    let uidx = idx as usize;
+
+    // Case 1: `map/grep { ... } @arr` where `$_` is localized via SaveLocalGlobal and written immediately after ForeachIter.
+    if matches!(
+        ops.get(ip),
+        Some(Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src })
+            if *pkg == SymId::MAIN && *name == SymId::UNDERSCORE && *src == item_dst
+    ) {
+        let save_lo = cl_idx.saturating_sub(8);
+        let has_save_local = ops[save_lo..cl_idx].iter().any(|o| {
+            matches!(
+                o,
+                Op::SaveLocalGlobal { sigil: GlobalSigil::Scalar, pkg, name }
+                    if *pkg == SymId::MAIN && *name == SymId::UNDERSCORE
+            )
+        });
+        if has_save_local && (uidx > 0 || vm.deleted_array_slots.contains_key(&src_arr_id)) {
+            let list_v = vm.reg_at(base + list_arr as usize);
+            let list_len = list_v
+                .as_ref_target(&vm.heap)
+                .or_else(|| list_v.as_heap())
+                .and_then(|id| match vm.heap.get(id) {
+                    Some(HeapObj::Array(a)) => Some(a.len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if uidx < list_len {
+                vm.has_lvalue_substr = true;
+                vm.regs[base + idx_reg as usize] = Value::from_i48_unchecked(idx + 1);
+                vm.heap.retain_id(src_arr_id);
+                let lv_id = vm.heap.alloc(HeapObj::LvalueElem {
+                    container: src_arr_id,
+                    key: Value::from_i48_unchecked(idx),
+                    is_hash: false,
+                });
+                for e in &mut vm.scalar_ic4 {
+                    e.0 = SymId::EMPTY;
+                }
+                let gid = vm.get_or_create_glob(SymId::MAIN, SymId::UNDERSCORE);
+                let prev_cid = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(gid) {
+                    std::mem::replace(&mut g.scalar, Some(lv_id))
+                } else {
+                    vm.heap.release_id(lv_id);
+                    return false;
+                };
+                vm.underscore_cell = lv_id;
+                if uidx == 0 {
+                    vm.local_undo.push(LocalUndo::GlobalScalarCell {
+                        pkg: SymId::MAIN,
+                        name: SymId::UNDERSCORE,
+                        old_cid: prev_cid,
+                        old_pos: None,
+                    });
+                } else if let Some(pc) = prev_cid {
+                    vm.heap.release_id(pc);
+                }
+                vm.frames[fidx].ip = ip + 1;
+            } else {
+                vm.frames[fidx].ip = end_target as usize;
+            }
+            return true;
+        }
+    }
+
+    // Case 2: `foreach my $re ((), @r) { $re = 5; }` where loop var is a lexical Move/NewCell without compiler writeback.
+    let lex_target = match ops.get(ip) {
+        Some(Op::Move { dst, src }) if *src == item_dst => Some((*dst, false)),
+        Some(Op::NewCell { dst, init }) if *init == item_dst => Some((*dst, true)),
+        _ => None,
+    };
+    if let Some((re_reg, is_cell)) = lex_target {
+        let has_explicit_wb = (end_target as usize) >= 2
+            && src_arr_reg_opt.is_some_and(|sar| {
+                matches!(
+                    ops.get(end_target as usize - 2),
+                    Some(Op::IndexSet { target, is_hash: false, .. }) if *target == sar
+                )
+            });
+        if !has_explicit_wb {
+            if uidx == 0 {
+                if vm.deleted_array_slots.contains_key(&src_arr_id) {
+                    vm.has_lvalue_substr = true;
+                }
+            } else {
+                let cur_val = if is_cell {
+                    vm.reg_at(base + re_reg as usize)
+                        .as_heap()
+                        .map(|cid| vm.heap.cell_get(cid))
+                        .unwrap_or(Value::UNDEF)
+                } else {
+                    vm.reg_at(base + re_reg as usize)
+                };
+                let orig_val = vm.reg_at(base + item_dst as usize);
+                if cur_val != orig_val {
+                    let prev_idx = uidx - 1;
+                    let written = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(src_arr_id) {
+                        if prev_idx < arr.len() {
+                            let old = arr[prev_idx];
+                            arr[prev_idx] = cur_val;
+                            Some(old)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(old) = written {
+                        if cur_val.is_heap() {
+                            vm.heap.retain(cur_val);
+                        }
+                        if old.is_heap() {
+                            vm.heap.release(old);
+                        }
+                        if !vm.deleted_array_slots.is_empty() {
+                            if let Some(slots) = vm.deleted_array_slots.get_mut(&src_arr_id) {
+                                slots.remove(&prev_idx);
+                                if slots.is_empty() {
+                                    vm.deleted_array_slots.remove(&src_arr_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn try_jump_unwind_locals_cold(
+    vm: &mut Vm,
+    fidx: usize,
+    fid: usize,
+    ip: usize,
+    target: u32,
+) -> bool {
+    let tgt = target as usize;
+    let ops = &vm.subs[fid].ops;
+    if tgt <= ip || tgt > ops.len() {
+        return false;
+    }
+    let min_marks = vm.frames[fidx].local_marks_len;
+    if vm.local_marks.len() <= min_marks {
+        return false;
+    }
+    let mut depth: isize = 0;
+    let mut net_pops: usize = 0;
+    for op in &ops[ip..tgt] {
+        match op {
+            Op::PushLocalMark => depth += 1,
+            Op::PopLocalMark => {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    net_pops += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    while net_pops > 0 && vm.local_marks.len() > min_marks {
+        if let Some(mark) = vm.local_marks.pop() {
+            if vm.local_undo.len() > mark {
+                vm.restore_locals_to(mark);
+            }
+        }
+        net_pops -= 1;
+    }
+    vm.frames[fidx].ip = tgt;
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn maybe_warn_uninit_num_cmp_cold(
+    vm: &mut Vm,
+    fidx: usize,
+    fid: usize,
+    ip: usize,
+    base: usize,
+    a: Reg,
+    b: Reg,
+    op: Op,
+) -> VmResult<()> {
+    let va = vm.reg_at(base + a as usize);
+    let vb = vm.reg_at(base + b as usize);
+    if !va.is_undef() && !vb.is_undef() {
+        return Ok(());
+    }
+    let warn_on = (vm.frame_at(fidx).warnings_mask & warn_flags::UNINITIALIZED) != 0
+        || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
+    if !warn_on {
+        return Ok(());
+    }
+    let op_desc = match op {
+        Op::NumNe { .. } | Op::JumpUnlessNumCmp { cmp: 5, .. } => "numeric ne (!=)",
+        _ => "numeric eq (==)",
+    };
+    let cur_ip = ip.saturating_sub(1);
+    for (reg, val) in [(a, va), (b, vb)] {
+        if !val.is_undef() {
+            continue;
+        }
+        let mut var_desc = String::new();
+        let ops = &vm.subs[fid].ops;
+        let scan_lo = cur_ip.saturating_sub(4);
+        for k in (scan_lo..cur_ip).rev() {
+            match ops[k] {
+                Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, name, .. } if dst == reg => {
+                    var_desc = format!("${} ", vm.interner.resolve(name));
+                    break;
+                }
+                Op::LoadCell { dst, cell } if dst == reg => {
+                    if let Some(n) = vm.subs[fid]
+                        .local_var_names
+                        .as_deref()
+                        .and_then(|v| v.iter().rev().find(|(r, _)| *r == cell))
+                        .map(|(_, n)| n.as_str())
+                    {
+                        var_desc = format!("${} ", n);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if var_desc.is_empty() {
+            if let Some(n) = vm.subs[fid]
+                .local_var_names
+                .as_deref()
+                .and_then(|v| v.iter().rev().find(|(r, _)| *r == reg))
+                .map(|(_, n)| n.as_str())
+            {
+                var_desc = format!("${} ", n);
+            }
+        }
+        let msg = format!(
+            "Use of uninitialized value {}in {} at {} line {}.\n",
+            var_desc,
+            op_desc,
+            vm.current_file(),
+            vm.current_line()
+        );
+        vm.emit_runtime_warning(msg)?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn taint_op_dst_if_inputs_tainted_cold(vm: &Vm, base: usize, op: Op) -> Option<Reg> {
+    match op {
+        Op::Add { dst, a, b }
+        | Op::AddNoWarnLhs { dst, a, b }
+        | Op::Sub { dst, a, b }
+        | Op::Mul { dst, a, b }
+        | Op::Div { dst, a, b }
+        | Op::Mod { dst, a, b }
+        | Op::Pow { dst, a, b }
+        | Op::Shl { dst, a, b }
+        | Op::Shr { dst, a, b }
+        | Op::BitAnd { dst, a, b }
+        | Op::BitOr { dst, a, b }
+        | Op::BitXor { dst, a, b }
+        | Op::BitAndInt { dst, a, b }
+        | Op::BitOrInt { dst, a, b }
+        | Op::BitXorInt { dst, a, b }
+        | Op::BitAndNum { dst, a, b }
+        | Op::BitOrNum { dst, a, b }
+        | Op::BitXorNum { dst, a, b }
+        | Op::StrBitAnd { dst, a, b }
+        | Op::StrBitOr { dst, a, b }
+        | Op::StrBitXor { dst, a, b } => {
+            if vm.is_value_tainted(vm.reg_at(base + a as usize))
+                || vm.is_value_tainted(vm.reg_at(base + b as usize))
+            {
+                Some(dst)
+            } else {
+                None
+            }
+        }
+        Op::AddImm { dst, src, .. }
+        | Op::ModImm { dst, src, .. }
+        | Op::Neg { dst, src }
+        | Op::BitNot { dst, src }
+        | Op::BitNotInt { dst, src }
+        | Op::BitNotNum { dst, src }
+        | Op::StrBitNot { dst, src }
+        | Op::MakeQrDyn { dst, pat_reg: src, .. } => {
+            if vm.is_value_tainted(vm.reg_at(base + src as usize)) {
+                Some(dst)
+            } else {
+                None
+            }
+        }
+        Op::Readline { dst, fh_reg, ctx } if ctx != Context::List && fh_reg != u16::MAX => {
+            let fv = vm.reg_at(base + fh_reg as usize);
+            let is_external_io = fv
+                .as_ref_target(&vm.heap)
+                .or_else(|| fv.as_heap())
+                .and_then(|gid| match vm.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => g.io.and_then(|ioid| vm.heap.get(ioid)),
+                    other => other,
+                })
+                .is_some_and(|obj| match obj {
+                    HeapObj::Io(io) => !matches!(
+                        io.inner,
+                        crate::gc::IoInner::InMemoryRead(_)
+                            | crate::gc::IoInner::InMemoryWrite(..)
+                            | crate::gc::IoInner::InMemoryRw(..)
+                    ),
+                    _ => false,
+                });
+            if is_external_io { Some(dst) } else { None }
+        }
+        Op::Inc { reg } | Op::Dec { reg } => {
+            if vm.is_value_tainted(vm.reg_at(base + reg as usize)) {
+                Some(reg)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn apply_taint_to_reg_cold(vm: &mut Vm, base: usize, dst: Reg) {
+    let rv = vm.reg_at(base + dst as usize);
+    if !rv.is_undef() && !vm.is_value_tainted(rv) {
+        let tv = vm.taint_value(rv);
+        vm.set_reg_owned(base, dst, tv);
+    }
 }
 
 #[cold]
@@ -8793,7 +9356,7 @@ pub fn fast_deref_lvalue_elem(heap: &Heap, mut id: GcId) -> Option<Value> {
                 id = nid;
                 continue;
             }
-            if matches!(heap.get(nid), Some(HeapObj::LvalueSubstr { .. })) {
+            if matches!(heap.get(nid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueSubstr { .. })) {
                 return None;
             }
         }
