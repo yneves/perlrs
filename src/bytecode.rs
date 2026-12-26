@@ -942,6 +942,13 @@ pub struct ConstDedup {
 /// `Send` snapshot of a `CompiledSub` (dropping non-`Send` `Rc<CompiledRegex>` cache entries)
 /// for spawning isolated concurrent OS threads.
 #[derive(Clone)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReCodeSubDesc {
+    pub func_id: u32,
+    pub is_postponed: bool,
+    pub is_cond: bool,
+}
+
 pub struct CompiledSubSnapshot {
     pub id: u32,
     pub name: SymId,
@@ -952,6 +959,7 @@ pub struct CompiledSubSnapshot {
     pub const_strs: Vec<String>,
     pub const_str_vals: Vec<Value>,
     pub regex_specs: Vec<(String, String)>,
+    pub re_code_subs: Option<Box<Vec<Vec<ReCodeSubDesc>>>>,
     pub sub_protos: Vec<u32>,
     pub upvalues: Vec<UpvalDesc>,
     pub eval_envs: Vec<Vec<EvalLocalDesc>>,
@@ -988,6 +996,7 @@ pub struct CompiledSub {
     pub const_dedup: Option<Box<ConstDedup>>,
     pub regex_specs: Vec<(String, String)>,
     pub regexes: Vec<Option<Rc<CompiledRegex>>>,
+    pub re_code_subs: Option<Box<Vec<Vec<ReCodeSubDesc>>>>,
     pub sub_protos: Vec<u32>,
     pub upvalues: Vec<UpvalDesc>,
     pub eval_envs: Vec<Vec<EvalLocalDesc>>,
@@ -1026,6 +1035,7 @@ impl CompiledSub {
             const_dedup: None,
             regex_specs: Vec::new(),
             regexes: Vec::new(),
+            re_code_subs: None,
             sub_protos: Vec::new(),
             upvalues: Vec::new(),
             eval_envs: Vec::new(),
@@ -1067,6 +1077,7 @@ impl CompiledSub {
             const_strs: self.const_strs.clone(),
             const_str_vals: self.const_str_vals.clone(),
             regex_specs: self.regex_specs.clone(),
+            re_code_subs: self.re_code_subs.clone(),
             sub_protos: self.sub_protos.clone(),
             upvalues: self.upvalues.clone(),
             eval_envs: self.eval_envs.clone(),
@@ -1109,6 +1120,7 @@ impl CompiledSub {
             const_dedup: None,
             regex_specs: snap.regex_specs,
             regexes: vec![None; regex_len],
+            re_code_subs: snap.re_code_subs,
             sub_protos: snap.sub_protos,
             upvalues: snap.upvalues,
             eval_envs: snap.eval_envs,

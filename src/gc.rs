@@ -4860,6 +4860,7 @@ pub struct Heap {
     utf8_cursor: (u32, u32, usize, usize),
     pub has_any_destroy: bool,
     pub pending_destroys: Vec<PendingDestroy>,
+    pub qr_code_closures: FxHashMap<GcId, Vec<(GcId, bool, bool)>>,
     pub stats: GcStats,
 }
 
@@ -4897,6 +4898,7 @@ impl Heap {
             utf8_cursor: (u32::MAX, 0, 0, 0),
             has_any_destroy: false,
             pending_destroys: Vec::new(),
+            qr_code_closures: FxHashMap::default(),
             stats: GcStats::default(),
         }
     }
@@ -6135,6 +6137,20 @@ impl Heap {
                                             overflow.push(child);
                                         }
                                     });
+                                }
+                            }
+                            HeapObj::Regex(_) => {
+                                if !self.qr_code_closures.is_empty() {
+                                    if let Some(closures) = self.qr_code_closures.remove(&cur) {
+                                        for (cid, _, _) in closures {
+                                            if sp < 64 {
+                                                stack_buf[sp] = cid;
+                                                sp += 1;
+                                            } else {
+                                                overflow.push(cid);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             other => {

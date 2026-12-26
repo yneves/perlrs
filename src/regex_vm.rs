@@ -8,6 +8,54 @@ pub struct MiniMatch {
     pub last_closed_capture: Option<usize>,
     /// Mark name of the last passed `(*MARK:NAME)` / `(*:NAME)` / `(*ACCEPT:NAME)` etc. (`$::REGMARK`).
     pub regmark: Option<String>,
+    /// Final value of `$^R` saved by the last surviving `(?{...})` block on the winning match path.
+    pub last_reg_val: Option<usize>,
+}
+
+/// Callback interface allowing `MiniProg` to execute embedded Perl `(?{...})`,
+/// `(??{...})`, and `(?(?{...})yes|no)` blocks while keeping `perlrs-regex-vm`
+/// decoupled from the host VM crate.
+pub trait ReEvalHook {
+    /// Execute a code block (`is_postponed == false` for `(?{...})` / condition,
+    /// `is_postponed == true` for `(??{...})`).
+    /// Returns:
+    /// - `Ok((truthy, postponed_pattern_or_qr_tag, local_undo_mark))`
+    /// - `Err(err_msg)` on uncaught `die` or runtime security error.
+    fn eval_block(
+        &mut self,
+        idx: u32,
+        is_postponed: bool,
+        is_cond: bool,
+        text: &str,
+        cur_pos: usize,
+        match_start: usize,
+        captures: &[Option<(usize, usize)>],
+        regmark: Option<&str>,
+    ) -> Result<ReEvalStep, String>;
+
+    /// Match a postponed `(??{...})` sub-expression produced by the host VM at `cur_pos`.
+    /// Returns `Ok(Some((end_pos, next_caps)))` or `Ok(None)` if it failed to match.
+    fn match_postponed(
+        &mut self,
+        token: u64,
+        text: &str,
+        cur_pos: usize,
+        start_byte: usize,
+    ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String>;
+
+    /// Unwind host `local` mutations and `$^R` back to `undo_mark` when backtracking past a code block.
+    fn unwind_to(&mut self, undo_mark: usize);
+
+    /// Discard a temporary undo mark on match success (keeping `$^R` / side effects).
+    fn commit_mark(&mut self, undo_mark: usize);
+}
+
+#[derive(Clone, Debug)]
+pub struct ReEvalStep {
+    pub truthy: bool,
+    pub undo_mark: usize,
+    pub postponed_token: Option<u64>,
+    pub new_reg_val_id: Option<usize>,
 }
 
 static ND_RANGES: [(u32, u32); 71] = [
@@ -5715,6 +5763,7 @@ impl MiniProg {
             regmark: state
                 .regmark
                 .and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+            last_reg_val: None,
         }
     }
 

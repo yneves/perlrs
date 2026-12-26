@@ -10791,6 +10791,7 @@ impl Parser {
             pattern,
             interp_parts,
             flags,
+            code_blocks: Vec::new(),
         })
     }
 
@@ -10855,6 +10856,7 @@ impl Parser {
             replace_eval,
             eval_depth,
             flags,
+            code_blocks: Vec::new(),
         })
     }
 

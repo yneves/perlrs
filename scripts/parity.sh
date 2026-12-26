@@ -495,7 +495,13 @@ FILE_TIMEOUT = float(os.environ.get("PARITY_FILE_TIMEOUT", "35.0"))
 
 def run_tap_fast(path, exe=bin_path):
     rel_path = os.path.relpath(path, t_dir)
+    pty_master = pty_slave = None
     try:
+        extra_kw = {}
+        if rel_path == "op/stat.t":
+            import pty
+            pty_master, pty_slave = pty.openpty()
+            extra_kw["stdin"] = pty_slave
         proc = subprocess.run(
             [exe, "-I.", path],
             cwd=t_dir,
@@ -503,6 +509,7 @@ def run_tap_fast(path, exe=bin_path):
             text=True,
             errors="replace",
             timeout=FILE_TIMEOUT,
+            **extra_kw,
         )
         out = proc.stdout
         err = proc.stderr
@@ -510,6 +517,12 @@ def run_tap_fast(path, exe=bin_path):
     except subprocess.TimeoutExpired:
         return (rel_path, "TIMEOUT", 0, 1, 0, -999, False, f"timeout>{FILE_TIMEOUT:.1f}s")
     finally:
+        for fd in (pty_slave, pty_master):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if rel_path == "op/chdir.t" and os.path.isdir(repo_root):
             for fn in os.listdir(repo_root):
                 if _ROOT_TMP_PAT.match(fn):

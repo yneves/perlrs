@@ -134,10 +134,21 @@ pub enum CaseMode {
 }
 
 #[derive(Clone, Debug)]
+pub struct ReCodeBlock {
+    pub stmts: Vec<Stmt>,
+    pub is_postponed: bool,
+    pub is_cond: bool,
+    pub line: u32,
+    pub raw_code: String,
+    pub from_literal: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct RegexLit {
     pub pattern: String,
     pub interp_parts: Option<Vec<InterpPart>>,
     pub flags: String,
+    pub code_blocks: Vec<ReCodeBlock>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +160,7 @@ pub struct SubstLit {
     pub replace_eval: Option<Expr>, // for /e
     pub eval_depth: u8,             // 0 = none, 1 = /e, 2 = /ee, etc.
     pub flags: String,
+    pub code_blocks: Vec<ReCodeBlock>,
 }
 
 #[derive(Clone, Debug)]
