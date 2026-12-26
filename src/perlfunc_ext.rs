@@ -1524,53 +1524,86 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                         }
                     } else {
                         let v = values.get(val_idx).cloned().unwrap_or_default();
-                        let line = v.split(['\n', '\r']).next().unwrap_or("").to_owned();
-                        let over = line.chars().count() > total_width;
+                        let (first_line, rest_after_nl) = match v.find('\n') {
+                            Some(nl) => (&v[..nl], Some(&v[nl + 1..])),
+                            None => (v.as_str(), None),
+                        };
+                        let line: String = first_line
+                            .chars()
+                            .map(|ch| if ch.is_ascii_control() { ' ' } else { ch })
+                            .collect();
+                        let over = line.chars().count() > total_width
+                            || rest_after_nl.is_some_and(|rest| !rest.trim().is_empty());
                         (line, over)
                     };
                     if if is_fill { !raw_val.trim().is_empty() } else { !raw_val.is_empty() } {
                         any_nonblank_field = true;
                     }
                     val_idx += 1;
-                    let display_val = if has_ellipsis && overflowed {
-                        let mut s: String = raw_val.chars().take(base_width).collect();
-                        s.push_str("...");
-                        s
-                    } else {
-                        raw_val.chars().take(total_width).collect()
-                    };
-                    let len = display_val.chars().count();
-                    let pad = total_width.saturating_sub(len);
-                    let right_pad = match align {
-                        '<' => {
-                            rendered.push_str(&display_val);
+                    let right_pad = if has_ellipsis && overflowed {
+                        if align == '<' {
+                            let mut s: String = raw_val.chars().take(base_width).collect();
+                            s.push_str("...");
+                            let len = s.chars().count();
+                            let pad = total_width.saturating_sub(len);
+                            rendered.push_str(&s);
                             for _ in 0..pad {
                                 rendered.push(' ');
                             }
                             pad
-                        }
-                        '>' => {
-                            for _ in 0..pad {
-                                rendered.push(' ');
-                            }
-                            rendered.push_str(&display_val);
-                            0
-                        }
-                        '|' => {
-                            let left = pad / 2;
+                        } else {
+                            let mut cell: Vec<char> = Vec::with_capacity(total_width);
+                            let clipped: Vec<char> = raw_val.chars().take(total_width).collect();
+                            let pad = total_width.saturating_sub(clipped.len());
+                            let left = if align == '>' { pad } else { pad / 2 };
                             let right = pad - left;
-                            for _ in 0..left {
-                                rendered.push(' ');
+                            cell.extend(std::iter::repeat_n(' ', left));
+                            cell.extend(clipped);
+                            cell.extend(std::iter::repeat_n(' ', right));
+                            let start_dots = cell.len().saturating_sub(3);
+                            for ch in &mut cell[start_dots..] {
+                                *ch = '.';
                             }
-                            rendered.push_str(&display_val);
-                            for _ in 0..right {
-                                rendered.push(' ');
+                            for ch in cell {
+                                rendered.push(ch);
                             }
-                            right
-                        }
-                        _ => {
-                            rendered.push_str(&display_val);
                             0
+                        }
+                    } else {
+                        let display_val: String = raw_val.chars().take(total_width).collect();
+                        let len = display_val.chars().count();
+                        let pad = total_width.saturating_sub(len);
+                        match align {
+                            '<' => {
+                                rendered.push_str(&display_val);
+                                for _ in 0..pad {
+                                    rendered.push(' ');
+                                }
+                                pad
+                            }
+                            '>' => {
+                                for _ in 0..pad {
+                                    rendered.push(' ');
+                                }
+                                rendered.push_str(&display_val);
+                                0
+                            }
+                            '|' => {
+                                let left = pad / 2;
+                                let right = pad - left;
+                                for _ in 0..left {
+                                    rendered.push(' ');
+                                }
+                                rendered.push_str(&display_val);
+                                for _ in 0..right {
+                                    rendered.push(' ');
+                                }
+                                right
+                            }
+                            _ => {
+                                rendered.push_str(&display_val);
+                                0
+                            }
                         }
                     };
                     min_no_nl_len = rendered.len().saturating_sub(right_pad);
@@ -1677,6 +1710,13 @@ fn format_perl_numeric(num: f64, width: usize, dot_pos: Option<usize>, zero_pad:
             }
         }
     };
+    if formatted.len() == width + 1
+        && dot_pos == Some(1)
+        && width >= 4
+        && formatted.starts_with("-0.")
+    {
+        return formatted[..width].to_owned();
+    }
     if formatted.len() > width {
         "#".repeat(width)
     } else {
@@ -1686,37 +1726,39 @@ fn format_perl_numeric(num: f64, width: usize, dot_pos: Option<usize>, zero_pad:
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn take_fill_chunk_and_advance(slot: &mut String, width: usize) -> (String, bool) {
-    let trimmed = slot.trim_start_matches([' ', '\t']);
-    if trimmed.is_empty() || width == 0 {
+    if slot.is_empty() || width == 0 {
         *slot = String::new();
         return (String::new(), false);
     }
-    // `\r` forces a line break in Perl 5 `^<<<` fill mode (while `\n` and `\t` fold to `' '`).
-    if let Some(cr) = trimmed.find('\r') {
-        let before_cr = &trimmed[..cr];
+    let s = slot.as_str();
+    // `\r` forces a line break in Perl 5 `^<<<` fill mode (while `\n` and other ASCII control chars fold to `' '`).
+    if let Some(cr) = s.find('\r') {
+        let before_cr = &s[..cr];
         if before_cr.chars().count() <= width {
             let chunk: String = before_cr
-                .trim_end_matches([' ', '\t'])
                 .chars()
-                .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
-                .collect();
-            let mut rest = &trimmed[cr + 1..];
+                .map(|c| if c.is_ascii_control() { ' ' } else { c })
+                .collect::<String>()
+                .trim_end_matches(' ')
+                .to_owned();
+            let mut rest = &s[cr + 1..];
             if let Some(after_lf) = rest.strip_prefix('\n') {
                 rest = after_lf;
             }
-            let new_slot = rest.trim_start_matches([' ', '\t']).to_owned();
+            let new_slot = rest.trim_start_matches([' ', '\t', '\n']).to_owned();
             let has_more = !new_slot.trim().is_empty();
             *slot = new_slot;
             return (chunk, has_more);
         }
     }
-    let chars: Vec<char> = trimmed.chars().collect();
+    let chars: Vec<char> = s.chars().collect();
     if chars.len() <= width {
-        let chunk: String = trimmed
-            .trim_end_matches([' ', '\t'])
-            .chars()
-            .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
-            .collect();
+        let chunk: String = chars
+            .iter()
+            .map(|&c| if c.is_ascii_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim_end_matches(' ')
+            .to_owned();
         *slot = String::new();
         return (chunk, false);
     }
@@ -1735,12 +1777,12 @@ fn take_fill_chunk_and_advance(slot: &mut String, width: usize) -> (String, bool
     let (take_end, rest_start) = break_idx.unwrap_or((width, width));
     let chunk: String = chars[..take_end]
         .iter()
-        .map(|&c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .map(|&c| if c.is_ascii_control() { ' ' } else { c })
         .collect::<String>()
-        .trim_end_matches([' ', '\t'])
+        .trim_end_matches(' ')
         .to_owned();
     let rest_str: String = chars[rest_start..].iter().collect();
-    let new_slot = rest_str.trim_start_matches([' ', '\t']).to_owned();
+    let new_slot = rest_str.trim_start_matches([' ', '\t', '\n']).to_owned();
     let has_more = !new_slot.trim().is_empty();
     *slot = new_slot;
     (chunk, has_more)

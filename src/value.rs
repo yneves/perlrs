@@ -427,20 +427,10 @@ impl Value {
                 Some(HeapObj::DualVar { str_val, .. }) => Cow::Borrowed(str_val.as_str()),
                 Some(HeapObj::BigInt(i)) => Cow::Owned(i.to_string()),
                 Some(HeapObj::ScalarCell(inner)) => inner.to_perl_string(heap, interner),
-                Some(HeapObj::Ref(target)) => {
-                    if let Some(HeapObj::Regex(rx)) = heap.get(*target) {
-                        Cow::Owned(rx.to_perl_string())
-                    } else {
-                        Cow::Owned(format_ref(*target, heap, interner))
-                    }
-                }
+                Some(HeapObj::Ref(target)) => Cow::Owned(format_ref_or_regex(*target, heap, interner)),
                 Some(HeapObj::WeakRef(target, gen)) => {
                     if heap.is_alive_gen(*target, *gen) {
-                        if let Some(HeapObj::Regex(rx)) = heap.get(*target) {
-                            Cow::Owned(rx.to_perl_string())
-                        } else {
-                            Cow::Owned(format_ref(*target, heap, interner))
-                        }
+                        Cow::Owned(format_ref_or_regex(*target, heap, interner))
                     } else {
                         Cow::Borrowed("")
                     }
@@ -551,6 +541,7 @@ impl Value {
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
                 Some(HeapObj::BigInt(i)) => i64::try_from(*i).ok(),
+                Some(HeapObj::DualVar { iv: Some(i), .. }) => Some(*i),
                 Some(HeapObj::Str(s)) => parse_exact_i64_bytes(s.as_bytes()),
                 Some(HeapObj::ScalarCell(inner)) => inner.as_exact_i64(heap),
                 _ => None,
@@ -574,6 +565,7 @@ impl Value {
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
                 Some(HeapObj::BigInt(i)) => Some(*i),
+                Some(HeapObj::DualVar { iv: Some(i), .. }) => Some(*i as i128),
                 Some(HeapObj::Str(s)) => parse_exact_i128_bytes(s.as_bytes()),
                 Some(HeapObj::ScalarCell(inner)) => inner.as_exact_i128(heap),
                 _ => None,
@@ -662,7 +654,11 @@ impl Value {
             return true;
         }
         if let Some(id) = self.as_heap() {
-            return matches!(heap.get(id), Some(HeapObj::BigInt(_)));
+            return match heap.get(id) {
+                Some(HeapObj::BigInt(_)) => true,
+                Some(HeapObj::ScalarCell(inner)) => inner.is_numeric_value(heap),
+                _ => false,
+            };
         }
         false
     }
@@ -727,8 +723,20 @@ fn parse_perl_int_prefix(s: &str) -> Option<(bool, u64)> {
     if i == start {
         return None;
     }
-    if i < bytes.len() && matches!(bytes[i], b'.' | b'e' | b'E' | b'#') {
-        return None;
+    if i < bytes.len() {
+        match bytes[i] {
+            b'.' | b'#' => return None,
+            b'e' | b'E' => {
+                let mut j = i + 1;
+                if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
     }
     let mut acc: u64 = 0;
     for &b in &bytes[start..i] {
@@ -768,6 +776,23 @@ fn perl_str_to_u64(s: &str) -> u64 {
         return u;
     }
     float_to_u64(perl_str_to_f64(s))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_ref_or_regex(target: GcId, heap: &Heap, interner: &Interner) -> String {
+    match heap.get(target) {
+        Some(HeapObj::Regex(rx)) => rx.to_perl_string(),
+        Some(HeapObj::ScalarCell(inner)) => {
+            if let Some(HeapObj::Regex(rx)) = inner.as_heap().and_then(|cid| heap.get(cid)) {
+                rx.to_perl_string()
+            } else {
+                format_ref(target, heap, interner)
+            }
+        }
+        _ => format_ref(target, heap, interner),
+    }
 }
 
 pub fn format_ref(target: GcId, heap: &Heap, interner: &Interner) -> String {
