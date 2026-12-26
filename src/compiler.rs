@@ -108,6 +108,7 @@ struct FuncCompiler {
     goto_patches: Vec<(String, SymId, usize, u32, u32, Vec<u32>, Vec<(u32, u8, u32)>, bool)>,
     computed_gotos: Vec<(Reg, usize, u32, bool)>,
     preserve_cells_on_goto: bool,
+    is_re_code: bool,
 }
 
 impl FuncCompiler {
@@ -160,6 +161,7 @@ impl FuncCompiler {
             goto_patches: Vec::new(),
             computed_gotos: Vec::new(),
             preserve_cells_on_goto: false,
+            is_re_code: false,
         }
     }
 
@@ -272,7 +274,27 @@ impl FuncCompiler {
                     self.sub.patch_jump(jump_idx, target);
                 }
             } else if jump_idx < self.sub.ops.len() {
-                self.sub.ops[jump_idx] = Op::LoopCtlNonLocal { kind: 3, label: sym };
+                if self.is_re_code {
+                    let stub_ip = self.sub.ops.len() as u32;
+                    let r = self.alloc_reg();
+                    let msg_idx = self.sub.add_const_str("Can't \"goto\" out of a pseudo block".to_owned());
+                    self.sub.emit(Op::LoadStr { dst: r, idx: msg_idx }, goto_line);
+                    self.sub.emit(Op::ClearList, goto_line);
+                    self.sub.emit(Op::PushList { src: r }, goto_line);
+                    self.sub.emit(
+                        Op::CallBuiltin {
+                            dst: r,
+                            id: BuiltinId::Die as u16,
+                            fh_reg: u16::MAX,
+                            ctx: Context::Void,
+                        },
+                        goto_line,
+                    );
+                    self.free_to(r);
+                    self.sub.patch_jump(jump_idx, stub_ip);
+                } else {
+                    self.sub.ops[jump_idx] = Op::LoopCtlNonLocal { kind: 3, label: sym };
+                }
             }
         }
         let cgotos = std::mem::take(&mut self.computed_gotos);
@@ -619,6 +641,7 @@ pub struct Compiler<'a> {
     known_bareword_subs: FxHashMap<SymId, FxHashSet<String>>,
     pending_closure_state_binds: Option<FxHashMap<usize, (String, String)>>,
     pending_closure_lexsub_binds: Option<FxHashMap<(SymId, SymId), String>>,
+    pending_is_re_code: bool,
     nested_format_impl_vars: FxHashMap<usize, String>,
     hoisted_lexsub_defs: FxHashSet<usize>,
     lexsub_decl_site: FxHashMap<(SymId, SymId), (usize, bool)>,
@@ -693,6 +716,7 @@ impl<'a> Compiler<'a> {
             known_bareword_subs: FxHashMap::default(),
             pending_closure_state_binds: None,
             pending_closure_lexsub_binds: None,
+            pending_is_re_code: false,
             nested_format_impl_vars: FxHashMap::default(),
             hoisted_lexsub_defs: FxHashSet::default(),
             lexsub_decl_site: FxHashMap::default(),
@@ -4368,6 +4392,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<u32, String> {
         let fid = self.alloc_sub(name, sub_pkg, true);
         self.cur().is_lvalue = is_lvalue;
+        self.cur().is_re_code = std::mem::take(&mut self.pending_is_re_code);
         if lex_pkg != sub_pkg {
             self.cur().package = lex_pkg;
             let l0 = body.first().map(|s| s.line).unwrap_or(0);
@@ -8767,6 +8792,11 @@ impl<'a> Compiler<'a> {
                 self.cur().sub.emit(Op::PushList { src: r }, line);
                 self.cur().sub.emit(Op::ClearReg { reg: r }, line);
                 self.cur().free_to(pr);
+            }
+            ExprKind::Match { regex, negated, .. }
+                if !regex.code_blocks.is_empty() && !regex.flags.contains('g') =>
+            {
+                self.compile_list_re_eval_match(expr, regex, *negated, line)?;
             }
             ExprKind::ArrayRef(_)
             | ExprKind::HashRef(_)
@@ -22239,7 +22269,9 @@ impl<'a> Compiler<'a> {
             let prev_hint_slot = self.active_hint_slot;
             self.hint_events.push(crate::bytecode::CompileHintEvent::PushScope);
             self.hint_scope_stack.push(prev_hint_slot);
+            self.pending_is_re_code = true;
             let res = self.compile_sub_body(SymId::EMPTY, pkg, &cb.stmts, true);
+            self.pending_is_re_code = false;
             self.hint_events.push(crate::bytecode::CompileHintEvent::PopScope);
             if let Some(restored) = self.hint_scope_stack.pop() {
                 self.active_hint_slot = restored;
@@ -22252,6 +22284,62 @@ impl<'a> Compiler<'a> {
             });
         }
         Ok(descs)
+    }
+
+    /// Compile a non-global `/(?{...})/` match in list context.
+    ///
+    /// `exec_match_with_eval_cold` only populates `vm.list_buf` for `/g` list matches;
+    /// for non-global matches with embedded code blocks, evaluate in scalar context and
+    /// push either the match truth value (when there are no captures or negated) or `$1..$N`.
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn compile_list_re_eval_match(
+        &mut self,
+        expr: &Expr,
+        regex: &RegexLit,
+        negated: bool,
+        line: u32,
+    ) -> Result<(), String> {
+        let list_known_empty = matches!(self.cur().sub.ops.last(), Some(Op::ClearList));
+        let saved = if list_known_empty {
+            None
+        } else {
+            let s = self.cur().alloc_reg();
+            self.cur().sub.emit(Op::NewArrayFromList { dst: s }, line);
+            Some(s)
+        };
+        let dst = self.cur().alloc_reg();
+        self.compile_expr(expr, Context::Scalar, dst)?;
+        self.cur().sub.emit(Op::ClearList, line);
+        if let Some(s) = saved {
+            self.cur().sub.emit(Op::ArrayToList { arr: s }, line);
+        }
+        let j_miss = self.cur().sub.emit(Op::JumpIfFalse { cond: dst, target: 0 }, line);
+        let num_caps = if negated {
+            0
+        } else {
+            count_regex_capture_groups(&regex.pattern)
+        };
+        if num_caps == 0 {
+            self.cur().sub.emit(Op::PushList { src: dst }, line);
+        } else {
+            let cap_r = self.cur().alloc_reg();
+            for ci in 1..=num_caps {
+                self.cur().sub.emit(Op::LoadCapture { dst: cap_r, idx: ci as u16 }, line);
+                self.cur().sub.emit(Op::PushList { src: cap_r }, line);
+            }
+            self.cur().free_to(cap_r);
+        }
+        let after_pc = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_miss, after_pc);
+        self.cur().sub.emit(Op::ClearReg { reg: dst }, line);
+        if let Some(s) = saved {
+            self.cur().sub.emit(Op::ClearReg { reg: s }, line);
+            self.cur().free_to(s);
+        } else {
+            self.cur().free_to(dst);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -23219,6 +23307,7 @@ impl<'a> Compiler<'a> {
                             },
                             line,
                         );
+                        self.cur().free_to(pr);
                     } else {
                         let ridx = self.cur().sub.add_regex_spec(subst.pattern.clone(), subst.flags.clone());
                         if let Some(descs) = code_descs {
@@ -28881,7 +28970,8 @@ fn expr_mentions_array(e: &Expr, target: &str) -> bool {
             _ => false,
         }),
         ExprKind::Match { target: t, regex, .. } => {
-            t.as_deref().is_some_and(|x| expr_mentions_array(x, target))
+            !regex.code_blocks.is_empty()
+                || t.as_deref().is_some_and(|x| expr_mentions_array(x, target))
                 || regex.interp_parts.as_ref().is_some_and(|parts| {
                     parts.iter().any(|p| match p {
                         InterpPart::Expr(ex) => expr_mentions_array(ex, target),
@@ -28940,7 +29030,8 @@ fn expr_mentions_hash(e: &Expr, target: &str) -> bool {
             _ => false,
         }),
         ExprKind::Match { target: t, regex, .. } => {
-            t.as_deref().is_some_and(|x| expr_mentions_hash(x, target))
+            !regex.code_blocks.is_empty()
+                || t.as_deref().is_some_and(|x| expr_mentions_hash(x, target))
                 || regex.interp_parts.as_ref().is_some_and(|parts| {
                     parts.iter().any(|p| match p {
                         InterpPart::Expr(ex) => expr_mentions_hash(ex, target),
@@ -33748,5 +33839,127 @@ mod re_code_tests {
         assert!(rcs[0][0].is_cond);
         assert!(rcs[1][0].is_cond);
         assert!(main.const_strs.iter().any(|s| s == "\x01RECODE:1:e"));
+    }
+
+    #[test]
+    fn re_code_goto_out_of_pseudo_block_emits_die() {
+        let cb = ReCodeBlock {
+            stmts: vec![Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr { kind: ExprKind::Bareword("goto".to_owned()), line: 2 }),
+                        args: vec![Expr { kind: ExprKind::Bareword("FOO".to_owned()), line: 2 }],
+                        filehandle: None,
+                    },
+                    line: 2,
+                }),
+                line: 2,
+            }],
+            is_postponed: false,
+            is_cond: false,
+            line: 2,
+            raw_code: "goto FOO".to_owned(),
+            from_literal: true,
+        };
+        let rx = RegexLit {
+            pattern: "\x01REEVAL:0\x01a".to_owned(),
+            interp_parts: None,
+            flags: String::new(),
+            code_blocks: vec![cb],
+        };
+        let prog = mk_program(vec![Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Match { target: None, regex: Box::new(rx), negated: false },
+                line: 2,
+            }),
+            line: 2,
+        }]);
+        let mut interner = Interner::new();
+        let compiler = Compiler::new(&mut interner, "test.pl");
+        let compiled = compiler.compile_program(&prog, SymId::MAIN).expect("compile ok");
+        let main = &compiled.subs[compiled.main_id as usize];
+        let fid = main.re_code_subs.as_ref().expect("rcs")[0][0].func_id as usize;
+        let sub = &compiled.subs[fid];
+        assert!(
+            sub.const_strs.iter().any(|s| s == "Can't \"goto\" out of a pseudo block"),
+            "expected pseudo-block goto die message, got {:?}",
+            sub.const_strs
+        );
+        assert!(
+            !sub.ops.iter().any(|op| matches!(op, Op::LoopCtlNonLocal { kind: 3, .. })),
+            "must not emit non-local goto from (?{{...}})"
+        );
+    }
+
+    #[test]
+    fn re_code_list_match_pushes_result_via_scalar_match() {
+        let cb = ReCodeBlock {
+            stmts: vec![Stmt {
+                kind: StmtKind::Expr(Expr { kind: ExprKind::Int(1), line: 1 }),
+                line: 1,
+            }],
+            is_postponed: false,
+            is_cond: false,
+            line: 1,
+            raw_code: "1".to_owned(),
+            from_literal: true,
+        };
+        let rx = RegexLit {
+            pattern: "\x01REEVAL:0\x01a".to_owned(),
+            interp_parts: None,
+            flags: String::new(),
+            code_blocks: vec![cb],
+        };
+        let m_expr = Expr {
+            kind: ExprKind::Match { target: None, regex: Box::new(rx), negated: false },
+            line: 1,
+        };
+        let prog = mk_program(vec![Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr { kind: ExprKind::Bareword("print".to_owned()), line: 1 }),
+                    args: vec![m_expr],
+                    filehandle: None,
+                },
+                line: 1,
+            }),
+            line: 1,
+        }]);
+        let mut interner = Interner::new();
+        let compiler = Compiler::new(&mut interner, "test.pl");
+        let compiled = compiler.compile_program(&prog, SymId::MAIN).expect("compile ok");
+        let main = &compiled.subs[compiled.main_id as usize];
+        assert!(
+            main.ops.iter().any(|op| matches!(op, Op::MatchRegex { ctx: Context::Scalar, .. })),
+            "expected scalar match inside compile_list_re_eval_match"
+        );
+        assert!(
+            main.ops.iter().any(|op| matches!(op, Op::PushList { .. })),
+            "expected PushList for list-context non-global re-eval match"
+        );
+    }
+
+    #[test]
+    fn re_code_blocks_prevent_array_hash_alias_skip() {
+        let cb = ReCodeBlock {
+            stmts: vec![],
+            is_postponed: false,
+            is_cond: false,
+            line: 1,
+            raw_code: String::new(),
+            from_literal: true,
+        };
+        let rx = RegexLit {
+            pattern: "\x01REEVAL:0\x01a".to_owned(),
+            interp_parts: None,
+            flags: String::new(),
+            code_blocks: vec![cb],
+        };
+        let e = Expr {
+            kind: ExprKind::Match { target: None, regex: Box::new(rx), negated: false },
+            line: 1,
+        };
+        assert!(expr_mentions_array(&e, "a"));
+        assert!(expr_mentions_hash(&e, "h"));
     }
 }
