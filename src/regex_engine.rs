@@ -1,3 +1,7 @@
+use crate::regex_vm::{
+    contains_ext_utf8_sentinel, decode_perl_cp_at, encode_perl_cp, is_deferred_user_prop,
+    try_compile_standalone_uniprop, StandaloneUniProp,
+};
 use crate::{
     expand_ascii_shorthands, is_perl_space_char, is_perl_word_char, is_unicode_ll, is_unicode_lu,
     is_unicode_nd, match_shorthand_char, normalize_perl_regex, try_compile_mini, MiniProg,
@@ -302,6 +306,8 @@ pub enum RegexBackend {
         plus: bool,
         capture: bool,
     },
+    /// Tier 0: Direct O(log N) standalone `\p{...}` / `\P{...}` matcher (zero hex-string / DFA build).
+    StandaloneUniProp(StandaloneUniProp),
     /// Tier 0.5: Pure-Rust non-greedy delimited match `<prefix>(<cap_lit>.*?)<suffix>` (zero `regex` compile).
     NonGreedyDelimited {
         prefix: Box<[u8]>,
@@ -529,6 +535,7 @@ pub struct CompiledRegex {
     pub capture_names: Vec<Option<String>>,
     pub literal_needle: Option<Box<[u8]>>,
     pub capture_locs: std::cell::RefCell<Option<regex::CaptureLocations>>,
+    pub deferred_user_props: Option<Box<[String]>>,
 }
 
 fn is_regex_meta(b: u8) -> bool {
@@ -5545,6 +5552,7 @@ fn try_compile_script_run(
     }
     let trimmed = if flags.extended { pattern.trim_start() } else { pattern };
     let anchored_start = trimmed.starts_with('^') || trimmed.starts_with(r"\A");
+    let inner_deferred = inner.deferred_user_props.clone();
     Some(Ok(CompiledRegex {
         pattern: pattern.to_owned(),
         flags,
@@ -5558,6 +5566,7 @@ fn try_compile_script_run(
         capture_names: user_names,
         literal_needle: None,
         capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: inner_deferred,
     }))
 }
 
@@ -7098,8 +7107,292 @@ pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn warn_here(pattern: &str, pos: usize, msg: &str) -> String {
+    let p = pos.min(pattern.len());
+    format!(
+        "{} in regex; marked by <-- HERE in m/{} <-- HERE {}/",
+        msg,
+        &pattern[..p],
+        &pattern[p..]
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_ctrl_c_replacement(ctrl: u8) -> String {
+    match ctrl {
+        b' ' => r"\ ".to_owned(),
+        b'\\' => r"\\".to_owned(),
+        b'\t' => r"\t".to_owned(),
+        b'\n' => r"\n".to_owned(),
+        b'\r' => r"\r".to_owned(),
+        b'\x0c' => r"\f".to_owned(),
+        b'\x07' => r"\a".to_owned(),
+        b'\x1b' => r"\e".to_owned(),
+        0x21..=0x7E => (ctrl as char).to_string(),
+        _ => format!("\\x{:02x}", ctrl),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_known_perl_escape_outside(b: u8) -> bool {
+    matches!(
+        b,
+        b'a' | b'b' | b'B' | b'c' | b'C' | b'd' | b'D' | b'e' | b'E' | b'f' | b'F' | b'g'
+            | b'G' | b'h' | b'H' | b'k' | b'K' | b'l' | b'L' | b'n' | b'N' | b'o' | b'p'
+            | b'P' | b'Q' | b'r' | b'R' | b's' | b'S' | b't' | b'u' | b'U' | b'v' | b'V'
+            | b'w' | b'W' | b'x' | b'X' | b'z' | b'Z' | b'A' | b'0'..=b'9'
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_known_perl_escape_in_class(b: u8) -> bool {
+    matches!(
+        b,
+        b'a' | b'b' | b'c' | b'd' | b'D' | b'e' | b'E' | b'f' | b'F' | b'h' | b'H' | b'l'
+            | b'L' | b'n' | b'N' | b'o' | b'p' | b'P' | b'Q' | b'r' | b's' | b'S' | b't'
+            | b'u' | b'U' | b'v' | b'V' | b'w' | b'W' | b'x' | b'0'..=b'7'
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassAtomKind {
+    Literal,
+    HexOrOctal,
+    UnicodeN,
+    ControlEsc,
+    Shorthand,
+    Posix,
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_warn_class_atom(
+    pattern: &str,
+    pos: usize,
+) -> Option<(Option<u32>, ClassAtomKind, usize, &str)> {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    if pos >= len {
+        return None;
+    }
+    if bytes[pos] == b'[' && bytes.get(pos + 1) == Some(&b':') {
+        if let Some(rel) = pattern[pos + 2..].find(":]") {
+            let end = pos + 2 + rel + 2;
+            return Some((None, ClassAtomKind::Posix, end, &pattern[pos..end]));
+        }
+    }
+    if bytes[pos] == b'\\' && pos + 1 < len {
+        let next = bytes[pos + 1];
+        match next {
+            b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'h' | b'H' | b'v' | b'V' => {
+                return Some((None, ClassAtomKind::Shorthand, pos + 2, &pattern[pos..pos + 2]));
+            }
+            b'p' | b'P' => {
+                if bytes.get(pos + 2) == Some(&b'{') {
+                    if let Some(rel) = pattern[pos + 3..].find('}') {
+                        let end = pos + 3 + rel + 1;
+                        return Some((None, ClassAtomKind::Shorthand, end, &pattern[pos..end]));
+                    }
+                } else if pos + 2 < len {
+                    return Some((None, ClassAtomKind::Shorthand, pos + 3, &pattern[pos..pos + 3]));
+                }
+            }
+            b'N' if bytes.get(pos + 2) == Some(&b'{') => {
+                if let Some(rel) = pattern[pos + 3..].find('}') {
+                    let end = pos + 3 + rel + 1;
+                    let inner = &pattern[pos + 3..pos + 3 + rel];
+                    let cp = if let Some(hex) = inner.strip_prefix("U+").or_else(|| inner.strip_prefix("u+")) {
+                        let first = hex.split('.').next().unwrap_or(hex);
+                        let cleaned: String = first.chars().filter(|&c| c != '_').collect();
+                        u32::from_str_radix(&cleaned, 16).ok()
+                    } else if inner == "SOH" {
+                        Some(0x01)
+                    } else if inner == "DEL" {
+                        Some(0x7F)
+                    } else if let Some(seq) = lookup_multi_char_named_sequence(inner) {
+                        seq.chars().next().map(|c| c as u32)
+                    } else {
+                        None
+                    };
+                    return Some((cp, ClassAtomKind::UnicodeN, end, &pattern[pos..end]));
+                }
+            }
+            b'x' => {
+                if bytes.get(pos + 2) == Some(&b'{') {
+                    if let Some(rel) = pattern[pos + 3..].find('}') {
+                        let end = pos + 3 + rel + 1;
+                        let inner = pattern[pos + 3..pos + 3 + rel].trim();
+                        let cleaned: String = inner.chars().filter(|&c| c != '_').collect();
+                        let cp = u32::from_str_radix(&cleaned, 16).ok();
+                        return Some((cp, ClassAtomKind::HexOrOctal, end, &pattern[pos..end]));
+                    }
+                } else {
+                    let mut j = pos + 2;
+                    let mut val = 0u32;
+                    let mut digits = 0usize;
+                    while j < len && digits < 2 && bytes[j].is_ascii_hexdigit() {
+                        val = (val << 4) | (bytes[j] as char).to_digit(16).unwrap_or(0);
+                        j += 1;
+                        digits += 1;
+                    }
+                    return Some((Some(val), ClassAtomKind::HexOrOctal, j, &pattern[pos..j]));
+                }
+            }
+            b'o' if bytes.get(pos + 2) == Some(&b'{') => {
+                if let Some(rel) = pattern[pos + 3..].find('}') {
+                    let end = pos + 3 + rel + 1;
+                    let inner = pattern[pos + 3..pos + 3 + rel].trim();
+                    let cleaned: String = inner.chars().filter(|&c| c != '_').collect();
+                    let cp = u32::from_str_radix(&cleaned, 8).ok();
+                    return Some((cp, ClassAtomKind::HexOrOctal, end, &pattern[pos..end]));
+                }
+            }
+            b'0'..=b'7' => {
+                let mut j = pos + 1;
+                let mut val = 0u32;
+                let mut digits = 0usize;
+                while j < len && digits < 3 && (b'0'..=b'7').contains(&bytes[j]) {
+                    val = (val << 3) | (bytes[j] - b'0') as u32;
+                    j += 1;
+                    digits += 1;
+                }
+                return Some((Some(val), ClassAtomKind::HexOrOctal, j, &pattern[pos..j]));
+            }
+            b't' => return Some((Some(0x09), ClassAtomKind::ControlEsc, pos + 2, &pattern[pos..pos + 2])),
+            b'n' => return Some((Some(0x0A), ClassAtomKind::ControlEsc, pos + 2, &pattern[pos..pos + 2])),
+            b'r' => return Some((Some(0x0D), ClassAtomKind::ControlEsc, pos + 2, &pattern[pos..pos + 2])),
+            b'f' => return Some((Some(0x0C), ClassAtomKind::ControlEsc, pos + 2, &pattern[pos..pos + 2])),
+            b'a' => return Some((Some(0x07), ClassAtomKind::ControlEsc, pos + 2, &pattern[pos..pos + 2])),
+            b'e' => return Some((Some(0x1B), ClassAtomKind::ControlEsc, pos + 2, &pattern[pos..pos + 2])),
+            b'b' => return Some((Some(0x08), ClassAtomKind::ControlEsc, pos + 2, &pattern[pos..pos + 2])),
+            _ => {
+                let ch = pattern[pos + 1..].chars().next()?;
+                let end = pos + 1 + ch.len_utf8();
+                return Some((Some(ch as u32), ClassAtomKind::Literal, end, &pattern[pos..end]));
+            }
+        }
+    }
+    let ch = pattern[pos..].chars().next()?;
+    let end = pos + ch.len_utf8();
+    Some((Some(ch as u32), ClassAtomKind::Literal, end, &pattern[pos..end]))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_strict_range_warnings(
+    pattern: &str,
+    lo: (Option<u32>, ClassAtomKind, &str),
+    hi: (Option<u32>, ClassAtomKind, &str),
+    range_txt: &str,
+    mark_pos: usize,
+    out: &mut Vec<(&'static str, String)>,
+) {
+    let (Some(c1), Some(c2)) = (lo.0, hi.0) else {
+        return;
+    };
+    if c1 > c2 {
+        return;
+    }
+    let lo_is_n = lo.1 == ClassAtomKind::UnicodeN;
+    let hi_is_n = hi.1 == ClassAtomKind::UnicodeN;
+    let lo_is_num = lo.1 == ClassAtomKind::HexOrOctal;
+    let hi_is_num = hi.1 == ClassAtomKind::HexOrOctal;
+    // Mixed \N{} and non-Unicode hex/octal (< 0x100)
+    if (lo_is_n && hi_is_num && c2 < 0x100) || (hi_is_n && lo_is_num && c1 < 0x100) {
+        out.push((
+            "regexp",
+            warn_here(pattern, mark_pos, "Both or neither range ends should be Unicode"),
+        ));
+        return;
+    }
+    // Redundant same-char range with different notation (e.g. `:-\x3A`, `\t-\x09`, NOT `%-%`)
+    if c1 == c2 && lo.1 != hi.1 {
+        let clearer = if lo.1 == ClassAtomKind::Literal || lo.1 == ClassAtomKind::ControlEsc {
+            lo.2
+        } else if hi.1 == ClassAtomKind::Literal || hi.1 == ClassAtomKind::ControlEsc {
+            hi.2
+        } else {
+            lo.2
+        };
+        out.push((
+            "regexp",
+            warn_here(
+                pattern,
+                mark_pos,
+                &format!("\"{}\" is more clearly written simply as \"{}\"", range_txt, clearer),
+            ),
+        ));
+        return;
+    }
+    if c1 == c2 {
+        return;
+    }
+    // ASCII printable range rules under strict / (?[...])
+    let is_ascii_print = |c: u32| (0x20..=0x7E).contains(&c);
+    let both_same_ascii_group = ((b'0' as u32..=b'9' as u32).contains(&c1)
+        && (b'0' as u32..=b'9' as u32).contains(&c2))
+        || ((b'A' as u32..=b'Z' as u32).contains(&c1)
+            && (b'A' as u32..=b'Z' as u32).contains(&c2))
+        || ((b'a' as u32..=b'z' as u32).contains(&c1)
+            && (b'a' as u32..=b'z' as u32).contains(&c2));
+    let any_ascii_print_lit = (is_ascii_print(c1) && lo.1 == ClassAtomKind::Literal)
+        || (is_ascii_print(c2) && hi.1 == ClassAtomKind::Literal);
+    if any_ascii_print_lit
+        && (!both_same_ascii_group || lo.1 != ClassAtomKind::Literal || hi.1 != ClassAtomKind::Literal)
+    {
+        out.push((
+            "regexp",
+            warn_here(
+                pattern,
+                mark_pos,
+                "Ranges of ASCII printables should be some subset of \"0-9\", \"A-Z\", or \"a-z\"",
+            ),
+        ));
+        return;
+    }
+    // Non-ASCII decimal digits crossing 10-groups (e.g. [᪉-᪐], [᧙-᧚], [𝟧-𝟱])
+    if c1 >= 0x80 || c2 >= 0x80 {
+        let z1 = char::from_u32(c1).and_then(decimal_digit_zero);
+        let z2 = char::from_u32(c2).and_then(decimal_digit_zero);
+        match (z1, z2) {
+            (Some(base1), Some(base2)) if base1 != base2 => {
+                out.push((
+                    "regexp",
+                    warn_here(
+                        pattern,
+                        mark_pos,
+                        "Ranges of digits should be from the same group of 10",
+                    ),
+                ));
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                out.push((
+                    "regexp",
+                    warn_here(
+                        pattern,
+                        mark_pos,
+                        "Ranges of digits should be from the same group of 10",
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Collect Perl 5 regex compile-time warnings with their warning category
-/// (`"deprecated"`, `"regexp"`, `"experimental::regex_sets"`, `"experimental::uniprop_wildcards"`).
+/// (`"syntax"`, `"deprecated"`, `"digit"`, `"regexp"`, `"experimental::regex_sets"`, `"experimental::uniprop_wildcards"`).
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -7111,49 +7404,806 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
     for msg in collect_useless_modifier_warnings(pattern) {
         out.push(("regexp", msg));
     }
-    if pattern.contains("(?[") {
-        let mut idx = 0usize;
-        while let Some(rel) = pattern[idx..].find("(?[") {
-            let pos = idx + rel + 3;
-            out.push((
-                "experimental::regex_sets",
-                format!(
-                    "The regex_sets feature is experimental in regex; marked by <-- HERE in m/{} <-- HERE {}/",
-                    &pattern[..pos],
-                    &pattern[pos..]
-                ),
-            ));
-            idx = pos;
+
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let strict = flags.is_strict();
+    let mut i = 0usize;
+    let mut in_quote = false;
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut regex_set_depth = 0usize;
+    let mut last_was_atom_for_lbrace = false;
+    let mut prev_class_atom: Option<(Option<u32>, ClassAtomKind, usize, &str)> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\\' && bytes.get(i + 1) == Some(&b'E') {
+                in_quote = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
         }
-    }
-    if (flags.is_ascii_a() || flags.is_ascii_aa()) && (pattern.contains(r"\b{") || pattern.contains(r"\B{")) {
-        let bytes = pattern.as_bytes();
-        let mut i = 0usize;
-        while i + 3 < bytes.len() {
-            if bytes[i] == b'\\' && (bytes[i + 1] == b'b' || bytes[i + 1] == b'B') && bytes[i + 2] == b'{' {
+
+        if in_class {
+            if b == b']' && !class_first {
+                in_class = false;
+                prev_class_atom = None;
+                last_was_atom_for_lbrace = true;
+                i += 1;
+                continue;
+            }
+            if b == b'^' && class_first {
+                class_first = false;
+                i += 1;
+                continue;
+            }
+            // Malformed POSIX class `[[:ascii]]` (no terminating `:`)
+            if b == b'[' && bytes.get(i + 1) == Some(&b':') {
+                if let Some(rel_end) = pattern[i + 2..].find(']') {
+                    let inner = &pattern[i + 2..i + 2 + rel_end];
+                    if !inner.ends_with(':') {
+                        let name_s = inner.strip_prefix('^').unwrap_or(inner);
+                        if !name_s.is_empty() && name_s.bytes().all(|c| c.is_ascii_alphabetic()) {
+                            let mark = i + 2 + rel_end;
+                            out.push((
+                                "regexp",
+                                warn_here(
+                                    pattern,
+                                    mark,
+                                    "Assuming NOT a POSIX class since there is no terminating ':'",
+                                ),
+                            ));
+                        }
+                        i += 2 + rel_end + 1;
+                        class_first = false;
+                        prev_class_atom = None;
+                        continue;
+                    }
+                }
+            }
+
+            // Inside `(?[ [ ... ] ])`, spaces around `-` are allowed
+            if regex_set_depth > 0 && b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+
+            // Check range operator `-` between two class atoms
+            if b == b'-' && prev_class_atom.is_some() {
+                let mut rhs_pos = i + 1;
+                if regex_set_depth > 0 {
+                    while rhs_pos < len && bytes[rhs_pos].is_ascii_whitespace() {
+                        rhs_pos += 1;
+                    }
+                }
+                if rhs_pos < len && bytes[rhs_pos] != b']' {
+                    let lhs = prev_class_atom.take().unwrap();
+                    if let Some(rhs) = parse_warn_class_atom(pattern, rhs_pos) {
+                        let lhs_is_multi = matches!(lhs.1, ClassAtomKind::Shorthand | ClassAtomKind::Posix);
+                        let rhs_is_multi = matches!(rhs.1, ClassAtomKind::Shorthand | ClassAtomKind::Posix);
+                        if !strict && (lhs_is_multi || rhs_is_multi) {
+                            if lhs_is_multi {
+                                out.push((
+                                    "regexp",
+                                    warn_here(
+                                        pattern,
+                                        i + 1,
+                                        &format!("False [] range \"{}-\"", lhs.3),
+                                    ),
+                                ));
+                            } else {
+                                out.push((
+                                    "regexp",
+                                    warn_here(
+                                        pattern,
+                                        rhs.2,
+                                        &format!("False [] range \"{}-{}\"", lhs.3, rhs.3),
+                                    ),
+                                ));
+                            }
+                        } else if strict || regex_set_depth > 0 {
+                            let mut mark = rhs.2;
+                            if regex_set_depth > 0 {
+                                while mark < len && bytes[mark].is_ascii_whitespace() {
+                                    mark += 1;
+                                }
+                            }
+                            let range_txt = &pattern[lhs.2..mark];
+                            check_strict_range_warnings(
+                                pattern,
+                                (lhs.0, lhs.1, lhs.3),
+                                (rhs.0, rhs.1, rhs.3),
+                                range_txt,
+                                mark,
+                                &mut out,
+                            );
+                        }
+                        // Also check multi-char \N{...} on rhs in non-strict
+                        if !strict && rhs.1 == ClassAtomKind::UnicodeN && rhs.3.starts_with(r"\N{") {
+                            let inner = &rhs.3[3..rhs.3.len() - 1];
+                            if lookup_multi_char_named_sequence(inner).is_some()
+                                || (inner.starts_with("U+") && inner.contains('.'))
+                            {
+                                out.push((
+                                    "regexp",
+                                    warn_here(
+                                        pattern,
+                                        rhs.2,
+                                        "Using just the first character returned by \\N{} in character class",
+                                    ),
+                                ));
+                            }
+                        }
+                        i = rhs.2;
+                        class_first = false;
+                        continue;
+                    }
+                }
+            }
+
+            // Inspect escape warnings inside `[...]`
+            if b == b'\\' && i + 1 < len {
+                let next = bytes[i + 1];
+                if next == b'Q' {
+                    in_quote = true;
+                    i += 2;
+                    class_first = false;
+                    prev_class_atom = None;
+                    continue;
+                }
+                if next == b'c' && i + 2 < len {
+                    let x = bytes[i + 2];
+                    if (0x20..=0x7E).contains(&x)
+                        && !matches!(x, b'A'..=b'Z' | b'a'..=b'z' | b'?' | b'@' | b'[' | b'\\' | b']' | b'^' | b'_')
+                    {
+                        let repl = format_ctrl_c_replacement(x ^ 0x40);
+                        out.push((
+                            "syntax",
+                            warn_here(
+                                pattern,
+                                i + 3,
+                                &format!("\"\\c{}\" is more clearly written simply as \"{}\"", x as char, repl),
+                            ),
+                        ));
+                    }
+                    i += 3;
+                    class_first = false;
+                    prev_class_atom = None;
+                    continue;
+                }
+                if !strict {
+                    if next == b'0' && i + 2 < len {
+                        let mut j = i + 2;
+                        let mut oct = String::new();
+                        while j < len && oct.len() < 2 && (b'0'..=b'7').contains(&bytes[j]) {
+                            oct.push(bytes[j] as char);
+                            j += 1;
+                        }
+                        if j < len && matches!(bytes[j], b'8' | b'9') {
+                            let bad = bytes[j] as char;
+                            let val = u8::from_str_radix(&format!("0{}", oct), 8).unwrap_or(0);
+                            out.push((
+                                "digit",
+                                warn_here(
+                                    pattern,
+                                    j + 1,
+                                    &format!(
+                                        "Non-octal character '{}' terminates \\0 early.  Resolved as \"\\{:03o}{}\"",
+                                        bad, val, bad
+                                    ),
+                                ),
+                            ));
+                        }
+                    } else if next == b'o' && bytes.get(i + 2) == Some(&b'{') {
+                        if let Some(rel) = pattern[i + 3..].find('}') {
+                            let inner = &pattern[i + 3..i + 3 + rel];
+                            let trimmed = inner.trim_start();
+                            if let Some((bad_idx, bad_ch)) = trimmed
+                                .char_indices()
+                                .find(|&(_, c)| !matches!(c, '0'..='7' | '_'))
+                            {
+                                let prefix: String = trimmed[..bad_idx].chars().filter(|&c| c != '_').collect();
+                                let val = u32::from_str_radix(&prefix, 8).unwrap_or(0);
+                                out.push((
+                                    "digit",
+                                    warn_here(
+                                        pattern,
+                                        i + 3 + rel + 1,
+                                        &format!(
+                                            "Non-octal character '{}' terminates \\o early.  Resolved as \"\\o{{{:03o}}}\"",
+                                            bad_ch, val
+                                        ),
+                                    ),
+                                ));
+                            }
+                        }
+                    } else if next == b'x' {
+                        if bytes.get(i + 2) == Some(&b'{') {
+                            if let Some(rel) = pattern[i + 3..].find('}') {
+                                let inner = &pattern[i + 3..i + 3 + rel];
+                                let trimmed = inner.trim_start();
+                                if let Some((bad_idx, bad_ch)) = trimmed
+                                    .char_indices()
+                                    .find(|&(_, c)| !c.is_ascii_hexdigit() && c != '_')
+                                {
+                                    let prefix: String =
+                                        trimmed[..bad_idx].chars().filter(|&c| c != '_').collect();
+                                    let val = u64::from_str_radix(&prefix, 16).unwrap_or(0);
+                                    out.push((
+                                        "digit",
+                                        warn_here(
+                                            pattern,
+                                            i + 3 + rel + 1,
+                                            &format!(
+                                                "Non-hex character '{}' terminates \\x early.  Resolved as \"\\x{{{:02X}}}\"",
+                                                bad_ch, val
+                                            ),
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else if i + 3 < len
+                            && bytes[i + 2].is_ascii_hexdigit()
+                            && bytes[i + 3].is_ascii_alphabetic()
+                            && !bytes[i + 3].is_ascii_hexdigit()
+                        {
+                            let d1 = (bytes[i + 2] as char).to_digit(16).unwrap_or(0);
+                            let bad = bytes[i + 3] as char;
+                            out.push((
+                                "digit",
+                                warn_here(
+                                    pattern,
+                                    i + 3,
+                                    &format!(
+                                        "Non-hex character '{}' terminates \\x early.  Resolved as \"\\x{:02X}{}\"",
+                                        bad, d1, bad
+                                    ),
+                                ),
+                            ));
+                        }
+                    } else if next == b'N' && bytes.get(i + 2) == Some(&b'{') {
+                        if let Some(rel) = pattern[i + 3..].find('}') {
+                            let inner = &pattern[i + 3..i + 3 + rel];
+                            if lookup_multi_char_named_sequence(inner).is_some()
+                                || (inner.starts_with("U+") && inner.contains('.'))
+                            {
+                                out.push((
+                                    "regexp",
+                                    warn_here(
+                                        pattern,
+                                        i + 3 + rel + 1,
+                                        "Using just the first character returned by \\N{} in character class",
+                                    ),
+                                ));
+                            }
+                        }
+                    } else if (next.is_ascii_alphabetic() || matches!(next, b'8' | b'9'))
+                        && !is_known_perl_escape_in_class(next)
+                    {
+                        out.push((
+                            "regexp",
+                            warn_here(
+                                pattern,
+                                i + 2,
+                                &format!(
+                                    "Unrecognized escape \\{} in character class passed through",
+                                    next as char
+                                ),
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            if let Some((cp, kind, end, tok)) = parse_warn_class_atom(pattern, i) {
+                prev_class_atom = Some((cp, kind, i, tok));
+                i = end;
+            } else {
+                prev_class_atom = None;
+                i += 1;
+            }
+            class_first = false;
+            continue;
+        }
+
+        // Outside `[...]`
+        if regex_set_depth > 0 && b == b']' && bytes.get(i + 1) == Some(&b')') {
+            regex_set_depth -= 1;
+            last_was_atom_for_lbrace = true;
+            i += 2;
+            continue;
+        }
+
+        if b == b'\\' && i + 1 < len {
+            let next = bytes[i + 1];
+            if next == b'Q' {
+                in_quote = true;
+                i += 2;
+                continue;
+            }
+            // `\cX` control char syntax warning
+            if next == b'c' && i + 2 < len {
+                let x = bytes[i + 2];
+                if (0x20..=0x7E).contains(&x)
+                    && !matches!(x, b'A'..=b'Z' | b'a'..=b'z' | b'?' | b'@' | b'[' | b'\\' | b']' | b'^' | b'_')
+                {
+                    let repl = format_ctrl_c_replacement(x ^ 0x40);
+                    out.push((
+                        "syntax",
+                        warn_here(
+                            pattern,
+                            i + 3,
+                            &format!("\"\\c{}\" is more clearly written simply as \"{}\"", x as char, repl),
+                        ),
+                    ));
+                }
+                last_was_atom_for_lbrace = true;
+                i += 3;
+                continue;
+            }
+            // `\b{g}` / `\B{gcb}` under `/a` or `/aa`
+            if (next == b'b' || next == b'B') && bytes.get(i + 2) == Some(&b'{') {
                 if let Some(rel) = pattern[i + 3..].find('}') {
                     let inner = pattern[i + 3..i + 3 + rel].trim();
-                    if matches!(inner, "g" | "gcb" | "lb" | "sb" | "wb") {
-                        let end = i + 3 + rel + 1;
+                    let end = i + 3 + rel + 1;
+                    if (flags.is_ascii_a() || flags.is_ascii_aa())
+                        && matches!(inner, "g" | "gcb" | "lb" | "sb" | "wb")
+                    {
                         let tok = &pattern[i..end];
                         out.push((
                             "regexp",
-                            format!(
-                                "Using /u for '{}' instead of /a in regex; marked by <-- HERE in m/{} <-- HERE {}/",
-                                tok,
-                                &pattern[..end],
-                                &pattern[end..]
+                            warn_here(
+                                pattern,
+                                end,
+                                &format!("Using /u for '{}' instead of /a", tok),
                             ),
                         ));
+                    }
+                    last_was_atom_for_lbrace = false;
+                    i = end;
+                    continue;
+                }
+            }
+            // Null-string repetition `\b*`, `\B*`, `\A*`, `\Z*`, `\z*`
+            if matches!(next, b'b' | b'B' | b'A' | b'Z' | b'z') && bytes.get(i + 2) == Some(&b'*') {
+                out.push((
+                    "regexp",
+                    warn_here(
+                        pattern,
+                        i + 3,
+                        &format!("\\{}* matches null string many times", next as char),
+                    ),
+                ));
+                last_was_atom_for_lbrace = false;
+                i += 3;
+                continue;
+            }
+            // `\p{...}` / `\P{...}` wildcard warning
+            if (next == b'p' || next == b'P') && bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel) = pattern[i + 3..].find('}') {
+                    let inner = &pattern[i + 3..i + 3 + rel];
+                    let end = i + 3 + rel + 1;
+                    if let Some(sep) = inner.find(|c| c == '=' || c == ':') {
+                        let val = inner[sep + 1..].trim();
+                        if (val.starts_with('/') && val.ends_with('/') && val.len() >= 2)
+                            || (val.starts_with(':') && val.ends_with(':') && val.len() >= 2)
+                        {
+                            out.push((
+                                "experimental::uniprop_wildcards",
+                                "The Unicode property wildcards feature is experimental".to_owned(),
+                            ));
+                            if regex_set_depth > 0 {
+                                out.push((
+                                    "regexp",
+                                    warn_here(
+                                        pattern,
+                                        end,
+                                        "Using just the single character results returned by \\p{} in (?[...])",
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    last_was_atom_for_lbrace = true;
+                    i = end;
+                    continue;
+                }
+            }
+            // Non-octal `\08`, `\018`, `\o{789}` and non-hex `\xAG`, `\x{ABCDEFG}`
+            if next == b'0' && i + 2 < len {
+                let mut j = i + 2;
+                let mut oct = String::new();
+                while j < len && oct.len() < 2 && (b'0'..=b'7').contains(&bytes[j]) {
+                    oct.push(bytes[j] as char);
+                    j += 1;
+                }
+                if j < len && matches!(bytes[j], b'8' | b'9') {
+                    let bad = bytes[j] as char;
+                    let val = u8::from_str_radix(&format!("0{}", oct), 8).unwrap_or(0);
+                    out.push((
+                        "digit",
+                        warn_here(
+                            pattern,
+                            j + 1,
+                            &format!(
+                                "Non-octal character '{}' terminates \\0 early.  Resolved as \"\\{:03o}{}\"",
+                                bad, val, bad
+                            ),
+                        ),
+                    ));
+                    last_was_atom_for_lbrace = true;
+                    i = j + 1;
+                    continue;
+                }
+            } else if !strict && next == b'o' && bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel) = pattern[i + 3..].find('}') {
+                    let inner = &pattern[i + 3..i + 3 + rel];
+                    let trimmed = inner.trim_start();
+                    if let Some((bad_idx, bad_ch)) = trimmed
+                        .char_indices()
+                        .find(|&(_, c)| !matches!(c, '0'..='7' | '_'))
+                    {
+                        let prefix: String = trimmed[..bad_idx].chars().filter(|&c| c != '_').collect();
+                        let val = u32::from_str_radix(&prefix, 8).unwrap_or(0);
+                        out.push((
+                            "digit",
+                            warn_here(
+                                pattern,
+                                i + 3 + rel + 1,
+                                &format!(
+                                    "Non-octal character '{}' terminates \\o early.  Resolved as \"\\o{{{:03o}}}\"",
+                                    bad_ch, val
+                                ),
+                            ),
+                        ));
+                    }
+                    last_was_atom_for_lbrace = true;
+                    i += 3 + rel + 1;
+                    continue;
+                }
+            } else if !strict && next == b'x' {
+                if bytes.get(i + 2) == Some(&b'{') {
+                    if let Some(rel) = pattern[i + 3..].find('}') {
+                        let inner = &pattern[i + 3..i + 3 + rel];
+                        let trimmed = inner.trim_start();
+                        if let Some((bad_idx, bad_ch)) = trimmed
+                            .char_indices()
+                            .find(|&(_, c)| !c.is_ascii_hexdigit() && c != '_')
+                        {
+                            let prefix: String =
+                                trimmed[..bad_idx].chars().filter(|&c| c != '_').collect();
+                            let val = u64::from_str_radix(&prefix, 16).unwrap_or(0);
+                            out.push((
+                                "digit",
+                                warn_here(
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                    &format!(
+                                        "Non-hex character '{}' terminates \\x early.  Resolved as \"\\x{{{:02X}}}\"",
+                                        bad_ch, val
+                                    ),
+                                ),
+                            ));
+                        }
+                        last_was_atom_for_lbrace = true;
+                        i += 3 + rel + 1;
+                        continue;
+                    }
+                } else if i + 3 < len
+                    && bytes[i + 2].is_ascii_hexdigit()
+                    && bytes[i + 3].is_ascii_alphabetic()
+                    && !bytes[i + 3].is_ascii_hexdigit()
+                {
+                    let d1 = (bytes[i + 2] as char).to_digit(16).unwrap_or(0);
+                    let bad = bytes[i + 3] as char;
+                    out.push((
+                        "digit",
+                        warn_here(
+                            pattern,
+                            i + 3,
+                            &format!(
+                                "Non-hex character '{}' terminates \\x early.  Resolved as \"\\x{:02X}{}\"",
+                                bad, d1, bad
+                            ),
+                        ),
+                    ));
+                    last_was_atom_for_lbrace = true;
+                    i += 4;
+                    continue;
+                }
+            } else if next.is_ascii_alphabetic() && !is_known_perl_escape_outside(next) {
+                out.push((
+                    "regexp",
+                    warn_here(
+                        pattern,
+                        i + 2,
+                        &format!("Unrecognized escape \\{} passed through", next as char),
+                    ),
+                ));
+            }
+            last_was_atom_for_lbrace = true;
+            i += 2;
+            continue;
+        }
+
+        // `(?[...])`, `(?#...)`, `/(?)/`, lookaround quantifiers `(?=a)*`, `(?=a){1,3}`
+        if b == b'(' && bytes.get(i + 1) == Some(&b'?') {
+            if bytes.get(i + 2) == Some(&b'[') {
+                let pos = i + 3;
+                out.push((
+                    "experimental::regex_sets",
+                    warn_here(pattern, pos, "The regex_sets feature is experimental"),
+                ));
+                regex_set_depth += 1;
+                last_was_atom_for_lbrace = false;
+                i += 3;
+                continue;
+            }
+            if bytes.get(i + 2) == Some(&b')') && strict {
+                out.push((
+                    "regexp",
+                    warn_here(pattern, i + 3, "Empty (?) without any modifiers"),
+                ));
+                last_was_atom_for_lbrace = false;
+                i += 3;
+                continue;
+            }
+            if bytes.get(i + 2) == Some(&b'#') {
+                let mut j = i + 3;
+                while j < len {
+                    if bytes[j] == b'\\' && j + 1 < len {
+                        j += 2;
+                    } else if bytes[j] == b')' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = j;
+                continue;
+            }
+            // Lookaround `(?=...)` / `(?!...)` / `(?<=...)` / `(?<!...)` followed by `*` or `{...}`
+            if matches!(bytes.get(i + 2), Some(b'=' | b'!'))
+                || (bytes.get(i + 2) == Some(&b'<')
+                    && matches!(bytes.get(i + 3), Some(b'=' | b'!')))
+            {
+                let mut depth = 1usize;
+                let mut j = i + 2;
+                while j < len && depth > 0 {
+                    if bytes[j] == b'\\' && j + 1 < len {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'(' {
+                        depth += 1;
+                    } else if bytes[j] == b')' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    let group_txt = &pattern[i..j];
+                    if bytes.get(j) == Some(&b'*') {
+                        out.push((
+                            "regexp",
+                            warn_here(
+                                pattern,
+                                j + 1,
+                                &format!("{}* matches null string many times", group_txt),
+                            ),
+                        ));
+                    } else if bytes.get(j) == Some(&b'{') {
+                        if let Some(rel) = pattern[j + 1..].find('}') {
+                            let q = &pattern[j + 1..j + 1 + rel];
+                            if !q.is_empty() && q.bytes().all(|c| c.is_ascii_digit() || c == b',') {
+                                out.push((
+                                    "regexp",
+                                    format!(
+                                        "Quantifier unexpected on zero-length expression in regex m/{}/",
+                                        pattern
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            last_was_atom_for_lbrace = false;
+            i += 2;
+            continue;
+        }
+
+        // POSIX syntax outside `[...]` (`[:alpha:]`, `[:^ascii:]`, `[:zog:]`, `[.zog.]`, `[=zog=]`)
+        if b == b'[' && regex_set_depth == 0 {
+            if let Some(&delim @ (b':' | b'.' | b'=')) = bytes.get(i + 1) {
+                let close_pat = [delim, b']'];
+                if let Ok(close_str) = std::str::from_utf8(&close_pat) {
+                    if let Some(rel) = pattern[i + 2..].find(close_str) {
+                        let inner = &pattern[i + 2..i + 2 + rel];
+                        let end = i + 2 + rel + 2;
+                        if delim == b':' {
+                            let name = inner.strip_prefix('^').unwrap_or(inner);
+                            let msg = if crate::is_valid_posix_name(name) {
+                                "POSIX syntax [: :] belongs inside character classes"
+                            } else {
+                                "POSIX syntax [: :] belongs inside character classes (but this one isn't fully valid)"
+                            };
+                            out.push(("regexp", warn_here(pattern, end, msg)));
+                        } else {
+                            let dch = delim as char;
+                            out.push((
+                                "regexp",
+                                warn_here(
+                                    pattern,
+                                    end,
+                                    &format!(
+                                        "POSIX syntax [{0} {0}] belongs inside character classes (but this one isn't implemented)",
+                                        dch
+                                    ),
+                                ),
+                            ));
+                        }
+                        last_was_atom_for_lbrace = true;
                         i = end;
                         continue;
                     }
                 }
             }
+            in_class = true;
+            class_first = true;
+            prev_class_atom = None;
+            last_was_atom_for_lbrace = false;
             i += 1;
+            continue;
         }
+
+        if b == b'[' && regex_set_depth > 0 {
+            in_class = true;
+            class_first = true;
+            prev_class_atom = None;
+            i += 1;
+            continue;
+        }
+
+        if b == b']' && strict && regex_set_depth == 0 {
+            out.push(("regexp", warn_here(pattern, i + 1, "Unescaped literal ']'")));
+            last_was_atom_for_lbrace = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'}' && strict && regex_set_depth == 0 {
+            out.push(("regexp", warn_here(pattern, i + 1, "Unescaped literal '}'")));
+            last_was_atom_for_lbrace = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'{' && regex_set_depth == 0 {
+            let mut j = i + 1;
+            let n_start = j;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > n_start {
+                if bytes.get(j) == Some(&b'}') {
+                    let end = j + 1;
+                    if bytes.get(end) == Some(&b'?') {
+                        out.push((
+                            "regexp",
+                            warn_here(pattern, end + 1, "Useless use of greediness modifier '?'"),
+                        ));
+                    }
+                    last_was_atom_for_lbrace = false;
+                    i = end;
+                    continue;
+                } else if bytes.get(j) == Some(&b',') {
+                    let m_start = j + 1;
+                    let mut k = m_start;
+                    while k < len && bytes[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b'}') {
+                        let end = k + 1;
+                        let n_val = pattern[n_start..j].parse::<usize>().ok();
+                        let m_val = if k > m_start {
+                            pattern[m_start..k].parse::<usize>().ok()
+                        } else {
+                            None
+                        };
+                        if let (Some(nv), Some(mv)) = (n_val, m_val) {
+                            if nv > mv {
+                                out.push((
+                                    "regexp",
+                                    warn_here(
+                                        pattern,
+                                        end,
+                                        "Quantifier {n,m} with n > m can't match",
+                                    ),
+                                ));
+                            } else if nv == mv && bytes.get(end) == Some(&b'?') {
+                                out.push((
+                                    "regexp",
+                                    warn_here(
+                                        pattern,
+                                        end + 1,
+                                        "Useless use of greediness modifier '?'",
+                                    ),
+                                ));
+                            }
+                        }
+                        last_was_atom_for_lbrace = false;
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            if !strict && last_was_atom_for_lbrace {
+                out.push((
+                    "regexp",
+                    warn_here(
+                        pattern,
+                        i + 1,
+                        "Unescaped left brace in regex is passed through",
+                    ),
+                ));
+            }
+            last_was_atom_for_lbrace = true;
+            i += 1;
+            continue;
+        }
+
+        last_was_atom_for_lbrace = !matches!(b, b'^' | b'|' | b'(' | b'*' | b'+' | b'?');
+        i += pattern[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
+
     out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn collect_deferred_user_props(pattern: &str) -> Option<Box<[String]>> {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out: Vec<String> = Vec::new();
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len {
+            let next = bytes[i + 1];
+            if (next == b'p' || next == b'P') && bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel) = pattern[i + 3..].find('}') {
+                    let raw = pattern[i + 3..i + 3 + rel].trim();
+                    let stripped = raw.strip_prefix('^').unwrap_or(raw).trim();
+                    if is_deferred_user_prop(stripped) {
+                        let probe = format!("\\p{{{}}}", stripped);
+                        let (norm_p, _, _, _, _) = normalize_perl_regex(&probe, RegexFlags::default());
+                        if norm_p.contains("__PerlDeferredProp") {
+                            let s = stripped.to_owned();
+                            if !out.contains(&s) {
+                                out.push(s);
+                            }
+                        }
+                    }
+                    i += 3 + rel + 1;
+                    continue;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.into_boxed_slice())
+    }
 }
 
 /// Returns `true` if a `\p{...}` / `\P{...}` body contains `::` (package-qualified
@@ -12088,6 +13138,7 @@ impl CompiledRegex {
                 capture_names: Vec::new(),
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
         if pattern.contains("(?{") || pattern.contains("(??{") {
@@ -12128,6 +13179,7 @@ impl CompiledRegex {
                     capture_names: cap_names,
                     literal_needle: None,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 });
             }
         }
@@ -12142,6 +13194,7 @@ impl CompiledRegex {
                     capture_names: Vec::new(),
                     literal_needle: None,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 });
             }
         }
@@ -12153,6 +13206,23 @@ impl CompiledRegex {
             validate_perl_regex_strict(pattern, flags)?;
             if pattern.contains("[:") {
                 validate_strict_false_posix_range(pattern)?;
+            }
+        }
+
+        if (pattern.contains(r"\p{") || pattern.contains(r"\P{"))
+            && !pattern.contains("(?[")
+            && !pattern.contains("(*")
+        {
+            if let Some(prop) = try_compile_standalone_uniprop(pattern, flags) {
+                return Ok(Self {
+                    pattern: pattern.to_owned(),
+                    flags,
+                    backend: RegexBackend::StandaloneUniProp(prop),
+                    capture_names: Vec::new(),
+                    literal_needle: None,
+                    capture_locs: std::cell::RefCell::new(None),
+                    deferred_user_props: None,
+                });
             }
         }
 
@@ -12177,6 +13247,7 @@ impl CompiledRegex {
                     }
                 }
             }
+            let inner_deferred = inner.deferred_user_props.clone();
             return Ok(Self {
                 pattern: pattern.to_owned(),
                 flags,
@@ -12188,6 +13259,7 @@ impl CompiledRegex {
                 capture_names: logical_names,
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+                deferred_user_props: inner_deferred,
             });
         }
         let pattern: &str = pre_pat.as_ref();
@@ -12211,6 +13283,7 @@ impl CompiledRegex {
                     capture_names: Vec::new(),
                     literal_needle: None,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 });
             }
         }
@@ -12231,6 +13304,7 @@ impl CompiledRegex {
                 capture_names: Vec::new(),
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12256,6 +13330,7 @@ impl CompiledRegex {
                     capture_names: Vec::new(),
                     literal_needle: None,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 });
             }
         }
@@ -12268,6 +13343,7 @@ impl CompiledRegex {
                 capture_names: vec![None],
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12279,6 +13355,7 @@ impl CompiledRegex {
                 capture_names: vec![None, None],
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12290,6 +13367,7 @@ impl CompiledRegex {
                 capture_names: vec![None, None],
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12301,6 +13379,7 @@ impl CompiledRegex {
                 capture_names: cap_names,
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12312,6 +13391,7 @@ impl CompiledRegex {
                 capture_names: Vec::new(),
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12323,6 +13403,7 @@ impl CompiledRegex {
                 capture_names: Vec::new(),
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12340,6 +13421,7 @@ impl CompiledRegex {
                     capture_names: Vec::new(),
                     literal_needle: None,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 });
             }
         }
@@ -12352,6 +13434,7 @@ impl CompiledRegex {
                 capture_names: cap_names,
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12363,6 +13446,7 @@ impl CompiledRegex {
                 capture_names: cap_names,
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12374,6 +13458,7 @@ impl CompiledRegex {
                 capture_names: Vec::new(),
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12391,6 +13476,7 @@ impl CompiledRegex {
                     capture_names: Vec::new(),
                     literal_needle: None,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 });
             }
         }
@@ -12403,6 +13489,7 @@ impl CompiledRegex {
                 capture_names: cap_names,
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12414,6 +13501,7 @@ impl CompiledRegex {
                 capture_names: cap_names,
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12425,6 +13513,7 @@ impl CompiledRegex {
                 capture_names: cap_names,
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12436,6 +13525,7 @@ impl CompiledRegex {
                 capture_names: cap_names,
                 literal_needle: None,
                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
             });
         }
 
@@ -12467,12 +13557,18 @@ impl CompiledRegex {
                     capture_names: vec![None; num_caps],
                     literal_needle: None,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 });
             }
         }
 
         let (normalized, perl_capture_names, needs_fancy, mut needs_perl_vm, has_huge_quant) =
             normalize_perl_regex(pattern, flags);
+        let deferred_user_props = if normalized.contains("__PerlDeferredProp") {
+            collect_deferred_user_props(pattern)
+        } else {
+            None
+        };
 
         if let Some(err_msg) = normalized
             .strip_prefix("(?@PERL_ERR:")
@@ -12596,6 +13692,7 @@ impl CompiledRegex {
                     capture_names,
                     literal_needle,
                     capture_locs: std::cell::RefCell::new(None),
+                    deferred_user_props,
                 });
             }
         }
@@ -12649,6 +13746,7 @@ impl CompiledRegex {
                         capture_names,
                         literal_needle,
                         capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                     });
                 }
             } else if can_ascii_first {
@@ -12684,6 +13782,7 @@ impl CompiledRegex {
                             capture_names,
                             literal_needle,
                             capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                         });
                     }
                 }
@@ -12717,6 +13816,7 @@ impl CompiledRegex {
                         capture_names,
                         literal_needle,
                         capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                     });
                 }
             }
@@ -12758,6 +13858,7 @@ impl CompiledRegex {
                         capture_names,
                         literal_needle,
                         capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                     });
                 }
                 Err(regex::Error::CompiledTooBig(limit)) => {
@@ -12777,6 +13878,7 @@ impl CompiledRegex {
                                 capture_names,
                                 literal_needle,
                                 capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                             });
                         }
                         if !has_large_brace_quant(pattern, 64) {
@@ -12811,6 +13913,7 @@ impl CompiledRegex {
                                     capture_names,
                                     literal_needle,
                                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                                 });
                             }
                         }
@@ -12874,6 +13977,7 @@ impl CompiledRegex {
                         capture_names,
                         literal_needle,
                         capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                     });
                 }
             }
@@ -12904,6 +14008,7 @@ impl CompiledRegex {
                     capture_names,
                     literal_needle,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 });
             }
         }
@@ -12923,6 +14028,7 @@ impl CompiledRegex {
                     capture_names,
                     literal_needle,
                     capture_locs: std::cell::RefCell::new(None),
+                    deferred_user_props,
                 });
             }
         }
@@ -12960,6 +14066,7 @@ impl CompiledRegex {
                     capture_names,
                     literal_needle,
                     capture_locs: std::cell::RefCell::new(None),
+        deferred_user_props: None,
                 })
             }
             Err(e) => {
@@ -12998,6 +14105,7 @@ impl CompiledRegex {
                 | RegexBackend::LiteralG(_)
                 | RegexBackend::LiteralSuffix(_)
                 | RegexBackend::UnicodeProp { .. }
+                | RegexBackend::StandaloneUniProp(_)
                 | RegexBackend::NonGreedyDelimited { .. }
                 | RegexBackend::AltRepeat { .. }
                 | RegexBackend::AnchoredToken(_)
@@ -13020,6 +14128,10 @@ impl CompiledRegex {
                 | RegexBackend::Fast(_)
                 | RegexBackend::FastTrailingNl { .. }
         ) || matches!(&self.backend, RegexBackend::Mini(m) | RegexBackend::AnchoredGMini(m) if m.is_linear)
+    }
+
+    pub fn deferred_user_props(&self) -> &[String] {
+        self.deferred_user_props.as_deref().unwrap_or(&[])
     }
 
     pub fn to_perl_string(&self) -> String {
@@ -13247,6 +14359,21 @@ impl CompiledRegex {
                     }
                     None
                 }
+            }
+            RegexBackend::StandaloneUniProp(prop) => {
+                let hay = text.as_bytes();
+                let mut pos = start_byte;
+                while let Some((cp, clen)) = decode_perl_cp_at(text, hay, pos) {
+                    if prop.matches_cp(cp) {
+                        return Some(MatchResult {
+                            full_span: (pos, pos + clen),
+                            captures: Vec::new(),
+                            named: Vec::new(),
+                        });
+                    }
+                    pos += clen;
+                }
+                None
             }
             RegexBackend::UnicodeProp {
                 kind,
@@ -15696,6 +16823,170 @@ pub fn count_tr_only(input: &str, search: &str, flags: RegexFlags) -> usize {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn decode_tr_escape_cps(cps: &[u64], i: &mut usize) -> u64 {
+    *i += 1;
+    let c = cps[*i];
+    match c {
+        0x6E /* 'n' */ => b'\n' as u64,
+        0x72 /* 'r' */ => b'\r' as u64,
+        0x74 /* 't' */ => b'\t' as u64,
+        0x66 /* 'f' */ => 0x0c,
+        0x62 /* 'b' */ => 0x08,
+        0x61 /* 'a' */ => 0x07,
+        0x65 /* 'e' */ => 0x1b,
+        0x30 /* '0' */ => {
+            let mut val = 0u64;
+            let mut count = 0usize;
+            while count < 3 && *i + 1 < cps.len() && (0x30..=0x37).contains(&cps[*i + 1]) {
+                *i += 1;
+                val = (val << 3) | (cps[*i] - 0x30);
+                count += 1;
+            }
+            val
+        }
+        0x78 /* 'x' */ => {
+            if *i + 2 < cps.len() {
+                let d1 = char::from_u32(cps[*i + 1] as u32).and_then(|ch| ch.to_digit(16));
+                let d2 = char::from_u32(cps[*i + 2] as u32).and_then(|ch| ch.to_digit(16));
+                if let (Some(h1), Some(h2)) = (d1, d2) {
+                    *i += 2;
+                    return ((h1 << 4) | h2) as u64;
+                }
+            }
+            0
+        }
+        other => other,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn expand_tr_spec_cps(spec: &str) -> Vec<u64> {
+    let hay = spec.as_bytes();
+    let mut cps = Vec::with_capacity(spec.len());
+    let mut pos = 0usize;
+    while let Some((cp, clen)) = decode_perl_cp_at(spec, hay, pos) {
+        cps.push(cp);
+        pos += clen;
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < cps.len() {
+        let c = if cps[i] == b'\\' as u64 && i + 1 < cps.len() {
+            decode_tr_escape_cps(&cps, &mut i)
+        } else {
+            cps[i]
+        };
+        if i + 2 < cps.len() && cps[i + 1] == b'-' as u64 {
+            let end_c = if cps[i + 2] == b'\\' as u64 && i + 3 < cps.len() {
+                i += 2;
+                decode_tr_escape_cps(&cps, &mut i)
+            } else {
+                i += 2;
+                cps[i]
+            };
+            if c <= end_c && end_c - c <= 0x20_0000 {
+                for code in c..=end_c {
+                    out.push(code);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn apply_tr_ext_utf8(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
+    let s_cps = expand_tr_spec_cps(search);
+    let r_cps = expand_tr_spec_cps(replace);
+    let mut map: FxHashMap<u64, Option<u64>> = FxHashMap::default();
+
+    for (idx, &sc) in s_cps.iter().enumerate() {
+        let rc = if idx < r_cps.len() {
+            Some(r_cps[idx])
+        } else if flags.translit_del {
+            None
+        } else {
+            r_cps.last().copied().or(Some(sc))
+        };
+        map.entry(sc).or_insert(rc);
+    }
+
+    let sorted_s: Vec<u64> = if flags.translit_comp && !r_cps.is_empty() {
+        let mut v = s_cps.clone();
+        v.sort_unstable();
+        v.dedup();
+        v
+    } else {
+        Vec::new()
+    };
+
+    let mut out = String::with_capacity(input.len());
+    let mut count = 0usize;
+    let mut last_translit: Option<u64> = None;
+    let hay = input.as_bytes();
+    let mut pos = 0usize;
+
+    while let Some((cp, clen)) = decode_perl_cp_at(input, hay, pos) {
+        pos += clen;
+        let in_search = map.contains_key(&cp);
+        if flags.translit_comp {
+            if !in_search {
+                count += 1;
+                let replacement = if r_cps.is_empty() {
+                    if flags.translit_del {
+                        continue;
+                    }
+                    cp
+                } else {
+                    let less_in_s = sorted_s.partition_point(|&x| x < cp) as u64;
+                    let comp_idx = cp.saturating_sub(less_in_s);
+                    if (comp_idx as usize) < r_cps.len() && comp_idx <= usize::MAX as u64 {
+                        r_cps[comp_idx as usize]
+                    } else if flags.translit_del {
+                        continue;
+                    } else {
+                        r_cps[r_cps.len() - 1]
+                    }
+                };
+                if flags.translit_squash && last_translit == Some(replacement) {
+                    continue;
+                }
+                encode_perl_cp(replacement, &mut out);
+                last_translit = Some(replacement);
+            } else {
+                encode_perl_cp(cp, &mut out);
+                last_translit = None;
+            }
+        } else if let Some(&replacement_opt) = map.get(&cp) {
+            count += 1;
+            match replacement_opt {
+                None => continue,
+                Some(replacement) => {
+                    if flags.translit_squash && last_translit == Some(replacement) {
+                        continue;
+                    }
+                    encode_perl_cp(replacement, &mut out);
+                    last_translit = Some(replacement);
+                }
+            }
+        } else {
+            encode_perl_cp(cp, &mut out);
+            last_translit = None;
+        }
+    }
+    (out, count)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
     // Fast ASCII stack-table path: zero FxHashMap / Vec<char> allocation.
     if input.is_ascii() && search.is_ascii() && replace.is_ascii() {
@@ -15762,6 +17053,13 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
             }
             return (unsafe { String::from_utf8_unchecked(out) }, count);
         }
+    }
+
+    if contains_ext_utf8_sentinel(input)
+        || contains_ext_utf8_sentinel(search)
+        || contains_ext_utf8_sentinel(replace)
+    {
+        return apply_tr_ext_utf8(input, search, replace, flags);
     }
 
     let s_chars = expand_tr_spec(search);
@@ -16393,5 +17691,87 @@ mod tests {
         assert_eq!(w_ba.len(), 1);
         assert_eq!(w_ba[0].0, "regexp");
         assert!(w_ba[0].1.contains("Using /u for '\\b{g}' instead of /a"));
+    }
+
+    #[test]
+    fn r10_lane7_fold_uniprops_tr_warnings_and_lt_gt() {
+        let m_str = |pat: &str, flags: &str, text: &str| -> Option<String> {
+            let rx = CompiledRegex::compile(pat, RegexFlags::from_str(flags)).expect("compile");
+            rx.find_from(text, 0).map(|m| text[m.full_span.0..m.full_span.1].to_owned())
+        };
+
+        // 1. uni/fold.t single-literal bracket class folds under /iu & #1108 (:ŉ: !~ /:[_ʼn]:/i)
+        assert_eq!(m_str(":[s][s]:", "iu", ":ß:"), Some(":ß:".to_owned()));
+        assert_eq!(m_str(":[s]s:", "iu", ":ß:"), Some(":ß:".to_owned()));
+        assert_eq!(m_str(":s[s]:", "iu", ":ß:"), Some(":ß:".to_owned()));
+        assert_eq!(m_str(":[s][s]:", "iu", ":ẞ:"), Some(":ẞ:".to_owned()));
+        assert_eq!(m_str(":[i][\u{0307}]:", "iu", ":İ:"), Some(":İ:".to_owned()));
+        assert_eq!(m_str(":[ι][\u{0308}][\u{0301}]:", "iu", ":ΐ:"), Some(":ΐ:".to_owned()));
+        assert_eq!(m_str(":ι[\u{0308}]\u{0301}:", "iu", ":ΐ:"), Some(":ΐ:".to_owned()));
+        // Quantified single-literal class must NOT merge with adjacent literal
+        assert_eq!(m_str("[s]+s", "iu", "ß"), None);
+        assert_eq!(m_str("[s][s]+", "iu", "ß"), None);
+        // Multi-char uppercase expansion of U+0149 must NOT match single-char class
+        assert_eq!(m_str(":[_\u{02BC}n]:", "i", ":\u{0149}:"), None);
+        assert_eq!(m_str(":[_\u{02BC}]:", "i", ":\u{0149}:"), None);
+
+        // 2. Perl `\<` and `\>` are literal `<` and `>` (NOT Rust regex-syntax word boundaries)
+        let warn_msg = "Useless (?g) - use /g modifier in regex; marked by <-- HERE in m/(?g <-- HERE )\\x{100}/ at (eval 1) line 1.";
+        let warn_pat = r"(?^:Useless\ \(\?g\)\ \-\ use\ \/g\ modifier\ in\ regex\;\ marked\ by\ \<\-\-\ HERE\ in\ m\/\(\?g\ \<\-\-\ HERE\ \)\\x\{100\}\/\ at\ )";
+        assert!(m_str(warn_pat, "", warn_msg).is_some());
+        assert_eq!(
+            m_str(r"(?^:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\<b)", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"),
+            None
+        );
+        assert_eq!(
+            m_str(r"(?^:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\<b)", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa<b"),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa<b".to_owned())
+        );
+
+        // 3. StandaloneUniProp O(log N) fast backend + deferred_user_props() API
+        let rx_age = CompiledRegex::compile(r"\p{Age=v11}", RegexFlags::default()).unwrap();
+        assert!(matches!(rx_age.backend, RegexBackend::StandaloneUniProp(_)));
+        assert!(rx_age.find_from("\u{FFFD}", 0).is_some());
+        assert!(rx_age.find_from("\u{10000}", 0).is_none());
+        let rx_neg = CompiledRegex::compile(r"\P{^Age=v11}", RegexFlags::default()).unwrap();
+        assert!(matches!(rx_neg.backend, RegexBackend::StandaloneUniProp(_)));
+        assert!(rx_neg.find_from("\u{FFFD}", 0).is_some());
+        let rx_def = CompiledRegex::compile(r"\p{InKana}", RegexFlags::default()).unwrap();
+        assert_eq!(rx_def.deferred_user_props(), &["InKana".to_owned()]);
+        let rx_def2 = CompiledRegex::compile(r"\p{Foo::IsBar}", RegexFlags::default()).unwrap();
+        assert_eq!(rx_def2.deferred_user_props(), &["Foo::IsBar".to_owned()]);
+        assert!(rx_age.deferred_user_props().is_empty());
+
+        // 4. apply_tr with EXT_UTF8_PREFIX surrogates (op/tr.t #229)
+        let mut s_surr = String::new();
+        encode_perl_cp(0xD800, &mut s_surr);
+        s_surr.push('\u{FFFF}');
+        let mut tr_flags = RegexFlags::default();
+        tr_flags.translit_comp = true;
+        let (tr_out, tr_cnt) = apply_tr(&s_surr, "\0", "A", tr_flags);
+        assert_eq!(tr_out, "AA");
+        assert_eq!(tr_cnt, 2);
+
+        // 5. Extended collect_regex_compile_warnings (re/regexp.t #1533/#1534 & re/reg_mesg.t)
+        let w_c1 = collect_regex_compile_warnings(r"\c`", RegexFlags::default());
+        assert!(w_c1.iter().any(|(cat, m)| *cat == "syntax" && m.contains(r#""\c`" is more clearly written simply as "\ ""#)));
+        let w_c2 = collect_regex_compile_warnings(r"\c1", RegexFlags::default());
+        assert!(w_c2.iter().any(|(cat, m)| *cat == "syntax" && m.contains(r#""\c1" is more clearly written simply as "q""#)));
+        let w_null = collect_regex_compile_warnings(r"\b*\x{100}", RegexFlags::default());
+        assert!(w_null.iter().any(|(cat, m)| *cat == "regexp" && m.contains(r"\b* matches null string many times")));
+        let w_nm = collect_regex_compile_warnings(r"x{3,1}", RegexFlags::default());
+        assert!(w_nm.iter().any(|(cat, m)| *cat == "regexp" && m.contains("Quantifier {n,m} with n > m can't match")));
+        let w_q = collect_regex_compile_warnings(r"a{1,1}?", RegexFlags::default());
+        assert!(w_q.iter().any(|(cat, m)| *cat == "regexp" && m.contains("Useless use of greediness modifier '?'")));
+        let w_oct = collect_regex_compile_warnings(r"\08", RegexFlags::default());
+        assert!(w_oct.iter().any(|(cat, m)| *cat == "digit" && m.contains("Non-octal character '8'")));
+        let w_hex = collect_regex_compile_warnings(r"\xAG", RegexFlags::default());
+        assert!(w_hex.iter().any(|(cat, m)| *cat == "digit" && m.contains("Non-hex character 'G'")));
+        let mut strict_flags = RegexFlags::default();
+        strict_flags.strict = true;
+        let w_strict_empty = collect_regex_compile_warnings(r"(?)", strict_flags);
+        assert!(w_strict_empty.iter().any(|(cat, m)| *cat == "regexp" && m.contains("Empty (?) without any modifiers")));
+        let w_strict_ascii = collect_regex_compile_warnings(r"[A-a]", strict_flags);
+        assert!(w_strict_ascii.iter().any(|(cat, m)| *cat == "regexp" && m.contains("Ranges of ASCII printables")));
     }
 }

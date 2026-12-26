@@ -449,6 +449,14 @@ fn match_mini_prop_raw(ch: char, kind: MiniPropKind) -> bool {
 }
 
 #[inline]
+fn single_char_case<I: Iterator<Item = char>>(mut it: I, fallback: char) -> char {
+    match (it.next(), it.next()) {
+        (Some(c), None) => c,
+        _ => fallback,
+    }
+}
+
+#[inline]
 fn match_mini_prop(ch: char, kind: MiniPropKind, ci: bool) -> bool {
     if match_mini_prop_raw(ch, kind) {
         return true;
@@ -465,15 +473,13 @@ fn match_mini_prop(ch: char, kind: MiniPropKind, ci: bool) -> bool {
                 | MiniPropKind::Uppercase
         )
     {
-        if let Some(lc) = ch.to_lowercase().next() {
-            if lc != ch && match_mini_prop_raw(lc, kind) {
-                return true;
-            }
+        let lc = single_char_case(ch.to_lowercase(), ch);
+        if lc != ch && match_mini_prop_raw(lc, kind) {
+            return true;
         }
-        if let Some(uc) = ch.to_uppercase().next() {
-            if uc != ch && match_mini_prop_raw(uc, kind) {
-                return true;
-            }
+        let uc = single_char_case(ch.to_uppercase(), ch);
+        if uc != ch && match_mini_prop_raw(uc, kind) {
+            return true;
         }
     }
     false
@@ -535,7 +541,7 @@ fn parse_ext_utf8_sentinel_cold(s: &str) -> Option<(u64, usize)> {
 /// Handles `EXT_UTF8_PREFIX` sentinels for surrogates (`0xD800..=0xDFFF`) and above-Unicode
 /// (`> 0x10FFFF`) code points as single atomic characters with zero fast-path overhead.
 #[inline]
-fn decode_perl_cp_at(text: &str, hay: &[u8], pos: usize) -> Option<(u64, usize)> {
+pub fn decode_perl_cp_at(text: &str, hay: &[u8], pos: usize) -> Option<(u64, usize)> {
     if pos >= hay.len() {
         return None;
     }
@@ -555,6 +561,27 @@ fn decode_perl_cp_at(text: &str, hay: &[u8], pos: usize) -> Option<(u64, usize)>
     }
     let ch = text[pos..].chars().next()?;
     Some((ch as u64, ch.len_utf8()))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn encode_perl_cp(cp: u64, out: &mut String) {
+    if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
+        if let Some(ch) = char::from_u32(cp as u32) {
+            out.push(ch);
+            return;
+        }
+    }
+    use std::fmt::Write;
+    out.push_str(EXT_UTF8_PREFIX);
+    let _ = write!(out, "{:x}", cp);
+    out.push(EXT_UTF8_SUFFIX);
+}
+
+#[inline]
+pub fn contains_ext_utf8_sentinel(s: &str) -> bool {
+    s.contains(EXT_UTF8_PREFIX)
 }
 
 #[inline]
@@ -888,8 +915,8 @@ impl MiniClass {
                         if scf < 256 {
                             false
                         } else {
-                            let lc = ch.to_lowercase().next().unwrap_or(ch) as u32;
-                            let uc = ch.to_uppercase().next().unwrap_or(ch) as u32;
+                            let lc = single_char_case(ch.to_lowercase(), ch) as u32;
+                            let uc = single_char_case(ch.to_uppercase(), ch) as u32;
                             let peers = simple_casefold_peers(cp);
                             self.ranges.iter().any(|&(lo, hi)| {
                                 (lc >= 256 && lc >= lo && lc <= hi)
@@ -914,8 +941,8 @@ impl MiniClass {
                             || (ch == '\u{212A}'
                                 && (self.table[b'k' as usize] || self.table[b'K' as usize])));
                     ascii_fold || {
-                        let lc = ch.to_lowercase().next().unwrap_or(ch) as u32;
-                        let uc = ch.to_uppercase().next().unwrap_or(ch) as u32;
+                        let lc = single_char_case(ch.to_lowercase(), ch) as u32;
+                        let uc = single_char_case(ch.to_uppercase(), ch) as u32;
                         let scf = simple_casefold_non_ascii(ch) as u32;
                         let peers = simple_casefold_peers(cp);
                         self.ranges.iter().any(|&(lo, hi)| {
@@ -1305,6 +1332,59 @@ fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
                 let cp = u32::from_str_radix(&pattern[i + 2..i + 4], 16).ok()?;
                 return Some((cp, i + 4));
             }
+        }
+        return None;
+    }
+    if bytes[i] == b'[' {
+        // Non-negated single-literal character class `[c]` (e.g. `[s]`, `[\x{0308}]`):
+        // Perl 5 regcomp simplifies single-literal classes to plain literals so multi-char
+        // Unicode case-folds match across `[s][s]`, `[s]s`, `s[s]`, `[ι][̈][́]`, etc.
+        if bytes.get(i + 1) == Some(&b'^')
+            || bytes.get(i + 1) == Some(&b']')
+            || (bytes.get(i + 1) == Some(&b'[')
+                && matches!(bytes.get(i + 2), Some(b':' | b'.' | b'=')))
+        {
+            return None;
+        }
+        let inner_start = i + 1;
+        if inner_start >= bytes.len() {
+            return None;
+        }
+        let (cp, after_item) = if bytes[inner_start] == b'\\' {
+            if bytes.get(inner_start + 1) == Some(&b'x') {
+                if bytes.get(inner_start + 2) == Some(&b'{') {
+                    let rel = pattern[inner_start + 3..].find('}')?;
+                    let end = inner_start + 3 + rel + 1;
+                    let cleaned: String = pattern[inner_start + 3..inner_start + 3 + rel]
+                        .chars()
+                        .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                        .collect();
+                    let cp = u32::from_str_radix(&cleaned, 16).ok()?;
+                    (cp, end)
+                } else if inner_start + 3 < bytes.len()
+                    && bytes[inner_start + 2].is_ascii_hexdigit()
+                    && bytes[inner_start + 3].is_ascii_hexdigit()
+                {
+                    let cp = u32::from_str_radix(&pattern[inner_start + 2..inner_start + 4], 16).ok()?;
+                    (cp, inner_start + 4)
+                } else {
+                    return None;
+                }
+            } else if let Some(&esc) = bytes.get(inner_start + 1) {
+                if esc.is_ascii_alphanumeric() {
+                    return None;
+                }
+                let ch = pattern[inner_start + 1..].chars().next()?;
+                (ch as u32, inner_start + 1 + ch.len_utf8())
+            } else {
+                return None;
+            }
+        } else {
+            let ch = pattern[inner_start..].chars().next()?;
+            (ch as u32, inner_start + ch.len_utf8())
+        };
+        if bytes.get(after_item) == Some(&b']') {
+            return Some((cp, after_item + 1));
         }
         return None;
     }
@@ -7756,8 +7836,16 @@ pub fn normalize_perl_regex(
             last_was_quant = false;
             last_was_keep = false;
             last_atom_start = out.len();
-            // Positive or negated Unicode multi-char casefold class
+            // Positive or negated Unicode multi-char casefold class / single-literal fold sequence
             if cur_i && ci_expand_count < 16 {
+                if let Some((exp, end_pos)) =
+                    try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode())
+                {
+                    out.push_str(exp);
+                    ci_expand_count += 1;
+                    i = end_pos;
+                    continue;
+                }
                 if let Some((expanded, end_pos)) =
                     try_expand_ci_multifold_class(pattern, i, cur_charset.fold_mode())
                 {
@@ -8309,6 +8397,22 @@ pub fn normalize_perl_regex(
                         out.push(next as char);
                         i += 2;
                     }
+                    continue;
+                }
+                b'<' => {
+                    // Rust `regex-syntax` treats `\<` as a word-start assertion,
+                    // whereas Perl 5 treats `\<` (including from `\Q...\E`) as literal `<`.
+                    last_atom_start = out.len();
+                    out.push_str("\\x3C");
+                    i += 2;
+                    continue;
+                }
+                b'>' => {
+                    // Rust `regex-syntax` treats `\>` as a word-end assertion,
+                    // whereas Perl 5 treats `\>` (including from `\Q...\E`) as literal `>`.
+                    last_atom_start = out.len();
+                    out.push_str("\\x3E");
+                    i += 2;
                     continue;
                 }
                 _ => {
@@ -9494,6 +9598,191 @@ fn parse_perl_nv(raw: &str) -> Option<(i64, i64)> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum StandaloneUniPropKind {
+    SingleRange(u32, u32),
+    PackedU32(&'static [u32]),
+    PackedU32Filtered {
+        data: &'static [u32],
+        add: &'static [u32],
+        exclude: &'static [(u32, u32)],
+    },
+    GcMask(u32),
+    Trans {
+        table: &'static [u32],
+        target_cls: u8,
+        hangul_mode: u8,
+    },
+    PresentIn(u8),
+    IdTypeBit(u16),
+    DtNonCanonical,
+    Special(MiniPropKind),
+    Always,
+    Never,
+}
+
+#[derive(Clone, Copy)]
+pub struct StandaloneUniProp {
+    kind: StandaloneUniPropKind,
+    neg: bool,
+}
+
+#[inline]
+fn in_packed_u32(data: &[u32], cp: u32) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let mut lo_idx = 0usize;
+    let mut hi_idx = data.len();
+    while lo_idx < hi_idx {
+        let mid = lo_idx + (hi_idx - lo_idx) / 2;
+        let idx = if mid > 0 && (data[mid - 1] & 0x8000_0000) != 0 {
+            mid - 1
+        } else {
+            mid
+        };
+        let v = data[idx];
+        let (r_lo, r_hi, next_idx) = if (v & 0x8000_0000) != 0 {
+            (v & 0x7FFF_FFFF, data[idx + 1], idx + 2)
+        } else {
+            (v, v, idx + 1)
+        };
+        if cp < r_lo {
+            hi_idx = idx;
+        } else if cp > r_hi {
+            lo_idx = next_idx;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn lookup_trans_cls(table: &[u32], cp: u32) -> Option<u8> {
+    if table.is_empty() {
+        return None;
+    }
+    let key = cp << 8;
+    let idx = match table.binary_search_by(|&entry| (entry & !0xFFu32).cmp(&key)) {
+        Ok(i) => i,
+        Err(0) => return None,
+        Err(i) => i - 1,
+    };
+    Some((table[idx] & 0xFF) as u8)
+}
+
+impl StandaloneUniProp {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn matches_cp(&self, cp: u64) -> bool {
+        let hit = match self.kind {
+            StandaloneUniPropKind::Always => true,
+            StandaloneUniPropKind::Never => false,
+            StandaloneUniPropKind::Special(kind) => match_mini_prop_cp(cp, kind, false),
+            StandaloneUniPropKind::GcMask(mask) => {
+                let cls = crate::unidata::gc_class_of_cp(cp);
+                (mask & (1u32 << cls)) != 0
+            }
+            StandaloneUniPropKind::SingleRange(lo, hi) => {
+                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                    false
+                } else {
+                    let c = cp as u32;
+                    c >= lo && c <= hi
+                }
+            }
+            StandaloneUniPropKind::PackedU32(data) => {
+                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                    false
+                } else {
+                    in_packed_u32(data, cp as u32)
+                }
+            }
+            StandaloneUniPropKind::PackedU32Filtered { data, add, exclude } => {
+                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                    false
+                } else {
+                    let c = cp as u32;
+                    add.contains(&c)
+                        || (in_packed_u32(data, c)
+                            && !exclude.iter().any(|&(l, h)| c >= l && c <= h))
+                }
+            }
+            StandaloneUniPropKind::Trans {
+                table,
+                target_cls,
+                hangul_mode,
+            } => {
+                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                    false
+                } else {
+                    let c = cp as u32;
+                    if (hangul_mode == 1 && (target_cls == GCB_LV || target_cls == GCB_LVT))
+                        || (hangul_mode == 2 && (target_cls == LB_H2 || target_cls == LB_H3))
+                        || (hangul_mode == 3 && (target_cls == 4 || target_cls == 5))
+                    {
+                        if (0xAC00..=0xD7A3).contains(&c) {
+                            let is_lv = (hangul_mode == 1 && target_cls == GCB_LV)
+                                || (hangul_mode == 2 && target_cls == LB_H2)
+                                || (hangul_mode == 3 && target_cls == 4);
+                            if is_lv {
+                                (c - 0xAC00) % 28 == 0
+                            } else {
+                                (c - 0xAC00) % 28 != 0
+                            }
+                        } else {
+                            false
+                        }
+                    } else if hangul_mode != 0 && target_cls == 0 && (0xAC00..=0xD7A3).contains(&c) {
+                        false
+                    } else {
+                        lookup_trans_cls(table, c) == Some(target_cls)
+                    }
+                }
+            }
+            StandaloneUniPropKind::PresentIn(target_age) => {
+                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                    false
+                } else if let Some(cls) = lookup_trans_cls(&crate::unidata::AGE_TRANS[..], cp as u32) {
+                    if target_age == 0 {
+                        cls == 0
+                    } else {
+                        cls >= 1 && cls <= target_age
+                    }
+                } else {
+                    false
+                }
+            }
+            StandaloneUniPropKind::IdTypeBit(bit) => {
+                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                    false
+                } else if let Some(combo) = lookup_trans_cls(&crate::unidata::ID_TYPE_TRANS[..], cp as u32) {
+                    (crate::unidata::ID_TYPE_MASKS[combo as usize] & bit) != 0
+                } else {
+                    false
+                }
+            }
+            StandaloneUniPropKind::DtNonCanonical => {
+                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                    false
+                } else if let Some(cls) = lookup_trans_cls(&crate::unidata::DT_TRANS[..], cp as u32) {
+                    cls != 0 && cls != 12
+                } else {
+                    false
+                }
+            }
+        };
+        hit != self.neg
+    }
+}
+
+enum UniPropSink<'a> {
+    String(&'a mut String),
+    Direct(Option<StandaloneUniProp>),
+}
+
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -9514,7 +9803,70 @@ fn emit_class_body(body: &str, neg: bool, in_char_class: bool, out: &mut String)
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, out: &mut String) {
+fn emit_class_body_sink(body: &str, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
+    match sink {
+        UniPropSink::String(out) => emit_class_body(body, neg, in_char_class, out),
+        UniPropSink::Direct(slot) => {
+            *slot = match body {
+                r"\s\S" => Some(StandaloneUniProp {
+                    kind: StandaloneUniPropKind::Always,
+                    neg,
+                }),
+                r"\x00-\x7F" => Some(StandaloneUniProp {
+                    kind: StandaloneUniPropKind::SingleRange(0, 0x7F),
+                    neg,
+                }),
+                "0-9" => Some(StandaloneUniProp {
+                    kind: StandaloneUniPropKind::SingleRange(b'0' as u32, b'9' as u32),
+                    neg,
+                }),
+                "A-Z" => Some(StandaloneUniProp {
+                    kind: StandaloneUniPropKind::SingleRange(b'A' as u32, b'Z' as u32),
+                    neg,
+                }),
+                "a-z" => Some(StandaloneUniProp {
+                    kind: StandaloneUniPropKind::SingleRange(b'a' as u32, b'z' as u32),
+                    neg,
+                }),
+                r"\x21-\x7E" => Some(StandaloneUniProp {
+                    kind: StandaloneUniPropKind::SingleRange(0x21, 0x7E),
+                    neg,
+                }),
+                r"\x20-\x7E" => Some(StandaloneUniProp {
+                    kind: StandaloneUniPropKind::SingleRange(0x20, 0x7E),
+                    neg,
+                }),
+                _ => None,
+            };
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_empty_class_sink(neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
+    match sink {
+        UniPropSink::String(out) => {
+            if neg {
+                emit_class_body(r"\s\S", false, in_char_class, out);
+            } else {
+                out.push_str(r"[^\s\S]");
+            }
+        }
+        UniPropSink::Direct(slot) => {
+            *slot = Some(StandaloneUniProp {
+                kind: StandaloneUniPropKind::Never,
+                neg,
+            });
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     // Surrogate-only blocks (D800..=DFFF): emit sentinel-aware MiniProg property names
     // so surrogates encoded via EXT_UTF8_PREFIX match accurately in MiniProg.
     if lo >= 0xD800 && hi <= 0xDFFF {
@@ -9524,17 +9876,21 @@ fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, out: &mut
             (0xDC00, 0xDFFF) => "__PerlLowSurrogates",
             (0xD800, 0xDFFF) => "__PerlSurrogate",
             _ => {
-                if neg {
-                    emit_class_body(r"\s\S", false, in_char_class, out);
-                } else {
-                    out.push_str(r"[^\s\S]");
-                }
+                emit_empty_class_sink(neg, in_char_class, sink);
                 return;
             }
         };
-        emit_prop_name(pname, neg, out);
+        emit_prop_name(pname, neg, sink);
         return;
     }
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: StandaloneUniPropKind::SingleRange(lo, hi),
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     let mut body = String::with_capacity(24);
     let push_r = |a: u32, b: u32, dst: &mut String| {
         if a == b {
@@ -9559,8 +9915,16 @@ fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, out: &mut
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_packed_ranges(slice: (usize, usize), neg: bool, in_char_class: bool, out: &mut String) {
+fn emit_packed_ranges(slice: (usize, usize), neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     let data = &NV_PACKED_RANGES[slice.0..slice.0 + slice.1];
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: StandaloneUniPropKind::PackedU32(data),
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     let mut body = String::with_capacity(data.len() * 8);
     let mut k = 0usize;
     while k < data.len() {
@@ -9641,11 +10005,19 @@ fn append_gc_mask_body(mask: u32, body: &mut String) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_gc_mask(mask: u32, neg: bool, in_char_class: bool, out: &mut String) {
+fn emit_gc_mask(mask: u32, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if mask == (1u32 << 27) {
-        emit_prop_name("__PerlSurrogate", neg, out);
+        emit_prop_name("__PerlSurrogate", neg, sink);
         return;
     }
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: StandaloneUniPropKind::GcMask(mask),
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     let mut body = String::with_capacity(256);
     append_gc_mask_body(mask, &mut body);
     if body.is_empty() {
@@ -9662,45 +10034,45 @@ fn emit_gc_mask(mask: u32, neg: bool, in_char_class: bool, out: &mut String) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_script_id(sc_id: u8, is_scx: bool, neg: bool, in_char_class: bool, out: &mut String) {
+fn emit_script_id(sc_id: u8, is_scx: bool, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if is_scx {
         if let Some(sl) = crate::unidata::lookup_scx_override(sc_id) {
-            emit_u32_packed_slice(sl, neg, in_char_class, out);
+            emit_u32_packed_slice(sl, neg, in_char_class, sink);
             return;
         }
     }
-    emit_trans_class(&crate::unidata::SC_TRANS[..], sc_id, 0, neg, in_char_class, out);
+    emit_trans_class(&crate::unidata::SC_TRANS[..], sc_id, 0, neg, in_char_class, sink);
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_native_prop(canon_name: &str, neg: bool, in_char_class: bool, out: &mut String) -> bool {
+fn emit_native_prop(canon_name: &str, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) -> bool {
     match canon_name {
         "any" | "unicode" => {
-            emit_prop_name("__PerlUnicodeAny", neg, out);
+            emit_prop_name("__PerlUnicodeAny", neg, sink);
             return true;
         }
         "all" => {
-            emit_prop_name("__PerlAll", neg, out);
+            emit_prop_name("__PerlAll", neg, sink);
             return true;
         }
         "ascii" => {
-            emit_class_body(r"\x00-\x7F", neg, in_char_class, out);
+            emit_class_body_sink(r"\x00-\x7F", neg, in_char_class, sink);
             return true;
         }
         _ => {}
     }
     if let Some(mask) = crate::unidata::lookup_gc_mask(canon_name) {
-        emit_gc_mask(mask, neg, in_char_class, out);
+        emit_gc_mask(mask, neg, in_char_class, sink);
         return true;
     }
     if let Some(sl) = crate::unidata::lookup_bin_prop(canon_name) {
-        emit_u32_packed_slice(sl, neg, in_char_class, out);
+        emit_u32_packed_slice(sl, neg, in_char_class, sink);
         return true;
     }
     if let Some(sc_id) = crate::unidata::lookup_script_id(canon_name) {
-        emit_script_id(sc_id, false, neg, in_char_class, out);
+        emit_script_id(sc_id, false, neg, in_char_class, sink);
         return true;
     }
     false
@@ -9709,10 +10081,29 @@ fn emit_native_prop(canon_name: &str, neg: bool, in_char_class: bool, out: &mut 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_prop_name(name: &str, neg: bool, out: &mut String) {
-    out.push_str(if neg { r"\P{" } else { r"\p{" });
-    out.push_str(name);
-    out.push('}');
+fn emit_prop_name(name: &str, neg: bool, sink: &mut UniPropSink<'_>) {
+    match sink {
+        UniPropSink::String(out) => {
+            out.push_str(if neg { r"\P{" } else { r"\p{" });
+            out.push_str(name);
+            out.push('}');
+        }
+        UniPropSink::Direct(slot) => {
+            let special = match name {
+                "__PerlSurrogate" => Some(MiniPropKind::Surrogate),
+                "__PerlHighSurrogates" => Some(MiniPropKind::HighSurrogates),
+                "__PerlHighPuSurrogates" => Some(MiniPropKind::HighPuSurrogates),
+                "__PerlLowSurrogates" => Some(MiniPropKind::LowSurrogates),
+                "__PerlUnicodeAny" => Some(MiniPropKind::UnicodeAny),
+                "__PerlAll" => Some(MiniPropKind::All),
+                _ => None,
+            };
+            *slot = special.map(|k| StandaloneUniProp {
+                kind: StandaloneUniPropKind::Special(k),
+                neg,
+            });
+        }
+    }
 }
 
 #[cold]
@@ -9744,7 +10135,19 @@ fn push_safe_cp_range(lo: u32, hi: u32, body: &mut String) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_u32_packed_slice(data: &[u32], neg: bool, in_char_class: bool, out: &mut String) {
+fn emit_u32_packed_slice(data: &'static [u32], neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: if data.is_empty() {
+                StandaloneUniPropKind::Never
+            } else {
+                StandaloneUniPropKind::PackedU32(data)
+            },
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     let mut body = String::with_capacity(data.len() * 8);
     let mut k = 0usize;
     while k < data.len() {
@@ -9774,13 +10177,21 @@ fn emit_u32_packed_slice(data: &[u32], neg: bool, in_char_class: bool, out: &mut
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_u32_packed_slice_filtered(
-    data: &[u32],
-    add: &[u32],
-    exclude: &[(u32, u32)],
+    data: &'static [u32],
+    add: &'static [u32],
+    exclude: &'static [(u32, u32)],
     neg: bool,
     in_char_class: bool,
-    out: &mut String,
+    sink: &mut UniPropSink<'_>,
 ) {
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: StandaloneUniPropKind::PackedU32Filtered { data, add, exclude },
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     let mut body = String::with_capacity(data.len() * 8 + 16);
     for &cp in add {
         push_safe_cp_range(cp, cp, &mut body);
@@ -9830,13 +10241,25 @@ fn emit_u32_packed_slice_filtered(
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_trans_class(
-    table: &[u32],
+    table: &'static [u32],
     target_cls: u8,
     hangul_mode: u8,
     neg: bool,
     in_char_class: bool,
-    out: &mut String,
+    sink: &mut UniPropSink<'_>,
 ) {
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: StandaloneUniPropKind::Trans {
+                table,
+                target_cls,
+                hangul_mode,
+            },
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     // hangul_mode: 0 = none, 1 = GCB (LV=12, LVT=13), 2 = LB (H2=17, H3=18), 3 = HST (LV=4, LVT=5)
     let mut body = String::with_capacity(256);
     if (hangul_mode == 1 && (target_cls == GCB_LV || target_cls == GCB_LVT))
@@ -9894,7 +10317,15 @@ fn emit_trans_class(
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_present_in(target_age: u8, neg: bool, in_char_class: bool, out: &mut String) {
+fn emit_present_in(target_age: u8, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: StandaloneUniPropKind::PresentIn(target_age),
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     let table = &crate::unidata::AGE_TRANS[..];
     let mut body = String::with_capacity(256);
     let mut run_lo: Option<u32> = None;
@@ -9945,7 +10376,15 @@ fn emit_present_in(target_age: u8, neg: bool, in_char_class: bool, out: &mut Str
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_id_type_bit(bit: u16, neg: bool, in_char_class: bool, out: &mut String) {
+fn emit_id_type_bit(bit: u16, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: StandaloneUniPropKind::IdTypeBit(bit),
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     let table = &crate::unidata::ID_TYPE_TRANS[..];
     let masks = &crate::unidata::ID_TYPE_MASKS[..];
     let mut body = String::with_capacity(256);
@@ -9992,7 +10431,15 @@ fn emit_id_type_bit(bit: u16, neg: bool, in_char_class: bool, out: &mut String) 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_dt_non_canonical(neg: bool, in_char_class: bool, out: &mut String) {
+fn emit_dt_non_canonical(neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
+    if let UniPropSink::Direct(slot) = sink {
+        *slot = Some(StandaloneUniProp {
+            kind: StandaloneUniPropKind::DtNonCanonical,
+            neg,
+        });
+        return;
+    }
+    let UniPropSink::String(out) = sink else { unreachable!() };
     let table = &crate::unidata::DT_TRANS[..];
     let mut body = String::with_capacity(256);
     let mut run_lo: Option<u32> = None;
@@ -10198,6 +10645,62 @@ fn lookup_lb_prop_val(vc: &str) -> Option<u8> {
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out: &mut String) -> bool {
+    let mut sink = UniPropSink::String(out);
+    normalize_perl_uniprop_sink(raw, is_upper_p, in_char_class, &mut sink)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn try_compile_standalone_uniprop(pattern: &str, flags: RegexFlags) -> Option<StandaloneUniProp> {
+    if flags.case_insensitive || flags.is_ascii_a() || flags.is_ascii_aa() || flags.extended {
+        return None;
+    }
+    // Strip standard Perl `qr//` wrapper `(?^:...)` / `(?^u:...)` / `(?^d:...)`
+    let inner_pat = if let Some(rest) = pattern.strip_prefix("(?^") {
+        let colon = rest.find(':')?;
+        let fl = &rest[..colon];
+        if !rest.ends_with(')') || !fl.chars().all(|c| matches!(c, 'u' | 'd' | 's' | 'm')) {
+            return None;
+        }
+        let body = &rest[colon + 1..rest.len() - 1];
+        if body.contains('(') || body.contains(')') || body.contains('|') {
+            return None;
+        }
+        body
+    } else {
+        pattern
+    };
+    let bytes = inner_pat.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'\\' || !matches!(bytes[1], b'p' | b'P') || bytes[2] != b'{' {
+        return None;
+    }
+    let close = scan_braced_prop_end(inner_pat, 2)?;
+    if close + 1 != bytes.len() {
+        return None;
+    }
+    let prop = &inner_pat[3..close];
+    if prop == "L_" {
+        return None;
+    }
+    let mut sink = UniPropSink::Direct(None);
+    if normalize_perl_uniprop_sink(prop, bytes[1] == b'P', false, &mut sink) {
+        if let UniPropSink::Direct(res) = sink {
+            return res;
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn normalize_perl_uniprop_sink(
+    raw: &str,
+    is_upper_p: bool,
+    in_char_class: bool,
+    out: &mut UniPropSink<'_>,
+) -> bool {
     let unescaped = unescape_prop_hex(raw);
     let s = unescaped.as_ref().trim_start_matches(|c: char| c.is_ascii_whitespace());
     if s.is_empty() {
@@ -10359,11 +10862,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                     return false;
                 };
                 if cls == 255 {
-                    if neg {
-                        emit_class_body(r"\s\S", false, in_char_class, out);
-                    } else {
-                        out.push_str(r"[^\s\S]");
-                    }
+                    emit_empty_class_sink(neg, in_char_class, out);
                 } else {
                     emit_trans_class(&GCB_TRANS, cls, 1, neg, in_char_class, out);
                 }
@@ -10377,11 +10876,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                     return false;
                 };
                 if cls == 255 {
-                    if neg {
-                        emit_class_body(r"\s\S", false, in_char_class, out);
-                    } else {
-                        out.push_str(r"[^\s\S]");
-                    }
+                    emit_empty_class_sink(neg, in_char_class, out);
                 } else {
                     emit_trans_class(&WB_TRANS, cls, 0, neg, in_char_class, out);
                 }
@@ -10649,7 +11144,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         "ascii" => {
-            emit_class_body(r"\x00-\x7F", neg, in_char_class, out);
+            emit_class_body_sink(r"\x00-\x7F", neg, in_char_class, out);
             return true;
         }
         "print" | "xposixprint" => {
@@ -10662,18 +11157,20 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         "graph" | "xposixgraph" => {
-            let mut body = String::with_capacity(128);
-            let mask = crate::unidata::lookup_gc_mask("cc").unwrap_or(0)
-                | crate::unidata::lookup_gc_mask("cf").unwrap_or(0)
-                | crate::unidata::lookup_gc_mask("cn").unwrap_or(0)
-                | crate::unidata::lookup_gc_mask("z").unwrap_or(0);
-            append_gc_mask_body(mask, &mut body);
-            body.push_str(r"\s");
-            emit_class_body(&body, !neg, in_char_class, out);
+            if let UniPropSink::String(s_out) = out {
+                let mut body = String::with_capacity(128);
+                let mask = crate::unidata::lookup_gc_mask("cc").unwrap_or(0)
+                    | crate::unidata::lookup_gc_mask("cf").unwrap_or(0)
+                    | crate::unidata::lookup_gc_mask("cn").unwrap_or(0)
+                    | crate::unidata::lookup_gc_mask("z").unwrap_or(0);
+                append_gc_mask_body(mask, &mut body);
+                body.push_str(r"\s");
+                emit_class_body(&body, !neg, in_char_class, s_out);
+            }
             return true;
         }
         "xdigit" | "xposixxdigit" => {
-            emit_class_body(
+            emit_class_body_sink(
                 r"0-9A-Fa-f\x{FF10}-\x{FF19}\x{FF21}-\x{FF26}\x{FF41}-\x{FF46}",
                 neg,
                 in_char_class,
@@ -10682,18 +11179,20 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         "alnum" | "xposixalnum" => {
-            let mut body = String::with_capacity(256);
-            if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
-                append_u32_packed_body(a, &mut body);
+            if let UniPropSink::String(s_out) = out {
+                let mut body = String::with_capacity(256);
+                if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
+                    append_u32_packed_body(a, &mut body);
+                }
+                if let Some(m) = crate::unidata::lookup_gc_mask("nd") {
+                    append_gc_mask_body(m, &mut body);
+                }
+                emit_class_body(&body, neg, in_char_class, s_out);
             }
-            if let Some(m) = crate::unidata::lookup_gc_mask("nd") {
-                append_gc_mask_body(m, &mut body);
-            }
-            emit_class_body(&body, neg, in_char_class, out);
             return true;
         }
         "blank" | "xposixblank" | "horizspace" => {
-            emit_class_body(
+            emit_class_body_sink(
                 r"\x09\x20\xA0\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}",
                 neg,
                 in_char_class,
@@ -10702,29 +11201,33 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         "vertspace" => {
-            emit_class_body(r"\x0A-\x0D\x85\x{2028}\x{2029}", neg, in_char_class, out);
+            emit_class_body_sink(r"\x0A-\x0D\x85\x{2028}\x{2029}", neg, in_char_class, out);
             return true;
         }
         "xposixpunct" => {
-            let mut body = String::with_capacity(256);
-            if let Some(m) = crate::unidata::lookup_gc_mask("p") {
-                append_gc_mask_body(m, &mut body);
+            if let UniPropSink::String(s_out) = out {
+                let mut body = String::with_capacity(256);
+                if let Some(m) = crate::unidata::lookup_gc_mask("p") {
+                    append_gc_mask_body(m, &mut body);
+                }
+                body.push_str(r"\x24\x2B\x3C-\x3E\x5E\x60\x7C\x7E");
+                emit_class_body(&body, neg, in_char_class, s_out);
             }
-            body.push_str(r"\x24\x2B\x3C-\x3E\x5E\x60\x7C\x7E");
-            emit_class_body(&body, neg, in_char_class, out);
             return true;
         }
         "xposixword" | "word" => {
-            let mut body = String::with_capacity(256);
-            if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
-                append_u32_packed_body(a, &mut body);
+            if let UniPropSink::String(s_out) = out {
+                let mut body = String::with_capacity(256);
+                if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
+                    append_u32_packed_body(a, &mut body);
+                }
+                let mask = crate::unidata::lookup_gc_mask("m").unwrap_or(0)
+                    | crate::unidata::lookup_gc_mask("nd").unwrap_or(0)
+                    | crate::unidata::lookup_gc_mask("pc").unwrap_or(0);
+                append_gc_mask_body(mask, &mut body);
+                body.push_str(r"\x{200C}\x{200D}");
+                emit_class_body(&body, neg, in_char_class, s_out);
             }
-            let mask = crate::unidata::lookup_gc_mask("m").unwrap_or(0)
-                | crate::unidata::lookup_gc_mask("nd").unwrap_or(0)
-                | crate::unidata::lookup_gc_mask("pc").unwrap_or(0);
-            append_gc_mask_body(mask, &mut body);
-            body.push_str(r"\x{200C}\x{200D}");
-            emit_class_body(&body, neg, in_char_class, out);
             return true;
         }
         "xposixalpha" | "alpha" => {
@@ -10752,55 +11255,55 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         "posixalnum" => {
-            emit_class_body("0-9A-Za-z", neg, in_char_class, out);
+            emit_class_body_sink("0-9A-Za-z", neg, in_char_class, out);
             return true;
         }
         "posixalpha" => {
-            emit_class_body("A-Za-z", neg, in_char_class, out);
+            emit_class_body_sink("A-Za-z", neg, in_char_class, out);
             return true;
         }
         "posixblank" => {
-            emit_class_body(r"\x09\x20", neg, in_char_class, out);
+            emit_class_body_sink(r"\x09\x20", neg, in_char_class, out);
             return true;
         }
         "posixcntrl" => {
-            emit_class_body(r"\x00-\x1F\x7F", neg, in_char_class, out);
+            emit_class_body_sink(r"\x00-\x1F\x7F", neg, in_char_class, out);
             return true;
         }
         "posixdigit" => {
-            emit_class_body("0-9", neg, in_char_class, out);
+            emit_class_body_sink("0-9", neg, in_char_class, out);
             return true;
         }
         "posixgraph" => {
-            emit_class_body(r"\x21-\x7E", neg, in_char_class, out);
+            emit_class_body_sink(r"\x21-\x7E", neg, in_char_class, out);
             return true;
         }
         "posixlower" => {
-            emit_class_body("a-z", neg, in_char_class, out);
+            emit_class_body_sink("a-z", neg, in_char_class, out);
             return true;
         }
         "posixprint" => {
-            emit_class_body(r"\x20-\x7E", neg, in_char_class, out);
+            emit_class_body_sink(r"\x20-\x7E", neg, in_char_class, out);
             return true;
         }
         "posixpunct" => {
-            emit_class_body(r"\x21-\x2F\x3A-\x40\x5B-\x60\x7B-\x7E", neg, in_char_class, out);
+            emit_class_body_sink(r"\x21-\x2F\x3A-\x40\x5B-\x60\x7B-\x7E", neg, in_char_class, out);
             return true;
         }
         "posixspace" => {
-            emit_class_body(r"\x09-\x0D\x20", neg, in_char_class, out);
+            emit_class_body_sink(r"\x09-\x0D\x20", neg, in_char_class, out);
             return true;
         }
         "posixupper" => {
-            emit_class_body("A-Z", neg, in_char_class, out);
+            emit_class_body_sink("A-Z", neg, in_char_class, out);
             return true;
         }
         "posixword" | "perlword" => {
-            emit_class_body("0-9A-Za-z_", neg, in_char_class, out);
+            emit_class_body_sink("0-9A-Za-z_", neg, in_char_class, out);
             return true;
         }
         "posixxdigit" => {
-            emit_class_body("0-9A-Fa-f", neg, in_char_class, out);
+            emit_class_body_sink("0-9A-Fa-f", neg, in_char_class, out);
             return true;
         }
         _ => {}
@@ -10850,7 +11353,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn is_deferred_user_prop(raw: &str) -> bool {
+pub fn is_deferred_user_prop(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() || s.contains('=') || s == "Is_Is_Any" {
         return false;
