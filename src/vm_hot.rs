@@ -452,6 +452,9 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::LoadCapture { dst, idx } => {
+                            if has_overloads {
+                                break Some(cur_op);
+                            }
                             let v = if idx >= 1 {
                                 last_captures.load_val((idx - 1) as usize, heap)
                             } else {
@@ -548,7 +551,7 @@ impl VmHotExt for Vm {
                             };
                             if let Some(rv) = rv_opt {
                                 if let Some(rid) = rv.as_heap() {
-                                    if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
+                                    if matches!(heap.get(rid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
                                         break Some(cur_op);
                                     }
                                     heap.retain(rv);
@@ -579,7 +582,7 @@ impl VmHotExt for Vm {
                                         break Some(cur_op);
                                     };
                                     if let Some(rid) = rv.as_heap() {
-                                        if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
+                                        if matches!(heap.get(rid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
                                             break Some(cur_op);
                                         }
                                         heap.retain(rv);
@@ -3168,7 +3171,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::SliceToList { target, is_hash: false }
-                            if !has_overloads && !has_tied_containers =>
+                            if !has_overloads && !has_tied_containers && !has_arg_lvalue_writer =>
                         {
                             if fast_slice_to_list(heap, regs, list_buf, target) {
                                 continue;
@@ -3267,6 +3270,7 @@ impl VmHotExt for Vm {
                         }
                         Op::ArrayToList { arr } => {
                             if has_tied_containers
+                                || has_tied_scalars
                                 || has_overloads
                                 || (has_arg_lvalue_writer
                                     && matches!(
@@ -3396,6 +3400,9 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::PushLvalueElem { target, key, is_hash, for_sub_call } => {
+                            if !for_sub_call && matches!(ops.get(ip), Some(Op::PopListRaw { .. })) {
+                                break Some(cur_op);
+                            }
                             if for_sub_call
                                 && !has_arg_lvalue_writer
                                 && !has_tied_containers
@@ -3946,7 +3953,14 @@ impl VmHotExt for Vm {
                                 let call_ctx = f.call_ctx;
                                 let val = if has_val {
                                     let v = regs[src as usize];
-                                    if v.is_heap() {
+                                    if let Some(vid) = v.as_heap() {
+                                        if matches!(
+                                            heap.get(vid),
+                                            Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+                                        ) || has_overloads
+                                        {
+                                            break Some(cur_op);
+                                        }
                                         heap.retain(v);
                                     }
                                     if call_ctx == Context::List && !list_written_out {
@@ -4093,8 +4107,13 @@ impl VmHotExt for Vm {
 
             // Ultra-fast bypass for monomorphic OO method calls & leaf returns (skips Result closure).
             match op {
-                Op::ArrayToList { arr } if self.has_arg_lvalue_writer && self.taint_mode == 0 => {
+                Op::ArrayToList { arr } if self.has_arg_lvalue_writer => {
                     if try_array_to_list_call_lvalues_cold(self, fidx, fid, ip, base, arr) {
+                        continue;
+                    }
+                }
+                Op::SliceToList { target, is_hash } if self.has_arg_lvalue_writer => {
+                    if try_slice_to_list_call_lvalues_cold(self, fidx, fid, ip, base, target, is_hash) {
                         continue;
                     }
                 }
@@ -4161,7 +4180,21 @@ impl VmHotExt for Vm {
                         }
                     }
                 }
-                Op::Return { src, has_val, from_list } => {
+                Op::Return { src, has_val, from_list }
+                    if self.taint_mode == 0
+                        && (!has_val
+                            || from_list
+                            || !self.reg_at(base + src as usize).as_heap().is_some_and(|vid| {
+                                matches!(
+                                    self.heap.get(vid),
+                                    Some(
+                                        HeapObj::ScalarCell(_)
+                                            | HeapObj::LvalueElem { .. }
+                                            | HeapObj::LvalueSubstr { .. }
+                                    )
+                                )
+                            })) =>
+                {
                     let f = &self.frames[fidx];
                     if !f.return_to_host
                         && f.args_id.is_none()
@@ -4276,42 +4309,36 @@ impl VmHotExt for Vm {
                     } else {
                         self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return)
                     }
+                } else if !self.tied_scalars.is_empty()
+                    && (id == BuiltinId::Print as u16 || id == BuiltinId::Say as u16)
+                    && self.list_buf.is_empty()
+                {
+                    match pre_print_tied_underscore_cold(self) {
+                        Ok(()) => self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return),
+                        Err(e) => Err(e),
+                    }
                 } else {
                     self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return)
                 }
             } else {
                 let mut skip_slow = false;
-                let warn_res = match op {
-                    Op::JumpUnlessNumCmp { cmp: 4 | 5, a, b, .. }
-                    | Op::NumNe { a, b, .. } => {
-                        maybe_warn_uninit_num_cmp_cold(self, fidx, fid, ip, base, a, b, op)
-                    }
-                    Op::NumEq { dst, a, b } => {
-                        skip_slow = try_num_eq_suppress_uninit_cold(self, fidx, base, dst, a, b);
-                        Ok(())
-                    }
-                    _ => Ok(()),
-                };
-                if skip_slow {
-                    Ok(())
-                } else {
-                    match warn_res {
-                        Ok(()) => {
-                            let taint_dst = if self.taint_mode != 0 {
-                                taint_op_dst_if_inputs_tainted_cold(self, base, op)
-                            } else {
-                                None
-                            };
+                match pre_slow_op_cold(self, fidx, fid, ip, base, op, &mut skip_slow) {
+                    Ok(has_post) => {
+                        if skip_slow {
+                            Ok(())
+                        } else {
                             let r = self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return);
-                            if r.is_ok() {
-                                if let Some(tdst) = taint_dst {
-                                    apply_taint_to_reg_cold(self, base, tdst);
-                                }
+                            if !has_post {
+                                r
+                            } else if r.is_ok() {
+                                post_slow_op_cold(self, fidx, fid, ip, base, op)
+                            } else {
+                                post_slow_op_err_cold();
+                                r
                             }
-                            r
                         }
-                        Err(e) => Err(e),
                     }
+                    Err(e) => Err(e),
                 }
             };
 
@@ -4514,9 +4541,6 @@ fn try_array_to_list_call_lvalues_cold(
     base: usize,
     arr: Reg,
 ) -> bool {
-    if !vm.overloads.is_empty() || !vm.tied_arrays.is_empty() {
-        return false;
-    }
     if !matches!(
         vm.subs[fid].ops.get(ip),
         Some(
@@ -4529,9 +4553,15 @@ fn try_array_to_list_call_lvalues_cold(
         return false;
     }
     let v = vm.reg_at(base + arr as usize);
+    if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        return false;
+    }
     let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
         return false;
     };
+    if !vm.tied_arrays.is_empty() && vm.tied_arrays.get_live(id, &vm.heap).is_some() {
+        return false;
+    }
     if vm.frames[fidx].args_id == Some(id) {
         return false;
     }
@@ -4953,6 +4983,1219 @@ fn maybe_warn_uninit_num_cmp_cold(
             vm.current_line()
         );
         vm.emit_runtime_warning(msg)?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn try_slice_to_list_call_lvalues_cold(
+    vm: &mut Vm,
+    fidx: usize,
+    fid: usize,
+    ip: usize,
+    base: usize,
+    target: Reg,
+    is_hash: bool,
+) -> bool {
+    if !matches!(
+        vm.subs[fid].ops.get(ip),
+        Some(
+            Op::CallNamed { .. }
+                | Op::CallValue { .. }
+                | Op::CallMethod { .. }
+                | Op::CallMethodDyn { .. }
+        )
+    ) {
+        return false;
+    }
+    let v = vm.reg_at(base + target as usize);
+    if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        return false;
+    }
+    let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
+        return false;
+    };
+    if is_hash {
+        if !vm.tied_hashes.is_empty() && vm.tied_hashes.get_live(id, &vm.heap).is_some() {
+            return false;
+        }
+    } else if !vm.tied_arrays.is_empty() && vm.tied_arrays.get_live(id, &vm.heap).is_some() {
+        return false;
+    }
+    if !is_hash && vm.frames[fidx].args_id == Some(id) {
+        return false;
+    }
+    if is_hash {
+        if !matches!(vm.heap.get(id), Some(HeapObj::Hash(_))) {
+            return false;
+        }
+    } else if !matches!(vm.heap.get(id), Some(HeapObj::Array(_))) {
+        return false;
+    }
+    let indices = std::mem::take(&mut vm.list_buf);
+    vm.has_lvalue_substr = true;
+    vm.list_buf.reserve(indices.len());
+    if is_hash {
+        for kv in indices {
+            vm.heap.retain_id(id);
+            let eid = vm.heap.alloc(HeapObj::LvalueElem {
+                container: id,
+                key: kv,
+                is_hash: true,
+            });
+            vm.list_buf.push(Value::from_heap(eid));
+        }
+    } else {
+        let alen = match vm.heap.get(id) {
+            Some(HeapObj::Array(a)) => a.len() as i64,
+            _ => 0,
+        };
+        for kv in indices {
+            let mut idx = kv.to_i64(&vm.heap);
+            if idx < 0 {
+                idx += alen;
+            }
+            if kv.is_heap() {
+                vm.heap.release(kv);
+            }
+            let existing_lv = if idx >= 0 && idx < alen {
+                match vm.heap.get(id) {
+                    Some(HeapObj::Array(a)) => {
+                        let ev = a[idx as usize];
+                        if ev.as_heap().is_some_and(|eid| {
+                            matches!(
+                                vm.heap.get(eid),
+                                Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+                            )
+                        }) {
+                            Some(ev)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(ev) = existing_lv {
+                vm.heap.retain(ev);
+                vm.list_buf.push(ev);
+            } else {
+                vm.heap.retain_id(id);
+                let eid = vm.heap.alloc(HeapObj::LvalueElem {
+                    container: id,
+                    key: Value::from_i48_unchecked(idx),
+                    is_hash: false,
+                });
+                vm.list_buf.push(Value::from_heap(eid));
+            }
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn try_array_to_list_tied_scalars_cold(vm: &mut Vm, base: usize, arr: Reg) -> VmResult<bool> {
+    if !vm.overloads.is_empty() || !vm.tied_arrays.is_empty() {
+        return Ok(false);
+    }
+    let v = vm.reg_at(base + arr as usize);
+    let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
+        return Ok(false);
+    };
+    let items: Vec<Value> = match vm.heap.get(id) {
+        Some(HeapObj::Array(a)) => {
+            let has_cell = a.iter().any(|x| {
+                x.as_heap().is_some_and(|eid| {
+                    matches!(
+                        vm.heap.get(eid),
+                        Some(
+                            HeapObj::ScalarCell(_)
+                                | HeapObj::LvalueElem { .. }
+                                | HeapObj::LvalueSubstr { .. }
+                        )
+                    )
+                })
+            });
+            if !has_cell {
+                return Ok(false);
+            }
+            a.clone()
+        }
+        _ => return Ok(false),
+    };
+    vm.list_buf.reserve(items.len());
+    for x in items {
+        let dv = vm.deref_lvalue_owned(x)?;
+        vm.list_buf.push(dv);
+    }
+    Ok(true)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn push_canonical_elem_ref_cold(
+    vm: &mut Vm,
+    base: usize,
+    target: Reg,
+    key: Reg,
+    is_hash: bool,
+) -> bool {
+    let tv = vm.reg_at(base + target as usize);
+    if tv.is_undef() || key == Reg::MAX {
+        return false;
+    }
+    let Some(cid) = tv.as_ref_target(&vm.heap).or_else(|| tv.as_heap()) else {
+        return false;
+    };
+    if is_hash {
+        if !matches!(vm.heap.get(cid), Some(HeapObj::Hash(_))) {
+            return false;
+        }
+    } else if !matches!(vm.heap.get(cid), Some(HeapObj::Array(_))) {
+        return false;
+    }
+    let kv = vm.reg_at(base + key as usize);
+    if !is_hash {
+        let mut idx = kv.to_i64(&vm.heap);
+        let elem_opt = match vm.heap.get(cid) {
+            Some(HeapObj::Array(arr)) => {
+                if idx < 0 {
+                    idx += arr.len() as i64;
+                }
+                if idx >= 0 {
+                    arr.get(idx as usize).copied()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(ev) = elem_opt {
+            if let Some(eid) = ev.as_heap() {
+                if matches!(
+                    vm.heap.get(eid),
+                    Some(
+                        HeapObj::ScalarCell(_)
+                            | HeapObj::LvalueElem { .. }
+                            | HeapObj::LvalueSubstr { .. }
+                    )
+                ) {
+                    vm.heap.retain(ev);
+                    vm.list_buf.push(ev);
+                    return true;
+                }
+            }
+        }
+    }
+    let gen = vm.heap.gen_of(cid);
+    let (khash, key_str_owned, norm_idx) = if is_hash {
+        let ks = kv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in ks.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h, Some(ks), 0i64)
+    } else {
+        let mut idx = kv.to_i64(&vm.heap);
+        if idx < 0 {
+            if let Some(HeapObj::Array(arr)) = vm.heap.get(cid) {
+                idx += arr.len() as i64;
+            }
+        }
+        (idx as u64, None, idx)
+    };
+    if let Some(&(existing, existing_gen)) = vm.elem_ref_cells.get(&(cid, gen, khash)) {
+        let valid = vm.heap.gen_of(existing) == existing_gen
+            && match vm.heap.get(existing) {
+                Some(HeapObj::LvalueElem {
+                    container,
+                    key: ekey,
+                    is_hash: eh,
+                }) if *container == cid && *eh == is_hash => {
+                    if is_hash {
+                        key_str_owned.as_deref().is_some_and(|ks| {
+                            ekey.to_perl_string(&vm.heap, &vm.interner).as_ref() == ks
+                        })
+                    } else {
+                        let mut kidx = ekey.to_i64(&vm.heap);
+                        if kidx < 0 {
+                            if let Some(HeapObj::Array(arr)) = vm.heap.get(cid) {
+                                kidx += arr.len() as i64;
+                            }
+                        }
+                        kidx == norm_idx
+                    }
+                }
+                _ => false,
+            };
+        if valid {
+            vm.heap.retain_id(existing);
+            vm.list_buf.push(Value::from_heap(existing));
+            return true;
+        }
+        vm.elem_ref_cells.remove(&(cid, gen, khash));
+    }
+    vm.heap.retain_id(cid);
+    if kv.is_heap() {
+        vm.heap.retain(kv);
+    }
+    let lv = vm.heap.alloc(HeapObj::LvalueElem {
+        container: cid,
+        key: kv,
+        is_hash,
+    });
+    let lv_gen = vm.heap.gen_of(lv);
+    vm.elem_ref_cells.insert((cid, gen, khash), (lv, lv_gen));
+    vm.list_buf.push(Value::from_heap(lv));
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn pre_print_tied_underscore_cold(vm: &mut Vm) -> VmResult<()> {
+    if vm.tied_scalars.get_live(vm.underscore_cell, &vm.heap).is_some() {
+        let v = vm.read_cell_maybe_tied(vm.underscore_cell)?;
+        vm.list_buf.push(v);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum SubstTargetLoc {
+    None,
+    Cell(GcId),
+    Global(SymId, SymId),
+    Reg(usize),
+}
+
+struct SubstEvalFrame {
+    target_loc: SubstTargetLoc,
+    eval_frame_depth: usize,
+    pat_tainted: bool,
+    captures_tainted: bool,
+    eval_ret_tainted: bool,
+}
+
+thread_local! {
+    static LAST_CAPTURES_TAINTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SUBST_EVAL_STACK: std::cell::RefCell<Vec<SubstEvalFrame>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OVERLOAD_RET_STACK: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PRE_SLOW_STACK: std::cell::RefCell<Vec<PreSlowCtx>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+enum PreSlowCtx {
+    IndexDelete { dst: Reg },
+    TaintDst(Reg),
+    TaintQr(Reg),
+    TaintArrayElems(Reg),
+    TaintOverloadDst { dst: Reg },
+    EnvStore { key: String, val_reg: Reg },
+    LoadCapture { dst: Reg },
+    MatchOp {
+        dst: Reg,
+        negated: bool,
+        ctx: Context,
+        captures_tainted: bool,
+    },
+    SubstOp {
+        dst: Reg,
+        target_out: Reg,
+        negated: bool,
+        non_destructive: bool,
+        is_global: bool,
+        pat_tainted: bool,
+        str_tainted: bool,
+        repl_tainted: bool,
+        captures_tainted: bool,
+        prev_caps_tainted: bool,
+        pushed_eval: bool,
+        pushed_ov: bool,
+        orig_len: usize,
+        orig_hash: u64,
+    },
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn push_pre_slow_ctx(ctx: PreSlowCtx) -> bool {
+    PRE_SLOW_STACK.with(|st| st.borrow_mut().push(ctx));
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn check_qx_env_taint_cold(vm: &mut Vm, cmd_v: Value) -> VmResult<()> {
+    vm.seed_taint_env_if_needed();
+    let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
+    let mut insecure_env: Option<String> = None;
+    if let Some(HeapObj::Hash(m)) = vm.heap.get(env_id) {
+        if let Some(raw_pv) = m.get_str("PATH") {
+            let pv = raw_pv.deref_cell(&vm.heap);
+            if pv.is_defined(&vm.heap) {
+                if vm.is_value_tainted(raw_pv) || vm.is_value_tainted(pv) {
+                    insecure_env = Some("$ENV{PATH}".to_owned());
+                } else {
+                    let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    if !ps.is_empty() {
+                        for seg in ps.split(':') {
+                            if seg.is_empty() || !seg.starts_with('/') {
+                                insecure_env = Some("$ENV{PATH}".to_owned());
+                                break;
+                            }
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                if let Ok(md) = std::fs::metadata(seg) {
+                                    if (md.permissions().mode() & 0o002) != 0 {
+                                        insecure_env = Some("directory in $ENV{PATH}".to_owned());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if insecure_env.is_none() {
+            for var in ["IFS", "CDPATH", "ENV", "BASH_ENV"] {
+                if let Some(raw_v) = m.get_str(var) {
+                    let v = raw_v.deref_cell(&vm.heap);
+                    if v.is_defined(&vm.heap) && (vm.is_value_tainted(raw_v) || vm.is_value_tainted(v)) {
+                        insecure_env = Some(format!("$ENV{{{}}}", var));
+                        break;
+                    }
+                }
+            }
+        }
+        if insecure_env.is_none() {
+            if let Some(raw_v) = m.get_str("TERM") {
+                let v = raw_v.deref_cell(&vm.heap);
+                if v.is_defined(&vm.heap) && (vm.is_value_tainted(raw_v) || vm.is_value_tainted(v)) {
+                    let ts = v.to_perl_string(&vm.heap, &vm.interner);
+                    if ts.bytes().any(|b| {
+                        !matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'+' | b'.' | b'/')
+                    }) {
+                        insecure_env = Some("$ENV{TERM}".to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(bad) = insecure_env {
+        vm.check_taint_op(&bad)?;
+    }
+    if vm.is_value_tainted(cmd_v) {
+        vm.check_taint_op("dependency in ``")?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn vm_in_re_taint_cold(vm: &Vm, fidx: usize) -> bool {
+    let Some(f) = vm.frames.get(fidx) else {
+        return false;
+    };
+    let Some(sub) = vm.subs.get(f.func_id as usize) else {
+        return false;
+    };
+    let cur_pc = f.ip.saturating_sub(1) as u32;
+    let Some(slot) = sub
+        .hint_ranges
+        .iter()
+        .rev()
+        .find(|&&(pc, _)| pc <= cur_pc)
+        .map(|&(_, s)| s)
+    else {
+        return false;
+    };
+    vm.hint_snapshots
+        .get(slot as usize)
+        .is_some_and(|(bits, _)| (*bits & 0x0010_0000) != 0)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn is_pattern_val_tainted_cold(vm: &Vm, v: Value) -> bool {
+    if vm.is_value_tainted(v) {
+        return true;
+    }
+    if let Some(tid) = v.as_ref_target(&vm.heap) {
+        if vm.heap.is_tainted(tid) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn find_subst_target_loc_cold(vm: &Vm, fid: usize, ip: usize, base: usize, target: Reg) -> SubstTargetLoc {
+    let cur_ip = ip.saturating_sub(1);
+    let ops = &vm.subs[fid].ops;
+    let scan_lo = cur_ip.saturating_sub(8);
+    for k in (scan_lo..cur_ip).rev() {
+        match ops[k] {
+            Op::LoadCell { dst, cell } if dst == target => {
+                if let Some(cid) = vm.reg_at(base + cell as usize).as_heap() {
+                    return SubstTargetLoc::Cell(cid);
+                }
+            }
+            Op::LoadUpval { dst, idx } if dst == target => {
+                if let Some(f) = vm.frames.last() {
+                    if let Some(&cid) = f.upvalues.get(idx as usize) {
+                        return SubstTargetLoc::Cell(cid);
+                    }
+                }
+            }
+            Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name } if dst == target => {
+                return SubstTargetLoc::Global(pkg, name);
+            }
+            _ => {}
+        }
+    }
+    SubstTargetLoc::Reg(base + target as usize)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn taint_subst_target_loc_cold(vm: &mut Vm, loc: SubstTargetLoc) {
+    match loc {
+        SubstTargetLoc::None => {}
+        SubstTargetLoc::Cell(cid) => {
+            let cur = vm.heap.cell_get(cid);
+            if !cur.is_undef() && !vm.is_value_tainted(cur) {
+                let tv = vm.taint_value(cur);
+                vm.heap.cell_set(cid, tv);
+                if tv.is_heap() {
+                    vm.heap.release(tv);
+                }
+            }
+        }
+        SubstTargetLoc::Global(pkg, name) => {
+            let cur = vm.get_global_scalar(pkg, name);
+            if !cur.is_undef() && !vm.is_value_tainted(cur) {
+                let tv = vm.taint_value(cur);
+                vm.set_global_scalar(pkg, name, tv);
+                if tv.is_heap() {
+                    vm.heap.release(tv);
+                }
+            }
+        }
+        SubstTargetLoc::Reg(abs_r) => {
+            if abs_r < vm.regs.len() {
+                let cur = vm.regs[abs_r];
+                if !cur.is_undef() && !vm.is_value_tainted(cur) {
+                    let tv = vm.taint_value(cur);
+                    let old = vm.regs[abs_r];
+                    vm.regs[abs_r] = tv;
+                    if old.is_heap() {
+                        vm.heap.release(old);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn taint_match_vars_cold(vm: &mut Vm) {
+    if !vm.uses_match_vars {
+        return;
+    }
+    for sym in [
+        SymId::PREMATCH,
+        SymId::AMP,
+        SymId::POSTMATCH,
+        SymId::LAST_PAREN,
+    ] {
+        let v = vm.get_global_scalar(SymId::MAIN, sym);
+        if !v.is_undef() && !vm.is_value_tainted(v) {
+            let tv = vm.taint_value(v);
+            vm.set_global_scalar(SymId::MAIN, sym, tv);
+            if tv.is_heap() {
+                vm.heap.release(tv);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn quick_str_sig(vm: &Vm, v: Value) -> (usize, u64) {
+    let s = v.to_perl_string(&vm.heap, &vm.interner);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (s.len(), h)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn pre_slow_op_cold(
+    vm: &mut Vm,
+    fidx: usize,
+    fid: usize,
+    ip: usize,
+    base: usize,
+    op: Op,
+    skip_slow: &mut bool,
+) -> VmResult<bool> {
+    match op {
+        Op::JumpUnlessNumCmp { cmp: 4 | 5, a, b, .. } | Op::NumNe { a, b, .. } => {
+            maybe_warn_uninit_num_cmp_cold(vm, fidx, fid, ip, base, a, b, op)?;
+        }
+        Op::NumEq { dst, a, b } => {
+            if try_num_eq_suppress_uninit_cold(vm, fidx, base, dst, a, b) {
+                *skip_slow = true;
+                return Ok(false);
+            }
+        }
+        Op::ArrayToList { arr } if !vm.tied_scalars.is_empty() => {
+            if try_array_to_list_tied_scalars_cold(vm, base, arr)? {
+                *skip_slow = true;
+                return Ok(false);
+            }
+        }
+        Op::PushLvalueElem { target, key, is_hash, for_sub_call: false }
+            if matches!(vm.subs[fid].ops.get(ip), Some(Op::PopListRaw { .. })) =>
+        {
+            if push_canonical_elem_ref_cold(vm, base, target, key, is_hash) {
+                *skip_slow = true;
+                return Ok(false);
+            }
+        }
+        Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: SymId::UNDERSCORE }
+            if !vm.tied_scalars.is_empty()
+                && matches!(
+                    vm.subs[fid].ops.get(ip),
+                    Some(Op::SaveLocalGlobal {
+                        sigil: GlobalSigil::Scalar,
+                        pkg: SymId::MAIN,
+                        name: SymId::UNDERSCORE,
+                    })
+                )
+                && vm.tied_scalars.get_live(vm.underscore_cell, &vm.heap).is_some() =>
+        {
+            vm.set_reg_owned(base, dst, Value::UNDEF);
+            *skip_slow = true;
+            return Ok(false);
+        }
+        Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: SymId::UNDERSCORE, src }
+            if matches!(vm.subs[fid].ops.get(ip), Some(Op::ClearReg { reg }) if *reg == src)
+                && ip >= 2
+                && matches!(
+                    vm.subs[fid].ops.get(ip - 2),
+                    Some(Op::Jump { target }) if (*target as usize) < ip - 1
+                ) =>
+        {
+            let floor = vm
+                .local_marks
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .max(vm.frames[fidx].local_undo_mark);
+            if vm.local_undo.len() > floor
+                && matches!(
+                    vm.local_undo.last(),
+                    Some(LocalUndo::GlobalScalarCell {
+                        pkg: SymId::MAIN,
+                        name: SymId::UNDERSCORE,
+                        ..
+                    })
+                )
+            {
+                vm.restore_locals_to(vm.local_undo.len() - 1);
+                *skip_slow = true;
+                return Ok(false);
+            }
+        }
+        Op::IndexDelete { dst, .. } => {
+            return Ok(push_pre_slow_ctx(PreSlowCtx::IndexDelete { dst }));
+        }
+        Op::Return { src, has_val: true, from_list: false } => {
+            let v = vm.reg_at(base + src as usize);
+            if !vm.frames[fidx].expect_lvalue {
+                if let Some(vid) = v.as_heap() {
+                    if matches!(
+                        vm.heap.get(vid),
+                        Some(
+                            HeapObj::ScalarCell(_)
+                                | HeapObj::LvalueElem { .. }
+                                | HeapObj::LvalueSubstr { .. }
+                        )
+                    ) {
+                        let copied = vm.deref_lvalue_owned(v)?;
+                        vm.set_reg_owned(base, src, copied);
+                    }
+                }
+            }
+            if vm.taint_mode != 0 {
+                let rv = vm.reg_at(base + src as usize);
+                let ret_tainted = vm.is_value_tainted(rv);
+                if ret_tainted {
+                    OVERLOAD_RET_STACK.with(|st| {
+                        if let Some(top) = st.borrow_mut().last_mut() {
+                            *top = true;
+                        }
+                    });
+                }
+                let cur_depth = vm.frames.len();
+                let mut restore_caps: Option<bool> = None;
+                let taint_loc = SUBST_EVAL_STACK.with(|st| {
+                    let mut st = st.borrow_mut();
+                    if let Some(top) = st.last_mut() {
+                        if cur_depth == top.eval_frame_depth + 1 {
+                            restore_caps = Some(top.captures_tainted);
+                            if ret_tainted {
+                                top.eval_ret_tainted = true;
+                            }
+                            if ret_tainted || top.pat_tainted {
+                                return Some(top.target_loc);
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some(ct) = restore_caps {
+                    LAST_CAPTURES_TAINTED.with(|c| c.set(ct));
+                }
+                if let Some(loc) = taint_loc {
+                    taint_subst_target_loc_cold(vm, loc);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if vm.taint_mode == 0 {
+        return Ok(false);
+    }
+
+    match op {
+        Op::Qx { cmd_reg, .. } => {
+            let cv = vm.reg_at(base + cmd_reg as usize);
+            check_qx_env_taint_cold(vm, cv)?;
+        }
+        Op::EvalString { src, .. } => {
+            let sv = vm.reg_at(base + src as usize);
+            if vm.is_value_tainted(sv) {
+                vm.check_taint_op("dependency in eval")?;
+            }
+        }
+        Op::SplitLitToArray { dst_arr, src_str, .. }
+        | Op::SplitSpaceToArray { dst_arr, src_str } => {
+            if vm.is_value_tainted(vm.reg_at(base + src_str as usize)) {
+                return Ok(push_pre_slow_ctx(PreSlowCtx::TaintArrayElems(dst_arr)));
+            }
+        }
+        Op::MakeQrDyn { dst, pat_reg, .. } => {
+            if is_pattern_val_tainted_cold(vm, vm.reg_at(base + pat_reg as usize)) {
+                return Ok(push_pre_slow_ctx(PreSlowCtx::TaintQr(dst)));
+            }
+        }
+        Op::Concat { dst, .. }
+        | Op::ConcatConst { dst, .. }
+        | Op::ConcatRange { dst, .. }
+        | Op::AppendStr { dst, .. }
+        | Op::AppendConcatRange { dst, .. }
+            if !vm.overloads.is_empty() =>
+        {
+            OVERLOAD_RET_STACK.with(|st| st.borrow_mut().push(false));
+            return Ok(push_pre_slow_ctx(PreSlowCtx::TaintOverloadDst { dst }));
+        }
+        Op::HashSetConst { target, key_idx, val } => {
+            let tv = vm.reg_at(base + target as usize);
+            let tid = tv.as_ref_target(&vm.heap).or_else(|| tv.as_heap());
+            if tid == Some(vm.env_hash_id) {
+                let vv = vm.reg_at(base + val as usize);
+                if vm.is_value_tainted(vv) {
+                    let key = vm.subs[fid].const_strs[key_idx as usize].clone();
+                    return Ok(push_pre_slow_ctx(PreSlowCtx::EnvStore { key, val_reg: val }));
+                }
+            }
+        }
+        Op::IndexSet { target, key, val, is_hash: true } => {
+            let tv = vm.reg_at(base + target as usize);
+            let tid = tv.as_ref_target(&vm.heap).or_else(|| tv.as_heap());
+            if tid == Some(vm.env_hash_id) {
+                let vv = vm.reg_at(base + val as usize);
+                if vm.is_value_tainted(vv) {
+                    let kv = vm.reg_at(base + key as usize);
+                    let ks = kv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    return Ok(push_pre_slow_ctx(PreSlowCtx::EnvStore { key: ks, val_reg: val }));
+                }
+            }
+        }
+        Op::LoadCapture { dst, .. } => {
+            return Ok(push_pre_slow_ctx(PreSlowCtx::LoadCapture { dst }));
+        }
+        Op::MatchRegex { dst, target, negated, ctx, .. } => {
+            let in_re_taint = vm_in_re_taint_cold(vm, fidx);
+            let in_locale = vm.cur_use_locale();
+            let str_tainted = vm.is_value_tainted(vm.reg_at(base + target as usize));
+            let captures_tainted = in_locale || (in_re_taint && str_tainted);
+            return Ok(push_pre_slow_ctx(PreSlowCtx::MatchOp {
+                dst,
+                negated,
+                ctx,
+                captures_tainted,
+            }));
+        }
+        Op::MatchRegexDyn { dst, target, pat_reg, negated, ctx, .. } => {
+            let in_re_taint = vm_in_re_taint_cold(vm, fidx);
+            let in_locale = vm.cur_use_locale();
+            let pat_tainted = in_locale || is_pattern_val_tainted_cold(vm, vm.reg_at(base + pat_reg as usize));
+            let str_tainted = vm.is_value_tainted(vm.reg_at(base + target as usize));
+            let captures_tainted = pat_tainted || (in_re_taint && str_tainted);
+            return Ok(push_pre_slow_ctx(PreSlowCtx::MatchOp {
+                dst,
+                negated,
+                ctx,
+                captures_tainted,
+            }));
+        }
+        Op::SubstRegex { dst, target_out, target, rx_idx, repl_reg, negated, non_destructive } => {
+            let in_re_taint = vm_in_re_taint_cold(vm, fidx);
+            let in_locale = vm.cur_use_locale();
+            let is_global = vm.subs[fid]
+                .regex_specs
+                .get(rx_idx as usize)
+                .is_some_and(|(_, fl)| fl.contains('g'));
+            let tv = vm.reg_at(base + target as usize);
+            let str_tainted = vm.is_value_tainted(tv);
+            let repl_tainted = vm.is_value_tainted(vm.reg_at(base + repl_reg as usize));
+            let pat_tainted = in_locale;
+            let captures_tainted = pat_tainted || (in_re_taint && str_tainted);
+            let prev_caps_tainted = LAST_CAPTURES_TAINTED.with(|c| c.replace(captures_tainted));
+            let (orig_len, orig_hash) = if non_destructive { quick_str_sig(vm, tv) } else { (0, 0) };
+            let pushed_ov = !vm.overloads.is_empty();
+            if pushed_ov {
+                OVERLOAD_RET_STACK.with(|st| st.borrow_mut().push(false));
+            }
+            return Ok(push_pre_slow_ctx(PreSlowCtx::SubstOp {
+                dst,
+                target_out,
+                negated,
+                non_destructive,
+                is_global,
+                pat_tainted,
+                str_tainted,
+                repl_tainted,
+                captures_tainted,
+                prev_caps_tainted,
+                pushed_eval: false,
+                pushed_ov,
+                orig_len,
+                orig_hash,
+            }));
+        }
+        Op::SubstRegexDyn { dst, target_out, target, pat_reg, flags_str, repl_reg, negated, non_destructive } => {
+            let in_re_taint = vm_in_re_taint_cold(vm, fidx);
+            let in_locale = vm.cur_use_locale();
+            let is_global = vm.subs[fid]
+                .const_strs
+                .get(flags_str as usize)
+                .is_some_and(|fl| fl.contains('g'));
+            let tv = vm.reg_at(base + target as usize);
+            let str_tainted = vm.is_value_tainted(tv);
+            let pat_tainted = in_locale || is_pattern_val_tainted_cold(vm, vm.reg_at(base + pat_reg as usize));
+            let repl_tainted = vm.is_value_tainted(vm.reg_at(base + repl_reg as usize));
+            let captures_tainted = pat_tainted || (in_re_taint && str_tainted);
+            let prev_caps_tainted = LAST_CAPTURES_TAINTED.with(|c| c.replace(captures_tainted));
+            let (orig_len, orig_hash) = if non_destructive { quick_str_sig(vm, tv) } else { (0, 0) };
+            let pushed_ov = !vm.overloads.is_empty();
+            if pushed_ov {
+                OVERLOAD_RET_STACK.with(|st| st.borrow_mut().push(false));
+            }
+            return Ok(push_pre_slow_ctx(PreSlowCtx::SubstOp {
+                dst,
+                target_out,
+                negated,
+                non_destructive,
+                is_global,
+                pat_tainted,
+                str_tainted,
+                repl_tainted,
+                captures_tainted,
+                prev_caps_tainted,
+                pushed_eval: false,
+                pushed_ov,
+                orig_len,
+                orig_hash,
+            }));
+        }
+        Op::SubstRegexEval { dst, target_out, target, rx_idx, negated, non_destructive, .. } => {
+            let in_re_taint = vm_in_re_taint_cold(vm, fidx);
+            let in_locale = vm.cur_use_locale();
+            let is_global = vm.subs[fid]
+                .regex_specs
+                .get(rx_idx as usize)
+                .is_some_and(|(_, fl)| fl.contains('g'));
+            let tv = vm.reg_at(base + target as usize);
+            let str_tainted = vm.is_value_tainted(tv);
+            let pat_tainted = in_locale;
+            let captures_tainted = pat_tainted || (in_re_taint && str_tainted);
+            let prev_caps_tainted = LAST_CAPTURES_TAINTED.with(|c| c.replace(captures_tainted));
+            let (orig_len, orig_hash) = if non_destructive { quick_str_sig(vm, tv) } else { (0, 0) };
+            let target_loc = if !non_destructive {
+                find_subst_target_loc_cold(vm, fid, ip, base, target)
+            } else {
+                SubstTargetLoc::None
+            };
+            SUBST_EVAL_STACK.with(|st| {
+                st.borrow_mut().push(SubstEvalFrame {
+                    target_loc,
+                    eval_frame_depth: vm.frames.len(),
+                    pat_tainted,
+                    captures_tainted,
+                    eval_ret_tainted: false,
+                });
+            });
+            return Ok(push_pre_slow_ctx(PreSlowCtx::SubstOp {
+                dst,
+                target_out,
+                negated,
+                non_destructive,
+                is_global,
+                pat_tainted,
+                str_tainted,
+                repl_tainted: false,
+                captures_tainted,
+                prev_caps_tainted,
+                pushed_eval: true,
+                pushed_ov: false,
+                orig_len,
+                orig_hash,
+            }));
+        }
+        Op::SubstRegexDynEval { dst, target_out, target, pat_reg, flags_str, negated, non_destructive, .. } => {
+            let in_re_taint = vm_in_re_taint_cold(vm, fidx);
+            let in_locale = vm.cur_use_locale();
+            let is_global = vm.subs[fid]
+                .const_strs
+                .get(flags_str as usize)
+                .is_some_and(|fl| fl.contains('g'));
+            let tv = vm.reg_at(base + target as usize);
+            let str_tainted = vm.is_value_tainted(tv);
+            let pat_tainted = in_locale || is_pattern_val_tainted_cold(vm, vm.reg_at(base + pat_reg as usize));
+            let captures_tainted = pat_tainted || (in_re_taint && str_tainted);
+            let prev_caps_tainted = LAST_CAPTURES_TAINTED.with(|c| c.replace(captures_tainted));
+            let (orig_len, orig_hash) = if non_destructive { quick_str_sig(vm, tv) } else { (0, 0) };
+            let target_loc = if !non_destructive {
+                find_subst_target_loc_cold(vm, fid, ip, base, target)
+            } else {
+                SubstTargetLoc::None
+            };
+            SUBST_EVAL_STACK.with(|st| {
+                st.borrow_mut().push(SubstEvalFrame {
+                    target_loc,
+                    eval_frame_depth: vm.frames.len(),
+                    pat_tainted,
+                    captures_tainted,
+                    eval_ret_tainted: false,
+                });
+            });
+            return Ok(push_pre_slow_ctx(PreSlowCtx::SubstOp {
+                dst,
+                target_out,
+                negated,
+                non_destructive,
+                is_global,
+                pat_tainted,
+                str_tainted,
+                repl_tainted: false,
+                captures_tainted,
+                prev_caps_tainted,
+                pushed_eval: true,
+                pushed_ov: false,
+                orig_len,
+                orig_hash,
+            }));
+        }
+        _ => {
+            if let Some(tdst) = taint_op_dst_if_inputs_tainted_cold(vm, base, op) {
+                return Ok(push_pre_slow_ctx(PreSlowCtx::TaintDst(tdst)));
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn post_slow_op_err_cold() {
+    let Some(ctx) = PRE_SLOW_STACK.with(|st| st.borrow_mut().pop()) else {
+        return;
+    };
+    match ctx {
+        PreSlowCtx::TaintOverloadDst { .. } => {
+            OVERLOAD_RET_STACK.with(|st| {
+                st.borrow_mut().pop();
+            });
+        }
+        PreSlowCtx::SubstOp { prev_caps_tainted, pushed_eval, pushed_ov, .. } => {
+            if pushed_eval {
+                SUBST_EVAL_STACK.with(|st| {
+                    st.borrow_mut().pop();
+                });
+            }
+            if pushed_ov {
+                OVERLOAD_RET_STACK.with(|st| {
+                    st.borrow_mut().pop();
+                });
+            }
+            LAST_CAPTURES_TAINTED.with(|c| c.set(prev_caps_tainted));
+        }
+        _ => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn post_slow_op_cold(
+    vm: &mut Vm,
+    _fidx: usize,
+    fid: usize,
+    ip: usize,
+    base: usize,
+    _op: Op,
+) -> VmResult<()> {
+    let Some(ctx) = PRE_SLOW_STACK.with(|st| st.borrow_mut().pop()) else {
+        return Ok(());
+    };
+    match ctx {
+        PreSlowCtx::IndexDelete { dst } => {
+            let cur_ip = ip.saturating_sub(1);
+            let preceded_by_make_elem_ref = cur_ip > 0
+                && matches!(vm.subs[fid].ops.get(cur_ip - 1), Some(Op::MakeElemRef { .. }));
+            if !preceded_by_make_elem_ref {
+                let v = vm.reg_at(base + dst as usize);
+                if let Some(vid) = v.as_heap() {
+                    if matches!(
+                        vm.heap.get(vid),
+                        Some(
+                            HeapObj::ScalarCell(_)
+                                | HeapObj::LvalueElem { .. }
+                                | HeapObj::LvalueSubstr { .. }
+                        )
+                    ) {
+                        let copied = vm.deref_lvalue_owned(v)?;
+                        vm.set_reg_owned(base, dst, copied);
+                    }
+                }
+            }
+        }
+        PreSlowCtx::TaintDst(tdst) => {
+            apply_taint_to_reg_cold(vm, base, tdst);
+        }
+        PreSlowCtx::TaintQr(dst) => {
+            apply_taint_to_reg_cold(vm, base, dst);
+            let rv = vm.reg_at(base + dst as usize);
+            if let Some(tid) = rv.as_ref_target(&vm.heap) {
+                vm.heap.set_tainted(tid, true);
+            }
+        }
+        PreSlowCtx::TaintArrayElems(dst_arr) => {
+            let av = vm.reg_at(base + dst_arr as usize);
+            if let Some(aid) = av.as_ref_target(&vm.heap).or_else(|| av.as_heap()) {
+                let len = match vm.heap.get(aid) {
+                    Some(HeapObj::Array(a)) => a.len(),
+                    _ => 0,
+                };
+                for i in 0..len {
+                    let elem = match vm.heap.get(aid) {
+                        Some(HeapObj::Array(a)) => a[i],
+                        _ => break,
+                    };
+                    if !elem.is_undef() && !vm.is_value_tainted(elem) {
+                        let tv = vm.taint_value(elem);
+                        let old = if let Some(HeapObj::Array(a)) = vm.heap.get_mut(aid) {
+                            let o = a[i];
+                            a[i] = tv;
+                            Some(o)
+                        } else {
+                            if tv.is_heap() {
+                                vm.heap.release(tv);
+                            }
+                            None
+                        };
+                        if let Some(ov) = old {
+                            if ov.is_heap() {
+                                vm.heap.release(ov);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        PreSlowCtx::TaintOverloadDst { dst } => {
+            let ov_tainted = OVERLOAD_RET_STACK.with(|st| st.borrow_mut().pop().unwrap_or(false));
+            if ov_tainted {
+                apply_taint_to_reg_cold(vm, base, dst);
+            }
+        }
+        PreSlowCtx::EnvStore { key, val_reg } => {
+            let env_id = vm.env_hash_id;
+            let cur_opt = match vm.heap.get(env_id) {
+                Some(HeapObj::Hash(m)) => m.get_str(&key),
+                _ => None,
+            };
+            if let Some(cur) = cur_opt {
+                if !cur.is_undef() && !vm.is_value_tainted(cur) {
+                    let tv = vm.taint_value(cur);
+                    let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(env_id) {
+                        m.insert_borrowed(&key, tv)
+                    } else {
+                        if tv.is_heap() {
+                            vm.heap.release(tv);
+                        }
+                        None
+                    };
+                    if let Some(ov) = old {
+                        if ov.is_heap() {
+                            vm.heap.release(ov);
+                        }
+                    }
+                }
+            }
+            apply_taint_to_reg_cold(vm, base, val_reg);
+        }
+        PreSlowCtx::LoadCapture { dst } => {
+            if LAST_CAPTURES_TAINTED.with(|c| c.get()) {
+                apply_taint_to_reg_cold(vm, base, dst);
+            }
+        }
+        PreSlowCtx::MatchOp { dst, negated, ctx: mctx, captures_tainted } => {
+            let matched = if mctx == Context::List {
+                !vm.list_buf.is_empty()
+            } else {
+                let dv = vm.reg_at(base + dst as usize);
+                let truthy = dv.is_truthy(&vm.heap);
+                if negated { !truthy } else { truthy }
+            };
+            if matched {
+                LAST_CAPTURES_TAINTED.with(|c| c.set(captures_tainted));
+                if captures_tainted {
+                    taint_match_vars_cold(vm);
+                    if mctx == Context::List {
+                        let n = vm.list_buf.len();
+                        for i in 0..n {
+                            let item = vm.list_buf[i];
+                            if !item.is_undef() && !vm.is_value_tainted(item) {
+                                let tv = vm.taint_value(item);
+                                vm.list_buf[i] = tv;
+                                if item.is_heap() {
+                                    vm.heap.release(item);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        PreSlowCtx::SubstOp {
+            dst,
+            target_out,
+            negated,
+            non_destructive,
+            is_global,
+            pat_tainted,
+            str_tainted,
+            repl_tainted,
+            captures_tainted,
+            prev_caps_tainted,
+            pushed_eval,
+            pushed_ov,
+            orig_len,
+            orig_hash,
+        } => {
+            let eval_ret_tainted = if pushed_eval {
+                SUBST_EVAL_STACK.with(|st| st.borrow_mut().pop().is_some_and(|f| f.eval_ret_tainted))
+            } else {
+                false
+            };
+            let ov_ret_tainted = if pushed_ov {
+                OVERLOAD_RET_STACK.with(|st| st.borrow_mut().pop().unwrap_or(false))
+            } else {
+                false
+            };
+            let hit = if non_destructive {
+                let out_v = vm.reg_at(base + dst as usize);
+                if out_v.is_undef() {
+                    false
+                } else {
+                    quick_str_sig(vm, out_v) != (orig_len, orig_hash) || eval_ret_tainted
+                }
+            } else {
+                let dv = vm.reg_at(base + dst as usize);
+                let truthy = dv.is_truthy(&vm.heap);
+                if negated { !truthy } else { truthy }
+            };
+            if hit {
+                LAST_CAPTURES_TAINTED.with(|c| c.set(captures_tainted));
+                if captures_tainted {
+                    taint_match_vars_cold(vm);
+                }
+                let out_tainted = str_tainted || pat_tainted || repl_tainted || eval_ret_tainted || ov_ret_tainted;
+                if non_destructive {
+                    if out_tainted {
+                        apply_taint_to_reg_cold(vm, base, dst);
+                    }
+                } else {
+                    if out_tainted {
+                        apply_taint_to_reg_cold(vm, base, target_out);
+                    }
+                    if is_global && (str_tainted || pat_tainted) {
+                        apply_taint_to_reg_cold(vm, base, dst);
+                    }
+                }
+            } else {
+                LAST_CAPTURES_TAINTED.with(|c| c.set(prev_caps_tainted));
+                if non_destructive && str_tainted {
+                    apply_taint_to_reg_cold(vm, base, dst);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -8803,6 +10046,7 @@ pub fn undo_is_underscore_only(local_undo: &[LocalUndo], mark: usize) -> bool {
             LocalUndo::GlobalScalar {
                 pkg: SymId::MAIN,
                 name: SymId::UNDERSCORE,
+                old_pos: None,
                 ..
             }
         )
