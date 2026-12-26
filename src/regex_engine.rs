@@ -9878,6 +9878,14 @@ impl CompiledRegex {
             && !pattern.contains(r"\b");
         let is_short_lazy = pattern.len() <= 24
             && (pattern.contains("*?") || pattern.contains("+?"));
+        let is_non_ascii_ci = (flags.case_insensitive
+            || pattern.contains("(?i")
+            || pattern.contains("(?^i")
+            || pattern.contains("(?u"))
+            && (!pattern.is_ascii()
+                || !normalized.is_ascii()
+                || pattern.contains(r"\x")
+                || pattern.contains(r"\N{"));
         let non_m_dollar = if pattern.contains('$') && (!flags.multiline || pattern.contains("(?-")) {
             classify_non_m_dollar(pattern, flags)
         } else {
@@ -9898,6 +9906,7 @@ impl CompiledRegex {
                 && (needs_fancy
                     || is_short_loop_free
                     || is_short_lazy
+                    || is_non_ascii_ci
                     || (pattern.contains("(?") && !pattern.starts_with("(?^"))
                     || pattern.contains("??")
                     || pattern.contains("}?")))
@@ -9924,6 +9933,7 @@ impl CompiledRegex {
             // ASCII-first fast path: compile compact `unicode(false)` regex (~0.04ms, zero Unicode tables)
             // for ASCII patterns with `/i` or shorthands (`\w`/`\d`/`\s`/`\b`), lazily upgrading on non-ASCII input.
             let can_ascii_first = pattern.is_ascii()
+                && !is_non_ascii_ci
                 && !normalized.contains(r"\p{")
                 && !normalized.contains(r"\P{")
                 && (flags.case_insensitive

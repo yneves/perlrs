@@ -1236,7 +1236,8 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
 
                 our @PENDING;
                 sub _drain_pending {
-                    while (my $t = shift @PENDING) {
+                    my @batch = splice(@PENDING, 0);
+                    for my $t (@batch) {
                         $t->_run_self(1) if $t->{pending};
                     }
                 }
@@ -8406,6 +8407,15 @@ fn is_shared_id(vm: &Vm, id: GcId) -> bool {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn resolve_share_target(vm: &Vm, v: Value) -> Option<GcId> {
     if let Some(tid) = v.as_ref_target(&vm.heap) {
+        if !is_shared_id(vm, tid) {
+            if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(tid) {
+                if let Some(inner_tid) = inner.as_ref_target(&vm.heap) {
+                    if is_shared_id(vm, inner_tid) {
+                        return Some(inner_tid);
+                    }
+                }
+            }
+        }
         return Some(tid);
     }
     if let Some(id) = v.as_heap() {

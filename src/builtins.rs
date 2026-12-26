@@ -9966,15 +9966,19 @@ fn decode_one_perl_utf8(vm: &mut Vm, bytes: &[u8], pos: &mut usize) -> Option<u6
 #[inline(never)]
 fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> VmResult<Vec<Value>> {
     let chars: Vec<char> = tmpl.chars().collect();
-    let raw_bytes = perl_str_to_raw_bytes(data, false);
-    let utf8_bytes = data.as_bytes();
+    let raw_bytes = perl_str_to_raw_bytes(data, data_is_utf8);
+    let ext_utf8 = if data.contains(EXT_UTF8_PREFIX) {
+        Some(decode_extended_utf8_sentinels(data))
+    } else {
+        None
+    };
+    let utf8_bytes = ext_utf8.as_deref().unwrap_or_else(|| data.as_bytes());
     let data_chars: Vec<char> = data.chars().collect();
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut char_pos = 0usize;
     let mut u0_mode = false;
     let mut c0_mode = false;
-    let _ = data_is_utf8;
     perl_unpack_slice(
         vm,
         &chars,

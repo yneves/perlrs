@@ -1893,6 +1893,18 @@ impl<'a> Compiler<'a> {
             if module != "Scalar::Util" && module != "List::Util" && module != "Time::HiRes" {
                 for s in default_subs.split_ascii_whitespace() {
                     self.known_bareword_subs.entry(pkg).or_default().insert(s.to_owned());
+                    if module == "threads::shared" {
+                        let proto_opt = match s {
+                            "share" | "is_shared" | "lock" | "cond_signal" | "cond_broadcast" => Some(r"\[$@%&*]"),
+                            "cond_wait" => Some(r"\[$@%&*];\[$@%&*]"),
+                            "cond_timedwait" => Some(r"\[$@%&*]$;\[$@%&*]"),
+                            _ => None,
+                        };
+                        if let Some(p) = proto_opt {
+                            let sym = self.interner.intern(s);
+                            self.sub_protos.insert((pkg, sym), p.to_owned());
+                        }
+                    }
                 }
             }
         }
@@ -7364,6 +7376,46 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn compile_ref_deref_scalar_cold(&mut self, inner: &Expr, dst: Reg, line: u32) -> Result<(), String> {
+        let mark = self.cur().next_reg;
+        let r = self.cur().alloc_reg();
+        self.compile_expr(inner, Context::Scalar, r)?;
+        let dr = self.cur().alloc_reg();
+        self.cur().sub.emit(
+            Op::Deref {
+                dst: dr,
+                src: r,
+                sigil: GlobalSigil::Scalar,
+            },
+            line,
+        );
+        let rt = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: r }, line);
+        self.cur().sub.emit(
+            Op::CallBuiltin {
+                dst: rt,
+                id: BuiltinId::Ref as u16,
+                fh_reg: u16::MAX,
+                ctx: Context::Scalar,
+            },
+            line,
+        );
+        let j_sym = self.cur().sub.emit(Op::JumpIfFalse { cond: rt, target: 0 }, line);
+        self.cur().sub.emit(Op::Move { dst, src: r }, line);
+        let j_end = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+        let sym_pc = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_sym, sym_pc);
+        self.cur().sub.emit(Op::MakeScalarRef { dst, src: dr }, line);
+        let end_pc = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_end, end_pc);
+        self.cur().free_to(mark);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
     fn compile_ref_deref_container(&mut self, dsig: VarSigil, inner: &Expr, dst: Reg, line: u32) -> Result<(), String> {
         let mark = self.cur().next_reg;
         let r = self.cur().alloc_reg();
@@ -9754,6 +9806,12 @@ impl<'a> Compiler<'a> {
                             };
                             self.compile_expr(&ref_expr, Context::Scalar, dst)?;
                         }
+                    }
+                    ExprKind::Deref {
+                        sigil: VarSigil::Scalar,
+                        operand: inner,
+                    } => {
+                        self.compile_ref_deref_scalar_cold(inner, dst, line)?;
                     }
                     ExprKind::Unary { op: UnOp::PreInc | UnOp::PreDec, operand: inner } => {
                         let tmp = self.cur().alloc_reg();
@@ -13087,6 +13145,7 @@ impl<'a> Compiler<'a> {
                     },
                     line,
                 );
+                self.cur().sub.emit(Op::ClearReg { reg: tr }, line);
                 if ctx != Context::Void {
                     self.cur().sub.emit(Op::Move { dst, src: val_r }, line);
                 }

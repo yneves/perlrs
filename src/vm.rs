@@ -7986,6 +7986,15 @@ impl Vm {
                 }
                 Some(HeapObj::Ref(tid)) | Some(HeapObj::WeakRef(tid, _)) => {
                     let tid = *tid;
+                    if let Some(HeapObj::Glob(src_g)) = self.heap.get(tid) {
+                        if src_g.name == SymId::EMPTY {
+                            if let Some(io_id) = src_g.io {
+                                self.promote_local_glob_to_slot_save(pkg, name);
+                                self.set_glob_io(pkg, name, io_id);
+                                return;
+                            }
+                        }
+                    }
                     let is_special_scalar = matches!(
                         self.heap.get(tid),
                         Some(HeapObj::LvalueSubstr { .. } | HeapObj::LvalueElem { .. } | HeapObj::Glob(_))
@@ -14897,7 +14906,12 @@ impl Vm {
                     Some(HeapObj::BigInt(n)) => Some(*n),
                     _ => None,
                 }) {
-                    let nv = Value::from_i128(bi.wrapping_neg(), &mut self.heap);
+                    let neg = bi.wrapping_neg();
+                    let nv = if neg < i64::MIN as i128 || neg > u64::MAX as i128 {
+                        Value::from_f64(-(bi as f64))
+                    } else {
+                        Value::from_i128(neg, &mut self.heap)
+                    };
                     self.set_reg_owned(base, dst, nv);
                 } else if (v.is_small_str() || matches!(v.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))))
                     && !self.is_overloaded(v)
