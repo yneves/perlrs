@@ -103,6 +103,7 @@ pub struct Parser {
     pending_use_modules: Vec<(String, u32)>,
     percent_hash_lines: Vec<u32>,
     raw_sub_protos: FxHashMap<(u32, String), std::collections::VecDeque<String>>,
+    has_use_overload: bool,
 }
 
 impl Parser {
@@ -262,26 +263,40 @@ impl Parser {
             pending_use_modules: Vec::new(),
             percent_hash_lines,
             raw_sub_protos: FxHashMap::default(),
+            has_use_overload: false,
         };
         let mut has_format = false;
         let mut has_tie_or_overload = false;
         let mut has_phase = false;
         let mut has_use = false;
         let mut has_sub = false;
+        let mut prev_was_use = false;
         for t in &parser.tokens {
+            let mut is_use_tok = false;
             match &t.kind {
                 TokenKind::FormatDecl(_) => has_format = true,
                 TokenKind::Ident(s) => match s.as_str() {
-                    "tie" | "dbmopen" | "CORE::tie" | "CORE::dbmopen" | "overload" => {
+                    "tie" | "dbmopen" | "CORE::tie" | "CORE::dbmopen" => {
                         has_tie_or_overload = true;
                     }
+                    "overload" => {
+                        has_tie_or_overload = true;
+                        if prev_was_use {
+                            parser.has_use_overload = true;
+                        }
+                    }
                     "BEGIN" | "END" | "INIT" | "CHECK" | "UNITCHECK" => has_phase = true,
-                    "use" | "no" => has_use = true,
+                    "use" => {
+                        has_use = true;
+                        is_use_tok = true;
+                    }
+                    "no" => has_use = true,
                     "sub" => has_sub = true,
                     _ => {}
                 },
                 _ => {}
             }
+            prev_was_use = is_use_tok;
         }
         if has_sub && src_ref.contains('(') {
             let has_sub_proto = parser.tokens.windows(3).any(|w| {
@@ -296,6 +311,7 @@ impl Parser {
         }
         let needs_phase_lexical_scan = has_phase || (has_use && has_sub);
         let mut stmts = Vec::new();
+        let mut parse_errors: Vec<String> = Vec::new();
         while !parser.at(&TokenKind::Eof) {
             if parser.eat(&TokenKind::Semi) {
                 continue;
@@ -306,16 +322,42 @@ impl Parser {
             }
             match parser.parse_stmt() {
                 Ok(stmt) => {
-                    if !parser.pending_begin_stmts.is_empty() {
-                        stmts.append(&mut parser.pending_begin_stmts);
-                    }
-                    stmts.push(stmt);
-                    if !parser.pending_after_stmts.is_empty() {
-                        stmts.append(&mut parser.pending_after_stmts);
+                    if parse_errors.is_empty() {
+                        if !parser.pending_begin_stmts.is_empty() {
+                            stmts.append(&mut parser.pending_begin_stmts);
+                        }
+                        stmts.push(stmt);
+                        if !parser.pending_after_stmts.is_empty() {
+                            stmts.append(&mut parser.pending_after_stmts);
+                        }
                     }
                 }
-                Err(e) => return Err((e, stmts)),
+                Err(e) => {
+                    if !parser.in_eval {
+                        return Err((e, stmts));
+                    }
+                    parse_errors.push(e);
+                    if parse_errors.len() >= 10 {
+                        parse_errors.push(format!("{} has too many errors.", parser.current_file));
+                        break;
+                    }
+                    let mut advanced = false;
+                    while !parser.at(&TokenKind::Eof) {
+                        if parser.eat(&TokenKind::Semi) {
+                            advanced = true;
+                            break;
+                        }
+                        parser.bump();
+                        advanced = true;
+                    }
+                    if !advanced {
+                        break;
+                    }
+                }
             }
+        }
+        if !parse_errors.is_empty() {
+            return Err((parse_errors.join("\n"), stmts));
         }
         if !parser.deferred_errors.is_empty() {
             return Err((parser.format_deferred_errors_cold(), stmts));
@@ -408,6 +450,7 @@ impl Parser {
             pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
+            has_use_overload: false,
         };
         let expr = parser.parse_expr(0)?;
         if !parser.deferred_errors.is_empty() {
@@ -4098,7 +4141,43 @@ impl Parser {
                         };
                         continue;
                     }
-                    _ => {}
+                    _ => {
+                        if self.has_use_overload {
+                            let rhs_raw = self.parse_expr(r_bp)?;
+                            let rhs = if matches!(
+                                rhs_raw.kind,
+                                ExprKind::Str(_)
+                                    | ExprKind::Int(_)
+                                    | ExprKind::Float(_)
+                                    | ExprKind::Qr(_)
+                            ) {
+                                rhs_raw
+                            } else {
+                                Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Bareword(
+                                                "overload::_resolve_qr".to_owned(),
+                                            ),
+                                            line,
+                                        }),
+                                        args: vec![rhs_raw],
+                                        filehandle: None,
+                                    },
+                                    line,
+                                }
+                            };
+                            lhs = Expr {
+                                kind: ExprKind::Binary {
+                                    op,
+                                    lhs: Box::new(lhs),
+                                    rhs: Box::new(rhs),
+                                },
+                                line,
+                            };
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -6020,7 +6099,14 @@ impl Parser {
             }
             other => {
                 if matches!(other, TokenKind::Eof) {
-                    Err(format!("Unexpected token Eof at line {}", line))
+                    if self.in_eval {
+                        Err(format!(
+                            "syntax error at {} line {}, at EOF",
+                            self.current_file, line
+                        ))
+                    } else {
+                        Err(format!("Unexpected token Eof at line {}", line))
+                    }
                 } else {
                     Err(format!(
                         "syntax error at {} line {}, near unexpected token {:?}",
@@ -7253,6 +7339,7 @@ impl Parser {
                                 | TokenKind::RBrace
                                 | TokenKind::Eof
                                 | TokenKind::LParen
+                                | TokenKind::Arrow
                         ) {
                             self.bump(); // ::
                             self.bump(); // name
@@ -7264,21 +7351,26 @@ impl Parser {
                         None
                     }
                 } else if let TokenKind::VarScalar(v) = self.peek().kind.clone() {
-                    if self.peek_at(1).kind != TokenKind::Comma
-                        && self.peek_at(1).kind != TokenKind::Semi
-                        && self.peek_at(1).kind != TokenKind::RParen
-                        && self.peek_at(1).kind != TokenKind::RBrace
-                        && self.peek_at(1).kind != TokenKind::Eof
-                    {
+                    if !matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::Comma
+                            | TokenKind::Semi
+                            | TokenKind::RParen
+                            | TokenKind::RBrace
+                            | TokenKind::Eof
+                            | TokenKind::Arrow
+                    ) {
                         self.bump();
                         Some(SortCmp::Var(v))
                     } else {
                         None
                     }
                 } else if let TokenKind::Ident(name) = self.peek().kind.clone() {
-                    // `sort by_num @list` (avoid treating `sort keys %h` or `sort CORE::reverse @list` as cmp sub)
+                    // `sort by_num @list` (avoid treating `sort keys %h`, `sort CORE::reverse @list`,
+                    // or `sort(routine(1))` as cmp sub)
                     let base_name = name.strip_prefix("CORE::").unwrap_or(&name);
                     if !is_builtin_list_head(base_name)
+                        && !(had_paren && self.peek_at(1).kind == TokenKind::LParen)
                         && !matches!(
                             self.peek_at(1).kind,
                             TokenKind::Comma
@@ -7286,6 +7378,7 @@ impl Parser {
                                 | TokenKind::RParen
                                 | TokenKind::RBrace
                                 | TokenKind::Eof
+                                | TokenKind::Arrow
                         )
                     {
                         self.bump();
@@ -9851,6 +9944,7 @@ impl Parser {
             pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
+            has_use_overload: self.has_use_overload,
         };
         let mut stmts = Vec::new();
         while !parser.at(&TokenKind::Eof) {
@@ -9931,6 +10025,7 @@ impl Parser {
             pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
+            has_use_overload: false,
         };
         let expr = parser.parse_expr(0)?;
         if !parser.deferred_errors.is_empty() {

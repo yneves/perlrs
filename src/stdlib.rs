@@ -327,6 +327,7 @@ fn load_module_inner(
             register_native(vm, pkg, "StrVal", overload_strval, false);
             register_native(vm, pkg, "AddrRef", overload_addrref, false);
             register_native(vm, pkg, "Method", overload_method, false);
+            register_native(vm, pkg, "_resolve_qr", overload_resolve_qr, false);
             let val = vm.heap.alloc_str("<pragma:overload>".to_owned());
             vm.set_inc("overload.pm", val);
             vm.heap.release(val);
@@ -903,6 +904,12 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
                     let sym = vm.interner.intern(&tv);
                     if let Some(code) = vm.find_sub_in_pkg(from_pkg, sym) {
                         vm.set_sub_val(to_pkg, sym, code);
+                        if vm.const_subs.contains(&(from_pkg, sym)) {
+                            vm.const_subs.insert((to_pkg, sym));
+                        }
+                        if let Some(proto) = vm.sub_proto_cache.get(&(from_pkg, sym)).cloned() {
+                            vm.sub_proto_cache.insert((to_pkg, sym), proto);
+                        }
                         if to_pkg != from_pkg {
                             vm.imported_cvs.insert((to_pkg, sym));
                         }
@@ -914,6 +921,12 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
         let sym = vm.interner.intern(short);
         if let Some(code) = vm.find_sub_in_pkg(from_pkg, sym) {
             vm.set_sub_val(to_pkg, sym, code);
+            if vm.const_subs.contains(&(from_pkg, sym)) {
+                vm.const_subs.insert((to_pkg, sym));
+            }
+            if let Some(proto) = vm.sub_proto_cache.get(&(from_pkg, sym)).cloned() {
+                vm.sub_proto_cache.insert((to_pkg, sym), proto);
+            }
             if to_pkg != from_pkg {
                 vm.imported_cvs.insert((to_pkg, sym));
             }
@@ -1014,6 +1027,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native(vm, pkg, "StrVal", overload_strval, false);
             register_native(vm, pkg, "AddrRef", overload_addrref, false);
             register_native(vm, pkg, "Method", overload_method, false);
+            register_native(vm, pkg, "_resolve_qr", overload_resolve_qr, false);
         }
         "attributes" => {
             let pkg = vm.interner.intern("attributes");
@@ -5062,15 +5076,38 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn utf8_cell_str(vm: &mut Vm, v: Value) -> VmResult<String> {
     if let Some(id) = v.as_heap() {
-        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
-            let rv = vm.read_cell_maybe_tied(id)?;
-            let s = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            vm.heap.release(rv);
-            return Ok(s);
-        }
-        if matches!(vm.heap.get(id), Some(HeapObj::LvalueElem { .. })) {
-            let rv = su_read_slot(vm, v);
-            return Ok(rv.to_perl_string(&vm.heap, &vm.interner).into_owned());
+        match vm.heap.get(id) {
+            Some(HeapObj::ScalarCell(_)) => {
+                let rv = vm.read_cell_maybe_tied(id)?;
+                let s = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                vm.heap.release(rv);
+                return Ok(s);
+            }
+            Some(HeapObj::LvalueElem { container, key, is_hash }) => {
+                let (container, key, is_hash) = (*container, *key, *is_hash);
+                if is_hash {
+                    if let Some(tie_obj) = vm.tied_hashes.get_live(container, &vm.heap) {
+                        vm.heap.retain(tie_obj);
+                        let res = call_tied_inc_method(vm, tie_obj, "FETCH", &[key]);
+                        vm.heap.release(tie_obj);
+                        let rv = res?.unwrap_or(Value::UNDEF);
+                        let s = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        vm.heap.release(rv);
+                        return Ok(s);
+                    }
+                } else if let Some(tie_obj) = vm.tied_arrays.get_live(container, &vm.heap) {
+                    vm.heap.retain(tie_obj);
+                    let res = call_tied_inc_method(vm, tie_obj, "FETCH", &[key]);
+                    vm.heap.release(tie_obj);
+                    let rv = res?.unwrap_or(Value::UNDEF);
+                    let s = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    vm.heap.release(rv);
+                    return Ok(s);
+                }
+                let rv = su_read_slot(vm, v);
+                return Ok(rv.to_perl_string(&vm.heap, &vm.interner).into_owned());
+            }
+            _ => {}
         }
     }
     Ok(v.to_perl_string(&vm.heap, &vm.interner).into_owned())
@@ -5105,7 +5142,27 @@ fn utf8_write_back(vm: &mut Vm, target_v: Value, nv: Value) -> VmResult<()> {
                 let cid = *container;
                 vm.write_cell_maybe_tied(cid, nv)?;
             }
-            Some(HeapObj::LvalueElem { .. }) => {
+            Some(HeapObj::LvalueElem { container, key, is_hash }) => {
+                let (container, key, is_hash) = (*container, *key, *is_hash);
+                if is_hash {
+                    if let Some(tie_obj) = vm.tied_hashes.get_live(container, &vm.heap) {
+                        vm.heap.retain(tie_obj);
+                        let res = call_tied_inc_method(vm, tie_obj, "STORE", &[key, nv]);
+                        vm.heap.release(tie_obj);
+                        if let Some(rv) = res? {
+                            vm.heap.release(rv);
+                        }
+                        return Ok(());
+                    }
+                } else if let Some(tie_obj) = vm.tied_arrays.get_live(container, &vm.heap) {
+                    vm.heap.retain(tie_obj);
+                    let res = call_tied_inc_method(vm, tie_obj, "STORE", &[key, nv]);
+                    vm.heap.release(tie_obj);
+                    if let Some(rv) = res? {
+                        vm.heap.release(rv);
+                    }
+                    return Ok(());
+                }
                 su_write_slot(vm, target_v, nv);
             }
             _ => {}
@@ -5171,34 +5228,63 @@ fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let s = utf8_cell_str(vm, v)?;
-    let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
-    if v.as_heap().is_some() {
+    let is_lvalue_target = v
+        .as_heap()
+        .and_then(|id| vm.heap.get(id))
+        .is_some_and(|o| matches!(o, HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. }));
+    if is_lvalue_target {
+        let s = utf8_cell_str(vm, v)?;
+        let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
         let nv = vm.heap.alloc_str(encoded);
         utf8_write_back(vm, v, nv)?;
         vm.heap.release(nv);
-    } else if !args.is_empty() && v.is_undef() {
-        // Handle `&utf8::encode;` when `$_[0]` is a nonexistent hole (e.g. `local @_ = (); $#_++;`).
-        let args_arr_opt = vm
-            .frames
-            .last()
-            .and_then(|f| f.args_id)
-            .or_else(|| {
-                vm.stashes
-                    .get(&(SymId::MAIN, SymId::UNDERSCORE))
-                    .copied()
-                    .and_then(|gid| match vm.heap.get(gid) {
-                        Some(HeapObj::Glob(g)) => g.array,
-                        _ => None,
-                    })
-            });
-        if let Some(arr_id) = args_arr_opt {
+        return Ok(Value::UNDEF);
+    }
+    // Check if invoked via `&utf8::encode` or `goto &utf8::encode` on a tied `@_` or sparse hole
+    let args_arr_opt = vm
+        .frames
+        .last()
+        .and_then(|f| f.args_id)
+        .or_else(|| {
+            vm.stashes
+                .get(&(SymId::MAIN, SymId::UNDERSCORE))
+                .copied()
+                .and_then(|gid| match vm.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => g.array,
+                    _ => None,
+                })
+        });
+    if let Some(arr_id) = args_arr_opt {
+        if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
+            let s = if !args.is_empty() && v.is_defined(&vm.heap) {
+                v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            } else {
+                vm.heap.retain(tie_obj);
+                let res = call_tied_inc_method(vm, tie_obj, "FETCH", &[Value::ZERO]);
+                vm.heap.release(tie_obj);
+                let fv = res?.unwrap_or(Value::UNDEF);
+                let fs = fv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                vm.heap.release(fv);
+                fs
+            };
+            let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
+            let nv = vm.heap.alloc_str(encoded);
+            vm.heap.retain(tie_obj);
+            let sres = call_tied_inc_method(vm, tie_obj, "STORE", &[Value::ZERO, nv]);
+            vm.heap.release(tie_obj);
+            vm.heap.release(nv);
+            if let Some(rv) = sres? {
+                vm.heap.release(rv);
+            }
+            return Ok(Value::UNDEF);
+        }
+        if !args.is_empty() && v.is_undef() {
             let should_write = matches!(
                 vm.heap.get(arr_id),
                 Some(HeapObj::Array(arr)) if arr.len() == args.len() && !arr.is_empty() && arr[0].is_undef()
             );
             if should_write {
-                let nv = vm.heap.alloc_str(encoded);
+                let nv = vm.heap.alloc_str(String::new());
                 let old = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
                     let prev = arr[0];
                     arr[0] = nv;
@@ -15630,6 +15716,37 @@ fn clone_as_readonly_const_cold(vm: &mut Vm, v: Value) -> (Value, bool) {
             vm.heap.retain_id(target);
             Some(vm.heap.alloc(HeapObj::Ref(target)))
         }
+        Some(HeapObj::Glob(g)) => {
+            let copied = crate::gc::GlobObj {
+                package: g.package,
+                name: g.name,
+                scalar: g.scalar,
+                array: g.array,
+                hash: g.hash,
+                code: g.code,
+                io: g.io,
+                format: g.format,
+            };
+            if let Some(x) = copied.scalar {
+                vm.heap.retain_id(x);
+            }
+            if let Some(x) = copied.array {
+                vm.heap.retain_id(x);
+            }
+            if let Some(x) = copied.hash {
+                vm.heap.retain_id(x);
+            }
+            if let Some(x) = copied.code {
+                vm.heap.retain(x);
+            }
+            if let Some(x) = copied.io {
+                vm.heap.retain_id(x);
+            }
+            if let Some(x) = copied.format {
+                vm.heap.retain_id(x);
+            }
+            Some(vm.heap.alloc(HeapObj::Glob(copied)))
+        }
         _ => None,
     };
     if let Some(nid) = cloned_id {
@@ -15675,6 +15792,8 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
             let name = a0.to_perl_string(&vm.heap, &vm.interner).into_owned();
             let sym = vm.interner.intern(&name);
             vm.register_constant_list_sub(caller_pkg, sym, Vec::new());
+            vm.const_subs.insert((caller_pkg, sym));
+            vm.sub_proto_cache.insert((caller_pkg, sym), String::new());
         }
     } else if import_args.len() == 2 {
         let name = vm
@@ -15707,6 +15826,8 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
             })
             .collect();
         vm.register_constant_list_sub(caller_pkg, sym, vals);
+        vm.const_subs.insert((caller_pkg, sym));
+        vm.sub_proto_cache.insert((caller_pkg, sym), String::new());
         for ov in owned_vals {
             vm.heap.release(ov);
         }
@@ -15944,6 +16065,39 @@ fn overload_method(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         }
     }
     Ok(Value::UNDEF)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn overload_resolve_qr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let raw = args.first().copied().unwrap_or(Value::UNDEF);
+    let (v, owned) = if let Some(cid) = raw.as_heap().filter(|id| {
+        matches!(vm.heap.get(*id), Some(HeapObj::ScalarCell(_)))
+    }) {
+        (vm.read_cell_maybe_tied(cid)?, true)
+    } else {
+        let dv = vm.deref_lvalue_elem(raw);
+        vm.heap.retain(dv);
+        (dv, true)
+    };
+    if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        if let Some(res) = vm.call_unary_overload(v, "qr") {
+            let rv = res?;
+            if owned {
+                vm.heap.release(v);
+            }
+            return Ok(rv);
+        }
+        if let Some(res) = vm.call_unary_overload(v, "\"\"") {
+            let rv = res?;
+            if owned {
+                vm.heap.release(v);
+            }
+            return Ok(rv);
+        }
+    }
+    Ok(v)
 }
 
 // =========================================================================
@@ -18418,5 +18572,115 @@ mod gap04_tests {
         let drained = filter_util_drain_filtered(&mut vm3).unwrap();
         filter_util_pop_stream(&mut vm3);
         assert_eq!(drained, "FOO1\nbar2\n");
+    }
+
+    #[test]
+    fn r14_lane5d_parser_stdlib_sort_lexsub_tie_gv() {
+        // 1. sort(routine(1)) vs sort subname (...) (op/sort.t #65)
+        let mut vm1 = Vm::new();
+        vm1.capture_stdout = Some(Vec::new());
+        vm1.run_source(
+            r#"
+            sub routine { "two", "one" }
+            my @a = sort(routine(1));
+            my @b = sort CORE::reverse (4, 1, 3, 2);
+            print "@a|@b";
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm1.capture_stdout.as_ref().unwrap()),
+            "one two|1 2 3 4"
+        );
+
+        // 2. state sub & my sub used as overload qr method (op/lexsub.t #67 & #130)
+        let mut vm2 = Vm::new();
+        vm2.capture_stdout = Some(Vec::new());
+        vm2.run_source(
+            r#"
+            use feature qw(lexical_subs state);
+            {
+                state sub quire { qr "quires" }
+                package o { use overload qr => \&quire }
+                print(("quires" =~ bless([], 'o')) ? "S1" : "S0");
+            }
+            {
+                my sub quire { qr "quires" }
+                package mo { use overload qr => \&quire }
+                print(("quires" =~ bless([], 'mo')) ? "M1" : "M0");
+            }
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm2.capture_stdout.as_ref().unwrap()),
+            "S1M1"
+        );
+
+        // 3. eval '$x+' and 10-error recovery in eval $bad (op/tie.t #41)
+        let mut vm3 = Vm::new();
+        vm3.capture_stdout = Some(Vec::new());
+        vm3.run_source(
+            r#"
+            my $bad = q{$x+;$x+;$x+;$x+;$x+;$x+;$x+;$x+;$x+$x+;$x+;$x+;$x+;$x+;;$x+;};
+            eval q{$x+};
+            my $c1 = 0; $c1++ while $@ =~ /syntax error at/g;
+            eval $bad;
+            my $c2 = 0; $c2++ while $@ =~ /syntax error at/g;
+            print "$c1,$c2";
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm3.capture_stdout.as_ref().unwrap()),
+            "1,10"
+        );
+
+        // 4. utf8::encode on tied array element (op/tie.t #85)
+        let mut vm4 = Vm::new();
+        vm4.capture_stdout = Some(Vec::new());
+        vm4.run_source(
+            r#"
+            use Tie::Array;
+            my @x;
+            tie @x, 'Tie::StdArray';
+            @x = ("\xff");
+            utf8::encode($x[0]);
+            print join(":", map sprintf("%x", ord($_)), split //, $x[0]);
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm4.capture_stdout.as_ref().unwrap()),
+            "c3:bf"
+        );
+
+        // 5. use constant bar => *foo survives BEGIN { undef *foo } + list constant prototype (op/gv.t #267)
+        let mut vm5 = Vm::new();
+        vm5.capture_stdout = Some(Vec::new());
+        vm5.run_source(
+            r#"
+            package glob_const_t {
+                sub foo { 42 }
+                use constant bar => *foo;
+                use constant lst => (1, 2, 3);
+                BEGIN { undef *foo }
+                my $r1 = eval { bar->() };
+                my $r2 = eval { &{+bar} };
+                my $p = defined(prototype(\&lst)) ? prototype(\&lst) : "UNDEF";
+                print "$r1|$r2|[$p]";
+            }
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm5.capture_stdout.as_ref().unwrap()),
+            "42|42|[]"
+        );
     }
 }
