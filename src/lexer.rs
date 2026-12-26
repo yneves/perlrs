@@ -5186,6 +5186,48 @@ fn looks_like_regex_char_class(inner: &[char]) -> bool {
 
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn scan_interp_brace_end_char(raw: &str, chars: &[char], brace_char_idx: usize) -> Option<usize> {
+    if chars.get(brace_char_idx) != Some(&'{') {
+        return None;
+    }
+    let mut byte_pos = 0usize;
+    for &c in &chars[..brace_char_idx] {
+        byte_pos += c.len_utf8();
+    }
+    let close_byte = scan_re_balanced_brace(raw.as_bytes(), byte_pos)?;
+    let mut cur_byte = byte_pos;
+    let mut j = brace_char_idx;
+    while j < chars.len() {
+        if cur_byte == close_byte {
+            return Some(j + 1);
+        }
+        cur_byte += chars[j].len_utf8();
+        j += 1;
+    }
+    None
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn scan_interp_bracket_end_char(chars: &[char], open_char_idx: usize) -> Option<usize> {
+    if chars.get(open_char_idx) != Some(&'[') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut k = open_char_idx + 1;
+    while k < chars.len() && depth > 0 {
+        if chars[k] == '[' {
+            depth += 1;
+        } else if chars[k] == ']' {
+            depth -= 1;
+        }
+        k += 1;
+    }
+    if depth == 0 { Some(k) } else { None }
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
     let chars: Vec<char> = raw.chars().collect();
     let mut parts = Vec::new();
@@ -5807,15 +5849,32 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
             }
             let start = i;
-            i += 2;
-            let mut depth = 1usize;
-            while i < chars.len() && depth > 0 {
-                if chars[i] == '{' {
-                    depth += 1;
-                } else if chars[i] == '}' {
-                    depth -= 1;
+            let brace_end = if let Some(end) = scan_interp_brace_end_char(raw, &chars, i + 1) {
+                end
+            } else {
+                chars.len()
+            };
+            i = brace_end;
+            if !in_regex && brace_end > start + 2 && chars[brace_end - 1] == '}' {
+                let inner: String = chars[start + 2..brace_end - 1].iter().collect();
+                let trimmed = inner.trim();
+                let is_deref_block = trimmed.starts_with('*')
+                    || trimmed.starts_with('$')
+                    || trimmed.starts_with('\\')
+                    || trimmed.starts_with('{')
+                    || trimmed.starts_with('(')
+                    || trimmed.contains(';');
+                if is_deref_block && i < chars.len() {
+                    if chars[i] == '{' {
+                        if let Some(sub_end) = scan_interp_brace_end_char(raw, &chars, i) {
+                            i = sub_end;
+                        }
+                    } else if chars[i] == '[' {
+                        if let Some(sub_end) = scan_interp_bracket_end_char(&chars, i) {
+                            i = sub_end;
+                        }
+                    }
                 }
-                i += 1;
             }
             let expr_str: String = chars[start..i].iter().collect();
             parts.push(RawInterpPart::ExprCode(expr_str));
@@ -5834,19 +5893,25 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 let start_a = i;
                 i += 2;
                 if chars[i] == '{' {
-                    let mut depth = 1usize;
-                    i += 1;
-                    while i < chars.len() && depth > 0 {
-                        if chars[i] == '{' {
-                            depth += 1;
-                        } else if chars[i] == '}' {
-                            depth -= 1;
-                        }
-                        i += 1;
+                    if let Some(end) = scan_interp_brace_end_char(raw, &chars, i) {
+                        i = end;
+                    } else {
+                        i = chars.len();
                     }
                 } else {
                     while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                         i += 1;
+                    }
+                }
+                if !in_regex && i < chars.len() {
+                    if chars[i] == '{' {
+                        if let Some(sub_end) = scan_interp_brace_end_char(raw, &chars, i) {
+                            i = sub_end;
+                        }
+                    } else if chars[i] == '[' {
+                        if let Some(sub_end) = scan_interp_bracket_end_char(&chars, i) {
+                            i = sub_end;
+                        }
                     }
                 }
                 let expr_str: String = chars[start_a..i].iter().collect();
@@ -5882,23 +5947,22 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 if let Some(rest) = name.strip_prefix("::") {
                     name = format!("main::{}", rest);
                 }
-                // Check for array slice `@arr[0..1]` in non-regex interpolation
-                if !in_regex && i < chars.len() && chars[i] == '[' {
-                    let mut depth = 1usize;
-                    let mut k = i + 1;
-                    while k < chars.len() && depth > 0 {
-                        if chars[k] == '[' {
-                            depth += 1;
-                        } else if chars[k] == ']' {
-                            depth -= 1;
+                // Check for array slice `@arr[0..1]` or hash slice `@hash{k1,k2}` in non-regex interpolation
+                if !in_regex && i < chars.len() {
+                    if chars[i] == '[' {
+                        if let Some(end) = scan_interp_bracket_end_char(&chars, i) {
+                            i = end;
+                            let expr_str: String = chars[start_a..i].iter().collect();
+                            parts.push(RawInterpPart::ExprCode(expr_str));
+                            continue;
                         }
-                        k += 1;
-                    }
-                    if depth == 0 {
-                        i = k;
-                        let expr_str: String = chars[start_a..i].iter().collect();
-                        parts.push(RawInterpPart::ExprCode(expr_str));
-                        continue;
+                    } else if chars[i] == '{' {
+                        if let Some(end) = scan_interp_brace_end_char(raw, &chars, i) {
+                            i = end;
+                            let expr_str: String = chars[start_a..i].iter().collect();
+                            parts.push(RawInterpPart::ExprCode(expr_str));
+                            continue;
+                        }
                     }
                 }
                 parts.push(RawInterpPart::VarArray(name));
@@ -9627,5 +9691,89 @@ mod re_code_block_tests {
             .tokenize_all_with_warnings()
             .unwrap_err();
         assert!(err_cmt2.contains("Sequence (?#... not terminated"), "got {err_cmt2}");
+    }
+
+    #[test]
+    fn interpolates_hash_and_deref_slices_in_strings_only() {
+        assert_eq!(
+            tokenize_interp_str("@a{a,b}"),
+            vec![RawInterpPart::ExprCode("@a{a,b}".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("@$href{a,b}"),
+            vec![RawInterpPart::ExprCode("@$href{a,b}".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("@{$href}{a,b}"),
+            vec![RawInterpPart::ExprCode("@{$href}{a,b}".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("@{a{a,b}}"),
+            vec![RawInterpPart::ExprCode("@{a{a,b}}".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str(r#"@a{"}"}"#),
+            vec![RawInterpPart::ExprCode(r#"@a{"}"}"#.to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str(r#"<@a{$output .= ("$&"),/[$&]/g}>"#),
+            vec![
+                RawInterpPart::Lit("<".to_owned()),
+                RawInterpPart::ExprCode(r#"@a{$output .= ("$&"),/[$&]/g}"#.to_owned()),
+                RawInterpPart::Lit(">".to_owned()),
+            ]
+        );
+        assert_eq!(
+            tokenize_interp_str("@a{a,b}tail"),
+            vec![
+                RawInterpPart::ExprCode("@a{a,b}".to_owned()),
+                RawInterpPart::Lit("tail".to_owned()),
+            ]
+        );
+        assert_eq!(
+            tokenize_interp_str("@a{()}"),
+            vec![RawInterpPart::ExprCode("@a{()}".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("@main::a{a,b}"),
+            vec![RawInterpPart::ExprCode("@main::a{a,b}".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("é@a{a,b}ü"),
+            vec![
+                RawInterpPart::Lit("é".to_owned()),
+                RawInterpPart::ExprCode("@a{a,b}".to_owned()),
+                RawInterpPart::Lit("ü".to_owned()),
+            ]
+        );
+        assert_eq!(
+            tokenize_interp_str("@{$aref}[0,1]"),
+            vec![RawInterpPart::ExprCode("@{$aref}[0,1]".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("@$aref[0,1]"),
+            vec![RawInterpPart::ExprCode("@$aref[0,1]".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("@{a}[0]"),
+            vec![
+                RawInterpPart::ExprCode("@{a}".to_owned()),
+                RawInterpPart::Lit("[0]".to_owned()),
+            ]
+        );
+        assert_eq!(
+            tokenize_interp_str("@{h}{a,b}"),
+            vec![
+                RawInterpPart::ExprCode("@{h}".to_owned()),
+                RawInterpPart::Lit("{a,b}".to_owned()),
+            ]
+        );
+        assert_eq!(
+            tokenize_interp_regex("@a{1,2}"),
+            vec![
+                RawInterpPart::VarArray("a".to_owned()),
+                RawInterpPart::Lit("{1,2}".to_owned()),
+            ]
+        );
     }
 }
