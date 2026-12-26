@@ -51,6 +51,7 @@ struct ScopeState {
     saved_strict: u8,
     saved_strict_explicit: u8,
     saved_mro_c3: bool,
+    saved_re_eval: bool,
 }
 
 struct LoopCtx {
@@ -96,6 +97,7 @@ struct FuncCompiler {
     strict_flags: u8,
     strict_explicit: u8,
     mro_c3: bool,
+    re_eval_mode: bool,
     is_lvalue: bool,
     current_line: u32,
     eval_env: Vec<(VarSigil, String)>,
@@ -149,6 +151,7 @@ impl FuncCompiler {
             strict_flags: 0,
             strict_explicit: 0,
             mro_c3: false,
+            re_eval_mode: false,
             is_lvalue: false,
             current_line: 0,
             eval_env: Vec::new(),
@@ -1703,6 +1706,7 @@ impl<'a> Compiler<'a> {
             fc.strict_flags = parent.strict_flags;
             fc.strict_explicit = parent.strict_explicit;
             fc.mro_c3 = parent.mro_c3;
+            fc.re_eval_mode = parent.re_eval_mode;
             for (s, n, opkg, _, oseq) in &parent.our_vars {
                 let shadowed_by_my = parent
                     .lookup_local(*s, n)
@@ -1997,6 +2001,7 @@ impl<'a> Compiler<'a> {
             saved_strict: self.cur().strict_flags,
             saved_strict_explicit: self.cur().strict_explicit,
             saved_mro_c3: self.cur().mro_c3,
+            saved_re_eval: self.cur().re_eval_mode,
         };
         self.cur().scope_stack.push(st);
     }
@@ -2193,6 +2198,7 @@ impl<'a> Compiler<'a> {
             self.cur().strict_flags = st.saved_strict;
             self.cur().strict_explicit = st.saved_strict_explicit;
             self.cur().mro_c3 = st.saved_mro_c3;
+            self.cur().re_eval_mode = st.saved_re_eval;
         }
         if let Some(dreg) = deferred_reg {
             self.cur().sub.emit(Op::ClearReg { reg: dreg }, line);
@@ -2277,6 +2283,7 @@ impl<'a> Compiler<'a> {
         let saved_integer = self.cur().integer_mode;
         let saved_bitwise = self.cur().bitwise_mode;
         let saved_current_sub = self.cur().current_sub_mode;
+        let saved_re_eval = self.cur().re_eval_mode;
         let saved_block_phase_refs = if new_scope && self.stack.len() == 1 {
             let refs = if stmts_have_phase_block(stmts) {
                 collect_phase_refs_in_stmts(stmts)
@@ -2458,6 +2465,7 @@ impl<'a> Compiler<'a> {
             self.cur().integer_mode = saved_integer;
             self.cur().bitwise_mode = saved_bitwise;
             self.cur().current_sub_mode = saved_current_sub;
+            self.cur().re_eval_mode = saved_re_eval;
         }
         Ok(())
     }
@@ -3359,6 +3367,17 @@ impl<'a> Compiler<'a> {
                         }
                         "utf8" => {
                             self.cur().utf8_mode = !*negated;
+                        }
+                        "re" => {
+                            if let Some(arg_expr) = args {
+                                let mut items = Vec::new();
+                                extract_pragma_strings(arg_expr, &mut items);
+                                if items.iter().any(|s| s == "eval") {
+                                    self.cur().re_eval_mode = !*negated;
+                                }
+                            } else if *negated {
+                                self.cur().re_eval_mode = false;
+                            }
                         }
                         "warnings" => {
                             if let Some(arg_expr) = args {
@@ -4430,7 +4449,7 @@ impl<'a> Compiler<'a> {
         }
         self.cur().closure_state_binds = self.pending_closure_state_binds.take().unwrap_or_default();
         self.cur().closure_lexsub_binds = self.pending_closure_lexsub_binds.take().unwrap_or_default();
-        self.cur().captured_names = collect_captured_in_stmts(body);
+        self.cur().captured_names = collect_captured_in_stmts_with_re_eval(body, self.cur().re_eval_mode);
         self.cur().const_lexical_status = collect_const_lexical_status_in_stmts(body);
         let dst = self.cur().alloc_reg();
         let last_rt_idx = body.iter().rposition(|s| {
@@ -11823,6 +11842,7 @@ impl<'a> Compiler<'a> {
                 self.emit_load_scalar_var("_", tr, line);
             }
             let fidx = self.cur().sub.add_const_str(regex.flags.clone());
+            self.ensure_re_eval_outer_env();
             self.cur().sub.emit(
                 Op::MatchRegexDyn {
                     dst,
@@ -11926,6 +11946,7 @@ impl<'a> Compiler<'a> {
             let pr = self.cur().alloc_reg();
             self.compile_regex_interp_parts(pparts, pr, line)?;
             let fidx = self.cur().sub.add_const_str(subst.flags.clone());
+            self.ensure_re_eval_outer_env();
             self.cur().sub.emit(
                 Op::SubstRegexDyn {
                     dst,
@@ -16412,6 +16433,7 @@ impl<'a> Compiler<'a> {
                 let a = self.cur().alloc_reg();
                 self.compile_expr(lhs, Context::Scalar, a)?;
                 let fidx = self.cur().sub.add_const_str(String::new());
+                self.ensure_re_eval_outer_env();
                 self.cur().sub.emit(
                     Op::MatchRegexDyn {
                         dst,
@@ -22554,6 +22576,181 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn ensure_re_eval_outer_env(&mut self) {
+        if !self.cur().re_eval_mode && !self.cur().sub.is_eval {
+            return;
+        }
+        let mut seen: FxHashSet<(VarSigil, String)> = FxHashSet::default();
+        for existing in &self.cur().sub.eval_envs {
+            for d in existing {
+                let s = match d.sigil {
+                    0 => VarSigil::Scalar,
+                    1 => VarSigil::Array,
+                    _ => VarSigil::Hash,
+                };
+                seen.insert((s, d.name.clone()));
+            }
+        }
+        let mut env_descs: Vec<EvalLocalDesc> = Vec::new();
+        self.collect_outer_eval_env_descs(&mut seen, &mut env_descs);
+        if !env_descs.is_empty() {
+            self.cur().sub.eval_envs.push(env_descs);
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn collect_outer_eval_env_descs(
+        &mut self,
+        seen: &mut FxHashSet<(VarSigil, String)>,
+        env_descs: &mut Vec<EvalLocalDesc>,
+    ) {
+        for &(sigil, ref name, vsym, _, _, _) in self.cur().state_vars.iter().rev() {
+            if name.is_empty() || name == "_" {
+                continue;
+            }
+            if seen.insert((sigil, name.clone())) {
+                let sig_u8 = match sigil {
+                    VarSigil::Scalar => 0u8,
+                    VarSigil::Array => 1u8,
+                    _ => 2u8,
+                };
+                env_descs.push(EvalLocalDesc {
+                    sigil: sig_u8,
+                    name: name.clone(),
+                    reg_or_upval: 0,
+                    is_upval: false,
+                    global_alias: Some((SymId::MAIN, vsym)),
+                });
+            }
+        }
+        let cur_fn_idx = self.stack.len() - 1;
+        if cur_fn_idx > 0 {
+            let cur_cstates: Vec<(VarSigil, String, String)> = self.stack[cur_fn_idx]
+                .closure_state_vars
+                .iter()
+                .rev()
+                .map(|(s, n, va, _, _, _)| (*s, n.clone(), va.clone()))
+                .collect();
+            for (sigil, name, val_alias) in cur_cstates {
+                if name.is_empty() || name == "_" || !seen.insert((sigil, name.clone())) {
+                    continue;
+                }
+                if let Some(up_idx) = self.resolve_upvalue(cur_fn_idx, sigil, &val_alias) {
+                    let sig_u8 = match sigil {
+                        VarSigil::Scalar => 0u8,
+                        VarSigil::Array => 1u8,
+                        _ => 2u8,
+                    };
+                    env_descs.push(EvalLocalDesc {
+                        sigil: sig_u8,
+                        name,
+                        reg_or_upval: up_idx,
+                        is_upval: true,
+                        global_alias: None,
+                    });
+                }
+            }
+            let mut outer_candidates: Vec<(VarSigil, String)> = Vec::new();
+            let mut outer_state_aliases: Vec<(VarSigil, String, SymId)> = Vec::new();
+            for p_idx in (0..cur_fn_idx).rev() {
+                for loc in self.stack[p_idx].locals.iter().rev() {
+                    if loc.name.is_empty() || loc.name == "_" {
+                        continue;
+                    }
+                    if matches!(loc.sigil, VarSigil::Array | VarSigil::Hash)
+                        || (loc.sigil == VarSigil::Scalar && loc.is_cell)
+                    {
+                        outer_candidates.push((loc.sigil, loc.name.clone()));
+                    }
+                }
+                for (sigil, name, _, _, _, _) in self.stack[p_idx].closure_state_vars.iter().rev() {
+                    if !name.is_empty() && name != "_" {
+                        outer_candidates.push((*sigil, name.clone()));
+                    }
+                }
+                for &(sigil, ref name, vsym, _, _, _) in self.stack[p_idx].state_vars.iter().rev() {
+                    if !name.is_empty() && name != "_" {
+                        outer_state_aliases.push((sigil, name.clone(), vsym));
+                    }
+                }
+            }
+            for (sigil, name) in self.stack[0].eval_env.clone() {
+                if !name.is_empty() && name != "_" {
+                    outer_candidates.push((sigil, name));
+                }
+            }
+            for (sigil, name) in outer_candidates {
+                if !seen.insert((sigil, name.clone())) {
+                    continue;
+                }
+                if let Some(up_idx) = self.resolve_upvalue(cur_fn_idx, sigil, &name) {
+                    let sig_u8 = match sigil {
+                        VarSigil::Scalar => 0u8,
+                        VarSigil::Array => 1u8,
+                        _ => 2u8,
+                    };
+                    env_descs.push(EvalLocalDesc {
+                        sigil: sig_u8,
+                        name,
+                        reg_or_upval: up_idx,
+                        is_upval: true,
+                        global_alias: None,
+                    });
+                }
+            }
+            for (sigil, name, vsym) in outer_state_aliases {
+                if seen.insert((sigil, name.clone())) {
+                    let sig_u8 = match sigil {
+                        VarSigil::Scalar => 0u8,
+                        VarSigil::Array => 1u8,
+                        _ => 2u8,
+                    };
+                    env_descs.push(EvalLocalDesc {
+                        sigil: sig_u8,
+                        name,
+                        reg_or_upval: 0,
+                        is_upval: false,
+                        global_alias: Some((SymId::MAIN, vsym)),
+                    });
+                }
+            }
+        } else {
+            for (pos, (sigil, name)) in self.stack[0].eval_env.clone().into_iter().enumerate() {
+                if seen.insert((sigil, name.clone())) {
+                    let sig_u8 = match sigil {
+                        VarSigil::Scalar => 0u8,
+                        VarSigil::Array => 1u8,
+                        _ => 2u8,
+                    };
+                    env_descs.push(EvalLocalDesc {
+                        sigil: sig_u8,
+                        name,
+                        reg_or_upval: pos as u16,
+                        is_upval: true,
+                        global_alias: None,
+                    });
+                }
+            }
+        }
+        for ((sigil, name), &(gpkg, gsym)) in &self.phase_lexicals {
+            if seen.insert((*sigil, name.clone())) {
+                let sig_u8 = match sigil {
+                    VarSigil::Scalar => 0u8,
+                    VarSigil::Array => 1u8,
+                    _ => 2u8,
+                };
+                env_descs.push(EvalLocalDesc {
+                    sigil: sig_u8,
+                    name: name.clone(),
+                    reg_or_upval: 0,
+                    is_upval: false,
+                    global_alias: Some((gpkg, gsym)),
+                });
+            }
+        }
+    }
+
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn emit_qr_regex(&mut self, regex: &RegexLit, dst: Reg, line: u32) -> Result<(), String> {
@@ -22588,6 +22785,7 @@ impl<'a> Compiler<'a> {
             } else {
                 self.cur().sub.add_const_str(regex.flags.clone())
             };
+            self.ensure_re_eval_outer_env();
             self.cur().sub.emit(
                 Op::MakeQrDyn {
                     dst,
@@ -22651,150 +22849,7 @@ impl<'a> Compiler<'a> {
                         });
                     }
                 }
-                for &(sigil, ref name, vsym, _, _, _) in self.cur().state_vars.iter().rev() {
-                    if name.is_empty() || name == "_" {
-                        continue;
-                    }
-                    if seen.insert((sigil, name.clone())) {
-                        let sig_u8 = match sigil {
-                            VarSigil::Scalar => 0u8,
-                            VarSigil::Array => 1u8,
-                            _ => 2u8,
-                        };
-                        env_descs.push(EvalLocalDesc {
-                            sigil: sig_u8,
-                            name: name.clone(),
-                            reg_or_upval: 0,
-                            is_upval: false,
-                            global_alias: Some((SymId::MAIN, vsym)),
-                        });
-                    }
-                }
-                let cur_fn_idx = self.stack.len() - 1;
-                if cur_fn_idx > 0 {
-                    let cur_cstates: Vec<(VarSigil, String, String)> = self.stack[cur_fn_idx]
-                        .closure_state_vars
-                        .iter()
-                        .rev()
-                        .map(|(s, n, va, _, _, _)| (*s, n.clone(), va.clone()))
-                        .collect();
-                    for (sigil, name, val_alias) in cur_cstates {
-                        if name.is_empty() || name == "_" || !seen.insert((sigil, name.clone())) {
-                            continue;
-                        }
-                        if let Some(up_idx) = self.resolve_upvalue(cur_fn_idx, sigil, &val_alias) {
-                            let sig_u8 = match sigil {
-                                VarSigil::Scalar => 0u8,
-                                VarSigil::Array => 1u8,
-                                _ => 2u8,
-                            };
-                            env_descs.push(EvalLocalDesc {
-                                sigil: sig_u8,
-                                name,
-                                reg_or_upval: up_idx,
-                                is_upval: true,
-                                global_alias: None,
-                            });
-                        }
-                    }
-                    let mut outer_candidates: Vec<(VarSigil, String)> = Vec::new();
-                    let mut outer_state_aliases: Vec<(VarSigil, String, SymId)> = Vec::new();
-                    for p_idx in (0..cur_fn_idx).rev() {
-                        for loc in self.stack[p_idx].locals.iter().rev() {
-                            if loc.name.is_empty() || loc.name == "_" {
-                                continue;
-                            }
-                            if matches!(loc.sigil, VarSigil::Array | VarSigil::Hash)
-                                || (loc.sigil == VarSigil::Scalar && loc.is_cell)
-                            {
-                                outer_candidates.push((loc.sigil, loc.name.clone()));
-                            }
-                        }
-                        for (sigil, name, _, _, _, _) in self.stack[p_idx].closure_state_vars.iter().rev() {
-                            if !name.is_empty() && name != "_" {
-                                outer_candidates.push((*sigil, name.clone()));
-                            }
-                        }
-                        for &(sigil, ref name, vsym, _, _, _) in self.stack[p_idx].state_vars.iter().rev() {
-                            if !name.is_empty() && name != "_" {
-                                outer_state_aliases.push((sigil, name.clone(), vsym));
-                            }
-                        }
-                    }
-                    for (sigil, name) in self.stack[0].eval_env.clone() {
-                        if !name.is_empty() && name != "_" {
-                            outer_candidates.push((sigil, name));
-                        }
-                    }
-                    for (sigil, name) in outer_candidates {
-                        if !seen.insert((sigil, name.clone())) {
-                            continue;
-                        }
-                        if let Some(up_idx) = self.resolve_upvalue(cur_fn_idx, sigil, &name) {
-                            let sig_u8 = match sigil {
-                                VarSigil::Scalar => 0u8,
-                                VarSigil::Array => 1u8,
-                                _ => 2u8,
-                            };
-                            env_descs.push(EvalLocalDesc {
-                                sigil: sig_u8,
-                                name,
-                                reg_or_upval: up_idx,
-                                is_upval: true,
-                                global_alias: None,
-                            });
-                        }
-                    }
-                    for (sigil, name, vsym) in outer_state_aliases {
-                        if seen.insert((sigil, name.clone())) {
-                            let sig_u8 = match sigil {
-                                VarSigil::Scalar => 0u8,
-                                VarSigil::Array => 1u8,
-                                _ => 2u8,
-                            };
-                            env_descs.push(EvalLocalDesc {
-                                sigil: sig_u8,
-                                name,
-                                reg_or_upval: 0,
-                                is_upval: false,
-                                global_alias: Some((SymId::MAIN, vsym)),
-                            });
-                        }
-                    }
-                } else {
-                    for (pos, (sigil, name)) in self.stack[0].eval_env.clone().into_iter().enumerate() {
-                        if seen.insert((sigil, name.clone())) {
-                            let sig_u8 = match sigil {
-                                VarSigil::Scalar => 0u8,
-                                VarSigil::Array => 1u8,
-                                _ => 2u8,
-                            };
-                            env_descs.push(EvalLocalDesc {
-                                sigil: sig_u8,
-                                name,
-                                reg_or_upval: pos as u16,
-                                is_upval: true,
-                                global_alias: None,
-                            });
-                        }
-                    }
-                }
-                for ((sigil, name), &(gpkg, gsym)) in &self.phase_lexicals {
-                    if seen.insert((*sigil, name.clone())) {
-                        let sig_u8 = match sigil {
-                            VarSigil::Scalar => 0u8,
-                            VarSigil::Array => 1u8,
-                            _ => 2u8,
-                        };
-                        env_descs.push(EvalLocalDesc {
-                            sigil: sig_u8,
-                            name: name.clone(),
-                            reg_or_upval: 0,
-                            is_upval: false,
-                            global_alias: Some((gpkg, gsym)),
-                        });
-                    }
-                }
+                self.collect_outer_eval_env_descs(&mut seen, &mut env_descs);
                 let env_idx = if env_descs.is_empty() {
                     u16::MAX
                 } else {
@@ -22879,6 +22934,7 @@ impl<'a> Compiler<'a> {
                             let pr = self.cur().alloc_reg();
                             self.compile_regex_interp_parts(parts, pr, line)?;
                             let fidx = self.cur().sub.add_const_str(regex.flags.clone());
+                            self.ensure_re_eval_outer_env();
                             self.cur().sub.emit(
                                 Op::MatchRegexDyn {
                                     dst: mres,
@@ -22955,6 +23011,7 @@ impl<'a> Compiler<'a> {
                         let pr = self.cur().alloc_reg();
                         self.compile_regex_interp_parts(parts, pr, line)?;
                         let fidx = self.cur().sub.add_const_str(regex.flags.clone());
+                        self.ensure_re_eval_outer_env();
                         self.cur().sub.emit(
                             Op::MatchRegexDyn {
                                 dst,
@@ -23179,6 +23236,7 @@ impl<'a> Compiler<'a> {
                             let pr = self.cur().alloc_reg();
                             self.compile_interp_str(&cparts, pr, line)?;
                             let fidx = self.cur().sub.add_const_str(regex.flags.clone());
+                            self.ensure_re_eval_outer_env();
                             self.cur().sub.emit(
                                 Op::MatchRegexDyn {
                                     dst,
@@ -23306,6 +23364,7 @@ impl<'a> Compiler<'a> {
                     } else {
                         self.cur().sub.add_const_str(regex.flags.clone())
                     };
+                    self.ensure_re_eval_outer_env();
                     self.cur().sub.emit(
                         Op::MatchRegexDyn {
                             dst,
@@ -23461,6 +23520,7 @@ impl<'a> Compiler<'a> {
                         } else {
                             self.cur().sub.add_const_str(subst.flags.clone())
                         };
+                        self.ensure_re_eval_outer_env();
                         self.cur().sub.emit(
                             Op::SubstRegexDynEval {
                                 dst,
@@ -23512,6 +23572,7 @@ impl<'a> Compiler<'a> {
                         } else {
                             self.cur().sub.add_const_str(subst.flags.clone())
                         };
+                        self.ensure_re_eval_outer_env();
                         self.cur().sub.emit(
                             Op::SubstRegexDyn {
                                 dst,
@@ -27753,6 +27814,14 @@ fn mark_scalar_cell_lvalue(expr: &Expr, captured: &mut FxHashSet<(VarSigil, Stri
 }
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn collect_captured_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> {
+    collect_captured_in_stmts_with_re_eval(stmts, false)
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn collect_captured_in_stmts_with_re_eval(
+    stmts: &[Stmt],
+    re_eval_active: bool,
+) -> FxHashSet<(VarSigil, String)> {
     let mut captured = FxHashSet::default();
     let mut has_eval_str = false;
     for s in stmts {
@@ -27761,12 +27830,157 @@ fn collect_captured_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> {
             has_eval_str = true;
         }
     }
+    if !has_eval_str {
+        let (mut has_re_eval, mut has_dyn_rx) = (re_eval_active, false);
+        for s in stmts {
+            scan_stmt_re_eval_dyn(s, &mut has_re_eval, &mut has_dyn_rx);
+            if has_re_eval && has_dyn_rx {
+                has_eval_str = true;
+                break;
+            }
+        }
+    }
     if has_eval_str {
         for s in stmts {
             collect_scalar_decls_stmt(s, &mut captured);
         }
     }
     captured
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn scan_stmt_re_eval_dyn(s: &Stmt, re_eval: &mut bool, dyn_rx: &mut bool) {
+    if *re_eval && *dyn_rx {
+        return;
+    }
+    match &s.kind {
+        StmtKind::Use { negated: false, module, args: Some(arg_expr), .. } if module == "re" => {
+            let mut items = Vec::new();
+            extract_pragma_strings(arg_expr, &mut items);
+            if items.iter().any(|it| it == "eval") {
+                *re_eval = true;
+            }
+        }
+        StmtKind::Expr(e) => scan_expr_re_eval_dyn(e, re_eval, dyn_rx),
+        StmtKind::Block(bs) | StmtKind::SubDef { body: bs, .. } | StmtKind::PhaseBlock { body: bs, .. } | StmtKind::Default { body: bs } | StmtKind::Package { block: Some(bs), .. } => {
+            for st in bs { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+        }
+        StmtKind::BlockContinue { body, continue_block } => {
+            for st in body { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+            for st in continue_block { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+        }
+        StmtKind::Labeled { stmt, .. } => scan_stmt_re_eval_dyn(stmt, re_eval, dyn_rx),
+        StmtKind::If { cond, then_block, elsifs, else_block }
+        | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+            scan_expr_re_eval_dyn(cond, re_eval, dyn_rx);
+            for st in then_block { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+            for (c, b) in elsifs {
+                scan_expr_re_eval_dyn(c, re_eval, dyn_rx);
+                for st in b { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+            }
+            if let Some(b) = else_block { for st in b { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+        }
+        StmtKind::While { cond, body, continue_block, .. } => {
+            scan_expr_re_eval_dyn(cond, re_eval, dyn_rx);
+            for st in body { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+            if let Some(b) = continue_block { for st in b { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+        }
+        StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+            for e in [init.as_deref(), cond.as_deref(), step.as_deref()].into_iter().flatten() {
+                scan_expr_re_eval_dyn(e, re_eval, dyn_rx);
+            }
+            for st in body { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+            if let Some(b) = continue_block { for st in b { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+        }
+        StmtKind::Foreach { list, body, continue_block, .. } => {
+            scan_expr_re_eval_dyn(list, re_eval, dyn_rx);
+            for st in body { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+            if let Some(b) = continue_block { for st in b { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+        }
+        StmtKind::Modifier { stmt, expr, .. } => {
+            scan_stmt_re_eval_dyn(stmt, re_eval, dyn_rx);
+            scan_expr_re_eval_dyn(expr, re_eval, dyn_rx);
+        }
+        StmtKind::Given { topic, body } | StmtKind::When { cond: topic, body } => {
+            scan_expr_re_eval_dyn(topic, re_eval, dyn_rx);
+            for st in body { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+        }
+        StmtKind::TryCatch { try_body, catch_body, .. } => {
+            for st in try_body { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+            for st in catch_body { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+        }
+        _ => {}
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn scan_expr_re_eval_dyn(e: &Expr, re_eval: &mut bool, dyn_rx: &mut bool) {
+    if *re_eval && *dyn_rx {
+        return;
+    }
+    match &e.kind {
+        ExprKind::Match { target, regex, .. } => {
+            if regex.interp_parts.is_some() { *dyn_rx = true; }
+            if let Some(t) = target { scan_expr_re_eval_dyn(t, re_eval, dyn_rx); }
+            for cb in &regex.code_blocks { for st in &cb.stmts { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+        }
+        ExprKind::Qr(regex) => {
+            if regex.interp_parts.is_some() { *dyn_rx = true; }
+            for cb in &regex.code_blocks { for st in &cb.stmts { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+        }
+        ExprKind::Subst { target, subst, .. } => {
+            if subst.pattern_interp.is_some() { *dyn_rx = true; }
+            if let Some(t) = target { scan_expr_re_eval_dyn(t, re_eval, dyn_rx); }
+            if let Some(ps) = &subst.replace_interp { for p in ps { if let InterpPart::Expr(ex) = p { scan_expr_re_eval_dyn(ex, re_eval, dyn_rx); } } }
+            if let Some(ex) = &subst.replace_eval { scan_expr_re_eval_dyn(ex, re_eval, dyn_rx); }
+            for cb in &subst.code_blocks { for st in &cb.stmts { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            if matches!(op, BinOp::Match | BinOp::NotMatch) { *dyn_rx = true; }
+            scan_expr_re_eval_dyn(lhs, re_eval, dyn_rx);
+            scan_expr_re_eval_dyn(rhs, re_eval, dyn_rx);
+        }
+        ExprKind::Unary { operand, .. } | ExprKind::Deref { operand, .. } | ExprKind::Decl { target: operand, .. }
+        | ExprKind::GotoSub(operand) | ExprKind::Require(operand) | ExprKind::UndefTarget(operand)
+        | ExprKind::RefLastIdx(operand) | ExprKind::Qx(operand) | ExprKind::DoFile(operand)
+        | ExprKind::Readline(Some(operand)) | ExprKind::Return(Some(operand)) => scan_expr_re_eval_dyn(operand, re_eval, dyn_rx),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            scan_expr_re_eval_dyn(cond, re_eval, dyn_rx);
+            scan_expr_re_eval_dyn(then_expr, re_eval, dyn_rx);
+            scan_expr_re_eval_dyn(else_expr, re_eval, dyn_rx);
+        }
+        ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+            for x in xs { scan_expr_re_eval_dyn(x, re_eval, dyn_rx); }
+        }
+        ExprKind::Call { callee, args, .. } => {
+            scan_expr_re_eval_dyn(callee, re_eval, dyn_rx);
+            for a in args { scan_expr_re_eval_dyn(a, re_eval, dyn_rx); }
+        }
+        ExprKind::MethodCall { invocant, args, .. } => {
+            scan_expr_re_eval_dyn(invocant, re_eval, dyn_rx);
+            for a in args { scan_expr_re_eval_dyn(a, re_eval, dyn_rx); }
+        }
+        ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) | ExprKind::AnonSub { body: bs, .. } => {
+            for st in bs { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); }
+        }
+        ExprKind::Index { target, index: rhs, .. } | ExprKind::Slice { target, indices: rhs, .. } => {
+            scan_expr_re_eval_dyn(target, re_eval, dyn_rx);
+            scan_expr_re_eval_dyn(rhs, re_eval, dyn_rx);
+        }
+        ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+            match block_or_expr {
+                BlockOrExpr::Block(bs) => { for st in bs { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+                BlockOrExpr::Expr(ex) => scan_expr_re_eval_dyn(ex, re_eval, dyn_rx),
+            }
+            for x in list { scan_expr_re_eval_dyn(x, re_eval, dyn_rx); }
+        }
+        ExprKind::Sort { cmp, list } => {
+            if let Some(SortCmp::Block(bs)) = cmp { for st in bs { scan_stmt_re_eval_dyn(st, re_eval, dyn_rx); } }
+            for x in list { scan_expr_re_eval_dyn(x, re_eval, dyn_rx); }
+        }
+        ExprKind::InterpStr(ps) => { for p in ps { if let InterpPart::Expr(ex) = p { scan_expr_re_eval_dyn(ex, re_eval, dyn_rx); } } }
+        _ => {}
+    }
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
