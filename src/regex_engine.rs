@@ -14326,6 +14326,27 @@ fn needs_pre_validation(pattern: &str) -> bool {
     false
 }
 
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn has_non_trivial_paren_q(pattern: &str) -> bool {
+    let b = pattern.as_bytes();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'(' && b[i + 1] == b'?' {
+            let next = b[i + 2];
+            if next != b':' && next != b'^' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 impl CompiledRegex {
     /// Extract raw `(?{...})`, `(??{...})`, `(?(?{...})yes|no)`, and `(?(??{...})yes|no)` blocks
     /// into `raw_blocks` and replace them with `\x01REEVAL:`, `\x01REPOST:`, and `\x01RECOND:`
@@ -15235,7 +15256,7 @@ impl CompiledRegex {
                 && (needs_fancy
                     || is_short_loop_free
                     || is_non_ascii_ci
-                    || (pattern.contains("(?") && !pattern.starts_with("(?^"))
+                    || has_non_trivial_paren_q(pattern)
                     || pattern.contains("??")
                     || pattern.contains("}?")))
         {
