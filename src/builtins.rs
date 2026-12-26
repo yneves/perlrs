@@ -4534,15 +4534,7 @@ fn call_builtin_rest(
                             HeapObj::Glob(_) => Some("GLOB"),
                             _ => None,
                         }),
-                    Some(HeapObj::LvalueElem { .. }) => vm
-                        .deref_lvalue_elem(Value::from_heap(target))
-                        .as_heap()
-                        .and_then(|id| vm.heap.get(id))
-                        .and_then(|o| match o {
-                            HeapObj::Regex(_) => Some("REGEXP"),
-                            HeapObj::Glob(_) => Some("GLOB"),
-                            _ => None,
-                        }),
+                    Some(HeapObj::LvalueElem { .. }) => ref_lvalue_elem_kind(vm, target),
                     _ => None,
                 };
                 if let Some(kind_str) = inner_kind {
@@ -5108,6 +5100,7 @@ fn call_builtin_rest(
                 vm.list_buf.clear();
                 for r in results {
                     let sv = vm.heap.alloc_str(r);
+                    let sv = taint_fresh_str(vm, sv);
                     vm.list_buf.push(sv);
                 }
                 Ok(Value::from_i48_unchecked(n))
@@ -5119,7 +5112,10 @@ fn call_builtin_rest(
                 }
                 let next_item = vm.glob_iters.get_mut(&key).and_then(|it| it.next());
                 match next_item {
-                    Some(s) => Ok(vm.heap.alloc_str(s)),
+                    Some(s) => {
+                        let sv = vm.heap.alloc_str(s);
+                        Ok(taint_fresh_str(vm, sv))
+                    }
                     None => {
                         vm.glob_iters.remove(&key);
                         Ok(Value::UNDEF)
@@ -14840,7 +14836,158 @@ fn perl_unpack_slice(
 
 #[cold]
 #[inline(never)]
-fn simple_glob(pat: &str) -> Vec<String> {
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn split_glob_words(pat: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = pat.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' {
+                if let Some(nc) = chars.next() {
+                    if matches!(nc, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+                        cur.push('\\');
+                    }
+                    cur.push(nc);
+                }
+            } else if c == q {
+                quote = None;
+            } else {
+                if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+                    cur.push('\\');
+                }
+                cur.push(c);
+            }
+            in_word = true;
+            continue;
+        }
+        match c {
+            ' ' | '\t' | '\n' | '\r' => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            '\'' | '"' => {
+                quote = Some(c);
+                in_word = true;
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(nc) = chars.next() {
+                    if matches!(nc, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+                        cur.push('\\');
+                    }
+                    cur.push(nc);
+                }
+            }
+            other => {
+                cur.push(other);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn expand_glob_braces(pat: &str, out: &mut Vec<String>) {
+    let bytes = pat.as_bytes();
+    let mut i = 0usize;
+    let mut open_idx = None;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            open_idx = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(start) = open_idx else {
+        out.push(pat.to_owned());
+        return;
+    };
+    let mut depth = 0usize;
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut part_start = start + 1;
+    let mut close_idx = None;
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        match bytes[j] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    parts.push((part_start, j));
+                    close_idx = Some(j);
+                    break;
+                }
+            }
+            b',' if depth == 1 => {
+                parts.push((part_start, j));
+                part_start = j + 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let Some(end) = close_idx else {
+        out.push(pat.to_owned());
+        return;
+    };
+    let prefix = &pat[..start];
+    let suffix = &pat[end + 1..];
+    for (ps, pe) in parts {
+        let mut combined = String::with_capacity(prefix.len() + (pe - ps) + suffix.len());
+        combined.push_str(prefix);
+        combined.push_str(&pat[ps..pe]);
+        combined.push_str(suffix);
+        expand_glob_braces(&combined, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn glob_unescape_and_has_meta(pat: &str) -> (String, bool) {
+    let mut unescaped = String::with_capacity(pat.len());
+    let mut has_meta = false;
+    let mut chars = pat.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(nc) = chars.next() {
+                unescaped.push(nc);
+            } else {
+                unescaped.push('\\');
+            }
+        } else {
+            if matches!(c, '*' | '?' | '[') {
+                has_meta = true;
+            }
+            unescaped.push(c);
+        }
+    }
+    (unescaped, has_meta)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn simple_glob_one(pat: &str) -> Vec<String> {
     if pat == "~" || pat.starts_with("~/") {
         if let Ok(home) = std::env::var("HOME") {
             let expanded = if pat == "~" {
@@ -14848,11 +14995,12 @@ fn simple_glob(pat: &str) -> Vec<String> {
             } else {
                 format!("{}{}", home.trim_end_matches('/'), &pat[1..])
             };
-            if !expanded.contains('*') && !expanded.contains('?') {
-                return vec![expanded];
-            }
-            return simple_glob(&expanded);
+            return simple_glob_one(&expanded);
         }
+    }
+    let (unescaped, has_meta) = glob_unescape_and_has_meta(pat);
+    if !has_meta {
+        return vec![unescaped];
     }
     let dir = std::path::Path::new(pat)
         .parent()
@@ -14862,14 +15010,45 @@ fn simple_glob(pat: &str) -> Vec<String> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| pat.to_owned());
+    let match_dot = file_pat.starts_with('.');
 
-    // Convert simple glob `*` and `?` to regex
+    // Convert glob `*`, `?`, `[...]` to regex
     let mut rx_s = String::from("^");
-    for c in file_pat.chars() {
+    let mut chars = file_pat.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            '\\' => {
+                if let Some(nc) = chars.next() {
+                    if matches!(nc, '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' | '*' | '?') {
+                        rx_s.push('\\');
+                    }
+                    rx_s.push(nc);
+                }
+            }
             '*' => rx_s.push_str(".*"),
             '?' => rx_s.push('.'),
-            '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' => {
+            '[' => {
+                rx_s.push('[');
+                if matches!(chars.peek(), Some('!' | '^')) {
+                    chars.next();
+                    rx_s.push('^');
+                }
+                while let Some(cc) = chars.next() {
+                    if cc == ']' {
+                        rx_s.push(']');
+                        break;
+                    }
+                    if cc == '\\' {
+                        rx_s.push('\\');
+                        if let Some(nc) = chars.next() {
+                            rx_s.push(nc);
+                        }
+                    } else {
+                        rx_s.push(cc);
+                    }
+                }
+            }
+            '.' | '+' | '(' | ')' | ']' | '{' | '}' | '^' | '$' | '|' => {
                 rx_s.push('\\');
                 rx_s.push(c);
             }
@@ -14886,6 +15065,9 @@ fn simple_glob(pat: &str) -> Vec<String> {
     let mut out = Vec::new();
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
+        if !match_dot && name.starts_with('.') {
+            continue;
+        }
         if rx.is_match(&name) {
             if dir == std::path::Path::new(".") && !pat.starts_with("./") {
                 out.push(name);
@@ -14895,6 +15077,22 @@ fn simple_glob(pat: &str) -> Vec<String> {
         }
     }
     out.sort();
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn simple_glob(pat: &str) -> Vec<String> {
+    let words = split_glob_words(pat);
+    let mut out = Vec::new();
+    for word in words {
+        let mut expanded = Vec::new();
+        expand_glob_braces(&word, &mut expanded);
+        for item in expanded {
+            out.extend(simple_glob_one(&item));
+        }
+    }
     out
 }
 
@@ -17250,6 +17448,17 @@ fn builtin_pos_cold(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.has_lvalue_substr = true;
         return Ok(rv);
     }
+    if is_builtin_ref_context(vm) {
+        vm.heap.retain_id(cid);
+        let key = Value::from_small_str("\x00POS").unwrap();
+        let lv_id = vm.heap.alloc(HeapObj::LvalueElem {
+            container: cid,
+            key,
+            is_hash: false,
+        });
+        vm.has_lvalue_substr = true;
+        return Ok(Value::from_heap(lv_id));
+    }
     let pkey = crate::vm::PosKey::Cell(cid, vm.heap.slot_gen(cid));
     let cur = vm.heap.cell_get(cid);
     let sig = builtin_pos_val_sig(vm, cur);
@@ -17512,9 +17721,9 @@ fn core_sub_caller(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
                 format!("{}::__ANON__", spkg)
             } else if let Some(rest) = sub_raw.strip_prefix("__perlrs_lexsub_") {
                 if let Some((_, tail)) = rest.split_once("::") {
-                    format!("{}::{}", spkg, tail)
+                    tail.to_owned()
                 } else {
-                    format!("{}::{}", spkg, sub_raw)
+                    sub_raw.to_owned()
                 }
             } else {
                 format!("{}::{}", spkg, sub_raw)
@@ -17797,6 +18006,48 @@ fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Valu
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ref_lvalue_elem_kind(vm: &Vm, target: GcId) -> Option<&'static str> {
+    if let Some(HeapObj::LvalueElem { key, is_hash: false, .. }) = vm.heap.get(target) {
+        let ks = key.to_perl_string(&vm.heap, &vm.interner);
+        if ks.as_ref() == "\x00POS" || ks.as_ref() == "\x00KEYS" {
+            return Some("LVALUE");
+        }
+    }
+    vm.deref_lvalue_elem(Value::from_heap(target))
+        .as_heap()
+        .and_then(|id| vm.heap.get(id))
+        .and_then(|o| match o {
+            HeapObj::Regex(_) => Some("REGEXP"),
+            HeapObj::Glob(_) => Some("GLOB"),
+            _ => None,
+        })
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_core_sub_ref_context(vm: &Vm) -> bool {
+    use crate::bytecode::Op;
+    let Some(frame) = vm.frames.last() else {
+        return false;
+    };
+    let Some(sub) = vm.subs.get(frame.func_id as usize) else {
+        return false;
+    };
+    let call_ip = frame.ip.saturating_sub(1);
+    let call_dst = match sub.ops.get(call_ip).copied() {
+        Some(Op::CallNamed { dst, .. } | Op::CallValue { dst, .. } | Op::CallBuiltin { dst, .. }) => dst,
+        _ => return false,
+    };
+    matches!(
+        sub.ops.get(frame.ip).copied(),
+        Some(Op::MakeScalarRef { src, .. } | Op::MakeRef { src, .. }) if src == call_dst
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
     if let Some(&a0) = args.first() {
         let eff = read_lvalue_slot(vm, a0).deref_cell(&vm.heap);
@@ -17869,6 +18120,18 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
                 _ => {}
             }
         }
+    }
+    if is_core_sub_ref_context(vm) {
+        let undef_id = if let Some(id) = vm.sv_undef_cell {
+            id
+        } else {
+            let id = vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF));
+            vm.heap.retain_id(id);
+            vm.sv_undef_cell = Some(id);
+            id
+        };
+        vm.heap.retain_id(undef_id);
+        return Value::from_heap(undef_id);
     }
     Value::UNDEF
 }
@@ -18558,8 +18821,22 @@ fn find_stub_sub_proto_by_name(vm: &Vm, name: &str) -> Option<String> {
         return None;
     };
     if let Some(cid) = cv.as_heap() {
-        if matches!(vm.heap.get(cid), Some(HeapObj::Closure { func_id: u32::MAX, .. })) {
-            return vm.sub_proto_cache.get(&(found_pkg, short)).cloned();
+        match vm.heap.get(cid) {
+            Some(HeapObj::Closure { func_id: u32::MAX, .. }) => {
+                return vm.sub_proto_cache.get(&(found_pkg, short)).cloned();
+            }
+            Some(HeapObj::Closure { func_id, .. })
+                if (*func_id & 0x8000_0000) != 0 =>
+            {
+                let idx = (*func_id & 0x7FFF_FFFF) as usize;
+                if matches!(
+                    vm.native_entries.get(idx),
+                    Some(crate::vm::SubEntry::Constant(_) | crate::vm::SubEntry::ConstantList(_))
+                ) {
+                    return Some(String::new());
+                }
+            }
+            _ => {}
         }
     }
     None
