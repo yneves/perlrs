@@ -13343,6 +13343,13 @@ impl Vm {
                     && (self.is_value_tainted(va) || self.is_value_tainted(vb));
                 let utf8_out = crate::stdlib::is_utf8_flagged(self, va)
                     || crate::stdlib::is_utf8_flagged(self, vb);
+                if !tainted && dst != a && a != b {
+                    let fidx = self.frames.len() - 1;
+                    let fid = self.frame_at(fidx).func_id as usize;
+                    if self.try_concat_inplace_move_vm(fidx, fid, ip, base, dst, a, va, vb, utf8_out) {
+                        return Ok(());
+                    }
+                }
                 let mut stack = [0u8; 64];
                 if !tainted && !utf8_out {
                     if let Some(len_a) = write_val_fast(va, &self.heap, &mut stack) {
@@ -13407,6 +13414,12 @@ impl Vm {
                     && (self.is_value_tainted(first_v) || self.is_value_tainted(second_v));
                 let utf8_out = crate::stdlib::is_utf8_flagged(self, first_v)
                     || crate::stdlib::is_utf8_flagged(self, second_v);
+                if !tainted && is_suffix && dst != src {
+                    let fidx = self.frames.len() - 1;
+                    if self.try_concat_inplace_move_vm(fidx, fid, ip, base, dst, src, vb, va, utf8_out) {
+                        return Ok(());
+                    }
+                }
                 let mut stack = [0u8; 64];
                 if !tainted && !utf8_out {
                     if let Some(len_a) = write_val_fast(first_v, &self.heap, &mut stack) {
@@ -14963,6 +14976,7 @@ impl Vm {
                 if !tv.is_defined(&self.heap) {
                     self.emit_uninit_op_warning_for_reg(fidx, fid, ip.saturating_sub(1), target, "pattern match (m//)")?;
                 }
+                self.maybe_warn_malformed_utf8_match(tv)?;
                 let pos_info = if rx.flags.global || rx.flags.keep_pos || rx.has_code_eval() || !self.pos_map.is_empty() {
                     let cur_ip = ip.saturating_sub(1);
                     let k = self.resolve_pos_key(fidx, cur_ip, target, tv);
@@ -16686,6 +16700,106 @@ impl Vm {
             self.warn_malformed_utf8_subst_cold(tv)?;
         }
         Ok(())
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn has_malformed_utf8_strs() -> bool {
+        HAS_MALFORMED_UTF8_STRS.with(|c| c.get())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn warn_malformed_utf8_match_cold(&mut self, tv: Value) -> VmResult<()> {
+        let eff = self.deref_lvalue_elem(tv).deref_cell(&self.heap);
+        let Some(id) = eff.as_heap() else {
+            return Ok(());
+        };
+        let gen = self.heap.gen_of(id);
+        let key = (self.vm_key(), id, gen);
+        let reason_opt = MALFORMED_UTF8_STRS.with(|cell| cell.borrow().get(&key).copied());
+        if let Some(reason) = reason_opt {
+            let msg = format!(
+                "Malformed UTF-8 character ({}) in pattern match (m//) at {} line {}.\n",
+                reason,
+                self.current_file(),
+                self.current_line()
+            );
+            self.emit_runtime_warning(msg)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn maybe_warn_malformed_utf8_match(&mut self, tv: Value) -> VmResult<()> {
+        if HAS_MALFORMED_UTF8_STRS.with(|c| c.get()) {
+            self.warn_malformed_utf8_match_cold(tv)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_concat_inplace_move_vm(
+        &mut self,
+        fidx: usize,
+        fid: usize,
+        ip: usize,
+        base: usize,
+        dst: Reg,
+        lhs_reg: Reg,
+        lhs_v: Value,
+        rhs_v: Value,
+        utf8_out: bool,
+    ) -> bool {
+        let Some(aid) = lhs_v.as_heap() else {
+            return false;
+        };
+        if self.heap.rc_of(aid) != 1 || rhs_v.as_heap() == Some(aid) {
+            return false;
+        }
+        if !matches!(
+            self.subs[fid].ops.get(ip),
+            Some(Op::Move { dst: mv_dst, src: mv_src }) if *mv_dst == lhs_reg && *mv_src == dst
+        ) {
+            return false;
+        }
+        if !matches!(self.heap.get(aid), Some(HeapObj::Str(_))) {
+            return false;
+        }
+        if !self.pos_map.is_empty() {
+            let pkey = PosKey::Local(base + lhs_reg as usize);
+            self.pos_map.remove(&pkey);
+        }
+        let sb = rhs_v
+            .to_perl_string(&self.heap, &self.interner)
+            .into_owned();
+        let Some((is_ascii, new_len)) = self.heap.append_str_in_place(aid, &sb) else {
+            return false;
+        };
+        if utf8_out {
+            crate::stdlib::mark_utf8_str_val(self, lhs_v);
+        }
+        if is_ascii {
+            self.ascii_str_cache = Some((aid, self.heap.slot_gen(aid), new_len));
+        } else if self.ascii_str_cache.is_some_and(|(cid, _, _)| cid == aid) {
+            self.ascii_str_cache = None;
+        }
+        if matches!(
+            self.subs[fid].ops.get(ip + 1),
+            Some(Op::ClearReg { reg }) if *reg == dst
+        ) {
+            self.set_reg_owned(base, dst, Value::UNDEF);
+            self.frames[fidx].ip = ip + 2;
+        } else {
+            self.heap.retain(lhs_v);
+            self.set_reg_owned(base, dst, lhs_v);
+            self.frames[fidx].ip = ip + 1;
+        }
+        true
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
@@ -19765,14 +19879,21 @@ impl Vm {
                     false,
                 )?
             } else if has_re_eval || crate::regex_vm::has_code_eval_sentinel(eff_pat) {
-                Rc::new(
-                    CompiledRegex::compile_with_eval(eff_pat, fl, allow_re_eval || trusted_qr_eval)
-                        .map_err(|e| self.format_regex_compile_err_for_pat(eff_pat, e))?,
-                )
+                match CompiledRegex::compile_with_eval(eff_pat, fl, allow_re_eval || trusted_qr_eval) {
+                    Ok(r) => Rc::new(r),
+                    Err(e) => {
+                        let formatted = self.format_regex_compile_err_for_pat(eff_pat, e);
+                        return Err(self.maybe_emit_re_debug_on_compile_err(&pat, formatted));
+                    }
+                }
             } else {
-                self.regex_cache
-                    .get_or_compile(eff_pat, fl)
-                    .map_err(|e| self.format_regex_compile_err_for_pat(eff_pat, e))?
+                match self.regex_cache.get_or_compile(eff_pat, fl) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let formatted = self.format_regex_compile_err_for_pat(eff_pat, e);
+                        return Err(self.maybe_emit_re_debug_on_compile_err(&pat, formatted));
+                    }
+                }
             };
             if !Self::is_standalone_qr_string(&pat) {
                 self.maybe_emit_regex_compile_warnings(&pat, fl)?;
@@ -23556,6 +23677,7 @@ impl Vm {
         if !tv.is_defined(&self.heap) {
             self.emit_uninit_op_warning_for_reg(fidx, fid, ip.saturating_sub(1), target, "pattern match (m//)")?;
         }
+        self.maybe_warn_malformed_utf8_match(tv)?;
         let pos_info = if rx.flags.global || rx.flags.keep_pos || rx.has_code_eval() || !self.pos_map.is_empty() {
             let cur_ip = ip.saturating_sub(1);
             let k = self.resolve_pos_key(fidx, cur_ip, target, tv);
@@ -31374,7 +31496,8 @@ impl Vm {
         if want_parse {
             if let Some(trace) = Self::format_re_debug_parse_trace_cold(pat, true) {
                 let _ = self.write_stderr(trace.as_bytes());
-                return format!("{}Freeing REx: \"{}\"\n", err, pat);
+                let sep = if err.ends_with('\n') { "" } else { "\n" };
+                return format!("{}{}Freeing REx: \"{}\"\n", err, sep, pat);
             }
         }
         err
@@ -38399,6 +38522,17 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     #[inline(never)]
+    fn refresh_pos_sig_for_cell_cold(&self, k: PosKey, old_sig: u64) -> u64 {
+        if let PosKey::Cell(cid, _) = k {
+            if let Some(HeapObj::ScalarCell(cv)) = self.heap.get(cid) {
+                return self.val_pos_sig(*cv);
+            }
+        }
+        old_sig
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
     fn exec_match_with_eval_cold(
         &mut self,
         fidx: usize,
@@ -38434,6 +38568,7 @@ impl Vm {
         } else {
             self.collect_re_eval_closures(fidx, fid, rx_idx, qr_id, pat_val)
         };
+        let raw_code_meta: Vec<(bool, bool)> = rx.raw_code_blocks().iter().map(|&(_, p, c)| (p, c)).collect();
         let raw_codes: Vec<String> = rx.raw_code_blocks().iter().map(|(c, _, _)| c.clone()).collect();
         let has_g = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
         let has_any_g = rx.has_g_anchor() || matches!(&rx.backend, RegexBackend::AnchoredGMini(_));
@@ -38466,6 +38601,7 @@ impl Vm {
         hook.owned_closures = owned;
         let is_global_list = rx.flags.global && ctx == Context::List;
         let run_res: Result<(), String> = (|| {
+            hook.precompile_phase_blocks_cold(&raw_code_meta)?;
             loop {
                 if start > text.len() {
                     break;
@@ -38553,6 +38689,7 @@ impl Vm {
                 self.record_match(text, m, rx.flags.preserve_match);
                 if rx.flags.keep_pos {
                     if let Some((k, sig)) = pos_info {
+                        let sig = self.refresh_pos_sig_for_cell_cold(k, sig);
                         let stored = if target_is_ref && !text.is_ascii() {
                             text.get(..last_end).unwrap_or("").chars().count()
                         } else {
@@ -38594,6 +38731,7 @@ impl Vm {
             let _ = target_val;
             if rx.flags.global {
                 if let Some((k, sig)) = pos_info {
+                    let sig = self.refresh_pos_sig_for_cell_cold(k, sig);
                     let stored = if target_is_ref && !text.is_ascii() {
                         text.get(..last_end).unwrap_or("").chars().count()
                     } else {
@@ -40336,6 +40474,51 @@ impl<'a> VmReEvalHook<'a> {
             self.vm.apply_named_captures(&named);
         }
     }
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn has_phase_block_keyword(code: &str) -> bool {
+        fn has_word(hay: &str, kw: &str) -> bool {
+            let kb = kw.as_bytes();
+            let hb = hay.as_bytes();
+            let mut from = 0usize;
+            while let Some(rel) = hay[from..].find(kw) {
+                let start = from + rel;
+                let end = start + kb.len();
+                let before_ok = start == 0
+                    || !(hb[start - 1].is_ascii_alphanumeric() || hb[start - 1] == b'_');
+                let after_ok = end == hb.len()
+                    || !(hb[end].is_ascii_alphanumeric() || hb[end] == b'_');
+                if before_ok && after_ok {
+                    return true;
+                }
+                from = start + 1;
+            }
+            false
+        }
+        has_word(code, "BEGIN") || has_word(code, "UNITCHECK")
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn precompile_phase_blocks_cold(&mut self, meta: &[(bool, bool)]) -> Result<(), String> {
+        if !self.allow_re_eval {
+            return Ok(());
+        }
+        let n = self.raw_codes.len();
+        for idx in 0..n {
+            if self.closures.get(idx).is_some() {
+                continue;
+            }
+            if !Self::has_phase_block_keyword(&self.raw_codes[idx]) {
+                continue;
+            }
+            let (is_postponed, is_cond) = meta.get(idx).copied().unwrap_or((false, false));
+            self.get_or_compile_closure(idx, is_postponed, is_cond)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for VmReEvalHook<'_> {
@@ -40415,10 +40598,26 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
             }
         };
         self.vm.heap.retain_id(cid);
+        let target_is_underscore = self.pos_info.is_some_and(|(k, _)| {
+            matches!(k, PosKey::Cell(cid, _) if cid == self.vm.underscore_cell)
+        });
         let prev_underscore = self.vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
         self.vm.heap.retain(prev_underscore);
-        let target_u = self.vm.heap.alloc_str_val(text);
-        self.vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, target_u);
+        let reuse_underscore = target_is_underscore
+            && if let Some((b, l)) = prev_underscore.as_small_str() {
+                &b[..l] == text.as_bytes()
+            } else if let Some(id) = prev_underscore.as_heap() {
+                matches!(self.vm.heap.get(id), Some(HeapObj::Str(s)) if s == text)
+            } else {
+                false
+            };
+        let target_u = if reuse_underscore {
+            prev_underscore
+        } else {
+            let u = self.vm.heap.alloc_str_val(text);
+            self.vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, u);
+            u
+        };
         let u_pos_key = PosKey::Cell(
             self.vm.underscore_cell,
             self.vm.heap.slot_gen(self.vm.underscore_cell),
@@ -40431,7 +40630,7 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
             cur_pos
         };
         self.vm.pos_map.insert(u_pos_key, (u_stored_pos, u_sig));
-        if target_u.is_heap() {
+        if !reuse_underscore && target_u.is_heap() {
             self.vm.heap.release(target_u);
         }
         let mut call_args = Vec::new();
@@ -40452,9 +40651,6 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
                 self.vm.heap.retain(a);
             }
         }
-        let target_is_underscore = self.pos_info.is_some_and(|(k, _)| {
-            matches!(k, PosKey::Cell(cid, _) if cid == self.vm.underscore_cell)
-        });
         let defer_depth = self.vm.frames.len();
         self.vm.defer_local_undo_depths.push(defer_depth);
         let ret = self.vm.call_value(Value::from_heap(cid), call_args, Context::Scalar);
