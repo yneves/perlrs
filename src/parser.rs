@@ -86,7 +86,10 @@ pub struct Parser {
     lex_warnings: Vec<(u32, String)>,
     deferred_errors: Vec<(u32, String)>,
     lexical_hashes: FxHashSet<String>,
+    lexical_arrays: FxHashSet<String>,
     has_non_pragma_import: bool,
+    in_eval: bool,
+    pending_use_modules: Vec<(String, u32)>,
     percent_hash_lines: Vec<u32>,
     raw_sub_protos: FxHashMap<(u32, String), std::collections::VecDeque<String>>,
 }
@@ -97,11 +100,11 @@ impl Parser {
     }
 
     pub fn parse_source_partial(source: &str) -> Result<Program, (String, Vec<Stmt>)> {
-        Self::parse_source_core(source, &[], false)
+        Self::parse_source_core(source, &[], false, false)
     }
 
     pub fn parse_source_with_subs(source: &str, extra_subs: &[String]) -> Result<Program, String> {
-        Self::parse_source_with_subs_utf8(source, extra_subs, false)
+        Self::parse_source_core(source, extra_subs, false, false).map_err(|(e, _)| e)
     }
 
     pub fn parse_source_with_subs_utf8(
@@ -109,13 +112,14 @@ impl Parser {
         extra_subs: &[String],
         utf8_mode: bool,
     ) -> Result<Program, String> {
-        Self::parse_source_core(source, extra_subs, utf8_mode).map_err(|(e, _)| e)
+        Self::parse_source_core(source, extra_subs, utf8_mode, true).map_err(|(e, _)| e)
     }
 
     fn parse_source_core(
         source: &str,
         extra_subs: &[String],
         utf8_mode: bool,
+        in_eval: bool,
     ) -> Result<Program, (String, Vec<Stmt>)> {
         let normalized_src = if source.contains("format")
             && (source.contains('\'') || source.contains("::"))
@@ -232,7 +236,10 @@ impl Parser {
             lex_warnings,
             deferred_errors,
             lexical_hashes: FxHashSet::default(),
+            lexical_arrays: FxHashSet::default(),
             has_non_pragma_import: false,
+            in_eval,
+            pending_use_modules: Vec::new(),
             percent_hash_lines,
             raw_sub_protos: FxHashMap::default(),
         };
@@ -342,7 +349,10 @@ impl Parser {
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
             lexical_hashes: FxHashSet::default(),
+            lexical_arrays: FxHashSet::default(),
             has_non_pragma_import: false,
+            in_eval: false,
+            pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
         };
@@ -418,11 +428,62 @@ impl Parser {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn missing_right_bracket_eof_err(&self) -> String {
+        if let Some(use_err) = self.check_missing_use_module_before_eof_cold() {
+            return use_err;
+        }
         let line = self.line();
         format!(
             "Missing right curly or square bracket at {} line {}, at end of line\nsyntax error at {} line {}, at EOF",
             self.current_file, line, self.current_file, line
         )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_missing_use_module_before_eof_cold(&self) -> Option<String> {
+        for (module, use_line) in &self.pending_use_modules {
+            let norm = module.trim_end_matches("::");
+            if norm.is_empty()
+                || self.declared_packages.contains(norm)
+                || matches!(
+                    norm,
+                    "strict" | "warnings" | "feature" | "utf8" | "bytes" | "integer" | "vars"
+                        | "subs" | "constant" | "overload" | "fields" | "base" | "parent" | "lib"
+                        | "open" | "locale" | "re" | "charnames" | "mro" | "experimental" | "less"
+                        | "sort" | "ops" | "sigtrap" | "diagnostics" | "autodie" | "bignum"
+                        | "bigint" | "bigrat" | "encoding" | "Carp" | "Exporter" | "Scalar::Util"
+                        | "List::Util" | "File::Spec" | "File::Basename" | "File::Path"
+                        | "File::Temp" | "Cwd" | "POSIX" | "Config" | "Data::Dumper" | "Encode"
+                        | "Fcntl" | "IO::File" | "IO::Handle" | "Symbol" | "Time::HiRes"
+                        | "Time::Local" | "Storable" | "JSON::PP" | "MIME::Base64" | "Digest::MD5"
+                        | "Digest::SHA" | "B" | "Test::More" | "Test::Simple" | "attributes"
+                        | "UNIVERSAL" | "XSLoader" | "DynaLoader" | "SelectSaver" | "Tie::Hash"
+                        | "Tie::Array" | "Tie::Scalar" | "Tie::Handle" | "FileHandle" | "DirHandle"
+                        | "Getopt::Long" | "Getopt::Std" | "FindBin" | "Benchmark" | "Errno"
+                        | "File::Find" | "File::Copy" | "Text::ParseWords" | "Text::Wrap"
+                        | "Text::Tabs" | "IPC::Open2" | "IPC::Open3" | "Socket" | "Sys::Hostname"
+                        | "Term::Cap" | "Time::Piece" | "version" | "if" | "deprecate" | "meta"
+                )
+            {
+                continue;
+            }
+            let rel = format!("{}.pm", norm.replace("::", "/"));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if std::path::Path::new(&rel).exists()
+                    || std::path::Path::new("lib").join(&rel).exists()
+                    || std::path::Path::new("../lib").join(&rel).exists()
+                {
+                    continue;
+                }
+            }
+            return Some(format!(
+                "Can't locate {} in @INC at {} line {}.\nBEGIN failed--compilation aborted at {} line {}.\n",
+                rel, self.current_file, use_line, self.current_file, use_line
+            ));
+        }
+        None
     }
 
     fn is_word(&self, w: &str) -> bool {
@@ -464,16 +525,40 @@ impl Parser {
             return false;
         };
         if matches!(first.kind, TokenKind::RBrace) {
-            return matches!(
-                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+            return match self.tokens.get(self.pos + 2).map(|t| &t.kind) {
                 Some(
                     TokenKind::RBrace
                         | TokenKind::Arrow
                         | TokenKind::RParen
                         | TokenKind::Comma
                         | TokenKind::FatArrow
-                )
-            );
+                        | TokenKind::SmartMatch
+                        | TokenKind::EqEq
+                        | TokenKind::BangEq
+                        | TokenKind::Lt
+                        | TokenKind::Le
+                        | TokenKind::Gt
+                        | TokenKind::Ge
+                        | TokenKind::Spaceship
+                        | TokenKind::Dot
+                        | TokenKind::MatchOp
+                        | TokenKind::NotMatch
+                        | TokenKind::AndAnd
+                        | TokenKind::OrOr
+                        | TokenKind::SlashSlash
+                        | TokenKind::Question
+                        | TokenKind::Eq,
+                ) => true,
+                Some(TokenKind::Ident(w))
+                    if matches!(
+                        w.as_str(),
+                        "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "and" | "or" | "xor"
+                    ) =>
+                {
+                    true
+                }
+                _ => false,
+            };
         }
         if let TokenKind::Ident(w) = &first.kind {
             if matches!(
@@ -2772,6 +2857,7 @@ impl Parser {
             )
         {
             self.has_non_pragma_import = true;
+            self.pending_use_modules.push((module.clone(), line));
         }
         let args = if self.at(&TokenKind::Semi) || self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
             None
@@ -3761,6 +3847,9 @@ impl Parser {
                                 "substitution (s///)",
                                 &self.current_file,
                                 line,
+                                self.in_eval,
+                                &self.lexical_arrays,
+                                &self.lexical_hashes,
                             ) {
                                 return Err(err);
                             }
@@ -3785,10 +3874,12 @@ impl Parser {
                     }
                     TokenKind::Translit(tt) => {
                         self.bump();
+                        let is_count_only = !tt.flags.contains('d')
+                            && !tt.flags.contains('s')
+                            && (tt.replace.is_empty()
+                                || (!tt.flags.contains('c') && tt.replace == tt.search));
                         if !tt.flags.contains('r')
-                            && (!tt.replace.is_empty()
-                                || tt.flags.contains('d')
-                                || tt.flags.contains('s'))
+                            && !is_count_only
                             && !matches!(
                                 lhs.kind,
                                 ExprKind::Var { sigil: VarSigil::Scalar, .. }
@@ -3801,6 +3892,9 @@ impl Parser {
                                 "transliteration (tr///)",
                                 &self.current_file,
                                 line,
+                                self.in_eval,
+                                &self.lexical_arrays,
+                                &self.lexical_hashes,
                             ) {
                                 return Err(err);
                             }
@@ -5647,6 +5741,7 @@ impl Parser {
                     || word == "CORE::require"
                     || word == "CORE::fc"
                     || word == "CORE::dump"
+                    || word == "CORE::not"
                 {
                     word
                 } else if let Some(rest) = word.strip_prefix("CORE::") {
@@ -5717,6 +5812,16 @@ impl Parser {
                                 line,
                             });
                         }
+                    }
+                    if matches!(self.peek().kind, TokenKind::DoubleColon)
+                        && matches!(self.peek_at(1).kind, TokenKind::RBrace)
+                    {
+                        self.bump();
+                        self.bump();
+                        return Ok(Expr {
+                            kind: ExprKind::Str("::".to_owned()),
+                            line,
+                        });
                     }
                     let mut has_semi = matches!(
                         &self.peek().kind,
@@ -6041,10 +6146,11 @@ impl Parser {
                 };
                 // Validate package-qualified variable names in `my`/`our`/`state`
                 if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
-                    validate_decl_var_names(kind, &target, &self.current_file, line)?;
+                    validate_decl_var_names(kind, &target, &self.current_file, line, self.in_eval)?;
                 }
                 if matches!(kind, DeclKind::My | DeclKind::State) {
                     record_lexical_hashes(&target, &mut self.lexical_hashes);
+                    record_lexical_arrays(&target, &mut self.lexical_arrays);
                 }
                 // Check `declared_refs` (`my \$x`, `my (\$x)`, `my \($x, $y)`, `my \\$i`)
                 let list_has_ref = match &target.kind {
@@ -6355,6 +6461,38 @@ impl Parser {
                         line,
                     })
                 }
+            }
+            "CORE::not" => {
+                let operand = if self.at(&TokenKind::LParen) {
+                    let args = self.parse_paren_args()?;
+                    if args.is_empty() {
+                        Expr {
+                            kind: ExprKind::List(Vec::new()),
+                            line,
+                        }
+                    } else if args.len() == 1 {
+                        args.into_iter().next().unwrap()
+                    } else {
+                        Expr {
+                            kind: ExprKind::List(args),
+                            line,
+                        }
+                    }
+                } else if self.starts_term() {
+                    self.parse_expr(45)?
+                } else {
+                    Expr {
+                        kind: ExprKind::List(Vec::new()),
+                        line,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::Not,
+                        operand: Box::new(operand),
+                    },
+                    line,
+                })
             }
             "CORE::fc" => {
                 let args = if self.at(&TokenKind::LParen) {
@@ -7037,6 +7175,8 @@ impl Parser {
                             | "keys"
                             | "values"
                             | "each"
+                            | "chop"
+                            | "chomp"
                     ) && !self.is_declared_sub(&word)
                     {
                         if let Some(err) =
@@ -7171,6 +7311,8 @@ impl Parser {
                             | "keys"
                             | "values"
                             | "each"
+                            | "chop"
+                            | "chomp"
                     ) && !self.is_declared_sub(&word)
                     {
                         if let Some(err) =
@@ -9269,7 +9411,10 @@ impl Parser {
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
             lexical_hashes: FxHashSet::default(),
+            lexical_arrays: FxHashSet::default(),
             has_non_pragma_import: false,
+            in_eval: false,
+            pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
         };
@@ -9334,7 +9479,10 @@ impl Parser {
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
             lexical_hashes: FxHashSet::default(),
+            lexical_arrays: FxHashSet::default(),
             has_non_pragma_import: false,
+            in_eval: false,
+            pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
             raw_sub_protos: FxHashMap::default(),
         };
@@ -10340,7 +10488,7 @@ impl Parser {
         }
         if too_many {
             out.push_str(&format!("\n{} has too many errors.", self.current_file));
-        } else if !self.current_file.starts_with("(eval ") {
+        } else if !self.in_eval && !self.current_file.starts_with("(eval ") {
             out.push_str(&format!(
                 "\nExecution of {} aborted due to compilation errors.",
                 self.current_file
@@ -10355,7 +10503,7 @@ impl Parser {
     fn missing_operator_or_semi_err_cold(&mut self, stmt: &Stmt) -> Option<String> {
         let tok_line = self.line();
         let file = self.current_file.clone();
-        let suffix = if file.starts_with("(eval ") {
+        let suffix = if self.in_eval || file.starts_with("(eval ") {
             String::new()
         } else {
             format!("\nExecution of {} aborted due to compilation errors.", file)
@@ -11539,6 +11687,7 @@ fn validate_decl_var_names(
     target: &Expr,
     file: &str,
     line: u32,
+    in_eval: bool,
 ) -> Result<(), String> {
     match &target.kind {
         ExprKind::Var { sigil, name } if name.contains("::") => {
@@ -11577,7 +11726,7 @@ fn validate_decl_var_names(
                 DeclKind::State => "state",
                 _ => unreachable!(),
             };
-            let suffix = if file.starts_with("(eval ") {
+            let suffix = if in_eval || file.starts_with("(eval ") {
                 String::new()
             } else {
                 format!("\nExecution of {} aborted due to compilation errors.", file)
@@ -11616,14 +11765,14 @@ fn validate_decl_var_names(
             ))
         }
         ExprKind::Unary { op: UnOp::Ref, operand } => {
-            validate_decl_var_names(kind, operand, file, line)
+            validate_decl_var_names(kind, operand, file, line, in_eval)
         }
         ExprKind::List(items) => {
             for (idx, it) in items.iter().enumerate() {
                 if let ExprKind::Decl { kind: inner_kind, .. } = &it.kind {
                     return Err(format_redeclare_err_cold(kind, *inner_kind, file, line, idx > 0));
                 }
-                validate_decl_var_names(kind, it, file, line)?;
+                validate_decl_var_names(kind, it, file, line, in_eval)?;
             }
             Ok(())
         }
@@ -13658,12 +13807,41 @@ fn collect_raw_sub_protos(src: &str) -> FxHashMap<(u32, String), std::collection
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn check_binding_lhs_modifiable(lhs: &Expr, op_desc: &str, file: &str, line: u32) -> Option<String> {
+fn check_binding_lhs_modifiable(
+    lhs: &Expr,
+    op_desc: &str,
+    file: &str,
+    line: u32,
+    in_eval: bool,
+    lexical_arrays: &FxHashSet<String>,
+    lexical_hashes: &FxHashSet<String>,
+) -> Option<String> {
+    let mut warn_prefix = String::new();
     let what = match &lhs.kind {
-        ExprKind::Var { sigil: VarSigil::Array, .. }
-        | ExprKind::Deref { sigil: VarSigil::Array, .. } => "array dereference",
-        ExprKind::Var { sigil: VarSigil::Hash, .. }
-        | ExprKind::Deref { sigil: VarSigil::Hash, .. } => "hash dereference",
+        ExprKind::Var { sigil: VarSigil::Array, name } => {
+            if in_eval && op_desc == "transliteration (tr///)" {
+                warn_prefix = format!(
+                    "\x01LEXWARN:{}:Applying transliteration (tr///) to @{} will act on scalar(@{})\x01",
+                    line, name, name
+                );
+            }
+            if lexical_arrays.contains(name)
+                || (in_eval && op_desc == "transliteration (tr///)" && !name.contains("::"))
+            {
+                "private array"
+            } else {
+                "array dereference"
+            }
+        }
+        ExprKind::Deref { sigil: VarSigil::Array, .. } => "array dereference",
+        ExprKind::Var { sigil: VarSigil::Hash, name } => {
+            if lexical_hashes.contains(name) {
+                "private hash"
+            } else {
+                "hash dereference"
+            }
+        }
+        ExprKind::Deref { sigil: VarSigil::Hash, .. } => "hash dereference",
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_)
@@ -13673,8 +13851,8 @@ fn check_binding_lhs_modifiable(lhs: &Expr, op_desc: &str, file: &str, line: u32
         _ => return None,
     };
     Some(format!(
-        "Can't modify {} in {} at {} line {}.\n",
-        what, op_desc, file, line
+        "{}Can't modify {} in {} at {} line {}.\n",
+        warn_prefix, what, op_desc, file, line
     ))
 }
 
@@ -13724,8 +13902,48 @@ fn record_lexical_hashes(e: &Expr, out: &mut FxHashSet<String>) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn record_lexical_arrays(e: &Expr, out: &mut FxHashSet<String>) {
+    match &e.kind {
+        ExprKind::Var {
+            sigil: VarSigil::Array,
+            name,
+        } => {
+            out.insert(name.clone());
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                record_lexical_arrays(it, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn check_builtin_call_args(word: &str, args: &[Expr], file: &str, line: u32) -> Option<String> {
     match word {
+        "chop" | "chomp" => {
+            for arg in args {
+                if let ExprKind::Translit { target, .. } = &arg.kind {
+                    let msg = format!(
+                        "Can't modify transliteration (tr///) in {} at {} line {}.\n",
+                        word, file, line
+                    );
+                    if let Some(t) = target {
+                        if let ExprKind::Var { sigil: VarSigil::Array, name } = &t.kind {
+                            return Some(format!(
+                                "\x01LEXWARN:{}:Applying transliteration (tr///) to @{} will act on scalar(@{})\x01{}",
+                                line, name, name, msg
+                            ));
+                        }
+                    }
+                    return Some(msg);
+                }
+            }
+            None
+        }
         "tie" => {
             if let Some(first) = args.first() {
                 if matches!(first.kind, ExprKind::Bareword(_)) {

@@ -1186,7 +1186,10 @@ impl Lexer {
                 self.bump();
                 self.expect_term = true;
                 self.prev_word = None;
-                if !expect && self.peek() == Some('~') {
+                let after_empty_braces = self.tokens.len() >= 2
+                    && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::RBrace)
+                    && matches!(self.tokens[self.tokens.len() - 2].kind, TokenKind::LBrace);
+                if (!expect || after_empty_braces) && self.peek() == Some('~') {
                     self.bump();
                     TokenKind::SmartMatch
                 } else if self.peek() == Some('.') {
@@ -3204,6 +3207,15 @@ impl Lexer {
                         }
                     }
                 }
+                if vs.chars().count() == 2
+                    && self.tokens.len() >= 2
+                    && matches!(&self.tokens[self.tokens.len() - 2].kind, TokenKind::Ident(u) if u == "use")
+                    && matches!(&self.tokens[self.tokens.len() - 1].kind, TokenKind::Ident(_))
+                    && vs.chars().all(|c| c.is_ascii_alphabetic() || c == '_' || c == ':' || c == '-')
+                    && !matches!(self.peek_after_ws_at(0), Some(',') | Some('='))
+                {
+                    vs.push('\0');
+                }
                 self.expect_term = false;
                 self.prev_word = None;
                 return Ok(TokenKind::Str(vs));
@@ -3211,6 +3223,9 @@ impl Lexer {
         }
 
         if !expect && !after_arrow && !after_sub && !followed_by_fat_arrow && !self.in_attr_list {
+            if let Some(err) = self.check_runaway_multiline_str_word_cold(&word, word_start) {
+                return Err(err);
+            }
             if word_start > 0
                 && matches!(self.chars[word_start - 1], '"' | '\'')
                 && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Str(_)))
@@ -3347,13 +3362,21 @@ impl Lexer {
             if let Some(seq_len) = self.try_ext_utf8_sentinel_len_cold() {
                 return self.read_quotelike_ext_delim_cold(op, seq_len);
             }
+        } else if (0xF8..=0xFF).contains(&(open as u32)) {
+            if let Some(seq_len) = self.try_ext_utf8_raw_delim_len_cold() {
+                return self.read_quotelike_ext_delim_cold(op, seq_len);
+            }
         }
         let (close, paired) = matching_delim(open);
         let interpolate = open != '\'';
 
         match op {
             "q" => {
+                let q_line = self.line;
                 let s = self.read_delimited_raw(open, close, false)?;
+                if self.line > q_line {
+                    self.record_multiline_str_cold(open, q_line, &s);
+                }
                 if open == ':' && self.peek().is_some_and(|c| self.is_ident_start(c)) {
                     return Err("Bareword found where operator expected".to_owned());
                 }
@@ -3362,6 +3385,9 @@ impl Lexer {
             "qq" => {
                 let qq_line = self.line;
                 let raw = self.read_delimited_raw(open, close, true)?;
+                if self.line > qq_line {
+                    self.record_multiline_str_cold(open, qq_line, &raw);
+                }
                 if open == ':' && self.peek().is_some_and(|c| self.is_ident_start(c)) {
                     return Err("Bareword found where operator expected".to_owned());
                 }
@@ -3555,6 +3581,16 @@ impl Lexer {
         let mut at_bol = false;
         let mut out = String::new();
         while let Some(ch) = self.bump() {
+            if self.utf8_from_hint_h && (0x80..=0xFF).contains(&(ch as u32)) {
+                let ch_pos = self.pos - 1;
+                if !self.is_valid_raw_utf8_at_cold(ch_pos) {
+                    let saved = self.pos;
+                    self.pos = ch_pos;
+                    let err = self.format_malformed_utf8_err(ch as u8, self.line);
+                    self.pos = saved;
+                    return Err(err);
+                }
+            }
             if keep_escapes && at_bol && interp_code_depth > 0 && ch == '#' {
                 self.maybe_apply_interp_line_directive_cold();
             }
@@ -3700,6 +3736,94 @@ impl Lexer {
             return None;
         }
         Some(j + 1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_ext_utf8_raw_delim_len_cold(&self) -> Option<usize> {
+        let rem = self.chars.get(self.pos..)?;
+        let first = *rem.first()? as u32;
+        let need = match first {
+            0xF8..=0xFB => 5,
+            0xFC..=0xFD => 6,
+            0xFE => 7,
+            0xFF => 13,
+            _ => return None,
+        };
+        if rem.len() < need {
+            return None;
+        }
+        if rem[1..need].iter().all(|&c| (0x80..=0xBF).contains(&(c as u32))) {
+            Some(need)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn is_valid_raw_utf8_at_cold(&self, start: usize) -> bool {
+        let Some(&first_c) = self.chars.get(start) else {
+            return true;
+        };
+        let b = first_c as u32;
+        if b < 0x80 || b > 0xFF {
+            return true;
+        }
+        if (0x80..=0xBF).contains(&b) || b == 0xC0 || b == 0xC1 {
+            return false;
+        }
+        let need = match b {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return false,
+        };
+        if start + need > self.chars.len() {
+            return false;
+        }
+        self.chars[start + 1..start + need]
+            .iter()
+            .all(|&c| (0x80..=0xBF).contains(&(c as u32)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_runaway_multiline_str_word_cold(&self, word: &str, word_start: usize) -> Option<String> {
+        let (delim, start_line, end_line, ref tail) = self.last_multiline_str.as_ref()?;
+        if *end_line != self.line {
+            return None;
+        }
+        if !matches!(
+            self.tokens.last().map(|t| &t.kind),
+            Some(TokenKind::Str(_) | TokenKind::InterpStr(_))
+        ) {
+            return None;
+        }
+        if self.peek() == Some('\'') || word.ends_with("::") {
+            return None;
+        }
+        if matches!(
+            word,
+            "and" | "or" | "xor" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "x"
+                | "isa" | "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
+                | "else" | "elsif" | "continue"
+        ) {
+            return None;
+        }
+        let (close_d, _) = matching_delim(*delim);
+        let sp = if word_start > 0 && self.chars[word_start - 1].is_ascii_whitespace() {
+            " "
+        } else {
+            ""
+        };
+        Some(format!(
+            "syntax error at - line {}, near \"{}{}{}\"\n  (Might be a runaway multi-line {}{} string starting on line {})\nExecution of - aborted due to compilation errors.",
+            self.line, tail, sp, word, delim, close_d, start_line
+        ))
     }
 
     #[cold]
