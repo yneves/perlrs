@@ -1079,7 +1079,29 @@ impl Lexer {
                         self.expect_term = true;
                         return self.next_token();
                     }
-                    if self.is_attr_list_colon_cold() {
+                    let maybe_attr_colon = self.in_attr_list
+                        || match self.tokens.last().map(|t| &t.kind) {
+                            Some(TokenKind::RParen) => true,
+                            Some(TokenKind::Ident(w)) if w == "sub" => true,
+                            Some(TokenKind::Ident(_)) => self
+                                .tokens
+                                .len()
+                                .checked_sub(2)
+                                .is_some_and(|i| matches!(&self.tokens[i].kind, TokenKind::Ident(w) if w == "sub")),
+                            Some(
+                                TokenKind::VarScalar(_)
+                                | TokenKind::VarArray(_)
+                                | TokenKind::VarHash(_),
+                            ) => {
+                                let n = self.tokens.len();
+                                (n >= 2
+                                    && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if matches!(w.as_str(), "my" | "our" | "state")))
+                                    || (n >= 3
+                                        && matches!(&self.tokens[n - 3].kind, TokenKind::Ident(w) if matches!(w.as_str(), "my" | "our" | "state")))
+                            }
+                            _ => false,
+                        };
+                    if maybe_attr_colon && self.is_attr_list_colon_cold() {
                         self.in_attr_list = true;
                     }
                     self.expect_term = true;
@@ -2895,6 +2917,8 @@ impl Lexer {
             if word_start > 0
                 && matches!(self.chars[word_start - 1], '"' | '\'')
                 && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Str(_)))
+                && !(self.tokens.len() >= 2
+                    && matches!(&self.tokens[self.tokens.len() - 2].kind, TokenKind::Ident(s) if s == "sub"))
             {
                 self.record_bareword_after_str_cold(&word, self.line);
             } else if !self.const_subs.is_empty()

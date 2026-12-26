@@ -1,0 +1,104 @@
+use std::sync::OnceLock;
+
+use crate::bytecode::Context;
+use crate::intern::SymId;
+use crate::value::Value;
+use crate::vm::{NativeFn, Vm, VmResult};
+
+#[derive(Copy, Clone)]
+pub struct StdlibHooks {
+    pub mark_utf8_str_val: fn(&Vm, Value),
+    pub is_utf8_flagged: fn(&Vm, Value) -> bool,
+    pub require_module: fn(&mut Vm, &str) -> VmResult<()>,
+    pub load_module: fn(&mut Vm, &str, bool, Option<Vec<Value>>, SymId) -> VmResult<()>,
+    pub native_wants_lvalue: fn(NativeFn) -> bool,
+    pub ensure_perlio_layer_nowarnings: fn(&mut Vm),
+    pub find_file_in_inc: fn(&Vm, &str) -> Option<String>,
+    pub format_cant_locate_error: fn(&Vm, &str) -> String,
+    pub titlecase_char_string: fn(char) -> String,
+    pub universal_version: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
+}
+
+static HOOKS: OnceLock<StdlibHooks> = OnceLock::new();
+
+pub fn register_hooks(hooks: StdlibHooks) {
+    let _ = HOOKS.set(hooks);
+}
+
+#[inline]
+fn hooks() -> &'static StdlibHooks {
+    HOOKS
+        .get()
+        .expect("perlrs stdlib hooks must be registered before VM stdlib calls")
+}
+
+#[inline]
+pub fn mark_utf8_str_val(vm: &Vm, v: Value) {
+    if let Some(h) = HOOKS.get() {
+        (h.mark_utf8_str_val)(vm, v);
+    }
+}
+
+#[inline]
+pub fn is_utf8_flagged(vm: &Vm, v: Value) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.is_utf8_flagged)(vm, v),
+        None => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn require_module(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
+    (hooks().require_module)(vm, mod_name)
+}
+
+#[cold]
+#[inline(never)]
+pub fn load_module(
+    vm: &mut Vm,
+    mod_name: &str,
+    negated: bool,
+    args: Option<Vec<Value>>,
+    caller_pkg: SymId,
+) -> VmResult<()> {
+    (hooks().load_module)(vm, mod_name, negated, args, caller_pkg)
+}
+
+#[inline]
+pub fn native_wants_lvalue(f: NativeFn) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.native_wants_lvalue)(f),
+        None => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn ensure_perlio_layer_nowarnings(vm: &mut Vm) {
+    (hooks().ensure_perlio_layer_nowarnings)(vm)
+}
+
+#[cold]
+#[inline(never)]
+pub fn find_file_in_inc(vm: &Vm, rel: &str) -> Option<String> {
+    (hooks().find_file_in_inc)(vm, rel)
+}
+
+#[cold]
+#[inline(never)]
+pub fn format_cant_locate_error(vm: &Vm, inc_key: &str) -> String {
+    (hooks().format_cant_locate_error)(vm, inc_key)
+}
+
+#[cold]
+#[inline(never)]
+pub fn titlecase_char_string(c: char) -> String {
+    (hooks().titlecase_char_string)(c)
+}
+
+#[cold]
+#[inline(never)]
+pub fn universal_version(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    (hooks().universal_version)(vm, args, ctx)
+}

@@ -1075,9 +1075,7 @@ fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> 
     Ok(())
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
     // 1. PERL5OPT (ignored when -T or -t taint mode is active on CLI;
     //    processed before PERL_UNICODE so PERL5OPT -C overrides PERL_UNICODE)
@@ -1393,6 +1391,7 @@ fn format_check_error(err: &str, file_name: &str) -> String {
 }
 
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
+    crate::stdlib::ensure_hooks();
     let mut arg_idx = 0usize;
     if cfg.switch_vars {
         while arg_idx < cfg.script_args.len() {
@@ -1908,6 +1907,7 @@ pub fn execute_captured(
     stdin: &[u8],
     max_output_bytes: Option<usize>,
 ) -> CapturedRun {
+    stdlib::ensure_hooks();
     let mut cfg = match RunConfig::parse(args) {
         Ok(c) => c,
         Err(e) => {
@@ -2091,6 +2091,7 @@ pub fn execute_captured(
 }
 
 pub fn execute_cli(args: &[String]) -> i32 {
+    stdlib::ensure_hooks();
     let mut cfg = match RunConfig::parse(args) {
         Ok(c) => c,
         Err(e) => {

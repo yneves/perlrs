@@ -1,0 +1,15 @@
+[package]
+name = "perlrs-vm-hot"
+version = "0.4.0"
+edition = "2021"
+description = "Hot bytecode dispatch loop compiled for speed while keeping cold VM/builtins compact"
+license = "MIT"
+
+[dependencies]
+perlrs-core = { path = "../perlrs-core" }
+perlrs-vm = { path = "../perlrs-vm" }
+perlrs-frontend = { path = "../perlrs-frontend" }
+perlrs-compiler = { path = "../perlrs-compiler" }
+regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-perl"] }
+rustc-hash = "2"
+memchr = "2"

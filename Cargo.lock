@@ -53,6 +53,8 @@ dependencies = [
  "perlrs-core",
  "perlrs-frontend",
  "perlrs-sys",
+ "perlrs-vm",
+ "perlrs-vm-hot",
  "regex",
  "rustc-hash",
 ]
@@ -90,12 +92,42 @@ dependencies = [
 name = "perlrs-regex-vm"
 version = "0.4.0"
 dependencies = [
+ "fancy-regex",
+ "memchr",
+ "perlrs-frontend",
+ "regex",
  "rustc-hash",
 ]
 
 [[package]]
 name = "perlrs-sys"
 version = "0.4.0"
+
+[[package]]
+name = "perlrs-vm"
+version = "0.4.0"
+dependencies = [
+ "memchr",
+ "perlrs-compiler",
+ "perlrs-core",
+ "perlrs-frontend",
+ "perlrs-sys",
+ "regex",
+ "rustc-hash",
+]
+
+[[package]]
+name = "perlrs-vm-hot"
+version = "0.4.0"
+dependencies = [
+ "memchr",
+ "perlrs-compiler",
+ "perlrs-core",
+ "perlrs-frontend",
+ "perlrs-vm",
+ "regex",
+ "rustc-hash",
+]
 
 [[package]]
 name = "regex"

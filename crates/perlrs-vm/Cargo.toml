@@ -1,0 +1,15 @@
+[package]
+name = "perlrs-vm"
+version = "0.4.0"
+edition = "2021"
+description = "High-performance Perl 5 bytecode VM and core builtins for perlrs"
+license = "MIT"
+
+[dependencies]
+perlrs-frontend = { path = "../perlrs-frontend" }
+perlrs-sys = { path = "../perlrs-sys" }
+perlrs-core = { path = "../perlrs-core" }
+perlrs-compiler = { path = "../perlrs-compiler" }
+regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-perl"] }
+rustc-hash = "2"
+memchr = "2"

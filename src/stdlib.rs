@@ -21,6 +21,23 @@ use crate::vm::{NativeFn, Vm, VmResult};
 
 static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
+pub fn ensure_hooks() {
+    perlrs_vm::vm::register_run_loop_hot(perlrs_vm_hot::vm_hot::run_loop_inner_hot);
+    perlrs_vm::stdlib::register_hooks(perlrs_vm::stdlib::StdlibHooks {
+        mark_utf8_str_val,
+        is_utf8_flagged,
+        require_module,
+        load_module,
+        native_wants_lvalue,
+        ensure_perlio_layer_nowarnings,
+        find_file_in_inc,
+        format_cant_locate_error,
+        titlecase_char_string,
+        universal_version,
+    });
+}
+
 struct LockEntry {
     owner_tid: i64,
     count: u32,
@@ -394,8 +411,8 @@ fn load_module_slow(
                     .filter(|p| Path::new(p).is_file())
                     .or_else(|| Path::new(&pm_path).is_file().then_some(pm_path));
                 if let Some(path) = chosen {
-                    let code = match fs::read_to_string(&path) {
-                        Ok(c) => c,
+                    let code = match fs::read(&path) {
+                        Ok(b) => vm.decode_require_source_bytes(&b),
                         Err(e) => {
                             for &v in &inc_entries {
                                 vm.heap.release(v);

@@ -4940,6 +4940,7 @@ impl Heap {
     /// Returns the number of cyclic objects reclaimed (or scheduled for `DESTROY`).
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn collect_cycles(&mut self) -> usize {
         self.dead_purple_hint = 0;
         if self.purple_roots.is_empty() {

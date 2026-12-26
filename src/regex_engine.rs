@@ -1,4 +1,4 @@
-use perlrs_regex_vm::{
+use crate::{
     expand_ascii_shorthands, is_perl_space_char, is_perl_word_char, is_unicode_ll, is_unicode_lu,
     is_unicode_nd, match_shorthand_char, normalize_perl_regex, try_compile_mini, MiniProg,
 };
@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 pub const MAX_REGEX_CACHE: usize = 1024;
 
-pub use perlrs_regex_vm::{is_locale_utf8, set_locale_is_utf8, RegexFlags};
+pub use crate::{is_locale_utf8, set_locale_is_utf8, RegexFlags};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UnicodePropKind {
@@ -536,6 +536,7 @@ fn match_unicode_prop(ch: char, kind: UnicodePropKind) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn build_ascii_class_meta(inner: &[u8]) -> Option<(Box<[bool; 256]>, Option<u8>, bool)> {
     if inner.is_empty() {
         return None;
@@ -1220,7 +1221,7 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
         return None;
     }
     let lit = unescape_literal_str(inner_pat)?;
-    let folded = crate::value::perl_fc(&lit);
+    let folded = crate::perl_fc(&lit);
     if folded.is_empty() {
         return None;
     }
@@ -1726,6 +1727,7 @@ fn is_nullable_quantifier(bytes: &[u8], pos: usize) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn compute_first_bytes_rec(bytes: &[u8], ci: bool, depth: u8) -> Option<[u64; 4]> {
     if bytes.is_empty() || depth > 8 {
         return None;
@@ -1906,6 +1908,7 @@ fn compute_first_bytes_rec(bytes: &[u8], ci: bool, depth: u8) -> Option<[u64; 4]
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_anchored_token(
     pattern: &str,
     flags: RegexFlags,
@@ -2931,6 +2934,7 @@ pub fn match_multi_branch_lexer(
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBackend, Vec<Option<String>>)> {
     if flags.multiline
         || flags.singleline
@@ -3285,6 +3289,7 @@ fn rfind_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_lit_class_seq(
     pattern: &str,
     flags: RegexFlags,
@@ -9448,7 +9453,7 @@ impl CompiledRegex {
     #[cold]
     #[inline(never)]
     pub fn compile_static(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
-        if let Some(code) = crate::parser::extract_pure_code_eval(pattern) {
+        if let Some(code) = perlrs_frontend::parser::extract_pure_code_eval(pattern) {
             return Ok(Self {
                 pattern: pattern.to_owned(),
                 flags,
@@ -9525,6 +9530,7 @@ impl CompiledRegex {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn compile(pattern: &str, mut flags: RegexFlags) -> Result<Self, String> {
         if (pattern.contains("(?{") || pattern.contains("(??{"))
             && contains_active_code_eval(pattern, flags)
@@ -10603,7 +10609,7 @@ impl CompiledRegex {
                                 matched += 1;
                             } else {
                                 let mut tmp = [0u8; 4];
-                                let fc = crate::value::perl_fc(ch.encode_utf8(&mut tmp));
+                                let fc = crate::perl_fc(ch.encode_utf8(&mut tmp));
                                 if !fbytes[matched..].starts_with(fc.as_bytes()) {
                                     break;
                                 }

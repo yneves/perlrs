@@ -58,7 +58,7 @@ thread_local! {
 }
 
 #[inline]
-pub(crate) fn set_os_errno(vm: &mut Vm, errno: i32) {
+pub fn set_os_errno(vm: &mut Vm, errno: i32) {
     let msg = if errno == 0 {
         String::new()
     } else {
@@ -75,7 +75,7 @@ pub(crate) fn set_os_errno(vm: &mut Vm, errno: i32) {
 }
 
 #[inline]
-pub(crate) fn raw_bytes_to_perl_str(bytes: &[u8]) -> String {
+pub fn raw_bytes_to_perl_str(bytes: &[u8]) -> String {
     if bytes.is_ascii() {
         // SAFETY: All bytes are valid 7-bit ASCII (hence valid UTF-8).
         return unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
@@ -88,7 +88,7 @@ pub(crate) fn raw_bytes_to_perl_str(bytes: &[u8]) -> String {
 }
 
 #[inline]
-pub(crate) fn latin1_utf8_into_raw(bytes: &[u8], out: &mut Vec<u8>) {
+pub fn latin1_utf8_into_raw(bytes: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(bytes.len());
     let mut i = 0usize;
@@ -136,7 +136,7 @@ const EXT_UTF8_PREFIX: &str = "\u{10FFFE}\u{10FFFF}\u{10FFFE}";
 const EXT_UTF8_SUFFIX: char = '\u{10FFFF}';
 
 #[inline]
-pub(crate) fn parse_ext_utf8_sentinel(s: &str) -> Option<(u64, usize)> {
+pub fn parse_ext_utf8_sentinel(s: &str) -> Option<(u64, usize)> {
     let rest = s.strip_prefix(EXT_UTF8_PREFIX)?;
     let end = rest.find(EXT_UTF8_SUFFIX)?;
     let hex_part = &rest[..end];
@@ -151,7 +151,7 @@ pub(crate) fn parse_ext_utf8_sentinel(s: &str) -> Option<(u64, usize)> {
 }
 
 #[inline]
-pub(crate) fn perl_str_char_len(s: &str) -> usize {
+pub fn perl_str_char_len(s: &str) -> usize {
     if !s.contains(EXT_UTF8_PREFIX) {
         return s.chars().count();
     }
@@ -173,7 +173,7 @@ pub(crate) fn perl_str_char_len(s: &str) -> usize {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn perl_char_byte_offset(s: &str, char_idx: usize) -> usize {
+pub fn perl_char_byte_offset(s: &str, char_idx: usize) -> usize {
     if !s.contains(EXT_UTF8_PREFIX) {
         return s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(s.len());
     }
@@ -194,7 +194,7 @@ pub(crate) fn perl_char_byte_offset(s: &str, char_idx: usize) -> usize {
 }
 
 #[inline]
-pub(crate) fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
+pub fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
     if s.contains(EXT_UTF8_PREFIX) {
         return decode_extended_utf8_sentinels(s);
     }
@@ -265,7 +265,7 @@ fn decode_extended_utf8_sentinels(s: &str) -> Vec<u8> {
     out
 }
 
-pub(crate) fn resolve_io_id_ext(vm: &Vm, v: Value) -> Option<GcId> {
+pub fn resolve_io_id_ext(vm: &Vm, v: Value) -> Option<GcId> {
     if let Some(id) = vm.resolve_io_id(v) {
         return Some(id);
     }
@@ -324,7 +324,7 @@ fn alloc_anon_glob_ref(vm: &mut Vm, io_id: GcId) -> Value {
     rv
 }
 
-pub(crate) fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
+pub fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
     if let Some((b, l)) = fh_arg.as_small_str() {
         let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
         let (pkg, sym) = split_pkg_sym(vm, name);
@@ -471,7 +471,7 @@ fn find_method_on_obj(vm: &mut Vm, obj: Value, method: SymId) -> Option<Value> {
     vm.find_sub_in_pkg(SymId::UNIVERSAL, method)
 }
 
-pub(crate) fn call_tied_method_opt(
+pub fn call_tied_method_opt(
     vm: &mut Vm,
     tie_obj: Value,
     method: SymId,
@@ -5700,7 +5700,7 @@ fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
     }
 }
 
-pub(crate) fn pack_sockaddr_in_bytes(port: u16, ip: [u8; 4]) -> Vec<u8> {
+pub fn pack_sockaddr_in_bytes(port: u16, ip: [u8; 4]) -> Vec<u8> {
     let mut out = vec![0u8; 16];
     #[cfg(target_os = "macos")]
     {
@@ -5720,7 +5720,7 @@ pub(crate) fn pack_sockaddr_in_bytes(port: u16, ip: [u8; 4]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn unpack_sockaddr_in_bytes(bytes: &[u8]) -> Option<(u16, [u8; 4])> {
+pub fn unpack_sockaddr_in_bytes(bytes: &[u8]) -> Option<(u16, [u8; 4])> {
     if bytes.len() < 8 {
         return None;
     }
@@ -5729,7 +5729,7 @@ pub(crate) fn unpack_sockaddr_in_bytes(bytes: &[u8]) -> Option<(u16, [u8; 4])> {
     Some((port, ip))
 }
 
-pub(crate) fn pack_sockaddr_un_bytes(path: &str) -> Vec<u8> {
+pub fn pack_sockaddr_un_bytes(path: &str) -> Vec<u8> {
     let pbytes = path.as_bytes();
     let max_len = pbytes.len().min(104);
     let mut out = Vec::with_capacity(2 + max_len + 1);
@@ -5750,7 +5750,7 @@ pub(crate) fn pack_sockaddr_un_bytes(path: &str) -> Vec<u8> {
     out
 }
 
-pub(crate) fn unpack_sockaddr_un_bytes(bytes: &[u8]) -> Option<String> {
+pub fn unpack_sockaddr_un_bytes(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 2 {
         return None;
     }
@@ -11908,7 +11908,7 @@ fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::ONE)
 }
 
-pub(crate) fn dbm_tiehash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_tiehash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let dbname = args
         .get(1)
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
@@ -11923,7 +11923,7 @@ pub(crate) fn dbm_tiehash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
     Ok(Value::from_heap(ref_id))
 }
 
-pub(crate) fn dbm_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
     };
@@ -11935,7 +11935,7 @@ pub(crate) fn dbm_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
     })
 }
 
-pub(crate) fn dbm_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
     };
@@ -11948,7 +11948,7 @@ pub(crate) fn dbm_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
     Ok(vm.heap.alloc_str(val))
 }
 
-pub(crate) fn dbm_delete(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_delete(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
     };
@@ -11966,7 +11966,7 @@ pub(crate) fn dbm_delete(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
     })
 }
 
-pub(crate) fn dbm_exists(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_exists(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::FALSE);
     };
@@ -11975,7 +11975,7 @@ pub(crate) fn dbm_exists(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
     Ok(if ex { Value::ONE } else { Value::FALSE })
 }
 
-pub(crate) fn dbm_firstkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_firstkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
     };
@@ -11993,7 +11993,7 @@ pub(crate) fn dbm_firstkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRe
     }
 }
 
-pub(crate) fn dbm_nextkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_nextkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
     };
@@ -12017,7 +12017,7 @@ pub(crate) fn dbm_nextkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
     }
 }
 
-pub(crate) fn dbm_clear(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_clear(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) {
         if let Some(db) = vm.dbm_stores.get_mut(&oid) {
             db.entries.clear();
@@ -12027,7 +12027,7 @@ pub(crate) fn dbm_clear(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
     Ok(Value::UNDEF)
 }
 
-pub(crate) fn dbm_untie(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub fn dbm_untie(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) {
         if let Some(db) = vm.dbm_stores.remove(&oid) {
             let _ = db.flush();

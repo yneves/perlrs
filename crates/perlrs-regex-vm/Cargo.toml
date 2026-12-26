@@ -6,4 +6,8 @@ description = "Tier-3 Perl backtracking regex VM for perlrs"
 license = "MIT"
 
 [dependencies]
+perlrs-frontend = { path = "../perlrs-frontend" }
+regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-perl"] }
+fancy-regex = { version = "0.14", default-features = false, features = ["std"] }
 rustc-hash = "2"
+memchr = "2"

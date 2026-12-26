@@ -2,10 +2,9 @@ pub use perlrs_compiler::compiler;
 pub use perlrs_core::{bytecode, gc, intern, jit, regex_engine, value};
 pub use perlrs_frontend::{ast, lexer, parser};
 pub use perlrs_sys::{perlfunc_ext, platform};
-pub mod builtins;
+pub use perlrs_vm::{builtins, vm};
 pub mod cli;
 pub mod stdlib;
-pub mod vm;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 
@@ -13,10 +12,42 @@ pub use cli::{execute_captured, execute_cli, CapturedRun, RunConfig};
 pub use gc::{GcId, GcStats, Heap, HeapObj};
 pub use intern::{Interner, SymId};
 pub use value::Value;
-pub use vm::Vm;
+
+/// Wrapper around `perlrs_vm::vm::Vm` that automatically registers runtime hooks on construction.
+#[repr(transparent)]
+pub struct Vm(pub vm::Vm);
+
+impl Vm {
+    pub fn new() -> Self {
+        stdlib::ensure_hooks();
+        Self(vm::Vm::new())
+    }
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for Vm {
+    type Target = vm::Vm;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Vm {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Convenience helper: execute a Perl 5 snippet capturing stdout into a String.
 pub fn eval_capture(source: &str) -> Result<(String, i32, GcStats), String> {
+    stdlib::ensure_hooks();
     let mut vm = Vm::new();
     vm.capture_stdout = Some(Vec::new());
     let res = vm.run_source(source, "-e");

@@ -4803,7 +4803,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn compile_foreach(
         &mut self,
@@ -7443,21 +7442,25 @@ impl<'a> Compiler<'a> {
         line: u32,
     ) -> Result<(), String> {
         let ref_r = self.cur().alloc_reg();
-        let needs_ref = matches!(
-            &arg.kind,
-            ExprKind::Var { .. } | ExprKind::Decl { .. } | ExprKind::Index { .. }
-        );
-        if needs_ref {
-            let ref_expr = Expr {
-                kind: ExprKind::Unary {
-                    op: UnOp::Ref,
-                    operand: Box::new(arg.clone()),
-                },
-                line,
-            };
-            self.compile_expr(&ref_expr, Context::Scalar, ref_r)?;
+        if let ExprKind::Deref { operand, .. } = &arg.kind {
+            self.compile_expr(operand, Context::Scalar, ref_r)?;
         } else {
-            self.compile_expr(arg, Context::Scalar, ref_r)?;
+            let needs_ref = matches!(
+                &arg.kind,
+                ExprKind::Var { .. } | ExprKind::Decl { .. } | ExprKind::Index { .. }
+            );
+            if needs_ref {
+                let ref_expr = Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::Ref,
+                        operand: Box::new(arg.clone()),
+                    },
+                    line,
+                };
+                self.compile_expr(&ref_expr, Context::Scalar, ref_r)?;
+            } else {
+                self.compile_expr(arg, Context::Scalar, ref_r)?;
+            }
         }
         let seq = self.cur().next_seq();
         let guard_name = format!("__lock_guard_{}", seq);
@@ -13551,7 +13554,12 @@ impl<'a> Compiler<'a> {
         }
         let pre_mark = self.cur().next_reg;
         let mut pre_derefs: FxHashMap<usize, Reg> = FxHashMap::default();
-        self.pre_eval_list_assign_scalar_derefs(items, &mut pre_derefs, line)?;
+        if items
+            .iter()
+            .any(|it| matches!(it.kind, ExprKind::Deref { sigil: VarSigil::Scalar, .. } | ExprKind::List(_)))
+        {
+            self.pre_eval_list_assign_scalar_derefs(items, &mut pre_derefs, line)?;
+        }
         let mut idx = 0u16;
         let mut tail_consumed = false;
         let res = self.assign_list_targets_inner(items, &mut idx, &mut tail_consumed, &pre_derefs, line);
@@ -15701,7 +15709,17 @@ impl<'a> Compiler<'a> {
             None
         };
         let mut pre_hash_keys: FxHashMap<usize, Reg> = FxHashMap::default();
-        if as_lvalue {
+        if as_lvalue
+            && items.iter().any(|it| {
+                matches!(
+                    it.kind,
+                    ExprKind::Var { sigil: VarSigil::Hash, .. }
+                        | ExprKind::Decl { .. }
+                        | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+                        | ExprKind::List(_)
+                )
+            })
+        {
             self.pre_collect_hash_keys_cold(items, &mut pre_hash_keys, line);
         }
         self.cur().sub.emit(Op::ClearList, line);
@@ -21538,7 +21556,14 @@ fn scan_expr_for_closures(
                     }
                 }
             }
-            if is_refalias_elem_operand(operand) {
+            if matches!(
+                operand.kind,
+                ExprKind::Index { .. }
+                    | ExprKind::Slice { .. }
+                    | ExprKind::Decl { .. }
+                    | ExprKind::List(_)
+            ) && is_refalias_elem_operand(operand)
+            {
                 captured.insert((VarSigil::Glob, "\x00refalias_elem".to_owned()));
             }
             scan_expr_for_closures(operand, inside, use_bound, bound, captured);

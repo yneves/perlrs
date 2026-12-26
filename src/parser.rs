@@ -217,7 +217,15 @@ impl Parser {
             }
         }
         if has_sub && src_ref.contains('(') {
-            parser.raw_sub_protos = collect_raw_sub_protos(src_ref);
+            let has_sub_proto = parser.tokens.windows(3).any(|w| {
+                matches!(&w[0].kind, TokenKind::Ident(s) if s == "sub")
+                    && (matches!(&w[1].kind, TokenKind::LParen)
+                        || (matches!(&w[1].kind, TokenKind::Ident(_))
+                            && matches!(&w[2].kind, TokenKind::LParen)))
+            });
+            if has_sub_proto {
+                parser.raw_sub_protos = collect_raw_sub_protos(src_ref);
+            }
         }
         let needs_phase_lexical_scan = has_phase || (has_use && has_sub);
         let mut stmts = Vec::new();
@@ -3306,7 +3314,14 @@ impl Parser {
                     }
                     TokenKind::Subst(st) => {
                         self.bump();
-                        if !st.flags.contains('r') {
+                        if !st.flags.contains('r')
+                            && !matches!(
+                                lhs.kind,
+                                ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                                    | ExprKind::Index { .. }
+                                    | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
+                            )
+                        {
                             if let Some(err) = check_binding_lhs_modifiable(
                                 &lhs,
                                 "substitution (s///)",
@@ -3340,6 +3355,12 @@ impl Parser {
                             && (!tt.replace.is_empty()
                                 || tt.flags.contains('d')
                                 || tt.flags.contains('s'))
+                            && !matches!(
+                                lhs.kind,
+                                ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                                    | ExprKind::Index { .. }
+                                    | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
+                            )
                         {
                             if let Some(err) = check_binding_lhs_modifiable(
                                 &lhs,
@@ -6385,7 +6406,9 @@ impl Parser {
                             return Err(err);
                         }
                     }
-                    self.apply_known_proto_arg_checks(&word, &mut args, line)?;
+                    if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
+                        self.apply_known_proto_arg_checks(&word, &mut args, line)?;
+                    }
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
@@ -6448,7 +6471,9 @@ impl Parser {
                 if is_unary_proto && self.starts_term() {
                     let arg = self.parse_expr(45)?;
                     let mut args = vec![arg];
-                    self.apply_known_proto_arg_checks(&word, &mut args, line)?;
+                    if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
+                        self.apply_known_proto_arg_checks(&word, &mut args, line)?;
+                    }
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
@@ -6469,7 +6494,9 @@ impl Parser {
                             return Err(err);
                         }
                     }
-                    self.apply_known_proto_arg_checks(&word, &mut args, line)?;
+                    if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
+                        self.apply_known_proto_arg_checks(&word, &mut args, line)?;
+                    }
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
