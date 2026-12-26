@@ -77,6 +77,7 @@ pub struct Parser {
     no_warn_declared_refs: bool,
     no_warn_refaliasing: bool,
     no_warn_illegalproto: bool,
+    no_warn_smartmatch: bool,
     declared_packages: FxHashSet<String>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
     typed_var_types: FxHashMap<String, (String, usize)>,
@@ -227,6 +228,7 @@ impl Parser {
             no_warn_declared_refs: false,
             no_warn_refaliasing: false,
             no_warn_illegalproto: false,
+            no_warn_smartmatch: false,
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
             typed_var_types: FxHashMap::default(),
@@ -301,6 +303,26 @@ impl Parser {
         } else {
             collect_typed_field_checks(&stmts, &parser.typed_var_types)
         };
+        if !typed_field_checks.is_empty() && src_ref.contains("%FIELDS") {
+            prepend_fields_vivify_begins_cold(&mut stmts);
+        }
+        if src_ref.contains("^H") || src_ref.contains("overload::constant") {
+            apply_overload_constants_cold(&mut stmts);
+        }
+        if utf8_mode && in_eval {
+            stmts.insert(
+                0,
+                Stmt {
+                    kind: StmtKind::Use {
+                        negated: false,
+                        module: "utf8".to_owned(),
+                        version: None,
+                        args: None,
+                    },
+                    line: 1,
+                },
+            );
+        }
         Ok(Program {
             stmts,
             data_section: parser.data_section,
@@ -340,6 +362,7 @@ impl Parser {
             no_warn_declared_refs: false,
             no_warn_refaliasing: false,
             no_warn_illegalproto: false,
+            no_warn_smartmatch: false,
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
             typed_var_types: FxHashMap::default(),
@@ -710,6 +733,7 @@ impl Parser {
         let saved_no_warn_declared_refs = self.no_warn_declared_refs;
         let saved_no_warn_refaliasing = self.no_warn_refaliasing;
         let saved_no_warn_illegalproto = self.no_warn_illegalproto;
+        let saved_no_warn_smartmatch = self.no_warn_smartmatch;
         let res = (|| {
             self.expect(&TokenKind::LBrace, "'{'")?;
             if self.at(&TokenKind::RBracket) {
@@ -746,6 +770,7 @@ impl Parser {
         self.no_warn_declared_refs = saved_no_warn_declared_refs;
         self.no_warn_refaliasing = saved_no_warn_refaliasing;
         self.no_warn_illegalproto = saved_no_warn_illegalproto;
+        self.no_warn_smartmatch = saved_no_warn_smartmatch;
         self.block_depth -= 1;
         res
     }
@@ -804,6 +829,9 @@ impl Parser {
             && matches!(self.peek_at(1).kind, TokenKind::LParen)
         {
             self.bump();
+            if !self.no_warn_smartmatch {
+                self.push_experimental_warning("given is experimental", line);
+            }
             self.expect(&TokenKind::LParen, "'('")?;
             let topic = self.parse_expr(0)?;
             self.expect(&TokenKind::RParen, "')'")?;
@@ -1265,6 +1293,29 @@ impl Parser {
                         },
                         line,
                     }),
+                },
+                line,
+            })
+        } else if matches!(self.peek_at(1).kind, TokenKind::LBrace)
+            && matches!(self.peek_at(2).kind, TokenKind::Ident(_))
+            && matches!(self.peek_at(3).kind, TokenKind::RBrace)
+        {
+            self.bump();
+            self.bump();
+            let mut name = match self.bump().kind {
+                TokenKind::Ident(n) => n,
+                _ => unreachable!(),
+            };
+            self.bump();
+            if !self.lex_subs.is_empty() && !name.contains("::") {
+                if let Some(entry) = self.lex_subs.get(&name) {
+                    name = entry.fq_name.clone();
+                }
+            }
+            Ok(Expr {
+                kind: ExprKind::Var {
+                    sigil: VarSigil::Code,
+                    name,
                 },
                 line,
             })
@@ -3108,6 +3159,11 @@ impl Parser {
                             "postderef_qq" => self.feature_postderef_qq = !negated,
                             "bitwise" => self.feature_bitwise = !negated,
                             "try" => self.feature_try = !negated,
+                            "smartmatch" => {
+                                if !negated {
+                                    self.no_warn_smartmatch = true;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -3128,6 +3184,7 @@ impl Parser {
                             "all" | "experimental" => {
                                 self.no_warn_declared_refs = negated;
                                 self.no_warn_refaliasing = negated;
+                                self.no_warn_smartmatch = negated;
                                 if n == "all" {
                                     self.no_warn_illegalproto = negated;
                                 }
@@ -3137,6 +3194,9 @@ impl Parser {
                             }
                             "experimental::refaliasing" => {
                                 self.no_warn_refaliasing = negated;
+                            }
+                            "experimental::smartmatch" => {
+                                self.no_warn_smartmatch = negated;
                             }
                             "illegalproto" | "syntax" => {
                                 self.no_warn_illegalproto = negated;
@@ -3149,6 +3209,7 @@ impl Parser {
                 self.no_warn_declared_refs = true;
                 self.no_warn_refaliasing = true;
                 self.no_warn_illegalproto = true;
+                self.no_warn_smartmatch = true;
             }
         }
         if let Some(ref ver) = version {
@@ -3950,6 +4011,54 @@ impl Parser {
                 ) || is_refalias_lhs(&lhs)
                 {
                     self.validate_assign_lhs_cold(&lhs, line)?;
+                }
+                if matches!(
+                    lhs.kind,
+                    ExprKind::Var { sigil: VarSigil::Glob, .. }
+                        | ExprKind::Deref { sigil: VarSigil::Glob, .. }
+                ) {
+                    if let ExprKind::Binary {
+                        op: BinOp::Assign,
+                        lhs: ref inner_lhs,
+                        ..
+                    } = rhs.kind
+                    {
+                        if let ExprKind::Var {
+                            sigil: VarSigil::Glob,
+                            name: inner_glob_name,
+                        } = &inner_lhs.kind
+                        {
+                            let gname = inner_glob_name.clone();
+                            let inner_line = inner_lhs.line;
+                            lhs = Expr {
+                                kind: ExprKind::DoBlock(vec![
+                                    Stmt {
+                                        kind: StmtKind::Expr(rhs),
+                                        line: inner_line,
+                                    },
+                                    Stmt {
+                                        kind: StmtKind::Expr(Expr {
+                                            kind: ExprKind::Binary {
+                                                op: BinOp::Assign,
+                                                lhs: Box::new(lhs),
+                                                rhs: Box::new(Expr {
+                                                    kind: ExprKind::Var {
+                                                        sigil: VarSigil::Glob,
+                                                        name: gname,
+                                                    },
+                                                    line: inner_line,
+                                                }),
+                                            },
+                                            line,
+                                        }),
+                                        line,
+                                    },
+                                ]),
+                                line,
+                            };
+                            continue;
+                        }
+                    }
                 }
             }
             if op == BinOp::RepeatAssign {
@@ -7188,6 +7297,9 @@ impl Parser {
                     if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
                         self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     }
+                    if matches!(word.as_str(), "tie" | "CORE::tie" | "untie" | "CORE::untie" | "tied" | "CORE::tied") {
+                        unwrap_tie_first_arg_unary_plus_cold(&mut args);
+                    }
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
                     } else if word == "CORE::dump" {
@@ -7323,6 +7435,9 @@ impl Parser {
                     }
                     if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
                         self.apply_known_proto_arg_checks(&word, &mut args, line)?;
+                    }
+                    if matches!(word.as_str(), "tie" | "CORE::tie" | "untie" | "CORE::untie" | "tied" | "CORE::tied") {
+                        unwrap_tie_first_arg_unary_plus_cold(&mut args);
                     }
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
@@ -7929,6 +8044,9 @@ impl Parser {
         }
         if self.no_warn_illegalproto {
             prefix.push_str("no warnings 'illegalproto'; ");
+        }
+        if self.no_warn_smartmatch {
+            prefix.push_str("no warnings 'experimental::smartmatch'; ");
         }
         if !self.lex_subs.is_empty() {
             let mut entries: Vec<(&String, &LexSubEntry)> = self
@@ -8610,7 +8728,7 @@ impl Parser {
             } else {
                 format!("({} {}", param_label, bad_next)
             };
-            let suffix = if self.current_file.starts_with("(eval ") {
+            let suffix = if self.in_eval || self.current_file.starts_with("(eval ") {
                 String::new()
             } else {
                 format!(
@@ -9402,6 +9520,7 @@ impl Parser {
             no_warn_declared_refs: self.no_warn_declared_refs,
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_illegalproto: self.no_warn_illegalproto,
+            no_warn_smartmatch: self.no_warn_smartmatch,
             declared_packages: self.declared_packages.clone(),
             typed_my_classes: Vec::new(),
             typed_var_types: FxHashMap::default(),
@@ -9470,6 +9589,7 @@ impl Parser {
             no_warn_declared_refs: self.no_warn_declared_refs,
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_illegalproto: self.no_warn_illegalproto,
+            no_warn_smartmatch: self.no_warn_smartmatch,
             declared_packages: self.declared_packages.clone(),
             typed_my_classes: Vec::new(),
             typed_var_types: FxHashMap::default(),
@@ -9749,7 +9869,7 @@ impl Parser {
                 }
             };
             (None, Some(expr))
-        } else if replace_interp && (has_var_interp(&replace) || replace.contains('\\')) {
+        } else if replace_interp && (has_var_interp_str(&replace) || replace.contains('\\')) {
             let raw = crate::lexer::tokenize_interp_str(&replace);
             (Some(self.convert_raw_interp(raw, base_line)?), None)
         } else {
@@ -12248,8 +12368,42 @@ pub fn has_var_interp(s: &str) -> bool {
                 || next == b'_'
                 || next == b'{'
                 || (next == b':' && i + 2 < bytes.len() && bytes[i + 2] == b':')
-                || (bytes[i] == b'$' && matches!(next, b'^' | b'$' | b'#'))
+                || (bytes[i] == b'$'
+                    && matches!(
+                        next,
+                        b'^' | b'$' | b'#' | b'"' | b'!' | b'@' | b',' | b';' | b'=' | b'%'
+                            | b'~' | b'-' | b'&' | b'`' | b'\'' | b'<' | b'>' | b']'
+                            | b'0'..=b'9'
+                    ))
             {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn has_var_interp_str(s: &str) -> bool {
+    if has_var_interp(s) {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if matches!(
+                next,
+                b'?' | b'.' | b'/' | b'\\' | b'+' | b'|' | b':' | b'(' | b')'
+            ) {
                 return true;
             }
         }
@@ -12491,13 +12645,30 @@ fn collect_typed_field_checks(
         out: &mut Vec<(String, String, String, u32, usize)>,
     ) {
         match &e.kind {
-            ExprKind::Index { target, index, is_hash: true, is_arrow: true } => {
-                if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &target.kind {
+            ExprKind::Index { target, index, is_hash: true, is_arrow } => {
+                let var_name = if *is_arrow {
+                    match &target.kind {
+                        ExprKind::Var { sigil: VarSigil::Scalar, name } => Some(name.as_str()),
+                        _ => None,
+                    }
+                } else {
+                    match &target.kind {
+                        ExprKind::Deref {
+                            sigil: VarSigil::Scalar | VarSigil::Hash,
+                            operand,
+                        } => match &operand.kind {
+                            ExprKind::Var { sigil: VarSigil::Scalar, name } => Some(name.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+                if let Some(name) = var_name {
                     if let Some((cls, bidx)) = typed_vars.get(name) {
                         let mut keys = Vec::new();
                         extract_const_keys(index, &mut keys);
                         for k in keys {
-                            out.push((cls.clone(), name.clone(), k, e.line, *bidx));
+                            out.push((cls.clone(), name.to_owned(), k, e.line, *bidx));
                         }
                     }
                 }
@@ -14154,4 +14325,671 @@ fn err_bitwise_assign_on_array_cold(
         "Can't modify array dereference in {} at {} line {}, near \"{}\"{}",
         op_desc, file, line, near, suffix
     )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn unwrap_tie_first_arg_unary_plus_cold(args: &mut [Expr]) {
+    if let Some(first) = args.first_mut() {
+        while let ExprKind::Unary { op: UnOp::Pos, .. } = first.kind {
+            let is_lval = matches!(
+                first.kind,
+                ExprKind::Unary {
+                    op: UnOp::Pos,
+                    ref operand
+                } if matches!(
+                    operand.kind,
+                    ExprKind::Decl { .. }
+                        | ExprKind::Var { .. }
+                        | ExprKind::Deref { .. }
+                        | ExprKind::Index { .. }
+                        | ExprKind::Unary { op: UnOp::Pos, .. }
+                )
+            );
+            if !is_lval {
+                break;
+            }
+            let old = std::mem::replace(
+                first,
+                Expr {
+                    kind: ExprKind::Undef,
+                    line: first.line,
+                },
+            );
+            if let ExprKind::Unary { operand, .. } = old.kind {
+                *first = *operand;
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn prepend_fields_vivify_begins_cold(stmts: &mut Vec<Stmt>) {
+    fn walk_expr(e: &Expr, cur_pkg: &str, pkgs: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Var { sigil: VarSigil::Hash, name } => {
+                if name == "FIELDS" {
+                    if !pkgs.iter().any(|p| p == cur_pkg) {
+                        pkgs.push(cur_pkg.to_owned());
+                    }
+                } else if let Some(prefix) = name.strip_suffix("::FIELDS") {
+                    let p = if prefix.is_empty() { "main" } else { prefix };
+                    if !pkgs.iter().any(|x| x == p) {
+                        pkgs.push(p.to_owned());
+                    }
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                walk_expr(lhs, cur_pkg, pkgs);
+                walk_expr(rhs, cur_pkg, pkgs);
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand, .. }
+            | ExprKind::Decl { target: operand, .. }
+            | ExprKind::UndefTarget(operand) => walk_expr(operand, cur_pkg, pkgs),
+            ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+                for it in items {
+                    walk_expr(it, cur_pkg, pkgs);
+                }
+            }
+            ExprKind::Call { callee, args, filehandle } => {
+                walk_expr(callee, cur_pkg, pkgs);
+                if let Some(fh) = filehandle {
+                    walk_expr(fh, cur_pkg, pkgs);
+                }
+                for a in args {
+                    walk_expr(a, cur_pkg, pkgs);
+                }
+            }
+            ExprKind::DoBlock(ss) | ExprKind::EvalBlock(ss) => {
+                let mut p = cur_pkg.to_owned();
+                walk_stmts(ss, &mut p, pkgs);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(stmts: &[Stmt], cur_pkg: &mut String, pkgs: &mut Vec<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Package { name, block, .. } => {
+                    if let Some(b) = block {
+                        let mut inner_pkg = name.clone();
+                        walk_stmts(b, &mut inner_pkg, pkgs);
+                    } else {
+                        *cur_pkg = name.clone();
+                    }
+                }
+                StmtKind::Expr(e) => walk_expr(e, cur_pkg, pkgs),
+                StmtKind::Block(b) => {
+                    let mut p = cur_pkg.clone();
+                    walk_stmts(b, &mut p, pkgs);
+                }
+                StmtKind::PhaseBlock { phase, .. } if phase == "BEGIN" => {}
+                _ => {}
+            }
+        }
+    }
+    let mut cur_pkg = "main".to_owned();
+    let mut pkgs = Vec::new();
+    walk_stmts(stmts, &mut cur_pkg, &mut pkgs);
+    for (idx, pkg) in pkgs.into_iter().enumerate() {
+        let fq = format!("{}::FIELDS", pkg);
+        let vivify = Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body: vec![Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("keys".to_owned()),
+                                line: 1,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Hash,
+                                    name: fq,
+                                },
+                                line: 1,
+                            }],
+                            filehandle: None,
+                        },
+                        line: 1,
+                    }),
+                    line: 1,
+                }],
+            },
+            line: 1,
+        };
+        stmts.insert(idx, vivify);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
+    fn expr_mentions_ov_const(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Glob, name } if name == "^H" => true,
+            ExprKind::Bareword(w) if w == "overload::constant" => true,
+            ExprKind::Index { target, index, .. } => {
+                matches!(&target.kind, ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Scalar, name } if name == "^H")
+                    || expr_mentions_ov_const(target)
+                    || expr_mentions_ov_const(index)
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                expr_mentions_ov_const(lhs) || expr_mentions_ov_const(rhs)
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand, .. }
+            | ExprKind::Decl { target: operand, .. }
+            | ExprKind::UndefTarget(operand)
+            | ExprKind::RefLastIdx(operand)
+            | ExprKind::Qx(operand)
+            | ExprKind::DoFile(operand)
+            | ExprKind::EvalStr(operand)
+            | ExprKind::EvalBytes(operand)
+            | ExprKind::GotoSub(operand)
+            | ExprKind::Require(operand)
+            | ExprKind::Readline(Some(operand))
+            | ExprKind::Return(Some(operand)) => expr_mentions_ov_const(operand),
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                expr_mentions_ov_const(cond)
+                    || expr_mentions_ov_const(then_expr)
+                    || expr_mentions_ov_const(else_expr)
+            }
+            ExprKind::TernaryChain { branches, else_expr } => {
+                branches
+                    .iter()
+                    .any(|(c, t, _)| expr_mentions_ov_const(c) || expr_mentions_ov_const(t))
+                    || expr_mentions_ov_const(else_expr)
+            }
+            ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+                xs.iter().any(expr_mentions_ov_const)
+            }
+            ExprKind::Call { callee, args, filehandle } => {
+                expr_mentions_ov_const(callee)
+                    || args.iter().any(expr_mentions_ov_const)
+                    || filehandle.as_deref().is_some_and(expr_mentions_ov_const)
+            }
+            ExprKind::MethodCall { invocant, method, args, .. } => {
+                matches!(method, MethodName::Static(m) if m == "constant")
+                    || expr_mentions_ov_const(invocant)
+                    || args.iter().any(expr_mentions_ov_const)
+            }
+            ExprKind::Slice { target, indices, .. } => {
+                expr_mentions_ov_const(target) || expr_mentions_ov_const(indices)
+            }
+            ExprKind::DoBlock(ss) | ExprKind::EvalBlock(ss) | ExprKind::AnonSub { body: ss, .. } => {
+                stmts_mention_ov_const(ss)
+            }
+            _ => false,
+        }
+    }
+
+    fn stmts_mention_ov_const(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            let hit = match &s.kind {
+                StmtKind::Expr(e) => expr_mentions_ov_const(e),
+                StmtKind::Block(b) => stmts_mention_ov_const(b),
+                StmtKind::BlockContinue { body, continue_block } => {
+                    stmts_mention_ov_const(body) || stmts_mention_ov_const(continue_block)
+                }
+                StmtKind::Labeled { stmt, .. } => stmts_mention_ov_const(std::slice::from_ref(stmt.as_ref())),
+                StmtKind::If { cond, then_block, elsifs, else_block }
+                | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                    expr_mentions_ov_const(cond)
+                        || stmts_mention_ov_const(then_block)
+                        || elsifs
+                            .iter()
+                            .any(|(c, b)| expr_mentions_ov_const(c) || stmts_mention_ov_const(b))
+                        || else_block.as_deref().is_some_and(stmts_mention_ov_const)
+                }
+                StmtKind::While { cond, body, continue_block, .. } => {
+                    expr_mentions_ov_const(cond)
+                        || stmts_mention_ov_const(body)
+                        || continue_block.as_deref().is_some_and(stmts_mention_ov_const)
+                }
+                StmtKind::Foreach { list, body, continue_block, .. } => {
+                    expr_mentions_ov_const(list)
+                        || stmts_mention_ov_const(body)
+                        || continue_block.as_deref().is_some_and(stmts_mention_ov_const)
+                }
+                StmtKind::Modifier { stmt, expr, .. } => {
+                    stmts_mention_ov_const(std::slice::from_ref(stmt.as_ref()))
+                        || expr_mentions_ov_const(expr)
+                }
+                StmtKind::SubDef { body, .. }
+                | StmtKind::PhaseBlock { body, .. }
+                | StmtKind::Default { body } => stmts_mention_ov_const(body),
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn make_snapshot_begin(snap_id: usize, line: u32) -> Stmt {
+        let mk_assign = |gname: String, rhs: Expr| Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Assign,
+                    lhs: Box::new(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: gname,
+                        },
+                        line,
+                    }),
+                    rhs: Box::new(rhs),
+                },
+                line,
+            }),
+            line,
+        };
+        let mk_hh = |key: &str| Expr {
+            kind: ExprKind::Index {
+                target: Box::new(Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Hash,
+                        name: "^H".to_owned(),
+                    },
+                    line,
+                }),
+                index: Box::new(Expr {
+                    kind: ExprKind::Str(key.to_owned()),
+                    line,
+                }),
+                is_hash: true,
+                is_arrow: false,
+            },
+            line,
+        };
+        Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body: vec![
+                    mk_assign(
+                        format!("main::__perlrs_ovh_{}", snap_id),
+                        Expr {
+                            kind: ExprKind::Var {
+                                sigil: VarSigil::Scalar,
+                                name: "^H".to_owned(),
+                            },
+                            line,
+                        },
+                    ),
+                    mk_assign(format!("main::__perlrs_ovq_{}", snap_id), mk_hh("q")),
+                    mk_assign(format!("main::__perlrs_ovi_{}", snap_id), mk_hh("integer")),
+                    mk_assign(format!("main::__perlrs_ovf_{}", snap_id), mk_hh("float")),
+                ],
+            },
+            line,
+        }
+    }
+
+    fn wrap_const_expr(
+        snap_id: usize,
+        bit: i64,
+        slot_suffix: &str,
+        raw_str: String,
+        cooked: Expr,
+        ctx_str: &str,
+        line: u32,
+    ) -> Expr {
+        let h_var = Expr {
+            kind: ExprKind::Var {
+                sigil: VarSigil::Scalar,
+                name: format!("main::__perlrs_ovh_{}", snap_id),
+            },
+            line,
+        };
+        let cb_var = Expr {
+            kind: ExprKind::Var {
+                sigil: VarSigil::Scalar,
+                name: format!("main::__perlrs_ov{}_{}", slot_suffix, snap_id),
+            },
+            line,
+        };
+        let bit_check = Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(h_var),
+                rhs: Box::new(Expr {
+                    kind: ExprKind::Int(bit),
+                    line,
+                }),
+            },
+            line,
+        };
+        let ref_check = Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::StrEq,
+                lhs: Box::new(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("ref".to_owned()),
+                            line,
+                        }),
+                        args: vec![cb_var.clone()],
+                        filehandle: None,
+                    },
+                    line,
+                }),
+                rhs: Box::new(Expr {
+                    kind: ExprKind::Str("CODE".to_owned()),
+                    line,
+                }),
+            },
+            line,
+        };
+        let cond = Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::And,
+                lhs: Box::new(bit_check),
+                rhs: Box::new(ref_check),
+            },
+            line,
+        };
+        let call_expr = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(cb_var),
+                args: vec![
+                    Expr {
+                        kind: ExprKind::Str(raw_str),
+                        line,
+                    },
+                    cooked.clone(),
+                    Expr {
+                        kind: ExprKind::Str(ctx_str.to_owned()),
+                        line,
+                    },
+                ],
+                filehandle: None,
+            },
+            line,
+        };
+        Expr {
+            kind: ExprKind::Ternary {
+                cond: Box::new(cond),
+                then_expr: Box::new(call_expr),
+                else_expr: Box::new(cooked),
+            },
+            line,
+        }
+    }
+
+    fn rewrite_expr(e: &mut Expr, snap_id: usize, next_snap: &mut usize) {
+        let line = e.line;
+        match &mut e.kind {
+            ExprKind::Str(s) => {
+                let raw = s.clone();
+                let cooked = Expr {
+                    kind: ExprKind::Str(s.clone()),
+                    line,
+                };
+                *e = wrap_const_expr(snap_id, 0x8000, "q", raw, cooked, "q", line);
+            }
+            ExprKind::Int(n) => {
+                let val = *n;
+                let raw = val.to_string();
+                let cooked = Expr {
+                    kind: ExprKind::Int(val),
+                    line,
+                };
+                *e = wrap_const_expr(snap_id, 0x1000, "i", raw, cooked, "", line);
+            }
+            ExprKind::Float(f) => {
+                let val = *f;
+                let raw = val.to_string();
+                let cooked = Expr {
+                    kind: ExprKind::Float(val),
+                    line,
+                };
+                *e = wrap_const_expr(snap_id, 0x2000, "f", raw, cooked, "", line);
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                rewrite_expr(lhs, snap_id, next_snap);
+                rewrite_expr(rhs, snap_id, next_snap);
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand, .. }
+            | ExprKind::Decl { target: operand, .. }
+            | ExprKind::UndefTarget(operand)
+            | ExprKind::RefLastIdx(operand)
+            | ExprKind::Qx(operand)
+            | ExprKind::DoFile(operand)
+            | ExprKind::EvalStr(operand)
+            | ExprKind::EvalBytes(operand)
+            | ExprKind::GotoSub(operand)
+            | ExprKind::Require(operand)
+            | ExprKind::Readline(Some(operand))
+            | ExprKind::Return(Some(operand)) => rewrite_expr(operand, snap_id, next_snap),
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                rewrite_expr(cond, snap_id, next_snap);
+                rewrite_expr(then_expr, snap_id, next_snap);
+                rewrite_expr(else_expr, snap_id, next_snap);
+            }
+            ExprKind::TernaryChain { branches, else_expr } => {
+                for (c, t, _) in branches {
+                    rewrite_expr(c, snap_id, next_snap);
+                    rewrite_expr(t, snap_id, next_snap);
+                }
+                rewrite_expr(else_expr, snap_id, next_snap);
+            }
+            ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+                for x in xs {
+                    rewrite_expr(x, snap_id, next_snap);
+                }
+            }
+            ExprKind::Index { target, index, .. } => {
+                rewrite_expr(target, snap_id, next_snap);
+                rewrite_expr(index, snap_id, next_snap);
+            }
+            ExprKind::Slice { target, indices, .. } => {
+                rewrite_expr(target, snap_id, next_snap);
+                rewrite_expr(indices, snap_id, next_snap);
+            }
+            ExprKind::Call { callee, args, filehandle } => {
+                rewrite_expr(callee, snap_id, next_snap);
+                if let Some(fh) = filehandle {
+                    rewrite_expr(fh, snap_id, next_snap);
+                }
+                for a in args {
+                    rewrite_expr(a, snap_id, next_snap);
+                }
+            }
+            ExprKind::MethodCall { invocant, method, args, .. } => {
+                rewrite_expr(invocant, snap_id, next_snap);
+                if let MethodName::Dynamic(m) = method {
+                    rewrite_expr(m, snap_id, next_snap);
+                }
+                for a in args {
+                    rewrite_expr(a, snap_id, next_snap);
+                }
+            }
+            ExprKind::DoBlock(ss) | ExprKind::EvalBlock(ss) | ExprKind::AnonSub { body: ss, .. } => {
+                rewrite_stmts(ss, Some(snap_id), next_snap);
+            }
+            ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+                match block_or_expr {
+                    BlockOrExpr::Block(ss) => rewrite_stmts(ss, Some(snap_id), next_snap),
+                    BlockOrExpr::Expr(ex) => rewrite_expr(ex, snap_id, next_snap),
+                }
+                for x in list {
+                    rewrite_expr(x, snap_id, next_snap);
+                }
+            }
+            ExprKind::Sort { cmp, list } => {
+                if let Some(SortCmp::Block(ss)) = cmp {
+                    rewrite_stmts(ss, Some(snap_id), next_snap);
+                }
+                for x in list {
+                    rewrite_expr(x, snap_id, next_snap);
+                }
+            }
+            ExprKind::Match { target, .. }
+            | ExprKind::Subst { target, .. }
+            | ExprKind::Translit { target, .. } => {
+                if let Some(t) = target {
+                    rewrite_expr(t, snap_id, next_snap);
+                }
+            }
+            ExprKind::InterpStr(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr(ex) = p {
+                        rewrite_expr(ex, snap_id, next_snap);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_stmts(stmts: &mut Vec<Stmt>, initial_snap: Option<usize>, next_snap: &mut usize) {
+        let mut cur_snap = initial_snap;
+        let mut i = 0;
+        while i < stmts.len() {
+            let is_ov_begin = matches!(
+                &stmts[i].kind,
+                StmtKind::PhaseBlock { phase, body }
+                    if phase == "BEGIN" && stmts_mention_ov_const(body)
+            );
+            if is_ov_begin {
+                let sid = *next_snap;
+                *next_snap += 1;
+                let bline = stmts[i].line;
+                stmts.insert(i + 1, make_snapshot_begin(sid, bline));
+                cur_snap = Some(sid);
+                i += 2;
+                continue;
+            }
+            if matches!(&stmts[i].kind, StmtKind::PhaseBlock { phase, .. } if phase == "BEGIN") {
+                i += 1;
+                continue;
+            }
+            match &mut stmts[i].kind {
+                StmtKind::Use { .. }
+                | StmtKind::Package { block: None, .. }
+                | StmtKind::SubDecl { .. }
+                | StmtKind::FormatDef { .. }
+                | StmtKind::Empty
+                | StmtKind::SetFile(_)
+                | StmtKind::Break
+                | StmtKind::ContinueWhen => {}
+                StmtKind::Package { block: Some(b), .. } | StmtKind::Block(b) => {
+                    rewrite_stmts(b, cur_snap, next_snap);
+                }
+                StmtKind::BlockContinue { body, continue_block } => {
+                    rewrite_stmts(body, cur_snap, next_snap);
+                    rewrite_stmts(continue_block, cur_snap, next_snap);
+                }
+                StmtKind::Expr(e) => {
+                    if let Some(sid) = cur_snap {
+                        rewrite_expr(e, sid, next_snap);
+                    }
+                }
+                StmtKind::Labeled { stmt, .. } => {
+                    let mut tmp = vec![std::mem::replace(
+                        stmt.as_mut(),
+                        Stmt { kind: StmtKind::Empty, line: 0 },
+                    )];
+                    rewrite_stmts(&mut tmp, cur_snap, next_snap);
+                    *stmt.as_mut() = tmp.remove(0);
+                }
+                StmtKind::If { cond, then_block, elsifs, else_block }
+                | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                    if let Some(sid) = cur_snap {
+                        rewrite_expr(cond, sid, next_snap);
+                    }
+                    rewrite_stmts(then_block, cur_snap, next_snap);
+                    for (c, b) in elsifs {
+                        if let Some(sid) = cur_snap {
+                            rewrite_expr(c, sid, next_snap);
+                        }
+                        rewrite_stmts(b, cur_snap, next_snap);
+                    }
+                    if let Some(eb) = else_block {
+                        rewrite_stmts(eb, cur_snap, next_snap);
+                    }
+                }
+                StmtKind::While { cond, body, continue_block, .. } => {
+                    if let Some(sid) = cur_snap {
+                        rewrite_expr(cond, sid, next_snap);
+                    }
+                    rewrite_stmts(body, cur_snap, next_snap);
+                    if let Some(cb) = continue_block {
+                        rewrite_stmts(cb, cur_snap, next_snap);
+                    }
+                }
+                StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+                    if let Some(sid) = cur_snap {
+                        if let Some(x) = init {
+                            rewrite_expr(x, sid, next_snap);
+                        }
+                        if let Some(x) = cond {
+                            rewrite_expr(x, sid, next_snap);
+                        }
+                        if let Some(x) = step {
+                            rewrite_expr(x, sid, next_snap);
+                        }
+                    }
+                    rewrite_stmts(body, cur_snap, next_snap);
+                    if let Some(cb) = continue_block {
+                        rewrite_stmts(cb, cur_snap, next_snap);
+                    }
+                }
+                StmtKind::Foreach { list, body, continue_block, .. } => {
+                    if let Some(sid) = cur_snap {
+                        rewrite_expr(list, sid, next_snap);
+                    }
+                    rewrite_stmts(body, cur_snap, next_snap);
+                    if let Some(cb) = continue_block {
+                        rewrite_stmts(cb, cur_snap, next_snap);
+                    }
+                }
+                StmtKind::SubDef { body, .. }
+                | StmtKind::PhaseBlock { body, .. }
+                | StmtKind::Default { body } => {
+                    rewrite_stmts(body, cur_snap, next_snap);
+                }
+                StmtKind::Given { topic, body } => {
+                    if let Some(sid) = cur_snap {
+                        rewrite_expr(topic, sid, next_snap);
+                    }
+                    rewrite_stmts(body, cur_snap, next_snap);
+                }
+                StmtKind::When { cond, body } => {
+                    if let Some(sid) = cur_snap {
+                        rewrite_expr(cond, sid, next_snap);
+                    }
+                    rewrite_stmts(body, cur_snap, next_snap);
+                }
+                StmtKind::TryCatch { try_body, catch_body, .. } => {
+                    rewrite_stmts(try_body, cur_snap, next_snap);
+                    rewrite_stmts(catch_body, cur_snap, next_snap);
+                }
+                StmtKind::Modifier { stmt, expr, .. } => {
+                    if let Some(sid) = cur_snap {
+                        rewrite_expr(expr, sid, next_snap);
+                    }
+                    let mut tmp = vec![std::mem::replace(
+                        stmt.as_mut(),
+                        Stmt { kind: StmtKind::Empty, line: 0 },
+                    )];
+                    rewrite_stmts(&mut tmp, cur_snap, next_snap);
+                    *stmt.as_mut() = tmp.remove(0);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    let mut next_snap = 0usize;
+    rewrite_stmts(stmts, None, &mut next_snap);
 }

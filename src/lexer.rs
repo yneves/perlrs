@@ -4710,7 +4710,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                                 let clean: String = hex.chars().filter(|&c| c != '_').collect();
                                 if let Ok(val) = u32::from_str_radix(&clean, 16) {
                                     if in_regex {
-                                        lit.push_str(&format!("\\x{{{:X}}}", val));
+                                        lit.push_str(&format!("\\N{{{}}}", inner));
                                     } else {
                                         lit.push(char::from_u32(val).unwrap_or('\0'));
                                     }
