@@ -177,6 +177,7 @@ pub fn perl_str_char_len(s: &str) -> usize {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_char_byte_offset(s: &str, char_idx: usize) -> usize {
     if !s.contains(EXT_UTF8_PREFIX) {
         return s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(s.len());
@@ -215,6 +216,9 @@ pub fn perl_str_to_raw_bytes(s: &str, is_utf8: bool) -> Vec<u8> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn encode_perl_ext_utf8(cp: u64, out: &mut Vec<u8>) {
     if cp < 0x80 {
         out.push(cp as u8);
@@ -257,6 +261,9 @@ fn encode_perl_ext_utf8(cp: u64, out: &mut Vec<u8>) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn decode_extended_utf8_sentinels(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s;
@@ -279,6 +286,9 @@ fn decode_extended_utf8_sentinels(s: &str) -> Vec<u8> {
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn resolve_io_id_ext(vm: &Vm, v: Value) -> Option<GcId> {
     if let Some(id) = vm.resolve_io_id(v) {
         return Some(id);
@@ -594,6 +604,9 @@ fn store_caller_fh_var_slot(vm: &mut Vm, slot: CallerFhSlot, rv: Value) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
     store_fh_arg_at(vm, fh_arg, io_id, 0);
 }
@@ -705,6 +718,9 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn split_pkg_sym(vm: &mut Vm, name: &str) -> (SymId, SymId) {
     if let Some(pos) = name.rfind("::") {
         let p = &name[..pos];
@@ -720,6 +736,9 @@ fn split_pkg_sym(vm: &mut Vm, name: &str) -> (SymId, SymId) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn store_scalar_arg(vm: &mut Vm, dst: Value, val: Value) {
     if let Some(target) = dst.as_ref_target(&vm.heap) {
         if matches!(vm.heap.get(target), Some(HeapObj::ScalarCell(_))) {
@@ -734,6 +753,9 @@ fn store_scalar_arg(vm: &mut Vm, dst: Value, val: Value) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn read_scalar_arg(vm: &Vm, src: Value) -> Value {
     if let Some(id) = src.as_heap() {
         if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(id) {
@@ -887,6 +909,9 @@ fn infer_uninit_print_arg_name(vm: &Vm, arg_idx: usize) -> Option<String> {
     None
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_method_on_obj(vm: &mut Vm, obj: Value, method: SymId) -> Option<Value> {
     let tid = obj.as_blessable_or_target(&vm.heap)?;
     let pkg = vm.heap.blessed(tid)?;
@@ -959,6 +984,9 @@ pub fn call_tied_method_opt(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn read_lvalue_slot(vm: &Vm, v: Value) -> Value {
     let Some(id) = v.as_heap() else {
         return v;
@@ -1027,6 +1055,9 @@ fn read_lvalue_slot(vm: &Vm, v: Value) -> Value {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
     let Some(id) = slot_v.as_heap() else {
         return;
@@ -1140,6 +1171,9 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn chomp_string_in_place(s: &mut String, irs: &str) -> i64 {
     if irs.is_empty() {
         let mut removed = 0i64;
@@ -1156,6 +1190,9 @@ fn chomp_string_in_place(s: &mut String, irs: &str) -> i64 {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_bytes_for_io(vm: &Vm, fh_val: Option<Value>, text: &str, text_is_utf8: bool) -> Vec<u8> {
     let io_id = fh_val
         .and_then(|f| resolve_io_id_ext(vm, f))
@@ -1188,6 +1225,9 @@ fn format_bytes_for_io(vm: &Vm, fh_val: Option<Value>, text: &str, text_is_utf8:
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_combining_mark(c: char) -> bool {
     let cp = c as u32;
     (0x0300..=0x036F).contains(&cp)
@@ -1698,6 +1738,7 @@ fn builtin_print_tied_sep(
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_bless_slow(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&r) = args.first() else {
         return Err("Not enough arguments for bless".to_owned());
@@ -5736,6 +5777,9 @@ fn call_builtin_ext(
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn platform_getppid() -> i64 {
     extern "C" {
         fn getppid() -> i32;
@@ -5744,6 +5788,9 @@ fn platform_getppid() -> i64 {
 }
 
 #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn platform_getppid() -> i64 {
     1
 }
@@ -6212,6 +6259,9 @@ fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_fork(vm: &mut Vm) -> VmResult<Value> {
     if vm.capture_stdout.is_some() {
         set_os_errno(vm, 38);
@@ -6234,6 +6284,9 @@ fn builtin_fork(vm: &mut Vm) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_wait(vm: &mut Vm) -> VmResult<Value> {
     loop {
         match crate::platform::os_waitpid(-1, 0) {
@@ -6254,6 +6307,9 @@ fn builtin_wait(vm: &mut Vm) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_waitpid(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let pid = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(-1);
     let flags = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
@@ -6283,6 +6339,9 @@ fn builtin_waitpid(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_pipe(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -6314,11 +6373,17 @@ fn builtin_pipe(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 }
 
 #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_pipe(vm: &mut Vm, _args: &[Value]) -> VmResult<Value> {
     set_os_errno(vm, 38);
     Ok(Value::UNDEF)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_kill(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if vm.taint_mode != 0 && (vm.taint_latch || args.iter().any(|&a| vm.is_value_tainted(a))) {
         vm.taint_latch = false;
@@ -6365,6 +6430,7 @@ fn builtin_kill(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_sysopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::UNDEF);
@@ -6404,6 +6470,7 @@ fn builtin_sysopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_sysopen(vm: &mut Vm, _args: &[Value]) -> VmResult<Value> {
     set_os_errno(vm, 38);
     Ok(Value::UNDEF)
@@ -6411,6 +6478,7 @@ fn builtin_sysopen(vm: &mut Vm, _args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn resolve_syswrite_offset(vm: &Vm, raw_len: usize, req_off: Option<i64>) -> VmResult<usize> {
     match req_off {
         None => Ok(0),
@@ -6752,6 +6820,7 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_sysseek(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::UNDEF);
@@ -7023,6 +7092,9 @@ fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn pack_sockaddr_in_bytes(port: u16, ip: [u8; 4]) -> Vec<u8> {
     let mut out = vec![0u8; 16];
     #[cfg(target_os = "macos")]
@@ -7043,6 +7115,9 @@ pub fn pack_sockaddr_in_bytes(port: u16, ip: [u8; 4]) -> Vec<u8> {
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn unpack_sockaddr_in_bytes(bytes: &[u8]) -> Option<(u16, [u8; 4])> {
     if bytes.len() < 8 {
         return None;
@@ -7052,6 +7127,9 @@ pub fn unpack_sockaddr_in_bytes(bytes: &[u8]) -> Option<(u16, [u8; 4])> {
     Some((port, ip))
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn pack_sockaddr_un_bytes(path: &str) -> Vec<u8> {
     let pbytes = path.as_bytes();
     let max_len = pbytes.len().min(104);
@@ -7073,6 +7151,9 @@ pub fn pack_sockaddr_un_bytes(path: &str) -> Vec<u8> {
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn unpack_sockaddr_un_bytes(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 2 {
         return None;
@@ -7772,6 +7853,9 @@ fn perl_raw_byte_at(s: &str, byte_idx: usize) -> Option<u8> {
     None
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_vec_get(s: &str, off: usize, bits: usize) -> u64 {
     match bits {
         1 | 2 | 4 => {
@@ -10120,6 +10204,7 @@ fn chdir_env_home_or_logdir(vm: &mut Vm) -> Option<String> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if vm.taint_mode != 0 {
         check_taint_args(vm, args, "dependency in chdir")?;
@@ -11094,6 +11179,7 @@ fn eval_file_test_core(vm: &mut Vm, flag: char, operand: Value) -> Value {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_perl_g(f: f64, prec: usize, uppercase: bool, alt_form: bool, plus_sign: bool, space_sign: bool) -> String {
     let p = prec.max(1);
     if f.is_nan() {
@@ -11151,6 +11237,7 @@ fn format_perl_g(f: f64, prec: usize, uppercase: bool, alt_form: bool, plus_sign
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_checked_fmt_u64(bytes: &[u8], i: &mut usize) -> Result<Option<u64>, ()> {
     let start = *i;
     let mut val: u64 = 0;
@@ -11265,6 +11352,7 @@ fn format_int_with_prec(
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_nonfinite_sprintf(f: f64, plus_sign: bool, space_sign: bool) -> String {
     if f.is_nan() {
         "NaN".to_owned()
@@ -11281,6 +11369,7 @@ fn format_nonfinite_sprintf(f: f64, plus_sign: bool, space_sign: bool) -> String
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn val_nonfinite_f64(vm: &Vm, val: Value) -> Option<f64> {
     if val.is_inline_int() || val.as_exact_i128(&vm.heap).is_some() {
         return None;
@@ -11291,6 +11380,7 @@ fn val_nonfinite_f64(vm: &Vm, val: Value) -> Option<f64> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_padded_item(
     raw: &str,
     _spec: char,
@@ -11362,6 +11452,7 @@ fn format_padded_item(
 /// Full classic Perl `sprintf` formatting (`%s`, `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%b`, `%B`, `%f`, `%F`, `%e`, `%E`, `%g`, `%G`, `%a`, `%A`, `%c`, `%n`, `%vd`, `%%`, POSIX `%N$` and `*N$`).
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
     perl_sprintf_op(vm, "sprintf", fmt, args).map(|(s, _)| s)
 }
@@ -12249,6 +12340,9 @@ enum PackEndian {
     Little,
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_matching_paren(chars: &[char], open_pos: usize) -> usize {
     let mut depth = 1usize;
     let mut i = open_pos;
@@ -15427,6 +15521,9 @@ fn simple_glob(pat: &str) -> Vec<String> {
 }
 
 /// Convert Unix epoch seconds to UTC broken-down time (Howard Hinnant civil-from-days).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn epoch_to_tm(secs: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
@@ -15453,6 +15550,9 @@ fn epoch_to_tm(secs: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
 #[allow(dead_code)]
 fn _unused(_: FxHashMap<String, Value>, _: GcId) {}
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn write_lvalue_cell_str(vm: &mut Vm, cell_val: Value, s: String) {
     let new_v = vm.heap.alloc_str(s);
     if let Some(id) = cell_val.as_ref_target(&vm.heap).or_else(|| cell_val.as_heap()) {
@@ -15465,6 +15565,9 @@ fn write_lvalue_cell_str(vm: &mut Vm, cell_val: Value, s: String) {
     vm.heap.release(new_v);
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_rewinddir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&fh) = args.first() else {
         set_os_errno(vm, 9);
@@ -15484,6 +15587,9 @@ fn builtin_rewinddir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::FALSE)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_seekdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&fh) = args.first() else {
         set_os_errno(vm, 9);
@@ -15504,6 +15610,9 @@ fn builtin_seekdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::FALSE)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_telldir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&fh) = args.first() else {
         set_os_errno(vm, 9);
@@ -15522,6 +15631,9 @@ fn builtin_telldir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::from_i48_unchecked(-1))
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_times(vm: &mut Vm, ctx: Context) -> VmResult<Value> {
     let (u, s, cu, cs) = crate::perlfunc_ext::os_times();
     if ctx == Context::List {
@@ -15565,6 +15677,9 @@ fn decode_ext_utf8_from_chars(data_chars: &[char], pos: &mut usize) -> Option<u6
     Some(cp)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_ioctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         set_os_errno(vm, 22);
@@ -15677,6 +15792,9 @@ fn builtin_syscall(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn pw_to_perl(
     vm: &mut Vm,
     entry: Option<crate::perlfunc_ext::PwEntry>,
@@ -15717,6 +15835,9 @@ fn pw_to_perl(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn gr_to_perl(
     vm: &mut Vm,
     entry: Option<crate::perlfunc_ext::GrEntry>,
@@ -15749,6 +15870,9 @@ fn gr_to_perl(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn host_to_perl(
     vm: &mut Vm,
     entry: Option<crate::perlfunc_ext::HostEntry>,
@@ -15784,6 +15908,9 @@ fn host_to_perl(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn net_to_perl(
     vm: &mut Vm,
     entry: Option<crate::perlfunc_ext::NetEntry>,
@@ -15816,6 +15943,9 @@ fn net_to_perl(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn proto_to_perl(
     vm: &mut Vm,
     entry: Option<crate::perlfunc_ext::ProtoEntry>,
@@ -15847,6 +15977,9 @@ fn proto_to_perl(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn serv_to_perl(
     vm: &mut Vm,
     entry: Option<crate::perlfunc_ext::ServEntry>,
@@ -17180,6 +17313,9 @@ fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     Ok(Value::ONE)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_tiehash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let dbname = args
         .get(1)
@@ -17195,6 +17331,9 @@ pub fn dbm_tiehash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     Ok(Value::from_heap(ref_id))
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
@@ -17207,6 +17346,9 @@ pub fn dbm_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     })
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
@@ -17220,6 +17362,9 @@ pub fn dbm_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     Ok(vm.heap.alloc_str(val))
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_delete(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
@@ -17238,6 +17383,9 @@ pub fn dbm_delete(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     })
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_exists(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::FALSE);
@@ -17247,6 +17395,9 @@ pub fn dbm_exists(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     Ok(if ex { Value::ONE } else { Value::FALSE })
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_firstkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
@@ -17265,6 +17416,9 @@ pub fn dbm_firstkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_nextkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) else {
         return Ok(Value::UNDEF);
@@ -17289,6 +17443,9 @@ pub fn dbm_nextkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_clear(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) {
         if let Some(db) = vm.dbm_stores.get_mut(&oid) {
@@ -17299,6 +17456,9 @@ pub fn dbm_clear(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     Ok(Value::UNDEF)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dbm_untie(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if let Some(oid) = args.first().and_then(|v| v.as_ref_target(&vm.heap).or_else(|| v.as_heap())) {
         if let Some(db) = vm.dbm_stores.remove(&oid) {
@@ -17309,6 +17469,9 @@ pub fn dbm_untie(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     Ok(Value::ONE)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_fh_value(vm: &Vm, v: Value) -> bool {
     let Some(id) = v.as_heap() else {
         return false;
@@ -17324,6 +17487,7 @@ fn is_fh_value(vm: &Vm, v: Value) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_chown(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::ZERO);
@@ -17426,6 +17590,7 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_truncate(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         set_os_errno(vm, 22);
@@ -17483,6 +17648,7 @@ fn builtin_truncate(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_utime(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.is_empty() {
         return Ok(Value::ZERO);
@@ -18159,6 +18325,11 @@ fn core_sub_caller(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
     let pv = vm.heap.alloc_str(pkg);
     let fv = vm.heap.alloc_str(file);
     let lv = Value::from_i48_unchecked(line as i64);
+    if !has_expr {
+        vm.list_buf.extend_from_slice(&[pv, fv, lv]);
+        vm.list_written = true;
+        return Ok(Value::from_i48_unchecked(3));
+    }
     let sv = vm.heap.alloc_str(sub_name);
     let hv = if has_args { Value::ONE } else { Value::FALSE };
     let wv = match want {
@@ -18175,27 +18346,21 @@ fn core_sub_caller(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
         Some(_) => Value::FALSE,
         None => Value::UNDEF,
     };
-    vm.list_buf.extend_from_slice(&[pv, fv, lv, sv, hv, wv, ev, rv]);
-    if has_expr {
-        let (h_bits, h_ref) = if let Some((bits, h_entries)) = hslot.and_then(|s| vm.hint_snapshots.get(s as usize)).cloned() {
-            let mut map = crate::gc::PerlHash::new();
-            for (k, v) in h_entries {
-                vm.heap.retain(v);
-                map.insert(k, v);
-            }
-            (bits, vm.heap.alloc_hash_ref(map))
-        } else {
-            (0i64, Value::UNDEF)
-        };
-        let bv = Value::from_i64(h_bits, &mut vm.heap);
-        let bitmask_v = vm.heap.alloc_str(String::new());
-        vm.list_buf.extend_from_slice(&[bv, bitmask_v, h_ref]);
-        vm.list_written = true;
-        Ok(Value::from_i48_unchecked(11))
+    let (h_bits, h_ref) = if let Some((bits, h_entries)) = hslot.and_then(|s| vm.hint_snapshots.get(s as usize)).cloned() {
+        let mut map = crate::gc::PerlHash::new();
+        for (k, v) in h_entries {
+            vm.heap.retain(v);
+            map.insert(k, v);
+        }
+        (bits, vm.heap.alloc_hash_ref(map))
     } else {
-        vm.list_written = true;
-        Ok(Value::from_i48_unchecked(8))
-    }
+        (0i64, Value::UNDEF)
+    };
+    let bv = Value::from_i64(h_bits, &mut vm.heap);
+    let bitmask_v = vm.heap.alloc_str(String::new());
+    vm.list_buf.extend_from_slice(&[pv, fv, lv, sv, hv, wv, ev, rv, bv, bitmask_v, h_ref]);
+    vm.list_written = true;
+    Ok(Value::from_i48_unchecked(11))
 }
 
 #[cold]
@@ -19727,6 +19892,7 @@ fn builtin_dump(vm: &Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn extract_version_components(vm: &mut Vm, val: Value) -> Option<Vec<u64>> {
     let tid = val.as_blessable_or_target(&vm.heap)?;
     let pkg = vm.heap.blessed(tid)?;
@@ -19755,6 +19921,7 @@ fn extract_version_components(vm: &mut Vm, val: Value) -> Option<Vec<u64>> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn arg_to_pathname(vm: &mut Vm, val: Value) -> VmResult<String> {
     if !vm.overloads.is_empty() && vm.is_overloaded(val) {
         vm.overload_to_perl_string(val)
@@ -19763,7 +19930,9 @@ fn arg_to_pathname(vm: &mut Vm, val: Value) -> VmResult<String> {
     }
 }
 
+#[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn split_regex_vals(
     rx: &crate::regex_engine::CompiledRegex,
     text: &str,
@@ -20042,6 +20211,7 @@ fn is_syscalls_warnings_off(vm: &Vm) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn check_embedded_nul(vm: &mut Vm, op: &str, kind: &str, path: &str) -> bool {
     if !path.contains('\0') {
         return false;
@@ -20171,6 +20341,7 @@ fn parse_simple_pipe_cmd(raw: &str) -> Option<(String, Vec<String>)> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn build_perl_command(cmd: &str) -> Command {
     let has_shell_meta = cmd.bytes().any(|b| {
         matches!(

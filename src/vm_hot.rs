@@ -51,6 +51,7 @@ impl VmHotExt for Vm {
         let mut last_ret = Value::UNDEF;
         if self.has_arg_lvalue_writer && !vm_actually_may_write_arg_lvalue_cold(self) {
             self.has_arg_lvalue_writer = false;
+            detect_forward_methods_for_safe_args_cold(self);
         }
 
         loop {
@@ -117,7 +118,6 @@ impl VmHotExt for Vm {
                 let has_overloads = !self.overloads.is_empty() || self.taint_mode != 0;
                 let has_tied_scalars = !self.tied_scalars.is_empty();
                 let readonly_ids = &self.readonly_ids;
-                let has_readonly_ids = !readonly_ids.is_empty() || self.taint_mode != 0;
                 let has_lvalue_substr = self.has_lvalue_substr;
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
@@ -133,6 +133,7 @@ impl VmHotExt for Vm {
                 let sig_hash_id = self.sig_hash_id;
                 let env_hash_id = self.env_hash_id;
                 let isa_array_mask = self.isa_array_mask;
+                let taint_sym = self.interner.get("^TAINT");
                 let mut ops_len = ops.len();
                 loop {
                     if ip >= ops_len {
@@ -1271,14 +1272,19 @@ impl VmHotExt for Vm {
                                 }
                             }
                             if let Some(cid) = hit_cid {
-                                // Fast peek: fuse `$GLOBAL_ARR[const]` (3 ops -> 1 direct array load, zero container rc traffic!)
+                                // Fast peek: fuse `$GLOBAL_ARR[const]` (2-op ArrayGetImm or 3-op LoadConst+IndexGet -> 1 direct load, zero container rc traffic!)
                                 if sigil == GlobalSigil::Array
-                                    && ip + 1 < ops_len
-                                    && matches!(ops[ip], Op::LoadConst { .. })
-                                    && try_get_global_arr_const_idx(ops, ip, dst, cid, &sub.const_vals, heap, regs)
+                                    && ip < ops_len
+                                    && !has_tied_containers
+                                    && !has_overloads
+                                    && !has_lvalue_substr
+                                    && matches!(ops[ip], Op::ArrayGetImm { .. } | Op::LoadConst { .. })
                                 {
-                                    ip += 2;
-                                    continue;
+                                    let adv = try_get_global_arr_const_idx(ops, ip, ops_len, dst, cid, &sub.const_vals, heap, regs);
+                                    if adv != 0 {
+                                        ip += adv;
+                                        continue;
+                                    }
                                 }
                                 let cv = Value::from_heap(cid);
                                 let slot = &mut regs[dst as usize];
@@ -1501,6 +1507,7 @@ impl VmHotExt for Vm {
                                     has_tied_containers,
                                     isa_array_mask,
                                     cached_split_arr,
+                                    taint_sym,
                                     allow_lit_match: !vm_uses_match_vars
                                         && !has_overloads
                                         && !has_tied_containers
@@ -2333,19 +2340,30 @@ impl VmHotExt for Vm {
                         }
                         Op::LoadArgsArray { dst } => {
                             if frames[fidx].args_id.is_none()
-                                && list_buf.is_empty()
                                 && !has_tied_containers
                                 && !has_overloads
-                                && !has_readonly_ids
                                 && !has_arg_lvalue_writer
                                 && !has_lvalue_substr
-                                && fast_load_args_to_array(
-                                    ops, ip, ops_len, dst, regs, arg_stack, *arg_base, *arg_len,
-                                    isa_array_mask, heap,
-                                )
                             {
-                                ip += 2;
-                                continue;
+                                if list_buf.is_empty()
+                                    && fast_load_args_to_array(
+                                        ops, ip, ops_len, dst, regs, arg_stack, *arg_base, *arg_len,
+                                        isa_array_mask, readonly_ids, heap,
+                                    )
+                                {
+                                    ip += 2;
+                                    continue;
+                                }
+                                if !has_tied_scalars
+                                    && !has_stash_hashes
+                                    && fast_load_arg_elem_to_list(
+                                        ops, ip, ops_len, dst, sub, regs, arg_stack, *arg_base,
+                                        *arg_len, list_buf, heap,
+                                    )
+                                {
+                                    ip += 2;
+                                    continue;
+                                }
                             }
                             materialize_args_array(heap, &mut frames[fidx], regs, dst, arg_stack, *arg_base, *arg_len);
                             continue;
@@ -2534,8 +2552,7 @@ impl VmHotExt for Vm {
                         Op::ArrayExtendList { arr } => {
                             if !has_tied_containers
                                 && !has_overloads
-                                && self.readonly_ids.is_empty()
-                                && fast_array_extend_list(regs, arr, list_buf, heap, isa_array_mask)
+                                && fast_array_extend_list(regs, arr, list_buf, heap, isa_array_mask, readonly_ids)
                             {
                                 continue;
                             }
@@ -2676,7 +2693,7 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::BlessConst { dst, obj, pkg } => {
-                            if self.readonly_ids.is_empty() && fast_bless_const(heap, regs, dst, obj, pkg) {
+                            if fast_bless_const(heap, regs, dst, obj, pkg, readonly_ids) {
                                 continue;
                             }
                             break Some(cur_op);
@@ -3182,7 +3199,18 @@ fn vm_actually_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
                             Op::ArrayLen { dst: d2, arr } | Op::ArrayLastIdx { dst: d2, arr }
                                 if arr == dst && d2 == dst
                         );
-                    if !safe_copy && !safe_len {
+                    let safe_sub_arg = i + 2 < ops.len()
+                        && matches!(
+                            (ops[i + 1], ops[i + 2]),
+                            (
+                                Op::LoadConst { dst: k, .. }
+                                | Op::LoadStr { dst: k, .. }
+                                | Op::Move { dst: k, .. }
+                                | Op::LoadArgElem { dst: k, .. },
+                                Op::PushLvalueElem { target, key, is_hash: false, for_sub_call: true }
+                            ) if target == dst && key == k && k != dst && k != Reg::MAX
+                        );
+                    if !safe_copy && !safe_len && !safe_sub_arg {
                         return true;
                     }
                 }
@@ -3191,6 +3219,87 @@ fn vm_actually_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
         }
     }
     false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn detect_forward_methods_for_safe_args_cold(vm: &mut Vm) {
+    for sub in &mut vm.subs {
+        if sub.forward_method.is_some() || sub.leaf_method.is_some() {
+            continue;
+        }
+        let mut active_buf = [Op::Nop; 16];
+        let mut active_len = 0usize;
+        let mut too_long = false;
+        for &op in &sub.ops {
+            if matches!(op, Op::Nop | Op::DrainDestroys | Op::ClearReg { .. } | Op::ClearRegs { .. }) {
+                continue;
+            }
+            if active_len >= 16 {
+                too_long = true;
+                break;
+            }
+            active_buf[active_len] = op;
+            active_len += 1;
+        }
+        if too_long || active_len < 6 {
+            continue;
+        }
+        let active = &active_buf[..active_len];
+        let r0 = match active[0] {
+            Op::LoadArgElem { dst, idx: 0 } | Op::ShiftArg { dst } => dst,
+            _ => continue,
+        };
+        let mut pos = 1usize;
+        if matches!(active[pos], Op::ClearList) {
+            pos += 1;
+        }
+        if pos + 4 >= active_len {
+            continue;
+        }
+        let pass_arg1 = match (active[pos], active[pos + 1], active[pos + 2]) {
+            (
+                Op::LoadArgsArray { dst: r_args },
+                Op::LoadConst { dst: r_k, idx },
+                Op::PushLvalueElem { target, key, is_hash: false, for_sub_call: true },
+            ) if target == r_args
+                && key == r_k
+                && r_k != r_args
+                && r_k != Reg::MAX
+                && sub.const_vals.get(idx as usize).and_then(|v| v.as_inline_int()) == Some(1) =>
+            {
+                pos += 3;
+                true
+            }
+            _ => false,
+        };
+        if !pass_arg1 || pos >= active_len {
+            continue;
+        }
+        if let Op::CallMethod { dst: r1, invocant, method, super_call: false, .. } = active[pos] {
+            if invocant == r0 {
+                pos += 1;
+                let mut ret_reg = r1;
+                if pos + 1 < active_len {
+                    if let Op::Move { dst: mr, src: ms } = active[pos] {
+                        if ms == r1 {
+                            ret_reg = mr;
+                            pos += 1;
+                        }
+                    }
+                }
+                if pos + 1 == active_len {
+                    if let Op::Return { src, has_val, from_list } = active[pos] {
+                        if !has_val || src == ret_reg || from_list {
+                            sub.forward_method = Some((method, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cold]
@@ -4427,38 +4536,68 @@ fn fast_call_method_leaf(
 fn try_get_global_arr_const_idx(
     ops: &[Op],
     ip: usize,
+    ops_len: usize,
     dst: Reg,
     cid: GcId,
     const_vals: &[Value],
     heap: &mut Heap,
     regs: &mut [Value],
-) -> bool {
-    if let (
-        Op::LoadConst { dst: kr, idx: cidx },
-        Op::IndexGet { dst: out_r, target: it, key: ik, is_hash: false },
-    ) = (ops[ip], ops[ip + 1])
-    {
-        if it == dst && ik == kr {
-            if let Some(idx) = const_vals[cidx as usize].as_inline_int() {
-                if idx >= 0 {
-                    if let Some(HeapObj::Array(arr)) = heap.get(cid) {
-                        let rv = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
-                        if rv.is_heap() {
-                            heap.retain(rv);
+) -> usize {
+    if let Op::ArrayGetImm { dst: out_r, target: it, idx } = ops[ip] {
+        if it == dst
+            && (out_r == dst
+                || !matches!(ops.get(ip + 1), Some(Op::ArrayGetImm { target: t2, .. }) if *t2 == dst))
+        {
+            if let Some(HeapObj::Array(arr)) = heap.get(cid) {
+                let rv = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
+                if let Some(rid) = rv.as_heap() {
+                    if matches!(heap.get(rid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
+                        return 0;
+                    }
+                    heap.retain(rv);
+                }
+                let slot = &mut regs[out_r as usize];
+                let old_out = *slot;
+                *slot = rv;
+                if old_out.is_heap() {
+                    heap.release(old_out);
+                }
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if ip + 1 < ops_len {
+        if let (
+            Op::LoadConst { dst: kr, idx: cidx },
+            Op::IndexGet { dst: out_r, target: it, key: ik, is_hash: false },
+        ) = (ops[ip], ops[ip + 1])
+        {
+            if it == dst && ik == kr {
+                if let Some(idx) = const_vals[cidx as usize].as_inline_int() {
+                    if idx >= 0 {
+                        if let Some(HeapObj::Array(arr)) = heap.get(cid) {
+                            let rv = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
+                            if let Some(rid) = rv.as_heap() {
+                                if matches!(heap.get(rid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
+                                    return 0;
+                                }
+                                heap.retain(rv);
+                            }
+                            let slot = &mut regs[out_r as usize];
+                            let old_out = *slot;
+                            *slot = rv;
+                            if old_out.is_heap() {
+                                heap.release(old_out);
+                            }
+                            return 2;
                         }
-                        let slot = &mut regs[out_r as usize];
-                        let old_out = *slot;
-                        *slot = rv;
-                        if old_out.is_heap() {
-                            heap.release(old_out);
-                        }
-                        return true;
                     }
                 }
             }
         }
     }
-    false
+    0
 }
 
 #[inline(never)]
@@ -4742,9 +4881,19 @@ fn fast_array_to_list(
 
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
-fn fast_bless_const(heap: &mut Heap, regs: &mut [Value], dst: Reg, obj: Reg, pkg: SymId) -> bool {
+fn fast_bless_const(
+    heap: &mut Heap,
+    regs: &mut [Value],
+    dst: Reg,
+    obj: Reg,
+    pkg: SymId,
+    readonly_ids: &FxHashMap<GcId, u32>,
+) -> bool {
     let ov = regs[obj as usize];
     if let Some(tid) = ov.as_blessable_or_target(heap) {
+        if !readonly_ids.is_empty() && readonly_ids.get(&tid).copied() == Some(heap.slot_gen(tid)) {
+            return false;
+        }
         heap.set_blessed(tid, Some(pkg));
         heap.retain(ov);
         let slot = &mut regs[dst as usize];
@@ -6578,6 +6727,7 @@ fn apply_taint_to_reg_cold(vm: &mut Vm, base: usize, dst: Reg) {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn alloc_concat_const_str_i64(heap: &mut Heap, affix: &[u8], n: i64, is_suffix: bool) -> Value {
     let mut buf = heap.take_scratch_str();
     {
@@ -6601,6 +6751,7 @@ fn alloc_concat_const_str_i64(heap: &mut Heap, affix: &[u8], n: i64, is_suffix: 
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn heap_hash_inc_long_affix_i64(
     heap: &mut Heap,
     tid: GcId,
@@ -7475,6 +7626,11 @@ fn fmt_prefix_num_sstr(prefix: &[u8], n: usize) -> Option<Value> {
 
 
 #[inline(always)]
+fn is_perl_ws_inline(b: u8) -> bool {
+    b <= b' ' && (b == b' ' || b == b'\n' || b == b'\t' || b == b'\r' || b == 0x0c)
+}
+
+#[inline(always)]
 fn write_split_tok(
     heap: &mut Heap,
     vec: &mut Vec<Value>,
@@ -7529,6 +7685,7 @@ struct FastReadlineCtx<'a> {
     has_tied_containers: bool,
     isa_array_mask: u64,
     cached_split_arr: &'a mut Option<GcId>,
+    taint_sym: Option<SymId>,
     allow_lit_match: bool,
 }
 
@@ -7587,7 +7744,7 @@ fn fast_readline_argv_op(
                     Op::GetGlobalContainer { dst: r_arr, sigil: GlobalSigil::Array, pkg: arr_pkg, name: arr_name },
                     Op::LoadGlobal { dst: r_sr, sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: SymId::UNDERSCORE },
                     Op::SplitSpaceToArray { dst_arr: sa, src_str: ss },
-                ) if sa == r_arr && ss == r_sr => Some((r_arr, r_sr, arr_pkg, arr_name, None)),
+                ) if sa == r_arr && ss == r_sr => Some((r_arr, r_sr, arr_pkg, arr_name, None, ip + 6)),
                 (
                     Op::GetGlobalContainer { dst: r_arr, sigil: GlobalSigil::Array, pkg: arr_pkg, name: arr_name },
                     Op::LoadGlobal { dst: r_sr, sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: SymId::UNDERSCORE },
@@ -7595,14 +7752,42 @@ fn fast_readline_argv_op(
                 ) if sa == r_arr && ss == r_sr => {
                     let sep = const_strs[sep_idx as usize].as_bytes();
                     if sep.len() == 1 && sep[0].is_ascii() {
-                        Some((r_arr, r_sr, arr_pkg, arr_name, Some(sep[0])))
+                        Some((r_arr, r_sr, arr_pkg, arr_name, Some(sep[0]), ip + 6))
                     } else {
                         None
                     }
                 }
+                (
+                    Op::GetGlobalContainer { dst: r_arr, sigil: GlobalSigil::Array, pkg: arr_pkg, name: arr_name },
+                    Op::LoadGlobal { dst: r_sr, sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: SymId::UNDERSCORE },
+                    Op::LoadGlobal { dst: r_taint, sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: tname },
+                ) if ip + 8 < ops_len && Some(tname) == ctx.taint_sym => {
+                    match (ops[ip + 6], ops[ip + 7], ops[ip + 8]) {
+                        (
+                            Op::JumpIfTrue { cond: jc, .. },
+                            Op::SplitSpaceToArray { dst_arr: sa, src_str: ss },
+                            Op::Jump { target: pc_done },
+                        ) if jc == r_taint && sa == r_arr && ss == r_sr => {
+                            Some((r_arr, r_sr, arr_pkg, arr_name, None, pc_done as usize))
+                        }
+                        (
+                            Op::JumpIfTrue { cond: jc, .. },
+                            Op::SplitLitToArray { dst_arr: sa, src_str: ss, sep_idx },
+                            Op::Jump { target: pc_done },
+                        ) if jc == r_taint && sa == r_arr && ss == r_sr => {
+                            let sep = const_strs[sep_idx as usize].as_bytes();
+                            if sep.len() == 1 && sep[0].is_ascii() {
+                                Some((r_arr, r_sr, arr_pkg, arr_name, Some(sep[0]), pc_done as usize))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
-            if let Some((_r_arr, r_sr, arr_pkg, arr_name, sep_byte_opt)) = split_match {
+            if let Some((r_arr, r_sr, arr_pkg, arr_name, sep_byte_opt, split_next_ip)) = split_match {
                 let arr_id_opt = container_ic4.iter().find_map(|e| {
                     if e.0 == GlobalSigil::Array
                         && e.1 == arr_pkg
@@ -7779,46 +7964,16 @@ fn fast_readline_argv_op(
                         } else {
                             let mut i = 0usize;
                             while i < line_len {
-                                while i < line_len && is_perl_ws(bytes[i]) {
+                                while i < line_len && is_perl_ws_inline(unsafe { *bytes.get_unchecked(i) }) {
                                     i += 1;
                                 }
                                 if i >= line_len { break; }
                                 let st = i;
-                                while i < line_len && !is_perl_ws(bytes[i]) {
+                                while i < line_len && !is_perl_ws_inline(unsafe { *bytes.get_unchecked(i) }) {
                                     i += 1;
                                 }
                                 let tok_bytes = &bytes[st..i];
-                                let tlen = tok_bytes.len();
-                                if out_idx < prev_len {
-                                    let old = vec[out_idx];
-                                    if tlen <= 6 {
-                                        if old.is_heap() { heap.release(old); }
-                                        vec[out_idx] = unsafe { Value::from_small_bytes_unchecked(tok_bytes) };
-                                    } else {
-                                        let mut reused = false;
-                                        if let Some(oid) = old.as_heap() {
-                                            if heap.rc_of(oid) == 1 {
-                                                if let Some(HeapObj::Str(ref mut s)) = heap.get_mut(oid) {
-                                                    let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                                                    s.clear();
-                                                    s.push_str(tok);
-                                                    reused = true;
-                                                }
-                                            }
-                                        }
-                                        if !reused {
-                                            if old.is_heap() { heap.release(old); }
-                                            let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                                            vec[out_idx] = heap.alloc_str_val(tok);
-                                        }
-                                    }
-                                } else if tlen <= 6 {
-                                    vec.push(unsafe { Value::from_small_bytes_unchecked(tok_bytes) });
-                                } else {
-                                    let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                                    vec.push(heap.alloc_str_val(tok));
-                                }
-                                out_idx += 1;
+                                write_split_tok(heap, &mut vec, &mut out_idx, prev_len, tok_bytes);
                             }
                         }
                         if out_idx < vec.len() {
@@ -7834,11 +7989,38 @@ fn fast_readline_argv_op(
                         let old_rd = *rd;
                         *rd = Value::ONE;
                         if old_rd.is_heap() { heap.release(old_rd); }
-                        let rs = &mut regs[r_sr as usize];
-                        let old_rs = *rs;
-                        *rs = Value::UNDEF;
-                        if old_rs.is_heap() { heap.release(old_rs); }
-                        return Some(ip + 6);
+                        if r_sr != r_def && r_sr != dst {
+                            let rs = &mut regs[r_sr as usize];
+                            let old_rs = *rs;
+                            *rs = Value::UNDEF;
+                            if old_rs.is_heap() { heap.release(old_rs); }
+                        }
+                        if let Some(&Op::ArrayLen { dst: al_dst, arr: al_arr }) = ops.get(split_next_ip) {
+                            if al_arr == r_arr {
+                                if al_dst != r_arr {
+                                    let arr_val = Value::from_heap(arr_id);
+                                    if regs[r_arr as usize] != arr_val {
+                                        heap.retain_id(arr_id);
+                                        let old_ra = regs[r_arr as usize];
+                                        regs[r_arr as usize] = arr_val;
+                                        if old_ra.is_heap() { heap.release(old_ra); }
+                                    }
+                                }
+                                let slot = &mut regs[al_dst as usize];
+                                let old = *slot;
+                                *slot = Value::from_i48_unchecked(out_idx as i64);
+                                if old.is_heap() { heap.release(old); }
+                                return Some(split_next_ip + 1);
+                            }
+                        }
+                        let arr_val = Value::from_heap(arr_id);
+                        if regs[r_arr as usize] != arr_val {
+                            heap.retain_id(arr_id);
+                            let old_ra = regs[r_arr as usize];
+                            regs[r_arr as usize] = arr_val;
+                            if old_ra.is_heap() { heap.release(old_ra); }
+                        }
+                        return Some(split_next_ip);
                     }
                 }
             }
@@ -7853,7 +8035,7 @@ fn fast_readline_argv_op(
                 ) if sa == r_arr && ss == r_sr => {
                     let sep = const_strs[sep_idx as usize].as_bytes();
                     if !sep.is_empty() && sep.is_ascii() {
-                        Some((r_arr, r_sr, Some(sep_idx)))
+                        Some((r_arr, r_sr, Some(sep_idx), ip + 6))
                     } else {
                         None
                     }
@@ -7862,10 +8044,38 @@ fn fast_readline_argv_op(
                     Op::NewArray { dst: r_arr },
                     Op::LoadGlobal { dst: r_sr, sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: SymId::UNDERSCORE },
                     Op::SplitSpaceToArray { dst_arr: sa, src_str: ss },
-                ) if sa == r_arr && ss == r_sr => Some((r_arr, r_sr, None)),
+                ) if sa == r_arr && ss == r_sr => Some((r_arr, r_sr, None, ip + 6)),
+                (
+                    Op::NewArray { dst: r_arr },
+                    Op::LoadGlobal { dst: r_sr, sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: SymId::UNDERSCORE },
+                    Op::LoadGlobal { dst: r_taint, sigil: GlobalSigil::Scalar, pkg: SymId::MAIN, name: tname },
+                ) if ip + 8 < ops_len && Some(tname) == ctx.taint_sym => {
+                    match (ops[ip + 6], ops[ip + 7], ops[ip + 8]) {
+                        (
+                            Op::JumpIfTrue { cond: jc, .. },
+                            Op::SplitLitToArray { dst_arr: sa, src_str: ss, sep_idx },
+                            Op::Jump { target: pc_done },
+                        ) if jc == r_taint && sa == r_arr && ss == r_sr => {
+                            let sep = const_strs[sep_idx as usize].as_bytes();
+                            if !sep.is_empty() && sep.is_ascii() {
+                                Some((r_arr, r_sr, Some(sep_idx), pc_done as usize))
+                            } else {
+                                None
+                            }
+                        }
+                        (
+                            Op::JumpIfTrue { cond: jc, .. },
+                            Op::SplitSpaceToArray { dst_arr: sa, src_str: ss },
+                            Op::Jump { target: pc_done },
+                        ) if jc == r_taint && sa == r_arr && ss == r_sr => {
+                            Some((r_arr, r_sr, None, pc_done as usize))
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
-            if let Some((r_arr, r_sr, sep_idx_opt)) = is_split_match {
+            if let Some((r_arr, r_sr, sep_idx_opt, split_next_ip)) = is_split_match {
                 let mut line_scratch = std::mem::MaybeUninit::<[u8; 512]>::uninit();
                 let scratch_ptr = line_scratch.as_mut_ptr() as *mut u8;
                 let mut raw_line_info: Option<(usize, u64)> = None;
@@ -8044,12 +8254,12 @@ fn fast_readline_argv_op(
                     } else {
                         let mut i = 0usize;
                         while i < line_len {
-                            while i < line_len && is_perl_ws(bytes[i]) {
+                            while i < line_len && is_perl_ws_inline(unsafe { *bytes.get_unchecked(i) }) {
                                 i += 1;
                             }
                             if i >= line_len { break; }
                             let st = i;
-                            while i < line_len && !is_perl_ws(bytes[i]) {
+                            while i < line_len && !is_perl_ws_inline(unsafe { *bytes.get_unchecked(i) }) {
                                 i += 1;
                             }
                             let tok_bytes = &bytes[st..i];
@@ -8090,7 +8300,16 @@ fn fast_readline_argv_op(
                         *rs = Value::UNDEF;
                         if old_rs.is_heap() { heap.release(old_rs); }
                     }
-                    return Some(ip + 6);
+                    if let Some(&Op::ArrayLen { dst: al_dst, arr: al_arr }) = ops.get(split_next_ip) {
+                        if al_arr == r_arr && al_dst != r_arr {
+                            let slot = &mut regs[al_dst as usize];
+                            let old = *slot;
+                            *slot = Value::from_i48_unchecked(out_idx as i64);
+                            if old.is_heap() { heap.release(old); }
+                            return Some(split_next_ip + 1);
+                        }
+                    }
+                    return Some(split_next_ip);
                 }
             }
         }
@@ -8577,14 +8796,14 @@ fn fast_split_space_to_array(heap: &mut Heap, arr_v: Value, str_v: Value, isa_ar
     let mut i = 0usize;
     let mut out_idx = 0usize;
     while i < sl {
-        while i < sl && is_perl_ws(bytes[i]) {
+        while i < sl && is_perl_ws_inline(unsafe { *bytes.get_unchecked(i) }) {
             i += 1;
         }
         if i >= sl {
             break;
         }
         let start = i;
-        while i < sl && !is_perl_ws(bytes[i]) {
+        while i < sl && !is_perl_ws_inline(unsafe { *bytes.get_unchecked(i) }) {
             i += 1;
         }
         let tok_bytes = &bytes[start..i];
@@ -10392,6 +10611,7 @@ pub fn exec_match_scalar_borrowed_hot(
 
 
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn undo_is_underscore_only(local_undo: &[LocalUndo], mark: usize) -> bool {
     local_undo[mark..].iter().all(|u| {
         matches!(
@@ -10408,6 +10628,7 @@ pub fn undo_is_underscore_only(local_undo: &[LocalUndo], mark: usize) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn fast_load_args_to_array(
     ops: &[Op],
     ip: usize,
@@ -10418,6 +10639,7 @@ pub fn fast_load_args_to_array(
     ab: usize,
     al: usize,
     isa_array_mask: u64,
+    readonly_ids: &FxHashMap<GcId, u32>,
     heap: &mut Heap,
 ) -> bool {
     if ip + 2 >= ops_len {
@@ -10448,7 +10670,9 @@ pub fn fast_load_args_to_array(
     else {
         return false;
     };
-    if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0 {
+    if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0
+        || (!readonly_ids.is_empty() && readonly_ids.get(&tid).copied() == Some(heap.slot_gen(tid)))
+    {
         return false;
     }
     let slice = &arg_stack[ab..ab + al];
@@ -10478,7 +10702,68 @@ pub fn fast_load_args_to_array(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+fn fast_load_arg_elem_to_list(
+    ops: &[Op],
+    ip: usize,
+    ops_len: usize,
+    dst: Reg,
+    sub: &CompiledSub,
+    regs: &[Value],
+    arg_stack: &[Value],
+    ab: usize,
+    al: usize,
+    list_buf: &mut Vec<Value>,
+    heap: &mut Heap,
+) -> bool {
+    if ip + 1 >= ops_len {
+        return false;
+    }
+    let idx_val = match (ops[ip], ops[ip + 1]) {
+        (
+            Op::LoadConst { dst: k, idx },
+            Op::PushLvalueElem { target, key, is_hash: false, for_sub_call: true },
+        ) if target == dst && key == k && k != dst && k != Reg::MAX => sub.const_vals[idx as usize],
+        (
+            Op::Move { dst: k, src },
+            Op::PushLvalueElem { target, key, is_hash: false, for_sub_call: true },
+        ) if target == dst && key == k && k != dst && k != Reg::MAX => regs[src as usize],
+        _ => return false,
+    };
+    let Some(mut idx) = idx_val.as_inline_int() else {
+        return false;
+    };
+    if idx < 0 {
+        idx += al as i64;
+    }
+    let mut v = if idx >= 0 && (idx as usize) < al {
+        arg_stack[ab + idx as usize]
+    } else {
+        Value::UNDEF
+    };
+    if let Some(id) = v.as_heap() {
+        match heap.get(id) {
+            Some(HeapObj::LvalueSubstr { .. }) => return false,
+            Some(HeapObj::LvalueElem { .. }) => {
+                let Some(dv) = fast_deref_lvalue_elem(heap, id) else {
+                    return false;
+                };
+                v = dv;
+            }
+            _ => {}
+        }
+    }
+    if v.is_heap() {
+        heap.retain(v);
+    }
+    list_buf.push(v);
+    true
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn restore_underscore_undo(
     heap: &mut Heap,
     local_undo: &mut Vec<LocalUndo>,
@@ -10988,6 +11273,7 @@ fn fast_chomp_builtin(
 }
 
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn fast_deref_lvalue_elem(heap: &Heap, mut id: GcId) -> Option<Value> {
     for _ in 0..64 {
         let Some(HeapObj::LvalueElem { container, key, is_hash }) = heap.get(id) else {
@@ -11040,7 +11326,8 @@ pub fn fast_deref_lvalue_elem(heap: &Heap, mut id: GcId) -> Option<Value> {
 }
 
 
-#[inline]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn fast_push_elem_by_val(
     regs: &[Value],
     target: Reg,
@@ -11138,7 +11425,8 @@ pub fn fast_push_elem_by_val(
     }
 }
 
-#[inline]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 pub fn try_fast_split_chars_list(heap: &mut Heap, list_buf: &mut Vec<Value>) -> Option<i64> {
     let pv = list_buf[0];
     let is_empty_pat = pv
@@ -11210,7 +11498,9 @@ pub fn try_fast_split_chars_list(heap: &mut Heap, list_buf: &mut Vec<Value>) -> 
     None
 }
 
+#[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn fast_push_lvalue_elem(
     regs: &[Value],
     target: Reg,
@@ -11277,18 +11567,22 @@ pub fn fast_push_lvalue_elem(
 }
 
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn fast_array_extend_list(
     regs: &[Value],
     arr: Reg,
     list_buf: &mut Vec<Value>,
     heap: &mut Heap,
     isa_array_mask: u64,
+    readonly_ids: &FxHashMap<GcId, u32>,
 ) -> bool {
     let av = regs[arr as usize];
     let Some(tid) = av.as_ref_target(heap).or_else(|| av.as_heap()) else {
         return false;
     };
-    if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0 {
+    if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0
+        || (!readonly_ids.is_empty() && readonly_ids.get(&tid).copied() == Some(heap.slot_gen(tid)))
+    {
         return false;
     }
     if let Some(HeapObj::Array(a)) = heap.get_mut(tid) {
