@@ -88,6 +88,7 @@ pub struct Parser {
     no_warn_redefine: bool,
     warn_closure_on: bool,
     in_locale: bool,
+    re_default_charset: Option<&'static str>,
     utf8_mode: bool,
     anon_sub_depth: u32,
     has_line_file_directive: bool,
@@ -263,6 +264,7 @@ impl Parser {
             no_warn_redefine: false,
             warn_closure_on: false,
             in_locale: false,
+            re_default_charset: None,
             utf8_mode,
             anon_sub_depth: 0,
             has_line_file_directive: false,
@@ -454,6 +456,7 @@ impl Parser {
             no_warn_redefine: false,
             warn_closure_on: false,
             in_locale: false,
+            re_default_charset: None,
             utf8_mode: false,
             anon_sub_depth: 0,
             has_line_file_directive: false,
@@ -853,6 +856,7 @@ impl Parser {
         let saved_no_warn_redefine = self.no_warn_redefine;
         let saved_warn_closure_on = self.warn_closure_on;
         let saved_in_locale = self.in_locale;
+        let saved_re_default_charset = self.re_default_charset;
         let res = (|| {
             self.expect(&TokenKind::LBrace, "'{'")?;
             if self.at(&TokenKind::RBracket) {
@@ -895,6 +899,7 @@ impl Parser {
         self.no_warn_redefine = saved_no_warn_redefine;
         self.warn_closure_on = saved_warn_closure_on;
         self.in_locale = saved_in_locale;
+        self.re_default_charset = saved_re_default_charset;
         self.block_depth -= 1;
         res
     }
@@ -3459,7 +3464,7 @@ impl Parser {
                     }
                 }
             }
-        } else if module == "warnings" || module == "locale" {
+        } else if module == "warnings" || module == "locale" || module == "re" {
             self.update_use_pragma_flags_cold(&module, negated, args.as_ref());
         }
         if let Some(ref ver) = version {
@@ -10285,6 +10290,7 @@ impl Parser {
             no_warn_redefine: self.no_warn_redefine,
             warn_closure_on: self.warn_closure_on,
             in_locale: self.in_locale,
+            re_default_charset: self.re_default_charset,
             utf8_mode: self.utf8_mode,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
@@ -10369,6 +10375,7 @@ impl Parser {
             no_warn_redefine: self.no_warn_redefine,
             warn_closure_on: self.warn_closure_on,
             in_locale: self.in_locale,
+            re_default_charset: self.re_default_charset,
             utf8_mode: self.utf8_mode,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
@@ -10632,6 +10639,10 @@ impl Parser {
     fn update_use_pragma_flags_cold(&mut self, module: &str, negated: bool, args: Option<&Expr>) {
         if module == "locale" {
             self.in_locale = !negated;
+            return;
+        }
+        if module == "re" {
+            self.update_use_re_charset_cold(negated, args);
             return;
         }
         if let Some(expr) = args {
@@ -10968,11 +10979,187 @@ impl Parser {
         Ok((new_pattern, code_blocks))
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn update_use_re_charset_cold(&mut self, negated: bool, args: Option<&Expr>) {
+        let Some(expr) = args else {
+            if negated {
+                self.re_default_charset = None;
+            }
+            return;
+        };
+        for it in flatten_comma(expr.clone()) {
+            let specs: Vec<String> = match it.kind {
+                ExprKind::Str(n) | ExprKind::Bareword(n) => vec![n],
+                ExprKind::Qw(ns) => ns,
+                _ => continue,
+            };
+            for s in specs {
+                let Some(rest) = s.strip_prefix('/') else { continue };
+                let (mut a_count, mut cs) = (0usize, None);
+                for b in rest.bytes() {
+                    match b {
+                        b'a' => { a_count += 1; cs = Some(if a_count >= 2 { "aa" } else { "a" }); }
+                        b'u' => { a_count = 0; cs = Some("u"); }
+                        b'd' => { a_count = 0; cs = Some("d"); }
+                        b'l' => { a_count = 0; cs = Some("l"); }
+                        _ => {}
+                    }
+                }
+                if let Some(cs) = cs {
+                    if negated {
+                        if self.re_default_charset == Some(cs) { self.re_default_charset = None; }
+                    } else {
+                        self.re_default_charset = Some(cs);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn restore_re_code_placeholders_cold(s: &str, code_blocks: &[ReCodeBlock]) -> String {
+        if !s.contains('\x01') {
+            return s.to_owned();
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(start) = rest.find('\x01') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('\x01') else { out.push('\x01'); rest = after; break; };
+            let tag = &after[..end];
+            if let Some(cb) = tag
+                .strip_prefix("REEVAL:")
+                .or_else(|| tag.strip_prefix("REPOST:"))
+                .or_else(|| tag.strip_prefix("RECOND:"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|i| code_blocks.get(i))
+            {
+                out.push_str(if cb.is_postponed { "(??{" } else { "(?{" });
+                out.push_str(&cb.raw_code);
+                out.push_str("})");
+            } else {
+                out.push('\x01');
+                out.push_str(tag);
+                out.push('\x01');
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_unmatched_open_paren_cold(
+        &self,
+        pattern: &str,
+        code_blocks: &[ReCodeBlock],
+        flags: &str,
+        interpolate: bool,
+        base_line: u32,
+    ) -> Result<(), String> {
+        let bytes = pattern.as_bytes();
+        let mut x_mode = flags.contains('x');
+        let mut paren_stack: Vec<(usize, bool)> = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if interpolate && bytes.get(i + 1) == Some(&b'Q') => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'E') { i += 2; break; }
+                        i += 1;
+                    }
+                }
+                b'\\' => i = (i + 2).min(bytes.len()),
+                b'#' if x_mode => {
+                    while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                }
+                b'[' => {
+                    i += 1;
+                    let (mut at_start, mut after_caret) = (true, false);
+                    while i < bytes.len() {
+                        let cb = bytes[i];
+                        if cb == b'\\' { i = (i + 2).min(bytes.len()); at_start = false; after_caret = false; continue; }
+                        if cb == b'[' && bytes.get(i + 1).is_some_and(|c| matches!(c, b':' | b'=' | b'.')) {
+                            let kind = bytes[i + 1];
+                            let mut j = i + 2;
+                            while j < bytes.len() && bytes[j] != b'\n' {
+                                if bytes[j] == b'\\' { j += 2; continue; }
+                                if bytes[j] == kind && bytes.get(j + 1) == Some(&b']') {
+                                    i = j + 2;
+                                    at_start = false;
+                                    after_caret = false;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            if i == j + 2 { continue; }
+                        }
+                        if cb == b'^' && at_start { at_start = false; after_caret = true; }
+                        else if cb == b']' && !(at_start || after_caret) { i += 1; break; }
+                        else { at_start = false; after_caret = false; }
+                        i += 1;
+                    }
+                }
+                b'(' if bytes.get(i + 1) == Some(&b'?') && bytes.get(i + 2) == Some(&b'#') => {
+                    i += 3;
+                    while i < bytes.len() && bytes[i] != b')' { i += 1; }
+                    if i < bytes.len() { i += 1; }
+                }
+                b'(' if bytes.get(i + 1) == Some(&b'?') => {
+                    let (mut j, mut neg, mut set_x, mut is_mod) = (i + 2, false, None, false);
+                    while j < bytes.len() {
+                        match bytes[j] {
+                            b'-' if !neg => { neg = true; is_mod = true; }
+                            b'^' if j == i + 2 => { is_mod = true; set_x = Some(false); }
+                            b'x' => { is_mod = true; set_x = Some(!neg); }
+                            b'a' | b'd' | b'l' | b'u' | b'i' | b'm' | b's' | b'n' | b'p' => is_mod = true,
+                            _ => break,
+                        }
+                        j += 1;
+                    }
+                    if is_mod && bytes.get(j) == Some(&b')') {
+                        if let Some(nx) = set_x { x_mode = nx; }
+                        i = j + 1;
+                    } else if is_mod && bytes.get(j) == Some(&b':') {
+                        paren_stack.push((i, x_mode));
+                        if let Some(nx) = set_x { x_mode = nx; }
+                        i = j + 1;
+                    } else {
+                        paren_stack.push((i, x_mode));
+                        i += 1;
+                    }
+                }
+                b'(' => { paren_stack.push((i, x_mode)); i += 1; }
+                b')' => { if let Some((_, prev_x)) = paren_stack.pop() { x_mode = prev_x; } i += 1; }
+                _ => i += 1,
+            }
+        }
+        if let Some((open_pos, _)) = paren_stack.into_iter().next() {
+            let before = Self::restore_re_code_placeholders_cold(&pattern[..open_pos + 1], code_blocks);
+            let after = Self::restore_re_code_placeholders_cold(&pattern[open_pos + 1..], code_blocks);
+            return Err(format!(
+                "Unmatched ( in regex; marked by <-- HERE in m/{} <-- HERE {}/ at {} line {}.",
+                before, after, self.current_file, base_line
+            ));
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn apply_locale_regex_flag(&self, mut flags: String) -> String {
         if !flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l')) {
-            if self.in_locale {
+            if let Some(cs) = self.re_default_charset {
+                flags.push_str(cs);
+            } else if self.in_locale {
                 flags.push('l');
             } else if self.feature_unicode_strings {
                 flags.push('u');
@@ -10998,6 +11185,15 @@ impl Parser {
         } else {
             None
         };
+        if interp_parts.is_none() && !pattern.contains('\x00') {
+            self.check_unmatched_open_paren_cold(
+                &pattern,
+                &code_blocks,
+                &flags,
+                interpolate,
+                base_line,
+            )?;
+        }
         Ok(RegexLit {
             pattern,
             interp_parts,

@@ -5233,15 +5233,25 @@ fn looks_like_regex_char_class(inner: &[char]) -> bool {
     if matches!(inner[0], ':' | '^') {
         return true;
     }
-    for w in inner.windows(3) {
-        if w[1] == '-'
-            && (w[0].is_ascii_alphanumeric() || w[0] == '_')
-            && (w[2].is_ascii_alphanumeric() || w[2] == '_')
-        {
-            return true;
+    let mut prev_bs = false;
+    for &c in inner {
+        if prev_bs {
+            prev_bs = false;
+            continue;
+        }
+        if c == '\\' {
+            prev_bs = true;
+            continue;
+        }
+        if matches!(c, '$' | '@') {
+            return false;
         }
     }
-    false
+    let digits = inner.strip_prefix(&['-']).unwrap_or(inner);
+    if !digits.is_empty() && digits.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    true
 }
 
 #[inline(never)]
