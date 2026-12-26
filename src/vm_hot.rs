@@ -1934,6 +1934,7 @@ impl VmHotExt for Vm {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
                                 let scope_safe = local_marks.len() <= match_saved_depth
                                     || (last_captures.len == 0
+                                        && !rx.flags.global
                                         && !rx.capture_names.iter().any(|n| n.is_some())
                                         && !rx.flags.preserve_match);
                                 if scope_safe && !rx.flags.match_once && !rx.pattern.is_empty() {
@@ -3364,9 +3365,8 @@ impl VmHotExt for Vm {
 
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn vm_actually_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
     for entry in &vm.native_entries {
@@ -3572,9 +3572,8 @@ fn exec_outer_match_regex_dyn_cold(
     false
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 #[allow(clippy::too_many_arguments)]
 fn exec_outer_call_named_cold(
@@ -3629,9 +3628,8 @@ fn exec_outer_call_named_cold(
     Ok(false)
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 #[allow(clippy::too_many_arguments)]
 fn exec_outer_return_cold(
@@ -3724,9 +3722,8 @@ fn exec_outer_return_cold(
     true
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn exec_outer_err_unwind_cold(vm: &mut Vm, stop_depth: usize, err: String) -> Option<VmResult<Value>> {
     if err.starts_with("\x00EXIT:") {
@@ -3789,9 +3786,8 @@ fn exec_outer_err_unwind_cold(vm: &mut Vm, stop_depth: usize, err: String) -> Op
     Some(Err(err))
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 #[allow(clippy::too_many_arguments)]
 fn exec_outer_slow_dispatch_cold(
@@ -3958,9 +3954,8 @@ fn exec_outer_slow_dispatch_cold(
     None
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 #[allow(clippy::too_many_arguments)]
 fn try_jump_float_jit_cold(
@@ -4022,14 +4017,7 @@ fn try_for_int_step_jit_or_fast(
     last_non_jit_back_ip: &mut usize,
     ip: &mut usize,
 ) -> bool {
-    let rem_trips: u64 = if step > 0 && il >= next {
-        ((il - next) as u64) / (step as u64)
-    } else if step < 0 && next >= il {
-        ((next - il) as u64) / (step.unsigned_abs() as u64)
-    } else {
-        0
-    };
-    let jit_ran = if !disable_jit && (rem_trips >= 32 || !jit_loops.is_empty()) {
+    let jit_ran = if !disable_jit {
         let is_rej = jit_rejected
             .get(jit_fid)
             .and_then(|bits| bits.get(back_ip >> 6))
@@ -4039,10 +4027,8 @@ fn try_for_int_step_jit_or_fast(
         } else {
             let compiled_opt = if jit_loops.contains_key(&(jit_fid, back_ip)) {
                 jit_loops.get(&(jit_fid, back_ip)).and_then(|c| c.as_ref())
-            } else if rem_trips < 32 {
-                None
             } else {
-                // Fast inline rejection of obvious non-JIT loops (OO/hash/call/regex)
+                // Fast inline rejection of obvious non-JIT loops (OO/hash/call/regex/alloc)
                 // avoids faulting cold `jit.rs` code pages into RSS on non-numeric scripts.
                 let maybe_jit = ops[loop_target..back_ip].iter().all(|o| {
                     !matches!(
@@ -4058,6 +4044,14 @@ fn try_for_int_step_jit_or_fast(
                             | Op::IndexSet { is_hash: true, .. }
                             | Op::MatchRegex { .. }
                             | Op::SubstRegex { .. }
+                            | Op::NewArray { .. }
+                            | Op::NewHash { .. }
+                            | Op::NewHashRef1 { .. }
+                            | Op::NewHashRef2 { .. }
+                            | Op::NewHashRefFromList { .. }
+                            | Op::NewArrayRef1 { .. }
+                            | Op::NewArrayRefFromList { .. }
+                            | Op::NewArrayFromList { .. }
                     )
                 });
                 let c = if maybe_jit {
@@ -5170,9 +5164,8 @@ fn fast_bless_const(
     false
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn try_array_to_list_call_lvalues_cold(
     vm: &mut Vm,
     fidx: usize,
@@ -5525,9 +5518,8 @@ fn should_warn_uninit_num_cmp_cold(vm: &Vm, fidx: usize) -> bool {
     false
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn try_num_eq_suppress_uninit_cold(
     vm: &mut Vm,
     fidx: usize,
@@ -6025,9 +6017,8 @@ enum PreSlowCtx {
     },
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn push_pre_slow_ctx(ctx: PreSlowCtx) -> bool {
     PRE_SLOW_STACK.with(|st| st.borrow_mut().push(ctx));
@@ -6260,9 +6251,8 @@ fn quick_str_sig(vm: &Vm, v: Value) -> (usize, u64) {
     (s.len(), h)
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn pre_slow_op_cold(
     vm: &mut Vm,
@@ -6685,9 +6675,8 @@ fn post_slow_op_err_cold() {
     }
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn post_slow_op_cold(
     vm: &mut Vm,
@@ -10044,29 +10033,31 @@ fn fast_match_regex_op(
             } else {
                 None
             };
-            if let Some(pos_info) = resolve_fast_pos_key(
-                prev_op,
-                regs,
-                base,
-                target,
-                tv,
-                text_ref.len(),
-                upvalues,
-                scalar_ic4,
-                heap,
-            ) {
-                let (matched, _) = exec_match_scalar_borrowed_hot(
-                    rx,
-                    text_ref,
-                    Some(pos_info),
-                    false,
-                    last_captures,
-                    last_match_pos,
-                    pos_map,
-                    bytes_capture_locs,
-                    known_ascii,
-                );
-                return Some(if matched ^ negated { Value::ONE } else { Value::FALSE });
+            if !matches!(prev_op, Some(Op::LoadArgElem { .. } | Op::LoadCapture { .. })) {
+                if let Some(pos_info) = resolve_fast_pos_key(
+                    prev_op,
+                    regs,
+                    base,
+                    target,
+                    tv,
+                    text_ref.len(),
+                    upvalues,
+                    scalar_ic4,
+                    heap,
+                ) {
+                    let (matched, _) = exec_match_scalar_borrowed_hot(
+                        rx,
+                        text_ref,
+                        Some(pos_info),
+                        false,
+                        last_captures,
+                        last_match_pos,
+                        pos_map,
+                        bytes_capture_locs,
+                        known_ascii,
+                    );
+                    return Some(if matched ^ negated { Value::ONE } else { Value::FALSE });
+                }
             }
         }
         return None;
@@ -10830,7 +10821,12 @@ pub fn exec_match_bytes_global_fast(
             PosKey::Cell(cid, heap.slot_gen(cid))
         }
         Some(Op::Move { dst: pd, src }) if pd == target => PosKey::Local(base + src as usize),
-        Some(Op::Deref { .. }) | Some(Op::IndexGet { .. }) | Some(Op::HashGetConst { .. }) | Some(Op::ArrayGetImm { .. }) => return None,
+        Some(Op::Deref { .. })
+        | Some(Op::IndexGet { .. })
+        | Some(Op::HashGetConst { .. })
+        | Some(Op::ArrayGetImm { .. })
+        | Some(Op::LoadArgElem { .. })
+        | Some(Op::LoadCapture { .. }) => return None,
         _ => PosKey::Local(base + target as usize),
     };
     let sig = if let Some(id) = tv.as_heap() {
@@ -12231,9 +12227,8 @@ pub fn try_fast_split_chars_list(heap: &mut Heap, list_buf: &mut Vec<Value>) -> 
     None
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 pub fn fast_push_lvalue_elem(
     regs: &[Value],
     target: Reg,
