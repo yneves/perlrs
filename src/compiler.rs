@@ -18403,6 +18403,9 @@ impl<'a> Compiler<'a> {
                     if ctx == Context::Void && name == "delete" {
                         self.cur().sub.emit(Op::ClearReg { reg: dst }, line);
                         self.cur().sub.emit(Op::DrainDestroys, line);
+                    } else if ctx == Context::List {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::PushList { src: dst }, line);
                     }
                     self.cur().free_to(tr);
                     return Ok(());

@@ -3790,3 +3790,98 @@ fn wave2_round6_gap04_15_16_17_and_lane_parity() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round7_gap18_19_20_and_10lane_parity() {
+    assert_matches_perl(
+        "wave2_round7_gap18_19_20_and_10lane_parity",
+        r#"
+            use strict;
+            use warnings;
+            use Scalar::Util qw(weaken looks_like_number);
+
+            # GAP-18 (Lane 3): threads::join list / empty-list / scalar / void contexts
+            require threads;
+            require threads::shared;
+            threads::shared->import(qw(share lock));
+            my @j1 = threads->create({context => 'list'}, sub { return (10, 20, 30) })->join;
+            my @j2 = threads->create({context => 'list'}, sub { return () })->join;
+            my @j3 = (threads->create(sub { return "hello" })->join);
+            my $j4 = threads->create({context => 'list'}, sub { return (10, 20, 30) })->join;
+            my ($t5) = threads->create(sub { return wantarray ? (10, 20, 30) : "s" });
+            my @j5 = $t5->join;
+            my $g18 = join("|", join(",", @j1), scalar(@j2), join(",", @j3), $j4, join(",", @j5));
+
+            # GAP-19 (Lane 6): implicit list-context push/join, split //, qr// dyn match, /gc
+            sub r7_push { push @{$_[0]}, $_[1] }
+            sub r7_join { join("-", @_) }
+            my @pa;
+            my @pr = r7_push(\@pa, "x");
+            my @jr = r7_join("a", "b");
+            my @sp = split //, "abcd";
+            my $qr_semi = qr/^;$/;
+            my $gc_str = "a1b2c3";
+            my @gc_out;
+            while ($gc_str =~ /\G([a-z])(\d)/gc) { push @gc_out, "$1:$2"; }
+            my $g19 = join(",", @pr, @jr, scalar(@sp), (";" =~ $qr_semi ? 1 : 0), @gc_out);
+
+            # GAP-20 (Lane 9 + cross-lane wire): non-strict vs strict [a-[:digit:]]
+            my $ns_ok = ("za-9z" =~ /([a-[:digit:]]+)/ && $1 eq "a-9") ? 1 : 0;
+            eval q{ use re 'strict'; my $x = qr/[a-[:digit:]]\x{100}/; };
+            my $st_err = ($@ =~ /False \[\] range/) ? 1 : 0;
+
+            # Lane 1 + Lane 2: filetest _ vs sub _, op/each.t insert warn, op/lc.t delete, op/tiehandle.t @lines=<$fh>
+            my $ft_ok = do {
+                no warnings;
+                -d ".";
+                sub _ { "nonexistent_r7_xyz" }
+                (-d _ ? 1 : 0)
+            };
+            my %lh = (k => "ABC");
+            my $lc_del = lc delete $lh{k};
+            {
+                package R7TieFH;
+                sub TIEHANDLE { bless { n => 0 }, shift }
+                sub READLINE { return ("line1\n", "line2\n") if wantarray; return "one\n"; }
+            }
+            tie *R7FH, 'R7TieFH';
+            my @rl = <R7FH>;
+
+            # Lane 4 + Lane 5: range slice LHS, map RO, comp/proto.t, feature 'fc'
+            my ($ra, @rbcd, $re);
+            ($ra, @rbcd[0..2], $re) = ('a'..'e');
+            eval { map ++$_, 1 };
+            my $map_ro = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
+            my $fc_ok = do {
+                no feature 'fc';
+                eval { fc("ABC") };
+                my $e1 = ($@ =~ /Undefined subroutine/) ? 1 : 0;
+                $e1 . ":" . CORE::fc("ABC")
+            };
+
+            # Lane 8 + Lane 9: pure static (??{}), _Perl_IDStart, surrogate & >0x10FFFF props
+            my $pp_ok = ("abcd" =~ /^a(?>(??{q(b)}))(??{q(c)})d/ ? 1 : 0)
+                . ("_" =~ /^\p{_Perl_IDStart}$/ && "A" =~ /^\p{_Perl_IDStart}$/ ? 1 : 0)
+                . ("\x{DBFF}" =~ /^\p{Surrogate}$/ && "\x{87FFF7}" =~ /^\p{All}$/ && "\x{87FFF7}" !~ /^\p{Any}$/ ? 1 : 0);
+
+            # Lane 10: 64-bit float->UV, dead WeakRef numify, \x0b ws, Latin-1 crypt, formline NaN
+            my @w; { my $r = {}; $w[0] = $r; weaken($w[0]); }
+            my $w_num = do { no warnings 'uninitialized'; $w[0] + 0 };
+            my $v64 = (9223372036854775808.0 ^ 1) . ":" . $w_num . ":" . (looks_like_number("\x0b42") ? 1 : 0) . ":" . (looks_like_number("\x{3000}42") ? 1 : 0);
+            my $cr = crypt("foo\x80bar", "09");
+            local $^A = "";
+            formline('@###', 'NaN');
+            my $fm = $^A;
+
+            print join(" || ",
+                "G18=$g18",
+                "G19=$g19",
+                "G20=$ns_ok:$st_err",
+                "L12=$ft_ok:$lc_del:" . scalar(@rl) . ":" . join("", @rl),
+                "L45=$ra-" . join("", @rbcd) . "-$re:$map_ro:$fc_ok",
+                "L89=$pp_ok",
+                "L10=$v64:$cr:[$fm]",
+            ), "\n";
+        "#,
+    );
+}

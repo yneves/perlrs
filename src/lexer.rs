@@ -4320,16 +4320,20 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                             }
                             if let Some(d) = c.to_digit(8) {
                                 prev_underscore = false;
-                                val = (val << 3) | (d as u64);
-                                if val > 0x10_FFFF {
-                                    val = 0x10_FFFF;
-                                }
+                                val = val.saturating_mul(8).saturating_add(d as u64);
                                 j += 1;
                             } else {
                                 break;
                             }
                         }
-                        lit.push(char::from_u32(val as u32).unwrap_or('\0'));
+                        if val > 0x10_FFFF || (0xD800..=0xDFFF).contains(&val) {
+                            lit.push_str("\u{10FFFE}\u{10FFFF}\u{10FFFE}");
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut lit, "{:x}", val);
+                            lit.push('\u{10FFFF}');
+                        } else {
+                            lit.push(char::from_u32(val as u32).unwrap_or('\0'));
+                        }
                         i = end;
                     } else {
                         if in_regex {
@@ -4372,16 +4376,20 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                             }
                             if let Some(d) = c.to_digit(16) {
                                 prev_underscore = false;
-                                val = (val << 4) | (d as u64);
-                                if val > 0x10_FFFF {
-                                    val = 0x10_FFFF;
-                                }
+                                val = val.saturating_mul(16).saturating_add(d as u64);
                                 j += 1;
                             } else {
                                 break;
                             }
                         }
-                        lit.push(char::from_u32(val as u32).unwrap_or('\0'));
+                        if val > 0x10_FFFF || (0xD800..=0xDFFF).contains(&val) {
+                            lit.push_str("\u{10FFFE}\u{10FFFF}\u{10FFFE}");
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut lit, "{:x}", val);
+                            lit.push('\u{10FFFF}');
+                        } else {
+                            lit.push(char::from_u32(val as u32).unwrap_or('\0'));
+                        }
                         i = end;
                     } else {
                         let mut val: u8 = 0;

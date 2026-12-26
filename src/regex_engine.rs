@@ -4578,7 +4578,8 @@ fn preprocess_perl_pattern(
                 }
             }
             // Non-strict false range before POSIX class, e.g. `[a-[:digit:]]`
-            if regex_set_depth == 0
+            if !flags.is_strict()
+                && regex_set_depth == 0
                 && b == b'-'
                 && !class_start
                 && bytes.get(i + 1) == Some(&b'[')
@@ -10592,6 +10593,9 @@ impl CompiledRegex {
 
         if needs_pre_validation(pattern) {
             validate_perl_regex_syntax(pattern, flags)?;
+        }
+        if flags.is_strict() && pattern.contains("[:") {
+            validate_strict_false_posix_range(pattern)?;
         }
 
         if pattern.contains("(*") {

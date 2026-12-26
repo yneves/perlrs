@@ -6408,9 +6408,15 @@ pub struct RegexFlags {
     pub no_capture: bool,       // /n
     pub preserve_match: bool,   // /p
     pub match_once: bool,       // m?pat?
+    pub strict: bool,           // use re 'strict'
 }
 
 impl RegexFlags {
+    #[inline]
+    pub fn is_strict(&self) -> bool {
+        self.strict
+    }
+
     pub fn from_str(s: &str) -> Self {
         let mut f = Self::default();
         let mut a_count = 0u8;

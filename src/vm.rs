@@ -11987,11 +11987,53 @@ impl Vm {
             self.apply_frame_re_flags_hint(&mut flags);
         }
         let rx = Rc::new(CompiledRegex::compile_static(&pat, flags)?);
+        if pat.contains("\\p{") || pat.contains("\\P{") {
+            self.maybe_emit_deprecated_uniprop_warnings(&pat)?;
+        }
         if self.re_debug {
             self.emit_re_debug(&pat, flags, pat.contains("(??{"));
         }
         self.subs[fid].regexes[rx_idx as usize] = Some(Rc::clone(&rx));
         Ok(rx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn maybe_emit_deprecated_uniprop_warnings(&mut self, pat: &str) -> VmResult<()> {
+        let mut wmask = self.caller_warnings_mask(0);
+        if (wmask & !warn_flags::SPECIAL_BITS) == 0 {
+            if let Some(f) = self.frames.last() {
+                if let Some(sub) = self.subs.get(f.func_id as usize) {
+                    if sub.is_eval
+                        && !sub.uses_warnings
+                        && (sub.warnings_mask & !warn_flags::SPECIAL_BITS) != 0
+                    {
+                        let ip = (f.ip as usize).min(sub.ops.len());
+                        let had_explicit_set = sub.ops[..ip]
+                            .iter()
+                            .any(|op| matches!(op, Op::SetWarnings { .. }));
+                        if !had_explicit_set {
+                            wmask |= sub.warnings_mask;
+                        }
+                    }
+                }
+            }
+        }
+        let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
+        if !warn_flag && (wmask & warn_flags::DEPRECATED) == 0 {
+            return Ok(());
+        }
+        let msgs = crate::regex_engine::collect_deprecated_uniprop_warnings(pat);
+        for msg in msgs {
+            self.emit_runtime_warning(format!(
+                "{} at {} line {}.\n",
+                msg,
+                self.current_file(),
+                self.current_line()
+            ))?;
+        }
+        Ok(())
     }
 
     #[cold]
@@ -12008,6 +12050,9 @@ impl Vm {
             if hf.no_capture { flags.no_capture = true; }
             if hf.preserve_match { flags.preserve_match = true; }
             if hf.ascii_aa { flags.ascii_aa = true; }
+        }
+        if self.current_frame_hint_str("re/strict").as_deref() == Some("1") {
+            flags.strict = true;
         }
     }
 
@@ -14417,7 +14462,13 @@ impl Vm {
             }
         } else {
             let pat = pv.to_perl_string(&self.heap, &self.interner).into_owned();
-            let fl = RegexFlags::from_str(&fs);
+            let mut fl = RegexFlags::from_str(&fs);
+            if !self.hint_snapshots.is_empty() {
+                self.apply_frame_re_flags_hint(&mut fl);
+            }
+            if pat.contains("\\p{") || pat.contains("\\P{") {
+                self.maybe_emit_deprecated_uniprop_warnings(&pat)?;
+            }
             (self.regex_cache.get_or_compile(&pat, fl)?, Some(pat), fl)
         };
         if self.re_debug {
@@ -16308,20 +16359,14 @@ impl Vm {
                 let tie_id = self.resolve_io_id(fh).or_else(|| fh.as_ref_target(&self.heap));
                 if let Some(&tie_obj) = tie_id.and_then(|id| self.tied_handles.get(&id)) {
                     if ctx == Context::List {
+                        for old in self.list_buf.drain(..) {
+                            self.heap.release(old);
+                        }
                         self.list_written = false;
                         let v = match self.call_tied_container_method(tie_obj, SymId::READLINE_METHOD, &[], Context::List) {
                             Some(res) => res?,
                             None => Value::UNDEF,
                         };
-                        if !self.list_written {
-                            for old in self.list_buf.drain(..) {
-                                self.heap.release(old);
-                            }
-                            if v.is_defined(&self.heap) {
-                                self.heap.retain(v);
-                                self.list_buf.push(v);
-                            }
-                        }
                         self.heap.release(v);
                         let n = self.list_buf.len() as i64;
                         self.list_written = true;
@@ -21927,6 +21972,7 @@ fn merge_regex_flags(base: RegexFlags, extra: RegexFlags) -> RegexFlags {
         no_capture: base.no_capture || extra.no_capture,
         preserve_match: base.preserve_match || extra.preserve_match,
         match_once: base.match_once || extra.match_once,
+        strict: base.strict || extra.strict,
     }
 }
 
