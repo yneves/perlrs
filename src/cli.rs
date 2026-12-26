@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::OnceLock;
 
 use crate::bytecode::disassemble;
 use crate::compiler::Compiler;
@@ -8,6 +9,14 @@ use crate::parser::Parser;
 use crate::stdlib;
 use crate::vm::Vm;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashSeedConfig {
+    pub seed: u64,
+    pub seed_hex: String,
+    pub perturb_mode: u8,
+    pub mode_name: &'static str,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreloadMod {
     pub mod_name: String,
@@ -15,6 +24,7 @@ pub struct PreloadMod {
     pub call_import: bool,
     pub import_args: Option<String>,
     pub raw_tail: Option<String>,
+    pub from_shebang: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +54,7 @@ pub struct RunConfig {
     pub inc_dirs: Vec<String>,
     pub preload_mods: Vec<PreloadMod>,
     pub debugger: Option<DebuggerSpec>,
+    pub debugger_from_shebang: bool,
     pub debugger_threaded: bool,
     pub warnings: bool,
     pub warnings_all: bool,
@@ -527,6 +538,7 @@ impl RunConfig {
         }
         if sb.debugger.is_some() && self.debugger.is_none() {
             self.debugger = sb.debugger;
+            self.debugger_from_shebang = true;
         }
         if sb.debugger_threaded {
             self.debugger_threaded = true;
@@ -537,7 +549,10 @@ impl RunConfig {
         for dir in sb.inc_dirs {
             self.inc_dirs.insert(0, dir);
         }
-        self.preload_mods.extend(sb.preload_mods);
+        for mut pm in sb.preload_mods {
+            pm.from_shebang = true;
+            self.preload_mods.push(pm);
+        }
         Ok(())
     }
 
@@ -806,143 +821,181 @@ fn module_inc_key(mod_name: &str) -> Option<String> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> String {
-    let mut pre = String::new();
-    for pm in &cfg.preload_mods {
-        let is_pragma = matches!(
-            pm.mod_name.as_str(),
-            "strict" | "warnings" | "utf8" | "integer" | "feature" | "mro" | "bytes" | "re"
-        );
-        if pm.negated {
-            if is_pragma {
-                if let Some(ref args) = pm.import_args {
-                    if let Some(list) = format_perl_import_list(args) {
-                        pre.push_str(&format!("no {} {};\n", pm.mod_name, list));
-                    } else {
-                        pre.push_str(&format!("no {};\n", pm.mod_name));
-                    }
-                } else if let Some(ref tail) = pm.raw_tail {
-                    pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
-                } else if pm.call_import {
-                    pre.push_str(&format!("no {};\n", pm.mod_name));
-                } else {
-                    pre.push_str(&format!("no {} ();\n", pm.mod_name));
-                }
-            } else if !pm.call_import {
-                pre.push_str(&format!("BEGIN {{ require {}; }}\n", pm.mod_name));
-            } else if let Some(ref args) = pm.import_args {
+fn emit_preload_mod(pre: &mut String, pm: &PreloadMod) {
+    let is_pragma = matches!(
+        pm.mod_name.as_str(),
+        "strict" | "warnings" | "utf8" | "integer" | "feature" | "mro" | "bytes" | "re"
+    );
+    if pm.negated {
+        if is_pragma {
+            if let Some(ref args) = pm.import_args {
                 if let Some(list) = format_perl_import_list(args) {
-                    pre.push_str(&format!(
-                        "BEGIN {{ require {}; {}->unimport{}; }}\n",
-                        pm.mod_name, pm.mod_name, list
-                    ));
+                    pre.push_str(&format!("no {} {};\n", pm.mod_name, list));
                 } else {
-                    pre.push_str(&format!(
-                        "BEGIN {{ require {}; {}->unimport(); }}\n",
-                        pm.mod_name, pm.mod_name
-                    ));
+                    pre.push_str(&format!("no {};\n", pm.mod_name));
                 }
             } else if let Some(ref tail) = pm.raw_tail {
                 pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
+            } else if pm.call_import {
+                pre.push_str(&format!("no {};\n", pm.mod_name));
+            } else {
+                pre.push_str(&format!("no {} ();\n", pm.mod_name));
+            }
+        } else if !pm.call_import {
+            pre.push_str(&format!("BEGIN {{ require {}; }}\n", pm.mod_name));
+        } else if let Some(ref args) = pm.import_args {
+            if let Some(list) = format_perl_import_list(args) {
+                pre.push_str(&format!(
+                    "BEGIN {{ require {}; {}->unimport{}; }}\n",
+                    pm.mod_name, pm.mod_name, list
+                ));
             } else {
                 pre.push_str(&format!(
                     "BEGIN {{ require {}; {}->unimport(); }}\n",
                     pm.mod_name, pm.mod_name
                 ));
             }
-        } else if let Some(ref args) = pm.import_args {
-            if let Some(list) = format_perl_import_list(args) {
-                pre.push_str(&format!("use {} {};\n", pm.mod_name, list));
-            } else {
-                pre.push_str(&format!("use {};\n", pm.mod_name));
-            }
         } else if let Some(ref tail) = pm.raw_tail {
-            pre.push_str(&format!("use {}{};\n", pm.mod_name, tail));
-        } else if pm.call_import {
-            pre.push_str(&format!("use {};\n", pm.mod_name));
+            pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
         } else {
-            pre.push_str(&format!("use {} ();\n", pm.mod_name));
+            pre.push_str(&format!(
+                "BEGIN {{ require {}; {}->unimport(); }}\n",
+                pm.mod_name, pm.mod_name
+            ));
         }
-        // Per Perl 5 pp_require: modules loaded from `.` or `./` record bare `Foo.pm` in %INC,
-        // not `./Foo.pm`.
-        if !is_pragma {
-            if let Some(inc_key) = module_inc_key(&pm.mod_name) {
-                let sq_key = inc_key.replace('\\', "\\\\").replace('\'', "\\'");
-                pre.push_str(&format!(
-                    "BEGIN {{ $::INC{{'{k}'}} = '{k}' if defined($::INC{{'{k}'}}) && $::INC{{'{k}'}} eq './{k}'; }}\n",
-                    k = sq_key
-                ));
-            }
+    } else if let Some(ref args) = pm.import_args {
+        if let Some(list) = format_perl_import_list(args) {
+            pre.push_str(&format!("use {} {};\n", pm.mod_name, list));
+        } else {
+            pre.push_str(&format!("use {};\n", pm.mod_name));
+        }
+    } else if let Some(ref tail) = pm.raw_tail {
+        pre.push_str(&format!("use {}{};\n", pm.mod_name, tail));
+    } else if pm.call_import {
+        pre.push_str(&format!("use {};\n", pm.mod_name));
+    } else {
+        pre.push_str(&format!("use {} ();\n", pm.mod_name));
+    }
+    // Per Perl 5 pp_require: modules loaded from `.` or `./` record bare `Foo.pm` in %INC,
+    // not `./Foo.pm`.
+    if !is_pragma {
+        if let Some(inc_key) = module_inc_key(&pm.mod_name) {
+            let sq_key = inc_key.replace('\\', "\\\\").replace('\'', "\\'");
+            pre.push_str(&format!(
+                "BEGIN {{ $::INC{{'{k}'}} = '{k}' if defined($::INC{{'{k}'}}) && $::INC{{'{k}'}} eq './{k}'; }}\n",
+                k = sq_key
+            ));
         }
     }
-    if let Some(ref dbg) = cfg.debugger {
-        match dbg {
-            DebuggerSpec::Default => {
-                if let Some(ref code) = cfg.perl5db_code {
-                    // In Perl 5, PERL5DB code executes with CopLINE == 0 so warnings omit
-                    // `at <file> line N` and terminate with `.\n`. Preserve user `$SIG{__WARN__}`.
-                    if !code.contains("__WARN__") && !code.contains("SIG") {
-                        pre.push_str(
-                            "my $__perlrs_db_wh;\n\
-                             BEGIN { $__perlrs_db_wh = sub { my $m = shift; $m =~ s/ at \\(PERL5DB\\) line \\d+\\.\\n$/.\\n/; local $\\; print STDERR $m; }; $::SIG{__WARN__} = $__perlrs_db_wh; }\n\
-                             #line 1 \"(PERL5DB)\"\n",
-                        );
-                        pre.push_str(code);
-                        pre.push_str(
-                            "\n;\n\
-                             delete $::SIG{__WARN__} if defined $::SIG{__WARN__} && $::SIG{__WARN__} == $__perlrs_db_wh;\n",
-                        );
-                    } else {
-                        pre.push_str("#line 1 \"(PERL5DB)\"\n");
-                        pre.push_str(code);
-                        pre.push_str("\n;\n");
-                    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_debugger_preamble(
+    pre: &mut String,
+    cfg: &RunConfig,
+    dbg: &DebuggerSpec,
+    file_name: &str,
+    body: &str,
+) {
+    match dbg {
+        DebuggerSpec::Default => {
+            if let Some(ref code) = cfg.perl5db_code {
+                // In Perl 5, PERL5DB code executes with CopLINE == 0 so warnings omit
+                // `at <file> line N` and terminate with `.\n`. Preserve user `$SIG{__WARN__}`.
+                if !code.contains("__WARN__") && !code.contains("SIG") {
+                    pre.push_str(
+                        "my $__perlrs_db_wh;\n\
+                         BEGIN { $__perlrs_db_wh = sub { my $m = shift; $m =~ s/ at \\(PERL5DB\\) line \\d+\\.\\n$/.\\n/; local $\\; print STDERR $m; }; $::SIG{__WARN__} = $__perlrs_db_wh; }\n\
+                         #line 1 \"(PERL5DB)\"\n",
+                    );
+                    pre.push_str(code);
+                    pre.push_str(
+                        "\n;\n\
+                         delete $::SIG{__WARN__} if defined $::SIG{__WARN__} && $::SIG{__WARN__} == $__perlrs_db_wh;\n",
+                    );
                 } else {
-                    pre.push_str("BEGIN { require 'perl5db.pl'; }\n");
+                    pre.push_str("#line 1 \"(PERL5DB)\"\n");
+                    pre.push_str(code);
+                    pre.push_str("\n;\n");
                 }
+            } else {
+                pre.push_str("BEGIN { require 'perl5db.pl'; }\n");
             }
-            DebuggerSpec::Module {
-                mod_name,
-                negated,
-                import_args,
-            } => {
-                if *negated {
-                    if let Some(args) = import_args {
-                        if let Some(list) = format_perl_import_list(args) {
-                            pre.push_str(&format!(
-                                "BEGIN {{ require {}; {}->unimport{}; }}\n",
-                                mod_name, mod_name, list
-                            ));
-                        } else {
-                            pre.push_str(&format!(
-                                "BEGIN {{ require {}; {}->unimport(); }}\n",
-                                mod_name, mod_name
-                            ));
-                        }
+        }
+        DebuggerSpec::Module {
+            mod_name,
+            negated,
+            import_args,
+        } => {
+            if *negated {
+                if let Some(args) = import_args {
+                    if let Some(list) = format_perl_import_list(args) {
+                        pre.push_str(&format!(
+                            "BEGIN {{ require {}; {}->unimport{}; }}\n",
+                            mod_name, mod_name, list
+                        ));
                     } else {
                         pre.push_str(&format!(
                             "BEGIN {{ require {}; {}->unimport(); }}\n",
                             mod_name, mod_name
                         ));
                     }
-                } else if let Some(args) = import_args {
-                    if let Some(list) = format_perl_import_list(args) {
-                        pre.push_str(&format!("use {} {};BEGIN {{}}\n", mod_name, list));
-                    } else {
-                        pre.push_str(&format!("use {};BEGIN {{}}\n", mod_name));
-                    }
                 } else {
-                    // Matches Perl 5 `_<-e` line layout (`use Devel::Mod;BEGIN...`)
+                    pre.push_str(&format!(
+                        "BEGIN {{ require {}; {}->unimport(); }}\n",
+                        mod_name, mod_name
+                    ));
+                }
+            } else if let Some(args) = import_args {
+                if let Some(list) = format_perl_import_list(args) {
+                    pre.push_str(&format!("use {} {};BEGIN {{}}\n", mod_name, list));
+                } else {
                     pre.push_str(&format!("use {};BEGIN {{}}\n", mod_name));
                 }
+            } else {
+                // Matches Perl 5 `_<-e` line layout (`use Devel::Mod;BEGIN...`)
+                pre.push_str(&format!("use {};BEGIN {{}}\n", mod_name));
             }
         }
-        if !body.trim().is_empty() {
-            let sq_name = file_name.replace('\\', "\\\\").replace('\'', "\\'");
-            pre.push_str(&format!(
-                "die 'No DB::DB routine defined at {} line 1.' . \"\\n\" if ($^P & 0x02) && !defined(&DB::DB);\n",
-                sq_name
-            ));
+    }
+    if !body.trim().is_empty() {
+        let sq_name = file_name.replace('\\', "\\\\").replace('\'', "\\'");
+        pre.push_str(&format!(
+            "die 'No DB::DB routine defined at {} line 1.' . \"\\n\" if ($^P & 0x02) && !defined(&DB::DB);\n",
+            sq_name
+        ));
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> String {
+    let mut pre = String::new();
+    // Perl 5 ordering (perl.c):
+    // - CLI `-d:Mod` initializes before CLI `-M` modules.
+    // - Shebang `#!perl -d:Mod` runs AFTER CLI `-M` modules (e.g. `switchd.t` tests 4 & 5:
+    //   `perl "-Mless ++INC->{q-Devel/_.pm-}"` + `#!perl -d:_`) and before shebang `-M`.
+    if let Some(ref dbg) = cfg.debugger {
+        if !cfg.debugger_from_shebang {
+            emit_debugger_preamble(&mut pre, cfg, dbg, file_name, &body);
+            for pm in &cfg.preload_mods {
+                emit_preload_mod(&mut pre, pm);
+            }
+        } else {
+            for pm in cfg.preload_mods.iter().filter(|pm| !pm.from_shebang) {
+                emit_preload_mod(&mut pre, pm);
+            }
+            emit_debugger_preamble(&mut pre, cfg, dbg, file_name, &body);
+            for pm in cfg.preload_mods.iter().filter(|pm| pm.from_shebang) {
+                emit_preload_mod(&mut pre, pm);
+            }
+        }
+    } else {
+        for pm in &cfg.preload_mods {
+            emit_preload_mod(&mut pre, pm);
         }
     }
     let escaped_name = escape_line_filename(file_name);
@@ -1024,6 +1077,7 @@ fn parse_module_switch(sw: char, spec: &str) -> Result<PreloadMod, String> {
         call_import,
         import_args,
         raw_tail,
+        from_shebang: false,
     })
 }
 
@@ -1221,14 +1275,19 @@ fn validate_perl5opt_tokens(tokens: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+static ACTIVE_HASH_SEED: OnceLock<HashSeedConfig> = OnceLock::new();
+
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn emit_hash_seed_debug() {
-    let raw_seed = std::env::var("PERL_HASH_SEED").ok();
-    // Per perl.c: only exact literal "0" (no leading/trailing whitespace) disables perturbation.
-    let is_literal_zero = raw_seed.as_deref() == Some("0");
-    let seed_hex = if let Some(ref raw) = raw_seed {
+pub fn parse_hash_seed_config(
+    raw_seed: Option<&str>,
+    raw_perturb: Option<&str>,
+) -> HashSeedConfig {
+    // Per perl.c: only exact literal "0" (no leading/trailing whitespace, not "0x0")
+    // disables hash key traversal perturbation by default.
+    let is_literal_zero = raw_seed == Some("0");
+    let seed_hex = if let Some(raw) = raw_seed {
         let s = raw.trim();
         let hex_part = s
             .strip_prefix("0x")
@@ -1248,7 +1307,8 @@ fn emit_hash_seed_debug() {
         let pid = std::process::id();
         format!("{:08x}", pid.wrapping_mul(0x9e37_79b9) ^ 0x1234_abcd)
     };
-    let perturb_mode: u8 = if let Ok(p) = std::env::var("PERL_PERTURB_KEYS") {
+    let seed = u64::from_str_radix(&seed_hex, 16).unwrap_or(0);
+    let perturb_mode: u8 = if let Some(p) = raw_perturb {
         match p.trim() {
             "0" | "NO" | "DISABLED" => 0,
             "1" | "RANDOM" => 1,
@@ -1265,9 +1325,33 @@ fn emit_hash_seed_debug() {
         1 => "RANDOM",
         _ => "DETERMINISTIC",
     };
+    HashSeedConfig {
+        seed,
+        seed_hex,
+        perturb_mode,
+        mode_name,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn active_hash_seed_config() -> &'static HashSeedConfig {
+    ACTIVE_HASH_SEED.get_or_init(|| {
+        let raw_seed = std::env::var("PERL_HASH_SEED").ok();
+        let raw_perturb = std::env::var("PERL_PERTURB_KEYS").ok();
+        parse_hash_seed_config(raw_seed.as_deref(), raw_perturb.as_deref())
+    })
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_hash_seed_debug() {
+    let cfg = active_hash_seed_config();
     eprintln!("HASH_FUNCTION = SIPHASH_1_3");
-    eprintln!("HASH_SEED = 0x{}", seed_hex);
-    eprintln!("PERTURB_KEYS = {} ({})", perturb_mode, mode_name);
+    eprintln!("HASH_SEED = 0x{}", cfg.seed_hex);
+    eprintln!("PERTURB_KEYS = {} ({})", cfg.perturb_mode, cfg.mode_name);
 }
 
 #[cold]
@@ -1567,6 +1651,9 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     if cfg.warnings {
         let warn_val = crate::value::Value::from_i48_unchecked(1);
         vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, warn_val);
+        if cfg.warnings_all {
+            stdlib::install_warnings_all_guard(vm);
+        }
     }
     vm.taint_mode = cfg.taint_mode;
     if cfg.taint_mode != 0 {
@@ -1576,6 +1663,7 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
             taint_sym,
             crate::value::Value::from_i48_unchecked(cfg.taint_mode as i64),
         );
+        vm.seed_taint_env_if_needed();
     }
     let uni_mask = cfg.unicode_flags.unwrap_or(0);
     vm.unicode_flags = uni_mask;
@@ -2919,6 +3007,94 @@ mod tests {
             r_syn.stderr.ends_with("-e had compilation errors.\n"),
             "unexpected -c syntax stderr: {:?}",
             r_syn.stderr
+        );
+    }
+
+    #[test]
+    fn cli_r8_hash_seed_warnings_all_taint_and_shebang_debugger_order() {
+        // 1. PERL_HASH_SEED / PERL_PERTURB_KEYS parsing rules (t/run/runenv.t:210-290)
+        let c0 = parse_hash_seed_config(Some("0"), None);
+        assert_eq!(c0.seed_hex, "00000000");
+        assert_eq!(c0.perturb_mode, 0);
+        assert_eq!(c0.mode_name, "NO");
+
+        let c0x0 = parse_hash_seed_config(Some("0x0"), None);
+        assert_eq!(c0x0.seed_hex, "00000000");
+        assert_eq!(c0x0.perturb_mode, 2);
+        assert_eq!(c0x0.mode_name, "DETERMINISTIC");
+
+        let c12 = parse_hash_seed_config(Some("12"), None);
+        assert_eq!(c12.seed_hex, "12000000");
+        assert_eq!(c12.seed, 0x1200_0000);
+        assert_eq!(c12.perturb_mode, 2);
+
+        let c9 = parse_hash_seed_config(Some("123456789"), None);
+        assert_eq!(c9.seed_hex, "12345678");
+        assert_eq!(c9.seed, 0x1234_5678);
+
+        let cr = parse_hash_seed_config(Some("0"), Some("RANDOM"));
+        assert_eq!(cr.perturb_mode, 1);
+        assert_eq!(cr.mode_name, "RANDOM");
+
+        // 2. -W keeps runtime warnings enabled even under `local $^W = 0; no warnings;`
+        let rw = execute_captured(
+            &[
+                "-W".to_owned(),
+                "-e".to_owned(),
+                "local $^W = 0; no warnings; print $x".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(rw.exit_code, 0);
+        assert!(
+            rw.stderr.contains("Use of uninitialized value"),
+            "expected -W to keep runtime warnings enabled, got stderr: {:?}",
+            rw.stderr
+        );
+
+        // 3. -T seeds taint on %ENV / $^X / $0 at startup
+        let cfg_t = RunConfig::parse(&["-T".to_owned(), "-e".to_owned(), "1".to_owned()])
+            .expect("parse -T");
+        let mut vm_t = Vm::new();
+        vm_t.set_program_name("-e");
+        apply_config_to_vm(&mut vm_t, &cfg_t).expect("apply -T");
+        assert!(vm_t.taint_env_seeded, "expected -T startup to seed taint env");
+        let zero_sym = vm_t.interner.intern("0");
+        let zval = vm_t.get_global_scalar(SymId::MAIN, zero_sym);
+        assert!(
+            vm_t.is_value_tainted(zval),
+            "expected $0 to be tainted at -T startup"
+        );
+
+        // 4. Shebang `#!perl -d:_` runs AFTER CLI `-M` modules, whereas CLI `-d:Mod` runs BEFORE CLI `-M`
+        let mut cfg_sb_d = RunConfig::parse(&[
+            "-Mless ++$INC{'Devel/_.pm'}".to_owned(),
+            "-e".to_owned(),
+            "#!perl -d:_\nsub DB::DB{} print 'ok'".to_owned(),
+        ])
+        .expect("parse CLI -M + shebang -d:_");
+        let (src_sb, _) = cfg_sb_d.build_source().expect("build_source");
+        let m_pos = src_sb.find("use less").expect("use less");
+        let d_pos = src_sb.find("use Devel::_").expect("use Devel::_");
+        assert!(
+            m_pos < d_pos,
+            "CLI -M must run before shebang -d:_, got:\n{src_sb}"
+        );
+
+        let mut cfg_cli_d = RunConfig::parse(&[
+            "-Mstrict".to_owned(),
+            "-d:switchd".to_owned(),
+            "-e".to_owned(),
+            "1".to_owned(),
+        ])
+        .expect("parse CLI -M + CLI -d");
+        let (src_cli, _) = cfg_cli_d.build_source().expect("build_source");
+        let d_pos2 = src_cli.find("use Devel::switchd").expect("use Devel::switchd");
+        let m_pos2 = src_cli.find("use strict").expect("use strict");
+        assert!(
+            d_pos2 < m_pos2,
+            "CLI -d must run before CLI -M, got:\n{src_cli}"
         );
     }
 }
