@@ -8499,6 +8499,16 @@ fn ts_lock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             vm.current_line()
         ));
     };
+    let threads_pkg = vm.interner.intern("threads");
+    let create_sym = vm.interner.intern("create");
+    let threads_loaded = vm.find_sub_in_pkg(threads_pkg, create_sym).is_some();
+    if threads_loaded && !is_shared_id(vm, tid) {
+        return Err(format!(
+            "lock can only be used on shared values at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        ));
+    }
     let vm_addr = vm as *const Vm as usize;
     let gen = vm.heap.slot_gen(tid);
     let key = (vm_addr, tid.0, gen);

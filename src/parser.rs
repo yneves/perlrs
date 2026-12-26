@@ -8874,7 +8874,15 @@ impl Parser {
         }
         // Perl 5.34.1 runtime version target
         if (maj, min, pat) <= (5, 34, 1) {
-            let v_expr = if matches!(self.tokens.get(saved_pos + usize::from(has_paren)).map(|t| &t.kind), Some(TokenKind::Ident(s)) if s.starts_with('v')) {
+            let first_tok = self.tokens.get(saved_pos + usize::from(has_paren)).map(|t| &t.kind);
+            let is_vstring_tok = matches!(
+                first_tok,
+                Some(TokenKind::Ident(s)) if s.starts_with('v')
+            ) || matches!(
+                first_tok,
+                Some(TokenKind::Str(s)) if !s.is_empty() && (s.chars().next().unwrap() as u32) < 0x20
+            );
+            let v_expr = if is_vstring_tok {
                 let mut e = Expr {
                     kind: ExprKind::Bareword(format!("v{}", maj)),
                     line,

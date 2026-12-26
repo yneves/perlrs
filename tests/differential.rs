@@ -3586,3 +3586,67 @@ fn wave2_round5_unicode_props_signatures_and_utf8_warnings() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round5_threads_lexical_isolation_and_lvalue_closure() {
+    assert_matches_perl(
+        "wave2_round5_threads_lexical_isolation_and_lvalue_closure",
+        r#"
+            use strict;
+            use warnings;
+
+            # GAP-04: lexical isolation across threads + :shared + lock()
+            use threads;
+            use threads::shared;
+            my $lex = 10;
+            my @arr = (1, 2);
+            my %h = (a => 1);
+            my $sh :shared = 5;
+            my $sh2 = 7;
+            share($sh2);
+            my $t = threads->create(sub {
+                $lex = 99;
+                push @arr, 3;
+                $h{b} = 2;
+                {
+                    lock($sh);
+                    $sh = 42;
+                }
+                {
+                    lock($sh2);
+                    $sh2 = 77;
+                }
+                return "$lex|@arr|" . join(",", sort keys %h) . "|$sh|$sh2";
+            });
+            my $child = $t->join;
+            my $parent = "$lex|@arr|" . join(",", sort keys %h) . "|$sh|$sh2";
+            eval { my $unshared = 1; lock($unshared); };
+            my $lock_err = ($@ =~ /lock can only be used on shared values/) ? 1 : 0;
+
+            # GAP-06: :lvalue keys(), tied hash/array element, forward declaration
+            sub lv_keys :lvalue;
+            my %kh = (x => 1, y => 2);
+            sub lv_keys :lvalue { keys %kh }
+            lv_keys() = 64;
+            my $kcnt = scalar keys %kh;
+
+            {
+                package R5TiedHash;
+                sub TIEHASH { bless { store => {} }, shift }
+                sub FETCH { my ($s, $k) = @_; $s->{store}{$k} }
+                sub STORE { my ($s, $k, $v) = @_; $s->{store}{$k} = "T:$v" }
+            }
+            my %th;
+            tie %th, 'R5TiedHash';
+            sub lv_th :lvalue { $th{$_[0]} }
+            lv_th("k") = "val";
+            my $th_val = $th{k};
+
+            # Single /a flag stringification on extended regex sets
+            my $re_a = "" . qr/(?[ \w ])/a;
+            my $has_a = ($re_a =~ /\(\?\^a:/ ? 1 : 0);
+
+            print join(" || ", "CHILD=$child", "PARENT=$parent", "LOCKERR=$lock_err", "KCNT=$kcnt", "TH=$th_val", "REA=$has_a"), "\n";
+        "#,
+    );
+}
