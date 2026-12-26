@@ -782,32 +782,12 @@ fn builtin_print_slow(
 ) -> VmResult<Value> {
     let ofs = vm.get_global_scalar_str(SymId::MAIN, SymId::OFS);
     let ors = vm.get_global_scalar_str(SymId::MAIN, SymId::ORS);
-    if let Some(io_id) = fh_val.and_then(|f| resolve_io_id_ext(vm, f)) {
+    let tied_io_id = fh_val
+        .and_then(|f| resolve_io_id_ext(vm, f))
+        .or_else(|| if fh_val.is_none() { vm.selected_fh.or_else(|| vm.get_std_io(SymId::STDOUT)) } else { None });
+    if let Some(io_id) = tied_io_id {
         if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
-            let mut out = String::new();
-            if args.is_empty() {
-                let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-                out.push_str(&u.to_perl_string(&vm.heap, &vm.interner));
-            } else {
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 && !ofs.is_empty() {
-                        out.push_str(&ofs);
-                    }
-                    out.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
-                }
-            }
-            if add_nl {
-                out.push('\n');
-            } else if !ors.is_empty() {
-                out.push_str(&ors);
-            }
-            let sv = vm.heap.alloc_str(out);
-            let res = call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, &[sv], Context::Scalar);
-            vm.heap.release(sv);
-            return match res {
-                Some(r) => r,
-                None => Ok(Value::ONE),
-            };
+            return call_tied_print(vm, tie_obj, add_nl, args);
         }
     }
     let mut out = String::new();
@@ -932,7 +912,10 @@ fn call_builtin_rest(
             if args.is_empty() {
                 return Ok(Value::ZERO);
             }
-            if let Some(io_id) = fh_val.and_then(|f| resolve_io_id_ext(vm, f)) {
+            let tied_io_id = fh_val
+                .and_then(|f| resolve_io_id_ext(vm, f))
+                .or_else(|| if fh_val.is_none() { vm.selected_fh.or_else(|| vm.get_std_io(SymId::STDOUT)) } else { None });
+            if let Some(io_id) = tied_io_id {
                 if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
                     if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::PRINTF_METHOD, &args, Context::Scalar) {
                         return res;
@@ -990,15 +973,15 @@ fn call_builtin_rest(
             if PENDING_SOCKETS.with(|ps| ps.borrow_mut().remove(&io_id.0)).is_some() {
                 return Ok(Value::ONE);
             }
-            if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
-                set_os_errno(vm, 9);
-                return Ok(Value::FALSE);
-            }
             if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
                 if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::CLOSE_METHOD, &[], Context::Scalar) {
                     return res;
                 }
                 return Ok(Value::ONE);
+            }
+            if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
+                set_os_errno(vm, 9);
+                return Ok(Value::FALSE);
             }
             let forked_pid = FORKED_PIPE_PIDS.with(|fp| fp.borrow_mut().remove(&io_id.0));
             // Extract child process (if PipeRead/PipeWrite) before close_io so we can capture $?
@@ -1114,6 +1097,15 @@ fn call_builtin_rest(
         BuiltinId::Read => {
             if args.len() < 3 {
                 return Ok(Value::UNDEF);
+            }
+            if let Some(io_id) = resolve_io_id_ext(vm, args[0]) {
+                if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+                    let read_sym = vm.interner.intern("READ");
+                    return match call_tied_method_opt(vm, tie_obj, read_sym, &args[1..], Context::Scalar) {
+                        Some(res) => res,
+                        None => Ok(Value::UNDEF),
+                    };
+                }
             }
             let raw_len = args[2].to_i64(&vm.heap);
             if raw_len < 0 {
@@ -1235,11 +1227,18 @@ fn call_builtin_rest(
             if args.len() < 3 {
                 return Ok(Value::ZERO);
             }
-            let pos = args[1].to_i64(&vm.heap);
-            let whence = args[2].to_i64(&vm.heap);
             let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
                 return Ok(Value::ZERO);
             };
+            if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+                let seek_sym = vm.interner.intern("SEEK");
+                return match call_tied_method_opt(vm, tie_obj, seek_sym, &args[1..3], Context::Scalar) {
+                    Some(res) => res,
+                    None => Ok(Value::ZERO),
+                };
+            }
+            let pos = args[1].to_i64(&vm.heap);
+            let whence = args[2].to_i64(&vm.heap);
             let ok = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 io.seek(pos, whence as i32).is_ok()
             } else {
@@ -1251,6 +1250,13 @@ fn call_builtin_rest(
             let io_id_opt = if let Some(fh) = args.first().copied() {
                 let resolved = resolve_io_id_ext(vm, fh);
                 if let Some(id) = resolved {
+                    if let Some(&tie_obj) = vm.tied_handles.get(&id) {
+                        let tell_sym = vm.interner.intern("TELL");
+                        return match call_tied_method_opt(vm, tie_obj, tell_sym, &[], Context::Scalar) {
+                            Some(res) => res,
+                            None => Ok(Value::from_i48_unchecked(-1)),
+                        };
+                    }
                     if let Some(HeapObj::Io(io)) = vm.heap.get(id) {
                         if !matches!(io.inner, IoInner::Closed) {
                             let ln = io.lineno;
@@ -1270,6 +1276,13 @@ fn call_builtin_rest(
             let Some(io_id) = io_id_opt else {
                 return Ok(Value::from_i48_unchecked(-1));
             };
+            if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+                let tell_sym = vm.interner.intern("TELL");
+                return match call_tied_method_opt(vm, tie_obj, tell_sym, &[], Context::Scalar) {
+                    Some(res) => res,
+                    None => Ok(Value::from_i48_unchecked(-1)),
+                };
+            }
             let pos = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 io.tell_pos().map(|p| p as i64).unwrap_or(-1)
             } else {
@@ -1280,11 +1293,39 @@ fn call_builtin_rest(
         BuiltinId::Eof => {
             if let Some(fh) = args.first().copied() {
                 if fh == Value::from_small_str("\x00ARGV").unwrap() {
+                    if let Some(argv_io) = vm.get_std_io(SymId::ARGV) {
+                        if let Some(&tie_obj) = vm.tied_handles.get(&argv_io) {
+                            vm.last_read_io = Some(argv_io);
+                            let eof_sym = vm.interner.intern("EOF");
+                            if let Some(res) = call_tied_method_opt(
+                                vm,
+                                tie_obj,
+                                eof_sym,
+                                &[Value::from_i48_unchecked(2)],
+                                Context::Scalar,
+                            ) {
+                                return res;
+                            }
+                        }
+                    }
                     return Ok(Value::from_bool(vm.check_argv_eof()));
                 }
                 let Some(io_id) = resolve_io_id_ext(vm, fh) else {
                     return Ok(Value::ONE);
                 };
+                if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+                    vm.last_read_io = Some(io_id);
+                    let eof_sym = vm.interner.intern("EOF");
+                    if let Some(res) = call_tied_method_opt(
+                        vm,
+                        tie_obj,
+                        eof_sym,
+                        &[Value::ONE],
+                        Context::Scalar,
+                    ) {
+                        return res;
+                    }
+                }
                 let eof = match vm.heap.get_mut(io_id) {
                     Some(HeapObj::Io(io)) => io.is_at_eof(),
                     _ => true,
@@ -1294,6 +1335,18 @@ fn call_builtin_rest(
             let Some(io_id) = vm.last_read_io else {
                 return Ok(Value::ONE);
             };
+            if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+                let eof_sym = vm.interner.intern("EOF");
+                if let Some(res) = call_tied_method_opt(
+                    vm,
+                    tie_obj,
+                    eof_sym,
+                    &[Value::ZERO],
+                    Context::Scalar,
+                ) {
+                    return res;
+                }
+            }
             let eof = match vm.heap.get_mut(io_id) {
                 Some(HeapObj::Io(io)) => io.is_at_eof(),
                 _ => true,
@@ -1308,6 +1361,14 @@ fn call_builtin_rest(
                 set_os_errno(vm, 9);
                 return Ok(Value::UNDEF);
             };
+            if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+                let bm_sym = vm.interner.intern("BINMODE");
+                let extra = if args.len() >= 2 { &args[1..2] } else { &[] };
+                if let Some(res) = call_tied_method_opt(vm, tie_obj, bm_sym, extra, Context::Scalar) {
+                    return res;
+                }
+                return Ok(Value::ONE);
+            }
             let layer = args
                 .get(1)
                 .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
@@ -1791,7 +1852,11 @@ fn call_builtin_rest(
             let repl_len: usize;
             let repl_is_ascii: bool;
             {
-                let rcow = args[3].to_perl_string(&vm.heap, &vm.interner);
+                let rcow = if !vm.overloads.is_empty() && vm.is_overloaded(args[3]) {
+                    std::borrow::Cow::Owned(vm.overload_to_perl_string(args[3])?)
+                } else {
+                    args[3].to_perl_string(&vm.heap, &vm.interner)
+                };
                 repl_is_ascii = rcow.is_ascii();
                 repl_len = rcow.len();
                 if repl_len <= 64 {
@@ -1861,7 +1926,14 @@ fn call_builtin_rest(
             }
 
             let target_val = read_lvalue_slot(vm, args[0]);
-            let mut s = target_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(target_val) {
+                vm.overload_to_perl_string(target_val)?
+            } else {
+                if target_val.as_ref_target(&vm.heap).is_some() {
+                    warn_substr_ref_lvalue(vm);
+                }
+                target_val.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            };
             let (byte_start, byte_end) = if s.is_ascii() {
                 let total = s.len() as i64;
                 let start_raw = if offset_arg < 0 { total + offset_arg } else { offset_arg };
@@ -2085,81 +2157,100 @@ fn call_builtin_rest(
         BuiltinId::Lc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let raw = v.to_perl_string(&vm.heap, &vm.interner);
-            let s = if vm.cur_use_locale()
-                && !crate::regex_engine::is_locale_utf8()
-                && !crate::stdlib::is_utf8_flagged(vm, v)
-            {
-                raw.to_ascii_lowercase()
+            let s = if !raw.is_ascii() {
+                if is_cur_bytes_mode(vm) {
+                    case_convert_bytes_mode(vm, v, &raw, 0)
+                } else if is_ascii_locale_mode(vm, v) {
+                    raw.to_ascii_lowercase()
+                } else {
+                    raw.to_lowercase()
+                }
             } else {
-                raw.to_lowercase()
+                raw.to_ascii_lowercase()
             };
             Ok(vm.heap.alloc_str(s))
         }
         BuiltinId::Fc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            let out = if vm.cur_use_locale()
-                && !crate::regex_engine::is_locale_utf8()
-                && !crate::stdlib::is_utf8_flagged(vm, v)
-            {
-                s.to_ascii_lowercase()
+            let out = if !s.is_ascii() {
+                if is_cur_bytes_mode(vm) {
+                    case_convert_bytes_mode(vm, v, &s, 0)
+                } else if is_ascii_locale_mode(vm, v) {
+                    s.to_ascii_lowercase()
+                } else {
+                    crate::value::perl_fc(&s)
+                }
             } else {
-                crate::value::perl_fc(&s)
+                s.to_ascii_lowercase()
             };
             Ok(vm.heap.alloc_str(out))
         }
         BuiltinId::Uc => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            let out = if vm.cur_use_locale()
-                && !crate::regex_engine::is_locale_utf8()
-                && !crate::stdlib::is_utf8_flagged(vm, v)
-            {
-                s.to_ascii_uppercase()
-            } else if s.contains('\u{0345}') {
-                // Greek YPOGEGRAMMENI (\x{345}) moves after following combining marks before uppercasing to \x{399}
-                let chars: Vec<char> = s.chars().collect();
-                let mut res = String::with_capacity(s.len() + 8);
-                let mut i = 0;
-                while i < chars.len() {
-                    if chars[i] == '\u{0345}' {
-                        let mut j = i + 1;
-                        while j < chars.len() && is_combining_mark(chars[j]) {
-                            res.push(chars[j]);
-                            j += 1;
+            let out = if !s.is_ascii() {
+                if is_cur_bytes_mode(vm) {
+                    case_convert_bytes_mode(vm, v, &s, 1)
+                } else if is_ascii_locale_mode(vm, v) {
+                    s.to_ascii_uppercase()
+                } else if s.contains('\u{0345}') {
+                    // Greek YPOGEGRAMMENI (\x{345}) moves after following combining marks before uppercasing to \x{399}
+                    let chars: Vec<char> = s.chars().collect();
+                    let mut res = String::with_capacity(s.len() + 8);
+                    let mut i = 0;
+                    while i < chars.len() {
+                        if chars[i] == '\u{0345}' {
+                            let mut j = i + 1;
+                            while j < chars.len() && is_combining_mark(chars[j]) {
+                                res.push(chars[j]);
+                                j += 1;
+                            }
+                            res.push('\u{0399}');
+                            i = j;
+                        } else {
+                            for uc in chars[i].to_uppercase() {
+                                res.push(uc);
+                            }
+                            i += 1;
                         }
-                        res.push('\u{0399}');
-                        i = j;
-                    } else {
-                        for uc in chars[i].to_uppercase() {
-                            res.push(uc);
-                        }
-                        i += 1;
                     }
+                    res
+                } else {
+                    s.to_uppercase()
                 }
-                res
             } else {
-                s.to_uppercase()
+                s.to_ascii_uppercase()
             };
             Ok(vm.heap.alloc_str(out))
         }
         BuiltinId::Lcfirst => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            let mut chars = s.chars();
-            let out = match chars.next() {
-                None => String::new(),
-                Some(c) => c.to_lowercase().to_string() + chars.as_str(),
+            let out = if !s.is_ascii() && is_cur_bytes_mode(vm) {
+                case_convert_bytes_mode(vm, v, &s, 2)
+            } else {
+                let mut chars = s.chars();
+                match chars.next() {
+                    None => String::new(),
+                    Some(c) if !c.is_ascii() && is_ascii_locale_mode(vm, v) => s.into_owned(),
+                    Some(c) => c.to_lowercase().to_string() + chars.as_str(),
+                }
             };
             Ok(vm.heap.alloc_str(out))
         }
         BuiltinId::Ucfirst => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            let mut chars = s.chars();
-            let out = match chars.next() {
-                None => String::new(),
-                Some(c) => crate::stdlib::titlecase_char_string(c) + chars.as_str(),
+            let out = if !s.is_ascii() && is_cur_bytes_mode(vm) {
+                case_convert_bytes_mode(vm, v, &s, 3)
+            } else {
+                let mut chars = s.chars();
+                match chars.next() {
+                    None => String::new(),
+                    Some(c) if !c.is_ascii() && is_ascii_locale_mode(vm, v) => s.into_owned(),
+                    Some(c) => crate::stdlib::titlecase_char_string(c) + chars.as_str(),
+                }
             };
             Ok(vm.heap.alloc_str(out))
         }
@@ -3658,6 +3749,18 @@ fn call_builtin_rest(
             if !m.ends_with('\n') {
                 m.push_str(&format!(" at {} line {}.\n", vm.current_file(), vm.current_line()));
             }
+            if let Some(err_io) = vm.get_std_io(SymId::STDERR) {
+                if let Some(&tie_obj) = vm.tied_handles.get(&err_io) {
+                    let sv = vm.heap.alloc_str(m);
+                    let res = call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, &[sv], Context::Scalar);
+                    vm.heap.release(sv);
+                    if let Some(r) = res {
+                        let v = r?;
+                        vm.heap.release(v);
+                    }
+                    return Ok(Value::ONE);
+                }
+            }
             vm.write_stderr(m.as_bytes())?;
             Ok(Value::ONE)
         }
@@ -3667,6 +3770,7 @@ fn call_builtin_rest(
             Err(format!("\x00EXIT:{}", code))
         }
         BuiltinId::Sleep => {
+            ensure_basetime_init(vm);
             if let Some(v) = args.first() {
                 let secs = v.to_f64(&vm.heap);
                 let slept = crate::platform::os_sleep_interruptible(secs);
@@ -3680,6 +3784,7 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Time => {
+            ensure_basetime_init(vm);
             let secs = crate::platform::unix_time_secs();
             Ok(Value::from_i64(secs, &mut vm.heap))
         }
@@ -3843,6 +3948,8 @@ fn call_builtin_rest(
                     c.args(&rest);
                     c
                 };
+                vm.apply_perl_env(&mut command);
+                sync_std_fds_for_exec(vm);
                 let err = command.exec();
                 set_os_errno(vm, err.raw_os_error().unwrap_or(2));
                 Ok(Value::FALSE)
@@ -3853,7 +3960,12 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Stat | BuiltinId::Lstat => {
-            builtin_stat_or_lstat(vm, id == BuiltinId::Lstat, args.first().copied(), ctx)
+            let arg = if args.len() > 1 {
+                Some(Value::from_i48_unchecked(args.len() as i64))
+            } else {
+                args.first().copied()
+            };
+            builtin_stat_or_lstat(vm, id == BuiltinId::Lstat, arg, ctx)
         }
         BuiltinId::Unlink => {
             if vm.taint_mode != 0 {
@@ -4111,6 +4223,13 @@ fn call_builtin_rest(
             let Some(io_id) = resolve_io_id_ext(vm, fh) else {
                 return Ok(Value::UNDEF);
             };
+            if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+                let fn_sym = vm.interner.intern("FILENO");
+                if let Some(res) = call_tied_method_opt(vm, tie_obj, fn_sym, &[], Context::Scalar) {
+                    return res;
+                }
+                return Ok(Value::UNDEF);
+            }
             let (fd_opt, is_dir) = match vm.heap.get(io_id) {
                 Some(HeapObj::Io(io)) => (io.fileno(), matches!(io.inner, IoInner::DirRead(_, _))),
                 _ => (None, false),
@@ -4737,8 +4856,15 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(target) = resolve_tie_target(vm, args[0], true) else {
         return Ok(Value::UNDEF);
     };
-    let pkg_name = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let pkg_sym = vm.interner.intern(&pkg_name);
+    let pkg_sym = if let Some(cls) = args[1]
+        .as_blessable_or_target(&vm.heap)
+        .and_then(|id| vm.heap.blessed(id))
+    {
+        cls
+    } else {
+        let pkg_name = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+        vm.interner.intern(&pkg_name)
+    };
     let method_sym = match target {
         TieTarget::Scalar(_) => SymId::TIE_SCALAR,
         TieTarget::Array(_) => SymId::TIE_ARRAY,
@@ -4759,6 +4885,14 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     } else {
         vm.call_named_sub(pkg_sym, method_sym, margs, Context::Scalar)?
     };
+    if matches!(
+        target,
+        TieTarget::Array(id) | TieTarget::Hash(id)
+            if obj.as_blessable_or_target(&vm.heap) == Some(id)
+    ) {
+        vm.heap.release(obj);
+        return Err(vm.err_at("Self-ties of arrays and hashes are not supported"));
+    }
     match target {
         TieTarget::Scalar(cid) => vm.set_tied_scalar(cid, obj),
         TieTarget::Array(aid) => {
@@ -4793,13 +4927,17 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let untie_sym = vm.interner.intern("UNTIE");
     let old_opt = match target {
         TieTarget::Scalar(cid) => {
-            let cur = vm.get_tied_scalar(cid);
-            if let Some(obj) = cur {
-                if let Some(res) = call_tied_method_opt(vm, obj, untie_sym, &[], Context::Void) {
+            if let Some(obj) = vm.get_tied_scalar(cid) {
+                let inner_refs = count_tied_inner_refs(vm, obj);
+                let cnt_val = Value::from_i48_unchecked(inner_refs as i64);
+                if let Some(res) = call_tied_method_opt(vm, obj, untie_sym, &[cnt_val], Context::Void) {
                     let r = res?;
                     vm.heap.release(r);
                 }
                 vm.remove_tied_scalar(cid);
+                if inner_refs > 0 {
+                    warn_untie_inner_refs(vm, inner_refs);
+                }
             }
             return Ok(Value::ONE);
         }
@@ -4808,11 +4946,16 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         TieTarget::Handle(io_id) => vm.tied_handles.remove(&io_id),
     };
     if let Some(old) = old_opt {
-        if let Some(res) = call_tied_method_opt(vm, old, untie_sym, &[], Context::Void) {
+        let inner_refs = count_tied_inner_refs(vm, old);
+        let cnt_val = Value::from_i48_unchecked(inner_refs as i64);
+        if let Some(res) = call_tied_method_opt(vm, old, untie_sym, &[cnt_val], Context::Void) {
             let r = res?;
             vm.heap.release(r);
         }
         vm.heap.release(old);
+        if inner_refs > 0 {
+            warn_untie_inner_refs(vm, inner_refs);
+        }
     }
     Ok(Value::ONE)
 }
@@ -5078,6 +5221,15 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::UNDEF);
     }
+    if let Some(io_id) = resolve_io_id_ext(vm, args[0]) {
+        if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+            let read_sym = vm.interner.intern("READ");
+            return match call_tied_method_opt(vm, tie_obj, read_sym, &args[1..], Context::Scalar) {
+                Some(res) => res,
+                None => Ok(Value::UNDEF),
+            };
+        }
+    }
     let raw_len = args[2].to_i64(&vm.heap);
     if raw_len < 0 {
         return Err(vm.err_at("Negative length"));
@@ -5155,6 +5307,9 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
     };
+    if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+        return call_tied_syswrite(vm, tie_obj, args);
+    }
     let sv = read_scalar_arg(vm, args[1]);
     let req_off = args.get(3).map(|ov| ov.to_i64(&vm.heap));
     let req_len = if let Some(lv) = args.get(2).filter(|v| v.is_defined(&vm.heap)) {
@@ -7063,7 +7218,261 @@ fn vivify_unopened_tell_fh(vm: &mut Vm, fh: Value) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn call_tied_print(vm: &mut Vm, tie_obj: Value, add_nl: bool, args: &[Value]) -> VmResult<Value> {
+    let saved_ors = if add_nl {
+        let old = vm.get_global_scalar(SymId::MAIN, SymId::ORS);
+        vm.heap.retain(old);
+        let nl = Value::from_small_str("\n").unwrap();
+        vm.set_global_scalar(SymId::MAIN, SymId::ORS, nl);
+        Some(old)
+    } else {
+        None
+    };
+    let res = if args.is_empty() {
+        let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+        call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, &[u], Context::Scalar)
+    } else {
+        call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, args, Context::Scalar)
+    };
+    if let Some(old) = saved_ors {
+        vm.set_global_scalar(SymId::MAIN, SymId::ORS, old);
+        vm.heap.release(old);
+    }
+    match res {
+        Some(r) => r,
+        None => Ok(Value::ONE),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn call_tied_syswrite(vm: &mut Vm, tie_obj: Value, args: &[Value]) -> VmResult<Value> {
+    let write_sym = vm.interner.intern("WRITE");
+    let sv = read_scalar_arg(vm, args[1]);
+    let mut extra = Vec::with_capacity(3);
+    extra.push(sv);
+    let mut alloc_len: Option<Value> = None;
+    if args.len() >= 3 {
+        extra.push(args[2]);
+        if args.len() >= 4 {
+            extra.push(args[3]);
+        }
+    } else {
+        let s = sv.to_perl_string(&vm.heap, &vm.interner);
+        let blen = perl_str_to_raw_bytes(&s, crate::stdlib::is_utf8_flagged(vm, sv)).len() as i64;
+        let lv = Value::from_i64(blen, &mut vm.heap);
+        alloc_len = Some(lv);
+        extra.push(lv);
+    }
+    let res = call_tied_method_opt(vm, tie_obj, write_sym, &extra, Context::Scalar);
+    if let Some(lv) = alloc_len {
+        vm.heap.release(lv);
+    }
+    match res {
+        Some(r) => r,
+        None => Ok(Value::UNDEF),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn count_tied_inner_refs(vm: &Vm, obj: Value) -> usize {
+    let Some(obj_id) = obj.as_heap() else {
+        return 0;
+    };
+    let mut extra = vm.heap.rc_of(obj_id).saturating_sub(1);
+    if let Some(HeapObj::Ref(tid)) = vm.heap.get(obj_id) {
+        extra = extra.saturating_add(vm.heap.rc_of(*tid).saturating_sub(1));
+    }
+    extra as usize
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_untie_warning_enabled(vm: &Vm) -> bool {
+    let wflag = vm
+        .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
+        .is_truthy(&vm.heap);
+    let Some(wsym) = vm.interner.get("warnings") else {
+        return wflag;
+    };
+    let classify = |b: &crate::bytecode::CompiledSub| -> Option<bool> {
+        for op in &b.ops {
+            if let crate::bytecode::Op::UseModule {
+                negated,
+                mod_sym,
+                has_args,
+            } = *op
+            {
+                if mod_sym == wsym {
+                    if !has_args
+                        || b.const_strs
+                            .iter()
+                            .any(|s| matches!(s.as_str(), "untie" | "all"))
+                    {
+                        return Some(!negated);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let (func_id, _) = vm.current_callsite_key();
+    let Some(sub) = vm.subs.get(func_id as usize) else {
+        return wflag;
+    };
+    if sub.hint_ranges.len() <= 1 {
+        let cur_line = vm.current_line();
+        let mut state: Option<bool> = None;
+        for b in &vm.subs {
+            if b.id > sub.id && b.file == sub.file {
+                let bline = b.lines.iter().copied().find(|&l| l > 0).unwrap_or(0);
+                if bline <= cur_line {
+                    if let Some(st) = classify(b) {
+                        state = Some(st);
+                    }
+                }
+            }
+        }
+        return state.unwrap_or(wflag);
+    }
+    eval_hint_pragma_at_callsite(vm, wflag, classify)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn warn_untie_inner_refs(vm: &mut Vm, inner_refs: usize) {
+    if is_untie_warning_enabled(vm) {
+        let msg = format!(
+            "untie attempted while {} inner references still exist at {} line {}.\n",
+            inner_refs,
+            vm.current_file(),
+            vm.current_line()
+        );
+        let _ = vm.emit_runtime_warning(msg);
+    }
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn sync_std_fds_for_exec(vm: &Vm) {
+    extern "C" {
+        fn dup(oldfd: i32) -> i32;
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    let syms = [SymId::STDIN, SymId::STDOUT, SymId::STDERR];
+    let mut srcs = [-1i32; 3];
+    for (target_fd, &sym) in syms.iter().enumerate() {
+        if let Some(io_id) = vm.get_std_io(sym) {
+            if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+                if let Some(fd) = io.fileno() {
+                    if fd >= 0 && fd != target_fd as i32 {
+                        srcs[target_fd] = fd;
+                    }
+                }
+            }
+        }
+    }
+    // Avoid clobbering a source fd in 0..3 that is still needed for a later target_fd.
+    let mut temp_fds = [-1i32; 3];
+    for i in 0..3 {
+        let s = srcs[i];
+        if s >= 0 && s < 3 && (s as usize) > i {
+            let d = unsafe { dup(s) };
+            if d >= 0 {
+                srcs[i] = d;
+                temp_fds[i] = d;
+            }
+        }
+    }
+    for (target_fd, &src_fd) in srcs.iter().enumerate() {
+        if src_fd >= 0 {
+            unsafe {
+                let _ = dup2(src_fd, target_fd as i32);
+            }
+        }
+    }
+    for &tfd in &temp_fds {
+        if tfd >= 0 {
+            unsafe {
+                let _ = close(tfd);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ensure_basetime_init(vm: &mut Vm) {
+    let basetime_sym = vm.interner.intern("^T");
+    let bt_val = vm.get_global_scalar(SymId::MAIN, basetime_sym);
+    if !bt_val.is_defined(&vm.heap) {
+        let secs = crate::platform::unix_time_secs();
+        vm.set_global_scalar(SymId::MAIN, basetime_sym, Value::from_i48_unchecked(secs));
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn warn_substr_ref_lvalue(vm: &mut Vm) {
+    let wmask = vm.caller_warnings_mask(0);
+    if (wmask & crate::bytecode::warn_flags::MISC) != 0
+        || vm
+            .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
+            .is_truthy(&vm.heap)
+    {
+        let msg = vm.err_at("Attempt to use reference as lvalue in substr");
+        let _ = vm.emit_runtime_warning(msg);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_ascii_locale_mode(vm: &Vm, v: Value) -> bool {
+    vm.cur_use_locale()
+        && !crate::regex_engine::is_locale_utf8()
+        && !crate::stdlib::is_utf8_flagged(vm, v)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn case_convert_bytes_mode(vm: &Vm, v: Value, s: &str, mode: u8) -> String {
+    let is_utf8 = crate::stdlib::is_utf8_flagged(vm, v) || s.chars().any(|c| (c as u32) > 0xFF);
+    let mut raw = perl_str_to_raw_bytes(s, is_utf8);
+    match mode {
+        0 => raw.make_ascii_lowercase(),
+        1 => raw.make_ascii_uppercase(),
+        2 => {
+            if let Some(b) = raw.first_mut() {
+                b.make_ascii_lowercase();
+            }
+        }
+        3 => {
+            if let Some(b) = raw.first_mut() {
+                b.make_ascii_uppercase();
+            }
+        }
+        _ => {}
+    }
+    raw_bytes_to_perl_str(&raw)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn do_stat_resolve(vm: &mut Vm, operand: Value, is_lstat: bool, is_tb: bool) -> StatOutcome {
+    ensure_basetime_init(vm);
     if is_underscore_handle(vm, operand) {
         let cached = LAST_STAT.with(|c| c.borrow().clone());
         if is_lstat && cached.has_stat_type && !cached.was_lstat {
@@ -9881,36 +10290,56 @@ fn decode_one_perl_utf8(vm: &mut Vm, bytes: &[u8], pos: &mut usize) -> Option<u6
         consumed += 1;
     }
     *pos += consumed;
-    if let Some(k) = non_cont_at {
-        let bad_hex: String = bytes[start..start + k + 1]
+    let is_short = avail < expected_len;
+    if is_short || non_cont_at.is_some() {
+        let shown_end = (start + expected_len).min(bytes.len());
+        let bad_hex: String = bytes[start..shown_end]
             .iter()
             .map(|b| format!("\\x{:02x}", b))
             .collect();
-        warn_malformed(
-            vm,
-            format!(
-                "{} (unexpected non-continuation byte 0x{:02x}, immediately after start byte 0x{:02x}; need {} bytes, got {})",
-                bad_hex, bytes[start + k], b0, expected_len, k
-            ),
-        );
-        return Some(0xFFFD);
-    }
-    if avail < expected_len {
-        let bad_hex: String = bytes[start..bytes.len()]
-            .iter()
-            .map(|b| format!("\\x{:02x}", b))
-            .collect();
-        warn_malformed(
-            vm,
-            format!(
-                "{} ({} byte{}, need {}, after start byte 0x{:02x})",
-                bad_hex,
-                avail,
-                if avail == 1 { "" } else { "s" },
-                expected_len,
-                b0
-            ),
-        );
+        if is_short {
+            warn_malformed(
+                vm,
+                format!(
+                    "{} (too short; {} byte{} available, need {})",
+                    bad_hex,
+                    avail,
+                    if avail == 1 { "" } else { "s" },
+                    expected_len
+                ),
+            );
+        }
+        if let Some(k) = non_cont_at {
+            let pos_desc = if k == 1 {
+                "immediately".to_owned()
+            } else {
+                format!("{} bytes", k)
+            };
+            warn_malformed(
+                vm,
+                format!(
+                    "{} (unexpected non-continuation byte 0x{:02x}, {} after start byte 0x{:02x}; need {} bytes, got {})",
+                    bad_hex, bytes[start + k], pos_desc, b0, expected_len, k
+                ),
+            );
+        }
+        let rem_bits = (expected_len - consumed) * 6;
+        if rem_bits < 64 {
+            let max_cp = (cp << rem_bits) | ((1u64 << rem_bits) - 1);
+            if max_cp < min_cp {
+                let pfx_hex: String = bytes[start..start + consumed]
+                    .iter()
+                    .map(|b| format!("\\x{:02x}", b))
+                    .collect();
+                warn_malformed(
+                    vm,
+                    format!(
+                        "{} (any UTF-8 sequence that starts with \"{}\" is overlong which can and should be represented with a different, shorter sequence)",
+                        bad_hex, pfx_hex
+                    ),
+                );
+            }
+        }
         return Some(0xFFFD);
     }
     if cp < min_cp {
