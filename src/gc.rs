@@ -37,15 +37,23 @@ pub struct ObjHeader {
     pub color: GcColor,
     pub buffered: bool,
     pub destroying: bool,
-    /// Cached encoding state for `HeapObj::Str`:
+    /// Cached encoding state for `HeapObj::Str` in low 5 bits (`ASCII_STATE_MASK = 0x1F`):
     /// `0` = unknown, `1` = pure ASCII, `2` = UTF-8 wide (has char > 0xFF),
     /// `3` = Latin-1 high (0x80..=0xFF only), `4` = Latin-1 high cached in TLS syswrite table.
-    /// Automatically reset to `0` by `Heap::get_mut`/`slot_mut` on any mutation.
+    /// High 3 bits pack semantic Perl SV flags with ZERO memory overhead:
+    /// - Bit 5 (`0x20`): `FLAG_VSTRING` (magic v-string)
+    /// - Bit 6 (`0x40`): `FLAG_UTF8` (explicit `SvUTF8` flag)
+    /// - Bit 7 (`0x80`): `FLAG_TAINTED` (tainted SV under `-T`/`-t`)
     /// Fits in the 1-byte trailing struct padding (zero memory overhead).
     pub ascii_state: u8,
 }
 
 impl ObjHeader {
+    pub const ASCII_STATE_MASK: u8 = 0x1F;
+    pub const FLAG_VSTRING: u8 = 0x20;
+    pub const FLAG_UTF8: u8 = 0x40;
+    pub const FLAG_TAINTED: u8 = 0x80;
+
     #[inline]
     pub const fn new(rc: u32, gen: u32) -> Self {
         Self {
@@ -56,6 +64,63 @@ impl ObjHeader {
             buffered: false,
             destroying: false,
             ascii_state: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn ascii_state(&self) -> u8 {
+        self.ascii_state & Self::ASCII_STATE_MASK
+    }
+
+    #[inline]
+    pub fn set_ascii_state(&mut self, st: u8) {
+        self.ascii_state = (self.ascii_state & !Self::ASCII_STATE_MASK) | (st & Self::ASCII_STATE_MASK);
+    }
+
+    #[inline]
+    pub fn clear_ascii_state(&mut self) {
+        self.ascii_state &= !Self::ASCII_STATE_MASK;
+    }
+
+    #[inline]
+    pub const fn is_vstring(&self) -> bool {
+        (self.ascii_state & Self::FLAG_VSTRING) != 0
+    }
+
+    #[inline]
+    pub fn set_vstring(&mut self, v: bool) {
+        if v {
+            self.ascii_state |= Self::FLAG_VSTRING;
+        } else {
+            self.ascii_state &= !Self::FLAG_VSTRING;
+        }
+    }
+
+    #[inline]
+    pub const fn is_utf8(&self) -> bool {
+        (self.ascii_state & Self::FLAG_UTF8) != 0
+    }
+
+    #[inline]
+    pub fn set_utf8(&mut self, v: bool) {
+        if v {
+            self.ascii_state |= Self::FLAG_UTF8;
+        } else {
+            self.ascii_state &= !Self::FLAG_UTF8;
+        }
+    }
+
+    #[inline]
+    pub const fn is_tainted(&self) -> bool {
+        (self.ascii_state & Self::FLAG_TAINTED) != 0
+    }
+
+    #[inline]
+    pub fn set_tainted(&mut self, v: bool) {
+        if v {
+            self.ascii_state |= Self::FLAG_TAINTED;
+        } else {
+            self.ascii_state &= !Self::FLAG_TAINTED;
         }
     }
 
@@ -141,6 +206,7 @@ pub struct IoObj {
     pub is_eof_reached: bool,
     pub had_read: bool,
     read_chunk_cap: usize,
+    pub last_bad_utf8_byte: Option<u8>,
     #[cfg(not(target_arch = "wasm32"))]
     pub pending_perms: Option<std::fs::Permissions>,
 }
@@ -188,6 +254,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -212,6 +279,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -236,6 +304,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -263,6 +332,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -293,6 +363,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -317,6 +388,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -343,6 +415,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -378,6 +451,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -412,6 +486,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -437,6 +512,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -462,6 +538,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -487,6 +564,7 @@ impl IoObj {
             is_eof_reached: false,
             had_read: false,
             read_chunk_cap: 0,
+            last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
         }
@@ -1201,7 +1279,7 @@ impl IoObj {
     }
 
     #[inline]
-    fn decode_bytes_vec(&self, bytes: Vec<u8>) -> String {
+    fn decode_bytes_vec(&mut self, bytes: Vec<u8>) -> String {
         let s = if self.is_raw_layer() {
             if bytes.is_ascii() {
                 unsafe { String::from_utf8_unchecked(bytes) }
@@ -1209,6 +1287,13 @@ impl IoObj {
                 bytes.into_iter().map(|b| b as char).collect()
             }
         } else {
+            if self.utf8_layer {
+                if let Err(e) = std::str::from_utf8(&bytes) {
+                    if self.last_bad_utf8_byte.is_none() {
+                        self.last_bad_utf8_byte = bytes.get(e.valid_up_to()).copied();
+                    }
+                }
+            }
             bytes_to_string_lossy(bytes)
         };
         if self.crlf_layer && s.contains("\r\n") {
@@ -1219,17 +1304,30 @@ impl IoObj {
     }
 
     #[inline]
-    fn decode_bytes_slice(&self, slice: &[u8]) -> String {
-        let s = if self.is_raw_layer() {
+    fn decode_bytes_slice_parts(
+        is_raw: bool,
+        utf8_layer: bool,
+        crlf_layer: bool,
+        bad_utf8: &mut Option<u8>,
+        slice: &[u8],
+    ) -> String {
+        let s = if is_raw {
             if slice.is_ascii() {
                 unsafe { std::str::from_utf8_unchecked(slice) }.to_owned()
             } else {
                 slice.iter().map(|&b| b as char).collect()
             }
         } else {
+            if utf8_layer {
+                if let Err(e) = std::str::from_utf8(slice) {
+                    if bad_utf8.is_none() {
+                        *bad_utf8 = slice.get(e.valid_up_to()).copied();
+                    }
+                }
+            }
             String::from_utf8_lossy(slice).into_owned()
         };
-        if self.crlf_layer && s.contains("\r\n") {
+        if crlf_layer && s.contains("\r\n") {
             s.replace("\r\n", "\n")
         } else {
             s
@@ -1237,10 +1335,17 @@ impl IoObj {
     }
 
     #[inline]
-    fn push_decoded_slice(&self, dst: &mut String, slice: &[u8]) {
-        if self.raw_is_ascii {
+    fn push_decoded_slice_parts(
+        raw_is_ascii: bool,
+        is_raw: bool,
+        utf8_layer: bool,
+        bad_utf8: &mut Option<u8>,
+        dst: &mut String,
+        slice: &[u8],
+    ) {
+        if raw_is_ascii {
             unsafe { dst.as_mut_vec().extend_from_slice(slice) };
-        } else if self.is_raw_layer() {
+        } else if is_raw {
             dst.reserve(slice.len());
             for &b in slice {
                 dst.push(b as char);
@@ -1248,6 +1353,13 @@ impl IoObj {
         } else if let Ok(s) = std::str::from_utf8(slice) {
             dst.push_str(s);
         } else {
+            if utf8_layer {
+                if let Err(e) = std::str::from_utf8(slice) {
+                    if bad_utf8.is_none() {
+                        *bad_utf8 = slice.get(e.valid_up_to()).copied();
+                    }
+                }
+            }
             dst.push_str(&String::from_utf8_lossy(slice));
         }
     }
@@ -1300,7 +1412,16 @@ impl IoObj {
                 let avail = &self.raw_buf[self.raw_pos..];
                 if let Some(pos) = memchr::memchr(b'\n', avail) {
                     let take = pos + 1;
-                    let s = self.decode_bytes_slice(&avail[..take]);
+                    let is_raw = self.is_raw_layer();
+                    let utf8_layer = self.utf8_layer;
+                    let crlf_layer = self.crlf_layer;
+                    let s = Self::decode_bytes_slice_parts(
+                        is_raw,
+                        utf8_layer,
+                        crlf_layer,
+                        &mut self.last_bad_utf8_byte,
+                        &self.raw_buf[self.raw_pos..self.raw_pos + take],
+                    );
                     self.raw_pos += take;
                     if self.raw_pos == self.raw_buf.len() {
                         self.raw_buf.clear();
@@ -1525,8 +1646,17 @@ impl IoObj {
                 let avail = &self.raw_buf[self.raw_pos..];
                 if let Some(pos) = memchr::memchr(b'\n', avail) {
                     let take = pos + 1;
-                    let slice = &avail[..take];
-                    self.push_decoded_slice(dst, slice);
+                    let is_raw = self.is_raw_layer();
+                    let raw_is_ascii = self.raw_is_ascii;
+                    let utf8_layer = self.utf8_layer;
+                    Self::push_decoded_slice_parts(
+                        raw_is_ascii,
+                        is_raw,
+                        utf8_layer,
+                        &mut self.last_bad_utf8_byte,
+                        dst,
+                        &self.raw_buf[self.raw_pos..self.raw_pos + take],
+                    );
                     self.raw_pos += take;
                     if self.raw_pos == self.raw_buf.len() {
                         self.raw_buf.clear();
@@ -1536,7 +1666,17 @@ impl IoObj {
                     self.lineno += 1; self.had_read = true;
                     return Ok(true);
                 }
-                self.push_decoded_slice(dst, avail);
+                let is_raw = self.is_raw_layer();
+                let raw_is_ascii = self.raw_is_ascii;
+                let utf8_layer = self.utf8_layer;
+                Self::push_decoded_slice_parts(
+                    raw_is_ascii,
+                    is_raw,
+                    utf8_layer,
+                    &mut self.last_bad_utf8_byte,
+                    dst,
+                    &self.raw_buf[self.raw_pos..],
+                );
                 self.raw_buf.clear();
                 self.raw_pos = 0;
                 self.raw_is_ascii = false;
@@ -1614,6 +1754,9 @@ impl IoObj {
                 self.raw_pos += take;
             } else {
                 all_valid = false;
+                if self.last_bad_utf8_byte.is_none() {
+                    self.last_bad_utf8_byte = Some(slice[0]);
+                }
                 out.push(slice[0] as char);
                 self.raw_pos += 1;
             }
@@ -4299,7 +4442,7 @@ impl Heap {
         }
         self.slots.get_mut(id.0 as usize).and_then(|s| {
             s.as_mut().map(|slot| {
-                slot.header.ascii_state = 0;
+                slot.header.clear_ascii_state();
                 &mut slot.obj
             })
         })
@@ -4317,7 +4460,7 @@ impl Heap {
         }
         self.slots.get_mut(id.0 as usize).and_then(|s| {
             s.as_mut().map(|slot| {
-                slot.header.ascii_state = 0;
+                slot.header.clear_ascii_state();
                 slot
             })
         })
@@ -4333,7 +4476,7 @@ impl Heap {
         }
         let (oc, nc, is_ascii, new_len) = {
             let slot = self.slots.get_mut(id.0 as usize)?.as_mut()?;
-            let prev = slot.header.ascii_state;
+            let prev = slot.header.ascii_state();
             let HeapObj::Str(ref mut s) = slot.obj else {
                 return None;
             };
@@ -4346,7 +4489,7 @@ impl Heap {
             } else {
                 0
             };
-            slot.header.ascii_state = next_state;
+            slot.header.set_ascii_state(next_state);
             (oc, nc, next_state == 1, s.len())
         };
         if nc != oc {
@@ -4469,7 +4612,7 @@ impl Heap {
     #[inline]
     pub fn str_encoding_state(&mut self, id: GcId) -> Option<u8> {
         let slot = self.slots.get_mut(id.0 as usize)?.as_mut()?;
-        let st = slot.header.ascii_state;
+        let st = slot.header.ascii_state();
         if st != 0 {
             return Some(st);
         }
@@ -4484,7 +4627,7 @@ impl Heap {
                     let has_wide = s.as_bytes().iter().any(|&b| b >= 0xC4);
                     if has_wide { 2 } else { 3 }
                 };
-                slot.header.ascii_state = computed;
+                slot.header.set_ascii_state(computed);
                 Some(computed)
             }
             _ => None,
@@ -4493,13 +4636,56 @@ impl Heap {
 
     /// Mark a verified Latin-1 high-byte `HeapObj::Str` slot (`state == 3`) as cached in the TLS
     /// raw-byte syswrite cache (`state = 4`). Any subsequent mutation via `get_mut`/`slot_mut`
-    /// resets `ascii_state` back to `0`, invalidating the cache soundly.
+    /// resets the low 5 bits back to `0`, invalidating the cache soundly while preserving high flags.
     #[inline]
     pub fn mark_str_latin1_cached(&mut self, id: GcId) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
-            if slot.header.ascii_state == 3 {
-                slot.header.ascii_state = 4;
+            if slot.header.ascii_state() == 3 {
+                slot.header.set_ascii_state(4);
             }
+        }
+    }
+
+    #[inline]
+    pub fn is_vstring(&self, id: GcId) -> bool {
+        self.slot(id).is_some_and(|s| s.header.is_vstring())
+    }
+
+    #[inline]
+    pub fn set_vstring(&mut self, id: GcId, v: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+            slot.header.set_vstring(v);
+        }
+    }
+
+    #[inline]
+    pub fn alloc_vstring(&mut self, s: String) -> Value {
+        let id = self.alloc(HeapObj::Str(s));
+        self.set_vstring(id, true);
+        Value::from_heap(id)
+    }
+
+    #[inline]
+    pub fn is_utf8_flag(&self, id: GcId) -> bool {
+        self.slot(id).is_some_and(|s| s.header.is_utf8())
+    }
+
+    #[inline]
+    pub fn set_utf8_flag(&mut self, id: GcId, v: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+            slot.header.set_utf8(v);
+        }
+    }
+
+    #[inline]
+    pub fn is_tainted(&self, id: GcId) -> bool {
+        self.slot(id).is_some_and(|s| s.header.is_tainted())
+    }
+
+    #[inline]
+    pub fn set_tainted(&mut self, id: GcId, v: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+            slot.header.set_tainted(v);
         }
     }
 
@@ -4546,6 +4732,9 @@ impl Heap {
         match self.get(id) {
             Some(HeapObj::ScalarCell(inner)) => {
                 if let Some(inner_id) = inner.as_heap() {
+                    if self.is_vstring(inner_id) {
+                        return "VSTRING";
+                    }
                     if matches!(self.get(inner_id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _))) {
                         return "REF";
                     }
@@ -4558,6 +4747,7 @@ impl Heap {
                 }
                 "SCALAR"
             }
+            Some(HeapObj::Str(_)) if self.is_vstring(id) => "VSTRING",
             Some(o) => o.reftype_str(),
             None => "SCALAR",
         }
