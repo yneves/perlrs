@@ -1323,14 +1323,20 @@ impl IoObj {
                 bytes.into_iter().map(|b| b as char).collect()
             }
         } else {
-            if self.utf8_layer {
-                if let Err(e) = std::str::from_utf8(&bytes) {
-                    if self.last_bad_utf8_byte.is_none() {
-                        self.last_bad_utf8_byte = bytes.get(e.valid_up_to()).copied();
-                    }
+            match String::from_utf8(bytes) {
+                Ok(ok_s) => ok_s,
+                Err(e) if self.utf8_layer => {
+                    let raw = e.into_bytes();
+                    let mut out = String::with_capacity(raw.len() + 16);
+                    Self::push_utf8_preserving_malformed_cold(
+                        &mut self.last_bad_utf8_byte,
+                        &mut out,
+                        &raw,
+                    );
+                    out
                 }
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
             }
-            bytes_to_string_lossy(bytes)
         };
         if self.crlf_layer && s.contains("\r\n") {
             s.replace("\r\n", "\n")
@@ -1354,14 +1360,15 @@ impl IoObj {
                 slice.iter().map(|&b| b as char).collect()
             }
         } else {
-            if utf8_layer {
-                if let Err(e) = std::str::from_utf8(slice) {
-                    if bad_utf8.is_none() {
-                        *bad_utf8 = slice.get(e.valid_up_to()).copied();
-                    }
+            match std::str::from_utf8(slice) {
+                Ok(ok_s) => ok_s.to_owned(),
+                Err(_) if utf8_layer => {
+                    let mut out = String::with_capacity(slice.len() + 16);
+                    Self::push_utf8_preserving_malformed_cold(bad_utf8, &mut out, slice);
+                    out
                 }
+                Err(_) => String::from_utf8_lossy(slice).into_owned(),
             }
-            String::from_utf8_lossy(slice).into_owned()
         };
         if crlf_layer && s.contains("\r\n") {
             s.replace("\r\n", "\n")
@@ -1389,11 +1396,48 @@ impl IoObj {
         } else {
             match std::str::from_utf8(slice) {
                 Ok(s) => dst.push_str(s),
-                Err(e) => {
-                    if utf8_layer && bad_utf8.is_none() {
-                        *bad_utf8 = slice.get(e.valid_up_to()).copied();
-                    }
+                Err(_) if utf8_layer => {
+                    Self::push_utf8_preserving_malformed_cold(bad_utf8, dst, slice);
+                }
+                Err(_) => {
                     dst.push_str(&String::from_utf8_lossy(slice));
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn push_utf8_preserving_malformed_cold(
+        bad_utf8: &mut Option<u8>,
+        dst: &mut String,
+        mut rest: &[u8],
+    ) {
+        use std::fmt::Write;
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    dst.push_str(s);
+                    break;
+                }
+                Err(e) => {
+                    let v = e.valid_up_to();
+                    if v > 0 {
+                        dst.push_str(unsafe { std::str::from_utf8_unchecked(&rest[..v]) });
+                    }
+                    let elen = e.error_len().unwrap_or(rest.len() - v).max(1);
+                    for &b in &rest[v..v + elen] {
+                        if bad_utf8.is_none() {
+                            *bad_utf8 = Some(b);
+                        }
+                        let _ = write!(
+                            dst,
+                            "\u{10FFFE}\u{10FFFF}\u{10FFFE}{:X}\u{10FFFF}",
+                            0xDC00u32 | (b as u32)
+                        );
+                    }
+                    rest = &rest[v + elen..];
                 }
             }
         }
@@ -7330,11 +7374,11 @@ mod tests {
         io.utf8_layer = true;
 
         let l1 = io.read_record(Some("\n")).unwrap().unwrap();
-        assert_eq!(l1, "foo\u{FFFD}\n");
+        assert_eq!(l1, "foo\u{10FFFE}\u{10FFFF}\u{10FFFE}DCE4\u{10FFFF}\n");
         assert_eq!(io.last_bad_utf8_byte.take(), Some(0xE4));
 
         let l2 = io.read_record(Some("\n")).unwrap().unwrap();
-        assert_eq!(l2, "foo\u{FFFD}\n");
+        assert_eq!(l2, "foo\u{10FFFE}\u{10FFFF}\u{10FFFE}DCF6\u{10FFFF}\n");
         assert_eq!(io.last_bad_utf8_byte.take(), Some(0xF6));
 
         let l3 = io.read_record(Some("\n")).unwrap().unwrap();
@@ -7387,7 +7431,7 @@ mod tests {
         assert_eq!(line, "foo\u{00E4}\n");
         assert_eq!(io5.last_bad_utf8_byte, None);
         assert!(io5.read_line_into(&mut line).unwrap());
-        assert_eq!(line, "\u{FFFD}\n");
+        assert_eq!(line, "\u{10FFFE}\u{10FFFF}\u{10FFFE}DCF6\u{10FFFF}\n");
         assert_eq!(io5.last_bad_utf8_byte, Some(0xF6));
     }
 
