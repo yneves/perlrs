@@ -16017,6 +16017,13 @@ impl CompiledRegex {
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn set_raw_code_blocks(&mut self, blocks: Vec<(String, bool, bool)>) {
+        if let RegexBackend::Mini(prog) | RegexBackend::AnchoredGMini(prog) = &mut self.backend {
+            prog.raw_code_blocks = blocks;
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn exec_mini_with_eval(
         &self,
         text: &str,

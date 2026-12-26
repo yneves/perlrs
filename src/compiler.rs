@@ -22423,6 +22423,7 @@ impl<'a> Compiler<'a> {
                 func_id: fid,
                 is_postponed: cb.is_postponed,
                 is_cond: cb.is_cond,
+                raw_code: cb.raw_code.clone(),
             });
         }
         Ok(descs)
@@ -34245,7 +34246,7 @@ mod re_code_tests {
         let rcs = main.re_code_subs.as_ref().expect("re_code_subs populated");
         assert_eq!(rcs.len(), 1);
         assert_eq!(rcs[0].len(), 1);
-        let desc = rcs[0][0];
+        let desc = &rcs[0][0];
         assert!(!desc.is_postponed);
         assert!(!desc.is_cond);
         assert!(main.sub_protos.is_empty(), "re_code_subs func_id must NOT be duplicated in sub_protos");

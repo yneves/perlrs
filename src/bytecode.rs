@@ -941,11 +941,12 @@ pub struct ConstDedup {
 
 /// `Send` snapshot of a `CompiledSub` (dropping non-`Send` `Rc<CompiledRegex>` cache entries)
 /// for spawning isolated concurrent OS threads.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReCodeSubDesc {
     pub func_id: u32,
     pub is_postponed: bool,
     pub is_cond: bool,
+    pub raw_code: String,
 }
 
 /// Sentinel `CompiledSub::name` for inline `/(?{...})/` / `s/(?{...})//` code blocks.
@@ -2679,17 +2680,17 @@ mod tests {
         assert!(sub.re_code_subs.is_none());
         let r0 = sub.add_regex_spec("a".to_owned(), String::new());
         let r1 = sub.add_regex_spec("b\x01REEVAL:0\x01".to_owned(), "g".to_owned());
-        let d0 = ReCodeSubDesc { func_id: 7, is_postponed: false, is_cond: false };
-        let d1 = ReCodeSubDesc { func_id: 8, is_postponed: true, is_cond: false };
-        sub.set_re_code_subs(r1, vec![d0, d1]);
-        let fidx = sub.add_dyn_re_code_spec("im".to_owned(), vec![d1]);
+        let d0 = ReCodeSubDesc { func_id: 7, is_postponed: false, is_cond: false, raw_code: "1".to_owned() };
+        let d1 = ReCodeSubDesc { func_id: 8, is_postponed: true, is_cond: false, raw_code: "2".to_owned() };
+        sub.set_re_code_subs(r1, vec![d0.clone(), d1.clone()]);
+        let fidx = sub.add_dyn_re_code_spec("im".to_owned(), vec![d1.clone()]);
         assert_eq!(sub.const_strs[fidx as usize], "\x01RECODE:2:im");
         let snap = sub.snapshot_cold();
         let restored = CompiledSub::from_snapshot_cold(snap);
         let tbl = restored.re_code_subs.expect("re_code_subs preserved");
         assert_eq!(tbl.len(), 3);
         assert!(tbl[r0 as usize].is_empty());
-        assert_eq!(tbl[r1 as usize], vec![d0, d1]);
+        assert_eq!(tbl[r1 as usize], vec![d0, d1.clone()]);
         assert_eq!(tbl[2], vec![d1]);
     }
 

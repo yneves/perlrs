@@ -15300,7 +15300,7 @@ impl Vm {
         };
         let eff_pat = expanded_opt.as_deref().unwrap_or(&pat);
         self.check_re_compile_recursion_limit(eff_pat, flags)?;
-        let rx = if eff_pat.contains("\\N{") && self.active_charname_resolver_cb().is_some() {
+        let mut rx = if eff_pat.contains("\\N{") && self.active_charname_resolver_cb().is_some() {
             self.compile_regex_with_charname_hook(eff_pat, flags, true, true)?
         } else if eff_pat.contains("(?{")
             || eff_pat.contains("(??{")
@@ -15316,6 +15316,22 @@ impl Vm {
                 .get_or_compile(eff_pat, flags)
                 .map_err(|e| self.format_regex_compile_err(e))?
         };
+        if rx.raw_code_blocks().is_empty() {
+            if let Some(descs) = self.subs[fid]
+                .re_code_subs
+                .as_ref()
+                .and_then(|t| t.get(rx_idx as usize))
+                .filter(|d| !d.is_empty() && d.iter().any(|x| !x.raw_code.is_empty()))
+            {
+                let blocks: Vec<(String, bool, bool)> = descs
+                    .iter()
+                    .map(|d| (d.raw_code.clone(), d.is_postponed, d.is_cond))
+                    .collect();
+                if let Some(rx_mut) = Rc::get_mut(&mut rx) {
+                    rx_mut.set_raw_code_blocks(blocks);
+                }
+            }
+        }
         self.maybe_emit_regex_compile_warnings(&pat, flags)?;
         if self.re_debug {
             let is_utf8 = pat.as_bytes().iter().any(|&b| b >= 0xC4);
@@ -39555,6 +39571,7 @@ mod re_eval_lane4_tests {
             func_id: 2,
             is_postponed: true,
             is_cond: false,
+            raw_code: String::new(),
         }]]));
         let prog = crate::compiler::CompiledProgram {
             main_id: 0,
@@ -39603,6 +39620,7 @@ mod re_eval_lane4_tests {
             func_id: 1,
             is_postponed: false,
             is_cond: false,
+            raw_code: String::new(),
         }]]));
         let base_fid = vm.subs.len() as u32;
         host_sub.id = base_fid;
