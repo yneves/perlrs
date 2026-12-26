@@ -253,7 +253,30 @@ fn load_module_inner(
         }
         return Ok(());
     }
+    if !negated
+        && do_import
+        && args.is_none()
+        && caller_pkg == SymId::MAIN
+        && mod_name == "re"
+        && vm.re_loaded
+        && !vm.has_inc("re.pm")
+    {
+        let re_pkg = vm.interner.intern("re");
+        let pat_sym = vm.interner.intern("regexp_pattern");
+        if vm.find_sub_in_pkg(re_pkg, pat_sym).is_none() {
+            register_re_core_subs(vm, re_pkg);
+            return Ok(());
+        }
+    }
     load_module_slow(vm, mod_name, negated, args, caller_pkg, do_import)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn register_re_core_subs(vm: &mut Vm, pkg: SymId) {
+    register_native(vm, pkg, "is_regexp", re_is_regexp, false);
+    register_native(vm, pkg, "regexp_pattern", re_regexp_pattern, false);
 }
 
 #[cold]
@@ -314,7 +337,16 @@ fn load_module_slow(
         let mut loaded = false;
         let mut tried_native = is_non_searchable;
         for &entry in &inc_entries {
-            if let Some(hook_call) = resolve_inc_hook(vm, entry) {
+            let hook_call_opt = match resolve_inc_hook(vm, entry, &inc_key, do_import) {
+                Ok(h) => h,
+                Err(e) => {
+                    for &v in &inc_entries {
+                        vm.heap.release(v);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(hook_call) = hook_call_opt {
                 let fname_v = vm.heap.alloc_str(inc_key.clone());
                 let prev_hook = vm.in_inc_hook;
                 vm.in_inc_hook = true;
@@ -2190,6 +2222,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "re" => {
+            vm.re_loaded = true;
             register_native(vm, pkg, "import", re_import, false);
             register_native(vm, pkg, "unimport", re_unimport, false);
             register_native(vm, pkg, "is_regexp", re_is_regexp, false);
@@ -3136,6 +3169,20 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
                     if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
                         m.insert(k.to_owned(), val);
                     }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let val = vm.heap.alloc_str_slice("define");
+                if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                    m.insert("usensgetexecutablepath".to_owned(), val);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let val = vm.heap.alloc_str_slice("define");
+                if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                    m.insert("d_procselfexe".to_owned(), val);
                 }
             }
             register_native(vm, pkg, "import", config_import, false);
@@ -5044,14 +5091,27 @@ fn tm_diag(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     Ok(Value::ONE)
 }
 
+#[cold]
+#[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_is_regexp(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::FALSE);
     };
     let is_re = if let Some(tid) = v.as_ref_target(&vm.heap) {
-        matches!(vm.heap.get(tid), Some(HeapObj::Regex(_)))
-            || vm.heap.blessed(tid).map(|s| vm.interner.resolve(s) == "Regexp").unwrap_or(false)
+        let target_is_re = match vm.heap.get(tid) {
+            Some(HeapObj::Regex(_)) => true,
+            Some(HeapObj::ScalarCell(inner)) => inner
+                .as_heap()
+                .is_some_and(|iid| matches!(vm.heap.get(iid), Some(HeapObj::Regex(_)))),
+            _ => false,
+        };
+        target_is_re
+            || vm
+                .heap
+                .blessed(tid)
+                .map(|s| vm.interner.resolve(s) == "Regexp")
+                .unwrap_or(false)
     } else if let Some(id) = v.as_heap() {
         matches!(vm.heap.get(id), Some(HeapObj::Regex(_)))
     } else {
@@ -7191,15 +7251,16 @@ fn ucd_prop_invmap(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Valu
     }
 }
 
+#[cold]
+#[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn ucd_all_casefolds(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut top = crate::gc::PerlHash::new();
+    let mut utf8_buf = [0u8; 4];
     for cp in 0u32..=0x10FFFF {
         let Some(ch) = char::from_u32(cp) else { continue };
-        let folded: Vec<u32> = match ch {
-            '\u{00DF}' | '\u{1E9E}' => vec![b's' as u32, b's' as u32],
-            _ => ch.to_lowercase().map(|c| c as u32).collect(),
-        };
+        let folded_str = crate::value::perl_fc(ch.encode_utf8(&mut utf8_buf));
+        let folded: Vec<u32> = folded_str.chars().map(|c| c as u32).collect();
         if folded.len() == 1 && folded[0] == cp {
             continue;
         }
@@ -7211,7 +7272,15 @@ fn ucd_all_casefolds(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<
             .collect::<Vec<_>>()
             .join(" ");
         let status = if folded.len() > 1 { "F" } else { "C" };
-        let simple_hex = if folded.len() == 1 { full_hex.clone() } else { String::new() };
+        let simple_hex = if folded.len() == 1 {
+            full_hex.clone()
+        } else {
+            let mut lc = ch.to_lowercase();
+            match (lc.next(), lc.next()) {
+                (Some(sc), None) if (sc as u32) != cp => format!("{:04X}", sc as u32),
+                _ => String::new(),
+            }
+        };
         entry.insert("code".to_owned(), vm.heap.alloc_str(code_hex));
         entry.insert("status".to_owned(), vm.heap.alloc_str(status.to_owned()));
         entry.insert("mapping".to_owned(), vm.heap.alloc_str(full_hex.clone()));
@@ -7345,32 +7414,51 @@ fn read_inc_array(vm: &mut Vm) -> VmResult<Vec<Value>> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn resolve_inc_hook(vm: &mut Vm, entry: Value) -> Option<IncHookCall> {
-    let id = entry.as_heap()?;
+fn resolve_inc_hook(
+    vm: &mut Vm,
+    entry: Value,
+    inc_key: &str,
+    do_import: bool,
+) -> VmResult<Option<IncHookCall>> {
+    let Some(id) = entry.as_heap() else {
+        return Ok(None);
+    };
     match vm.heap.get(id) {
-        Some(HeapObj::Closure { .. }) => Some(IncHookCall { callee: entry }),
+        Some(HeapObj::Closure { .. }) => Ok(Some(IncHookCall { callee: entry })),
         Some(HeapObj::Ref(tid)) => {
             let tid = *tid;
             if let Some(pkg) = vm.heap.blessed(tid) {
                 let inc_sym = vm.interner.intern("INC");
                 let mro = vm.linear_isa(pkg);
-                let code = mro.iter().find_map(|&c| vm.find_sub_in_pkg(c, inc_sym))?;
-                return Some(IncHookCall { callee: code });
+                return Ok(mro
+                    .iter()
+                    .find_map(|&c| vm.find_sub_in_pkg(c, inc_sym))
+                    .map(|callee| IncHookCall { callee }));
             }
             if let Some(HeapObj::Array(arr)) = vm.heap.get(tid) {
-                if let Some(&first) = arr.first() {
-                    if first
-                        .as_heap()
-                        .and_then(|fid| vm.heap.get(fid))
-                        .is_some_and(|o| matches!(o, HeapObj::Closure { .. }))
-                    {
-                        return Some(IncHookCall { callee: first });
-                    }
+                let first = arr.first().copied().unwrap_or(Value::UNDEF);
+                if first
+                    .as_heap()
+                    .and_then(|fid| vm.heap.get(fid))
+                    .is_some_and(|o| matches!(o, HeapObj::Closure { .. }))
+                {
+                    return Ok(Some(IncHookCall { callee: first }));
                 }
+                let reason = if !first.is_defined(&vm.heap) {
+                    "Can't use an undefined value as a subroutine reference"
+                } else {
+                    "Not a CODE reference"
+                };
+                if do_import {
+                    return Err(vm.err_at(reason));
+                }
+                // Prefix with "Can't locate <mod>: " so `exec_require_module_op` does not
+                // poison `$INC{$mod} = undef` before any module file was opened/compiled.
+                return Err(vm.err_at(&format!("Can't locate {}: {}", inc_key, reason)));
             }
-            None
+            Ok(None)
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 

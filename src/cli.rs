@@ -62,6 +62,7 @@ pub struct RunConfig {
     pub gc_stats: bool,
     pub disasm: bool,
     pub debug_flags: u32,
+    pub debug_switch_seen: bool,
     pub perl5db_code: Option<String>,
 }
 
@@ -371,6 +372,7 @@ impl RunConfig {
                     }
                     'D' => {
                         let rest: String = chars[j + 1..].iter().collect();
+                        cfg.debug_switch_seen = true;
                         cfg.debug_flags |= parse_debug_switch(&rest);
                         break;
                     }
@@ -530,6 +532,7 @@ impl RunConfig {
             self.debugger_threaded = true;
         }
         self.debug_flags |= sb.debug_flags;
+        self.debug_switch_seen |= sb.debug_switch_seen;
         // Per perl.c: each -I on the #! line unshifts onto @INC ahead of CLI -I / PERL5LIB.
         for dir in sb.inc_dirs {
             self.inc_dirs.insert(0, dir);
@@ -1102,6 +1105,7 @@ fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> 
         cfg.debugger_threaded = true;
     }
     cfg.debug_flags |= opt.debug_flags;
+    cfg.debug_switch_seen |= opt.debug_switch_seen;
     // Per perl.c: each -I in PERL5OPT unshifts onto @INC ahead of CLI -I dirs.
     for dir in opt.inc_dirs {
         cfg.inc_dirs.insert(0, dir);
@@ -1556,25 +1560,9 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         }
     }
 
-    // Initialize `$^D` (and `$re::_DEBUG = 1` when `-Dr` / bit 512 is set)
-    if cfg.debug_flags != 0 {
-        let d_sym = vm.interner.intern("^D");
-        vm.set_global_scalar(
-            SymId::MAIN,
-            d_sym,
-            crate::value::Value::from_i48_unchecked(cfg.debug_flags as i64),
-        );
-        if (cfg.debug_flags & 512) != 0 {
-            vm.re_debug = true;
-            let re_pkg = vm.interner.intern("re");
-            let dbg_sym = vm.interner.intern("_DEBUG");
-            vm.set_global_scalar(
-                re_pkg,
-                dbg_sym,
-                crate::value::Value::from_i48_unchecked(1),
-            );
-        }
-    }
+    // Initialize `$^D` (and `$re::_DEBUG = 1` when `-Dr` / bit 512 is set),
+    // warning on non-`-Dr` `-D` switches like `-Dt` / bare `-D`.
+    apply_debug_flags(vm, cfg);
 
     if cfg.warnings {
         let warn_val = crate::value::Value::from_i48_unchecked(1);
@@ -2352,6 +2340,38 @@ fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn apply_debug_flags(vm: &mut Vm, cfg: &RunConfig) {
+    if cfg.debug_switch_seen && (cfg.debug_flags == 0 || (cfg.debug_flags & !512) != 0) {
+        const MSG: &[u8] = b"Recompile perl with -DDEBUGGING to use -D switch\n";
+        if let Some(buf) = vm.capture_stderr.as_mut() {
+            buf.extend_from_slice(MSG);
+        } else {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
+        }
+    }
+    if cfg.debug_flags != 0 {
+        let d_sym = vm.interner.intern("^D");
+        vm.set_global_scalar(
+            SymId::MAIN,
+            d_sym,
+            crate::value::Value::from_i48_unchecked(cfg.debug_flags as i64),
+        );
+        if (cfg.debug_flags & 512) != 0 {
+            vm.re_debug = true;
+            let re_pkg = vm.interner.intern("re");
+            let dbg_sym = vm.interner.intern("_DEBUG");
+            vm.set_global_scalar(
+                re_pkg,
+                dbg_sym,
+                crate::value::Value::from_i48_unchecked(1),
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_debug_switch(rest: &str) -> u32 {
     if rest.is_empty() {
         return 0;
@@ -2657,6 +2677,51 @@ mod tests {
         let mut cfg = RunConfig::default();
         apply_perl5opt_str(&mut cfg, "-Dr").expect("PERL5OPT=-Dr should parse");
         assert_eq!(cfg.debug_flags, 512);
+
+        let run_dt = execute_captured(
+            &["-Dt".to_owned(), "-e".to_owned(), "1".to_owned()],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(run_dt.exit_code, 0);
+        assert_eq!(
+            run_dt.stderr,
+            "Recompile perl with -DDEBUGGING to use -D switch\n"
+        );
+    }
+
+    #[test]
+    fn stdlib_re_lazy_inc_is_regexp_and_config_exe_path() {
+        let re_run = execute_captured(
+            &[
+                "-e".to_owned(),
+                "my $d = defined &re::is_regexp ? 1 : 0; \
+                 my $before = exists $INC{'re.pm'} ? 1 : 0; \
+                 require re; \
+                 my $after = exists $INC{'re.pm'} ? 1 : 0; \
+                 my $x = qr/x/; my $y = $$x; my $z = \\$y; my $w = \\$x; \
+                 print join(',', $d, $before, $after, \
+                     re::is_regexp($z) ? 1 : 0, re::is_regexp($w) ? 1 : 0);"
+                    .to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(re_run.exit_code, 0, "stderr={:?}", re_run.stderr);
+        assert_eq!(re_run.stdout, "1,0,1,1,0");
+
+        #[cfg(target_os = "macos")]
+        {
+            let v_run = execute_captured(&["-V:usensgetexecutablepath".to_owned()], b"", Some(4096));
+            assert_eq!(v_run.exit_code, 0);
+            assert_eq!(v_run.stdout, "usensgetexecutablepath='define';\n");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let v_run = execute_captured(&["-V:d_procselfexe".to_owned()], b"", Some(4096));
+            assert_eq!(v_run.exit_code, 0);
+            assert_eq!(v_run.stdout, "d_procselfexe='define';\n");
+        }
     }
 
     #[test]
