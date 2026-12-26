@@ -93,8 +93,8 @@ impl ObjHeader {
         self.ascii_state &= !Self::ASCII_STATE_MASK;
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub const fn is_format(&self) -> bool {
         (self.ascii_state & Self::FLAG_FORMAT) != 0
     }
@@ -109,8 +109,8 @@ impl ObjHeader {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub const fn is_lvalue(&self) -> bool {
         (self.ascii_state & Self::FLAG_LVALUE) != 0
     }
@@ -131,8 +131,8 @@ impl ObjHeader {
         (self.ascii_state & Self::FLAG_VSTRING) != 0
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn set_vstring(&mut self, v: bool) {
         if v {
             self.ascii_state |= Self::FLAG_VSTRING;
@@ -284,7 +284,8 @@ impl IoObj {
     pub const PERLIO_F_OPEN: u32 = 0x0000_0200;
     pub const PERLIO_F_UTF8: u32 = 0x0000_8000;
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn default_layers() -> Vec<(String, Option<String>, u32)> {
         vec![
             ("unix".to_owned(), None, Self::PERLIO_F_OPEN),
@@ -398,12 +399,14 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_in_memory_read(data: Vec<u8>) -> Self {
         Self::from_in_memory_read_at(data, 0)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_in_memory_read_at(data: Vec<u8>, pos: u64) -> Self {
         let mut cursor = Cursor::new(data);
         cursor.set_position(pos);
@@ -431,7 +434,8 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_in_memory_write(target_cell: Option<GcId>) -> Self {
         Self {
             inner: IoInner::InMemoryWrite(Vec::new(), target_cell),
@@ -486,7 +490,8 @@ impl IoObj {
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_raw_fd(fd: i32, readable: bool, writable: bool) -> Self {
         let mode = match (readable, writable) {
             (true, true) => "+<",
@@ -523,7 +528,8 @@ impl IoObj {
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_raw_fd_borrowed(fd: i32, readable: bool, writable: bool) -> Self {
         let mut obj = Self::from_raw_fd(fd, readable, writable);
         if let IoInner::RawFd { ref mut owned, .. } = obj.inner {
@@ -533,7 +539,8 @@ impl IoObj {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_tcp_listener(listener: TcpListener) -> Self {
         Self {
             inner: IoInner::TcpListener(listener),
@@ -560,7 +567,8 @@ impl IoObj {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_tcp_stream(stream: TcpStream) -> Self {
         Self {
             inner: IoInner::TcpStream(stream),
@@ -587,7 +595,8 @@ impl IoObj {
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_unix_listener(listener: UnixListener) -> Self {
         Self {
             inner: IoInner::UnixListener(listener),
@@ -614,7 +623,8 @@ impl IoObj {
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn from_unix_stream(stream: UnixStream) -> Self {
         Self {
             inner: IoInner::UnixStream(stream),
@@ -640,9 +650,8 @@ impl IoObj {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn binmode_layer(&mut self, layer: &str) -> Result<(), (i32, String)> {
         let trimmed = layer.trim();
         if trimmed.is_empty() {
@@ -740,7 +749,8 @@ impl IoObj {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn fileno(&self) -> Option<i32> {
         match &self.inner {
             IoInner::Stdin => Some(0),
@@ -834,7 +844,8 @@ impl IoObj {
     }
 
     /// Duplicate this handle (`>&` / `<&`).
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn dup_handle(&mut self, readable: bool, writable: bool) -> std::io::Result<Self> {
         let _ = (readable, writable);
         let _ = self.flush_write();
@@ -1067,7 +1078,8 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn sysread_into_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -1151,7 +1163,8 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn sysseek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
         let sf = match whence {
             0 => SeekFrom::Start(u64::try_from(pos).map_err(|_| {
@@ -1185,7 +1198,8 @@ impl IoObj {
     }
 
     /// Buffered Perl `seek`: repositions stream and clears PerlIO EOF state on success.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn seek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
         let adj_pos = if whence == 1 {
             pos.saturating_sub(self.buffered_len() as i64)
@@ -1199,7 +1213,8 @@ impl IoObj {
         Ok(off)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn tell_pos(&mut self) -> std::io::Result<u64> {
         let raw = match &mut self.inner {
             IoInner::File(f) => f.stream_position()?,
@@ -1221,7 +1236,8 @@ impl IoObj {
         Ok(raw.saturating_sub(self.buffered_len() as u64))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn is_at_eof(&mut self) -> bool {
         if matches!(self.inner, IoInner::Closed) {
             return true;
@@ -1317,7 +1333,8 @@ impl IoObj {
         Ok(Some(b))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn read_some(&mut self, max: usize) -> std::io::Result<Vec<u8>> {
         if max == 0 {
             return Ok(Vec::new());
@@ -1363,14 +1380,14 @@ impl IoObj {
         Ok(buf)
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn is_raw_layer(&self) -> bool {
         !self.utf8_layer
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn decode_bytes_vec(&mut self, bytes: Vec<u8>) -> String {
         let s = if self.is_raw_layer() {
             if bytes.is_ascii() {
@@ -1400,8 +1417,8 @@ impl IoObj {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn decode_bytes_slice_parts(
         is_raw: bool,
         crlf_layer: bool,
@@ -1616,7 +1633,8 @@ impl IoObj {
     }
 
     /// Read one record delimited by `irs` (`None` = slurp mode, `Some("")` = paragraph mode).
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn read_record(&mut self, irs: Option<&str>) -> std::io::Result<Option<String>> {
         self.last_bad_utf8_byte = None;
         // Slurp mode ($/ = undef)
@@ -1781,7 +1799,8 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn read_delimited(&mut self, sep: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
         let mut result = Vec::new();
         loop {
@@ -2211,8 +2230,8 @@ impl IoObj {
     }
 }
 
-#[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() == 1 {
         return memchr::memchr(needle[0], haystack);
@@ -2389,7 +2408,8 @@ impl SmallKeyMap {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove(&mut self, k: &Value) -> Option<Value> {
         let mut i = self.hash_idx(*k);
         loop {
@@ -2741,7 +2761,8 @@ impl MedKeyMap {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove(&mut self, k: MedKey) -> Option<Value> {
         let mut i = self.hash_idx_key(k);
         loop {
@@ -2819,7 +2840,8 @@ impl MedKeyMap {
         None
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn into_values(self) -> Vec<Value> {
         let mut out = Vec::with_capacity(self.len);
         for e in self.slots {
@@ -3594,9 +3616,8 @@ impl PerlHash {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn bucket_stats(&self) -> (usize, usize) {
         match self {
             PerlHash::Small { len, .. } => {
@@ -4297,7 +4318,8 @@ impl PerlHash {
         self.try_inc_int(Value::UNDEF, Some(k), delta)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4326,9 +4348,8 @@ impl PerlHash {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn has_any_heap_value(&self) -> bool {
         match self {
             PerlHash::Small { entries, len } => entries[..(*len as usize)].iter().any(|e| e.1.is_heap()),
@@ -4359,7 +4380,8 @@ impl PerlHash {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn keys_vec(&self) -> Vec<String> {
         let iter_seed = active_iter_seed();
         match self {
@@ -4549,7 +4571,8 @@ impl PerlHash {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn into_values_vec(self) -> Vec<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -5311,8 +5334,8 @@ impl Heap {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn alloc_weak_ref(&mut self, target: GcId) -> Value {
         let gen = self.slot_gen(target);
         Value::from_heap(self.alloc(HeapObj::WeakRef(target, gen)))
@@ -5428,8 +5451,8 @@ impl Heap {
     /// Compute UTF-8 `(byte_start, byte_end)` for non-negative `start_c` and optional non-negative
     /// `len_c` on a `HeapObj::Str` slot without calling `s.chars().count()`, using a 1-slot
     /// per-id invalidated cursor cache and branchless Latin-1 stepping (`ascii_state == 3 | 4`).
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn utf8_substr_range(
         &mut self,
         id: GcId,
@@ -5577,8 +5600,8 @@ impl Heap {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn is_format(&self, id: GcId) -> bool {
         self.slot(id).is_some_and(|s| s.header.is_format())
     }
@@ -5633,16 +5656,16 @@ impl Heap {
         self.slot(id).is_some_and(|s| s.header.is_vstring())
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn set_vstring(&mut self, id: GcId, v: bool) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.header.set_vstring(v);
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn alloc_vstring(&mut self, s: String) -> Value {
         let id = self.alloc(HeapObj::Str(s));
         self.set_vstring(id, true);
@@ -6186,9 +6209,8 @@ impl Heap {
         self.purple_roots.push(id);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn prune_dead_purple_roots(&mut self) {
         self.dead_purple_hint = 0;
         let slots = &mut self.slots;
@@ -6209,8 +6231,8 @@ impl Heap {
     }
 
     /// Automatically run cycle collection when live purple roots exceed threshold.
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn maybe_collect_cycles(&mut self) -> usize {
         if self.purple_roots.len() >= self.cycle_threshold {
             // Prune freed/blackened/duplicate roots only when a meaningful fraction (>= 25%)
@@ -6240,9 +6262,8 @@ impl Heap {
     /// Run a full Bacon-Rajan 3-phase cycle collection pass.
     /// Includes a sound 1-pass fast path for pure N-node `Ref -> (Hash|Array) -> ... -> Ref` rings.
     /// Returns the number of cyclic objects reclaimed (or scheduled for `DESTROY`).
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn collect_cycles(&mut self) -> usize {
         self.dead_purple_hint = 0;
         if self.purple_roots.is_empty() {
@@ -6480,8 +6501,8 @@ impl Heap {
         fast_collected + collected_count
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn free_ref_slot_fast(&mut self, id: GcId) {
         self.slots[id.0 as usize] = None;
         self.generations[id.0 as usize] = self.generations[id.0 as usize].wrapping_add(1);
@@ -6491,8 +6512,8 @@ impl Heap {
         self.stats.cycles_collected += 1;
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn free_slot_fast(&mut self, id: GcId, is_cyclic: bool) {
         if let Some(slot) = self.slots[id.0 as usize].take() {
             match slot.obj {
@@ -6541,8 +6562,8 @@ impl Heap {
     /// Precondition: zero slots in the heap are currently `GcColor::Gray`.
     /// Returns `Some(freed)` iff the entire reachable subgraph from `r0` is unblessed (or `!has_any_destroy`)
     /// and has zero external incoming edges (`rc == 0` for every node after subtracting internal edges).
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn try_collect_closed_scc(
         &mut self,
         r0: GcId,
@@ -6720,8 +6741,8 @@ impl Heap {
     /// Uncapped O(n) 1-pass collector for pure unblessed `Ref -> (Hash|Array) -> ... -> Ref` rings.
     /// Uses `GcColor::Gray` for O(1) cycle-duplicate detection and tentative `rc -= 1` for O(1) leaf
     /// refcount checks; restores all saved colors and leaf refcounts on any early bailout.
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn try_collect_ring(&mut self, r0: GcId) -> Option<usize> {
         // Fast O(1) 1-pass collector for pure 2-node `ScalarCell <-> Closure` self-cycles.
         if let Some(Some(s0)) = self.slots.get(r0.0 as usize) {
@@ -7021,7 +7042,8 @@ impl Heap {
         result
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn mark_gray(&mut self, root: GcId, stack: &mut Vec<GcId>, kids: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7113,7 +7135,8 @@ impl Heap {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn scan(&mut self, root: GcId, stack: &mut Vec<GcId>, kids: &mut Vec<GcId>, black_stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7161,7 +7184,8 @@ impl Heap {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn scan_black(&mut self, root: GcId, kids: &mut Vec<GcId>, stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7212,7 +7236,8 @@ impl Heap {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn gather_white(&mut self, root: GcId, white_set: &mut Vec<GcId>, stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);

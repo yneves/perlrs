@@ -1757,9 +1757,8 @@ fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
     out
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn is_compile_time_croak_no_footer(msg: &str) -> bool {
     msg.contains("No such class field ")
         || msg.contains("Can't localize lexical variable ")
@@ -1799,9 +1798,8 @@ fn format_check_error(err: &str, file_name: &str) -> String {
     }
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn is_already_flushed_phase_err(err: &str) -> bool {
     err.is_empty() || err == "\x00PRINTED" || err.starts_with("\x00PRINTED:")
 }
@@ -2127,9 +2125,8 @@ fn apply_rare_config_to_vm_cold(vm: &mut Vm, cfg: &RunConfig) -> Result<(), Stri
     Ok(())
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn format_run_error(err: &str, file_name: &str) -> String {
     let mut out = if err.ends_with('\n') {
         err.to_owned()
@@ -2345,9 +2342,8 @@ fn find_phase_abort_line(source: &str, err: &str, file_name: &str, phase_kw: &[u
     blocks.first().map(|&(_, end_l)| end_l)
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &str) -> String {
     if is_already_flushed_phase_err(err) {
         return String::new();
@@ -2401,9 +2397,8 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
     out
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn stderr_is_closed(vm: &Vm) -> bool {
     let Some(io_id) = vm.get_std_io(SymId::STDERR) else {
         return true;
@@ -2642,9 +2637,8 @@ fn cli_show_info_cold(cfg: &RunConfig) -> i32 {
     0
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn cli_flush_stdio_cold(vm: &mut Vm) {
     vm.heap.flush_all_io();
     crate::platform::os_flush_stdio();
@@ -2785,9 +2779,8 @@ fn print_cli_gc_stats_cold(vm: &Vm) {
     );
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn handle_cli_run_error_cold(
     vm: &mut Vm,
     source: &str,
