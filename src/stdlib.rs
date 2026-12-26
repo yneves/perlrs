@@ -9781,6 +9781,7 @@ impl Drop for PropDefineGuard {
 /// (`\p{Is*}` / `\p{In*}`), shared across a thread group and ready to be called by `src/vm.rs`.
 pub(crate) struct UserPropRegistry {
     entries: Mutex<FxHashMap<UserPropKey, Arc<PropEntry>>>,
+    deferred: Mutex<FxHashSet<(u64, String)>>,
 }
 
 #[allow(dead_code)]
@@ -9793,6 +9794,7 @@ static USER_PROP_CACHE: OnceLock<UserPropRegistry> = OnceLock::new();
 pub(crate) fn user_prop_cache() -> &'static UserPropRegistry {
     USER_PROP_CACHE.get_or_init(|| UserPropRegistry {
         entries: Mutex::new(FxHashMap::default()),
+        deferred: Mutex::new(FxHashSet::default()),
     })
 }
 
@@ -9808,6 +9810,26 @@ pub(crate) fn format_user_prop_timeout(display_name: &str, pat: &str) -> String 
 }
 
 impl UserPropRegistry {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub(crate) fn mark_deferred(&self, thread_group_id: u64, fq_name: &str) {
+        self.deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((thread_group_id, fq_name.to_owned()));
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub(crate) fn is_deferred(&self, thread_group_id: u64, fq_name: &str) -> bool {
+        self.deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(thread_group_id, fq_name.to_owned()))
+    }
+
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -10416,6 +10438,11 @@ fn resolve_user_prop_ranges(
 
     visited.push(fq_name.clone());
     let gid = current_thread_group_id(vm);
+    let exp_label = if display_name.contains("::") || user_prop_cache().is_deferred(gid, &fq_name) {
+        fq_name.as_str()
+    } else {
+        display_name
+    };
     let res = user_prop_cache().resolve_or_compute(
         gid,
         &fq_name,
@@ -10430,7 +10457,7 @@ fn resolve_user_prop_ranges(
                     return Err(format!(
                         "{} in expansion of {}\n",
                         e.trim_end_matches('\n'),
-                        fq_name
+                        exp_label
                     ));
                 }
             };
@@ -10459,7 +10486,7 @@ fn resolve_user_prop_ranges(
                 if rest.is_empty() {
                     return Err(format!(
                         "Can't find Unicode property definition \"{}\" in expansion of {}\n",
-                        body, fq_name
+                        body, exp_label
                     ));
                 }
 
@@ -10469,7 +10496,7 @@ fn resolve_user_prop_ranges(
                         None => {
                             return Err(format!(
                                 "Can't find Unicode property definition \"{}\" in expansion of {}\n",
-                                body, fq_name
+                                body, exp_label
                             ));
                         }
                     }
@@ -10492,7 +10519,7 @@ fn resolve_user_prop_ranges(
                             return Err(format!(
                                 "{} in expansion of {}\n",
                                 e.trim_end_matches('\n'),
-                                fq_name
+                                exp_label
                             ));
                         }
                     }
@@ -10510,13 +10537,13 @@ fn resolve_user_prop_ranges(
                             Err(true) => {
                                 return Err(format!(
                                     "Code point too large in \"{}\" in expansion of {}\n",
-                                    raw_line, fq_name
+                                    raw_line, exp_label
                                 ));
                             }
                             Err(false) => {
                                 return Err(format!(
                                     "Can't find Unicode property definition \"{}\" in expansion of {}\n",
-                                    body, fq_name
+                                    body, exp_label
                                 ));
                             }
                         },
@@ -10526,13 +10553,13 @@ fn resolve_user_prop_ranges(
                                 Err(true) => {
                                     return Err(format!(
                                         "Code point too large in \"{}\" in expansion of {}\n",
-                                        raw_line, fq_name
+                                        raw_line, exp_label
                                     ));
                                 }
                                 Err(false) => {
                                     return Err(format!(
                                         "Can't find Unicode property definition \"{}\" in expansion of {}\n",
-                                        body, fq_name
+                                        body, exp_label
                                     ));
                                 }
                             };
@@ -10541,20 +10568,20 @@ fn resolve_user_prop_ranges(
                                 Err(true) => {
                                     return Err(format!(
                                         "Code point too large in \"{}\" in expansion of {}\n",
-                                        raw_line, fq_name
+                                        raw_line, exp_label
                                     ));
                                 }
                                 Err(false) => {
                                     return Err(format!(
                                         "Can't find Unicode property definition \"{}\" in expansion of {}\n",
-                                        body, fq_name
+                                        body, exp_label
                                     ));
                                 }
                             };
                             if lo > hi {
                                 return Err(format!(
                                     "Illegal range in \"{}\" in expansion of {}\n",
-                                    raw_line, fq_name
+                                    raw_line, exp_label
                                 ));
                             }
                             if lo <= 0x10FFFF {
@@ -10566,7 +10593,7 @@ fn resolve_user_prop_ranges(
                         _ => {
                             return Err(format!(
                                 "Can't find Unicode property definition \"{}\" in expansion of {}\n",
-                                body, fq_name
+                                body, exp_label
                             ));
                         }
                     }
@@ -10619,6 +10646,11 @@ pub fn expand_user_props(
     } else {
         SymId::MAIN
     };
+    let frame_pkg = vm
+        .frames
+        .last()
+        .map(|f| f.package)
+        .filter(|&p| p != SymId::EMPTY);
 
     while i < len {
         let b = bytes[i];
@@ -10655,12 +10687,19 @@ pub fn expand_user_props(
                         (is_upper_p, trimmed_inner)
                     };
                     if let Some((pkg_opt, short_name)) = parse_user_prop_ident(prop_name) {
-                        let pkg_sym = match pkg_opt {
-                            Some(p) => vm.interner.intern(p),
-                            None => default_pkg,
-                        };
                         let short_sym = vm.interner.intern(short_name);
-                        if vm.find_sub_in_pkg(pkg_sym, short_sym).is_some() {
+                        let resolved_pkg = match pkg_opt {
+                            Some(p) => {
+                                let ps = vm.interner.intern(p);
+                                vm.find_sub_in_pkg(ps, short_sym).map(|_| ps)
+                            }
+                            None => frame_pkg
+                                .filter(|&fp| vm.find_sub_in_pkg(fp, short_sym).is_some())
+                                .or_else(|| {
+                                    vm.find_sub_in_pkg(default_pkg, short_sym).map(|_| default_pkg)
+                                }),
+                        };
+                        if let Some(pkg_sym) = resolved_pkg {
                             let mut visited = Vec::new();
                             let ranges = resolve_user_prop_ranges(
                                 vm,
@@ -10680,6 +10719,14 @@ pub fn expand_user_props(
                             changed = true;
                             i = close_idx + 1;
                             continue;
+                        } else {
+                            let def_pkg = match pkg_opt {
+                                Some(p) => vm.interner.intern(p),
+                                None => frame_pkg.unwrap_or(default_pkg),
+                            };
+                            let gid = current_thread_group_id(vm);
+                            let fq = format!("{}::{}", vm.interner.resolve(def_pkg), short_name);
+                            user_prop_cache().mark_deferred(gid, &fq);
                         }
                     }
                     // Not a defined user property: emit verbatim.
@@ -13247,27 +13294,6 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
         vm.capture_stderr = Some(Vec::new());
     }
 
-    set_vm_thread_group_id(&vm, pkt.thread_group_id);
-    let child_addr = &vm as *const Vm as usize;
-    UTF8_FLAGGED.with(|set| {
-        let mut s = set.borrow_mut();
-        for (gid, g) in pkt.utf8_flagged {
-            s.insert((child_addr, gid, g));
-        }
-    });
-    ATTR_REGISTRY.with(|map| {
-        let mut m = map.borrow_mut();
-        for ((gid, g), attrs) in pkt.attr_registry {
-            m.insert((child_addr, gid, g), attrs);
-        }
-    });
-    THREADS_INTERNAL_GLOBS.with(|set| {
-        let mut s = set.borrow_mut();
-        for (gid, g) in pkt.threads_internal_globs {
-            s.insert((child_addr, gid, g));
-        }
-    });
-
     (
         vm,
         pkt.entry_code,
@@ -13275,6 +13301,39 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
         pkt.parent_dyn_intern_len,
         pkt.parent_subs_len,
     )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn register_child_vm_tls(
+    vm: &Vm,
+    thread_group_id: u64,
+    utf8_flagged: Vec<(u32, u32)>,
+    attr_registry: Vec<((u32, u32), Vec<String>)>,
+    threads_internal_globs: Vec<(u32, u32)>,
+) {
+    set_vm_thread_group_id(vm, thread_group_id);
+    let child_addr = vm as *const Vm as usize;
+    UTF8_FLAGGED.with(|set| {
+        let mut s = set.borrow_mut();
+        for (gid, g) in utf8_flagged {
+            s.insert((child_addr, gid, g));
+        }
+    });
+    ATTR_REGISTRY.with(|map| {
+        let mut m = map.borrow_mut();
+        for ((gid, g), attrs) in attr_registry {
+            m.insert((child_addr, gid, g), attrs);
+        }
+    });
+    THREADS_INTERNAL_GLOBS.with(|set| {
+        let mut s = set.borrow_mut();
+        for (gid, g) in threads_internal_globs {
+            s.insert((child_addr, gid, g));
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13874,12 +13933,23 @@ fn invoke_clone_methods(vm: &mut Vm) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn run_child_os_thread(pkt: ThreadClonePacket, state: Arc<OsThreadState>) -> ThreadOutcome {
+fn run_child_os_thread(mut pkt: ThreadClonePacket, state: Arc<OsThreadState>) -> ThreadOutcome {
     let tid = pkt.tid;
     let ctx = pkt.ctx;
+    let thread_group_id = pkt.thread_group_id;
+    let utf8_flagged = std::mem::take(&mut pkt.utf8_flagged);
+    let attr_registry = std::mem::take(&mut pkt.attr_registry);
+    let threads_internal_globs = std::mem::take(&mut pkt.threads_internal_globs);
     CURRENT_OS_TID.with(|c| *c.borrow_mut() = tid);
     let (mut vm, entry_code, entry_args, parent_dyn_len, parent_subs_len) =
         restore_vm_from_clone_packet(pkt);
+    register_child_vm_tls(
+        &vm,
+        thread_group_id,
+        utf8_flagged,
+        attr_registry,
+        threads_internal_globs,
+    );
 
     invoke_clone_methods(&mut vm);
 
@@ -17346,6 +17416,27 @@ mod gap04_tests {
         let rx_cc_neg = CompiledRegex::compile(&exp_cc_neg, RegexFlags::default()).unwrap();
         assert!(rx_cc_neg.find_from("\u{00FF}", 0).is_some());
         assert!(rx_cc_neg.find_from("\u{0100}", 0).is_none());
+
+        // Block-scoped `package Foo; qr/\p{IsProperty}/` passed to a `main::` sub (uni/class.t #12)
+        vm.capture_stdout = Some(Vec::new());
+        vm.run_source(
+            r#"
+            sub check_rx {
+                my ($s, $rx) = @_;
+                print(($s =~ $rx) ? "MATCH" : "NO");
+            }
+            {
+                package FooPropPkg;
+                my @chars = (ord("a"));
+                sub IsProperty { sprintf("%04X", $chars[0]) }
+                main::check_rx("a", qr/\p{IsProperty}/);
+            }
+            "#,
+            "-e",
+        )
+        .expect("block-scoped package qr user prop");
+        let out = String::from_utf8(vm.capture_stdout.take().unwrap()).unwrap();
+        assert_eq!(out, "MATCH");
     }
 
     #[test]
@@ -17404,25 +17495,36 @@ mod gap04_tests {
         assert!(rx_f.find_from("M", 0).is_some());
         assert!(rx_f.find_from("m", 0).is_some());
 
-        // Cycle detection chain
+        // Cycle detection chain (compile-time known uses display name at outer frame)
         let rec_err = expand_user_props(&mut vm, "\\p{InRecursedA}", false, SymId::MAIN).unwrap_err();
         assert_eq!(
             rec_err.trim_end(),
-            "Infinite recursion in user-defined property \"main::InRecursedA\" in expansion of main::InRecursedC in expansion of main::InRecursedB in expansion of main::InRecursedA"
+            "Infinite recursion in user-defined property \"main::InRecursedA\" in expansion of main::InRecursedC in expansion of main::InRecursedB in expansion of InRecursedA"
         );
 
-        // Overflow (> i64::MAX)
+        // Overflow (> i64::MAX) — non-deferred uses unqualified display name
         let ov_err = expand_user_props(&mut vm, "\\p{IsOverflow}", false, SymId::MAIN).unwrap_err();
         assert!(
-            ov_err.contains("Code point too large in \"0\t80000000000000000#comment\" in expansion of main::IsOverflow"),
+            ov_err.contains("Code point too large in \"0\t80000000000000000#comment\" in expansion of IsOverflow"),
             "unexpected overflow error: {}",
             ov_err
+        );
+
+        // Deferred forward-reference uses package-qualified name (`main::IsOverflow`)
+        let gid = current_thread_group_id(&vm);
+        user_prop_cache().mark_deferred(gid, "main::IsOverflow");
+        let ov_def_err =
+            expand_user_props(&mut vm, "\\p{IsOverflow}", false, SymId::MAIN).unwrap_err();
+        assert!(
+            ov_def_err.contains("Code point too large in \"0\t80000000000000000#comment\" in expansion of main::IsOverflow"),
+            "unexpected deferred overflow error: {}",
+            ov_def_err
         );
 
         // Reversed range
         let rev_err = expand_user_props(&mut vm, "\\p{IsRangeReversed}", false, SymId::MAIN).unwrap_err();
         assert!(
-            rev_err.contains("Illegal range in \"200 100#comment\" in expansion of main::IsRangeReversed"),
+            rev_err.contains("Illegal range in \"200 100#comment\" in expansion of IsRangeReversed"),
             "unexpected reversed error: {}",
             rev_err
         );
@@ -17430,7 +17532,7 @@ mod gap04_tests {
         // Non-hex line (comment stripped)
         let hex_err = expand_user_props(&mut vm, "\\p{IsNonHex}", false, SymId::MAIN).unwrap_err();
         assert!(
-            hex_err.contains("Can't find Unicode property definition \"BEEF CAGED\" in expansion of main::IsNonHex"),
+            hex_err.contains("Can't find Unicode property definition \"BEEF CAGED\" in expansion of IsNonHex"),
             "unexpected non-hex error: {}",
             hex_err
         );
@@ -17438,7 +17540,7 @@ mod gap04_tests {
         // User sub calls `die`
         let die_err = expand_user_props(&mut vm, "\\p{IsDeath}", false, SymId::MAIN).unwrap_err();
         assert!(
-            die_err.contains("boom in expansion of main::IsDeath"),
+            die_err.contains("boom in expansion of IsDeath"),
             "unexpected die error: {}",
             die_err
         );
