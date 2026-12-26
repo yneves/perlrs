@@ -693,8 +693,8 @@ impl RunConfig {
             }
         }
 
-        // Prepend `-M`/`-m` and `-d` preamble statements (preserving line numbers via `#line`)
-        if !self.preload_mods.is_empty() || self.debugger.is_some() {
+        // Prepend `-E` feature bundle, `-M`/`-m`, and `-d` preamble statements (preserving line numbers via `#line`)
+        if self.enable_features || !self.preload_mods.is_empty() || self.debugger.is_some() {
             body = prepend_cli_preamble(self, &name, body);
         }
 
@@ -1139,6 +1139,12 @@ fn emit_debugger_preamble(
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> String {
     let mut pre = String::new();
+    // Perl 5 `-E` enables the current feature bundle (`:5.34`) at parse/compile time
+    // so parser-gated builtins like `fc`, `evalbytes`, `bitwise`, and `postderef_qq`
+    // are active before user code (and overridable by `-M-feature=...` or `no feature`).
+    if cfg.enable_features {
+        pre.push_str("use feature ':5.34';\n");
+    }
     // Perl 5 ordering (perl.c):
     // - CLI `-d:Mod` initializes before CLI `-M` modules.
     // - Shebang `#!perl -d:Mod` runs AFTER CLI `-M` modules (e.g. `switchd.t` tests 4 & 5:
@@ -3350,5 +3356,54 @@ mod tests {
             format_check_error_with_vm(&mut vm, src, "\x00PRINTED", "-e"),
             ""
         );
+    }
+
+    #[test]
+    fn dash_e_enables_534_parser_features_and_preserves_line_file() {
+        // 1. `-E` enables `fc`, preserves `__LINE__` and `__FILE__`
+        let res1 = execute_captured(
+            &[
+                "-E".to_owned(),
+                r#"say fc("STRASSE"), ":", __LINE__, ":", __FILE__"#.to_owned(),
+            ],
+            b"",
+            Some(1_000_000),
+        );
+        assert_eq!(res1.exit_code, 0, "stderr: {}", res1.stderr);
+        assert_eq!(res1.stdout, "strasse:1:-e\n");
+
+        // 2. `-nE` enables `fc` inside implicit loop
+        let res2 = execute_captured(
+            &["-nE".to_owned(), "chomp; say fc".to_owned()],
+            b"HeLLo\nSTRASSE\n",
+            Some(1_000_000),
+        );
+        assert_eq!(res2.exit_code, 0, "stderr: {}", res2.stderr);
+        assert_eq!(res2.stdout, "hello\nstrasse\n");
+
+        // 3. `no feature "fc"` disables `fc` even under `-E`
+        let res3 = execute_captured(
+            &[
+                "-E".to_owned(),
+                r#"no feature "fc"; sub fc { 99 } say fc()"#.to_owned(),
+            ],
+            b"",
+            Some(1_000_000),
+        );
+        assert_eq!(res3.exit_code, 0, "stderr: {}", res3.stderr);
+        assert_eq!(res3.stdout, "99\n");
+
+        // 4. `-c -E` syntax check passes with `fc`
+        let res4 = execute_captured(
+            &[
+                "-c".to_owned(),
+                "-E".to_owned(),
+                r#"say fc("A")"#.to_owned(),
+            ],
+            b"",
+            Some(1_000_000),
+        );
+        assert_eq!(res4.exit_code, 0, "stderr: {}", res4.stderr);
+        assert!(res4.stderr.contains("-e syntax OK"), "stderr: {}", res4.stderr);
     }
 }
