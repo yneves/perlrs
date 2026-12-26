@@ -2390,7 +2390,7 @@ impl VmHotExt for Vm {
                                     || (last_captures.len == 0
                                         && !rx.capture_names.iter().any(|n| n.is_some())
                                         && !rx.flags.preserve_match);
-                                if scope_safe && !rx.flags.match_once {
+                                if scope_safe && !rx.flags.match_once && !rx.pattern.is_empty() {
                                     if !rx.flags.global && !rx.flags.keep_pos && !rx.flags.match_once && !rx.flags.preserve_match {
                                         if let RegexBackend::Literal(finder) = &rx.backend {
                                             let tv = regs[target as usize];
@@ -7205,7 +7205,7 @@ fn fast_subst_regex_op(
     negated: bool,
     non_destructive: bool,
 ) -> bool {
-    if rx.capture_names.iter().any(|n| n.is_some()) {
+    if rx.pattern.is_empty() || rx.capture_names.iter().any(|n| n.is_some()) {
         return false;
     }
     let tv_in = regs[target as usize];
