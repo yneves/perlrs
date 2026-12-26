@@ -4100,12 +4100,17 @@ impl Lexer {
         while let Some(ch) = self.bump() {
             if ch == '\\' && outer_close != '\\' {
                 out.push(ch);
-                if let Some(next) = self.bump() {
+                if let Some(next) = self.peek() {
                     if !outer_paired && next == outer_close {
-                        // In Perl regexes, escaped outer delimiter becomes unescaped inside pattern
+                        // In Perl regexes, escaped outer delimiter becomes unescaped inside pattern.
+                        self.bump();
                         out.pop();
+                        out.push(next);
+                    } else if next == '\\' {
+                        // Keep `\\` paired so `\\"` or `\\/` does not swallow the following token.
+                        self.bump();
+                        out.push(next);
                     }
-                    out.push(next);
                 }
                 continue;
             }
@@ -4459,6 +4464,12 @@ impl Lexer {
                 }
             }
             if in_regex_comment {
+                if !paired && ch == close {
+                    return Err(format!(
+                        "Sequence (?#... not terminated in regex m/{}/ at - line {}.",
+                        out, start_line
+                    ));
+                }
                 out.push(ch);
                 if ch == ')' {
                     in_regex_comment = false;
@@ -4472,19 +4483,55 @@ impl Lexer {
                     seen_hash_on_line = false;
                 }
                 if ch == '[' && self.peek().is_some_and(|c| matches!(c, ':' | '=' | '.')) {
-                    let kind = self.bump().unwrap();
-                    out.push('[');
-                    out.push(kind);
-                    while let Some(pc) = self.bump() {
-                        out.push(pc);
-                        if pc == kind && self.peek() == Some(']') {
-                            out.push(self.bump().unwrap());
+                    let kind = self.chars[self.pos];
+                    // Only treat `[:` / `[=` / `[.` as a POSIX bracket expression when a
+                    // matching `kind]` closes it before an unescaped delimiter or newline.
+                    let mut j = self.pos + 1;
+                    let mut found_posix_close = false;
+                    while j < self.chars.len() {
+                        let pc = self.chars[j];
+                        if pc == '\n' {
                             break;
                         }
+                        if pc == '\\' && close != '\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if !paired && pc == close {
+                            break;
+                        }
+                        if pc == kind && self.chars.get(j + 1) == Some(&']') {
+                            found_posix_close = true;
+                            break;
+                        }
+                        j += 1;
                     }
-                    char_class_start = false;
-                    char_class_negated = false;
-                    continue;
+                    if found_posix_close {
+                        let kind = self.bump().unwrap();
+                        out.push('[');
+                        out.push(kind);
+                        while let Some(pc) = self.bump() {
+                            if pc == '\\' && close != '\\' {
+                                if let Some(next) = self.bump() {
+                                    if next == close && !paired {
+                                        out.push(next);
+                                    } else {
+                                        out.push('\\');
+                                        out.push(next);
+                                    }
+                                    continue;
+                                }
+                            }
+                            out.push(pc);
+                            if pc == kind && self.peek() == Some(']') {
+                                out.push(self.bump().unwrap());
+                                break;
+                            }
+                        }
+                        char_class_start = false;
+                        char_class_negated = false;
+                        continue;
+                    }
                 }
                 if ch == '^' && char_class_start {
                     char_class_start = false;
@@ -4570,6 +4617,12 @@ impl Lexer {
             } else {
                 out.push(ch);
             }
+        }
+        if in_regex_comment {
+            return Err(format!(
+                "Sequence (?#... not terminated in regex m/{}/ at - line {}.",
+                out, start_line
+            ));
         }
         Err(format!("Search pattern not terminated at line {}", start_line))
     }
@@ -8815,7 +8868,9 @@ pub fn scan_re_code_block_brace(
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
-            i = (i + 2).min(bytes.len());
+            // In Perl code, `\` is the reference operator (e.g. `\"a"`, `\'a'`, `\}`),
+            // not a general character escape. Only keep `\\` paired so `\\"` starts a string.
+            i += if bytes.get(i + 1) == Some(&b'\\') { 2 } else { 1 };
             continue;
         }
         if b == b'#' && (i == brace_pos + 1 || bytes[i - 1] != b'$') {
@@ -8880,8 +8935,7 @@ pub fn scan_re_code_block_brace(
         i += 1;
     }
     Err(format!(
-        "Sequence ({}{{...}}) not terminated with ')' at - line {}.",
-        if is_postponed { "??" } else { "?" },
+        "Missing right curly or square bracket at - line {}, within pattern\nExecution of - aborted due to compilation errors.",
         outer_line
     ))
 }
@@ -8907,20 +8961,40 @@ fn re_skip_char_class(bytes: &[u8], open_bracket: usize, line_offset: &mut u32) 
         }
         if b == b'[' && bytes.get(i + 1).is_some_and(|c| matches!(c, b':' | b'=' | b'.')) {
             let kind = bytes[i + 1];
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'\n' {
-                    *line_offset = line_offset.saturating_add(1);
-                }
-                if bytes[i] == kind && bytes.get(i + 1) == Some(&b']') {
-                    i += 2;
+            let mut j = i + 2;
+            let mut found_posix_close = false;
+            while j < bytes.len() {
+                let pc = bytes[j];
+                if pc == b'\n' {
                     break;
                 }
-                i += 1;
+                if pc == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if pc == kind && bytes.get(j + 1) == Some(&b']') {
+                    found_posix_close = true;
+                    break;
+                }
+                j += 1;
             }
-            at_start = false;
-            after_caret = false;
-            continue;
+            if found_posix_close {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == kind && bytes.get(i + 1) == Some(&b']') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                at_start = false;
+                after_caret = false;
+                continue;
+            }
         }
         if b == b'^' && at_start {
             at_start = false;
@@ -9185,6 +9259,11 @@ mod re_code_block_tests {
             r#"(?{ my %h = (q => 1, m => 2, s => 3, y => 4) })"#,
             r#"(?{ $main'x = 1 })"#,
             r#"(?{ my $r = /}/; 1 })"#,
+            r#"(?{ my $s = "a\"b"; 1 })"#,
+            r#"(?{ *a = \"a" })"#,
+            r#"(?{ *a = \'a' })"#,
+            r#"(?{ *a = \\"a" })"#,
+            r#"(?{ my $x = \`cmd` })"#,
         ];
         for pat in cases {
             let spans = find_re_code_blocks(pat, "", true, 1)
@@ -9242,6 +9321,10 @@ mod re_code_block_tests {
         assert!(err1.contains("Sequence (?{...}) not terminated with ')'"), "got {err1}");
         let err2 = find_re_code_blocks("(??{ 1 }", "", true, 1).unwrap_err();
         assert!(err2.contains("Sequence (??{...}) not terminated with ')'"), "got {err2}");
+        let err3 = find_re_code_blocks("a(?{f()+", "", true, 1).unwrap_err();
+        assert!(err3.contains("Missing right curly or square bracket"), "got {err3}");
+        let err4 = find_re_code_blocks("a(?{{1}+", "", true, 1).unwrap_err();
+        assert!(err4.contains("Missing right curly or square bracket"), "got {err4}");
     }
 
     #[test]
@@ -9253,6 +9336,12 @@ mod re_code_block_tests {
             "\"a\" =~ /a # (?{\n/x",
             r#""a" =~ m{(?{ my $x = q{a}; 1 })}"#,
             r#""a" =~ /(?{ print q#}# })/"#,
+            r#""hello" =~ /(?{*a = \"a"})./"#,
+            r#""a:[b]:" =~ m'([[:]+)'"#,
+            r#""a=[b]=" =~ m'([[=]+)'"#,
+            r#""a.[b]." =~ m'([[.]+)'"#,
+            r#""abc" =~ m'[a[:]b[:c]'"#,
+            r#""x" =~ m'[a[:xyz:'"#,
         ];
         for src in ok {
             Lexer::new(src)
@@ -9263,5 +9352,13 @@ mod re_code_block_tests {
             .tokenize_all_with_warnings()
             .unwrap_err();
         assert!(err.contains("Sequence (?{...}) not terminated with ')'"), "got {err}");
+        let err_cmt1 = Lexer::new(r#"m'x(?#'"#)
+            .tokenize_all_with_warnings()
+            .unwrap_err();
+        assert!(err_cmt1.contains("Sequence (?#... not terminated"), "got {err_cmt1}");
+        let err_cmt2 = Lexer::new(r#"m':x(?#:'"#)
+            .tokenize_all_with_warnings()
+            .unwrap_err();
+        assert!(err_cmt2.contains("Sequence (?#... not terminated"), "got {err_cmt2}");
     }
 }

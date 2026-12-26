@@ -10678,6 +10678,31 @@ impl Parser {
         self.convert_raw_interp_regex_ctx(raw, base_line)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn diagnose_unclosed_re_code_block(&self, pattern: &str, base_line: u32) -> Option<String> {
+        let code_start = pattern
+            .rfind("(??{")
+            .map(|i| i + 4)
+            .into_iter()
+            .chain(pattern.rfind("(?{").map(|i| i + 3))
+            .max()?;
+        let trailing = &pattern[code_start..];
+        let line_off = pattern[..code_start].bytes().filter(|&b| b == b'\n').count() as u32;
+        if let Err(sub_err) =
+            self.parse_sub_source_with_context(trailing, base_line.saturating_add(line_off))
+        {
+            if !sub_err.contains("at EOF")
+                && !sub_err.contains("at end of line")
+                && !sub_err.contains("Unexpected token Eof")
+            {
+                return Some(sub_err);
+            }
+        }
+        None
+    }
+
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn extract_and_parse_re_code_blocks(
@@ -10690,7 +10715,19 @@ impl Parser {
         if !pattern.contains("(?{") && !pattern.contains("(??{") {
             return Ok((pattern.to_owned(), Vec::new()));
         }
-        let spans = crate::lexer::find_re_code_blocks(pattern, flags, interpolate, base_line)?;
+        let spans = match crate::lexer::find_re_code_blocks(pattern, flags, interpolate, base_line) {
+            Ok(s) => s,
+            Err(err) => {
+                if err.starts_with("Missing right curly or square bracket") {
+                    if let Some(sub_err) =
+                        self.diagnose_unclosed_re_code_block(pattern, base_line)
+                    {
+                        return Err(sub_err);
+                    }
+                }
+                return Err(err);
+            }
+        };
         if spans.is_empty() {
             return Ok((pattern.to_owned(), Vec::new()));
         }
@@ -13914,6 +13951,13 @@ mod re_code_block_parser_tests {
     fn propagates_compile_time_syntax_errors_and_line_numbers() {
         assert!(Parser::parse_source(r#""a" =~ /(?{ my = ; })/"#).is_err());
         assert!(Parser::parse_source(r#""a" =~ /(?{ 1 }/"#).is_err());
+
+        let e_f = Parser::parse_source(r#"m'a(?{f()+'"#).unwrap_err();
+        assert!(e_f.contains("Missing right curly or square bracket"), "got {e_f}");
+        let e_b = Parser::parse_source(r#"m'a(?{{1}+'"#).unwrap_err();
+        assert!(e_b.contains("Missing right curly or square bracket"), "got {e_b}");
+        let e_s = Parser::parse_source(r#"m' (?{(^{})'"#).unwrap_err();
+        assert!(e_s.contains("syntax error"), "got {e_s}");
 
         let r = first_match_regex("\n\n\"a\" =~ /a\n(?{ 1 })/");
         assert_eq!(r.code_blocks.len(), 1);
