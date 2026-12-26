@@ -10468,6 +10468,93 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
     Ok(())
 }
 
+/// Enforce Perl 5's `${^RE_COMPILE_RECURSION_LIMIT}` open-paren nesting limit
+/// (`Too many nested open parens in regex; marked by <-- HERE in m/.../`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn check_paren_nesting_limit(
+    pattern: &str,
+    flags: RegexFlags,
+    limit: usize,
+) -> Result<(), String> {
+    if limit == 0 || !pattern.contains('(') {
+        return Ok(());
+    }
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut depth = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 < len {
+                i = i + 1 + pattern[i + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            } else {
+                break;
+            }
+            class_start = false;
+            continue;
+        }
+        if in_class {
+            if b == b']' && !class_start {
+                in_class = false;
+            }
+            class_start = false;
+            i += 1;
+            continue;
+        }
+        if flags.extended && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_class = true;
+                class_start = true;
+                i += 1;
+            }
+            b'(' => {
+                if bytes.get(i + 1) == Some(&b'?') && bytes.get(i + 2) == Some(&b'#') {
+                    i += 3;
+                    while i < len && bytes[i] != b')' {
+                        if bytes[i] == b'\\' && i + 1 < len {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                    continue;
+                }
+                depth += 1;
+                i += 1;
+                if depth >= limit {
+                    return Err(format!(
+                        "Too many nested open parens in regex; marked by <-- HERE in m/{} <-- HERE {}/",
+                        &pattern[..i],
+                        &pattern[i..]
+                    ));
+                }
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
