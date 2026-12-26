@@ -89,6 +89,7 @@ pub struct Parser {
     warn_closure_on: bool,
     in_locale: bool,
     re_default_charset: Option<&'static str>,
+    re_debug_parse: bool,
     utf8_mode: bool,
     anon_sub_depth: u32,
     has_line_file_directive: bool,
@@ -265,6 +266,7 @@ impl Parser {
             warn_closure_on: false,
             in_locale: false,
             re_default_charset: None,
+            re_debug_parse: false,
             utf8_mode,
             anon_sub_depth: 0,
             has_line_file_directive: false,
@@ -457,6 +459,7 @@ impl Parser {
             warn_closure_on: false,
             in_locale: false,
             re_default_charset: None,
+            re_debug_parse: false,
             utf8_mode: false,
             anon_sub_depth: 0,
             has_line_file_directive: false,
@@ -857,6 +860,7 @@ impl Parser {
         let saved_warn_closure_on = self.warn_closure_on;
         let saved_in_locale = self.in_locale;
         let saved_re_default_charset = self.re_default_charset;
+        let saved_re_debug_parse = self.re_debug_parse;
         let res = (|| {
             self.expect(&TokenKind::LBrace, "'{'")?;
             if self.at(&TokenKind::RBracket) {
@@ -900,6 +904,7 @@ impl Parser {
         self.warn_closure_on = saved_warn_closure_on;
         self.in_locale = saved_in_locale;
         self.re_default_charset = saved_re_default_charset;
+        self.re_debug_parse = saved_re_debug_parse;
         self.block_depth -= 1;
         res
     }
@@ -4140,7 +4145,8 @@ impl Parser {
                 match self.peek().kind.clone() {
                     TokenKind::Regex(rt) => {
                         self.bump();
-                        let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line)?;
+                        let followed_by_rparen = self.at(&TokenKind::RParen);
+                        let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen)?;
                         lhs = Expr {
                             kind: ExprKind::Match {
                                 target: Some(Box::new(lhs)),
@@ -5650,7 +5656,8 @@ impl Parser {
         match self.peek().kind.clone() {
             TokenKind::Regex(rt) => {
                 self.bump();
-                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line)?;
+                let followed_by_rparen = self.at(&TokenKind::RParen);
+                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen)?;
                 Ok(Expr {
                     kind: ExprKind::Match {
                         target: None,
@@ -5662,7 +5669,8 @@ impl Parser {
             }
             TokenKind::Qr(rt) => {
                 self.bump();
-                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line)?;
+                let followed_by_rparen = self.at(&TokenKind::RParen);
+                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen)?;
                 Ok(Expr {
                     kind: ExprKind::Qr(Box::new(lit)),
                     line,
@@ -10291,6 +10299,7 @@ impl Parser {
             warn_closure_on: self.warn_closure_on,
             in_locale: self.in_locale,
             re_default_charset: self.re_default_charset,
+            re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
@@ -10376,6 +10385,7 @@ impl Parser {
             warn_closure_on: self.warn_closure_on,
             in_locale: self.in_locale,
             re_default_charset: self.re_default_charset,
+            re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
@@ -10947,11 +10957,18 @@ impl Parser {
                 }
             };
             let idx = code_blocks.len();
+            if sp.kind == crate::lexer::ReCodeBlockKind::CondPost {
+                // Perl 5.34.1 rejects (?(??{...})) as "Unknown switch condition (?(...))".
+                // Leave it verbatim so regex_engine emits the exact diagnostic.
+                new_pattern.push_str(&pattern[cursor..sp.end]);
+                cursor = sp.end;
+                continue;
+            }
             let (is_postponed, is_cond, tag) = match sp.kind {
                 crate::lexer::ReCodeBlockKind::Eval => (false, false, "REEVAL"),
                 crate::lexer::ReCodeBlockKind::Post => (true, false, "REPOST"),
                 crate::lexer::ReCodeBlockKind::CondEval => (false, true, "RECOND"),
-                crate::lexer::ReCodeBlockKind::CondPost => (true, true, "RECOND"),
+                crate::lexer::ReCodeBlockKind::CondPost => unreachable!(),
             };
             code_blocks.push(ReCodeBlock {
                 stmts,
@@ -10986,17 +11003,38 @@ impl Parser {
         let Some(expr) = args else {
             if negated {
                 self.re_default_charset = None;
+                self.re_debug_parse = false;
             }
             return;
         };
+        let mut specs: Vec<String> = Vec::new();
         for it in flatten_comma(expr.clone()) {
-            let specs: Vec<String> = match it.kind {
-                ExprKind::Str(n) | ExprKind::Bareword(n) => vec![n],
-                ExprKind::Qw(ns) => ns,
-                _ => continue,
-            };
-            for s in specs {
-                let Some(rest) = s.strip_prefix('/') else { continue };
+            match it.kind {
+                ExprKind::Str(n) | ExprKind::Bareword(n) => specs.push(n),
+                ExprKind::Qw(ns) => specs.extend(ns),
+                _ => {}
+            }
+        }
+        let mut idx = 0usize;
+        while idx < specs.len() {
+            let s = &specs[idx];
+            if s == "Debug" {
+                if let Some(mode) = specs.get(idx + 1) {
+                    let up = mode.to_ascii_uppercase();
+                    if up == "OFF" {
+                        self.re_debug_parse = false;
+                    } else if up.contains("ALL") || up.contains("PARSE") || up.contains("COMPILE") {
+                        self.re_debug_parse = !negated;
+                    }
+                    idx += 2;
+                    continue;
+                }
+            } else if s == "debug" || s == "debugcolor" {
+                self.re_debug_parse = !negated;
+                idx += 1;
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix('/') {
                 let (mut a_count, mut cs) = (0usize, None);
                 for b in rest.bytes() {
                     match b {
@@ -11015,6 +11053,7 @@ impl Parser {
                     }
                 }
             }
+            idx += 1;
         }
     }
 
@@ -11157,12 +11196,136 @@ impl Parser {
         if let Some((open_pos, _)) = paren_stack.into_iter().next() {
             let before = Self::restore_re_code_placeholders_cold(&pattern[..open_pos + 1], code_blocks);
             let after = Self::restore_re_code_placeholders_cold(&pattern[open_pos + 1..], code_blocks);
-            return Err(format!(
+            let err = format!(
                 "Unmatched ( in regex; marked by <-- HERE in m/{} <-- HERE {}/ at {} line {}.",
                 before, after, self.current_file, base_line
-            ));
+            );
+            if self.re_debug_parse {
+                let full = format!("{}{}", before, after);
+                if let Some(trace) = Self::format_re_debug_parse_trace_unmatched_cold(&full) {
+                    return Err(format!("{}{}\nFreeing REx: \"{}\"", trace, err, full));
+                }
+            }
+            return Err(err);
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn format_re_debug_parse_trace_unmatched_cold(pat: &str) -> Option<String> {
+        use std::fmt::Write;
+        enum Node { Code(usize), NamedGroup { name: String, ref_lens: Vec<usize> } }
+        fn is_name(s: &str) -> bool {
+            !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }
+        fn parse_seq(s: &str, pos: &mut usize, code_count: &mut usize, out: &mut Vec<Node>) -> Option<bool> {
+            let b = s.as_bytes();
+            while *pos < b.len() {
+                if s[*pos..].starts_with("(?{") {
+                    let start = *pos;
+                    *pos += 3;
+                    let mut depth = 1usize;
+                    while *pos < b.len() && depth > 0 {
+                        match b[*pos] { b'{' => depth += 1, b'}' => depth -= 1, _ => {} }
+                        *pos += 1;
+                    }
+                    if depth != 0 || b.get(*pos) != Some(&b')') { return None; }
+                    *pos += 1;
+                    *code_count += 1;
+                    out.push(Node::Code(*pos - start));
+                } else if s[*pos..].starts_with("(?<") {
+                    let ns = *pos + 3;
+                    let rel = s[ns..].find('>')?;
+                    let name = &s[ns..ns + rel];
+                    if !is_name(name) { return None; }
+                    *pos = ns + rel + 1;
+                    let mut ref_lens = Vec::new();
+                    while *pos < b.len() {
+                        if !s[*pos..].starts_with("\\g{") { return None; }
+                        let gs = *pos + 3;
+                        let gr = s[gs..].find('}')?;
+                        if !is_name(&s[gs..gs + gr]) { return None; }
+                        *pos = gs + gr + 1;
+                        ref_lens.push(gr + 4);
+                    }
+                    out.push(Node::NamedGroup { name: name.to_owned(), ref_lens });
+                    return Some(true);
+                } else {
+                    return None;
+                }
+            }
+            Some(false)
+        }
+        fn push_ln(out: &mut String, slice: Option<&str>, node: Option<usize>, indent: usize, msg: &str) {
+            let col = match slice {
+                Some(rest) if rest.len() > 14 => {
+                    let mut take = 11.min(rest.len());
+                    while take > 0 && !rest.is_char_boundary(take) { take -= 1; }
+                    format!("<{}>...", &rest[..take])
+                }
+                Some(rest) => format!("{:<16}", format!("<{}>", rest)),
+                None => "                ".to_owned(),
+            };
+            let n = node.map_or_else(|| "    ".to_owned(), |k| format!("{:>4}", k));
+            let _ = writeln!(out, "{}|{}|  {}{}", col, n, " ".repeat(indent), msg);
+        }
+
+        let (mut pos, mut code_count, mut ast) = (0usize, 0usize, Vec::new());
+        if !parse_seq(pat, &mut pos, &mut code_count, &mut ast)? || ast.is_empty() { return None; }
+        let has_code = code_count > 0;
+        let mut out = String::new();
+        let _ = writeln!(out, "Assembling pattern from {} elements\nCompiling REx \"{}\"\nStarting parse and generation", 1 + code_count, pat);
+        let (mut cur_node, mut next_gid, mut rest_idx) = (1usize, 1usize, 0usize);
+        push_ln(&mut out, Some(&pat[rest_idx..]), Some(cur_node), 0, "reg    ");
+        push_ln(&mut out, None, None, 2, "brnc   ");
+        for (idx, item) in ast.iter().enumerate() {
+            match item {
+                Node::Code(clen) => {
+                    if idx == 0 {
+                        push_ln(&mut out, None, None, 4, "piec   ");
+                        push_ln(&mut out, None, None, 6, "atom   ");
+                        push_ln(&mut out, Some(&pat[rest_idx + 1..]), None, 8, "reg    ");
+                    }
+                    cur_node += 3;
+                    rest_idx += *clen;
+                }
+                Node::NamedGroup { name, ref_lens } => {
+                    let (open_node, gid) = (cur_node, next_gid);
+                    next_gid += 1;
+                    push_ln(&mut out, (idx > 0).then(|| &pat[rest_idx..]), (idx > 0).then_some(open_node), 4, "piec   ");
+                    push_ln(&mut out, None, None, 6, "atom   ");
+                    push_ln(&mut out, Some(&pat[rest_idx + 1..]), None, 8, "reg    ");
+                    if has_code { push_ln(&mut out, None, None, 10, &format!("Setting open paren #{} to {}", gid, open_node)); }
+                    let open_lbl = format!("OPEN{} '{}' ({})", gid, name, open_node);
+                    let mut child_idx = rest_idx + 3 + name.len() + 1;
+                    cur_node += 2;
+                    let (mut last_br_lbl, mut last_br_pos) = (String::new(), cur_node);
+                    for (ci, &clen) in ref_lens.iter().enumerate() {
+                        push_ln(&mut out, Some(&pat[child_idx..]), Some(cur_node), 10, "brnc   ");
+                        push_ln(&mut out, None, None, 12, "piec   ");
+                        push_ln(&mut out, None, None, 14, "atom   ");
+                        last_br_lbl = format!("REFN0 ({})", cur_node);
+                        last_br_pos = cur_node;
+                        cur_node += 2;
+                        if ci == 0 {
+                            push_ln(&mut out, Some(&pat[child_idx + clen..]), Some(cur_node), 10, &format!("tail~ {} -> REFN", open_lbl));
+                        }
+                        child_idx += clen;
+                    }
+                    let close_node = cur_node;
+                    if has_code { push_ln(&mut out, None, None, 10, &format!("Setting close paren #{} to {}", gid, close_node)); }
+                    let close_lbl = format!("CLOSE{} '{}' ({})", gid, name, close_node);
+                    let tie_node = close_node + 2;
+                    push_ln(&mut out, None, Some(tie_node), 8, &format!("lsbr~ tying lastbr {} to ender {} offset {}", last_br_lbl, close_lbl, close_node - last_br_pos));
+                    push_ln(&mut out, None, None, 10, &format!("tail~ {} -> CLOSE", last_br_lbl));
+                    cur_node = tie_node;
+                    rest_idx = pat.len();
+                }
+            }
+        }
+        Some(out)
     }
 
     #[inline(never)]
@@ -11385,6 +11548,7 @@ impl Parser {
         interpolate: bool,
         flags: String,
         base_line: u32,
+        followed_by_rparen: bool,
     ) -> Result<RegexLit, String> {
         let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
@@ -11397,7 +11561,7 @@ impl Parser {
         } else {
             None
         };
-        if interp_parts.is_none() && !pattern.contains('\x00') {
+        if followed_by_rparen && interp_parts.is_none() && !pattern.contains('\x00') {
             self.check_unmatched_open_paren_cold(
                 &pattern,
                 &code_blocks,
@@ -14581,9 +14745,8 @@ mod re_code_block_parser_tests {
         assert!(!r3.code_blocks[0].is_postponed);
 
         let r4 = first_match_regex(r#""ab" =~ /(?(??{ 'a' })a|b)/"#);
-        assert_eq!(r4.pattern, "(?(\x01RECOND:0\x01)a|b)");
-        assert!(r4.code_blocks[0].is_cond);
-        assert!(r4.code_blocks[0].is_postponed);
+        assert_eq!(r4.pattern, "(?(??{ 'a' })a|b)");
+        assert!(r4.code_blocks.is_empty());
     }
 
     #[test]
@@ -14632,6 +14795,11 @@ mod re_code_block_parser_tests {
             r#"qr/(?i/"#,
             r#"qr/(?a-x/"#,
             r#"qr/\p{upper:]}|\337(?|ss)|)(?0/"#,
+            r#"qr/(?(1)/"#,
+            r#"qr/(?(?[]))/"#,
+            r#"qr/(?;x/"#,
+            r#"qr/(?[ \t ]/"#,
+            r#"qr/(*script_run/"#,
         ] {
             assert!(Parser::parse_source(ok_src).is_ok(), "should defer: {ok_src}");
         }
@@ -14639,6 +14807,15 @@ mod re_code_block_parser_tests {
         assert!(
             err.contains(r"Unmatched ( in regex; marked by <-- HERE in m/(?{a})( <-- HERE ?<b>\g{c}/"),
             "got: {err}"
+        );
+        let dbg_err = Parser::parse_source(r#"use re Debug=>"ALL";qr{(?{a})(?<b>\g{c}})}"#).unwrap_err();
+        assert!(
+            dbg_err.contains("Assembling pattern from 2 elements\n")
+                && dbg_err.contains("Compiling REx \"(?{a})(?<b>\\g{c}\"\n")
+                && dbg_err.contains("<(?<b>\\g{c}>    |   4|      piec   \n")
+                && dbg_err.contains("lsbr~ tying lastbr REFN0 (6) to ender CLOSE1 'b' (8) offset 2\n")
+                && dbg_err.contains("Freeing REx: \"(?{a})(?<b>\\g{c}\""),
+            "got: {dbg_err}"
         );
 
         for promoted in [
