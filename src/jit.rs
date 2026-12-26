@@ -123,6 +123,7 @@ mod imp {
     }
 
     impl Drop for FloatForLoop {
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
         fn drop(&mut self) {
             if !self.mem.is_null() && self.mem != MAP_FAILED {
                 unsafe {
@@ -133,6 +134,7 @@ mod imp {
     }
 
     impl Drop for IntLoop {
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
         fn drop(&mut self) {
             if !self.mem.is_null() && self.mem != MAP_FAILED {
                 unsafe {
@@ -143,6 +145,7 @@ mod imp {
     }
 
     impl Drop for FloatWhileLoop {
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
         fn drop(&mut self) {
             if !self.mem.is_null() && self.mem != MAP_FAILED {
                 unsafe {
@@ -153,6 +156,7 @@ mod imp {
     }
 
     #[inline(always)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn val_as_f64_fast(v: Value) -> Option<f64> {
         if let Some(f) = v.as_float() {
             Some(f)
@@ -164,6 +168,7 @@ mod imp {
     }
 
     #[inline(always)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn f64_to_val_fast(n: f64) -> Value {
         if n.is_finite() && n.fract() == 0.0 && n >= INT48_MIN as f64 && n <= INT48_MAX as f64 {
             Value::from_i48_unchecked(n as i64)
@@ -174,6 +179,7 @@ mod imp {
 
     impl CompiledLoop {
         #[inline]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
         pub fn run(
             &self,
             regs: &mut [Value],
@@ -196,6 +202,7 @@ mod imp {
 
     impl IntLoop {
         #[inline]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
         fn run(&self, regs: &mut [Value], consts: &[Value], heap: &mut Heap) -> bool {
             if regs.len() < self.min_regs_len || consts.len() < self.min_consts_len {
                 return false;
@@ -240,6 +247,7 @@ mod imp {
 
     impl FloatWhileLoop {
         #[inline]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
         fn run(&self, regs: &mut [Value]) -> bool {
             if regs.len() < self.min_regs_len {
                 return false;
@@ -298,6 +306,7 @@ mod imp {
 
     impl FloatForLoop {
         #[inline]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
         fn run(&self, regs: &mut [Value], heap: &mut Heap) -> bool {
             if regs.len() < self.min_regs_len {
                 return false;
@@ -373,36 +382,43 @@ mod imp {
 
     // --- ARM64 GP encoding helpers ---
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn stp_pre_sp(rt1: u32, rt2: u32) -> u32 {
         0xA9BF_03E0 | (rt2 << 10) | rt1
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn ldp_post_sp(rt1: u32, rt2: u32) -> u32 {
         0xA8C1_03E0 | (rt2 << 10) | rt1
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn ldr_x_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
         let imm12 = byte_off >> 3;
         debug_assert!(imm12 <= 0xFFF);
         0xF940_0000 | (imm12 << 10) | (rn << 5) | rt
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn str_x_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
         let imm12 = byte_off >> 3;
         debug_assert!(imm12 <= 0xFFF);
         0xF900_0000 | (imm12 << 10) | (rn << 5) | rt
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn movz_x(rd: u32, imm16: u16, shift: u32) -> u32 {
         let hw = shift / 16;
         0xD280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn movk_x(rd: u32, imm16: u16, shift: u32) -> u32 {
         let hw = shift / 16;
         0xF280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn emit_mov_imm64(code: &mut Vec<u32>, rd: u32, val: u64) {
         code.push(movz_x(rd, (val & 0xFFFF) as u16, 0));
         let h1 = ((val >> 16) & 0xFFFF) as u16;
@@ -419,55 +435,68 @@ mod imp {
         }
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn sbfx_48(rd: u32, rn: u32) -> u32 {
         0x9340_BC00 | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn asr_x_63(rd: u32, rn: u32) -> u32 {
         0x9340_FC00 | (63 << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn lsr_x(rd: u32, rn: u32, shift: u32) -> u32 {
         0xD340_FC00 | (shift << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn adds_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0xAB00_0000 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn subs_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0xEB00_0000 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0x9B00_7C00 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn smulh_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0x9B40_7C00 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn adds_x_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
         0xB100_0000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn subs_x_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
         0xF100_0000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn and_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0x8A00_0000 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn bic_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0x8A20_0000 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn orr_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0xAA00_0000 | (rm << 16) | (rn << 5) | rd
     }
     /// `ORR Xd, Xn, #(1 << bit)` for `bit in 0..64` (1-cycle 64-bit logical immediate).
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn orr_x_bit(rd: u32, rn: u32, bit: u32) -> u32 {
         debug_assert!(bit < 64);
         let immr = (64 - bit) & 63;
@@ -475,6 +504,7 @@ mod imp {
     }
     /// `AND Xd, Xn, #~(1 << bit)` for `bit in 0..64` (1-cycle 64-bit logical immediate).
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn and_x_not_bit(rd: u32, rn: u32, bit: u32) -> u32 {
         debug_assert!(bit < 64);
         let immr = (63 - bit) & 63;
@@ -482,129 +512,158 @@ mod imp {
     }
     /// `ORR Xd, Xn, Xm, LSL #shift` for `shift in 0..64`.
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn orr_x_lsl(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
         debug_assert!(shift < 64);
         0xAA00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn eor_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0xCA00_0000 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn asrv_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0x9AC0_2800 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn lslv_x(rd: u32, rn: u32, rm: u32) -> u32 {
         0x9AC0_2000 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn cmp_x(rn: u32, rm: u32) -> u32 {
         0xEB00_001F | (rm << 16) | (rn << 5)
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn cset_x(rd: u32, cond: u32) -> u32 {
         // CSINC Xd, XZR, XZR, invert(cond)
         0x9A9F_07E0 | (((cond ^ 1) & 0xF) << 12) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn b_uncond(offset_insns: i32) -> u32 {
         let imm26 = (offset_insns as u32) & 0x03FF_FFFF;
         0x1400_0000 | imm26
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn b_cond(cond: u32, offset_insns: i32) -> u32 {
         let imm19 = (offset_insns as u32) & 0x7_FFFF;
         0x5400_0000 | (imm19 << 5) | cond
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn ret() -> u32 {
         0xD65F_03C0
     }
 
     // --- ARM64 FP (f64) encoding helpers ---
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn ldr_d_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
         let imm12 = byte_off >> 3;
         debug_assert!(imm12 <= 0xFFF);
         0xFD40_0000 | (imm12 << 10) | (rn << 5) | rt
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn str_d_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
         let imm12 = byte_off >> 3;
         debug_assert!(imm12 <= 0xFFF);
         0xFD00_0000 | (imm12 << 10) | (rn << 5) | rt
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fmov_d_one(rd: u32) -> u32 {
         // FMOV Dd, #1.0 (imm8 = 0x70)
         0x1E6E_1000 | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fmov_d_reg(rd: u32, rn: u32) -> u32 {
         0x1E60_4000 | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fmov_d_from_x(rd: u32, rn: u32) -> u32 {
         0x9E67_0000 | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn scvtf_d_x(rd: u32, rn: u32) -> u32 {
         0x9E62_0000 | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fneg_d(rd: u32, rn: u32) -> u32 {
         0x1E61_4000 | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fadd_d(rd: u32, rn: u32, rm: u32) -> u32 {
         0x1E60_2800 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fsub_d(rd: u32, rn: u32, rm: u32) -> u32 {
         0x1E60_3800 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fmul_d(rd: u32, rn: u32, rm: u32) -> u32 {
         0x1E60_0800 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fdiv_d(rd: u32, rn: u32, rm: u32) -> u32 {
         0x1E60_1800 | (rm << 16) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fcmp_d(rn: u32, rm: u32) -> u32 {
         0x1E60_2000 | (rm << 16) | (rn << 5)
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fmov_x_from_d(rd: u32, rn: u32) -> u32 {
         0x9E66_0000 | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fcvtzs_x_d(rd: u32, rn: u32) -> u32 {
         0x9E78_0000 | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fsqrt_d(rd: u32, rn: u32) -> u32 {
         0x1E61_C000 | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn ldr_x_reg_lsl3(rt: u32, rn: u32, rm: u32) -> u32 {
         0xF860_7800 | (rm << 16) | (rn << 5) | rt
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn str_x_reg_lsl3(rt: u32, rn: u32, rm: u32) -> u32 {
         0xF820_7800 | (rm << 16) | (rn << 5) | rt
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn ubfx_x(rd: u32, rn: u32, lsb: u32, width: u32) -> u32 {
         0xD340_0000 | (lsb << 16) | ((lsb + width - 1) << 10) | (rn << 5) | rd
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn cmp_x_imm(rn: u32, imm12: u32) -> u32 {
         0xF100_001F | ((imm12 & 0xFFF) << 10) | (rn << 5)
     }
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn fcmp_d_zero(rn: u32) -> u32 {
         0x1E60_2008 | (rn << 5)
     }
@@ -624,6 +683,7 @@ mod imp {
     const COND_LE: u32 = 0xD;
     const TAG_INT_SHIFTED: u16 = 0x7FFD;
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     fn emit_mmap_exec(code: &[u32]) -> Option<*mut c_void> {
         let byte_len = code.len() * 4;
         if byte_len > PAGE_SIZE {
@@ -655,12 +715,14 @@ mod imp {
     /// ending in `Op::ForIntStep`.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     pub fn try_compile_for_loop(ops: &[Op], body_start: usize, back_edge_ip: usize) -> Option<CompiledLoop> {
         try_compile_for_loop_with_consts(ops, body_start, back_edge_ip, None)
     }
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     pub fn try_compile_for_loop_with_consts(
         ops: &[Op],
         body_start: usize,
@@ -1206,7 +1268,7 @@ mod imp {
     /// Exit targets must point strictly to `back_edge_ip + 1`.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     pub fn try_compile_float_while_loop(
         ops: &[Op],
         loop_start: usize,
@@ -1698,7 +1760,7 @@ mod imp {
     /// `Vec<Value>` array loads/stores and `FSQRT`.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     pub fn try_compile_float_for_loop(
         ops: &[Op],
         body_start: usize,
@@ -2522,6 +2584,7 @@ mod imp {
     pub struct CompiledLoop;
     impl CompiledLoop {
         #[inline]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
         pub fn run(
             &self,
             _regs: &mut [Value],
@@ -2532,10 +2595,11 @@ mod imp {
             false
         }
     }
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     pub fn try_compile_for_loop(_ops: &[Op], _body_start: usize, _back_edge_ip: usize) -> Option<CompiledLoop> {
         None
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     pub fn try_compile_for_loop_with_consts(
         _ops: &[Op],
         _body_start: usize,
@@ -2546,7 +2610,7 @@ mod imp {
     }
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     pub fn try_compile_float_while_loop(
         _ops: &[Op],
         _loop_start: usize,
@@ -2557,7 +2621,7 @@ mod imp {
     }
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_jit,regular,pure_instructions")]
     pub fn try_compile_float_for_loop(
         _ops: &[Op],
         _body_start: usize,

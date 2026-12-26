@@ -18,6 +18,7 @@ pub use value::Value;
 pub struct Vm(pub vm::Vm);
 
 impl Vm {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn new() -> Self {
         stdlib::ensure_hooks();
         Self(vm::Vm::new())
@@ -25,6 +26,7 @@ impl Vm {
 }
 
 impl Default for Vm {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn default() -> Self {
         Self::new()
     }
@@ -33,6 +35,7 @@ impl Default for Vm {
 impl std::ops::Deref for Vm {
     type Target = vm::Vm;
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -40,12 +43,14 @@ impl std::ops::Deref for Vm {
 
 impl std::ops::DerefMut for Vm {
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
 /// Convenience helper: execute a Perl 5 snippet capturing stdout into a String.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn eval_capture(source: &str) -> Result<(String, i32, GcStats), String> {
     stdlib::ensure_hooks();
     let mut vm = Vm::new();
