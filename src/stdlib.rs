@@ -32,8 +32,7 @@ use crate::gc::{GcId, GlobObj, HeapObj, IoInner, IoObj, PerlHash};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::intern::Interner;
 use crate::intern::SymId;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::regex_engine::{CompiledRegex, RegexFlags};
+use crate::regex_engine::{CompiledRegex, RegexBackend, RegexFlags};
 use crate::value::Value;
 use crate::vm::{NativeFn, SubEntry, Vm, VmResult};
 
@@ -58,6 +57,7 @@ pub fn ensure_hooks() {
         format_cant_locate_error,
         titlecase_char_string,
         universal_version,
+        expand_user_props,
     });
 }
 
@@ -686,7 +686,7 @@ fn load_module_slow(
             }
             "vars" | "strict" | "warnings" | "utf8" | "feature" | "integer" | "bytes"
                 | "PerlIO::scalar" | "locale" | "charnames" | "less" | "sigtrap"
-                | "encoding" | "PerlIO" => {
+                | "encoding" | "PerlIO" | "bignum" => {
                 return Ok(());
             }
             _ => {
@@ -908,7 +908,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             | "Tie::Scalar" | "Tie::StdScalar"
             | "Tie::Handle" | "Tie::StdHandle"
             | "version" | "PerlIO" | "Errno" | "NEXT" | "vmsish" | "experimental"
-            | "Perl::OSType" | "Math::BigInt" | "threads" | "threads::shared"
+            | "Perl::OSType" | "Math::BigInt" | "bignum" | "threads" | "threads::shared"
     ) {
         return false;
     }
@@ -1254,6 +1254,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 r#"
                 package threads;
                 our $VERSION = '2.26';
+                our $threads = 1;
                 sub all () { 0 }
                 sub running () { 1 }
                 sub joinable () { 2 }
@@ -3514,6 +3515,7 @@ pub fn native_wants_lvalue(f: NativeFn) -> bool {
         || p == (ts_lock_count as NativeFn) as usize
         || p == (ts_cond_unlock as NativeFn) as usize
         || p == (ts_cond_relock as NativeFn) as usize
+        || p == (devel_peek_dump as NativeFn) as usize
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -3521,6 +3523,38 @@ fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
+    let mut is_mutable_cell = false;
+    if let Some(vid) = v.as_heap() {
+        if vm.is_readonly(vid) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
+        match vm.heap.get(vid) {
+            Some(HeapObj::ScalarCell(_)) => {
+                is_mutable_cell = true;
+            }
+            Some(HeapObj::LvalueElem { container, key, is_hash }) => {
+                let container = *container;
+                let key = *key;
+                let is_hash = *is_hash;
+                if vm.is_readonly(container) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
+                if is_hash {
+                    if !vm.readonly_hash_keys.is_empty() {
+                        let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let g = vm.heap.gen_of(container);
+                        if vm.readonly_hash_keys.contains(&(container, g, ks)) {
+                            return Err(vm.err_at("Modification of a read-only value attempted"));
+                        }
+                    }
+                    is_mutable_cell = true;
+                } else if matches!(vm.heap.get(container), Some(HeapObj::ScalarCell(_))) {
+                    is_mutable_cell = true;
+                }
+            }
+            _ => {}
+        }
+    }
     let cur = su_read_slot(vm, v);
     let Some(cid) = cur.as_heap() else {
         return Ok(Value::UNDEF);
@@ -3531,6 +3565,12 @@ fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         _ => None,
     };
     if let Some(target) = target_opt {
+        if !is_mutable_cell
+            && vm.destroy_depth > 0
+            && vm.heap.slot(target).is_some_and(|s| s.header.destroying)
+        {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
         let weak_v = vm.heap.alloc_weak_ref(target);
         su_write_slot(vm, v, weak_v);
         vm.heap.release(weak_v);
@@ -4911,6 +4951,44 @@ fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         let nv = vm.heap.alloc_str(encoded);
         utf8_write_back(vm, v, nv)?;
         vm.heap.release(nv);
+    } else if !args.is_empty() && v.is_undef() {
+        // Handle `&utf8::encode;` when `$_[0]` is a nonexistent hole (e.g. `local @_ = (); $#_++;`).
+        let args_arr_opt = vm
+            .frames
+            .last()
+            .and_then(|f| f.args_id)
+            .or_else(|| {
+                vm.stashes
+                    .get(&(SymId::MAIN, SymId::UNDERSCORE))
+                    .copied()
+                    .and_then(|gid| match vm.heap.get(gid) {
+                        Some(HeapObj::Glob(g)) => g.array,
+                        _ => None,
+                    })
+            });
+        if let Some(arr_id) = args_arr_opt {
+            let should_write = matches!(
+                vm.heap.get(arr_id),
+                Some(HeapObj::Array(arr)) if arr.len() == args.len() && !arr.is_empty() && arr[0].is_undef()
+            );
+            if should_write {
+                let nv = vm.heap.alloc_str(encoded);
+                let old = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
+                    let prev = arr[0];
+                    arr[0] = nv;
+                    Some(prev)
+                } else {
+                    vm.heap.release(nv);
+                    None
+                };
+                if let Some(ov) = old {
+                    vm.heap.release(ov);
+                }
+                if let Some(set) = vm.deleted_array_slots.get_mut(&arr_id) {
+                    set.remove(&0);
+                }
+            }
+        }
     }
     Ok(Value::UNDEF)
 }
@@ -6512,7 +6590,11 @@ fn io_sock_blocking(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn devel_peek_dump(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let val = args.first().copied().unwrap_or(Value::UNDEF);
+    let raw_val = args.first().copied().unwrap_or(Value::UNDEF);
+    let val = su_read_slot(vm, raw_val);
+    let is_eval_err_zero = val == Value::ZERO
+        && (raw_val.as_heap() == Some(vm.eval_err_cell)
+            || vm.heap.cell_get(vm.eval_err_cell) == Value::ZERO);
     let mut out = String::new();
     if let Some(id) = val.as_ref_target(&vm.heap) {
         if let Some(HeapObj::Hash(h)) = vm.heap.get(id) {
@@ -6526,6 +6608,8 @@ fn devel_peek_dump(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         } else {
             out.push_str(&format!("SV = RV(0x{:x}) at 0x{:x}\n  REFCNT = 1\n", id.0, id.0));
         }
+    } else if is_eval_err_zero {
+        out.push_str("SV = PV(0x0) at 0x0\n  REFCNT = 1\n  PV = \"\"\n");
     } else {
         out.push_str(&format!(
             "SV = PV(0x0) at 0x0\n  REFCNT = 1\n  PV = {:?}\n",
@@ -8994,6 +9078,893 @@ impl UserPropRegistry {
 }
 
 // =========================================================================
+// GAP-04: User-Defined Unicode Properties Runtime Expansion (`\p{Is*}`/`\p{In*}`)
+// =========================================================================
+
+static BUILTIN_PROP_RANGES: OnceLock<Mutex<FxHashMap<String, Vec<(u32, u32)>>>> = OnceLock::new();
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn normalize_ranges(input: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let mut split: Vec<(u32, u32)> = Vec::with_capacity(input.len());
+    for (lo, hi) in input {
+        if lo > hi || lo > 0x10FFFF {
+            continue;
+        }
+        let hi = hi.min(0x10FFFF);
+        // Split around UTF-16 surrogates (0xD800..=0xDFFF) so every range is valid Unicode scalar values.
+        if hi < 0xD800 || lo > 0xDFFF {
+            split.push((lo, hi));
+        } else {
+            if lo < 0xD800 {
+                split.push((lo, 0xD7FF));
+            }
+            if hi > 0xDFFF {
+                split.push((0xE000, hi));
+            }
+        }
+    }
+    if split.is_empty() {
+        return split;
+    }
+    split.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(split.len());
+    let mut cur = split[0];
+    for &(lo, hi) in &split[1..] {
+        if lo <= cur.1.saturating_add(1) {
+            if hi > cur.1 {
+                cur.1 = hi;
+            }
+        } else {
+            out.push(cur);
+            cur = (lo, hi);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ranges_union(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut all = Vec::with_capacity(a.len() + b.len());
+    all.extend_from_slice(a);
+    all.extend_from_slice(b);
+    normalize_ranges(all)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ranges_intersect(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ranges_diff(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    if a.is_empty() || b.is_empty() {
+        return a.to_vec();
+    }
+    let mut out = Vec::with_capacity(a.len());
+    let mut j = 0usize;
+    for &(mut lo, hi) in a {
+        while j < b.len() && b[j].1 < lo {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].0 <= hi {
+            let (blo, bhi) = b[k];
+            if blo > lo {
+                out.push((lo, blo - 1));
+            }
+            if bhi >= hi {
+                lo = hi.saturating_add(1);
+                break;
+            }
+            lo = bhi + 1;
+            k += 1;
+        }
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ranges_complement(a: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    const ALL_UNICODE: [(u32, u32); 2] = [(0x0000, 0xD7FF), (0xE000, 0x10FFFF)];
+    ranges_diff(&ALL_UNICODE, a)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn encode_ranges(ranges: &[(u32, u32)]) -> String {
+    let mut out = String::with_capacity(ranges.len() * 12);
+    for (idx, &(lo, hi)) in ranges.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        if lo == hi {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{:x}", lo));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{:x}-{:x}", lo, hi));
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn decode_ranges(s: &str) -> Vec<(u32, u32)> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16)) {
+                out.push((lo, hi));
+            }
+        } else if let Ok(cp) = u32::from_str_radix(part, 16) {
+            out.push((cp, cp));
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn append_perl_ranges_body(ranges: &[(u32, u32)], out: &mut String) {
+    for &(lo, hi) in ranges {
+        if lo == hi {
+            let _ = std::fmt::Write::write_fmt(out, format_args!("\\x{{{:04X}}}", lo));
+        } else {
+            let _ = std::fmt::Write::write_fmt(
+                out,
+                format_args!("\\x{{{:04X}}}-\\x{{{:04X}}}", lo, hi),
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_ranges_as_perl_class(
+    ranges: &[(u32, u32)],
+    neg: bool,
+    in_char_class: bool,
+    folded: bool,
+) -> String {
+    if in_char_class {
+        let mut out = String::new();
+        if neg {
+            let comp = ranges_complement(ranges);
+            append_perl_ranges_body(&comp, &mut out);
+        } else {
+            append_perl_ranges_body(ranges, &mut out);
+        }
+        return out;
+    }
+    if ranges.is_empty() {
+        return if neg {
+            "[\\s\\S]".to_owned()
+        } else {
+            "[^\\s\\S]".to_owned()
+        };
+    }
+    let mut out = String::with_capacity(ranges.len() * 16 + 12);
+    if folded {
+        out.push_str("(?-i:");
+    }
+    out.push('[');
+    if neg {
+        out.push('^');
+    }
+    append_perl_ranges_body(ranges, &mut out);
+    out.push(']');
+    if folded {
+        out.push(')');
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_bracket_escape(chars: &[char], pos: &mut usize) -> Option<u32> {
+    if *pos >= chars.len() {
+        return None;
+    }
+    let c = chars[*pos];
+    *pos += 1;
+    match c {
+        'u' | 'x' => {
+            if *pos < chars.len() && chars[*pos] == '{' {
+                *pos += 1;
+                let start = *pos;
+                while *pos < chars.len() && chars[*pos] != '}' {
+                    *pos += 1;
+                }
+                if *pos >= chars.len() {
+                    return None;
+                }
+                let hex: String = chars[start..*pos].iter().collect();
+                *pos += 1;
+                u32::from_str_radix(&hex, 16).ok()
+            } else if c == 'x' && *pos + 2 <= chars.len() {
+                let hex: String = chars[*pos..*pos + 2].iter().collect();
+                *pos += 2;
+                u32::from_str_radix(&hex, 16).ok()
+            } else if c == 'u' && *pos + 4 <= chars.len() {
+                let hex: String = chars[*pos..*pos + 4].iter().collect();
+                *pos += 4;
+                u32::from_str_radix(&hex, 16).ok()
+            } else {
+                None
+            }
+        }
+        't' => Some(b'\t' as u32),
+        'n' => Some(b'\n' as u32),
+        'r' => Some(b'\r' as u32),
+        'f' => Some(0x0C),
+        'v' => Some(0x0B),
+        'a' => Some(0x07),
+        '\\' | '-' | ']' | '[' | '^' | '/' | '.' | '+' | '*' | '?' | '(' | ')' | '{' | '}'
+        | '|' | '$' | '~' | '&' => Some(c as u32),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_normalized_bracket_class(norm: &str) -> Option<Vec<(u32, u32)>> {
+    let mut s = norm;
+    if let Some(rest) = s.strip_prefix("(?") {
+        let close = rest.find(')')?;
+        s = &rest[close + 1..];
+    }
+    s = s.strip_prefix("\\A")?.strip_suffix("\\z")?;
+    if s == "[^\\s\\S]" {
+        return Some(Vec::new());
+    }
+    if s == "[\\s\\S]" {
+        return Some(vec![(0x0000, 0xD7FF), (0xE000, 0x10FFFF)]);
+    }
+    if !s.starts_with('[') || !s.ends_with(']') {
+        return None;
+    }
+    let mut inner = &s[1..s.len() - 1];
+    let neg = if let Some(rest) = inner.strip_prefix('^') {
+        inner = rest;
+        true
+    } else {
+        false
+    };
+    let chars: Vec<char> = inner.chars().collect();
+    let mut pos = 0usize;
+    let mut ranges = Vec::new();
+    while pos < chars.len() {
+        let c = chars[pos];
+        let lo = if c == '\\' {
+            pos += 1;
+            parse_bracket_escape(&chars, &mut pos)?
+        } else if c == '[' || c == ']' {
+            return None;
+        } else {
+            pos += 1;
+            c as u32
+        };
+        if pos + 1 < chars.len() && chars[pos] == '-' {
+            pos += 1;
+            let hi = if chars[pos] == '\\' {
+                pos += 1;
+                parse_bracket_escape(&chars, &mut pos)?
+            } else {
+                let hc = chars[pos];
+                pos += 1;
+                hc as u32
+            };
+            ranges.push((lo, hi));
+        } else {
+            ranges.push((lo, lo));
+        }
+    }
+    let norm_r = normalize_ranges(ranges);
+    Some(if neg {
+        ranges_complement(&norm_r)
+    } else {
+        norm_r
+    })
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn resolve_builtin_uniprop_ranges(prop: &str) -> Option<Vec<(u32, u32)>> {
+    let key = prop.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let cache = BUILTIN_PROP_RANGES.get_or_init(|| Mutex::new(FxHashMap::default()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
+        return Some(hit.clone());
+    }
+    let pat = format!("\\A\\p{{{}}}\\z", key);
+    let rx = CompiledRegex::compile(&pat, RegexFlags::default()).ok()?;
+    let ranges = if let RegexBackend::Fast(ref re) = rx.backend {
+        if let Some(fast) = parse_normalized_bracket_class(re.as_str()) {
+            fast
+        } else {
+            scan_compiled_regex_ranges(&rx)
+        }
+    } else {
+        scan_compiled_regex_ranges(&rx)
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_owned(), ranges.clone());
+    Some(ranges)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn scan_compiled_regex_ranges(rx: &CompiledRegex) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur_start: Option<u32> = None;
+    let mut cur_end: u32 = 0;
+    let mut buf = [0u8; 4];
+    for cp in 0u32..=0x10FFFF {
+        if (0xD800..=0xDFFF).contains(&cp) {
+            if let Some(s) = cur_start.take() {
+                out.push((s, cur_end));
+            }
+            continue;
+        }
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
+        let s = ch.encode_utf8(&mut buf);
+        if rx.find_from(s, 0).is_some() {
+            if cur_start.is_none() {
+                cur_start = Some(cp);
+            }
+            cur_end = cp;
+        } else if let Some(st) = cur_start.take() {
+            out.push((st, cur_end));
+        }
+    }
+    if let Some(st) = cur_start {
+        out.push((st, cur_end));
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_user_prop_ident(raw: &str) -> Option<(Option<&str>, &str)> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('=') || s == "Is_Is_Any" {
+        return None;
+    }
+    let (pkg_opt, last) = match s.rsplit_once("::") {
+        Some((p, l)) => (Some(if p.is_empty() { "main" } else { p }), l),
+        None => (None, s),
+    };
+    if let Some(pref) = pkg_opt {
+        for seg in pref.split("::") {
+            let b = seg.as_bytes();
+            if b.is_empty()
+                || !(b[0].is_ascii_alphabetic() || b[0] == b'_')
+                || !b[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                return None;
+            }
+        }
+    }
+    if last == "Is_Is_Any" || last.len() <= 2 {
+        return None;
+    }
+    if !(last.starts_with("Is") || last.starts_with("In")) {
+        return None;
+    }
+    if !last.as_bytes().iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+        return None;
+    }
+    Some((pkg_opt, last))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_perl_hex_cp(tok: &str) -> Result<u64, bool> {
+    if tok.is_empty() || !tok.as_bytes().iter().all(|b| b.is_ascii_hexdigit()) {
+        return Err(false); // not hex
+    }
+    let trimmed = tok.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    if trimmed.len() > 16 {
+        return Err(true); // overflow > i64::MAX
+    }
+    match u64::from_str_radix(trimmed, 16) {
+        Ok(v) if v <= i64::MAX as u64 => Ok(v),
+        _ => Err(true),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn resolve_user_prop_ranges(
+    vm: &mut Vm,
+    pkg_sym: SymId,
+    short_name: &str,
+    display_name: &str,
+    pat: &str,
+    folded: bool,
+    visited: &mut Vec<String>,
+) -> VmResult<Vec<(u32, u32)>> {
+    let pkg_str = vm.interner.resolve(pkg_sym).to_owned();
+    let fq_name = format!("{}::{}", pkg_str, short_name);
+
+    // Cycle check MUST happen before hitting `user_prop_cache()` so a thread never deadlocks
+    // waiting on its own `PropState::Defining` entry.
+    if visited.iter().any(|v| v == &fq_name) {
+        return Err(format!(
+            "Infinite recursion in user-defined property \"{}\"",
+            fq_name
+        ));
+    }
+
+    let short_sym = vm.interner.intern(short_name);
+    if vm.find_sub_in_pkg(pkg_sym, short_sym).is_none() {
+        return Err(format!(
+            "Can't find Unicode property definition \"{}\"",
+            display_name
+        ));
+    }
+
+    visited.push(fq_name.clone());
+    let gid = current_thread_group_id(vm);
+    let res = user_prop_cache().resolve_or_compute(
+        gid,
+        &fq_name,
+        display_name,
+        pat,
+        folded,
+        || {
+            let fold_arg = if folded { Value::ONE } else { Value::ZERO };
+            let ret_val = match vm.call_named_sub(pkg_sym, short_sym, vec![fold_arg], Context::Scalar) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(format!(
+                        "{} in expansion of {}\n",
+                        e.trim_end_matches('\n'),
+                        fq_name
+                    ));
+                }
+            };
+            let def_str = ret_val
+                .to_perl_string(&vm.heap, &vm.interner)
+                .into_owned();
+            vm.heap.release(ret_val);
+
+            let mut acc: Vec<(u32, u32)> = Vec::new();
+            for line in def_str.split('\n') {
+                let raw_line = line.trim_end_matches('\r');
+                let body = match raw_line.find('#') {
+                    Some(idx) => &raw_line[..idx],
+                    None => raw_line,
+                }
+                .trim();
+                if body.is_empty() {
+                    continue;
+                }
+                let first_b = body.as_bytes()[0];
+                let (op, rest) = if matches!(first_b, b'+' | b'-' | b'&' | b'!') {
+                    (first_b as char, body[1..].trim_start())
+                } else {
+                    ('+', body)
+                };
+                if rest.is_empty() {
+                    return Err(format!(
+                        "Can't find Unicode property definition \"{}\" in expansion of {}\n",
+                        body, fq_name
+                    ));
+                }
+
+                let rhs: Vec<(u32, u32)> = if let Some(builtin) = rest.strip_prefix("utf8::") {
+                    match resolve_builtin_uniprop_ranges(builtin) {
+                        Some(r) => r,
+                        None => {
+                            return Err(format!(
+                                "Can't find Unicode property definition \"{}\" in expansion of {}\n",
+                                body, fq_name
+                            ));
+                        }
+                    }
+                } else if let Some((nested_pkg_opt, nested_short)) = parse_user_prop_ident(rest) {
+                    let nested_pkg_sym = match nested_pkg_opt {
+                        Some(p) => vm.interner.intern(p),
+                        None => pkg_sym,
+                    };
+                    match resolve_user_prop_ranges(
+                        vm,
+                        nested_pkg_sym,
+                        nested_short,
+                        rest,
+                        pat,
+                        folded,
+                        visited,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return Err(format!(
+                                "{} in expansion of {}\n",
+                                e.trim_end_matches('\n'),
+                                fq_name
+                            ));
+                        }
+                    }
+                } else {
+                    let toks: Vec<&str> = rest.split_whitespace().collect();
+                    match toks.as_slice() {
+                        [single] => match parse_perl_hex_cp(single) {
+                            Ok(cp) => {
+                                if cp <= 0x10FFFF {
+                                    normalize_ranges(vec![(cp as u32, cp as u32)])
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                            Err(true) => {
+                                return Err(format!(
+                                    "Code point too large in \"{}\" in expansion of {}\n",
+                                    raw_line, fq_name
+                                ));
+                            }
+                            Err(false) => {
+                                return Err(format!(
+                                    "Can't find Unicode property definition \"{}\" in expansion of {}\n",
+                                    body, fq_name
+                                ));
+                            }
+                        },
+                        [lo_s, hi_s] => {
+                            let lo = match parse_perl_hex_cp(lo_s) {
+                                Ok(v) => v,
+                                Err(true) => {
+                                    return Err(format!(
+                                        "Code point too large in \"{}\" in expansion of {}\n",
+                                        raw_line, fq_name
+                                    ));
+                                }
+                                Err(false) => {
+                                    return Err(format!(
+                                        "Can't find Unicode property definition \"{}\" in expansion of {}\n",
+                                        body, fq_name
+                                    ));
+                                }
+                            };
+                            let hi = match parse_perl_hex_cp(hi_s) {
+                                Ok(v) => v,
+                                Err(true) => {
+                                    return Err(format!(
+                                        "Code point too large in \"{}\" in expansion of {}\n",
+                                        raw_line, fq_name
+                                    ));
+                                }
+                                Err(false) => {
+                                    return Err(format!(
+                                        "Can't find Unicode property definition \"{}\" in expansion of {}\n",
+                                        body, fq_name
+                                    ));
+                                }
+                            };
+                            if lo > hi {
+                                return Err(format!(
+                                    "Illegal range in \"{}\" in expansion of {}\n",
+                                    raw_line, fq_name
+                                ));
+                            }
+                            if lo <= 0x10FFFF {
+                                normalize_ranges(vec![(lo as u32, hi.min(0x10FFFF) as u32)])
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Can't find Unicode property definition \"{}\" in expansion of {}\n",
+                                body, fq_name
+                            ));
+                        }
+                    }
+                };
+
+                acc = match op {
+                    '+' => ranges_union(&acc, &rhs),
+                    '-' => ranges_diff(&acc, &rhs),
+                    '&' => ranges_intersect(&acc, &rhs),
+                    '!' => {
+                        let comp = ranges_complement(&rhs);
+                        ranges_union(&acc, &comp)
+                    }
+                    _ => acc,
+                };
+            }
+
+            Ok(encode_ranges(&acc))
+        },
+    );
+    visited.pop();
+    res.map(|encoded| decode_ranges(&encoded))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn expand_user_props(
+    vm: &mut Vm,
+    pat: &str,
+    folded: bool,
+    compiling_pkg: SymId,
+) -> VmResult<Option<String>> {
+    if !pat.contains("\\p{") && !pat.contains("\\P{") {
+        return Ok(None);
+    }
+
+    let bytes = pat.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 32);
+    let mut changed = false;
+    let mut i = 0usize;
+    let mut in_char_class = false;
+    let mut class_first_pos = 0usize;
+    let mut in_quotemeta = false;
+    let mut cur_folded = folded;
+    let mut fold_stack: Vec<bool> = Vec::new();
+    let default_pkg = if compiling_pkg != SymId::EMPTY {
+        compiling_pkg
+    } else {
+        SymId::MAIN
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if in_quotemeta {
+            if b == b'\\' && i + 1 < len && bytes[i + 1] == b'E' {
+                out.push_str("\\E");
+                i += 2;
+                in_quotemeta = false;
+                continue;
+            }
+            let ch = pat[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if b == b'\\' && i + 1 < len {
+            let next = bytes[i + 1];
+            if next == b'Q' {
+                out.push_str("\\Q");
+                i += 2;
+                in_quotemeta = true;
+                continue;
+            }
+            if (next == b'p' || next == b'P') && i + 2 < len && bytes[i + 2] == b'{' {
+                if let Some(rel_close) = pat[i + 3..].find('}') {
+                    let close_idx = i + 3 + rel_close;
+                    let raw_inner = &pat[i + 3..close_idx];
+                    let trimmed_inner = raw_inner.trim();
+                    let is_upper_p = next == b'P';
+                    let (neg, prop_name) = if let Some(rest) = trimmed_inner.strip_prefix('^') {
+                        (!is_upper_p, rest.trim())
+                    } else {
+                        (is_upper_p, trimmed_inner)
+                    };
+                    if let Some((pkg_opt, short_name)) = parse_user_prop_ident(prop_name) {
+                        let pkg_sym = match pkg_opt {
+                            Some(p) => vm.interner.intern(p),
+                            None => default_pkg,
+                        };
+                        let short_sym = vm.interner.intern(short_name);
+                        if vm.find_sub_in_pkg(pkg_sym, short_sym).is_some() {
+                            let mut visited = Vec::new();
+                            let ranges = resolve_user_prop_ranges(
+                                vm,
+                                pkg_sym,
+                                short_name,
+                                prop_name,
+                                pat,
+                                cur_folded,
+                                &mut visited,
+                            )?;
+                            out.push_str(&format_ranges_as_perl_class(
+                                &ranges,
+                                neg,
+                                in_char_class,
+                                cur_folded,
+                            ));
+                            changed = true;
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                    // Not a defined user property: emit verbatim.
+                    out.push_str(&pat[i..=close_idx]);
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+            // Any other escape sequence: emit backslash + next char verbatim.
+            out.push('\\');
+            let ch = pat[i + 1..].chars().next().unwrap();
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+
+        if in_char_class {
+            if b == b'[' && i + 1 < len && matches!(bytes[i + 1], b':' | b'.' | b'=') {
+                let delim = bytes[i + 1];
+                let mut k = i + 2;
+                let mut found_end = None;
+                while k + 1 < len {
+                    if bytes[k] == delim && bytes[k + 1] == b']' {
+                        found_end = Some(k + 2);
+                        break;
+                    }
+                    k += 1;
+                }
+                if let Some(end_idx) = found_end {
+                    out.push_str(&pat[i..end_idx]);
+                    i = end_idx;
+                    continue;
+                }
+            }
+            if b == b']' && i > class_first_pos {
+                in_char_class = false;
+            }
+            let ch = pat[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if b == b'[' {
+            in_char_class = true;
+            class_first_pos = if i + 1 < len && bytes[i + 1] == b'^' {
+                i + 2
+            } else {
+                i + 1
+            };
+            out.push('[');
+            i += 1;
+            continue;
+        }
+
+        if b == b'(' {
+            // Skip regex comments `(?#...)` verbatim.
+            if i + 2 < len && bytes[i + 1] == b'?' && bytes[i + 2] == b'#' {
+                if let Some(rel_end) = pat[i + 3..].find(')') {
+                    let end_idx = i + 3 + rel_end;
+                    out.push_str(&pat[i..=end_idx]);
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+            // Track inline `(?i)` / `(?-i)` / `(?^)` / `(?i:...)` modifiers.
+            if i + 1 < len && bytes[i + 1] == b'?' {
+                let mut k = i + 2;
+                let mut next_folded = cur_folded;
+                let mut in_neg = false;
+                let mut valid_flags = true;
+                let mut saw_flag_or_caret = false;
+                while k < len && bytes[k] != b':' && bytes[k] != b')' {
+                    match bytes[k] {
+                        b'^' if k == i + 2 => {
+                            next_folded = false;
+                            saw_flag_or_caret = true;
+                        }
+                        b'-' => {
+                            in_neg = true;
+                            saw_flag_or_caret = true;
+                        }
+                        b'i' => {
+                            next_folded = !in_neg;
+                            saw_flag_or_caret = true;
+                        }
+                        b'm' | b's' | b'x' | b'n' | b'a' | b'd' | b'l' | b'u' | b'p' => {
+                            saw_flag_or_caret = true;
+                        }
+                        _ => {
+                            valid_flags = false;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                if valid_flags && saw_flag_or_caret && k < len {
+                    if bytes[k] == b')' {
+                        cur_folded = next_folded;
+                        out.push_str(&pat[i..=k]);
+                        i = k + 1;
+                        continue;
+                    } else if bytes[k] == b':' {
+                        fold_stack.push(cur_folded);
+                        cur_folded = next_folded;
+                        out.push_str(&pat[i..=k]);
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+            fold_stack.push(cur_folded);
+            out.push('(');
+            i += 1;
+            continue;
+        }
+
+        if b == b')' {
+            if let Some(prev) = fold_stack.pop() {
+                cur_folded = prev;
+            }
+            out.push(')');
+            i += 1;
+            continue;
+        }
+
+        let ch = pat[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if changed {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
+}
+
+// =========================================================================
 // GAP-04: True Cross-Thread `threads::shared` SharedStore + Internal Tie Proxies
 // =========================================================================
 
@@ -9366,7 +10337,18 @@ fn extract_shared_id_from_tie_obj(vm: &Vm, tie_obj: Value) -> Option<SharedId> {
     let tid = tie_obj.as_ref_target(&vm.heap)?;
     let pkg = vm.heap.blessed(tid)?;
     match vm.interner.resolve(pkg) {
-        "threads::shared::_Scalar" | "threads::shared::_Array" => {
+        "threads::shared::_Scalar" => match vm.heap.get(tid) {
+            Some(HeapObj::Array(elems)) => {
+                let sid = elems.first().copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+                (sid > 0).then_some(sid as SharedId)
+            }
+            Some(HeapObj::ScalarCell(_)) => {
+                let sid = vm.heap.cell_get(tid).to_i64(&vm.heap);
+                (sid > 0).then_some(sid as SharedId)
+            }
+            _ => None,
+        },
+        "threads::shared::_Array" => {
             let sid = vm.heap.cell_get(tid).to_i64(&vm.heap);
             (sid > 0).then_some(sid as SharedId)
         }
@@ -9379,6 +10361,52 @@ fn extract_shared_id_from_tie_obj(vm: &Vm, tie_obj: Value) -> Option<SharedId> {
         }
         _ => None,
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn extract_shared_scalar_target_from_tie_obj(vm: &Vm, tie_obj: Value) -> Option<(SharedId, GcId)> {
+    let tid = tie_obj.as_ref_target(&vm.heap)?;
+    let pkg = vm.heap.blessed(tid)?;
+    if vm.interner.resolve(pkg) != "threads::shared::_Scalar" {
+        return None;
+    }
+    if let Some(HeapObj::Array(elems)) = vm.heap.get(tid) {
+        let sid = elems.first().copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+        let cell_raw = elems.get(1).copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+        if sid > 0 && cell_raw >= 0 {
+            return Some((sid as SharedId, GcId(cell_raw as u32)));
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn sync_shared_scalar_cell(vm: &mut Vm, tid: GcId) {
+    if !matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_))) {
+        return;
+    }
+    let Some(sid) = shared_id_of_gc_id(vm, tid) else {
+        return;
+    };
+    let Some(slot) = shared_store().get_slot(sid) else {
+        return;
+    };
+    let sv = {
+        let d = slot.data.lock().unwrap_or_else(|e| e.into_inner());
+        match &*d {
+            SharedSlotData::Scalar(v) => v.clone(),
+            _ => return,
+        }
+    };
+    let local_v = shared_val_to_value(vm, &sv);
+    if local_v.as_ref_target(&vm.heap) != Some(tid) {
+        vm.heap.cell_set(tid, local_v);
+    }
+    vm.heap.release(local_v);
 }
 
 #[cold]
@@ -9411,10 +10439,13 @@ fn bind_gc_id_to_shared_slot(vm: &mut Vm, tid: GcId, sid: SharedId) {
     match vm.heap.get(tid) {
         Some(HeapObj::ScalarCell(_)) => {
             let pkg = vm.interner.intern("threads::shared::_Scalar");
-            let proxy_cell = vm.heap.alloc_cell(Value::from_i48_unchecked(sid as i64));
-            vm.heap.set_blessed(proxy_cell, Some(pkg));
-            let proxy_ref = vm.heap.alloc_ref(proxy_cell);
-            vm.heap.release_id(proxy_cell);
+            let proxy_arr = vm.heap.alloc(HeapObj::Array(vec![
+                Value::from_i48_unchecked(sid as i64),
+                Value::from_i48_unchecked(tid.0 as i64),
+            ]));
+            vm.heap.set_blessed(proxy_arr, Some(pkg));
+            let proxy_ref = vm.heap.alloc_ref(proxy_arr);
+            vm.heap.release_id(proxy_arr);
             if let Some(old) = vm.tied_scalars.insert_live(tid, proxy_ref, &vm.heap) {
                 vm.heap.release(old);
             }
@@ -9665,7 +10696,18 @@ fn ts_proxy_scalar_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
             _ => SharedVal::Undef,
         }
     };
-    Ok(shared_val_to_value(vm, &sv))
+    let out = shared_val_to_value(vm, &sv);
+    if let Some(&self_val) = args.first() {
+        if let Some((sid, tid)) = extract_shared_scalar_target_from_tie_obj(vm, self_val) {
+            if shared_id_of_gc_id(vm, tid) == Some(sid)
+                && matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_)))
+                && out.as_ref_target(&vm.heap) != Some(tid)
+            {
+                vm.heap.cell_set(tid, out);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cold]
@@ -9681,6 +10723,16 @@ fn ts_proxy_scalar_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
         let mut d = slot.data.lock().unwrap_or_else(|e| e.into_inner());
         if let SharedSlotData::Scalar(ref mut cur) = *d {
             *cur = sv;
+        }
+    }
+    if let Some(&self_val) = args.first() {
+        if let Some((sid, tid)) = extract_shared_scalar_target_from_tie_obj(vm, self_val) {
+            if shared_id_of_gc_id(vm, tid) == Some(sid)
+                && matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_)))
+                && val.as_ref_target(&vm.heap) != Some(tid)
+            {
+                vm.heap.cell_set(tid, val);
+            }
         }
     }
     vm.heap.retain(val);
@@ -10384,6 +11436,7 @@ fn ts_lock_impl(vm: &mut Vm, args: Vec<Value>, _guarded: bool) -> VmResult<Value
             THREAD_HELD_SHARED_LOCKS.with(|st| st.borrow_mut().push(sid));
             sync_ts_locked_global(vm);
         }
+        sync_shared_scalar_cell(vm, tid);
     } else if threads_loaded {
         return Err(vm.err_at_cur("lock can only be used on shared values"));
     }
@@ -10499,6 +11552,12 @@ fn ts_cond_wait_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
     cond_slot
         .cond_wait(&lock_slot, owner)
         .map_err(|msg| vm.err_at_cur(&msg))?;
+    if let Some(tid) = resolve_share_target(vm, cond_v) {
+        sync_shared_scalar_cell(vm, tid);
+    }
+    if let Some(tid) = resolve_share_target(vm, lock_v) {
+        sync_shared_scalar_cell(vm, tid);
+    }
     Ok(Value::ONE)
 }
 
@@ -10521,6 +11580,12 @@ fn ts_cond_timedwait_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
     let signaled = cond_slot
         .cond_timedwait(&lock_slot, owner, abs_secs)
         .map_err(|msg| vm.err_at_cur(&msg))?;
+    if let Some(tid) = resolve_share_target(vm, cond_v) {
+        sync_shared_scalar_cell(vm, tid);
+    }
+    if let Some(tid) = resolve_share_target(vm, lock_v) {
+        sync_shared_scalar_cell(vm, tid);
+    }
     Ok(if signaled { Value::ONE } else { Value::UNDEF })
 }
 
@@ -10531,6 +11596,9 @@ fn ts_cond_signal_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
     if let Some(&v) = args.first() {
         let slot = resolve_shared_slot_for_sync(vm, v)?;
         slot.cond_signal();
+        if let Some(tid) = resolve_share_target(vm, v) {
+            sync_shared_scalar_cell(vm, tid);
+        }
     }
     Ok(Value::ONE)
 }
@@ -10542,6 +11610,9 @@ fn ts_cond_broadcast_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
     if let Some(&v) = args.first() {
         let slot = resolve_shared_slot_for_sync(vm, v)?;
         slot.cond_broadcast();
+        if let Some(tid) = resolve_share_target(vm, v) {
+            sync_shared_scalar_cell(vm, tid);
+        }
     }
     Ok(Value::ONE)
 }
@@ -10658,6 +11729,46 @@ impl SnapCompiledSub {
             uses_bytes: sub.uses_bytes,
             default_package: sub.default_package,
             local_var_names: sub.local_var_names.clone(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn empty_stub(sub: &CompiledSub) -> Self {
+        Self {
+            id: sub.id,
+            name: sub.name,
+            package: sub.package,
+            ops: Vec::new(),
+            lines: Vec::new(),
+            const_vals: Vec::new(),
+            const_strs: Vec::new(),
+            const_str_vals: Vec::new(),
+            const_dedup: None,
+            regex_specs: Vec::new(),
+            regexes_len: 0,
+            sub_protos: Vec::new(),
+            upvalues: Vec::new(),
+            eval_envs: Vec::new(),
+            loop_table: Vec::new(),
+            num_regs: 0,
+            is_eval: sub.is_eval,
+            uses_match_vars: false,
+            leaf_method: None,
+            forward_method: None,
+            is_const_sub: false,
+            is_method: sub.is_method,
+            file: sub.file,
+            file_ranges: Vec::new(),
+            hint_ranges: Vec::new(),
+            proto: None,
+            uses_warnings: false,
+            warnings_mask: 0,
+            uses_utf8: false,
+            uses_bytes: false,
+            default_package: sub.default_package,
+            local_var_names: None,
         }
     }
 
@@ -10970,9 +12081,54 @@ fn snapshot_vm_for_thread(
     let intern_dyn_strings = vm.interner.snapshot_dynamic_strings();
     let parent_dyn_intern_len = intern_dyn_strings.len();
     let parent_subs_len = vm.subs.len();
-    let subs: Vec<SnapCompiledSub> = vm.subs.iter().map(SnapCompiledSub::from_sub).collect();
-
     let limit = (vm.heap.stats.peak_live_objects as u32).saturating_add(64);
+    let subs: Vec<SnapCompiledSub> = if parent_subs_len > 256 {
+        let mut reachable = vec![false; parent_subs_len];
+        let mut work: Vec<u32> = Vec::with_capacity(64);
+        for f in &vm.frames {
+            let fid = f.func_id;
+            if (fid & 0x8000_0000) == 0 && (fid as usize) < parent_subs_len && !reachable[fid as usize] {
+                reachable[fid as usize] = true;
+                work.push(fid);
+            }
+        }
+        for &eid in &vm.end_ids {
+            if (eid & 0x8000_0000) == 0 && (eid as usize) < parent_subs_len && !reachable[eid as usize] {
+                reachable[eid as usize] = true;
+                work.push(eid);
+            }
+        }
+        for idx in 0..limit {
+            if let Some(HeapObj::Closure { func_id, .. }) = vm.heap.get(GcId(idx)) {
+                let fid = *func_id;
+                if (fid & 0x8000_0000) == 0 && (fid as usize) < parent_subs_len && !reachable[fid as usize] {
+                    reachable[fid as usize] = true;
+                    work.push(fid);
+                }
+            }
+        }
+        while let Some(fid) = work.pop() {
+            for &child in &vm.subs[fid as usize].sub_protos {
+                if (child & 0x8000_0000) == 0 && (child as usize) < parent_subs_len && !reachable[child as usize] {
+                    reachable[child as usize] = true;
+                    work.push(child);
+                }
+            }
+        }
+        vm.subs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if reachable[i] {
+                    SnapCompiledSub::from_sub(s)
+                } else {
+                    SnapCompiledSub::empty_stub(s)
+                }
+            })
+            .collect()
+    } else {
+        vm.subs.iter().map(SnapCompiledSub::from_sub).collect()
+    };
     let mut tied_scalars = Vec::new();
     if !vm.tied_scalars.is_empty() {
         for idx in 0..limit {
@@ -12354,7 +13510,7 @@ fn threads_create_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
             .unwrap_or_else(|e| e.into_inner())
             .insert(tid, Arc::clone(&state));
 
-        let spawn_stack = user_stack.max(16 * 1024 * 1024);
+        let spawn_stack = user_stack.max(4 * 1024 * 1024);
         let state_child = Arc::clone(&state);
         match std::thread::Builder::new()
             .name(format!("perlrs-thr-{}", tid))
@@ -15184,5 +16340,306 @@ mod gap04_tests {
         .expect("eval_capture closure return");
         assert_eq!(code, 0);
         assert_eq!(out, "parent:from_child");
+    }
+
+    #[test]
+    fn threads_shared_scalar_ref_deref_lock_and_cond_wait() {
+        ensure_hooks();
+        let (out, code, _) = crate::eval_capture(
+            r#"
+            use strict;
+            use warnings;
+            use threads;
+            use threads::shared;
+
+            sub lock_then_update {
+                my $l_r = shift;
+                lock $$l_r;
+                cond_wait($$l_r) until $$l_r eq "B";
+                $$l_r = "C";
+                cond_signal $$l_r;
+            }
+
+            my $lock : shared = "A";
+            my $r = \$lock;
+            my $t;
+            {
+                lock $$r;
+                $t = threads->new(\&lock_then_update, $r);
+                $lock = "B";
+                cond_signal $lock;
+            }
+            {
+                lock $lock;
+                cond_wait($lock) until $lock eq "C";
+            }
+            $t->join;
+            print "pass:$lock:$$r";
+            "#,
+        )
+        .expect("eval_capture scalar ref deref shared");
+        assert_eq!(code, 0);
+        assert_eq!(out, "pass:C:C");
+    }
+
+    #[test]
+    fn expand_user_props_ranges_set_ops_builtin_override_and_in_char_class() {
+        ensure_hooks();
+        let mut vm = crate::Vm::new();
+        vm.run_source(
+            r#"
+            sub IsMyUniClass {
+                return "0030\t004F\n";
+            }
+            sub Other::IsClass {
+                return "0040 005F\n";
+            }
+            sub A::B::Intersection {
+                return "+main::IsMyUniClass\n&Other::IsClass\n";
+            }
+            sub InConsonant {
+                return "+utf8::Lowercase\n&utf8::ASCII\n-61\n-65\n-69\n-6F\n-75\n";
+            }
+            sub InNotKana {
+                return "!utf8::InHiragana # comment\n-utf8::InKatakana\n+utf8::IsCn\n";
+            }
+            sub InLatin1 {
+                return "0100\t10FFFF";
+            }
+            "#,
+            "-e",
+        )
+        .expect("define user props");
+
+        // Fast-exit on pattern without \p{ / \P{
+        assert!(expand_user_props(&mut vm, "abc+\\d+", false, SymId::MAIN)
+            .unwrap()
+            .is_none());
+
+        // Built-in without user override is untouched -> Ok(None)
+        assert!(expand_user_props(&mut vm, "\\p{InGreek}+", false, SymId::MAIN)
+            .unwrap()
+            .is_none());
+
+        // Cross-package intersection `A::B::Intersection` = 0x40..=0x4F (`@`..`O`)
+        let exp_inter = expand_user_props(&mut vm, "^\\p{A::B::Intersection}$", false, SymId::MAIN)
+            .unwrap()
+            .expect("expanded intersection");
+        let rx_inter = CompiledRegex::compile(&exp_inter, RegexFlags::default()).unwrap();
+        assert!(rx_inter.find_from("@", 0).is_some());
+        assert!(rx_inter.find_from("O", 0).is_some());
+        assert!(rx_inter.find_from("9", 0).is_none());
+        assert!(rx_inter.find_from("P", 0).is_none());
+
+        // Set ops (`+`, `&`, `-`) with `utf8::` built-ins: `InConsonant`
+        let exp_cons = expand_user_props(&mut vm, "^\\p{InConsonant}$", false, SymId::MAIN)
+            .unwrap()
+            .expect("expanded consonant");
+        let rx_cons = CompiledRegex::compile(&exp_cons, RegexFlags::default()).unwrap();
+        assert!(rx_cons.find_from("d", 0).is_some());
+        assert!(rx_cons.find_from("e", 0).is_none());
+        assert!(rx_cons.find_from("D", 0).is_none());
+
+        // Complement `!` + `-` + `+`: `InNotKana` (U+3040 is Cn -> matches; U+3041 is Hiragana Lo -> no)
+        let exp_nk = expand_user_props(&mut vm, "^\\p{InNotKana}$", false, SymId::MAIN)
+            .unwrap()
+            .expect("expanded not kana");
+        let rx_nk = CompiledRegex::compile(&exp_nk, RegexFlags::default()).unwrap();
+        assert!(rx_nk.find_from("\u{3040}", 0).is_some());
+        assert!(rx_nk.find_from("\u{3041}", 0).is_none());
+
+        // User sub `InLatin1` overrides built-in `InLatin1`
+        let exp_l1 = expand_user_props(&mut vm, "^\\p{InLatin1}$", false, SymId::MAIN)
+            .unwrap()
+            .expect("expanded InLatin1 override");
+        let rx_l1 = CompiledRegex::compile(&exp_l1, RegexFlags::default()).unwrap();
+        assert!(rx_l1.find_from("\u{0100}", 0).is_some());
+        assert!(rx_l1.find_from("\u{00FF}", 0).is_none());
+
+        // Inside `[...]` for both `\p{...}` and `\P{...}`
+        let exp_cc = expand_user_props(&mut vm, "^[\\p{A::B::Intersection}z]$", false, SymId::MAIN)
+            .unwrap()
+            .expect("expanded inside char class");
+        let rx_cc = CompiledRegex::compile(&exp_cc, RegexFlags::default()).unwrap();
+        assert!(rx_cc.find_from("A", 0).is_some());
+        assert!(rx_cc.find_from("z", 0).is_some());
+        assert!(rx_cc.find_from("a", 0).is_none());
+
+        let exp_cc_neg = expand_user_props(&mut vm, "^[\\P{InLatin1}]$", false, SymId::MAIN)
+            .unwrap()
+            .expect("expanded negated inside char class");
+        let rx_cc_neg = CompiledRegex::compile(&exp_cc_neg, RegexFlags::default()).unwrap();
+        assert!(rx_cc_neg.find_from("\u{00FF}", 0).is_some());
+        assert!(rx_cc_neg.find_from("\u{0100}", 0).is_none());
+    }
+
+    #[test]
+    fn expand_user_props_folded_caching_and_error_diagnostics() {
+        ensure_hooks();
+        let mut vm = crate::Vm::new();
+        vm.run_source(
+            r#"
+            our $cased_calls = 0;
+            our $folded_calls = 0;
+            sub IsMyUpper {
+                my $caseless = shift;
+                if ($caseless) {
+                    die "Called twice folded" if $folded_calls++;
+                    return "+utf8::Alphabetic\n&utf8::ASCII";
+                } else {
+                    die "Called twice cased" if $cased_calls++;
+                    return "+utf8::Uppercase\n&utf8::ASCII";
+                }
+            }
+            sub InRecursedA { "+main::InRecursedB\n" }
+            sub InRecursedB { "+main::InRecursedC\n" }
+            sub InRecursedC { "+main::InRecursedA\n" }
+            sub IsOverflow { "0\t80000000000000000#comment" }
+            sub IsRangeReversed { "200 100#comment" }
+            sub IsNonHex { "BEEF CAGED#comment" }
+            sub IsDeath { die "boom\n" }
+            "#,
+            "-e",
+        )
+        .expect("define diagnostic props");
+
+        // Cased call cached (calling twice does not invoke IsMyUpper twice)
+        let c1 = expand_user_props(&mut vm, "^\\p{IsMyUpper}$", false, SymId::MAIN)
+            .unwrap()
+            .unwrap();
+        let c2 = expand_user_props(&mut vm, "^\\p{IsMyUpper}$", false, SymId::MAIN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1, c2);
+        let rx_c = CompiledRegex::compile(&c1, RegexFlags::default()).unwrap();
+        assert!(rx_c.find_from("M", 0).is_some());
+        assert!(rx_c.find_from("m", 0).is_none());
+
+        // Folded (/i) call cached separately
+        let f1 = expand_user_props(&mut vm, "^\\p{IsMyUpper}$", true, SymId::MAIN)
+            .unwrap()
+            .unwrap();
+        let f2 = expand_user_props(&mut vm, "^\\p{IsMyUpper}$", true, SymId::MAIN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1, f2);
+        let mut iflags = RegexFlags::default();
+        iflags.case_insensitive = true;
+        let rx_f = CompiledRegex::compile(&f1, iflags).unwrap();
+        assert!(rx_f.find_from("M", 0).is_some());
+        assert!(rx_f.find_from("m", 0).is_some());
+
+        // Cycle detection chain
+        let rec_err = expand_user_props(&mut vm, "\\p{InRecursedA}", false, SymId::MAIN).unwrap_err();
+        assert_eq!(
+            rec_err.trim_end(),
+            "Infinite recursion in user-defined property \"main::InRecursedA\" in expansion of main::InRecursedC in expansion of main::InRecursedB in expansion of main::InRecursedA"
+        );
+
+        // Overflow (> i64::MAX)
+        let ov_err = expand_user_props(&mut vm, "\\p{IsOverflow}", false, SymId::MAIN).unwrap_err();
+        assert!(
+            ov_err.contains("Code point too large in \"0\t80000000000000000#comment\" in expansion of main::IsOverflow"),
+            "unexpected overflow error: {}",
+            ov_err
+        );
+
+        // Reversed range
+        let rev_err = expand_user_props(&mut vm, "\\p{IsRangeReversed}", false, SymId::MAIN).unwrap_err();
+        assert!(
+            rev_err.contains("Illegal range in \"200 100#comment\" in expansion of main::IsRangeReversed"),
+            "unexpected reversed error: {}",
+            rev_err
+        );
+
+        // Non-hex line (comment stripped)
+        let hex_err = expand_user_props(&mut vm, "\\p{IsNonHex}", false, SymId::MAIN).unwrap_err();
+        assert!(
+            hex_err.contains("Can't find Unicode property definition \"BEEF CAGED\" in expansion of main::IsNonHex"),
+            "unexpected non-hex error: {}",
+            hex_err
+        );
+
+        // User sub calls `die`
+        let die_err = expand_user_props(&mut vm, "\\p{IsDeath}", false, SymId::MAIN).unwrap_err();
+        assert!(
+            die_err.contains("boom in expansion of main::IsDeath"),
+            "unexpected die error: {}",
+            die_err
+        );
+    }
+
+    #[test]
+    fn expand_user_props_concurrent_nonblocking_and_timeout() {
+        ensure_hooks();
+        let gid = NEXT_THREAD_GROUP_ID.fetch_add(1, Ordering::Relaxed);
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let started_c = Arc::clone(&started);
+
+        // Thread 1 holds `main::InLongSleep` in `Defining` state via `expand_user_props`
+        // (simulated by holding the shared registry slot while a second VM in the same thread group runs).
+        let slow_thr = std::thread::spawn(move || {
+            let mut vm1 = crate::Vm::new();
+            set_vm_thread_group_id(&vm1, gid);
+            vm1.run_source(
+                r#"
+                sub InLongSleep {
+                    select(undef, undef, undef, 0.35);
+                    return "0042";
+                }
+                "#,
+                "-e",
+            )
+            .unwrap();
+            {
+                let mut g = started_c.0.lock().unwrap();
+                *g = true;
+                started_c.1.notify_all();
+            }
+            let r = expand_user_props(&mut vm1, "\\p{InLongSleep}", false, SymId::MAIN);
+            clear_vm_thread_group_id(&vm1);
+            r
+        });
+
+        {
+            let mut g = started.0.lock().unwrap();
+            while !*g {
+                g = started.1.wait(g).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Thread 2 expands `InQuick` in the same thread group: must NOT block on `InLongSleep`.
+        let mut vm2 = crate::Vm::new();
+        set_vm_thread_group_id(&vm2, gid);
+        vm2.run_source(r#"sub InQuick { return "0043"; }"#, "-e").unwrap();
+        let t0 = Instant::now();
+        let quick = expand_user_props(&mut vm2, "\\p{InQuick}", false, SymId::MAIN)
+            .unwrap()
+            .expect("InQuick expanded");
+        assert_eq!(quick, "[\\x{0043}]");
+        assert!(t0.elapsed() < Duration::from_millis(150));
+
+        // Timeout check against the same `InLongSleep` entry while still defining.
+        let timeout_err = user_prop_cache()
+            .resolve_or_compute_with_timeout(
+                gid,
+                "main::InLongSleep",
+                "InLongSleep",
+                "\\p{InLongSleep}",
+                false,
+                Duration::from_millis(40),
+                || Ok("unused".to_owned()),
+            )
+            .unwrap_err();
+        assert!(
+            timeout_err.contains("Timeout waiting for another thread to define \"InLongSleep\" in regex"),
+            "unexpected timeout err: {}",
+            timeout_err
+        );
+
+        clear_vm_thread_group_id(&vm2);
+        let slow_res = slow_thr.join().unwrap().unwrap().unwrap();
+        assert_eq!(slow_res, "[\\x{0042}]");
     }
 }

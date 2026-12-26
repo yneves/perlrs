@@ -698,6 +698,11 @@ impl RunConfig {
             body = prepend_cli_preamble(self, &name, body);
         }
 
+        // Under Perl 5 `-W`, warnings are forced unconditionally even across `no warnings`.
+        if self.warnings_all && body.contains("warnings") {
+            body = neutralize_no_warnings_for_big_w(&body);
+        }
+
         Ok((body, name))
     }
 }
@@ -821,6 +826,161 @@ fn module_inc_key(mod_name: &str) -> Option<String> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn rewrite_preload_raw_tail(tail: &str) -> String {
+    if !tail.contains("INC->{") {
+        return tail.to_owned();
+    }
+    let bytes = tail.as_bytes();
+    let mut out = String::with_capacity(tail.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"INC->{") {
+            let prev_ok = i == 0
+                || !matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z'
+                        | b'A'..=b'Z'
+                        | b'0'..=b'9'
+                        | b'_'
+                        | b'$'
+                        | b'@'
+                        | b'%'
+                        | b'*'
+                        | b'&'
+                        | b':'
+                        | b'>'
+                );
+            if prev_ok {
+                out.push_str("$::INC{");
+                i += 6;
+                continue;
+            }
+        }
+        let ch = tail[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn neutralize_no_warnings_for_big_w(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 8);
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_comment = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            in_comment = false;
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if in_comment {
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_sq {
+            if b == b'\\' && i + 1 < len {
+                out.push('\\');
+                let ch = source[i + 1..].chars().next().unwrap();
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == b'\'' {
+                in_sq = false;
+            }
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < len {
+                out.push('\\');
+                let ch = source[i + 1..].chars().next().unwrap();
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'#' && (i == 0 || bytes[i - 1] != b'$') {
+            in_comment = true;
+            out.push('#');
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"no") {
+            let prev_ok = i == 0
+                || !matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z'
+                        | b'A'..=b'Z'
+                        | b'0'..=b'9'
+                        | b'_'
+                        | b'$'
+                        | b'@'
+                        | b'%'
+                        | b'&'
+                        | b':'
+                        | b'>'
+                );
+            let mut k = i + 2;
+            if prev_ok && k < len && bytes[k].is_ascii_whitespace() {
+                while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                if bytes[k..].starts_with(b"warnings") {
+                    let after = k + 8;
+                    let after_ok = after >= len
+                        || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                    if after_ok {
+                        out.push_str("use");
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_preload_mod(pre: &mut String, pm: &PreloadMod) {
     let is_pragma = matches!(
         pm.mod_name.as_str(),
@@ -835,7 +995,8 @@ fn emit_preload_mod(pre: &mut String, pm: &PreloadMod) {
                     pre.push_str(&format!("no {};\n", pm.mod_name));
                 }
             } else if let Some(ref tail) = pm.raw_tail {
-                pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
+                let rw = rewrite_preload_raw_tail(tail);
+                pre.push_str(&format!("no {}{};\n", pm.mod_name, rw));
             } else if pm.call_import {
                 pre.push_str(&format!("no {};\n", pm.mod_name));
             } else {
@@ -856,7 +1017,8 @@ fn emit_preload_mod(pre: &mut String, pm: &PreloadMod) {
                 ));
             }
         } else if let Some(ref tail) = pm.raw_tail {
-            pre.push_str(&format!("no {}{};\n", pm.mod_name, tail));
+            let rw = rewrite_preload_raw_tail(tail);
+            pre.push_str(&format!("no {}{};\n", pm.mod_name, rw));
         } else {
             pre.push_str(&format!(
                 "BEGIN {{ require {}; {}->unimport(); }}\n",
@@ -870,7 +1032,8 @@ fn emit_preload_mod(pre: &mut String, pm: &PreloadMod) {
             pre.push_str(&format!("use {};\n", pm.mod_name));
         }
     } else if let Some(ref tail) = pm.raw_tail {
-        pre.push_str(&format!("use {}{};\n", pm.mod_name, tail));
+        let rw = rewrite_preload_raw_tail(tail);
+        pre.push_str(&format!("use {}{};\n", pm.mod_name, rw));
     } else if pm.call_import {
         pre.push_str(&format!("use {};\n", pm.mod_name));
     } else {
@@ -1203,7 +1366,9 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
         }
     }
 
-    // 4. PERL_HASH_SEED_DEBUG diagnostic output (PERL5DB is loaded lazily only under bare -d)
+    // 4. Sync hash seed configuration into `PerlHash` at startup, and emit
+    //    PERL_HASH_SEED_DEBUG diagnostic output if requested.
+    let _ = active_hash_seed_config();
     if let Ok(dbg) = std::env::var("PERL_HASH_SEED_DEBUG") {
         if !dbg.is_empty() && dbg != "0" {
             emit_hash_seed_debug();
@@ -1340,7 +1505,9 @@ pub fn active_hash_seed_config() -> &'static HashSeedConfig {
     ACTIVE_HASH_SEED.get_or_init(|| {
         let raw_seed = std::env::var("PERL_HASH_SEED").ok();
         let raw_perturb = std::env::var("PERL_PERTURB_KEYS").ok();
-        parse_hash_seed_config(raw_seed.as_deref(), raw_perturb.as_deref())
+        let cfg = parse_hash_seed_config(raw_seed.as_deref(), raw_perturb.as_deref());
+        crate::gc::set_hash_seed_config(cfg.seed, cfg.perturb_mode);
+        cfg
     })
 }
 
@@ -1798,12 +1965,27 @@ fn format_run_error(err: &str, file_name: &str) -> String {
         || out.contains("Compilation failed in require")
         || out.contains("BEGIN failed--compilation aborted")
         || out.contains("CHECK failed--call queue aborted")
-        || out.contains("INIT failed--call queue aborted");
-    if !already_has_footer {
+        || out.contains("INIT failed--call queue aborted")
+        || out.contains("No such class field ");
+    if !already_has_footer && !out.contains(" at (eval ") {
         let file_marker = format!(" at {} line ", file_name);
-        let is_top_level_compile_err = (out.contains("requires explicit package name")
-            || out.contains("not allowed while \"strict subs\" in use"))
-            && out.contains(&file_marker);
+        let is_top_level_compile_err = out.contains(&file_marker)
+            && (out.contains("requires explicit package name")
+                || out.contains("not allowed while \"strict subs\" in use")
+                || out.contains("syntax error at ")
+                || out.contains("Can't modify ")
+                || out.contains("Not enough arguments for ")
+                || out.contains("Too many arguments for ")
+                || out.contains("Can't use global ")
+                || out.contains("Type of arg ")
+                || out.contains("Version control conflict marker at ")
+                || out.contains("Missing right curly or square bracket at ")
+                || out.contains("Missing right brace on ")
+                || out.contains("Format not terminated at ")
+                || out.contains("Can't find string terminator ")
+                || out.contains("No digits found for ")
+                || out.contains("Unmatched [ in regex")
+                || out.contains("Unmatched ( in regex"));
         if is_top_level_compile_err {
             out.push_str(&format!(
                 "Execution of {} aborted due to compilation errors.\n",
@@ -1997,7 +2179,8 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
         || out.contains("Compilation failed in require")
         || out.contains("BEGIN failed--compilation aborted")
         || out.contains("CHECK failed--call queue aborted")
-        || out.contains("INIT failed--call queue aborted");
+        || out.contains("INIT failed--call queue aborted")
+        || out.contains("No such class field ");
     if !already_has_footer {
         let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
         let phase_val = vm.get_global_scalar(SymId::MAIN, phase_sym);
@@ -2288,7 +2471,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
     }
 
     let can_precompile = cfg.preload_mods.is_empty() && cfg.debugger.is_none();
-    let (mut vm, res) = if can_precompile {
+    let (mut vm, res, is_precompile_err) = if can_precompile {
         // Parse & compile before allocating Vm/Heap so transient lexer/AST/compiler
         // buffers are freed and reused by Vm::new() instead of stacking peak RSS.
         let mut interner = Interner::new();
@@ -2313,12 +2496,12 @@ pub fn execute_cli(args: &[String]) -> i32 {
             eprintln!("{}", e);
             return 2;
         }
-        let res = match precompiled {
-            Some(Ok(compiled)) => vm.run_compiled_source(compiled, &source, &file_name),
-            Some(Err(e)) => Err(e),
-            None => vm.run_source(&source, &file_name),
+        let (res, is_ce) = match precompiled {
+            Some(Ok(compiled)) => (vm.run_compiled_source(compiled, &source, &file_name), false),
+            Some(Err(e)) => (Err(e), true),
+            None => (vm.run_source(&source, &file_name), false),
         };
-        (vm, res)
+        (vm, res, is_ce)
     } else {
         let mut vm = Vm::new();
         vm.skip_exit_gc = !cfg.gc_stats;
@@ -2331,7 +2514,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
         }
 
         let res = vm.run_source(&source, &file_name);
-        (vm, res)
+        (vm, res, false)
     };
     if cfg.gc_stats {
         let st = vm.heap.stats;
@@ -2355,7 +2538,19 @@ pub fn execute_cli(args: &[String]) -> i32 {
                 code_str.parse().unwrap_or(0)
             } else {
                 if !stderr_is_closed(&vm) {
-                    eprint!("{}", format_run_error_with_vm(&mut vm, &source, &e, &file_name));
+                    let mut formatted = format_run_error_with_vm(&mut vm, &source, &e, &file_name);
+                    if is_precompile_err
+                        && !formatted.contains("aborted due to compilation errors.")
+                        && !formatted.contains("No such class field ")
+                        && !formatted.contains("BEGIN failed--compilation aborted")
+                        && !formatted.contains("Compilation failed in require")
+                    {
+                        formatted.push_str(&format!(
+                            "Execution of {} aborted due to compilation errors.\n",
+                            file_name
+                        ));
+                    }
+                    eprint!("{}", formatted);
                 }
                 vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }

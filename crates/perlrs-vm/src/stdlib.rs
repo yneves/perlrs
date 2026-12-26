@@ -17,6 +17,7 @@ pub struct StdlibHooks {
     pub format_cant_locate_error: fn(&Vm, &str) -> String,
     pub titlecase_char_string: fn(char) -> String,
     pub universal_version: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
+    pub expand_user_props: fn(&mut Vm, &str, bool, SymId) -> VmResult<Option<String>>,
 }
 
 static HOOKS: OnceLock<StdlibHooks> = OnceLock::new();
@@ -101,4 +102,19 @@ pub fn titlecase_char_string(c: char) -> String {
 #[inline(never)]
 pub fn universal_version(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     (hooks().universal_version)(vm, args, ctx)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn expand_user_props(
+    vm: &mut Vm,
+    pat: &str,
+    folded: bool,
+    compiling_pkg: SymId,
+) -> VmResult<Option<String>> {
+    match HOOKS.get() {
+        Some(h) => (h.expand_user_props)(vm, pat, folded, compiling_pkg),
+        None => Ok(None),
+    }
 }
