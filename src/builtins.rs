@@ -4387,136 +4387,103 @@ fn call_builtin_rest(
         }
         BuiltinId::Exists | BuiltinId::Delete => Ok(Value::UNDEF),
         BuiltinId::Abs => {
-            let v = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                if let Some(res) = vm.call_unary_overload(v, "abs") {
-                    return res;
-                }
-                let n = vm.overload_to_f64(v)?.abs();
-                return Ok(vm.num_to_value(n));
+            let (v, owned) = read_arg0_or_underscore(vm, &args)?;
+            let out = eval_unary_math_builtin(vm, v, "abs", |vm, n| Ok(vm.num_to_value(n.abs())));
+            if owned {
+                vm.heap.release(v);
             }
-            let n = v.to_f64(&vm.heap).abs();
-            Ok(vm.num_to_value(n))
+            out
         }
         BuiltinId::Int => {
-            let v = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                if let Some(res) = vm.call_unary_overload(v, "int") {
-                    return res;
-                }
-                let n = vm.overload_to_f64(v)?.trunc();
-                return Ok(vm.num_to_value(n));
+            let (v, owned) = read_arg0_or_underscore(vm, &args)?;
+            let out = eval_unary_math_builtin(vm, v, "int", |vm, n| Ok(trunc_f64_to_int_val(vm, n)));
+            if owned {
+                vm.heap.release(v);
             }
-            let n = v.to_f64(&vm.heap).trunc();
-            if !n.is_finite() {
-                Ok(Value::from_f64(n))
-            } else if n >= (i64::MIN as f64) && n < (i64::MAX as f64) {
-                Ok(Value::from_i64(n as i64, &mut vm.heap))
-            } else if n >= 0.0 && n < (u64::MAX as f64) {
-                Ok(Value::from_i128((n as u64) as i128, &mut vm.heap))
-            } else {
-                Ok(Value::from_f64(n))
-            }
+            out
         }
         BuiltinId::Sqrt => {
-            let v = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                if let Some(res) = vm.call_unary_overload(v, "sqrt") {
-                    return res;
+            let (v, owned) = read_arg0_or_underscore(vm, &args)?;
+            let out = eval_unary_math_builtin(vm, v, "sqrt", |vm, n| {
+                if n < 0.0 {
+                    return Err(format!(
+                        "Can't take sqrt of {} at {} line {}.\n",
+                        n,
+                        vm.current_file(),
+                        vm.current_line()
+                    ));
                 }
+                Ok(Value::from_f64(n.sqrt()))
+            });
+            if owned {
+                vm.heap.release(v);
             }
-            let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                vm.overload_to_f64(v)?
-            } else {
-                v.to_f64(&vm.heap)
-            };
-            if n < 0.0 {
-                return Err(format!(
-                    "Can't take sqrt of {} at {} line {}.\n",
-                    n,
-                    vm.current_file(),
-                    vm.current_line()
-                ));
-            }
-            Ok(Value::from_f64(n.sqrt()))
+            out
         }
         BuiltinId::Sin => {
-            let v = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                if let Some(res) = vm.call_unary_overload(v, "sin") {
-                    return res;
-                }
-                return Ok(Value::from_f64(vm.overload_to_f64(v)?.sin()));
+            let (v, owned) = read_arg0_or_underscore(vm, &args)?;
+            let out = eval_unary_math_builtin(vm, v, "sin", |_vm, n| Ok(Value::from_f64(n.sin())));
+            if owned {
+                vm.heap.release(v);
             }
-            Ok(Value::from_f64(v.to_f64(&vm.heap).sin()))
+            out
         }
         BuiltinId::Cos => {
-            let v = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                if let Some(res) = vm.call_unary_overload(v, "cos") {
-                    return res;
-                }
-                return Ok(Value::from_f64(vm.overload_to_f64(v)?.cos()));
+            let (v, owned) = read_arg0_or_underscore(vm, &args)?;
+            let out = eval_unary_math_builtin(vm, v, "cos", |_vm, n| Ok(Value::from_f64(n.cos())));
+            if owned {
+                vm.heap.release(v);
             }
-            Ok(Value::from_f64(v.to_f64(&vm.heap).cos()))
+            out
         }
         BuiltinId::Atan2 => {
-            let y = args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap);
-            let x = args.get(1).copied().unwrap_or(Value::ZERO).to_f64(&vm.heap);
+            let y_val = args.first().copied().unwrap_or(Value::ZERO);
+            let x_val = args.get(1).copied().unwrap_or(Value::ZERO);
+            if !vm.overloads.is_empty() && (vm.is_overloaded(y_val) || vm.is_overloaded(x_val)) {
+                if let Some(res) = call_atan2_overload(vm, y_val, x_val) {
+                    return res;
+                }
+                let y = if vm.is_overloaded(y_val) {
+                    vm.overload_to_f64(y_val)?
+                } else {
+                    y_val.to_f64(&vm.heap)
+                };
+                let x = if vm.is_overloaded(x_val) {
+                    vm.overload_to_f64(x_val)?
+                } else {
+                    x_val.to_f64(&vm.heap)
+                };
+                return Ok(Value::from_f64(y.atan2(x)));
+            }
+            let y = y_val.to_f64(&vm.heap);
+            let x = x_val.to_f64(&vm.heap);
             Ok(Value::from_f64(y.atan2(x)))
         }
         BuiltinId::Exp => {
-            let v = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                if let Some(res) = vm.call_unary_overload(v, "exp") {
-                    return res;
-                }
-                return Ok(Value::from_f64(vm.overload_to_f64(v)?.exp()));
+            let (v, owned) = read_arg0_or_underscore(vm, &args)?;
+            let out = eval_unary_math_builtin(vm, v, "exp", |_vm, n| Ok(Value::from_f64(n.exp())));
+            if owned {
+                vm.heap.release(v);
             }
-            Ok(Value::from_f64(v.to_f64(&vm.heap).exp()))
+            out
         }
         BuiltinId::Log => {
-            let v = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                if let Some(res) = vm.call_unary_overload(v, "log") {
-                    return res;
+            let (v, owned) = read_arg0_or_underscore(vm, &args)?;
+            let out = eval_unary_math_builtin(vm, v, "log", |vm, n| {
+                if n <= 0.0 {
+                    return Err(format!(
+                        "Can't take log of {} at {} line {}.\n",
+                        n,
+                        vm.current_file(),
+                        vm.current_line()
+                    ));
                 }
+                Ok(Value::from_f64(n.ln()))
+            });
+            if owned {
+                vm.heap.release(v);
             }
-            let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                vm.overload_to_f64(v)?
-            } else {
-                v.to_f64(&vm.heap)
-            };
-            if n <= 0.0 {
-                return Err(format!(
-                    "Can't take log of {} at {} line {}.\n",
-                    n,
-                    vm.current_file(),
-                    vm.current_line()
-                ));
-            }
-            Ok(Value::from_f64(n.ln()))
+            out
         }
         BuiltinId::Rand => {
             let max = args.first().copied().map(|v| v.to_f64(&vm.heap)).unwrap_or(1.0);
@@ -10391,6 +10358,253 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         val & ((1u64 << bits) - 1)
     };
     Ok(Value::from_i128(masked as i128, &mut vm.heap))
+}
+
+#[inline]
+fn read_underscore_maybe_tied(vm: &mut Vm) -> VmResult<(Value, bool)> {
+    if !vm.tied_scalars.is_empty() || vm.has_lvalue_substr {
+        let cid = vm.underscore_cell;
+        let v = vm.read_cell_maybe_tied(cid)?;
+        Ok((v, true))
+    } else {
+        Ok((vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE), false))
+    }
+}
+
+#[inline]
+fn read_arg0_or_underscore(vm: &mut Vm, args: &[Value]) -> VmResult<(Value, bool)> {
+    if let Some(&v) = args.first() {
+        Ok((v, false))
+    } else {
+        read_underscore_maybe_tied(vm)
+    }
+}
+
+#[inline]
+fn trunc_f64_to_int_val(vm: &mut Vm, n: f64) -> Value {
+    let n = n.trunc();
+    if !n.is_finite() {
+        Value::from_f64(n)
+    } else if n >= (i64::MIN as f64) && n < (i64::MAX as f64) {
+        Value::from_i64(n as i64, &mut vm.heap)
+    } else if n >= 0.0 && n < (u64::MAX as f64) {
+        Value::from_i128((n as u64) as i128, &mut vm.heap)
+    } else {
+        Value::from_f64(n)
+    }
+}
+
+#[inline]
+fn eval_unary_math_builtin<F>(vm: &mut Vm, v: Value, op: &str, compute: F) -> VmResult<Value>
+where
+    F: FnOnce(&mut Vm, f64) -> VmResult<Value>,
+{
+    if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        if let Some(res) = call_unary_math_overload(vm, v, op) {
+            return res;
+        }
+        let n = vm.overload_to_f64(v)?;
+        return compute(vm, n);
+    }
+    let n = v.to_f64(&vm.heap);
+    compute(vm, n)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn overload_fallback_is_false(vm: &mut Vm, v: Value) -> bool {
+    if let Some(fb) = find_filetest_overload(vm, v, "fallback") {
+        fb.is_defined(&vm.heap) && !fb.is_truthy(&vm.heap)
+    } else {
+        false
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn invoke_overload_handler_ctx(
+    vm: &mut Vm,
+    obj: Value,
+    handler: Value,
+    call_args: Vec<Value>,
+    ctx: Context,
+) -> VmResult<Value> {
+    let is_clos = handler
+        .as_heap()
+        .and_then(|id| vm.heap.get(id))
+        .is_some_and(|o| matches!(o, HeapObj::Closure { .. }));
+    let saved_list = if ctx != Context::List {
+        Some((std::mem::take(&mut vm.list_buf), vm.list_written))
+    } else {
+        None
+    };
+    if ctx != Context::List {
+        vm.list_written = false;
+    }
+    let res = if is_clos {
+        vm.heap.retain(handler);
+        let r = vm.call_value(handler, call_args, ctx);
+        vm.heap.release(handler);
+        r
+    } else {
+        let mname = handler.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let msym = vm.interner.intern(&mname);
+        if let Some(mval) = find_method_on_obj(vm, obj, msym) {
+            vm.heap.retain(mval);
+            let r = vm.call_value(mval, call_args, ctx);
+            vm.heap.release(mval);
+            r
+        } else {
+            for a in call_args {
+                vm.heap.release(a);
+            }
+            Err(vm.err_at(&format!("Can't locate overload method \"{}\"", mname)))
+        }
+    };
+    if let Some((prev_buf, prev_lw)) = saved_list {
+        for v in vm.list_buf.drain(..) {
+            vm.heap.release(v);
+        }
+        vm.list_buf = prev_buf;
+        vm.list_written = prev_lw;
+    }
+    res
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn call_unary_math_overload(vm: &mut Vm, v: Value, op: &str) -> Option<VmResult<Value>> {
+    if let Some(res) = vm.call_unary_overload(v, op) {
+        return Some(res);
+    }
+    let fb_false = overload_fallback_is_false(vm, v);
+    let has_num_conv = find_filetest_overload(vm, v, "0+").is_some()
+        || find_filetest_overload(vm, v, "\"\"").is_some()
+        || find_filetest_overload(vm, v, "bool").is_some();
+    let fb_true = find_filetest_overload(vm, v, "fallback")
+        .is_some_and(|fb| fb.is_defined(&vm.heap) && fb.is_truthy(&vm.heap));
+    if fb_false || (!has_num_conv && !fb_true) {
+        if let Some(nm) = find_filetest_overload(vm, v, "nomethod") {
+            let op_v = vm.heap.alloc_str(op.to_owned());
+            vm.heap.retain(v);
+            return Some(invoke_overload_handler_ctx(
+                vm,
+                v,
+                nm,
+                vec![v, Value::UNDEF, Value::UNDEF, op_v],
+                Context::Scalar,
+            ));
+        }
+    }
+    if fb_false {
+        let pkg_name = v
+            .as_blessable_or_target(&vm.heap)
+            .and_then(|tid| vm.heap.blessed(tid))
+            .map(|p| vm.interner.resolve(p).to_owned())
+            .unwrap_or_else(|| "main".to_owned());
+        return Some(Err(vm.err_at(&format!(
+            "Operation \"{}\": no method found, argument in overloaded package {}",
+            op, pkg_name
+        ))));
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn call_atan2_overload(vm: &mut Vm, y: Value, x: Value) -> Option<VmResult<Value>> {
+    let oy = vm.is_overloaded(y);
+    let ox = vm.is_overloaded(x);
+    if oy {
+        if let Some(h) = find_filetest_overload(vm, y, "atan2") {
+            vm.heap.retain(y);
+            vm.heap.retain(x);
+            return Some(invoke_overload_handler_ctx(
+                vm,
+                y,
+                h,
+                vec![y, x, Value::FALSE],
+                Context::Scalar,
+            ));
+        }
+    }
+    if ox {
+        if let Some(h) = find_filetest_overload(vm, x, "atan2") {
+            vm.heap.retain(x);
+            vm.heap.retain(y);
+            return Some(invoke_overload_handler_ctx(
+                vm,
+                x,
+                h,
+                vec![x, y, Value::ONE],
+                Context::Scalar,
+            ));
+        }
+    }
+    let fb_false = (oy && overload_fallback_is_false(vm, y))
+        || (ox && overload_fallback_is_false(vm, x));
+    let has_num_conv = (!oy
+        || find_filetest_overload(vm, y, "0+").is_some()
+        || find_filetest_overload(vm, y, "\"\"").is_some()
+        || find_filetest_overload(vm, y, "bool").is_some())
+        && (!ox
+            || find_filetest_overload(vm, x, "0+").is_some()
+            || find_filetest_overload(vm, x, "\"\"").is_some()
+            || find_filetest_overload(vm, x, "bool").is_some());
+    let fb_true = if oy {
+        find_filetest_overload(vm, y, "fallback")
+            .is_some_and(|fb| fb.is_defined(&vm.heap) && fb.is_truthy(&vm.heap))
+    } else {
+        find_filetest_overload(vm, x, "fallback")
+            .is_some_and(|fb| fb.is_defined(&vm.heap) && fb.is_truthy(&vm.heap))
+    };
+    if fb_false || (!has_num_conv && !fb_true) {
+        if oy {
+            if let Some(nm) = find_filetest_overload(vm, y, "nomethod") {
+                let op_v = vm.heap.alloc_str("atan2".to_owned());
+                vm.heap.retain(y);
+                vm.heap.retain(x);
+                return Some(invoke_overload_handler_ctx(
+                    vm,
+                    y,
+                    nm,
+                    vec![y, x, Value::FALSE, op_v],
+                    Context::Scalar,
+                ));
+            }
+        }
+        if ox {
+            if let Some(nm) = find_filetest_overload(vm, x, "nomethod") {
+                let op_v = vm.heap.alloc_str("atan2".to_owned());
+                vm.heap.retain(x);
+                vm.heap.retain(y);
+                return Some(invoke_overload_handler_ctx(
+                    vm,
+                    x,
+                    nm,
+                    vec![x, y, Value::ONE, op_v],
+                    Context::Scalar,
+                ));
+            }
+        }
+    }
+    if fb_false {
+        let obj = if oy && overload_fallback_is_false(vm, y) { y } else { x };
+        let pkg_name = obj
+            .as_blessable_or_target(&vm.heap)
+            .and_then(|tid| vm.heap.blessed(tid))
+            .map(|p| vm.interner.resolve(p).to_owned())
+            .unwrap_or_else(|| "main".to_owned());
+        return Some(Err(vm.err_at(&format!(
+            "Operation \"atan2\": no method found, argument in overloaded package {}",
+            pkg_name
+        ))));
+    }
+    None
 }
 
 #[cold]
@@ -18097,6 +18311,51 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
+    if let Some(&fh) = args.first() {
+        let fh_eff = fh.deref_cell(&vm.heap);
+        if !vm.overloads.is_empty() && vm.is_overloaded(fh_eff) {
+            if let Some(h) = find_filetest_overload(vm, fh_eff, "<>") {
+                if ctx == Context::List {
+                    for old in vm.list_buf.drain(..) {
+                        vm.heap.release(old);
+                    }
+                    vm.list_written = false;
+                    vm.heap.retain(fh_eff);
+                    let v = invoke_overload_handler_ctx(
+                        vm,
+                        fh_eff,
+                        h,
+                        vec![fh_eff, Value::UNDEF, Value::UNDEF],
+                        Context::List,
+                    )?;
+                    if !vm.list_written && vm.list_buf.is_empty() && !v.is_undef() {
+                        // Native handler returning a single scalar without populating list_buf
+                        let is_perl_clos = h
+                            .as_heap()
+                            .and_then(|id| vm.heap.get(id))
+                            .is_some_and(|o| matches!(o, HeapObj::Closure { func_id, .. } if (*func_id & 0x8000_0000) == 0 && *func_id != u32::MAX));
+                        if !is_perl_clos {
+                            vm.list_buf.push(v);
+                        } else {
+                            vm.heap.release(v);
+                        }
+                    } else {
+                        vm.heap.release(v);
+                    }
+                    vm.list_written = true;
+                    return Ok(Value::from_i48_unchecked(vm.list_buf.len() as i64));
+                }
+                vm.heap.retain(fh_eff);
+                return invoke_overload_handler_ctx(
+                    vm,
+                    fh_eff,
+                    h,
+                    vec![fh_eff, Value::UNDEF, Value::UNDEF],
+                    ctx,
+                );
+            }
+        }
+    }
     let io_id_opt = if let Some(&fh) = args.first() {
         resolve_io_id_ext(vm, fh)
     } else {
@@ -18535,13 +18794,17 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
     if let Some(proto) = proto_opt {
         check_core_sub_proto(vm, kw, proto, &args)?;
         if proto.starts_with('_') && args.is_empty() {
-            let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-            vm.heap.retain(u);
+            let (u, owned) = read_underscore_maybe_tied(vm)?;
+            if !owned {
+                vm.heap.retain(u);
+            }
             owned_tmp.push(u);
             args.push(u);
         } else if proto == "$_" && args.len() == 1 {
-            let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-            vm.heap.retain(u);
+            let (u, owned) = read_underscore_maybe_tied(vm)?;
+            if !owned {
+                vm.heap.retain(u);
+            }
             owned_tmp.push(u);
             args.push(u);
         }
@@ -20053,5 +20316,193 @@ mod coreamp_dispatch_tests {
         let cr = dispatch_core_sub(&mut vm, "closedir", vec![foo], Context::Scalar).unwrap();
         assert!(cr.is_undef());
         vm.heap.release(foo);
+    }
+
+    #[test]
+    fn math_builtins_dispatch_specific_overload_and_tied_underscore_once() {
+        let mut vm = Vm::new();
+
+        // Package OvMath with dedicated overloads for int, abs, sqrt, sin, cos, exp, log, atan2, <>
+        let pkg = vm.interner.intern("OvMath");
+        fn ov_num(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            Ok(Value::from_f64(-9.75))
+        }
+        fn ov_int(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            Ok(Value::from_i48_unchecked(111))
+        }
+        fn ov_abs(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            Ok(Value::from_i48_unchecked(222))
+        }
+        fn ov_sqrt(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            Ok(Value::from_i48_unchecked(333))
+        }
+        fn ov_sin(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            Ok(Value::from_i48_unchecked(444))
+        }
+        fn ov_cos(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            Ok(Value::from_i48_unchecked(555))
+        }
+        fn ov_exp(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            Ok(Value::from_i48_unchecked(666))
+        }
+        fn ov_log(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            Ok(Value::from_i48_unchecked(777))
+        }
+        fn ov_atan2(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            let swapped = args.get(2).is_some_and(|v| v.is_truthy(&vm.heap));
+            Ok(Value::from_i48_unchecked(if swapped { 889 } else { 888 }))
+        }
+        fn ov_readline(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+            if ctx == Context::List {
+                vm.list_buf.clear();
+                vm.list_buf.push(vm.heap.alloc_str("L1".to_owned()));
+                vm.list_buf.push(vm.heap.alloc_str("L2".to_owned()));
+                vm.list_written = true;
+                Ok(Value::from_i48_unchecked(2))
+            } else {
+                Ok(vm.heap.alloc_str("S1".to_owned()))
+            }
+        }
+
+        for (mname, op, f) in [
+            ("ov_num", "0+", ov_num as crate::vm::NativeFn),
+            ("ov_int", "int", ov_int as crate::vm::NativeFn),
+            ("ov_abs", "abs", ov_abs as crate::vm::NativeFn),
+            ("ov_sqrt", "sqrt", ov_sqrt as crate::vm::NativeFn),
+            ("ov_sin", "sin", ov_sin as crate::vm::NativeFn),
+            ("ov_cos", "cos", ov_cos as crate::vm::NativeFn),
+            ("ov_exp", "exp", ov_exp as crate::vm::NativeFn),
+            ("ov_log", "log", ov_log as crate::vm::NativeFn),
+            ("ov_atan2", "atan2", ov_atan2 as crate::vm::NativeFn),
+            ("ov_readline", "<>", ov_readline as crate::vm::NativeFn),
+        ] {
+            let msym = vm.interner.intern(mname);
+            vm.register_native_sub(pkg, msym, f);
+            let h = vm.heap.alloc_str(mname.to_owned());
+            vm.set_overload(pkg, op.to_owned(), h);
+            vm.heap.release(h);
+        }
+
+        let arr_id = vm.heap.alloc(HeapObj::Array(Vec::new()));
+        vm.heap.set_blessed(arr_id, Some(pkg));
+        let obj = vm.heap.alloc_ref(arr_id);
+        vm.heap.release_id(arr_id);
+
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Int, vec![obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), 111);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Abs, vec![obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), 222);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Sqrt, vec![obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), 333);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Sin, vec![obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), 444);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Cos, vec![obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), 555);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Exp, vec![obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), 666);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Log, vec![obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), 777);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Atan2, vec![obj, Value::ONE], None, Context::Scalar).unwrap().to_i64(&vm.heap), 888);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Atan2, vec![Value::ONE, obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), 889);
+
+        let rls = dispatch_core_sub(&mut vm, "readline", vec![obj], Context::Scalar).unwrap();
+        assert_eq!(rls.to_perl_string(&vm.heap, &vm.interner), "S1");
+        vm.heap.release(rls);
+        let rll = dispatch_core_sub(&mut vm, "readline", vec![obj], Context::List).unwrap();
+        assert_eq!(rll.to_i64(&vm.heap), 2);
+        assert_eq!(vm.list_buf.len(), 2);
+        assert_eq!(vm.list_buf[0].to_perl_string(&vm.heap, &vm.interner), "L1");
+        assert_eq!(vm.list_buf[1].to_perl_string(&vm.heap, &vm.interner), "L2");
+
+        // Fallback to 0+ when fallback is undef
+        let fb_pkg = vm.interner.intern("OvFb");
+        let fb_msym = vm.interner.intern("ov_num");
+        vm.register_native_sub(fb_pkg, fb_msym, ov_num);
+        let fb_h = vm.heap.alloc_str("ov_num".to_owned());
+        vm.set_overload(fb_pkg, "0+".to_owned(), fb_h);
+        vm.heap.release(fb_h);
+        let fb_aid = vm.heap.alloc(HeapObj::Array(Vec::new()));
+        vm.heap.set_blessed(fb_aid, Some(fb_pkg));
+        let fb_obj = vm.heap.alloc_ref(fb_aid);
+        vm.heap.release_id(fb_aid);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Int, vec![fb_obj], None, Context::Scalar).unwrap().to_i64(&vm.heap), -9);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Abs, vec![fb_obj], None, Context::Scalar).unwrap().to_f64(&vm.heap), 9.75);
+
+        // fallback => 0 rejects unimplemented ops
+        let nf_pkg = vm.interner.intern("OvNoFb");
+        let nf_msym = vm.interner.intern("ov_num");
+        vm.register_native_sub(nf_pkg, nf_msym, ov_num);
+        let nf_h = vm.heap.alloc_str("ov_num".to_owned());
+        vm.set_overload(nf_pkg, "0+".to_owned(), nf_h);
+        vm.heap.release(nf_h);
+        vm.set_overload(nf_pkg, "fallback".to_owned(), Value::ZERO);
+        let nf_aid = vm.heap.alloc(HeapObj::Array(Vec::new()));
+        vm.heap.set_blessed(nf_aid, Some(nf_pkg));
+        let nf_obj = vm.heap.alloc_ref(nf_aid);
+        vm.heap.release_id(nf_aid);
+        let err_int = call_builtin(&mut vm, BuiltinId::Int, vec![nf_obj], None, Context::Scalar).unwrap_err();
+        assert!(err_int.contains("Operation \"int\": no method found"), "got: {}", err_int);
+        let err_atan = call_builtin(&mut vm, BuiltinId::Atan2, vec![nf_obj, Value::ONE], None, Context::Scalar).unwrap_err();
+        assert!(err_atan.contains("Operation \"atan2\": no method found"), "got: {}", err_atan);
+
+        // nomethod receives op string
+        let nm_pkg = vm.interner.intern("OvNm");
+        fn ov_nm(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            let op_s = args.get(3).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+            Ok(vm.heap.alloc_str(format!("nm:{}", op_s)))
+        }
+        let nm_msym = vm.interner.intern("ov_nm");
+        vm.register_native_sub(nm_pkg, nm_msym, ov_nm);
+        let nm_h = vm.heap.alloc_str("ov_nm".to_owned());
+        vm.set_overload(nm_pkg, "nomethod".to_owned(), nm_h);
+        vm.heap.release(nm_h);
+        let nm_aid = vm.heap.alloc(HeapObj::Array(Vec::new()));
+        vm.heap.set_blessed(nm_aid, Some(nm_pkg));
+        let nm_obj = vm.heap.alloc_ref(nm_aid);
+        vm.heap.release_id(nm_aid);
+        let nm_abs = call_builtin(&mut vm, BuiltinId::Abs, vec![nm_obj], None, Context::Scalar).unwrap();
+        assert_eq!(nm_abs.to_perl_string(&vm.heap, &vm.interner), "nm:abs");
+        vm.heap.release(nm_abs);
+        let nm_at = call_builtin(&mut vm, BuiltinId::Atan2, vec![nm_obj, Value::ONE], None, Context::Scalar).unwrap();
+        assert_eq!(nm_at.to_perl_string(&vm.heap, &vm.interner), "nm:atan2");
+        vm.heap.release(nm_at);
+
+        // Tied $_ calls FETCH once for implicit int/abs and &CORE::int/&CORE::abs
+        let tie_pkg = vm.interner.intern("TiedOv");
+        fn tied_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+            let Some(aid) = args.first().and_then(|v| v.as_blessable_or_target(&vm.heap)) else {
+                return Ok(Value::UNDEF);
+            };
+            let cur = match vm.heap.get(aid) {
+                Some(HeapObj::Array(elems)) => elems[0].to_i64(&vm.heap),
+                _ => 0,
+            };
+            let ret = if let Some(HeapObj::Array(elems)) = vm.heap.get_mut(aid) {
+                elems[0] = Value::from_i48_unchecked(cur + 1);
+                elems[1]
+            } else {
+                Value::UNDEF
+            };
+            vm.heap.retain(ret);
+            Ok(ret)
+        }
+        vm.register_native_sub(tie_pkg, SymId::FETCH, tied_fetch);
+        vm.heap.retain(obj);
+        let tie_aid = vm.heap.alloc(HeapObj::Array(vec![Value::ZERO, obj]));
+        vm.heap.set_blessed(tie_aid, Some(tie_pkg));
+        let tie_obj = vm.heap.alloc_ref(tie_aid);
+        vm.heap.release_id(tie_aid);
+        let ucid = vm.underscore_cell;
+        vm.set_tied_scalar(ucid, tie_obj);
+
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Int, vec![], None, Context::Scalar).unwrap().to_i64(&vm.heap), 111);
+        assert_eq!(call_builtin(&mut vm, BuiltinId::Abs, vec![], None, Context::Scalar).unwrap().to_i64(&vm.heap), 222);
+        assert_eq!(dispatch_core_sub(&mut vm, "int", vec![], Context::Scalar).unwrap().to_i64(&vm.heap), 111);
+        assert_eq!(dispatch_core_sub(&mut vm, "abs", vec![], Context::Scalar).unwrap().to_i64(&vm.heap), 222);
+        let fetches = match vm.heap.get(tie_aid) {
+            Some(HeapObj::Array(elems)) => elems[0].to_i64(&vm.heap),
+            _ => -1,
+        };
+        assert_eq!(fetches, 4, "FETCH must be called exactly once per op");
+
+        vm.remove_tied_scalar(ucid);
+        vm.heap.release(tie_obj);
+        vm.heap.release(obj);
+        vm.heap.release(fb_obj);
+        vm.heap.release(nf_obj);
+        vm.heap.release(nm_obj);
     }
 }
