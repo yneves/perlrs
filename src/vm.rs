@@ -8957,6 +8957,18 @@ impl Vm {
                                 old_val: old,
                                 old_io: self.last_read_io,
                             });
+                        } else if pkg == SymId::MAIN
+                            && name == SymId::WARNING_FLAG
+                            && !self.tied_scalars.is_empty()
+                        {
+                            let old = self.get_global_scalar(pkg, name);
+                            self.heap.retain(old);
+                            self.local_undo.push(LocalUndo::GlobalScalar {
+                                pkg,
+                                name,
+                                old,
+                                old_pos: None,
+                            });
                         } else {
                             for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
                             let cur_val = self.get_global_scalar(pkg, name);
@@ -12608,9 +12620,15 @@ impl Vm {
         if !self.hint_snapshots.is_empty() {
             self.apply_frame_re_flags_hint(&mut flags);
         }
-        let rx = Rc::new(CompiledRegex::compile_static(&pat, flags)?);
+        let rx = Rc::new(
+            CompiledRegex::compile_static(&pat, flags)
+                .map_err(|e| self.format_regex_compile_err(e))?,
+        );
         if pat.contains("\\p{") || pat.contains("\\P{") {
             self.maybe_emit_deprecated_uniprop_warnings(&pat)?;
+        }
+        if pat.contains("(?") {
+            self.maybe_emit_useless_modifier_warnings(&pat)?;
         }
         if self.re_debug {
             let is_utf8 = pat.as_bytes().iter().any(|&b| b >= 0xC4);
@@ -12662,6 +12680,41 @@ impl Vm {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn maybe_emit_useless_modifier_warnings(&mut self, pat: &str) -> VmResult<()> {
+        let wmask = self.caller_warnings_mask(0);
+        let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
+        if !warn_flag && (wmask & warn_flags::REGEXP) == 0 {
+            return Ok(());
+        }
+        let msgs = crate::regex_engine::collect_useless_modifier_warnings(pat);
+        for msg in msgs {
+            self.emit_runtime_warning(format!(
+                "{} at {} line {}.\n",
+                msg,
+                self.current_file(),
+                self.current_line()
+            ))?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn format_regex_compile_err(&self, err: String) -> String {
+        if let Some(prefix) = err
+            .strip_suffix(" at (eval) line 1.\n")
+            .or_else(|| err.strip_suffix(" at (eval) line 1."))
+        {
+            format!("{} at {} line {}.\n", prefix, self.current_file(), self.current_line())
+        } else {
+            err
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn apply_frame_re_flags_hint(&self, flags: &mut RegexFlags) {
         if let Some(re_flags) = self.current_frame_hint_str("re/flags") {
             let hf = RegexFlags::from_str(&re_flags);
@@ -12680,8 +12733,8 @@ impl Vm {
     }
 
     #[inline]
-    fn set_default_match_is_utf8_hook(_is_utf8: bool) {
-        // Wired to `crate::regex_engine::set_default_match_is_utf8(_is_utf8)` once re-exported by perlrs-regex-vm.
+    fn set_default_match_is_utf8_hook(is_utf8: bool) {
+        crate::regex_engine::set_default_match_is_utf8(is_utf8);
     }
 
     #[inline]
@@ -15291,7 +15344,13 @@ impl Vm {
             } else {
                 let merged = merge_regex_flags(r.flags, RegexFlags::from_str(&fs));
                 let pat = r.pattern.clone();
-                (self.regex_cache.get_or_compile(&pat, merged)?, Some(pat), merged)
+                (
+                    self.regex_cache
+                        .get_or_compile(&pat, merged)
+                        .map_err(|e| self.format_regex_compile_err(e))?,
+                    Some(pat),
+                    merged,
+                )
             }
         } else {
             let pat = pv.to_perl_string(&self.heap, &self.interner).into_owned();
@@ -15302,7 +15361,16 @@ impl Vm {
             if pat.contains("\\p{") || pat.contains("\\P{") {
                 self.maybe_emit_deprecated_uniprop_warnings(&pat)?;
             }
-            (self.regex_cache.get_or_compile(&pat, fl)?, Some(pat), fl)
+            if pat.contains("(?") {
+                self.maybe_emit_useless_modifier_warnings(&pat)?;
+            }
+            (
+                self.regex_cache
+                    .get_or_compile(&pat, fl)
+                    .map_err(|e| self.format_regex_compile_err(e))?,
+                Some(pat),
+                fl,
+            )
         };
         if self.re_debug {
             if let Some(pat) = compiled_pat {

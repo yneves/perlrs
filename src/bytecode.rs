@@ -70,6 +70,7 @@ pub mod warn_flags {
     pub const STRICT_REFS: u32 = 1 << 21;
     pub const UTF8: u32 = 1 << 22;
     pub const UTF8_OFF: u32 = 1 << 23;
+    pub const REGEXP: u32 = 1 << 24;
     pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF | TRY_OFF | STRICT_REFS | UTF8_OFF;
     pub const ALL: u32 = 0xFFFF_FFFF & !SPECIAL_BITS;
 
@@ -92,6 +93,7 @@ pub mod warn_flags {
             "taint" => TAINT,
             "misc" => MISC,
             "deprecated" => DEPRECATED,
+            "regexp" => REGEXP,
             "utf8" | "non_unicode" | "surrogate" | "nonchar" => UTF8,
             "experimental" => CONST_ATTR_OFF | TRY_OFF,
             "experimental::const_attr" => CONST_ATTR_OFF,
