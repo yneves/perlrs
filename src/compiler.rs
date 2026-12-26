@@ -33528,3 +33528,225 @@ fn expr_mentions_caret_p(e: &Expr) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod re_code_tests {
+    use super::*;
+
+    fn mk_program(stmts: Vec<Stmt>) -> Program {
+        Program {
+            stmts,
+            data_section: None,
+            typed_my_classes: Vec::new(),
+            typed_field_checks: Vec::new(),
+            lex_warnings: Vec::new(),
+            has_format: false,
+            has_tie_or_overload: false,
+            needs_phase_lexical_scan: false,
+        }
+    }
+
+    fn decl_my_scalar(name: &str, init: i64, line: u32) -> Stmt {
+        Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Assign,
+                    lhs: Box::new(Expr {
+                        kind: ExprKind::Decl {
+                            kind: DeclKind::My,
+                            target: Box::new(Expr {
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Scalar,
+                                    name: name.to_owned(),
+                                },
+                                line,
+                            }),
+                        },
+                        line,
+                    }),
+                    rhs: Box::new(Expr { kind: ExprKind::Int(init), line }),
+                },
+                line,
+            }),
+            line,
+        }
+    }
+
+    #[test]
+    fn match_code_block_captures_outer_my_and_isolates_inner_my() {
+        // my $c = 0; "ab" =~ /a\x01REEVAL:0\x01b/; with (?{ my $tmp = 1; $c++ })
+        let cb_stmts = vec![
+            decl_my_scalar("tmp", 1, 1),
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::PostInc,
+                        operand: Box::new(Expr {
+                            kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "c".to_owned() },
+                            line: 1,
+                        }),
+                    },
+                    line: 1,
+                }),
+                line: 1,
+            },
+        ];
+        let regex = RegexLit {
+            pattern: "a\x01REEVAL:0\x01b".to_owned(),
+            interp_parts: None,
+            flags: String::new(),
+            code_blocks: vec![ReCodeBlock {
+                stmts: cb_stmts,
+                is_postponed: false,
+                is_cond: false,
+                line: 1,
+                raw_code: "my $tmp = 1; $c++".to_owned(),
+                from_literal: true,
+            }],
+        };
+        let prog = mk_program(vec![
+            decl_my_scalar("c", 0, 1),
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Match {
+                        target: Some(Box::new(Expr { kind: ExprKind::Str("ab".to_owned()), line: 2 })),
+                        regex: Box::new(regex),
+                        negated: false,
+                    },
+                    line: 2,
+                }),
+                line: 2,
+            },
+        ]);
+        let mut interner = Interner::new();
+        let compiler = Compiler::new(&mut interner, "test.pl");
+        let compiled = compiler.compile_program(&prog, SymId::MAIN).expect("compile ok");
+        let main = &compiled.subs[compiled.main_id as usize];
+        assert!(main.uses_match_vars);
+        let rcs = main.re_code_subs.as_ref().expect("re_code_subs populated");
+        assert_eq!(rcs.len(), 1);
+        assert_eq!(rcs[0].len(), 1);
+        let desc = rcs[0][0];
+        assert!(!desc.is_postponed);
+        assert!(!desc.is_cond);
+        assert!(main.sub_protos.is_empty(), "re_code_subs func_id must NOT be duplicated in sub_protos");
+        let closure = &compiled.subs[desc.func_id as usize];
+        assert_eq!(closure.upvalues.len(), 1, "outer $c must be captured as an upvalue");
+        assert!(closure.upvalues[0].is_local);
+        assert!(closure.upvalues[0].is_cell, "outer $c must be boxed in a ScalarCell");
+        assert!(closure.re_code_subs.is_none());
+    }
+
+    #[test]
+    fn re_code_block_begin_and_hint_scope_isolated() {
+        let begin_stmt = Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body: vec![Stmt {
+                    kind: StmtKind::Expr(Expr { kind: ExprKind::Int(42), line: 1 }),
+                    line: 1,
+                }],
+            },
+            line: 1,
+        };
+        let regex = RegexLit {
+            pattern: "\x01REEVAL:0\x01".to_owned(),
+            interp_parts: Some(vec![
+                InterpPart::Lit("\x01REEVAL:0\x01".to_owned()),
+                InterpPart::Expr(Expr {
+                    kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "p".to_owned() },
+                    line: 1,
+                }),
+            ]),
+            flags: "i".to_owned(),
+            code_blocks: vec![ReCodeBlock {
+                stmts: vec![begin_stmt],
+                is_postponed: true,
+                is_cond: false,
+                line: 1,
+                raw_code: "BEGIN { 42 }".to_owned(),
+                from_literal: true,
+            }],
+        };
+        let prog = mk_program(vec![Stmt {
+            kind: StmtKind::Expr(Expr { kind: ExprKind::Qr(Box::new(regex)), line: 1 }),
+            line: 1,
+        }]);
+        let mut interner = Interner::new();
+        let compiler = Compiler::new(&mut interner, "test.pl");
+        let compiled = compiler.compile_program(&prog, SymId::MAIN).expect("compile ok");
+        assert_eq!(compiled.begin_ids.len(), 1, "BEGIN inside ReCodeBlock must be scheduled");
+        let main = &compiled.subs[compiled.main_id as usize];
+        let rcs = main.re_code_subs.as_ref().expect("re_code_subs populated");
+        assert_eq!(rcs[0][0].is_postponed, true);
+        assert!(
+            main.const_strs.iter().any(|s| s == "\x01RECODE:0:i"),
+            "dynamic qr with code_blocks must encode \\x01RECODE:<rx_idx>:<flags> in flags_str"
+        );
+        let push_n = compiled.hint_events.iter().filter(|e| matches!(e, CompileHintEvent::PushScope)).count();
+        let pop_n = compiled.hint_events.iter().filter(|e| matches!(e, CompileHintEvent::PopScope)).count();
+        assert_eq!(push_n, pop_n, "hint scope PushScope/PopScope must stay balanced");
+    }
+
+    #[test]
+    fn subst_code_blocks_static_and_dynamic() {
+        let mk_cb = || {
+            vec![ReCodeBlock {
+                stmts: vec![Stmt {
+                    kind: StmtKind::Expr(Expr { kind: ExprKind::Int(1), line: 1 }),
+                    line: 1,
+                }],
+                is_postponed: false,
+                is_cond: true,
+                line: 1,
+                raw_code: "1".to_owned(),
+                from_literal: true,
+            }]
+        };
+        let s_static = SubstLit {
+            pattern: "\x01REEVAL:0\x01".to_owned(),
+            pattern_interp: None,
+            replace: "x".to_owned(),
+            replace_interp: None,
+            replace_eval: None,
+            eval_depth: 0,
+            flags: "g".to_owned(),
+            code_blocks: mk_cb(),
+        };
+        let s_dyn = SubstLit {
+            pattern: "\x01REEVAL:0\x01".to_owned(),
+            pattern_interp: Some(vec![InterpPart::Lit("\x01REEVAL:0\x01".to_owned())]),
+            replace: "y".to_owned(),
+            replace_interp: None,
+            replace_eval: Some(Expr { kind: ExprKind::Str("y".to_owned()), line: 2 }),
+            eval_depth: 1,
+            flags: "e".to_owned(),
+            code_blocks: mk_cb(),
+        };
+        let prog = mk_program(vec![
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Subst { target: None, subst: Box::new(s_static), negated: false },
+                    line: 1,
+                }),
+                line: 1,
+            },
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Subst { target: None, subst: Box::new(s_dyn), negated: false },
+                    line: 2,
+                }),
+                line: 2,
+            },
+        ]);
+        let mut interner = Interner::new();
+        let compiler = Compiler::new(&mut interner, "test.pl");
+        let compiled = compiler.compile_program(&prog, SymId::MAIN).expect("compile ok");
+        let main = &compiled.subs[compiled.main_id as usize];
+        let rcs = main.re_code_subs.as_ref().expect("re_code_subs populated");
+        assert_eq!(rcs.len(), 2);
+        assert!(rcs[0][0].is_cond);
+        assert!(rcs[1][0].is_cond);
+        assert!(main.const_strs.iter().any(|s| s == "\x01RECODE:1:e"));
+    }
+}
