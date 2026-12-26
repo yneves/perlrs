@@ -108,9 +108,9 @@ impl VmHotExt for Vm {
                 let match_saved_depth = self.match_saved_depth;
                 let disable_jit = self.disable_jit;
                 let isa_epoch = self.isa_epoch;
-                let has_overloads = !self.overloads.is_empty();
+                let has_overloads = !self.overloads.is_empty() || self.taint_mode != 0;
                 let has_tied_scalars = !self.tied_scalars.is_empty();
-                let has_readonly_ids = !self.readonly_ids.is_empty();
+                let has_readonly_ids = !self.readonly_ids.is_empty() || self.taint_mode != 0;
                 let has_lvalue_substr = self.has_lvalue_substr;
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
@@ -121,7 +121,6 @@ impl VmHotExt for Vm {
                     || self.os_err_hash_id != GcId(u32::MAX);
                 let has_sig_handlers = self.has_sig_handlers;
                 let has_arg_lvalue_writer = self.has_arg_lvalue_writer;
-                let has_taint = self.taint_mode != 0;
                 let try_stack = &self.try_stack;
                 let sig_hash_id = self.sig_hash_id;
                 let isa_array_mask = self.isa_array_mask;
@@ -2270,7 +2269,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::AppendStr { dst, src } => {
-                            if has_overloads || has_taint {
+                            if has_overloads {
                                 break Some(cur_op);
                             }
                             let vd = regs[dst as usize];
@@ -2530,7 +2529,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::Concat { dst, a, b } => {
-                            if has_overloads || has_taint {
+                            if has_overloads {
                                 break Some(cur_op);
                             }
                             let va = regs[a as usize];
@@ -2609,7 +2608,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ConcatConst { dst, str_idx, src, is_suffix } => {
-                            if has_overloads || has_taint {
+                            if has_overloads {
                                 break Some(cur_op);
                             }
                             let vb = regs[src as usize];
@@ -2695,7 +2694,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::Repeat { dst, a, b, .. } if !has_overloads && !has_taint => {
+                        Op::Repeat { dst, a, b, .. } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let Some(nv) = fast_repeat_str(heap, va, vb) {
@@ -2709,96 +2708,16 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::AppendConcatRange { dst, start, count } if !has_overloads && !has_taint => {
-                            let s = start as usize;
-                            let c = count as usize;
-                            let dst_v = regs[dst as usize];
-                            if (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on {
-                                if dst_v.is_undef() || regs[s..s + c].iter().any(|v| v.is_undef()) {
-                                    break Some(cur_op);
-                                }
-                            }
-                            if let Some(did) = dst_v.as_heap() {
-                                if heap.rc_of(did) == 1 {
-                                    let mut stack = [0u8; 1024];
-                                    let mut total = 0usize;
-                                    let mut ok = true;
-                                    for i in 0..c {
-                                        let v = regs[s + i];
-                                        if let Some(n) = write_val_fast(v, heap, &mut stack[total..]) {
-                                            total += n;
-                                        } else {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                    if ok {
-                                        let out_str = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
-                                        let cap_change = if let Some(HeapObj::Str(ref mut ds)) = heap.get_mut(did) {
-                                            *ascii_str_cache = None;
-                                            let old_cap = ds.capacity();
-                                            ds.push_str(out_str);
-                                            Some((old_cap, ds.capacity()))
-                                        } else {
-                                            None
-                                        };
-                                        if let Some((old_cap, new_cap)) = cap_change {
-                                            heap.update_str_bytes(old_cap, new_cap);
-                                            continue;
-                                        }
-                                    }
-                                }
+                        Op::AppendConcatRange { dst, start, count } if !has_overloads => {
+                            let check_uninit = (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on;
+                            if fast_append_concat_range(heap, regs, ascii_str_cache, dst, start, count, check_uninit) {
+                                continue;
                             }
                             break Some(cur_op);
                         }
-                        Op::ConcatRange { dst, start, count, is_bytes: false } if !has_overloads && !has_taint => {
-                            let s = start as usize;
-                            let c = count as usize;
-                            if (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on {
-                                if regs[s..s + c].iter().any(|v| v.is_undef()) {
-                                    break Some(cur_op);
-                                }
-                            }
-                            let mut stack = [0u8; 1024];
-                            let mut total = 0usize;
-                            let mut ok = true;
-                            for i in 0..c {
-                                let v = regs[s + i];
-                                if let Some(n) = write_val_fast(v, heap, &mut stack[total..]) {
-                                    total += n;
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok {
-                                let out_str = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
-                                if total > 6 && !(dst as usize >= s && (dst as usize) < s + c) {
-                                    if let Some(did) = regs[dst as usize].as_heap() {
-                                        if heap.rc_of(did) == 1 {
-                                            let cap_change = if let Some(HeapObj::Str(ref mut ds)) = heap.get_mut(did) {
-                                                *ascii_str_cache = None;
-                                                let old_cap = ds.capacity();
-                                                ds.clear();
-                                                ds.push_str(out_str);
-                                                Some((old_cap, ds.capacity()))
-                                            } else {
-                                                None
-                                            };
-                                            if let Some((old_cap, new_cap)) = cap_change {
-                                                heap.update_str_bytes(old_cap, new_cap);
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                                let nv = heap.alloc_str_val(out_str);
-                                let slot = &mut regs[dst as usize];
-                                let old = *slot;
-                                *slot = nv;
-                                if old.is_heap() {
-                                    heap.release(old);
-                                }
+                        Op::ConcatRange { dst, start, count, is_bytes: false } if !has_overloads => {
+                            let check_uninit = (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on;
+                            if fast_concat_range(heap, regs, ascii_str_cache, dst, start, count, check_uninit) {
                                 continue;
                             }
                             break Some(cur_op);
@@ -2817,7 +2736,6 @@ impl VmHotExt for Vm {
                                 && !has_tied_scalars
                                 && !has_tied_containers
                                 && !has_readonly_ids
-                                && !has_taint
                                 && isa_array_mask == 0;
                             let allow_list = id == BuiltinId::Ref as u16
                                 || id == BuiltinId::Push as u16
@@ -2870,7 +2788,6 @@ impl VmHotExt for Vm {
                                 && list_buf.len() == 4
                                 && !has_overloads
                                 && !has_tied_scalars
-                                && !has_taint
                                 && pos_map.is_empty() =>
                         {
                             if try_fast_substr_void_4arg(heap, list_buf, &sub.const_str_vals, ascii_str_cache) {
@@ -2883,8 +2800,7 @@ impl VmHotExt for Vm {
                                 && ctx != Context::List
                                 && list_buf.len() == 3
                                 && !has_overloads
-                                && !has_tied_scalars
-                                && !has_taint =>
+                                && !has_tied_scalars =>
                         {
                             if let (Some(sid), Some(off_i), Some(len_i)) = (
                                 list_buf[0].as_heap(),
@@ -3680,7 +3596,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::SubstRegex { dst, target_out, target, rx_idx, repl_reg, negated, non_destructive }
-                            if !vm_uses_match_vars && pos_map.is_empty() && !has_overloads && !has_taint =>
+                            if !vm_uses_match_vars && pos_map.is_empty() && !has_overloads =>
                         {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
                                 if fast_subst_regex_op(
@@ -5531,53 +5447,6 @@ fn fast_readline_argv_op(
                             *lv = Value::from_i48_unchecked(lineno as i64);
                             if old_lv.is_heap() { heap.release(old_lv); }
                         }
-                        // Fast in-place split directly into `@F` when `sep` is whitespace and all tokens are <= 6 bytes with no heap slots.
-                        let mut fast_done = false;
-                        if sep_byte_opt.is_none() {
-                            if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
-                                let prev_len = a.len();
-                                let mut out_idx = 0usize;
-                                let mut i = 0usize;
-                                let mut ok_fast = true;
-                                while i < line_len {
-                                    while i < line_len && is_perl_ws(unsafe { *bytes.get_unchecked(i) }) {
-                                        i += 1;
-                                    }
-                                    if i >= line_len {
-                                        break;
-                                    }
-                                    let st = i;
-                                    while i < line_len && !is_perl_ws(unsafe { *bytes.get_unchecked(i) }) {
-                                        i += 1;
-                                    }
-                                    let tlen = i - st;
-                                    if tlen > 6 || (out_idx < prev_len && a[out_idx].is_heap()) {
-                                        ok_fast = false;
-                                        break;
-                                    }
-                                    let sv = unsafe { Value::from_small_bytes_unchecked(&bytes[st..i]) };
-                                    if out_idx < prev_len {
-                                        a[out_idx] = sv;
-                                    } else {
-                                        a.push(sv);
-                                    }
-                                    out_idx += 1;
-                                }
-                                if ok_fast {
-                                    if out_idx < prev_len {
-                                        if a[out_idx..prev_len].iter().any(|v| v.is_heap()) {
-                                            ok_fast = false;
-                                        } else {
-                                            a.truncate(out_idx);
-                                        }
-                                    }
-                                    if ok_fast {
-                                        fast_done = true;
-                                    }
-                                }
-                            }
-                        }
-                        if !fast_done {
                         let mut vec = if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
                             std::mem::take(a)
                         } else {
@@ -5696,7 +5565,6 @@ fn fast_readline_argv_op(
                         }
                         if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
                             *a = vec;
-                        }
                         }
                         let rd = &mut regs[r_def as usize];
                         let old_rd = *rd;
@@ -8376,6 +8244,107 @@ pub fn return_clear_list_buf(heap: &mut Heap, list_buf: &mut Vec<Value>) {
             heap.release(old);
         }
     }
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+fn fast_append_concat_range(
+    heap: &mut Heap,
+    regs: &mut [Value],
+    ascii_str_cache: &mut Option<(GcId, u32, usize)>,
+    dst: Reg,
+    start: Reg,
+    count: u16,
+    check_uninit: bool,
+) -> bool {
+    let s = start as usize;
+    let c = count as usize;
+    let dst_v = regs[dst as usize];
+    if check_uninit && (dst_v.is_undef() || regs[s..s + c].iter().any(|v| v.is_undef())) {
+        return false;
+    }
+    if let Some(did) = dst_v.as_heap() {
+        if heap.rc_of(did) == 1 {
+            let mut stack = [0u8; 1024];
+            let mut total = 0usize;
+            for i in 0..c {
+                if let Some(n) = write_val_fast(regs[s + i], heap, &mut stack[total..]) {
+                    total += n;
+                } else {
+                    return false;
+                }
+            }
+            let out_str = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
+            let cap_change = if let Some(HeapObj::Str(ref mut ds)) = heap.get_mut(did) {
+                *ascii_str_cache = None;
+                let old_cap = ds.capacity();
+                ds.push_str(out_str);
+                Some((old_cap, ds.capacity()))
+            } else {
+                None
+            };
+            if let Some((old_cap, new_cap)) = cap_change {
+                heap.update_str_bytes(old_cap, new_cap);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+fn fast_concat_range(
+    heap: &mut Heap,
+    regs: &mut [Value],
+    ascii_str_cache: &mut Option<(GcId, u32, usize)>,
+    dst: Reg,
+    start: Reg,
+    count: u16,
+    check_uninit: bool,
+) -> bool {
+    let s = start as usize;
+    let c = count as usize;
+    if check_uninit && regs[s..s + c].iter().any(|v| v.is_undef()) {
+        return false;
+    }
+    let mut stack = [0u8; 1024];
+    let mut total = 0usize;
+    for i in 0..c {
+        if let Some(n) = write_val_fast(regs[s + i], heap, &mut stack[total..]) {
+            total += n;
+        } else {
+            return false;
+        }
+    }
+    let out_str = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
+    if total > 6 && !(dst as usize >= s && (dst as usize) < s + c) {
+        if let Some(did) = regs[dst as usize].as_heap() {
+            if heap.rc_of(did) == 1 {
+                let cap_change = if let Some(HeapObj::Str(ref mut ds)) = heap.get_mut(did) {
+                    *ascii_str_cache = None;
+                    let old_cap = ds.capacity();
+                    ds.clear();
+                    ds.push_str(out_str);
+                    Some((old_cap, ds.capacity()))
+                } else {
+                    None
+                };
+                if let Some((old_cap, new_cap)) = cap_change {
+                    heap.update_str_bytes(old_cap, new_cap);
+                    return true;
+                }
+            }
+        }
+    }
+    let nv = heap.alloc_str_val(out_str);
+    let slot = &mut regs[dst as usize];
+    let old = *slot;
+    *slot = nv;
+    if old.is_heap() {
+        heap.release(old);
+    }
+    true
 }
 
 #[inline(never)]
