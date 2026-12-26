@@ -587,7 +587,7 @@ impl Value {
 fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
     let b = bytes.trim_ascii();
     if b.is_empty() {
-        return Some(0);
+        return None;
     }
     let (neg, mut digs) = if b[0] == b'-' {
         (true, &b[1..])
@@ -624,7 +624,7 @@ fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
 fn parse_exact_i64_bytes(bytes: &[u8]) -> Option<i64> {
     let b = bytes.trim_ascii();
     if b.is_empty() {
-        return Some(0);
+        return None;
     }
     let (neg, mut digs) = if b[0] == b'-' {
         (true, &b[1..])
@@ -795,43 +795,66 @@ pub fn format_perl_float(f: f64) -> String {
     if f == 0.0 {
         return "0".to_owned();
     }
-    let abs = f.abs();
-    // Perl uses scientific notation for very small or very large numbers (>= 1e15 or < 1e-4)
-    if (1e-4..1e15).contains(&abs) {
-        // Format with up to 15 significant digits cleanly
-        let s = format!("{:.15}", f);
-        let s = if abs >= 1.0 {
-            let digits_before = (abs.log10().floor() as usize) + 1;
-            let frac = 15usize.saturating_sub(digits_before);
-            format!("{:.prec$}", f, prec = frac)
-        } else {
-            s
-        };
-        if s.contains('.') {
-            let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-            if trimmed == "-0" {
-                "-0".to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        } else {
-            s
-        }
-    } else {
-        let s = format!("{:.14e}", f);
-        if let Some(e_pos) = s.find('e') {
-            let mantissa = s[..e_pos].trim_end_matches('0').trim_end_matches('.');
-            let exp_str = &s[e_pos + 1..];
-            let exp: i32 = exp_str.parse().unwrap_or(0);
-            if exp >= 0 {
-                format!("{}e+{:02}", mantissa, exp)
-            } else {
-                format!("{}e-{:02}", mantissa, -exp)
-            }
-        } else {
-            s
+    // Single-pass exact %.15g formatting from Rust's rounded 15-sig-fig scientific output.
+    // Rounding before choosing fixed vs scientific avoids boundary bugs at 1e-4 and 1e15
+    // and preserves all 15 significant digits for values in [1e-4, 1.0).
+    let neg = f.is_sign_negative();
+    let s = format!("{:.14e}", f.abs());
+    let Some(e_pos) = s.find('e') else {
+        return if neg { format!("-{}", s) } else { s };
+    };
+    let exp: i32 = s[e_pos + 1..].parse().unwrap_or(0);
+    let mant = &s[..e_pos];
+    // Collect the 15 rounded significant digits without the decimal point.
+    let mut digits = [0u8; 16];
+    let mut n_dig = 0usize;
+    for &b in mant.as_bytes() {
+        if b != b'.' && n_dig < digits.len() {
+            digits[n_dig] = b;
+            n_dig += 1;
         }
     }
+    while n_dig > 1 && digits[n_dig - 1] == b'0' {
+        n_dig -= 1;
+    }
+    let sig = unsafe { std::str::from_utf8_unchecked(&digits[..n_dig]) };
+    let mut out = String::with_capacity(24);
+    if neg {
+        out.push('-');
+    }
+    if (-4..15).contains(&exp) {
+        if exp < 0 {
+            out.push_str("0.");
+            for _ in 0..(-exp - 1) {
+                out.push('0');
+            }
+            out.push_str(sig);
+        } else {
+            let int_digits = (exp as usize) + 1;
+            if int_digits >= n_dig {
+                out.push_str(sig);
+                for _ in 0..(int_digits - n_dig) {
+                    out.push('0');
+                }
+            } else {
+                out.push_str(&sig[..int_digits]);
+                out.push('.');
+                out.push_str(&sig[int_digits..]);
+            }
+        }
+    } else {
+        out.push(digits[0] as char);
+        if n_dig > 1 {
+            out.push('.');
+            out.push_str(&sig[1..]);
+        }
+        if exp >= 0 {
+            out.push_str(&format!("e+{:02}", exp));
+        } else {
+            out.push_str(&format!("e-{:02}", -exp));
+        }
+    }
+    out
 }
 
 #[inline]

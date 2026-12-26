@@ -1417,7 +1417,7 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
             let mut rendered = String::new();
             let mut any_nonblank_field = false;
             let mut any_fill_field = false;
-            let mut trim_trailing_if_no_nl = false;
+            let mut min_no_nl_len = 0usize;
             let chars = &clean_chars;
             let mut i = 0usize;
             while i < chars.len() {
@@ -1442,7 +1442,7 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                             }
                         } else {
                             let v = values.get(val_idx).cloned().unwrap_or_default();
-                            if !v.trim().is_empty() {
+                            if !v.is_empty() {
                                 any_nonblank_field = true;
                             }
                             if let Some(stripped) = v.strip_suffix('\n') {
@@ -1453,7 +1453,7 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                         }
                         val_idx += 1;
                         i += 2;
-                        trim_trailing_if_no_nl = false;
+                        min_no_nl_len = rendered.len();
                         continue;
                     }
                     // Numeric field: @#, ^#, @0#, ^0#, @.#, ^.#
@@ -1492,7 +1492,7 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                             let formatted = format_perl_numeric(num, width, dot_pos, zero_pad);
                             rendered.push_str(&formatted);
                         }
-                        trim_trailing_if_no_nl = false;
+                        min_no_nl_len = rendered.len();
                         continue;
                     }
                     // Text field: @<, @>, @|, ^<, ^>, ^|, or bare @ / ^ (1-char left-justified)
@@ -1528,7 +1528,7 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                         let over = line.chars().count() > total_width;
                         (line, over)
                     };
-                    if !raw_val.trim().is_empty() {
+                    if if is_fill { !raw_val.trim().is_empty() } else { !raw_val.is_empty() } {
                         any_nonblank_field = true;
                     }
                     val_idx += 1;
@@ -1539,25 +1539,47 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                     } else {
                         raw_val.chars().take(total_width).collect()
                     };
-                    let formatted = match align {
-                        '<' => format!("{:<w$}", display_val, w = total_width),
-                        '>' => format!("{:>w$}", display_val, w = total_width),
+                    let len = display_val.chars().count();
+                    let pad = total_width.saturating_sub(len);
+                    let right_pad = match align {
+                        '<' => {
+                            rendered.push_str(&display_val);
+                            for _ in 0..pad {
+                                rendered.push(' ');
+                            }
+                            pad
+                        }
+                        '>' => {
+                            for _ in 0..pad {
+                                rendered.push(' ');
+                            }
+                            rendered.push_str(&display_val);
+                            0
+                        }
                         '|' => {
-                            let len = display_val.chars().count();
-                            let pad = total_width.saturating_sub(len);
                             let left = pad / 2;
                             let right = pad - left;
-                            format!("{}{}{}", " ".repeat(left), display_val, " ".repeat(right))
+                            for _ in 0..left {
+                                rendered.push(' ');
+                            }
+                            rendered.push_str(&display_val);
+                            for _ in 0..right {
+                                rendered.push(' ');
+                            }
+                            right
                         }
-                        _ => display_val,
+                        _ => {
+                            rendered.push_str(&display_val);
+                            0
+                        }
                     };
-                    rendered.push_str(&formatted);
-                    trim_trailing_if_no_nl =
-                        matches!(align, '<' | '|') && !(has_ellipsis && is_fill);
+                    min_no_nl_len = rendered.len().saturating_sub(right_pad);
                     continue;
                 }
                 rendered.push(c);
-                trim_trailing_if_no_nl = false;
+                if c != ' ' && c != '\t' {
+                    min_no_nl_len = rendered.len();
+                }
                 i += 1;
             }
 
@@ -1567,10 +1589,13 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
             if has_nl {
                 out.push_str(rendered.trim_end_matches([' ', '\t']));
                 out.push('\n');
-            } else if trim_trailing_if_no_nl {
-                out.push_str(rendered.trim_end_matches(' '));
             } else {
-                out.push_str(&rendered);
+                let mut end = rendered.len();
+                let rb = rendered.as_bytes();
+                while end > min_no_nl_len && matches!(rb[end - 1], b' ' | b'\t') {
+                    end -= 1;
+                }
+                out.push_str(&rendered[..end]);
             }
             if !repeat_until_empty || !any_fill_field {
                 break;
@@ -1666,11 +1691,19 @@ fn take_fill_chunk_and_advance(slot: &mut String, width: usize) -> (String, bool
         *slot = String::new();
         return (String::new(), false);
     }
-    if let Some(nl) = trimmed.find(['\n', '\r']) {
-        let before_nl = &trimmed[..nl];
-        if before_nl.chars().count() <= width {
-            let chunk = before_nl.trim_end_matches([' ', '\t']).to_owned();
-            let rest = &trimmed[nl + 1..];
+    // `\r` forces a line break in Perl 5 `^<<<` fill mode (while `\n` and `\t` fold to `' '`).
+    if let Some(cr) = trimmed.find('\r') {
+        let before_cr = &trimmed[..cr];
+        if before_cr.chars().count() <= width {
+            let chunk: String = before_cr
+                .trim_end_matches([' ', '\t'])
+                .chars()
+                .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+                .collect();
+            let mut rest = &trimmed[cr + 1..];
+            if let Some(after_lf) = rest.strip_prefix('\n') {
+                rest = after_lf;
+            }
             let new_slot = rest.trim_start_matches([' ', '\t']).to_owned();
             let has_more = !new_slot.trim().is_empty();
             *slot = new_slot;
@@ -1679,7 +1712,11 @@ fn take_fill_chunk_and_advance(slot: &mut String, width: usize) -> (String, bool
     }
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() <= width {
-        let chunk = trimmed.trim_end_matches([' ', '\t']).to_owned();
+        let chunk: String = trimmed
+            .trim_end_matches([' ', '\t'])
+            .chars()
+            .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+            .collect();
         *slot = String::new();
         return (chunk, false);
     }
@@ -1698,6 +1735,7 @@ fn take_fill_chunk_and_advance(slot: &mut String, width: usize) -> (String, bool
     let (take_end, rest_start) = break_idx.unwrap_or((width, width));
     let chunk: String = chars[..take_end]
         .iter()
+        .map(|&c| if c == '\n' || c == '\t' { ' ' } else { c })
         .collect::<String>()
         .trim_end_matches([' ', '\t'])
         .to_owned();
