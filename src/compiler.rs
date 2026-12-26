@@ -11772,11 +11772,20 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), String> {
         if let Some(parts) = &regex.interp_parts {
             let pr = self.cur().alloc_reg();
-            if parts.len() == 1 {
+            if parts.len() == 1
+                && matches!(
+                    &parts[0],
+                    InterpPart::Expr(single)
+                        if !matches!(
+                            &single.kind,
+                            ExprKind::Var { sigil: VarSigil::Array, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                                | ExprKind::Slice { .. }
+                        )
+                )
+            {
                 if let InterpPart::Expr(single) = &parts[0] {
                     self.compile_expr(single, Context::Scalar, pr)?;
-                } else {
-                    self.compile_regex_interp_parts(parts, pr, line)?;
                 }
             } else {
                 self.compile_regex_interp_parts(parts, pr, line)?;
@@ -11858,22 +11867,7 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<bool, String> {
-        let needs_per_match_eval = if let Some(rparts) = subst.replace_interp.as_ref() {
-            rparts.iter().any(|p| match p {
-                InterpPart::Expr(e) => {
-                    let is_simple_cap = matches!(
-                        &e.kind,
-                        ExprKind::Var { sigil: VarSigil::Scalar, name }
-                            if (!name.is_empty() && name.chars().all(|c| c.is_ascii_digit())) || name == "&"
-                    );
-                    !is_simple_cap && expr_refs_regex_capture(e)
-                }
-                InterpPart::Lit(s) => subst_str_has_literal_cap(s),
-                _ => false,
-            })
-        } else {
-            subst.replace.contains('\\') && subst_str_has_literal_cap(&subst.replace)
-        };
+        let needs_per_match_eval = subst_replace_needs_per_match_eval(subst);
         if needs_per_match_eval {
             return Ok(false);
         }
@@ -22444,11 +22438,20 @@ impl<'a> Compiler<'a> {
         };
         if let Some(parts) = &regex.interp_parts {
             let pr = self.cur().alloc_reg();
-            if parts.len() == 1 {
+            if parts.len() == 1
+                && matches!(
+                    &parts[0],
+                    InterpPart::Expr(single)
+                        if !matches!(
+                            &single.kind,
+                            ExprKind::Var { sigil: VarSigil::Array, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                                | ExprKind::Slice { .. }
+                        )
+                )
+            {
                 if let InterpPart::Expr(single) = &parts[0] {
                     self.compile_expr(single, Context::Scalar, pr)?;
-                } else {
-                    self.compile_regex_interp_parts(parts, pr, line)?;
                 }
             } else {
                 self.compile_regex_interp_parts(parts, pr, line)?;
@@ -23269,18 +23272,7 @@ impl<'a> Compiler<'a> {
                 );
                 let synthesized_interp_eval = if subst.replace_eval.is_none() {
                     if let Some(rparts) = subst.replace_interp.as_ref() {
-                        let needs_per_match_eval = rparts.iter().any(|p| match p {
-                            InterpPart::Expr(e) => {
-                                let is_simple_cap = matches!(
-                                    &e.kind,
-                                    ExprKind::Var { sigil: VarSigil::Scalar, name }
-                                        if (!name.is_empty() && name.chars().all(|c| c.is_ascii_digit())) || name == "&"
-                                );
-                                !is_simple_cap && expr_refs_regex_capture(e)
-                            }
-                            InterpPart::Lit(s) => subst_str_has_literal_cap(s),
-                            _ => false,
-                        });
+                        let needs_per_match_eval = subst_replace_needs_per_match_eval(subst);
                         if needs_per_match_eval {
                             Some(Expr {
                                 kind: ExprKind::InterpStr(rparts.clone()),
@@ -28676,9 +28668,11 @@ fn scan_expr_for_closures(
                 }
             }
             if let Some(ps) = &subst.replace_interp {
+                let repl_inside = inside
+                    || (subst.replace_eval.is_none() && subst_replace_needs_per_match_eval(subst));
                 for p in ps {
                     if let InterpPart::Expr(ex) = p {
-                        scan_expr_for_closures(ex, inside, use_bound, bound, captured);
+                        scan_expr_for_closures(ex, repl_inside, use_bound, bound, captured);
                     }
                 }
             }
@@ -31226,7 +31220,13 @@ fn collect_own_state_decls(stmts: &[Stmt]) -> Vec<(usize, VarSigil, String)> {
 fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>, bool, bool) {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
-    fn walk_expr(e: &Expr, has_tie: &mut bool, tied_vars: &mut FxHashSet<String>) {
+    fn walk_expr(
+        e: &Expr,
+        has_tie: &mut bool,
+        tied_vars: &mut FxHashSet<String>,
+        has_concat_ov: &mut bool,
+        has_qr_ov: &mut bool,
+    ) {
         match &e.kind {
             ExprKind::Call { callee, args, filehandle } => {
                 if matches!(&callee.kind, ExprKind::Bareword(w) if w == "tie" || w == "dbmopen") {
@@ -31245,18 +31245,18 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
                         }
                     }
                 }
-                walk_expr(callee, has_tie, tied_vars);
+                walk_expr(callee, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 for a in args {
-                    walk_expr(a, has_tie, tied_vars);
+                    walk_expr(a, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
                 if let Some(fh) = filehandle {
-                    walk_expr(fh, has_tie, tied_vars);
+                    walk_expr(fh, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
             }
-            ExprKind::Decl { target, .. } => walk_expr(target, has_tie, tied_vars),
+            ExprKind::Decl { target, .. } => walk_expr(target, has_tie, tied_vars, has_concat_ov, has_qr_ov),
             ExprKind::Binary { lhs, rhs, .. } => {
-                walk_expr(lhs, has_tie, tied_vars);
-                walk_expr(rhs, has_tie, tied_vars);
+                walk_expr(lhs, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                walk_expr(rhs, has_tie, tied_vars, has_concat_ov, has_qr_ov);
             }
             ExprKind::Unary { operand, .. }
             | ExprKind::Deref { operand, .. }
@@ -31269,65 +31269,109 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
             | ExprKind::GotoSub(operand)
             | ExprKind::Require(operand)
             | ExprKind::Readline(Some(operand))
-            | ExprKind::Return(Some(operand)) => walk_expr(operand, has_tie, tied_vars),
+            | ExprKind::Return(Some(operand)) => walk_expr(operand, has_tie, tied_vars, has_concat_ov, has_qr_ov),
             ExprKind::Ternary { cond, then_expr, else_expr } => {
-                walk_expr(cond, has_tie, tied_vars);
-                walk_expr(then_expr, has_tie, tied_vars);
-                walk_expr(else_expr, has_tie, tied_vars);
+                walk_expr(cond, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                walk_expr(then_expr, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                walk_expr(else_expr, has_tie, tied_vars, has_concat_ov, has_qr_ov);
             }
             ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
                 for x in xs {
-                    walk_expr(x, has_tie, tied_vars);
+                    walk_expr(x, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
             }
             ExprKind::MethodCall { invocant, args, .. } => {
-                walk_expr(invocant, has_tie, tied_vars);
+                walk_expr(invocant, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 for a in args {
-                    walk_expr(a, has_tie, tied_vars);
+                    walk_expr(a, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
             }
             ExprKind::Index { target, index, .. } => {
-                walk_expr(target, has_tie, tied_vars);
-                walk_expr(index, has_tie, tied_vars);
+                walk_expr(target, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                walk_expr(index, has_tie, tied_vars, has_concat_ov, has_qr_ov);
             }
             ExprKind::Slice { target, indices, .. } => {
-                walk_expr(target, has_tie, tied_vars);
-                walk_expr(indices, has_tie, tied_vars);
+                walk_expr(target, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                walk_expr(indices, has_tie, tied_vars, has_concat_ov, has_qr_ov);
             }
             ExprKind::InterpStr(ps) => {
                 for p in ps {
                     if let InterpPart::Expr(ex) = p {
-                        walk_expr(ex, has_tie, tied_vars);
+                        walk_expr(ex, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
+                }
+            }
+            ExprKind::Match { target, regex, .. } => {
+                if let Some(t) = target {
+                    walk_expr(t, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                }
+                if let Some(ps) = &regex.interp_parts {
+                    for p in ps {
+                        if let InterpPart::Expr(ex) = p {
+                            walk_expr(ex, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                        }
+                    }
+                }
+                for cb in &regex.code_blocks {
+                    walk_stmts(&cb.stmts, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                }
+            }
+            ExprKind::Qr(regex) => {
+                if let Some(ps) = &regex.interp_parts {
+                    for p in ps {
+                        if let InterpPart::Expr(ex) = p {
+                            walk_expr(ex, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                        }
+                    }
+                }
+                for cb in &regex.code_blocks {
+                    walk_stmts(&cb.stmts, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
             }
             ExprKind::Subst { target, subst, .. } => {
                 if let Some(t) = target {
-                    walk_expr(t, has_tie, tied_vars);
+                    walk_expr(t, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                }
+                if let Some(ps) = &subst.pattern_interp {
+                    for p in ps {
+                        if let InterpPart::Expr(ex) = p {
+                            walk_expr(ex, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                        }
+                    }
+                }
+                if let Some(ps) = &subst.replace_interp {
+                    for p in ps {
+                        if let InterpPart::Expr(ex) = p {
+                            walk_expr(ex, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                        }
+                    }
                 }
                 if let Some(ex) = &subst.replace_eval {
-                    walk_expr(ex, has_tie, tied_vars);
+                    walk_expr(ex, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                }
+                for cb in &subst.code_blocks {
+                    walk_stmts(&cb.stmts, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
             }
             ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
                 for x in list {
-                    walk_expr(x, has_tie, tied_vars);
+                    walk_expr(x, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
                 match block_or_expr {
-                    BlockOrExpr::Block(bs) => walk_stmts(bs, has_tie, tied_vars, &mut false, &mut false),
-                    BlockOrExpr::Expr(ex) => walk_expr(ex, has_tie, tied_vars),
+                    BlockOrExpr::Block(bs) => walk_stmts(bs, has_tie, tied_vars, has_concat_ov, has_qr_ov),
+                    BlockOrExpr::Expr(ex) => walk_expr(ex, has_tie, tied_vars, has_concat_ov, has_qr_ov),
                 }
             }
             ExprKind::Sort { cmp, list } => {
                 for x in list {
-                    walk_expr(x, has_tie, tied_vars);
+                    walk_expr(x, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
                 if let Some(SortCmp::Block(bs)) = cmp {
-                    walk_stmts(bs, has_tie, tied_vars, &mut false, &mut false);
+                    walk_stmts(bs, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
             }
             ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) | ExprKind::AnonSub { body: bs, .. } => {
-                walk_stmts(bs, has_tie, tied_vars, &mut false, &mut false);
+                walk_stmts(bs, has_tie, tied_vars, has_concat_ov, has_qr_ov);
             }
             _ => {}
         }
@@ -31343,7 +31387,7 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
     ) {
         for s in stmts {
             match &s.kind {
-                StmtKind::Expr(e) => walk_expr(e, has_tie, tied_vars),
+                StmtKind::Expr(e) => walk_expr(e, has_tie, tied_vars, has_concat_ov, has_qr_ov),
                 StmtKind::Use { module, args: Some(arg_expr), negated: false, .. } if module == "overload" => {
                     let mut items = Vec::new();
                     extract_pragma_strings(arg_expr, &mut items);
@@ -31353,7 +31397,7 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
                     if items.iter().any(|it| it == "qr") {
                         *has_qr_ov = true;
                     }
-                    walk_expr(arg_expr, has_tie, tied_vars);
+                    walk_expr(arg_expr, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
                 StmtKind::Block(bs)
                 | StmtKind::SubDef { body: bs, .. }
@@ -31370,10 +31414,10 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
                 }
                 StmtKind::If { cond, then_block, elsifs, else_block }
                 | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
-                    walk_expr(cond, has_tie, tied_vars);
+                    walk_expr(cond, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     walk_stmts(then_block, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     for (c, b) in elsifs {
-                        walk_expr(c, has_tie, tied_vars);
+                        walk_expr(c, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                         walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
                     if let Some(b) = else_block {
@@ -31381,24 +31425,24 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
                     }
                 }
                 StmtKind::While { cond, body, continue_block, .. } => {
-                    walk_expr(cond, has_tie, tied_vars);
+                    walk_expr(cond, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     walk_stmts(body, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     if let Some(b) = continue_block {
                         walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
                 }
                 StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
-                    if let Some(e) = init { walk_expr(e, has_tie, tied_vars); }
-                    if let Some(e) = cond { walk_expr(e, has_tie, tied_vars); }
-                    if let Some(e) = step { walk_expr(e, has_tie, tied_vars); }
+                    if let Some(e) = init { walk_expr(e, has_tie, tied_vars, has_concat_ov, has_qr_ov); }
+                    if let Some(e) = cond { walk_expr(e, has_tie, tied_vars, has_concat_ov, has_qr_ov); }
+                    if let Some(e) = step { walk_expr(e, has_tie, tied_vars, has_concat_ov, has_qr_ov); }
                     walk_stmts(body, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     if let Some(b) = continue_block {
                         walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
                 }
                 StmtKind::Foreach { var, list, body, continue_block, .. } => {
-                    if let Some(v) = var { walk_expr(v, has_tie, tied_vars); }
-                    walk_expr(list, has_tie, tied_vars);
+                    if let Some(v) = var { walk_expr(v, has_tie, tied_vars, has_concat_ov, has_qr_ov); }
+                    walk_expr(list, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     walk_stmts(body, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     if let Some(b) = continue_block {
                         walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
@@ -31406,7 +31450,7 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
                 }
                 StmtKind::Modifier { stmt, expr, .. } => {
                     walk_stmts(std::slice::from_ref(stmt.as_ref()), has_tie, tied_vars, has_concat_ov, has_qr_ov);
-                    walk_expr(expr, has_tie, tied_vars);
+                    walk_expr(expr, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
                 _ => {}
             }
@@ -31585,6 +31629,26 @@ fn ops_may_leave_heap_in_reg(ops: &[Op], reg: Reg) -> bool {
     dirty
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn subst_replace_needs_per_match_eval(subst: &SubstLit) -> bool {
+    if let Some(rparts) = subst.replace_interp.as_ref() {
+        rparts.iter().any(|p| match p {
+            InterpPart::Expr(e) => {
+                let is_simple_cap = matches!(
+                    &e.kind,
+                    ExprKind::Var { sigil: VarSigil::Scalar, name }
+                        if (!name.is_empty() && name.chars().all(|c| c.is_ascii_digit())) || name == "&"
+                );
+                !is_simple_cap && expr_refs_regex_capture(e)
+            }
+            InterpPart::Lit(s) => subst_str_has_literal_cap(s),
+            _ => false,
+        })
+    } else {
+        subst.replace.contains('\\') && subst_str_has_literal_cap(&subst.replace)
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -31592,7 +31656,25 @@ fn expr_refs_regex_capture(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Scalar, name } => {
             (!name.is_empty() && name.chars().all(|c| c.is_ascii_digit()))
-                || matches!(name.as_str(), "&" | "`" | "'" | "+" | "-")
+                || matches!(
+                    name.as_str(),
+                    "&" | "`"
+                        | "'"
+                        | "+"
+                        | "-"
+                        | "^R"
+                        | "^N"
+                        | "REGMARK"
+                        | "REGERROR"
+                        | "LAST_SUBMATCH_RESULT"
+                        | "LAST_PAREN_MATCH"
+                        | "MATCH"
+                        | "PREMATCH"
+                        | "POSTMATCH"
+                        | "^PREMATCH"
+                        | "^POSTMATCH"
+                        | "^MATCH"
+                )
         }
         ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Array, name } => {
             matches!(name.as_str(), "+" | "-" | "^CAPTURE")
