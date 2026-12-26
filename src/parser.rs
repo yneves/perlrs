@@ -10783,6 +10783,15 @@ impl Parser {
     }
 
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn apply_locale_regex_flag(&self, mut flags: String) -> String {
+        if self.in_locale && !flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l')) {
+            flags.push('l');
+        }
+        flags
+    }
+
+    #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn make_regex_lit(
         &self,
@@ -10791,6 +10800,7 @@ impl Parser {
         flags: String,
         base_line: u32,
     ) -> Result<RegexLit, String> {
+        let flags = self.apply_locale_regex_flag(flags);
         let (pattern, code_blocks) =
             self.extract_and_parse_re_code_blocks(&pattern, interpolate, &flags, base_line)?;
         let interp_parts = if interpolate && has_var_interp(&pattern) {
@@ -10836,6 +10846,7 @@ impl Parser {
         flags: String,
         base_line: u32,
     ) -> Result<SubstLit, String> {
+        let flags = self.apply_locale_regex_flag(flags);
         let (pattern, code_blocks) =
             self.extract_and_parse_re_code_blocks(&pattern, pattern_interp, &flags, base_line)?;
         let p_interp = if pattern_interp && has_var_interp(&pattern) {
@@ -16626,9 +16637,55 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn expand_re_placeholder_raw(seg: &str, code_blocks: &[ReCodeBlock]) -> Option<String> {
+        let inner = seg
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(seg);
+        let tag = inner.strip_prefix('\x01')?.strip_suffix('\x01')?;
+        let num_part = tag
+            .strip_prefix("REEVAL:")
+            .or_else(|| tag.strip_prefix("REPOST:"))
+            .or_else(|| tag.strip_prefix("RECOND:"))?;
+        let idx: usize = num_part.parse().ok()?;
+        let cb = code_blocks.get(idx)?;
+        let prefix = if cb.is_postponed { "(??{" } else { "(?{" };
+        Some(format!("{}{}}})", prefix, cb.raw_code))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn use_re_eval_change(negated: bool, args: Option<&Expr>) -> Option<bool> {
+        if let Some(expr) = args {
+            let items = flatten_comma(expr.clone());
+            for it in items {
+                match it.kind {
+                    ExprKind::Str(n) | ExprKind::Bareword(n) if n == "eval" => {
+                        return Some(!negated);
+                    }
+                    ExprKind::Qw(ns) if ns.iter().any(|n| n == "eval") => {
+                        return Some(!negated);
+                    }
+                    _ => {}
+                }
+            }
+            None
+        } else if negated {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn rewrite_re_lit_segments(
         pattern: &str,
         interp_parts: &mut Option<Vec<InterpPart>>,
+        code_blocks: &mut Vec<ReCodeBlock>,
+        re_eval_active: bool,
         snap_id: usize,
         next_snap: &mut usize,
         next_site: &mut usize,
@@ -16636,6 +16693,7 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
         line: u32,
     ) -> bool {
         let mut changed = false;
+        let mut expanded_code = false;
         let mut push_wrapped_lit = |dst: &mut Vec<InterpPart>,
                                     s: &str,
                                     next_site: &mut usize,
@@ -16645,6 +16703,14 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                     continue;
                 }
                 if is_ph {
+                    if re_eval_active && !code_blocks.is_empty() {
+                        if let Some(raw) = expand_re_placeholder_raw(seg, code_blocks) {
+                            changed = true;
+                            expanded_code = true;
+                            dst.push(InterpPart::Lit(raw));
+                            continue;
+                        }
+                    }
                     dst.push(InterpPart::Lit(seg.to_owned()));
                 } else {
                     changed = true;
@@ -16664,7 +16730,7 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 match p {
                     InterpPart::Lit(s) => push_wrapped_lit(&mut out, &s, next_site, pending),
                     InterpPart::Expr(mut ex) => {
-                        rewrite_expr(&mut ex, snap_id, next_snap, next_site, pending);
+                        rewrite_expr(&mut ex, snap_id, next_snap, next_site, pending, re_eval_active);
                         out.push(InterpPart::Expr(ex));
                     }
                     InterpPart::CaseMode(m) => out.push(InterpPart::CaseMode(m)),
@@ -16676,6 +16742,17 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
             push_wrapped_lit(&mut out, pattern, next_site, pending);
             if changed {
                 *interp_parts = Some(out);
+            }
+        }
+        if expanded_code {
+            code_blocks.clear();
+            if let Some(parts) = interp_parts.take() {
+                let resolved = ov_call(
+                    "overload::_resolve_qr",
+                    vec![Expr { kind: ExprKind::InterpStr(parts), line }],
+                    line,
+                );
+                *interp_parts = Some(vec![InterpPart::Expr(resolved)]);
             }
         }
         changed
@@ -16784,6 +16861,7 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
         next_snap: &mut usize,
         next_site: &mut usize,
         pending: &mut Vec<Stmt>,
+        re_eval_active: bool,
     ) {
         let line = e.line;
         match &mut e.kind {
@@ -16814,8 +16892,8 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 *e = wrap_const_expr(snap_id, 0x2000, "f", raw, cooked, "", line);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                rewrite_expr(lhs, snap_id, next_snap, next_site, pending);
-                rewrite_expr(rhs, snap_id, next_snap, next_site, pending);
+                rewrite_expr(lhs, snap_id, next_snap, next_site, pending, re_eval_active);
+                rewrite_expr(rhs, snap_id, next_snap, next_site, pending, re_eval_active);
             }
             ExprKind::Unary { operand, .. }
             | ExprKind::Deref { operand, .. }
@@ -16829,10 +16907,10 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
             | ExprKind::Require(operand)
             | ExprKind::Readline(Some(operand))
             | ExprKind::Return(Some(operand)) => {
-                rewrite_expr(operand, snap_id, next_snap, next_site, pending)
+                rewrite_expr(operand, snap_id, next_snap, next_site, pending, re_eval_active)
             }
             ExprKind::EvalStr(operand) => {
-                rewrite_expr(operand, snap_id, next_snap, next_site, pending);
+                rewrite_expr(operand, snap_id, next_snap, next_site, pending, re_eval_active);
                 let inner = std::mem::replace(operand.as_mut(), Expr { kind: ExprKind::Undef, line });
                 let tmp = ov_var("__perlrs_ove".to_owned(), line);
                 let decl = Stmt {
@@ -16868,66 +16946,66 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 *operand.as_mut() = Expr { kind: ExprKind::DoBlock(vec![decl, sel]), line };
             }
             ExprKind::Ternary { cond, then_expr, else_expr } => {
-                rewrite_expr(cond, snap_id, next_snap, next_site, pending);
-                rewrite_expr(then_expr, snap_id, next_snap, next_site, pending);
-                rewrite_expr(else_expr, snap_id, next_snap, next_site, pending);
+                rewrite_expr(cond, snap_id, next_snap, next_site, pending, re_eval_active);
+                rewrite_expr(then_expr, snap_id, next_snap, next_site, pending, re_eval_active);
+                rewrite_expr(else_expr, snap_id, next_snap, next_site, pending, re_eval_active);
             }
             ExprKind::TernaryChain { branches, else_expr } => {
                 for (c, t, _) in branches {
-                    rewrite_expr(c, snap_id, next_snap, next_site, pending);
-                    rewrite_expr(t, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(c, snap_id, next_snap, next_site, pending, re_eval_active);
+                    rewrite_expr(t, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
-                rewrite_expr(else_expr, snap_id, next_snap, next_site, pending);
+                rewrite_expr(else_expr, snap_id, next_snap, next_site, pending, re_eval_active);
             }
             ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
                 for x in xs {
-                    rewrite_expr(x, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(x, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
             }
             ExprKind::Index { target, index, .. } => {
-                rewrite_expr(target, snap_id, next_snap, next_site, pending);
-                rewrite_expr(index, snap_id, next_snap, next_site, pending);
+                rewrite_expr(target, snap_id, next_snap, next_site, pending, re_eval_active);
+                rewrite_expr(index, snap_id, next_snap, next_site, pending, re_eval_active);
             }
             ExprKind::Slice { target, indices, .. } => {
-                rewrite_expr(target, snap_id, next_snap, next_site, pending);
-                rewrite_expr(indices, snap_id, next_snap, next_site, pending);
+                rewrite_expr(target, snap_id, next_snap, next_site, pending, re_eval_active);
+                rewrite_expr(indices, snap_id, next_snap, next_site, pending, re_eval_active);
             }
             ExprKind::Call { callee, args, filehandle } => {
-                rewrite_expr(callee, snap_id, next_snap, next_site, pending);
+                rewrite_expr(callee, snap_id, next_snap, next_site, pending, re_eval_active);
                 if let Some(fh) = filehandle {
-                    rewrite_expr(fh, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(fh, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
                 for a in args {
-                    rewrite_expr(a, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(a, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
             }
             ExprKind::MethodCall { invocant, method, args, .. } => {
-                rewrite_expr(invocant, snap_id, next_snap, next_site, pending);
+                rewrite_expr(invocant, snap_id, next_snap, next_site, pending, re_eval_active);
                 if let MethodName::Dynamic(m) = method {
-                    rewrite_expr(m, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(m, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
                 for a in args {
-                    rewrite_expr(a, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(a, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
             }
             ExprKind::DoBlock(ss) | ExprKind::EvalBlock(ss) | ExprKind::AnonSub { body: ss, .. } => {
-                rewrite_stmts(ss, Some(snap_id), next_snap, next_site);
+                rewrite_stmts(ss, Some(snap_id), next_snap, next_site, re_eval_active);
             }
             ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
                 match block_or_expr {
-                    BlockOrExpr::Block(ss) => rewrite_stmts(ss, Some(snap_id), next_snap, next_site),
-                    BlockOrExpr::Expr(ex) => rewrite_expr(ex, snap_id, next_snap, next_site, pending),
+                    BlockOrExpr::Block(ss) => rewrite_stmts(ss, Some(snap_id), next_snap, next_site, re_eval_active),
+                    BlockOrExpr::Expr(ex) => rewrite_expr(ex, snap_id, next_snap, next_site, pending, re_eval_active),
                 }
                 for x in list {
-                    rewrite_expr(x, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(x, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
             }
             ExprKind::Sort { cmp, list } => {
                 if let Some(SortCmp::Block(ss)) = cmp {
-                    rewrite_stmts(ss, Some(snap_id), next_snap, next_site);
+                    rewrite_stmts(ss, Some(snap_id), next_snap, next_site, re_eval_active);
                 }
                 for x in list {
-                    rewrite_expr(x, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(x, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
             }
             ExprKind::Qr(regex) => {
@@ -16984,12 +17062,22 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                         line,
                     };
                 } else {
-                    rewrite_re_lit_segments(&regex.pattern, &mut regex.interp_parts, snap_id, next_snap, next_site, pending, line);
+                    rewrite_re_lit_segments(
+                        &regex.pattern,
+                        &mut regex.interp_parts,
+                        &mut regex.code_blocks,
+                        re_eval_active,
+                        snap_id,
+                        next_snap,
+                        next_site,
+                        pending,
+                        line,
+                    );
                 }
             }
             ExprKind::Match { target, regex, negated } => {
                 if let Some(t) = target {
-                    rewrite_expr(t, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(t, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
                 let single_const = regex.code_blocks.is_empty()
                     && regex.interp_parts.is_none()
@@ -17022,16 +17110,28 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                         line,
                     };
                 } else {
-                    rewrite_re_lit_segments(&regex.pattern, &mut regex.interp_parts, snap_id, next_snap, next_site, pending, line);
+                    rewrite_re_lit_segments(
+                        &regex.pattern,
+                        &mut regex.interp_parts,
+                        &mut regex.code_blocks,
+                        re_eval_active,
+                        snap_id,
+                        next_snap,
+                        next_site,
+                        pending,
+                        line,
+                    );
                 }
             }
             ExprKind::Subst { target, subst, .. } => {
                 if let Some(t) = target {
-                    rewrite_expr(t, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(t, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
                 rewrite_re_lit_segments(
                     &subst.pattern,
                     &mut subst.pattern_interp,
+                    &mut subst.code_blocks,
+                    re_eval_active,
                     snap_id,
                     next_snap,
                     next_site,
@@ -17041,23 +17141,23 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 if let Some(rparts) = &mut subst.replace_interp {
                     for p in rparts {
                         if let InterpPart::Expr(ex) = p {
-                            rewrite_expr(ex, snap_id, next_snap, next_site, pending);
+                            rewrite_expr(ex, snap_id, next_snap, next_site, pending, re_eval_active);
                         }
                     }
                 }
                 if let Some(reval) = &mut subst.replace_eval {
-                    rewrite_expr(reval, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(reval, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
             }
             ExprKind::Translit { target, .. } => {
                 if let Some(t) = target {
-                    rewrite_expr(t, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(t, snap_id, next_snap, next_site, pending, re_eval_active);
                 }
             }
             ExprKind::InterpStr(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(ex) = p {
-                        rewrite_expr(ex, snap_id, next_snap, next_site, pending);
+                        rewrite_expr(ex, snap_id, next_snap, next_site, pending, re_eval_active);
                     }
                 }
             }
@@ -17073,8 +17173,10 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
         initial_snap: Option<usize>,
         next_snap: &mut usize,
         next_site: &mut usize,
+        initial_re_eval: bool,
     ) {
         let mut cur_snap = initial_snap;
+        let mut re_eval_active = initial_re_eval;
         let mut i = 0;
         while i < stmts.len() {
             let is_ov_begin = matches!(
@@ -17097,8 +17199,14 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
             }
             let mut pending: Vec<Stmt> = Vec::new();
             match &mut stmts[i].kind {
-                StmtKind::Use { .. }
-                | StmtKind::Package { block: None, .. }
+                StmtKind::Use { module, negated, args, .. } => {
+                    if module == "re" {
+                        if let Some(next_state) = use_re_eval_change(*negated, args.as_deref()) {
+                            re_eval_active = next_state;
+                        }
+                    }
+                }
+                StmtKind::Package { block: None, .. }
                 | StmtKind::SubDecl { .. }
                 | StmtKind::FormatDef { .. }
                 | StmtKind::Empty
@@ -17106,15 +17214,15 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 | StmtKind::Break
                 | StmtKind::ContinueWhen => {}
                 StmtKind::Package { block: Some(b), .. } | StmtKind::Block(b) => {
-                    rewrite_stmts(b, cur_snap, next_snap, next_site);
+                    rewrite_stmts(b, cur_snap, next_snap, next_site, re_eval_active);
                 }
                 StmtKind::BlockContinue { body, continue_block } => {
-                    rewrite_stmts(body, cur_snap, next_snap, next_site);
-                    rewrite_stmts(continue_block, cur_snap, next_snap, next_site);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site, re_eval_active);
+                    rewrite_stmts(continue_block, cur_snap, next_snap, next_site, re_eval_active);
                 }
                 StmtKind::Expr(e) => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(e, sid, next_snap, next_site, &mut pending);
+                        rewrite_expr(e, sid, next_snap, next_site, &mut pending, re_eval_active);
                     }
                 }
                 StmtKind::Labeled { stmt, .. } => {
@@ -17122,91 +17230,91 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                         stmt.as_mut(),
                         Stmt { kind: StmtKind::Empty, line: 0 },
                     )];
-                    rewrite_stmts(&mut tmp, cur_snap, next_snap, next_site);
+                    rewrite_stmts(&mut tmp, cur_snap, next_snap, next_site, re_eval_active);
                     *stmt.as_mut() = tmp.pop().unwrap_or(Stmt { kind: StmtKind::Empty, line: 0 });
                     pending.extend(tmp);
                 }
                 StmtKind::If { cond, then_block, elsifs, else_block }
                 | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending);
+                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending, re_eval_active);
                     }
-                    rewrite_stmts(then_block, cur_snap, next_snap, next_site);
+                    rewrite_stmts(then_block, cur_snap, next_snap, next_site, re_eval_active);
                     for (c, b) in elsifs {
                         if let Some(sid) = cur_snap {
-                            rewrite_expr(c, sid, next_snap, next_site, &mut pending);
+                            rewrite_expr(c, sid, next_snap, next_site, &mut pending, re_eval_active);
                         }
-                        rewrite_stmts(b, cur_snap, next_snap, next_site);
+                        rewrite_stmts(b, cur_snap, next_snap, next_site, re_eval_active);
                     }
                     if let Some(eb) = else_block {
-                        rewrite_stmts(eb, cur_snap, next_snap, next_site);
+                        rewrite_stmts(eb, cur_snap, next_snap, next_site, re_eval_active);
                     }
                 }
                 StmtKind::While { cond, body, continue_block, .. } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending);
+                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending, re_eval_active);
                     }
-                    rewrite_stmts(body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site, re_eval_active);
                     if let Some(cb) = continue_block {
-                        rewrite_stmts(cb, cur_snap, next_snap, next_site);
+                        rewrite_stmts(cb, cur_snap, next_snap, next_site, re_eval_active);
                     }
                 }
                 StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
                     if let Some(sid) = cur_snap {
                         if let Some(x) = init {
-                            rewrite_expr(x, sid, next_snap, next_site, &mut pending);
+                            rewrite_expr(x, sid, next_snap, next_site, &mut pending, re_eval_active);
                         }
                         if let Some(x) = cond {
-                            rewrite_expr(x, sid, next_snap, next_site, &mut pending);
+                            rewrite_expr(x, sid, next_snap, next_site, &mut pending, re_eval_active);
                         }
                         if let Some(x) = step {
-                            rewrite_expr(x, sid, next_snap, next_site, &mut pending);
+                            rewrite_expr(x, sid, next_snap, next_site, &mut pending, re_eval_active);
                         }
                     }
-                    rewrite_stmts(body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site, re_eval_active);
                     if let Some(cb) = continue_block {
-                        rewrite_stmts(cb, cur_snap, next_snap, next_site);
+                        rewrite_stmts(cb, cur_snap, next_snap, next_site, re_eval_active);
                     }
                 }
                 StmtKind::Foreach { list, body, continue_block, .. } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(list, sid, next_snap, next_site, &mut pending);
+                        rewrite_expr(list, sid, next_snap, next_site, &mut pending, re_eval_active);
                     }
-                    rewrite_stmts(body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site, re_eval_active);
                     if let Some(cb) = continue_block {
-                        rewrite_stmts(cb, cur_snap, next_snap, next_site);
+                        rewrite_stmts(cb, cur_snap, next_snap, next_site, re_eval_active);
                     }
                 }
                 StmtKind::SubDef { body, .. }
                 | StmtKind::PhaseBlock { body, .. }
                 | StmtKind::Default { body } => {
-                    rewrite_stmts(body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site, re_eval_active);
                 }
                 StmtKind::Given { topic, body } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(topic, sid, next_snap, next_site, &mut pending);
+                        rewrite_expr(topic, sid, next_snap, next_site, &mut pending, re_eval_active);
                     }
-                    rewrite_stmts(body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site, re_eval_active);
                 }
                 StmtKind::When { cond, body } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending);
+                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending, re_eval_active);
                     }
-                    rewrite_stmts(body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site, re_eval_active);
                 }
                 StmtKind::TryCatch { try_body, catch_body, .. } => {
-                    rewrite_stmts(try_body, cur_snap, next_snap, next_site);
-                    rewrite_stmts(catch_body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(try_body, cur_snap, next_snap, next_site, re_eval_active);
+                    rewrite_stmts(catch_body, cur_snap, next_snap, next_site, re_eval_active);
                 }
                 StmtKind::Modifier { stmt, expr, .. } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(expr, sid, next_snap, next_site, &mut pending);
+                        rewrite_expr(expr, sid, next_snap, next_site, &mut pending, re_eval_active);
                     }
                     let mut tmp = vec![std::mem::replace(
                         stmt.as_mut(),
                         Stmt { kind: StmtKind::Empty, line: 0 },
                     )];
-                    rewrite_stmts(&mut tmp, cur_snap, next_snap, next_site);
+                    rewrite_stmts(&mut tmp, cur_snap, next_snap, next_site, re_eval_active);
                     *stmt.as_mut() = tmp.pop().unwrap_or(Stmt { kind: StmtKind::Empty, line: 0 });
                     pending.extend(tmp);
                 }
@@ -17222,5 +17330,5 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
 
     let mut next_snap = 0usize;
     let mut next_site = 0usize;
-    rewrite_stmts(stmts, None, &mut next_snap, &mut next_site);
+    rewrite_stmts(stmts, None, &mut next_snap, &mut next_site, false);
 }
