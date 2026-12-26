@@ -8303,7 +8303,7 @@ pub fn restore_underscore_undo(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
 pub fn return_set_list_buf_val(heap: &mut Heap, list_buf: &mut Vec<Value>, ops: &[Op], cur_ip: usize, v: Value) {
     if !list_buf.is_empty() && return_preceded_by_list_emit(ops, cur_ip) {
         return;
@@ -8321,7 +8321,7 @@ pub fn return_set_list_buf_val(heap: &mut Heap, list_buf: &mut Vec<Value>, ops: 
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
 pub fn return_clear_list_buf(heap: &mut Heap, list_buf: &mut Vec<Value>) {
     for old in list_buf.drain(..) {
         if old.is_heap() {
