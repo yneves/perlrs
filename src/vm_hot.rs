@@ -5531,6 +5531,53 @@ fn fast_readline_argv_op(
                             *lv = Value::from_i48_unchecked(lineno as i64);
                             if old_lv.is_heap() { heap.release(old_lv); }
                         }
+                        // Fast in-place split directly into `@F` when `sep` is whitespace and all tokens are <= 6 bytes with no heap slots.
+                        let mut fast_done = false;
+                        if sep_byte_opt.is_none() {
+                            if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
+                                let prev_len = a.len();
+                                let mut out_idx = 0usize;
+                                let mut i = 0usize;
+                                let mut ok_fast = true;
+                                while i < line_len {
+                                    while i < line_len && is_perl_ws(unsafe { *bytes.get_unchecked(i) }) {
+                                        i += 1;
+                                    }
+                                    if i >= line_len {
+                                        break;
+                                    }
+                                    let st = i;
+                                    while i < line_len && !is_perl_ws(unsafe { *bytes.get_unchecked(i) }) {
+                                        i += 1;
+                                    }
+                                    let tlen = i - st;
+                                    if tlen > 6 || (out_idx < prev_len && a[out_idx].is_heap()) {
+                                        ok_fast = false;
+                                        break;
+                                    }
+                                    let sv = unsafe { Value::from_small_bytes_unchecked(&bytes[st..i]) };
+                                    if out_idx < prev_len {
+                                        a[out_idx] = sv;
+                                    } else {
+                                        a.push(sv);
+                                    }
+                                    out_idx += 1;
+                                }
+                                if ok_fast {
+                                    if out_idx < prev_len {
+                                        if a[out_idx..prev_len].iter().any(|v| v.is_heap()) {
+                                            ok_fast = false;
+                                        } else {
+                                            a.truncate(out_idx);
+                                        }
+                                    }
+                                    if ok_fast {
+                                        fast_done = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !fast_done {
                         let mut vec = if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
                             std::mem::take(a)
                         } else {
@@ -5649,6 +5696,7 @@ fn fast_readline_argv_op(
                         }
                         if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
                             *a = vec;
+                        }
                         }
                         let rd = &mut regs[r_def as usize];
                         let old_rd = *rd;

@@ -838,7 +838,7 @@ impl TiedMap {
         self.map.remove(&id).map(|(_, old)| old)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     pub fn drain_dead(&mut self, heap: &Heap) -> Vec<Value> {
         let mut dead = Vec::new();
@@ -13615,7 +13615,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_store_global_op(&mut self, base: usize, sigil: GlobalSigil, pkg: SymId, name: SymId, src: Reg) -> VmResult<()> {
         let mut v = self.reg_at(base + src as usize);
@@ -13907,7 +13907,7 @@ impl Vm {
     }
 
     #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_assign_list_to_hash_op(&mut self, base: usize, dst: Reg, is_undef: bool) -> VmResult<()> {
         self.list_written = false;
@@ -21634,7 +21634,7 @@ impl Vm {
         self.set_reg_owned(base, dst, sv);
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_hash_get_const_op(&mut self, fid: usize, base: usize, dst: Reg, target: Reg, key_idx: u32) -> VmResult<()> {
         let mut tv = self.reg_at(base + target as usize);
@@ -21815,7 +21815,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     #[inline(never)]
     fn exec_hash_set_const_op(&mut self, base: usize, target: Reg, key_idx: u32, val: Reg) -> VmResult<()> {
         let fid = self.frame_at(self.frames.len() - 1).func_id as usize;
