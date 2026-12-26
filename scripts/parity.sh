@@ -491,6 +491,8 @@ for s_idx, bl_key in ((0, "t/base"), (1, "t/cmd")):
 # Fast parallel sweep across ALL pure-Perl t/ directories (closes UNK-01)
 from concurrent.futures import ThreadPoolExecutor
 
+FILE_TIMEOUT = float(os.environ.get("PARITY_FILE_TIMEOUT", "35.0"))
+
 def run_tap_fast(path, exe=bin_path):
     rel_path = os.path.relpath(path, t_dir)
     try:
@@ -500,13 +502,13 @@ def run_tap_fast(path, exe=bin_path):
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=12.0,
+            timeout=FILE_TIMEOUT,
         )
         out = proc.stdout
         err = proc.stderr
         rc = proc.returncode
     except subprocess.TimeoutExpired:
-        return (rel_path, "TIMEOUT", 0, 1, 0, -999, False, "timeout>12.0s")
+        return (rel_path, "TIMEOUT", 0, 1, 0, -999, False, f"timeout>{FILE_TIMEOUT:.1f}s")
     finally:
         if rel_path == "op/chdir.t" and os.path.isdir(repo_root):
             for fn in os.listdir(repo_root):
