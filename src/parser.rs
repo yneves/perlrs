@@ -10312,7 +10312,7 @@ impl Parser {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn parse_sub_expr_with_context(&self, code: &str, base_line: u32) -> Result<Expr, String> {
         let (mut tokens, data_section) = Lexer::new(code).tokenize_all()?;
         let delta = base_line.saturating_sub(1);

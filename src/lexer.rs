@@ -496,7 +496,9 @@ impl Lexer {
                         self.collect_heredocs()?;
                     }
                     // Skip POD directives at column 0
-                    self.skip_pod_if_at_bol();
+                    if self.peek() == Some('=') {
+                        self.skip_pod_if_at_bol();
+                    }
                 } else if ch.is_ascii_whitespace() {
                     self.bump();
                 } else if ch == '\0'
@@ -517,7 +519,9 @@ impl Lexer {
                 }
             }
             // Check POD at start of file or beginning of line
-            if self.pos == 0 || self.chars.get(self.pos - 1) == Some(&'\n') {
+            if self.peek() == Some('=')
+                && (self.pos == 0 || self.chars.get(self.pos - 1) == Some(&'\n'))
+            {
                 if self.skip_pod_if_at_bol() {
                     continue;
                 }
@@ -929,6 +933,10 @@ impl Lexer {
         if self.tokens.len() >= 2
             && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::Ident(_))
             && matches!(&self.tokens[self.tokens.len() - 2].kind, TokenKind::Ident(w) if w == "package")
+            && self.peek().is_some_and(|c| {
+                !matches!(c, ';' | '{' | '}' | ')' | ',' | '#')
+                    && !(c == '=' && self.peek_at(1) == Some('>'))
+            })
         {
             if let Some(tok) = self.try_lex_package_version() {
                 return Ok(tok);
@@ -947,11 +955,21 @@ impl Lexer {
         };
 
         let expect = self.expect_term;
-        if let Some(punct_ident) = self.try_lex_braced_punct_var(ch) {
-            return Ok(Token {
-                kind: punct_ident,
-                line,
-            });
+        if self.tokens.len() >= 2
+            && !ch.is_ascii_alphanumeric()
+            && ch != '_'
+            && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::LBrace)
+            && matches!(
+                self.tokens[self.tokens.len() - 2].kind,
+                TokenKind::Dollar | TokenKind::At | TokenKind::Percent
+            )
+        {
+            if let Some(punct_ident) = self.try_lex_braced_punct_var(ch) {
+                return Ok(Token {
+                    kind: punct_ident,
+                    line,
+                });
+            }
         }
         let kind = match ch {
             '(' => {
@@ -979,7 +997,15 @@ impl Lexer {
                 self.paren_is_cond.push(is_cond);
                 if self.proto_paren_depth > 0 {
                     self.proto_paren_depth += 1;
-                } else if !self.signatures_mode && self.starts_sub_proto_cold() {
+                } else if !self.signatures_mode
+                    && self
+                        .tokens
+                        .iter()
+                        .rev()
+                        .take(3)
+                        .any(|t| matches!(&t.kind, TokenKind::Ident(w) if w == "sub"))
+                    && self.starts_sub_proto_cold()
+                {
                     self.proto_paren_depth = 1;
                 }
                 self.last_rparen_was_cond = false;
@@ -1303,7 +1329,7 @@ impl Lexer {
                     !expect && self.prev_allows_unexpect_sigil(had_ws, was_indirect_var);
                 self.bump();
                 self.prev_word = None;
-                if expect || allow_unexpect_glob {
+                if (expect || allow_unexpect_glob) && self.peek() == Some('\0') {
                     self.skip_nul_before_ident();
                 }
                 if after_postfix_sigil {
@@ -1448,7 +1474,7 @@ impl Lexer {
                     !expect && self.prev_allows_unexpect_sigil(had_ws, was_indirect_var);
                 self.bump();
                 self.prev_word = None;
-                if expect || allow_unexpect_hash {
+                if (expect || allow_unexpect_hash) && self.peek() == Some('\0') {
                     self.skip_nul_before_ident();
                 }
                 if self.peek() == Some('=') {
@@ -1523,7 +1549,9 @@ impl Lexer {
                 });
                 self.bump();
                 self.prev_word = None;
-                self.skip_nul_before_ident();
+                if self.peek() == Some('\0') {
+                    self.skip_nul_before_ident();
+                }
                 if self.peek() == Some('#') {
                     if let Some(nc) = self.peek_at(1) {
                         if nc == '{' && self.peek_at(2) == Some('^') {
@@ -1659,7 +1687,9 @@ impl Lexer {
                 let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
                 self.bump();
                 self.prev_word = None;
-                self.skip_nul_before_ident();
+                if self.peek() == Some('\0') {
+                    self.skip_nul_before_ident();
+                }
                 if self.peek() == Some('{')
                     || self.peek() == Some('$')
                     || self.peek_after_ws_at(0) == Some('{')
@@ -1683,7 +1713,7 @@ impl Lexer {
                     !expect && self.prev_allows_unexpect_sigil(had_ws, was_indirect_var);
                 self.bump();
                 self.prev_word = None;
-                if expect || allow_unexpect_code {
+                if (expect || allow_unexpect_code) && self.peek() == Some('\0') {
                     self.skip_nul_before_ident();
                 }
                 if self.peek() == Some('&') {
@@ -1921,7 +1951,9 @@ impl Lexer {
                     }
                     check_interp_str_syntax(&raw, line, self.utf8_mode, false)?;
                     let mut parts = tokenize_interp_str(&raw);
-                    self.extract_heredocs_in_interp_parts(&mut parts);
+                    if parts.iter().any(|p| matches!(p, RawInterpPart::ExprCode(c) if c.contains("<<"))) {
+                        self.extract_heredocs_in_interp_parts(&mut parts);
+                    }
                     if parts.len() == 1 {
                         if let RawInterpPart::Lit(ref s) = parts[0] {
                             return Ok(Token {
@@ -2124,7 +2156,9 @@ impl Lexer {
         self.expect_term = false;
         self.prev_word = None;
         let mut parts = tokenize_interp_str(&raw);
-        self.extract_heredocs_in_interp_parts(&mut parts);
+        if parts.iter().any(|p| matches!(p, RawInterpPart::ExprCode(c) if c.contains("<<"))) {
+            self.extract_heredocs_in_interp_parts(&mut parts);
+        }
         Ok(TokenKind::Qx(parts))
     }
 
@@ -3131,7 +3165,7 @@ impl Lexer {
         // so `m#(.*)/#` keeps `#` as its regex delimiter instead of a comment!)
         let saved = self.pos;
         let saved_line = self.line;
-        if self.peek() != Some('#') {
+        if self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
             self.skip_ws_and_comments_no_heredoc();
         }
         let followed_by_fat_arrow = self.peek() == Some('=') && self.peek_at(1) == Some('>');
@@ -3367,9 +3401,8 @@ impl Lexer {
         Ok(TokenKind::Ident(word))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn skip_ws_and_comments_no_heredoc(&mut self) {
         loop {
             while let Some(c) = self.peek() {
@@ -3473,7 +3506,9 @@ impl Lexer {
                 }
                 check_interp_str_syntax(&raw, qq_line, self.utf8_mode, false)?;
                 let mut parts = tokenize_interp_str(&raw);
-                self.extract_heredocs_in_interp_parts(&mut parts);
+                if parts.iter().any(|p| matches!(p, RawInterpPart::ExprCode(c) if c.contains("<<"))) {
+                    self.extract_heredocs_in_interp_parts(&mut parts);
+                }
                 Ok(TokenKind::InterpStr(parts))
             }
             "qw" => {
@@ -3987,7 +4022,9 @@ impl Lexer {
                 }
                 check_interp_str_syntax(&raw, start_line, self.utf8_mode, false)?;
                 let mut parts = tokenize_interp_str(&raw);
-                self.extract_heredocs_in_interp_parts(&mut parts);
+                if parts.iter().any(|p| matches!(p, RawInterpPart::ExprCode(c) if c.contains("<<"))) {
+                    self.extract_heredocs_in_interp_parts(&mut parts);
+                }
                 Ok(TokenKind::InterpStr(parts))
             }
             "qw" => {
@@ -4644,9 +4681,8 @@ fn matching_delim(open: char) -> (char, bool) {
 
 /// Tokenize a double-quoted string into literal segments, escape sequences,
 /// case-folding modes, and interpolated variable expressions.
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 pub fn tokenize_interp_str(raw: &str) -> Vec<RawInterpPart> {
     tokenize_interp_impl(raw, false)
 }
@@ -4681,9 +4717,8 @@ fn looks_like_regex_char_class(inner: &[char]) -> bool {
     false
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
     let chars: Vec<char> = raw.chars().collect();
     let mut parts = Vec::new();
@@ -6635,9 +6670,8 @@ fn has_empty_var_brace_subscript(pattern: &str) -> bool {
     false
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn check_interp_str_syntax(
     raw: &str,
     line: u32,
@@ -7120,9 +7154,8 @@ fn check_brace_codepoint_limit_cold(slice: &[char], radix: u32, line: u32) -> Re
     Ok(())
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn has_final_unescaped_dollar(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let mut end = bytes.len();

@@ -611,6 +611,7 @@ pub struct Compiler<'a> {
     lvalue_kv_slice_subs: FxHashMap<(SymId, SymId), bool>,
     global_mentions: FxHashMap<(SymId, SymId), GlobalMentionInfo>,
     global_mention_order: Vec<(SymId, SymId)>,
+    has_once_warn_candidate: bool,
     seen_mention_nodes: FxHashSet<usize>,
     phase_lexicals: FxHashMap<(VarSigil, String), (SymId, SymId)>,
     utf8_const_strs: Vec<(u32, u32)>,
@@ -684,6 +685,7 @@ impl<'a> Compiler<'a> {
             lvalue_kv_slice_subs: FxHashMap::default(),
             global_mentions: FxHashMap::default(),
             global_mention_order: Vec::new(),
+            has_once_warn_candidate: false,
             seen_mention_nodes: FxHashSet::default(),
             phase_lexicals: FxHashMap::default(),
             utf8_const_strs: Vec::new(),
@@ -926,6 +928,9 @@ impl<'a> Compiler<'a> {
         if let Some(info) = self.global_mentions.get_mut(&key) {
             info.count = info.count.saturating_add(1);
         } else {
+            if warn_once {
+                self.has_once_warn_candidate = true;
+            }
             self.global_mention_order.push(key);
             self.global_mentions.insert(
                 key,
@@ -1373,9 +1378,9 @@ impl<'a> Compiler<'a> {
             self.has_concat_overload = has_concat_ov;
         }
         {
-            let top_my = collect_top_my_decls(&prog.stmts);
-            if !top_my.is_empty() && stmts_may_have_phase_or_sub(&prog.stmts) {
-                let phase_refs = collect_phase_refs_in_stmts(&prog.stmts);
+            let (top_my, first_my_idx) = collect_top_my_decls(&prog.stmts);
+            if !top_my.is_empty() && stmts_may_have_phase_or_sub(&prog.stmts[first_my_idx..]) {
+                let phase_refs = collect_phase_refs_in_stmts(&prog.stmts[first_my_idx..]);
                 let unit_id = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
                 for (sigil, name) in top_my {
                     if phase_refs.contains(&(sigil, name.clone())) {
@@ -1440,7 +1445,8 @@ impl<'a> Compiler<'a> {
         main_fc.patch_gotos();
         shrink_compiled_sub(&mut main_fc.sub);
         self.subs[main_id as usize] = main_fc.sub;
-        if !self.global_mention_order.is_empty()
+        if self.has_once_warn_candidate
+            && !self.global_mention_order.is_empty()
             && !self.current_file.ends_with(".pm")
             && !self.current_file.ends_with(".pl")
             && !self.current_file.starts_with("(eval ")
@@ -1526,9 +1532,9 @@ impl<'a> Compiler<'a> {
             self.has_concat_overload = has_concat_ov;
         }
         {
-            let top_my = collect_top_my_decls(&prog.stmts);
-            if !top_my.is_empty() && stmts_may_have_phase_or_sub(&prog.stmts) {
-                let phase_refs = collect_phase_refs_in_stmts(&prog.stmts);
+            let (top_my, first_my_idx) = collect_top_my_decls(&prog.stmts);
+            if !top_my.is_empty() && stmts_may_have_phase_or_sub(&prog.stmts[first_my_idx..]) {
+                let phase_refs = collect_phase_refs_in_stmts(&prog.stmts[first_my_idx..]);
                 let unit_id = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
                 for (sigil, name) in top_my {
                     if phase_refs.contains(&(sigil, name.clone())) {
@@ -28002,7 +28008,16 @@ fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>
                 let use_bound = !bs.iter().any(stmt_has_eval_str);
                 let mut bound = Vec::new();
                 for st in bs {
-                    scan_stmt_refs(st, use_bound, &mut bound, captured);
+                    match &st.kind {
+                        StmtKind::Expr(e) => scan_expr_for_closures(e, true, use_bound, &mut bound, captured),
+                        StmtKind::Modifier { stmt, expr, .. } if matches!(stmt.kind, StmtKind::Expr(_)) => {
+                            scan_expr_for_closures(expr, true, use_bound, &mut bound, captured);
+                            if let StmtKind::Expr(se) = &stmt.kind {
+                                scan_expr_for_closures(se, true, use_bound, &mut bound, captured);
+                            }
+                        }
+                        _ => scan_stmt_refs(st, use_bound, &mut bound, captured),
+                    }
                 }
             } else {
                 for st in bs {
@@ -28285,7 +28300,16 @@ fn scan_expr_for_closures(
             };
             let mark = bound.len();
             for st in body {
-                scan_stmt_refs(st, sub_bound, bound, captured);
+                match &st.kind {
+                    StmtKind::Expr(e) => scan_expr_for_closures(e, true, sub_bound, bound, captured),
+                    StmtKind::Modifier { stmt, expr, .. } if matches!(stmt.kind, StmtKind::Expr(_)) => {
+                        scan_expr_for_closures(expr, true, sub_bound, bound, captured);
+                        if let StmtKind::Expr(se) = &stmt.kind {
+                            scan_expr_for_closures(se, true, sub_bound, bound, captured);
+                        }
+                    }
+                    _ => scan_stmt_refs(st, sub_bound, bound, captured),
+                }
             }
             bound.truncate(mark);
         }
@@ -28518,7 +28542,16 @@ fn scan_expr_for_closures(
             scan_expr_for_closures(rhs, inside, use_bound, bound, captured);
         }
         ExprKind::Binary { op: BinOp::Assign, lhs, rhs } if inside && use_bound => {
-            if lhs_has_refalias_elem(lhs) {
+            if match &lhs.kind {
+                ExprKind::Unary { op: UnOp::Ref, .. } => true,
+                ExprKind::List(items) => items.iter().any(|it| !matches!(it.kind, ExprKind::Var { .. })),
+                ExprKind::Decl { target, .. } => {
+                    !matches!(target.kind, ExprKind::Var { .. })
+                        && !matches!(&target.kind, ExprKind::List(items) if items.iter().all(|it| matches!(it.kind, ExprKind::Var { .. })))
+                }
+                _ => false,
+            } && lhs_has_refalias_elem(lhs)
+            {
                 captured.insert((VarSigil::Glob, "\x00refalias_elem".to_owned()));
             }
             if let ExprKind::Decl { kind: DeclKind::My | DeclKind::State, target } = &lhs.kind {
@@ -30063,9 +30096,10 @@ fn expr_contains_local_in_scope(e: &Expr) -> bool {
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
-fn collect_top_my_decls(stmts: &[Stmt]) -> Vec<(VarSigil, String)> {
+fn collect_top_my_decls(stmts: &[Stmt]) -> (Vec<(VarSigil, String)>, usize) {
     let mut out = Vec::new();
     let mut seen = FxHashSet::default();
+    let mut first_my_idx = stmts.len();
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn add_target(e: &Expr, out: &mut Vec<(VarSigil, String)>, seen: &mut FxHashSet<(VarSigil, String)>) {
         match &e.kind {
@@ -30093,7 +30127,8 @@ fn collect_top_my_decls(stmts: &[Stmt]) -> Vec<(VarSigil, String)> {
             _ => {}
         }
     }
-    for st in stmts {
+    for (idx, st) in stmts.iter().enumerate() {
+        let before = out.len();
         match &st.kind {
             StmtKind::Expr(e) => scan_expr_my(e, &mut out, &mut seen),
             StmtKind::Modifier { stmt, .. } => {
@@ -30103,8 +30138,11 @@ fn collect_top_my_decls(stmts: &[Stmt]) -> Vec<(VarSigil, String)> {
             }
             _ => {}
         }
+        if out.len() > before && first_my_idx == stmts.len() {
+            first_my_idx = idx;
+        }
     }
-    out
+    (out, first_my_idx)
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
