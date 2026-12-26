@@ -4086,6 +4086,345 @@ impl Lexer {
     }
 
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn read_re_code_block_into(
+        &mut self,
+        out: &mut String,
+        outer_close: char,
+        outer_paired: bool,
+        is_postponed: bool,
+        start_line: u32,
+        rx_heredocs: &mut Vec<(u32, PendingHeredoc)>,
+    ) -> Result<bool, String> {
+        let mut code_brace_depth = 1usize;
+        while let Some(ch) = self.bump() {
+            if ch == '\\' && outer_close != '\\' {
+                out.push(ch);
+                if let Some(next) = self.bump() {
+                    if !outer_paired && next == outer_close {
+                        // In Perl regexes, escaped outer delimiter becomes unescaped inside pattern
+                        out.pop();
+                    }
+                    out.push(next);
+                }
+                continue;
+            }
+            if !outer_paired && ch == outer_close {
+                return Ok(true);
+            }
+            if ch == '#' && !out.ends_with('$') {
+                out.push(ch);
+                while let Some(c) = self.bump() {
+                    if !outer_paired && c == outer_close {
+                        return Ok(true);
+                    }
+                    out.push(c);
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if matches!(ch, '\'' | '"' | '`') && !out.ends_with('$') {
+                let is_pkg_sep = ch == '\'' && {
+                    let prev_ok = out
+                        .as_bytes()
+                        .last()
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                    let next_ok = self
+                        .peek()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if prev_ok && next_ok {
+                        let bytes = out.as_bytes();
+                        let mut k = bytes.len();
+                        while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+                            k -= 1;
+                        }
+                        k > 0 && matches!(bytes[k - 1], b'$' | b'@' | b'%' | b'*' | b'&')
+                    } else {
+                        false
+                    }
+                };
+                out.push(ch);
+                if is_pkg_sep {
+                    continue;
+                }
+                let q = ch;
+                while let Some(c) = self.bump() {
+                    if c == '\\' && outer_close != '\\' {
+                        out.push(c);
+                        if let Some(next) = self.bump() {
+                            if !outer_paired && next == outer_close {
+                                out.pop();
+                            }
+                            out.push(next);
+                        }
+                        continue;
+                    }
+                    if !outer_paired && c == outer_close {
+                        return Ok(true);
+                    }
+                    out.push(c);
+                    if c == q {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ch == '<' && self.peek() == Some('<') {
+                let mut i = self.pos + 1;
+                let mut indented = false;
+                if self.chars.get(i) == Some(&'~') {
+                    indented = true;
+                    i += 1;
+                }
+                while matches!(self.chars.get(i), Some(' ' | '\t')) {
+                    i += 1;
+                }
+                let q = match self.chars.get(i).copied() {
+                    Some(c @ ('\'' | '"')) => {
+                        i += 1;
+                        Some(c)
+                    }
+                    _ => None,
+                };
+                let d_start = i;
+                while let Some(&c) = self.chars.get(i) {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let delim_ok = i > d_start
+                    && match q {
+                        Some(qc) => self.chars.get(i) == Some(&qc),
+                        None => true,
+                    };
+                if delim_ok {
+                    let delim: String = self.chars[d_start..i].iter().collect();
+                    rx_heredocs.push((
+                        self.line,
+                        PendingHeredoc {
+                            delimiter: delim,
+                            interpolate: false,
+                            indented,
+                            is_qx: false,
+                            placeholder_idx: usize::MAX,
+                            start_line: self.line,
+                        },
+                    ));
+                }
+                out.push(ch);
+                continue;
+            }
+            if ch.is_ascii_alphabetic() {
+                let prev_is_ident_or_sigil = out.as_bytes().last().is_some_and(|&b| {
+                    b.is_ascii_alphanumeric()
+                        || b == b'_'
+                        || matches!(b, b'$' | b'@' | b'%' | b'*' | b'&')
+                }) || out.ends_with("->") || out.ends_with("::");
+                if !prev_is_ident_or_sigil {
+                    // Check quote-like operator keyword starting at `ch`
+                    let mut kw = String::with_capacity(2);
+                    kw.push(ch);
+                    if let Some(&c2) = self.chars.get(self.pos) {
+                        if c2.is_ascii_alphabetic() {
+                            kw.push(c2);
+                        }
+                    }
+                    let matched_kw = match kw.as_str() {
+                        "qq" | "qx" | "qw" | "qr" => Some((2usize, false)),
+                        "tr" => Some((2usize, true)),
+                        _ => match ch {
+                            'q' | 'm' => Some((1usize, false)),
+                            's' | 'y' => Some((1usize, true)),
+                            _ => None,
+                        },
+                    };
+                    if let Some((kw_len, two_part)) = matched_kw {
+                        let after_kw = self.pos + (kw_len - 1);
+                        let boundary_ok = self
+                            .chars
+                            .get(after_kw)
+                            .is_some_and(|c| !c.is_ascii_alphanumeric() && *c != '_');
+                        if boundary_ok {
+                            let mut p = after_kw;
+                            let mut skipped_ws = false;
+                            while let Some(&c) = self.chars.get(p) {
+                                if c.is_ascii_whitespace() {
+                                    skipped_ws = true;
+                                    p += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let d_opt = self.chars.get(p).copied();
+                            let valid_delim = d_opt.is_some_and(|d| {
+                                !d.is_ascii_alphanumeric()
+                                    && d != '_'
+                                    && d != '\\'
+                                    && !(d == '=' && self.chars.get(p + 1) == Some(&'>'))
+                                    && !(d == ':' && self.chars.get(p + 1) == Some(&':'))
+                                    && !(skipped_ws
+                                        && matches!(d, ',' | ';' | ')' | ']' | '}' | ':'))
+                            });
+                            if valid_delim {
+                                let d1 = d_opt.unwrap();
+                                // Consume rest of keyword and whitespace
+                                out.push(ch);
+                                for _ in 1..kw_len {
+                                    if let Some(kc) = self.bump() {
+                                        out.push(kc);
+                                    }
+                                }
+                                while self.pos < p {
+                                    if let Some(wc) = self.bump() {
+                                        out.push(wc);
+                                    }
+                                }
+                                // Consume opening delimiter d1
+                                let _ = self.bump();
+                                if !outer_paired && d1 == outer_close {
+                                    return Ok(true);
+                                }
+                                out.push(d1);
+                                let (c1, p1_paired) = matching_delim(d1);
+                                let mut pdepth = 1usize;
+                                let mut part1_hit_outer = false;
+                                while let Some(c) = self.bump() {
+                                    if c == '\\' && outer_close != '\\' {
+                                        out.push(c);
+                                        if let Some(next) = self.bump() {
+                                            if !outer_paired && next == outer_close {
+                                                out.pop();
+                                            }
+                                            out.push(next);
+                                        }
+                                        continue;
+                                    }
+                                    if !outer_paired && c == outer_close {
+                                        part1_hit_outer = true;
+                                        break;
+                                    }
+                                    out.push(c);
+                                    if p1_paired && c == d1 {
+                                        pdepth += 1;
+                                    } else if c == c1 {
+                                        pdepth -= 1;
+                                        if pdepth == 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if part1_hit_outer {
+                                    return Ok(true);
+                                }
+                                if two_part && pdepth == 0 {
+                                    if p1_paired {
+                                        while let Some(c) = self.peek() {
+                                            if c.is_ascii_whitespace() {
+                                                out.push(self.bump().unwrap());
+                                            } else if c == '#' {
+                                                while let Some(cc) = self.bump() {
+                                                    if !outer_paired && cc == outer_close {
+                                                        return Ok(true);
+                                                    }
+                                                    out.push(cc);
+                                                    if cc == '\n' {
+                                                        break;
+                                                    }
+                                                }
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        if let Some(d2) = self.bump() {
+                                            if !outer_paired && d2 == outer_close {
+                                                return Ok(true);
+                                            }
+                                            out.push(d2);
+                                            let (c2, p2_paired) = matching_delim(d2);
+                                            let mut pdepth2 = 1usize;
+                                            while let Some(c) = self.bump() {
+                                                if c == '\\' && outer_close != '\\' {
+                                                    out.push(c);
+                                                    if let Some(next) = self.bump() {
+                                                        if !outer_paired && next == outer_close {
+                                                            out.pop();
+                                                        }
+                                                        out.push(next);
+                                                    }
+                                                    continue;
+                                                }
+                                                if !outer_paired && c == outer_close {
+                                                    return Ok(true);
+                                                }
+                                                out.push(c);
+                                                if p2_paired && c == d2 {
+                                                    pdepth2 += 1;
+                                                } else if c == c2 {
+                                                    pdepth2 -= 1;
+                                                    if pdepth2 == 0 {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        while let Some(c) = self.bump() {
+                                            if c == '\\' && outer_close != '\\' {
+                                                out.push(c);
+                                                if let Some(next) = self.bump() {
+                                                    if !outer_paired && next == outer_close {
+                                                        out.pop();
+                                                    }
+                                                    out.push(next);
+                                                }
+                                                continue;
+                                            }
+                                            if !outer_paired && c == outer_close {
+                                                return Ok(true);
+                                            }
+                                            out.push(c);
+                                            if c == d1 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if ch == '{' {
+                code_brace_depth += 1;
+                out.push(ch);
+                continue;
+            }
+            if ch == '}' {
+                code_brace_depth -= 1;
+                out.push(ch);
+                if code_brace_depth == 0 {
+                    if self.peek() != Some(')') {
+                        return Err(format!(
+                            "Sequence ({}{{...}}) not terminated with ')' at - line {}.",
+                            if is_postponed { "??" } else { "?" },
+                            start_line
+                        ));
+                    }
+                    return Ok(false);
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn read_delimited_regex_body(
         &mut self,
@@ -4096,10 +4435,11 @@ impl Lexer {
         let start_line = self.line;
         self.bump(); // consume open
         let mut depth = 1usize;
-        let mut code_brace_depth = 0usize;
-        let mut code_in_sq = false;
-        let mut code_in_dq = false;
-        let mut code_in_comment = false;
+        let mut in_char_class = false;
+        let mut char_class_start = false;
+        let mut char_class_negated = false;
+        let mut in_regex_comment = false;
+        let mut seen_hash_on_line = false;
         let mut rx_heredocs: Vec<(u32, PendingHeredoc)> = Vec::new();
         let mut out = String::new();
         while let Some(ch) = self.bump() {
@@ -4111,88 +4451,107 @@ impl Lexer {
                         out.push('\\');
                         out.push(next);
                     }
+                    if in_char_class {
+                        char_class_start = false;
+                        char_class_negated = false;
+                    }
                     continue;
                 }
             }
-            if code_brace_depth > 0 {
-                if code_in_comment {
-                    if ch == '\n' {
-                        code_in_comment = false;
-                    }
-                } else if code_in_sq {
-                    if ch == '\'' {
-                        code_in_sq = false;
-                    }
-                } else if code_in_dq {
-                    if ch == '"' {
-                        code_in_dq = false;
-                    }
-                } else if ch == '#' {
-                    code_in_comment = true;
-                } else if ch == '\'' && !out.ends_with('$') {
-                    code_in_sq = true;
-                } else if ch == '"' && !out.ends_with('$') {
-                    code_in_dq = true;
-                } else if ch == '<' && self.peek() == Some('<') {
-                    let mut i = self.pos + 1;
-                    let mut indented = false;
-                    if self.chars.get(i) == Some(&'~') {
-                        indented = true;
-                        i += 1;
-                    }
-                    while matches!(self.chars.get(i), Some(' ' | '\t')) {
-                        i += 1;
-                    }
-                    let q = match self.chars.get(i).copied() {
-                        Some(c @ ('\'' | '"')) => {
-                            i += 1;
-                            Some(c)
-                        }
-                        _ => None,
-                    };
-                    let d_start = i;
-                    while let Some(&c) = self.chars.get(i) {
-                        if c.is_ascii_alphanumeric() || c == '_' {
-                            i += 1;
-                        } else {
+            if in_regex_comment {
+                out.push(ch);
+                if ch == ')' {
+                    in_regex_comment = false;
+                } else if ch == '\n' {
+                    seen_hash_on_line = false;
+                }
+                continue;
+            }
+            if in_char_class {
+                if ch == '\n' {
+                    seen_hash_on_line = false;
+                }
+                if ch == '[' && self.peek().is_some_and(|c| matches!(c, ':' | '=' | '.')) {
+                    let kind = self.bump().unwrap();
+                    out.push('[');
+                    out.push(kind);
+                    while let Some(pc) = self.bump() {
+                        out.push(pc);
+                        if pc == kind && self.peek() == Some(']') {
+                            out.push(self.bump().unwrap());
                             break;
                         }
                     }
-                    let delim_ok = i > d_start
-                        && match q {
-                            Some(qc) => self.chars.get(i) == Some(&qc),
-                            None => true,
-                        };
-                    if delim_ok {
-                        let delim: String = self.chars[d_start..i].iter().collect();
-                        rx_heredocs.push((
-                            self.line,
-                            PendingHeredoc {
-                                delimiter: delim,
-                                interpolate: false,
-                                indented,
-                                is_qx: false,
-                                placeholder_idx: usize::MAX,
-                                start_line: self.line,
-                            },
-                        ));
+                    char_class_start = false;
+                    char_class_negated = false;
+                    continue;
+                }
+                if ch == '^' && char_class_start {
+                    char_class_start = false;
+                    char_class_negated = true;
+                } else if ch == ']' && !(char_class_start || char_class_negated) {
+                    in_char_class = false;
+                } else {
+                    char_class_start = false;
+                    char_class_negated = false;
+                }
+                if paired && ch == open {
+                    depth += 1;
+                    out.push(ch);
+                } else if ch == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        for (hd_line, hd) in rx_heredocs {
+                            if self.line == hd_line {
+                                self.pending_heredocs.push(hd);
+                            }
+                        }
+                        return Ok(out);
                     }
-                } else if ch == '{' {
-                    code_brace_depth += 1;
-                } else if ch == '}' {
-                    code_brace_depth -= 1;
-                    if code_brace_depth == 0 && self.peek() != Some(')') {
-                        return Err(format!(
-                            "Sequence (?{{...}}) not terminated with ')' at - line {}.",
-                            start_line
-                        ));
+                    out.push(ch);
+                } else {
+                    out.push(ch);
+                }
+                continue;
+            }
+            if ch == '\n' {
+                seen_hash_on_line = false;
+            } else if ch == '#' && out.ends_with("(?") {
+                in_regex_comment = true;
+                out.push(ch);
+                continue;
+            } else if ch == '#' {
+                seen_hash_on_line = true;
+            } else if ch == '[' && !seen_hash_on_line {
+                in_char_class = true;
+                char_class_start = true;
+                char_class_negated = false;
+            } else if ch == '{'
+                && !seen_hash_on_line
+                && (out.ends_with("(?") || out.ends_with("(??"))
+            {
+                let is_postponed = out.ends_with("(??");
+                out.push('{');
+                let hit_close = self.read_re_code_block_into(
+                    &mut out,
+                    close,
+                    paired,
+                    is_postponed,
+                    start_line,
+                    &mut rx_heredocs,
+                )?;
+                if hit_close {
+                    depth -= 1;
+                    if depth == 0 {
+                        for (hd_line, hd) in rx_heredocs {
+                            if self.line == hd_line {
+                                self.pending_heredocs.push(hd);
+                            }
+                        }
+                        return Ok(out);
                     }
                 }
-            } else if ch == '{' && (out.ends_with("(?") || out.ends_with("(??")) {
-                code_brace_depth = 1;
-                code_in_sq = false;
-                code_in_dq = false;
-                code_in_comment = false;
+                continue;
             }
             if paired && ch == open {
                 depth += 1;
@@ -4713,49 +5072,31 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
         // Inside regexes, skip balanced `(?{...})` / `(??{...})` Perl code blocks verbatim
         // so lexical variables inside code blocks are never prematurely interpolated.
         if in_regex && ch == '(' && chars.get(i + 1) == Some(&'?') {
-            let brace_idx = if chars.get(i + 2) == Some(&'{') {
-                Some(i + 2)
+            let (brace_char_idx, is_post) = if chars.get(i + 2) == Some(&'{') {
+                (Some(i + 2), false)
             } else if chars.get(i + 2) == Some(&'?') && chars.get(i + 3) == Some(&'{') {
-                Some(i + 3)
+                (Some(i + 3), true)
             } else {
-                None
+                (None, false)
             };
-            if let Some(bstart) = brace_idx {
-                let mut j = bstart + 1;
-                let mut depth = 1usize;
-                let mut in_sq = false;
-                let mut in_dq = false;
-                while j < chars.len() && depth > 0 {
-                    let c = chars[j];
-                    if c == '\\' && j + 1 < chars.len() {
-                        j += 2;
-                        continue;
+            if let Some(bstart) = brace_char_idx {
+                let mut end_bytes = raw.len();
+                let mut byte_pos = 0usize;
+                for (ci, &c) in chars.iter().enumerate() {
+                    if ci == bstart {
+                        break;
                     }
-                    if in_sq {
-                        if c == '\'' {
-                            in_sq = false;
-                        }
-                    } else if in_dq {
-                        if c == '"' {
-                            in_dq = false;
-                        }
-                    } else if c == '#' {
-                        while j < chars.len() && chars[j] != '\n' {
-                            j += 1;
-                        }
-                        continue;
-                    } else if c == '\'' && chars.get(j.wrapping_sub(1)) != Some(&'$') {
-                        in_sq = true;
-                    } else if c == '"' && chars.get(j.wrapping_sub(1)) != Some(&'$') {
-                        in_dq = true;
-                    } else if c == '{' {
-                        depth += 1;
-                    } else if c == '}' {
-                        depth -= 1;
-                    }
-                    j += 1;
+                    byte_pos += c.len_utf8();
                 }
-                if depth == 0 && chars.get(j) == Some(&')') {
+                if let Ok((_, close_paren)) =
+                    scan_re_code_block_brace(raw.as_bytes(), byte_pos, 1, is_post)
+                {
+                    end_bytes = close_paren + 1;
+                }
+                let mut cur_bytes = byte_pos;
+                let mut j = bstart;
+                while j < chars.len() && cur_bytes < end_bytes {
+                    cur_bytes += chars[j].len_utf8();
                     j += 1;
                 }
                 for &c in &chars[i..j] {
@@ -6547,13 +6888,20 @@ fn is_unicode_xid_cont(c: char) -> bool {
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn check_regex_pattern_syntax_cold(pattern: &str, rx_line: u32, delim: char) -> Result<(), String> {
-    if has_empty_var_brace_subscript(pattern) {
+    let scrubbed;
+    let check_pat = if pattern.contains("(?{") || pattern.contains("(??{") {
+        scrubbed = scrub_re_code_blocks_for_syntax(pattern);
+        scrubbed.as_str()
+    } else {
+        pattern
+    };
+    if has_empty_var_brace_subscript(check_pat) {
         return Err(format!(
             "syntax error at - line {}, near \"{{}}\"\nExecution of - aborted due to compilation errors.",
             rx_line
         ));
     }
-    let chars: Vec<char> = pattern.chars().collect();
+    let chars: Vec<char> = check_pat.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i] == '\\' && i + 1 < chars.len() {
@@ -6615,7 +6963,7 @@ fn check_regex_pattern_syntax_cold(pattern: &str, rx_line: u32, delim: char) -> 
         }
         i += 1;
     }
-    if has_unclosed_var_bracket_subscript(pattern) {
+    if has_unclosed_var_bracket_subscript(check_pat) {
         return Err(format!(
             "Missing right curly or square bracket at - line {}, within pattern\nsyntax error at - line {}, at EOF\nExecution of - aborted due to compilation errors.",
             rx_line, rx_line
@@ -8204,4 +8552,716 @@ fn has_unclosed_var_bracket_subscript(pattern: &str) -> bool {
         i += 1;
     }
     false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReCodeBlockKind {
+    Eval,     // (?{ ... })
+    Post,     // (??{ ... })
+    CondEval, // (?(?{ ... })yes|no)
+    CondPost, // (?(??{ ... })yes|no)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReCodeBlockSpan {
+    /// Start byte offset in `pattern` to replace with the sentinel placeholder.
+    pub start: usize,
+    /// Exclusive end byte offset in `pattern` (byte right after closing `)`).
+    pub end: usize,
+    /// Byte offset inside `{ ... }` (exclusive of outer `{`).
+    pub code_start: usize,
+    /// Exclusive byte offset of closing `}`.
+    pub code_end: usize,
+    pub kind: ReCodeBlockKind,
+    /// Number of `\n` bytes before `code_start`.
+    pub line_offset: u32,
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn re_code_paired_close(open: u8) -> Option<u8> {
+    match open {
+        b'(' => Some(b')'),
+        b'[' => Some(b']'),
+        b'{' => Some(b'}'),
+        b'<' => Some(b'>'),
+        _ => None,
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn re_code_scan_delimited(bytes: &[u8], start: usize, open: u8) -> Option<usize> {
+    let (close, paired) = match re_code_paired_close(open) {
+        Some(c) => (c, true),
+        None => (open, false),
+    };
+    let mut i = start;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if paired && b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn re_code_is_quotelike_kw(bytes: &[u8], i: usize, brace_pos: usize) -> Option<(usize, bool)> {
+    if i > brace_pos {
+        let prev = bytes[i - 1];
+        if prev.is_ascii_alphanumeric()
+            || prev == b'_'
+            || matches!(prev, b'$' | b'@' | b'%' | b'*' | b'&')
+        {
+            return None;
+        }
+        if i >= brace_pos + 2
+            && ((bytes[i - 2] == b'-' && prev == b'>') || (bytes[i - 2] == b':' && prev == b':'))
+        {
+            return None;
+        }
+    }
+    let rest = &bytes[i..];
+    let (len, two_part) = if rest.starts_with(b"qq")
+        || rest.starts_with(b"qx")
+        || rest.starts_with(b"qw")
+        || rest.starts_with(b"qr")
+    {
+        (2, false)
+    } else if rest.starts_with(b"tr") {
+        (2, true)
+    } else if matches!(rest[0], b'q' | b'm') {
+        (1, false)
+    } else if matches!(rest[0], b's' | b'y') {
+        (1, true)
+    } else {
+        return None;
+    };
+    let end = i + len;
+    if end >= bytes.len() {
+        return None;
+    }
+    let after = bytes[end];
+    if after.is_ascii_alphanumeric() || after == b'_' {
+        return None;
+    }
+    Some((end, two_part))
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn re_code_match_quotelike(bytes: &[u8], kw_start: usize, brace_pos: usize) -> Option<usize> {
+    let (kw_end, two_part) = re_code_is_quotelike_kw(bytes, kw_start, brace_pos)?;
+    let mut p = kw_end;
+    let mut skipped_ws = false;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        skipped_ws = true;
+        p += 1;
+    }
+    let d1 = *bytes.get(p)?;
+    if d1.is_ascii_alphanumeric()
+        || d1 == b'_'
+        || d1 == b'\\'
+        || (d1 == b'=' && bytes.get(p + 1) == Some(&b'>'))
+        || (d1 == b':' && bytes.get(p + 1) == Some(&b':'))
+        || (skipped_ws && matches!(d1, b',' | b';' | b')' | b']' | b'}' | b':'))
+    {
+        return None;
+    }
+    let p1_paired = re_code_paired_close(d1).is_some();
+    let after_p1 = re_code_scan_delimited(bytes, p + 1, d1)?;
+    if !two_part {
+        return Some(after_p1);
+    }
+    if p1_paired {
+        let mut q = after_p1;
+        while q < bytes.len() {
+            if bytes[q].is_ascii_whitespace() {
+                q += 1;
+            } else if bytes[q] == b'#' {
+                while q < bytes.len() && bytes[q] != b'\n' {
+                    q += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let d2 = *bytes.get(q)?;
+        re_code_scan_delimited(bytes, q + 1, d2)
+    } else {
+        // Non-paired 2-part operator (e.g. s#a#b#, tr/a/b/, y|a|b|)
+        let mut q = after_p1;
+        while q < bytes.len() {
+            let b = bytes[q];
+            if b == b'\\' {
+                q = (q + 2).min(bytes.len());
+                continue;
+            }
+            if b == d1 {
+                return Some(q + 1);
+            }
+            q += 1;
+        }
+        None
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn re_code_is_bare_regex_start(bytes: &[u8], i: usize, brace_pos: usize) -> bool {
+    let mut k = i;
+    while k > brace_pos + 1 && bytes[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    if k <= brace_pos + 1 {
+        return true;
+    }
+    let prev = bytes[k - 1];
+    if matches!(
+        prev,
+        b'(' | b',' | b';' | b'{' | b'=' | b'~' | b'!' | b'?' | b':' | b'&' | b'|' | b'^'
+    ) {
+        return true;
+    }
+    if prev.is_ascii_alphanumeric() || prev == b'_' {
+        let w_end = k;
+        while k > brace_pos + 1 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+            k -= 1;
+        }
+        matches!(
+            &bytes[k..w_end],
+            b"if" | b"unless"
+                | b"while"
+                | b"until"
+                | b"and"
+                | b"or"
+                | b"not"
+                | b"return"
+                | b"print"
+                | b"say"
+                | b"die"
+                | b"warn"
+                | b"split"
+                | b"grep"
+                | b"map"
+        )
+    } else {
+        false
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn re_code_scan_bare_regex(bytes: &[u8], slash_pos: usize) -> Option<usize> {
+    let mut i = slash_pos + 1;
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut class_neg = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            if in_class {
+                class_start = false;
+                class_neg = false;
+            }
+            continue;
+        }
+        if in_class {
+            if b == b'^' && class_start {
+                class_start = false;
+                class_neg = true;
+            } else if b == b']' && !(class_start || class_neg) {
+                in_class = false;
+            } else {
+                class_start = false;
+                class_neg = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            class_start = true;
+            class_neg = false;
+        } else if b == b'/' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scans a balanced `(?{ ... })` or `(??{ ... })` Perl code block starting at the
+/// opening `{` byte offset `brace_pos`. Returns `Ok((close_brace, close_paren))`
+/// where `close_paren == close_brace + 1` and `bytes[close_paren] == b')'`.
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn scan_re_code_block_brace(
+    bytes: &[u8],
+    brace_pos: usize,
+    outer_line: u32,
+    is_postponed: bool,
+) -> Result<(usize, usize), String> {
+    let mut i = brace_pos + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'#' && (i == brace_pos + 1 || bytes[i - 1] != b'$') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') && (i == brace_pos + 1 || bytes[i - 1] != b'$') {
+            // Package separator `$main'x` is not a single-quoted string
+            if b == b'\''
+                && i > brace_pos + 1
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                let mut k = i;
+                while k > brace_pos + 1
+                    && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_')
+                {
+                    k -= 1;
+                }
+                if k > brace_pos + 1 && matches!(bytes[k - 1], b'$' | b'@' | b'%' | b'*' | b'&') {
+                    i += 1;
+                    continue;
+                }
+            }
+            if let Some(end) = re_code_scan_delimited(bytes, i + 1, b) {
+                i = end;
+                continue;
+            }
+            break;
+        }
+        if b == b'/' && re_code_is_bare_regex_start(bytes, i, brace_pos) {
+            if let Some(end) = re_code_scan_bare_regex(bytes, i) {
+                i = end;
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() {
+            if let Some(end) = re_code_match_quotelike(bytes, i, brace_pos) {
+                i = end;
+                continue;
+            }
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                if bytes.get(i + 1) == Some(&b')') {
+                    return Ok((i, i + 1));
+                }
+                return Err(format!(
+                    "Sequence ({}{{...}}) not terminated with ')' at - line {}.",
+                    if is_postponed { "??" } else { "?" },
+                    outer_line
+                ));
+            }
+        }
+        i += 1;
+    }
+    Err(format!(
+        "Sequence ({}{{...}}) not terminated with ')' at - line {}.",
+        if is_postponed { "??" } else { "?" },
+        outer_line
+    ))
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn re_skip_char_class(bytes: &[u8], open_bracket: usize, line_offset: &mut u32) -> usize {
+    let mut i = open_bracket + 1;
+    let mut at_start = true;
+    let mut after_caret = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            *line_offset = line_offset.saturating_add(1);
+        }
+        if b == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                *line_offset = line_offset.saturating_add(1);
+            }
+            i = (i + 2).min(bytes.len());
+            at_start = false;
+            after_caret = false;
+            continue;
+        }
+        if b == b'[' && bytes.get(i + 1).is_some_and(|c| matches!(c, b':' | b'=' | b'.')) {
+            let kind = bytes[i + 1];
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    *line_offset = line_offset.saturating_add(1);
+                }
+                if bytes[i] == kind && bytes.get(i + 1) == Some(&b']') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            at_start = false;
+            after_caret = false;
+            continue;
+        }
+        if b == b'^' && at_start {
+            at_start = false;
+            after_caret = true;
+        } else if b == b']' && !(at_start || after_caret) {
+            return i + 1;
+        } else {
+            at_start = false;
+            after_caret = false;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn re_parse_inline_x(bytes: &[u8], after_q: usize, cur_x: bool) -> Option<(bool, bool, usize)> {
+    let mut i = after_q;
+    let mut new_x = cur_x;
+    let mut neg = false;
+    let mut saw_any = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'x' => {
+                new_x = !neg;
+                saw_any = true;
+            }
+            b'-' => {
+                neg = true;
+                saw_any = true;
+            }
+            b'^' => {
+                new_x = false;
+                neg = false;
+                saw_any = true;
+            }
+            b'i' | b'm' | b's' | b'p' | b'a' | b'd' | b'l' | b'u' | b'n' => {
+                saw_any = true;
+            }
+            b':' => return if saw_any { Some((new_x, true, i + 1)) } else { None },
+            b')' => return if saw_any { Some((new_x, false, i + 1)) } else { None },
+            _ => return None,
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds all compile-time literal `(?{...})`, `(??{...})`, `(?(?{...})...)`, and
+/// `(?(??{...})...)` blocks inside `pattern`, respecting character classes `[...]`,
+/// comments `(?#...)`, `/x` whitespace/comments (including inline `(?x)` / `(?-x:...)`),
+/// `\Q...\E` (when `interpolate`), backslash escapes, and balanced Perl code blocks.
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn find_re_code_blocks(
+    pattern: &str,
+    flags: &str,
+    interpolate: bool,
+    base_line: u32,
+) -> Result<Vec<ReCodeBlockSpan>, String> {
+    let bytes = pattern.as_bytes();
+    let mut spans = Vec::new();
+    let mut is_x = flags.contains('x');
+    let mut x_stack: Vec<bool> = Vec::new();
+    let mut line_offset = 0u32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line_offset = line_offset.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if interpolate && bytes.get(i + 1) == Some(&b'Q') {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' {
+                        line_offset = line_offset.saturating_add(1);
+                    }
+                    if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'E') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'\n') {
+                line_offset = line_offset.saturating_add(1);
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if is_x && b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            i = re_skip_char_class(bytes, i, &mut line_offset);
+            continue;
+        }
+        if b == b'(' {
+            if bytes.get(i + 1) == Some(&b'?') {
+                if bytes.get(i + 2) == Some(&b'#') {
+                    i += 3;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\n' {
+                            line_offset = line_offset.saturating_add(1);
+                        }
+                        if bytes[i] == b')' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes.get(i + 2) == Some(&b'(') && bytes.get(i + 3) == Some(&b'?') {
+                    let (cond_brace, kind, is_post) = if bytes.get(i + 4) == Some(&b'{') {
+                        (Some(i + 4), ReCodeBlockKind::CondEval, false)
+                    } else if bytes.get(i + 4) == Some(&b'?') && bytes.get(i + 5) == Some(&b'{') {
+                        (Some(i + 5), ReCodeBlockKind::CondPost, true)
+                    } else {
+                        (None, ReCodeBlockKind::CondEval, false)
+                    };
+                    if let Some(brace_pos) = cond_brace {
+                        let outer_line = base_line.saturating_add(line_offset);
+                        let (close_brace, close_paren) =
+                            scan_re_code_block_brace(bytes, brace_pos, outer_line, is_post)?;
+                        let nl_in_code = bytes[brace_pos + 1..close_brace]
+                            .iter()
+                            .filter(|&&c| c == b'\n')
+                            .count() as u32;
+                        spans.push(ReCodeBlockSpan {
+                            start: i + 2,
+                            end: close_paren + 1,
+                            code_start: brace_pos + 1,
+                            code_end: close_brace,
+                            kind,
+                            line_offset,
+                        });
+                        line_offset = line_offset.saturating_add(nl_in_code);
+                        x_stack.push(is_x);
+                        i = close_paren + 1;
+                        continue;
+                    }
+                }
+                if bytes.get(i + 2) == Some(&b'{') {
+                    let outer_line = base_line.saturating_add(line_offset);
+                    let (close_brace, close_paren) =
+                        scan_re_code_block_brace(bytes, i + 2, outer_line, false)?;
+                    let nl_in_code = bytes[i + 3..close_brace]
+                        .iter()
+                        .filter(|&&c| c == b'\n')
+                        .count() as u32;
+                    spans.push(ReCodeBlockSpan {
+                        start: i,
+                        end: close_paren + 1,
+                        code_start: i + 3,
+                        code_end: close_brace,
+                        kind: ReCodeBlockKind::Eval,
+                        line_offset,
+                    });
+                    line_offset = line_offset.saturating_add(nl_in_code);
+                    i = close_paren + 1;
+                    continue;
+                }
+                if bytes.get(i + 2) == Some(&b'?') && bytes.get(i + 3) == Some(&b'{') {
+                    let outer_line = base_line.saturating_add(line_offset);
+                    let (close_brace, close_paren) =
+                        scan_re_code_block_brace(bytes, i + 3, outer_line, true)?;
+                    let nl_in_code = bytes[i + 4..close_brace]
+                        .iter()
+                        .filter(|&&c| c == b'\n')
+                        .count() as u32;
+                    spans.push(ReCodeBlockSpan {
+                        start: i,
+                        end: close_paren + 1,
+                        code_start: i + 4,
+                        code_end: close_brace,
+                        kind: ReCodeBlockKind::Post,
+                        line_offset,
+                    });
+                    line_offset = line_offset.saturating_add(nl_in_code);
+                    i = close_paren + 1;
+                    continue;
+                }
+                if let Some((new_x, scoped, next_pos)) = re_parse_inline_x(bytes, i + 2, is_x) {
+                    if scoped {
+                        x_stack.push(is_x);
+                    }
+                    is_x = new_x;
+                    i = next_pos;
+                    continue;
+                }
+            }
+            x_stack.push(is_x);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if let Some(prev_x) = x_stack.pop() {
+                is_x = prev_x;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(spans)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn scrub_re_code_blocks_for_syntax(pattern: &str) -> String {
+    let Ok(spans) = find_re_code_blocks(pattern, "", false, 1) else {
+        return pattern.to_owned();
+    };
+    if spans.is_empty() {
+        return pattern.to_owned();
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let mut cursor = 0usize;
+    for sp in spans {
+        out.push_str(&pattern[cursor..sp.start]);
+        out.push_str("(?{})");
+        cursor = sp.end;
+    }
+    out.push_str(&pattern[cursor..]);
+    out
+}
+
+#[cfg(test)]
+mod re_code_block_tests {
+    use super::*;
+
+    #[test]
+    fn scans_balanced_blocks_quotes_comments_and_quotelikes() {
+        let cases = [
+            r#"(?{ "{" })"#,
+            r#"(?{ '}' })"#,
+            r#"(?{ `echo }` })"#,
+            "(?{ # } comment\n1 })",
+            r#"(?{ my $x = { a => 1 }; $x })"#,
+            r#"(?{ q{a{b}c} })"#,
+            r#"(?{ qq{ \{ \} } })"#,
+            r#"(?{ qx{echo hi} })"#,
+            r#"(?{ qw{a b c} })"#,
+            r#"(?{ m{x} })"#,
+            r#"(?{ qr{y} })"#,
+            r#"(?{ s{a}{b} })"#,
+            r#"(?{ tr{a}{b} })"#,
+            r#"(?{ y{a}{b} })"#,
+            r#"(?{ print q#}# })"#,
+            r#"(?{ my $s = "a"; $s =~ s#}#x# })"#,
+            r#"(?{ my $x = $' . $" . $`; 1 })"#,
+            r#"(?{ my %h = (q => 1, m => 2, s => 3, y => 4) })"#,
+            r#"(?{ $main'x = 1 })"#,
+            r#"(?{ my $r = /}/; 1 })"#,
+        ];
+        for pat in cases {
+            let spans = find_re_code_blocks(pat, "", true, 1)
+                .unwrap_or_else(|e| panic!("failed on {pat}: {e}"));
+            assert_eq!(spans.len(), 1, "expected 1 span for {pat}, got {spans:?}");
+            assert_eq!(spans[0].start, 0, "start mismatch for {pat}");
+            assert_eq!(spans[0].end, pat.len(), "end mismatch for {pat}");
+            assert_eq!(spans[0].kind, ReCodeBlockKind::Eval);
+        }
+    }
+
+    #[test]
+    fn skips_char_classes_comments_escapes_quotemeta_and_x_comments() {
+        let skipped = [
+            (r"[(?{]", "", true),
+            (r"[]?(?{]", "", true),
+            (r"[^](?{]", "", true),
+            (r"[[:alpha:](?{]", "", true),
+            (r"a(?# (?{ )b", "", true),
+            ("a # (?{\nb", "x", true),
+            ("a(?x) # (?{\nb", "", true),
+            (r"\(?{1}\)", "", true),
+            (r"\Q(?{1})\E", "", true),
+        ];
+        for (pat, flags, interp) in skipped {
+            let spans = find_re_code_blocks(pat, flags, interp, 1)
+                .unwrap_or_else(|e| panic!("unexpected err on {pat}: {e}"));
+            assert!(spans.is_empty(), "expected no spans for {pat}, got {spans:?}");
+        }
+        // Under m'\Q(?{1})\E' (no interpolation), (?{1}) is NOT suppressed by \Q
+        let spans = find_re_code_blocks(r"\Q(?{1})\E", "", false, 1).unwrap();
+        assert_eq!(spans.len(), 1);
+    }
+
+    #[test]
+    fn finds_postponed_and_conditional_blocks_with_line_offsets() {
+        let pat = "a\n(?(?{ $x > 0 })b(??{ 'c' })|d(?{ 1 }))\n(?(??{ 'e' })f|g)";
+        let spans = find_re_code_blocks(pat, "", true, 10).unwrap();
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].kind, ReCodeBlockKind::CondEval);
+        assert_eq!(&pat[spans[0].start..spans[0].end], "(?{ $x > 0 })");
+        assert_eq!(spans[0].line_offset, 1);
+        assert_eq!(spans[1].kind, ReCodeBlockKind::Post);
+        assert_eq!(&pat[spans[1].start..spans[1].end], "(??{ 'c' })");
+        assert_eq!(spans[2].kind, ReCodeBlockKind::Eval);
+        assert_eq!(&pat[spans[2].start..spans[2].end], "(?{ 1 })");
+        assert_eq!(spans[3].kind, ReCodeBlockKind::CondPost);
+        assert_eq!(&pat[spans[3].start..spans[3].end], "(??{ 'e' })");
+        assert_eq!(spans[3].line_offset, 2);
+    }
+
+    #[test]
+    fn rejects_unterminated_code_block() {
+        let err1 = find_re_code_blocks("(?{ 1 }", "", true, 1).unwrap_err();
+        assert!(err1.contains("Sequence (?{...}) not terminated with ')'"), "got {err1}");
+        let err2 = find_re_code_blocks("(??{ 1 }", "", true, 1).unwrap_err();
+        assert!(err2.contains("Sequence (??{...}) not terminated with ')'"), "got {err2}");
+    }
+
+    #[test]
+    fn lexer_handles_char_class_comment_quotelike_and_malformed() {
+        let ok = [
+            r#""A" =~ /(?{"{"})/"#,
+            r#""a" =~ /[(?{]/"#,
+            r#""a" =~ /a(?# (?{ )/"#,
+            "\"a\" =~ /a # (?{\n/x",
+            r#""a" =~ m{(?{ my $x = q{a}; 1 })}"#,
+            r#""a" =~ /(?{ print q#}# })/"#,
+        ];
+        for src in ok {
+            Lexer::new(src)
+                .tokenize_all_with_warnings()
+                .unwrap_or_else(|e| panic!("lexer failed on {src}: {e}"));
+        }
+        let err = Lexer::new(r#""a" =~ /(?{ 1 }/"#)
+            .tokenize_all_with_warnings()
+            .unwrap_err();
+        assert!(err.contains("Sequence (?{...}) not terminated with ')'"), "got {err}");
+    }
 }

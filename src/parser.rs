@@ -87,6 +87,7 @@ pub struct Parser {
     no_warn_redefine: bool,
     warn_closure_on: bool,
     in_locale: bool,
+    utf8_mode: bool,
     anon_sub_depth: u32,
     has_line_file_directive: bool,
     defined_formats: FxHashSet<String>,
@@ -260,6 +261,7 @@ impl Parser {
             no_warn_redefine: false,
             warn_closure_on: false,
             in_locale: false,
+            utf8_mode,
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: FxHashSet::default(),
@@ -449,6 +451,7 @@ impl Parser {
             no_warn_redefine: false,
             warn_closure_on: false,
             in_locale: false,
+            utf8_mode: false,
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: FxHashSet::default(),
@@ -10208,7 +10211,8 @@ impl Parser {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn parse_sub_source_with_context(&self, code: &str, base_line: u32) -> Result<Vec<Stmt>, String> {
-        let (mut tokens, data_section, _lex_warnings) = Lexer::new(code).tokenize_all_with_warnings()?;
+        let (mut tokens, data_section, _lex_warnings) =
+            Lexer::new_with_utf8(code, self.utf8_mode).tokenize_all_with_warnings()?;
         let delta = base_line.saturating_sub(1);
         if delta > 0 {
             for t in &mut tokens {
@@ -10245,6 +10249,7 @@ impl Parser {
             no_warn_redefine: self.no_warn_redefine,
             warn_closure_on: self.warn_closure_on,
             in_locale: self.in_locale,
+            utf8_mode: self.utf8_mode,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: FxHashSet::default(),
@@ -10289,7 +10294,8 @@ impl Parser {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn parse_sub_expr_with_context(&self, code: &str, base_line: u32) -> Result<Expr, String> {
-        let (mut tokens, data_section) = Lexer::new(code).tokenize_all()?;
+        let (mut tokens, data_section) =
+            Lexer::new_with_utf8(code, self.utf8_mode).tokenize_all()?;
         let delta = base_line.saturating_sub(1);
         if delta > 0 {
             for t in &mut tokens {
@@ -10326,6 +10332,7 @@ impl Parser {
             no_warn_redefine: self.no_warn_redefine,
             warn_closure_on: self.warn_closure_on,
             in_locale: self.in_locale,
+            utf8_mode: self.utf8_mode,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: FxHashSet::default(),
@@ -10664,78 +10671,67 @@ impl Parser {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn tokenize_and_convert_regex_interp(&self, pat: &str, base_line: u32) -> Result<Vec<InterpPart>, String> {
-        // Split around balanced `(?{...})` and `(??{...})` code blocks so variables inside
-        // regex code blocks are NOT interpolated as outer-scope variables!
-        let bytes = pat.as_bytes();
-        let mut out = Vec::new();
-        let mut seg_start = 0usize;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'(' && i + 2 < bytes.len() && bytes[i + 1] == b'?' {
-                let brace_pos = if bytes[i + 2] == b'{' {
-                    Some(i + 2)
-                } else if bytes[i + 2] == b'?' && i + 3 < bytes.len() && bytes[i + 3] == b'{' {
-                    Some(i + 3)
-                } else {
-                    None
-                };
-                if let Some(mut j) = brace_pos {
-                    let mut depth = 0usize;
-                    let mut in_sq = false;
-                    let mut in_dq = false;
-                    while j < bytes.len() {
-                        let b = bytes[j];
-                        if b == b'\\' && j + 1 < bytes.len() {
-                            j += 2;
-                            continue;
-                        }
-                        if in_sq {
-                            if b == b'\'' {
-                                in_sq = false;
-                            }
-                        } else if in_dq {
-                            if b == b'"' {
-                                in_dq = false;
-                            }
-                        } else if b == b'\'' {
-                            in_sq = true;
-                        } else if b == b'"' {
-                            in_dq = true;
-                        } else if b == b'{' {
-                            depth += 1;
-                        } else if b == b'}' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                j += 1;
-                                if j < bytes.len() && bytes[j] == b')' {
-                                    j += 1;
-                                }
-                                break;
-                            }
-                        }
-                        j += 1;
-                    }
-                    if seg_start < i {
-                        let raw = crate::lexer::tokenize_interp_regex(&pat[seg_start..i]);
-                        out.extend(self.convert_raw_interp_regex_ctx(raw, base_line)?);
-                    }
-                    out.push(InterpPart::Lit(pat[i..j].to_owned()));
-                    i = j;
-                    seg_start = j;
-                    continue;
-                }
-            }
-            i += 1;
+        // Literal `(?{...})` / `(??{...})` / `(?(?{...})...)` blocks have already been
+        // replaced with inert `\x01REEVAL:<idx>\x01` / `\x01REPOST:<idx>\x01` /
+        // `\x01RECOND:<idx>\x01` placeholders before interpolation tokenization.
+        let raw = crate::lexer::tokenize_interp_regex(pat);
+        self.convert_raw_interp_regex_ctx(raw, base_line)
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn extract_and_parse_re_code_blocks(
+        &self,
+        pattern: &str,
+        interpolate: bool,
+        flags: &str,
+        base_line: u32,
+    ) -> Result<(String, Vec<ReCodeBlock>), String> {
+        if !pattern.contains("(?{") && !pattern.contains("(??{") {
+            return Ok((pattern.to_owned(), Vec::new()));
         }
-        if seg_start < pat.len() {
-            let raw = crate::lexer::tokenize_interp_regex(&pat[seg_start..]);
-            out.extend(self.convert_raw_interp_regex_ctx(raw, base_line)?);
+        let spans = crate::lexer::find_re_code_blocks(pattern, flags, interpolate, base_line)?;
+        if spans.is_empty() {
+            return Ok((pattern.to_owned(), Vec::new()));
         }
-        Ok(out)
+        let mut new_pattern = String::with_capacity(pattern.len());
+        let mut code_blocks = Vec::with_capacity(spans.len());
+        let mut cursor = 0usize;
+        for sp in spans {
+            let raw_code = &pattern[sp.code_start..sp.code_end];
+            let block_line = base_line.saturating_add(sp.line_offset);
+            let stmts = self.parse_sub_source_with_context(raw_code, block_line)?;
+            let idx = code_blocks.len();
+            let (is_postponed, is_cond, tag) = match sp.kind {
+                crate::lexer::ReCodeBlockKind::Eval => (false, false, "REEVAL"),
+                crate::lexer::ReCodeBlockKind::Post => (true, false, "REPOST"),
+                crate::lexer::ReCodeBlockKind::CondEval => (false, true, "RECOND"),
+                crate::lexer::ReCodeBlockKind::CondPost => (true, true, "RECOND"),
+            };
+            code_blocks.push(ReCodeBlock {
+                stmts,
+                is_postponed,
+                is_cond,
+                line: block_line,
+                raw_code: raw_code.to_owned(),
+                from_literal: true,
+            });
+            new_pattern.push_str(&pattern[cursor..sp.start]);
+            if is_cond {
+                new_pattern.push('(');
+            }
+            new_pattern.push('\x01');
+            new_pattern.push_str(tag);
+            new_pattern.push(':');
+            new_pattern.push_str(&idx.to_string());
+            new_pattern.push('\x01');
+            if is_cond {
+                new_pattern.push(')');
+            }
+            cursor = sp.end;
+        }
+        new_pattern.push_str(&pattern[cursor..]);
+        Ok((new_pattern, code_blocks))
     }
 
     #[inline(never)]
@@ -10747,42 +10743,9 @@ impl Parser {
         flags: String,
         base_line: u32,
     ) -> Result<RegexLit, String> {
-        let has_code_eval = pattern.contains("(?{") || pattern.contains("(??{");
-        if has_code_eval {
-            self.register_regex_code_subs(&pattern);
-        }
-        let interp_parts = if has_code_eval {
-            if extract_pure_code_eval(&pattern).is_some() {
-                None
-            } else if let Some(branches) = extract_alt_code_eval(&pattern) {
-                let combined = branches
-                    .iter()
-                    .map(|(p, _)| p.as_str())
-                    .collect::<Vec<_>>()
-                    .join("|");
-                if interpolate && has_var_interp(&combined) {
-                    Some(self.tokenize_and_convert_regex_interp(&combined, base_line)?)
-                } else {
-                    None
-                }
-            } else if let Some((prefix, _)) = extract_prefix_code_eval(&pattern).or_else(|| {
-                if pattern.starts_with("(?p:") && pattern.ends_with(')') {
-                    extract_prefix_code_eval(&pattern[4..pattern.len() - 1])
-                } else {
-                    None
-                }
-            }) {
-                if interpolate && has_var_interp(prefix) {
-                    Some(self.tokenize_and_convert_regex_interp(prefix, base_line)?)
-                } else {
-                    None
-                }
-            } else if interpolate && has_var_interp(&pattern) {
-                Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
-            } else {
-                None
-            }
-        } else if interpolate && has_var_interp(&pattern) {
+        let (pattern, code_blocks) =
+            self.extract_and_parse_re_code_blocks(&pattern, interpolate, &flags, base_line)?;
+        let interp_parts = if interpolate && has_var_interp(&pattern) {
             Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
         } else {
             None
@@ -10791,7 +10754,7 @@ impl Parser {
             pattern,
             interp_parts,
             flags,
-            code_blocks: Vec::new(),
+            code_blocks,
         })
     }
 
@@ -10806,9 +10769,8 @@ impl Parser {
         flags: String,
         base_line: u32,
     ) -> Result<SubstLit, String> {
-        if pattern.contains("(?{") || pattern.contains("(??{") {
-            self.register_regex_code_subs(&pattern);
-        }
+        let (pattern, code_blocks) =
+            self.extract_and_parse_re_code_blocks(&pattern, pattern_interp, &flags, base_line)?;
         let p_interp = if pattern_interp && has_var_interp(&pattern) {
             Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
         } else {
@@ -10856,7 +10818,7 @@ impl Parser {
             replace_eval,
             eval_depth,
             flags,
-            code_blocks: Vec::new(),
+            code_blocks,
         })
     }
 
@@ -11135,6 +11097,7 @@ impl Parser {
         }
     }
 
+    #[allow(dead_code)]
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -13873,6 +13836,89 @@ fn has_var_interp_str(s: &str) -> bool {
         i += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod re_code_block_parser_tests {
+    use super::*;
+
+    fn first_match_regex(src: &str) -> RegexLit {
+        let prog = Parser::parse_source(src).unwrap_or_else(|e| panic!("parse failed: {e}"));
+        for stmt in prog.stmts {
+            if let StmtKind::Expr(e) = stmt.kind {
+                if let ExprKind::Match { regex, .. } = e.kind {
+                    return *regex;
+                }
+                if let ExprKind::Qr(regex) = e.kind {
+                    return *regex;
+                }
+            }
+        }
+        panic!("no match/qr regex in {src}");
+    }
+
+    #[test]
+    fn pure_literal_and_mixed_interp_placeholders() {
+        let r1 = first_match_regex(r#""A" =~ /(?{"{"})/"#);
+        assert_eq!(r1.pattern, "\x01REEVAL:0\x01");
+        assert!(r1.interp_parts.is_none());
+        assert_eq!(r1.code_blocks.len(), 1);
+        assert_eq!(r1.code_blocks[0].raw_code, r#""{""#);
+        assert!(r1.code_blocks[0].from_literal);
+        assert!(!r1.code_blocks[0].is_postponed);
+        assert!(!r1.code_blocks[0].is_cond);
+
+        let r2 = first_match_regex(r#""ab" =~ /(?{ $c++ }) $var (??{ 'x' })/"#);
+        assert_eq!(r2.pattern, "\x01REEVAL:0\x01 $var \x01REPOST:1\x01");
+        assert_eq!(r2.code_blocks.len(), 2);
+        assert!(r2.code_blocks[1].is_postponed);
+        let parts = r2.interp_parts.expect("expected interp_parts for $var");
+        assert!(parts.iter().any(|p| matches!(p, InterpPart::Lit(s) if s.contains("\x01REEVAL:0\x01"))));
+        assert!(parts.iter().any(|p| matches!(p, InterpPart::Lit(s) if s.contains("\x01REPOST:1\x01"))));
+        assert!(parts.iter().any(|p| matches!(p, InterpPart::Expr(_))));
+
+        let r3 = first_match_regex(r#""ab" =~ /(?(?{ $x > 0 })a|b)/"#);
+        assert_eq!(r3.pattern, "(?(\x01RECOND:0\x01)a|b)");
+        assert!(r3.interp_parts.is_none());
+        assert_eq!(r3.code_blocks.len(), 1);
+        assert!(r3.code_blocks[0].is_cond);
+        assert!(!r3.code_blocks[0].is_postponed);
+
+        let r4 = first_match_regex(r#""ab" =~ /(?(??{ 'a' })a|b)/"#);
+        assert_eq!(r4.pattern, "(?(\x01RECOND:0\x01)a|b)");
+        assert!(r4.code_blocks[0].is_cond);
+        assert!(r4.code_blocks[0].is_postponed);
+    }
+
+    #[test]
+    fn dynamic_only_and_single_quoted_and_subst() {
+        let dyn_r = first_match_regex(r#""x" =~ /$pat/"#);
+        assert_eq!(dyn_r.pattern, "$pat");
+        assert!(dyn_r.code_blocks.is_empty());
+        assert!(dyn_r.interp_parts.is_some());
+
+        let sq_r = first_match_regex(r#""x" =~ m'(?{ $c++ }) $p'"#);
+        assert_eq!(sq_r.pattern, "\x01REEVAL:0\x01 $p");
+        assert!(sq_r.interp_parts.is_none());
+        assert_eq!(sq_r.code_blocks.len(), 1);
+
+        let prog = Parser::parse_source(r#"$t =~ s/a(?{ $c++ })b/X/"#).unwrap();
+        let StmtKind::Expr(e) = &prog.stmts[0].kind else { panic!("expected expr") };
+        let ExprKind::Subst { subst, .. } = &e.kind else { panic!("expected subst") };
+        assert_eq!(subst.pattern, "a\x01REEVAL:0\x01b");
+        assert_eq!(subst.code_blocks.len(), 1);
+        assert!(subst.code_blocks[0].from_literal);
+    }
+
+    #[test]
+    fn propagates_compile_time_syntax_errors_and_line_numbers() {
+        assert!(Parser::parse_source(r#""a" =~ /(?{ my = ; })/"#).is_err());
+        assert!(Parser::parse_source(r#""a" =~ /(?{ 1 }/"#).is_err());
+
+        let r = first_match_regex("\n\n\"a\" =~ /a\n(?{ 1 })/");
+        assert_eq!(r.code_blocks.len(), 1);
+        assert_eq!(r.code_blocks[0].line, 4);
+    }
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
