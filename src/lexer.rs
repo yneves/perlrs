@@ -3505,7 +3505,10 @@ impl Lexer {
             }
             "tr" | "y" => {
                 let tr_line = self.line;
+                let search_start = self.pos + 1;
                 let raw_search = self.read_delimited_regex_body(open, close, paired)?;
+                let search_end = self.pos.saturating_sub(1);
+                let replace_start;
                 let raw_replace = if paired {
                     if self.peek().map(|c| c.is_ascii_whitespace()).unwrap_or(false) {
                         self.skip_ws_and_comments_no_heredoc();
@@ -3514,10 +3517,17 @@ impl Lexer {
                         return Err("Transliteration replacement not terminated".to_owned());
                     };
                     let (close2, _) = matching_delim(open2);
+                    replace_start = self.pos + 1;
                     self.read_delimited_raw(open2, close2, false)?
                 } else {
+                    replace_start = self.pos;
                     self.read_until_delim(close, false)?
                 };
+                let replace_end = self.pos.saturating_sub(1);
+                if self.utf8_mode || self.utf8_from_hint_h {
+                    self.check_tr_malformed_utf8_cold(search_start, search_end, tr_line)?;
+                    self.check_tr_malformed_utf8_cold(replace_start, replace_end, tr_line)?;
+                }
                 let flags = self.read_regex_flags();
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
@@ -7842,6 +7852,47 @@ impl Lexer {
             }
         }
         None
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_tr_malformed_utf8_cold(
+        &mut self,
+        start: usize,
+        end: usize,
+        line: u32,
+    ) -> Result<(), String> {
+        if start >= end || start >= self.chars.len() {
+            return Ok(());
+        }
+        if !self.utf8_from_hint_h && self.chars.iter().any(|&c| (c as u32) > 0xFF) {
+            return Ok(());
+        }
+        let lim = end.min(self.chars.len());
+        let mut i = start;
+        while i < lim {
+            let code = self.chars[i] as u32;
+            if (0x80..=0xFF).contains(&code) {
+                if !self.is_valid_raw_utf8_at_cold(i) {
+                    let saved = self.pos;
+                    self.pos = i;
+                    let err = self.format_malformed_utf8_err(code as u8, line);
+                    self.pos = saved;
+                    return Err(err);
+                }
+                let step = match code {
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF7 => 4,
+                    _ => 1,
+                };
+                i += step;
+                continue;
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     #[cold]

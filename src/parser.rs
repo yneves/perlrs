@@ -86,6 +86,7 @@ pub struct Parser {
     pending_after_stmts: Vec<Stmt>,
     lex_warnings: Vec<(u32, String)>,
     deferred_errors: Vec<(u32, String)>,
+    lexical_scalars: FxHashSet<String>,
     lexical_hashes: FxHashSet<String>,
     lexical_arrays: FxHashSet<String>,
     has_non_pragma_import: bool,
@@ -237,6 +238,7 @@ impl Parser {
             pending_after_stmts: Vec::new(),
             lex_warnings,
             deferred_errors,
+            lexical_scalars: FxHashSet::default(),
             lexical_hashes: FxHashSet::default(),
             lexical_arrays: FxHashSet::default(),
             has_non_pragma_import: false,
@@ -371,6 +373,7 @@ impl Parser {
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
+            lexical_scalars: FxHashSet::default(),
             lexical_hashes: FxHashSet::default(),
             lexical_arrays: FxHashSet::default(),
             has_non_pragma_import: false,
@@ -2225,13 +2228,15 @@ impl Parser {
             if let Some(prev) = self.lex_subs.get(&name) {
                 if !prev.is_our && prev.scope_depth == self.block_depth {
                     let kw = if lk == DeclKind::State { "state" } else { "my" };
-                    self.lex_warnings.push((
-                        line,
-                        format!(
-                            "\"{}\" subroutine &{} masks earlier declaration in same scope",
-                            kw, name
-                        ),
-                    ));
+                    let msg = format!(
+                        "\"{}\" subroutine &{} masks earlier declaration in same scope",
+                        kw, name
+                    );
+                    if self.current_file != "-" {
+                        self.push_line_file_misc_warning_cold(&msg, line);
+                    } else {
+                        self.lex_warnings.push((line, msg));
+                    }
                 }
             }
         }
@@ -2322,11 +2327,12 @@ impl Parser {
         if !sub_cattrs.is_empty() {
             self.queue_sub_attr_calls(&emit_name, &sub_cattrs, line);
         }
-        let body = if let Some(sig) = sig_opt {
+        let mut body = if let Some(sig) = sig_opt {
             self.desugar_signature_body(&fq_name_for_attrs, sig, user_body, line)
         } else {
             user_body
         };
+        patch_trailing_empty_label_sub_body_cold(&mut body);
         let stmt = Stmt {
             kind: StmtKind::SubDef {
                 name: emit_name,
@@ -6258,6 +6264,7 @@ impl Parser {
                     validate_decl_var_names(kind, &target, &self.current_file, line, self.in_eval)?;
                 }
                 if matches!(kind, DeclKind::My | DeclKind::State) {
+                    record_lexical_scalars(&target, &mut self.lexical_scalars);
                     record_lexical_hashes(&target, &mut self.lexical_hashes);
                     record_lexical_arrays(&target, &mut self.lexical_arrays);
                 }
@@ -6384,6 +6391,16 @@ impl Parser {
                             self.bump();
                             let idx = self.parse_expr(0)?;
                             self.expect(&TokenKind::RBracket, "']'")?;
+                            if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State)
+                                && matches!(t.kind, ExprKind::Var { sigil: VarSigil::Hash, .. })
+                            {
+                                return Ok(build_decl_invalid_arrow_deref_cold(
+                                    kind,
+                                    t,
+                                    "Can't use an undefined value as an ARRAY reference",
+                                    line,
+                                ));
+                            }
                             t = Expr {
                                 kind: ExprKind::Index {
                                     target: Box::new(t),
@@ -6397,6 +6414,16 @@ impl Parser {
                             self.bump();
                             let key = self.parse_hash_key_expr()?;
                             self.expect(&TokenKind::RBrace, "'}'")?;
+                            if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State)
+                                && matches!(t.kind, ExprKind::Var { sigil: VarSigil::Array, .. })
+                            {
+                                return Ok(build_decl_invalid_arrow_deref_cold(
+                                    kind,
+                                    t,
+                                    "Can't use an undefined value as a HASH reference",
+                                    line,
+                                ));
+                            }
                             t = Expr {
                                 kind: ExprKind::Index {
                                     target: Box::new(t),
@@ -6416,7 +6443,7 @@ impl Parser {
                         &t,
                         &var_attrs,
                         typed_decl_cls.as_deref(),
-                        matches!(kind, DeclKind::State),
+                        kind,
                         line,
                     );
                 }
@@ -6485,28 +6512,40 @@ impl Parser {
                     return Err(self.err_at_line("Illegal declaration of anonymous subroutine", line));
                 }
                 let user_body = self.parse_block()?;
-                let body = if let Some(sig) = sig_opt {
+                let mut body = if let Some(sig) = sig_opt {
                     let fq_name = format!("{}::__ANON__", self.current_package);
                     self.desugar_signature_body(&fq_name, sig, user_body, line)
                 } else {
                     user_body
                 };
+                patch_trailing_empty_label_sub_body_cold(&mut body);
                 if has_const_attr {
                     let inner = proto.unwrap_or_default();
                     proto = Some(format!("\x01const:{}", inner));
                 }
-                let anon_expr = Expr {
+                if !anon_cattrs.is_empty() {
+                    let is_closure = self.anon_sub_captures_lexical_cold(&body);
+                    let anon_expr = Expr {
+                        kind: ExprKind::AnonSub { proto, body },
+                        line,
+                    };
+                    if is_closure {
+                        let (method_attrs, custom_attrs): (Vec<String>, Vec<String>) =
+                            anon_cattrs.into_iter().partition(|a| a == "method");
+                        if !custom_attrs.is_empty() {
+                            self.queue_anon_closure_proto_attrs_cold(&custom_attrs, line);
+                        }
+                        if !method_attrs.is_empty() {
+                            return Ok(self.wrap_anon_sub_attrs(anon_expr, &method_attrs, line));
+                        }
+                        return Ok(anon_expr);
+                    }
+                    return Ok(self.wrap_anon_sub_attrs(anon_expr, &anon_cattrs, line));
+                }
+                Ok(Expr {
                     kind: ExprKind::AnonSub { proto, body },
                     line,
-                };
-                let anon_builtin_attrs: Vec<String> = anon_cattrs
-                    .into_iter()
-                    .filter(|a| a == "method")
-                    .collect();
-                if !anon_builtin_attrs.is_empty() {
-                    return Ok(self.wrap_anon_sub_attrs(anon_expr, &anon_builtin_attrs, line));
-                }
-                Ok(anon_expr)
+                })
             }
             "do" => {
                 if self.at(&TokenKind::LBrace) {
@@ -7487,6 +7526,16 @@ impl Parser {
                         line,
                     });
                 }
+                if word == "lock"
+                    && !self.is_declared_sub("lock")
+                    && !self.at(&TokenKind::FatArrow)
+                {
+                    return Err(format_not_enough_args_lock_cold(
+                        &self.current_file,
+                        line,
+                        self.at(&TokenKind::Eof),
+                    ));
+                }
                 if !lex_indirect_on_pkg
                     && ((is_bare_zero_arg_builtin(&word) && !(word == "fc" && !self.feature_fc))
                         || self.is_declared_sub(&word))
@@ -7535,6 +7584,20 @@ impl Parser {
                     } else {
                         (word, false)
                     };
+                    if block.is_empty() && trailing_args.is_empty() {
+                        return Ok(Expr {
+                            kind: ExprKind::MethodCall {
+                                invocant: Box::new(Expr {
+                                    kind: ExprKind::Str(String::new()),
+                                    line,
+                                }),
+                                method: MethodName::Static(method_name),
+                                args: Vec::new(),
+                                super_call,
+                            },
+                            line,
+                        });
+                    }
                     let id = self.tmp_counter;
                     self.tmp_counter += 1;
                     let inv_name = format!("__perlrs_ind_inv_{}", id);
@@ -9529,6 +9592,7 @@ impl Parser {
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
+            lexical_scalars: FxHashSet::default(),
             lexical_hashes: FxHashSet::default(),
             lexical_arrays: FxHashSet::default(),
             has_non_pragma_import: false,
@@ -9598,6 +9662,7 @@ impl Parser {
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
+            lexical_scalars: FxHashSet::default(),
             lexical_hashes: FxHashSet::default(),
             lexical_arrays: FxHashSet::default(),
             has_non_pragma_import: false,
@@ -10900,12 +10965,199 @@ impl Parser {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn push_line_file_misc_warning_cold(&mut self, msg: &str, line: u32) {
+        let full_msg = format!("{} at {} line {}.\n", msg, self.current_file, line);
+        let cond = Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::And,
+                lhs: Box::new(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("exists".to_owned()),
+                            line,
+                        }),
+                        args: vec![Expr {
+                            kind: ExprKind::Var {
+                                sigil: VarSigil::Code,
+                                name: "warnings::enabled".to_owned(),
+                            },
+                            line,
+                        }],
+                        filehandle: None,
+                    },
+                    line,
+                }),
+                rhs: Box::new(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("warnings::enabled".to_owned()),
+                            line,
+                        }),
+                        args: vec![Expr {
+                            kind: ExprKind::Str("misc".to_owned()),
+                            line,
+                        }],
+                        filehandle: None,
+                    },
+                    line,
+                }),
+            },
+            line,
+        };
+        let warn_stmt = Stmt {
+            kind: StmtKind::If {
+                cond: Box::new(cond),
+                then_block: vec![Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("warn".to_owned()),
+                                line,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str(full_msg),
+                                line,
+                            }],
+                            filehandle: None,
+                        },
+                        line,
+                    }),
+                    line,
+                }],
+                elsifs: Vec::new(),
+                else_block: None,
+            },
+            line,
+        };
+        self.pending_begin_stmts.push(Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body: vec![warn_stmt],
+            },
+            line,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn anon_sub_captures_lexical_cold(&self, body: &[Stmt]) -> bool {
+        if self.lexical_scalars.is_empty()
+            && self.lexical_arrays.is_empty()
+            && self.lexical_hashes.is_empty()
+        {
+            return false;
+        }
+        let mut used: FxHashSet<(VarSigil, String)> = FxHashSet::default();
+        for s in body {
+            collect_stmt_vars(s, &mut used);
+        }
+        let mut local_decls: FxHashSet<(VarSigil, String)> = FxHashSet::default();
+        collect_stmt_local_decls_cold(body, &mut local_decls);
+        for (sigil, name) in used {
+            if local_decls.contains(&(sigil, name.clone())) {
+                continue;
+            }
+            let is_outer = match sigil {
+                VarSigil::Scalar => self.lexical_scalars.contains(&name),
+                VarSigil::Array => self.lexical_arrays.contains(&name),
+                VarSigil::Hash => self.lexical_hashes.contains(&name),
+                _ => false,
+            };
+            if is_outer {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn queue_anon_closure_proto_attrs_cold(&mut self, attrs: &[String], line: u32) {
+        if attrs.is_empty() {
+            return;
+        }
+        let proto_sub = Expr {
+            kind: ExprKind::AnonSub {
+                proto: None,
+                body: vec![Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("die".to_owned()),
+                                line,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str("Closure prototype called".to_owned()),
+                                line,
+                            }],
+                            filehandle: None,
+                        },
+                        line,
+                    }),
+                    line,
+                }],
+            },
+            line,
+        };
+        let mut call_args = Vec::with_capacity(2 + attrs.len());
+        call_args.push(Expr {
+            kind: ExprKind::SpecialConst(SpecialConst::Package),
+            line,
+        });
+        call_args.push(proto_sub);
+        for a in attrs {
+            call_args.push(Expr {
+                kind: ExprKind::Str(a.clone()),
+                line,
+            });
+        }
+        let body = vec![
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Require(Box::new(Expr {
+                        kind: ExprKind::Str("attributes.pm".to_owned()),
+                        line,
+                    })),
+                    line,
+                }),
+                line,
+            },
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::MethodCall {
+                        invocant: Box::new(Expr {
+                            kind: ExprKind::Bareword("attributes".to_owned()),
+                            line,
+                        }),
+                        method: MethodName::Static("import".to_owned()),
+                        args: call_args,
+                        super_call: false,
+                    },
+                    line,
+                }),
+                line,
+            },
+        ];
+        self.pending_begin_stmts.push(Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body,
+            },
+            line,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn queue_var_attr_calls(
         &mut self,
         target: &Expr,
         attrs: &[String],
         typed_cls: Option<&str>,
-        is_state: bool,
+        kind: DeclKind,
         line: u32,
     ) {
         let mut vars: Vec<(VarSigil, String)> = Vec::new();
@@ -10969,7 +11221,15 @@ impl Parser {
                 line,
             });
         }
-        if is_state {
+        if kind == DeclKind::Our {
+            self.pending_after_stmts.push(Stmt {
+                kind: StmtKind::PhaseBlock {
+                    phase: "BEGIN".to_owned(),
+                    body,
+                },
+                line,
+            });
+        } else if kind == DeclKind::State {
             let guard_name = format!(
                 "__perlrs_sattr_{}_{}",
                 line,
@@ -14068,6 +14328,158 @@ fn record_lexical_hashes(e: &Expr, out: &mut FxHashSet<String>) {
         }
         _ => {}
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn patch_trailing_empty_label_sub_body_cold(body: &mut [Stmt]) {
+    if let Some(last) = body.last_mut() {
+        let lbl_line = last.line;
+        if let StmtKind::Labeled { stmt, .. } = &mut last.kind {
+            if matches!(stmt.kind, StmtKind::Empty) {
+                stmt.kind = StmtKind::Expr(Expr {
+                    kind: ExprKind::Return(None),
+                    line: lbl_line,
+                });
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn record_lexical_scalars(e: &Expr, out: &mut FxHashSet<String>) {
+    match &e.kind {
+        ExprKind::Var {
+            sigil: VarSigil::Scalar,
+            name,
+        } => {
+            out.insert(name.clone());
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                record_lexical_scalars(it, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn collect_stmt_local_decls_cold(stmts: &[Stmt], out: &mut FxHashSet<(VarSigil, String)>) {
+    fn walk_expr(expr: &Expr, out: &mut FxHashSet<(VarSigil, String)>) {
+        match &expr.kind {
+            ExprKind::Decl {
+                kind: DeclKind::My | DeclKind::State,
+                target,
+            } => {
+                let mut vars = Vec::new();
+                collect_decl_target_vars(target, &mut vars);
+                for v in vars {
+                    out.insert(v);
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                walk_expr(lhs, out);
+                walk_expr(rhs, out);
+            }
+            ExprKind::Unary { operand, .. } => walk_expr(operand, out),
+            ExprKind::List(items) => {
+                for it in items {
+                    walk_expr(it, out);
+                }
+            }
+            ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => {
+                collect_stmt_local_decls_cold(bs, out);
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Expr(e) => walk_expr(e, out),
+            StmtKind::Block(bs) => collect_stmt_local_decls_cold(bs, out),
+            StmtKind::If {
+                cond,
+                then_block,
+                elsifs,
+                else_block,
+            } => {
+                walk_expr(cond, out);
+                collect_stmt_local_decls_cold(then_block, out);
+                for (c, b) in elsifs {
+                    walk_expr(c, out);
+                    collect_stmt_local_decls_cold(b, out);
+                }
+                if let Some(eb) = else_block {
+                    collect_stmt_local_decls_cold(eb, out);
+                }
+            }
+            StmtKind::Modifier { stmt, expr, .. } => {
+                walk_expr(expr, out);
+                collect_stmt_local_decls_cold(std::slice::from_ref(stmt), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn build_decl_invalid_arrow_deref_cold(
+    kind: DeclKind,
+    target: Expr,
+    msg: &str,
+    line: u32,
+) -> Expr {
+    Expr {
+        kind: ExprKind::Binary {
+            op: BinOp::Comma,
+            lhs: Box::new(Expr {
+                kind: ExprKind::Decl {
+                    kind,
+                    target: Box::new(target),
+                },
+                line,
+            }),
+            rhs: Box::new(Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Bareword("die".to_owned()),
+                        line,
+                    }),
+                    args: vec![Expr {
+                        kind: ExprKind::Str(msg.to_owned()),
+                        line,
+                    }],
+                    filehandle: None,
+                },
+                line,
+            }),
+        },
+        line,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_not_enough_args_lock_cold(file: &str, line: u32, at_eof: bool) -> String {
+    let suffix = if file.starts_with("(eval ") {
+        String::new()
+    } else {
+        format!("\nExecution of {} aborted due to compilation errors.", file)
+    };
+    let loc = if at_eof { ", at EOF" } else { "" };
+    format!(
+        "Not enough arguments for lock at {} line {}{}{}",
+        file, line, loc, suffix
+    )
 }
 
 #[cold]
