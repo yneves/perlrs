@@ -129,6 +129,94 @@ pub fn store_postponed_ends(ends: Vec<usize>) {
     });
 }
 
+const MAX_MATCH_WARNINGS: usize = 64;
+
+thread_local! {
+    static MATCH_WARNINGS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CURRENT_EVAL_LAST_CLOSED: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct EvalLastClosedGuard {
+    prev: Option<usize>,
+}
+
+impl EvalLastClosedGuard {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn enter(val: Option<usize>) -> Self {
+        let prev = CURRENT_EVAL_LAST_CLOSED.with(|s| s.replace(val));
+        Self { prev }
+    }
+}
+
+impl Drop for EvalLastClosedGuard {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn drop(&mut self) {
+        let prev = self.prev;
+        CURRENT_EVAL_LAST_CLOSED.with(|s| s.set(prev));
+    }
+}
+
+/// 0-indexed capture slot (`captures[idx]`) of the most-recently-closed capture group
+/// (`$^N`) at the point an active `(?{...})` / `(??{...})` / `(?(?{...})...)` block runs.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn current_eval_last_closed_capture() -> Option<usize> {
+    CURRENT_EVAL_LAST_CLOSED.with(|s| s.get())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn record_non_unicode_prop_warning_cold(cp: u64) {
+    MATCH_WARNINGS.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        if buf.len() < MAX_MATCH_WARNINGS {
+            buf.push(format!(
+                "Matched non-Unicode code point 0x{:X} against Unicode property; may not be portable",
+                cp
+            ));
+        }
+    });
+}
+
+/// Drain any warnings recorded during regex matching (e.g. matching non-Unicode
+/// code points `> 0x10FFFF` against Unicode properties).
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn take_match_warnings() -> Vec<String> {
+    MATCH_WARNINGS.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        if buf.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *buf)
+        }
+    })
+}
+
+/// Run `f` and return `(result, warnings_recorded_during_f)`, restoring any
+/// previously buffered warnings when `f` returns.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn with_match_warning_sink<R, F: FnOnce() -> R>(f: F) -> (R, Vec<String>) {
+    let prev = MATCH_WARNINGS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    struct RestoreGuard(Vec<String>);
+    impl Drop for RestoreGuard {
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+        fn drop(&mut self) {
+            if !self.0.is_empty() {
+                let prev = std::mem::take(&mut self.0);
+                MATCH_WARNINGS.with(|slot| {
+                    *slot.borrow_mut() = prev;
+                });
+            }
+        }
+    }
+    let _guard = RestoreGuard(prev);
+    let out = f();
+    let warnings = take_match_warnings();
+    (out, warnings)
+}
+
 #[derive(Clone, Debug)]
 pub struct ReEvalStep {
     pub truthy: bool,
@@ -753,10 +841,14 @@ fn match_mini_prop_cp(cp: u64, kind: MiniPropKind, ci: bool) -> bool {
         };
     }
     // Above-Unicode code point (> 0x10FFFF): Gc=Cn (Unassigned), Sc=Unknown, Any/Unicode=false, All=true
-    matches!(
+    let matched = matches!(
         kind,
         MiniPropKind::All | MiniPropKind::C | MiniPropKind::Unassigned | MiniPropKind::Unknown
-    )
+    );
+    if matched && !matches!(kind, MiniPropKind::All) {
+        record_non_unicode_prop_warning_cold(cp);
+    }
+    matched
 }
 
 #[inline]
@@ -2642,7 +2734,22 @@ impl<'a> MiniCompiler<'a> {
         lazy: bool,
         possessive: bool,
     ) -> Option<Vec<MiniInst>> {
-        if min_rep > 32766 || max_opt.map(|m| m > 32766 || m < min_rep).unwrap_or(false) {
+        let is_simple_atom = atom.len() == 1
+            && matches!(
+                atom[0],
+                MiniInst::Byte(_)
+                    | MiniInst::ByteCI { .. }
+                    | MiniInst::Char(_)
+                    | MiniInst::CharCI { .. }
+                    | MiniInst::Any { .. }
+                    | MiniInst::Class(_)
+                    | MiniInst::SetExpr(_)
+                    | MiniInst::Shorthand(_)
+                    | MiniInst::ShorthandDefault(_)
+                    | MiniInst::UnicodeProp(..)
+            );
+        let quant_cap = if is_simple_atom { 65534 } else { 32766 };
+        if min_rep > quant_cap || max_opt.map(|m| m > quant_cap || m < min_rep).unwrap_or(false) {
             return None;
         }
         if atom.is_empty() {
@@ -6226,6 +6333,8 @@ impl MiniProg {
         let mut max_len: Option<usize> = Some(0);
         let mut has_end_anchor = false;
         let mut has_abs_end = false;
+        let mut cur_lit: Vec<u8> = Vec::new();
+        let mut req_lits: Vec<Vec<u8>> = Vec::new();
         let mut visited = 0usize;
         while pc < self.code.len() && visited < self.code.len() + 4 {
             visited += 1;
@@ -6247,15 +6356,35 @@ impl MiniProg {
                             }
                         }
                     }
+                    if !cur_lit.is_empty() {
+                        req_lits.push(cur_lit);
+                    }
+                    if !req_lits.is_empty() {
+                        let hay = &text.as_bytes()[start_byte..];
+                        let mut search_from = 0usize;
+                        for needle in &req_lits {
+                            if needle.is_empty() {
+                                continue;
+                            }
+                            let Some(rel) = hay[search_from..]
+                                .windows(needle.len())
+                                .position(|w| w == needle.as_slice())
+                            else {
+                                return true;
+                            };
+                            search_from += rel + needle.len();
+                        }
+                    }
                     return false;
                 }
                 MiniInst::Jump(target) => {
                     pc = *target;
                     continue;
                 }
-                MiniInst::Byte(_) => {
+                MiniInst::Byte(b) => {
                     min_len += 1;
                     max_len = max_len.map(|m| m + 1);
+                    cur_lit.push(*b);
                 }
                 MiniInst::ByteCI { fold_mode, .. } => {
                     min_len += 1;
@@ -6264,11 +6393,16 @@ impl MiniProg {
                     } else {
                         max_len.map(|m| m + 1)
                     };
+                    if !cur_lit.is_empty() {
+                        req_lits.push(std::mem::take(&mut cur_lit));
+                    }
                 }
                 MiniInst::Char(c) => {
-                    let n = c.len_utf8();
-                    min_len += n;
-                    max_len = max_len.map(|m| m + n);
+                    let mut buf = [0u8; 4];
+                    let encoded = c.encode_utf8(&mut buf).as_bytes();
+                    min_len += encoded.len();
+                    max_len = max_len.map(|m| m + encoded.len());
+                    cur_lit.extend_from_slice(encoded);
                 }
                 MiniInst::Any { .. }
                 | MiniInst::Class(_)
@@ -6278,6 +6412,9 @@ impl MiniProg {
                 | MiniInst::UnicodeProp(..) => {
                     min_len += 1;
                     max_len = max_len.map(|m| m + 4);
+                    if !cur_lit.is_empty() {
+                        req_lits.push(std::mem::take(&mut cur_lit));
+                    }
                 }
                 MiniInst::AnchorStart { multiline: false }
                 | MiniInst::AnchorAbsStart
@@ -7339,6 +7476,8 @@ impl MiniProg {
                     let regmark_str = state
                         .regmark
                         .and_then(|id| self.mark_names.get(id as usize).map(|s| s.as_str()));
+                    let _last_closed_guard =
+                        EvalLastClosedGuard::enter(state.last_closed_capture);
                     let step = match ctx.hook.eval_block(
                         *idx,
                         *is_postponed,
@@ -7358,6 +7497,7 @@ impl MiniProg {
                             break 'exec MiniOutcome::Error(e);
                         }
                     };
+                    drop(_last_closed_guard);
                     let mark_len = ctx.marks.len();
                     ctx.marks.push(step.undo_mark);
                     let prev_reg_val = state.last_reg_val;
@@ -7462,6 +7602,8 @@ impl MiniProg {
                     let regmark_str = state
                         .regmark
                         .and_then(|id| self.mark_names.get(id as usize).map(|s| s.as_str()));
+                    let _last_closed_guard =
+                        EvalLastClosedGuard::enter(state.last_closed_capture);
                     let step = match ctx.hook.eval_block(
                         *idx,
                         is_postponed,
@@ -7481,6 +7623,7 @@ impl MiniProg {
                             break 'exec MiniOutcome::Error(e);
                         }
                     };
+                    drop(_last_closed_guard);
                     let mark_len = ctx.marks.len();
                     ctx.marks.push(step.undo_mark);
                     let prev_reg_val = state.last_reg_val;
@@ -10722,7 +10865,11 @@ impl StandaloneUniProp {
             StandaloneUniPropKind::Special(kind) => match_mini_prop_cp(cp, kind, false),
             StandaloneUniPropKind::GcMask(mask) => {
                 let cls = crate::unidata::gc_class_of_cp(cp);
-                (mask & (1u32 << cls)) != 0
+                let ok = (mask & (1u32 << cls)) != 0;
+                if cp > 0x10_FFFF && ok {
+                    record_non_unicode_prop_warning_cold(cp);
+                }
+                ok
             }
             StandaloneUniPropKind::SingleRange(lo, hi) => {
                 if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
@@ -14899,6 +15046,55 @@ mod uniprop_tests {
         assert_eq!(prog_ends.find_all_ends_anchored("aaa", 0, &[]), vec![3, 2, 1]);
         let prog_lazy = try_compile_mini("a+?", (false, false, false, false, false), false).unwrap();
         assert_eq!(prog_lazy.find_all_ends_anchored("aaa", 0, &[]), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn r29_lane3_code_eval_preflight_literal_runs() {
+        struct CountHook {
+            calls: usize,
+        }
+        impl ReEvalHook for CountHook {
+            fn eval_block(
+                &mut self,
+                _idx: u32,
+                _is_postponed: bool,
+                _is_cond: bool,
+                _text: &str,
+                _cur_pos: usize,
+                _match_start: usize,
+                _captures: &[Option<(usize, usize)>],
+                _regmark: Option<&str>,
+            ) -> Result<ReEvalStep, String> {
+                self.calls += 1;
+                Ok(ReEvalStep {
+                    truthy: true,
+                    undo_mark: 0,
+                    postponed_token: None,
+                    new_reg_val_id: None,
+                })
+            }
+            fn match_postponed(
+                &mut self,
+                _token: u64,
+                _text: &str,
+                _cur_pos: usize,
+                _start_byte: usize,
+            ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
+                Ok(None)
+            }
+            fn unwind_to(&mut self, _undo_mark: usize) {}
+            fn commit_mark(&mut self, _undo_mark: usize) {}
+        }
+
+        let prog = try_compile_mini("a\x01REEVAL:0\x01c", (false, false, false, false, false), false).unwrap();
+        for no_hit in ["abc", "axc", "abxc"] {
+            let mut h = CountHook { calls: 0 };
+            assert!(prog.find_from_with_eval(no_hit, 0, &[], &mut h).unwrap().0.is_none());
+            assert_eq!(h.calls, 0, "expected preflight skip on {no_hit}");
+        }
+        let mut h_aac = CountHook { calls: 0 };
+        assert!(prog.find_from_with_eval("aac", 0, &[], &mut h_aac).unwrap().0.is_some());
+        assert!(h_aac.calls >= 1);
     }
 }
 
