@@ -123,6 +123,7 @@ impl VmHotExt for Vm {
                 let has_arg_lvalue_writer = self.has_arg_lvalue_writer;
                 let try_stack = &self.try_stack;
                 let sig_hash_id = self.sig_hash_id;
+                let env_hash_id = self.env_hash_id;
                 let isa_array_mask = self.isa_array_mask;
                 let mut ops_len = ops.len();
                 loop {
@@ -546,7 +547,10 @@ impl VmHotExt for Vm {
                                 None
                             };
                             if let Some(rv) = rv_opt {
-                                if rv.is_heap() {
+                                if let Some(rid) = rv.as_heap() {
+                                    if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. })) {
+                                        break Some(cur_op);
+                                    }
                                     heap.retain(rv);
                                 }
                                 let slot = &mut regs[dst as usize];
@@ -574,7 +578,10 @@ impl VmHotExt for Vm {
                                     } else {
                                         break Some(cur_op);
                                     };
-                                    if rv.is_heap() {
+                                    if let Some(rid) = rv.as_heap() {
+                                        if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. })) {
+                                            break Some(cur_op);
+                                        }
                                         heap.retain(rv);
                                     }
                                     let slot = &mut regs[dst as usize];
@@ -697,7 +704,7 @@ impl VmHotExt for Vm {
                             let tv = regs[target as usize];
                             let vv = regs[val as usize];
                             if let Some(tid) = tv.as_heap().and_then(|id| heap.resolve_hash_id(id)) {
-                                if sig_hash_id == tid {
+                                if tid == sig_hash_id || tid == env_hash_id {
                                     break Some(cur_op);
                                 }
                                 let done_old = if kv.is_small_str() {
@@ -843,7 +850,7 @@ impl VmHotExt for Vm {
                             let tv = regs[target as usize];
                             let vv = regs[val as usize];
                             if let Some(id) = tv.as_heap() {
-                                if id == sig_hash_id {
+                                if id == sig_hash_id || id == env_hash_id {
                                     break Some(cur_op);
                                 }
                                 if kv.is_small_str() {
@@ -864,7 +871,7 @@ impl VmHotExt for Vm {
                                         _ => None,
                                     };
                                     if let Some(tid) = ref_tid {
-                                        if tid == sig_hash_id {
+                                        if tid == sig_hash_id || tid == env_hash_id {
                                             break Some(cur_op);
                                         }
                                         let old = if let Some(HeapObj::Hash(m)) = heap.get_mut(tid) {
@@ -883,7 +890,7 @@ impl VmHotExt for Vm {
                                         continue;
                                     }
                                 } else if let Some(kid) = kv.as_heap() {
-                                    if heap.resolve_hash_id(id) == Some(sig_hash_id) {
+                                    if matches!(heap.resolve_hash_id(id), Some(h) if h == sig_hash_id || h == env_hash_id) {
                                         break Some(cur_op);
                                     }
                                     if let Some(old) = heap.hash_set_by_str_id(id, kid, vv) {
@@ -2069,7 +2076,7 @@ impl VmHotExt for Vm {
                             };
                             let tv = regs[target as usize];
                             if let Some(id) = tv.as_heap() {
-                                if id == sig_hash_id || heap.resolve_hash_id(id) == Some(sig_hash_id) {
+                                if id == sig_hash_id || id == env_hash_id || matches!(heap.resolve_hash_id(id), Some(h) if h == sig_hash_id || h == env_hash_id) {
                                     break Some(cur_op);
                                 }
                                 let old_v = if kv.is_small_str() {
@@ -2156,7 +2163,7 @@ impl VmHotExt for Vm {
                             if !has_tied_containers
                                 && !has_overloads
                                 && !has_stash_hashes
-                                && fast_hash_add_val(heap, regs, sig_hash_id, target, key, rhs, dst, want_val)
+                                && fast_hash_add_val(heap, regs, sig_hash_id, env_hash_id, target, key, rhs, dst, want_val)
                             {
                                 continue;
                             }
@@ -8499,6 +8506,7 @@ fn fast_hash_add_val(
     heap: &mut Heap,
     regs: &mut [Value],
     sig_hash_id: GcId,
+    env_hash_id: GcId,
     target: Reg,
     key: Reg,
     rhs: Reg,
@@ -8509,7 +8517,7 @@ fn fast_hash_add_val(
     let kv = regs[key as usize];
     let rv = regs[rhs as usize];
     if let (Some(id), Some(delta)) = (tv.as_heap(), fast_val_as_i48(rv, heap)) {
-        if id == sig_hash_id || heap.resolve_hash_id(id) == Some(sig_hash_id) {
+        if id == sig_hash_id || id == env_hash_id || matches!(heap.resolve_hash_id(id), Some(h) if h == sig_hash_id || h == env_hash_id) {
             return false;
         }
         let old_v = if kv.is_small_str() {
