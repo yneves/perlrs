@@ -11962,6 +11962,8 @@ impl Vm {
                 let ov_opt = self.resolve_overload_container(v, false)?;
                 let tgt = ov_opt.unwrap_or(v);
                 let mut out = String::new();
+                let mut qr_joined: Option<Value> = None;
+                let check_qr = !self.heap.qr_code_closures.is_empty() || !self.qr_interp_closures.is_empty();
                 if let Some(id) = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap()) {
                     if let Some(tie_obj) = self.tied_arrays.get_live(id, &self.heap) {
                         let len = match self.call_tied_container_method(tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
@@ -11977,6 +11979,12 @@ impl Vm {
                             }
                             None => 0,
                         };
+                        if check_qr {
+                            if let Some(rv) = self.join_tied_array_qr_cold(tie_obj, len, &sep, ov_opt)? {
+                                self.set_reg_owned(base, dst, rv);
+                                return Ok(());
+                            }
+                        }
                         for i in 0..len {
                             if i > 0 {
                                 out.push_str(&sep);
@@ -11991,40 +11999,45 @@ impl Vm {
                             self.heap.release(elem);
                         }
                     } else if let Some(HeapObj::Array(a)) = self.heap.get(id) {
-                        let has_lv = a.iter().any(|item| {
-                            item.as_heap().is_some_and(|eid| {
-                                matches!(
-                                    self.heap.get(eid),
-                                    Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
-                                )
-                            })
-                        });
-                        if has_lv || !self.overloads.is_empty() {
+                        if check_qr && a.iter().any(|&item| self.val_has_qr_closures(item)) {
                             let items = a.clone();
-                            for &it in &items {
-                                self.heap.retain(it);
-                            }
-                            for (idx, item) in items.into_iter().enumerate() {
-                                if idx > 0 {
-                                    out.push_str(&sep);
-                                }
-                                let v = self.deref_lvalue_owned(item)?;
-                                self.heap.release(item);
-                                if !self.overloads.is_empty() && self.is_overloaded(v) {
-                                    let s = self.overload_to_perl_string(v);
-                                    self.heap.release(v);
-                                    out.push_str(&s?);
-                                } else {
-                                    out.push_str(&v.to_perl_string(&self.heap, &self.interner));
-                                    self.heap.release(v);
-                                }
-                            }
+                            qr_joined = self.join_slice_qr_cold(&items, &sep)?;
                         } else {
-                            for (idx, item) in a.iter().enumerate() {
-                                if idx > 0 {
-                                    out.push_str(&sep);
+                            let has_lv = a.iter().any(|item| {
+                                item.as_heap().is_some_and(|eid| {
+                                    matches!(
+                                        self.heap.get(eid),
+                                        Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+                                    )
+                                })
+                            });
+                            if has_lv || !self.overloads.is_empty() {
+                                let items = a.clone();
+                                for &it in &items {
+                                    self.heap.retain(it);
                                 }
-                                out.push_str(&item.to_perl_string(&self.heap, &self.interner));
+                                for (idx, item) in items.into_iter().enumerate() {
+                                    if idx > 0 {
+                                        out.push_str(&sep);
+                                    }
+                                    let v = self.deref_lvalue_owned(item)?;
+                                    self.heap.release(item);
+                                    if !self.overloads.is_empty() && self.is_overloaded(v) {
+                                        let s = self.overload_to_perl_string(v);
+                                        self.heap.release(v);
+                                        out.push_str(&s?);
+                                    } else {
+                                        out.push_str(&v.to_perl_string(&self.heap, &self.interner));
+                                        self.heap.release(v);
+                                    }
+                                }
+                            } else {
+                                for (idx, item) in a.iter().enumerate() {
+                                    if idx > 0 {
+                                        out.push_str(&sep);
+                                    }
+                                    out.push_str(&item.to_perl_string(&self.heap, &self.interner));
+                                }
                             }
                         }
                     }
@@ -12032,7 +12045,10 @@ impl Vm {
                 if let Some(ov) = ov_opt {
                     self.heap.release(ov);
                 }
-                let sv = self.heap.alloc_str(out);
+                let sv = match qr_joined {
+                    Some(qv) => qv,
+                    None => self.heap.alloc_str(out),
+                };
                 self.set_reg_owned(base, dst, sv);
             }
             Op::HashToList { arr_or_hash } => {
@@ -25086,6 +25102,11 @@ impl Vm {
         let need_match_vars = self.uses_match_vars;
         let default_utf8 = self.match_default_is_utf8(&rx, tv_in, None);
         Self::set_default_match_is_utf8_hook(default_utf8);
+        let tied_hash_repl = if !rx.has_code_eval() && !self.tied_hashes.is_empty() && repl_ov_str.is_none() && cap_alias_repl.is_none() {
+            self.resolve_subst_tied_hash_repl_cold(fid, ip, base, repl_reg)
+        } else {
+            None
+        };
         let (new_text_opt, count, match_info) = if rx.has_code_eval() {
             let text_s = text_ref.to_owned();
             let repl_s = repl_ref.to_owned();
@@ -25122,6 +25143,10 @@ impl Vm {
             Self::set_default_match_is_utf8_hook(true);
             let (nt, cnt) = r?;
             (if cnt > 0 { Some(nt) } else { None }, cnt, None)
+        } else if let Some((tie_obj, key_val)) = tied_hash_repl {
+            let text_s = text_ref.to_owned();
+            let r = self.exec_subst_tied_hash_repl_cold(&rx, &text_s, subst_start_pos, tie_obj, key_val, &mut repl_ov_tainted)?;
+            r
         } else if subst_start_pos > 0 {
             let start_pos = subst_start_pos.min(text_ref.len());
             let mut last_caps = std::mem::take(&mut self.last_captures);
@@ -37660,6 +37685,205 @@ impl Vm {
         } else {
             None
         }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn join_slice_qr_cold(&mut self, items: &[Value], sep: &str) -> VmResult<Option<Value>> {
+        for &it in items {
+            self.heap.retain(it);
+        }
+        let sep_v = self.heap.alloc_str(sep.to_owned());
+        let mut vals: Vec<Value> = Vec::with_capacity(items.len() * 2);
+        for (i, &it) in items.iter().enumerate() {
+            if i > 0 {
+                vals.push(sep_v);
+            }
+            vals.push(it);
+        }
+        let res = self.concat_overload_or_qr_for_regex_cold(&vals);
+        self.heap.release(sep_v);
+        for &it in items {
+            if it.is_heap() {
+                self.heap.release(it);
+            }
+        }
+        match res {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[inline(never)]
+    fn join_tied_array_qr_cold(
+        &mut self,
+        tie_obj: Value,
+        len: usize,
+        sep: &str,
+        ov_opt: Option<Value>,
+    ) -> VmResult<Option<Value>> {
+        let mut items: Vec<Value> = Vec::with_capacity(len);
+        let mut has_qr = false;
+        for i in 0..len {
+            let iv = Value::from_i64(i as i64, &mut self.heap);
+            let elem = match self.call_tied_container_method(tie_obj, SymId::FETCH, &[iv], Context::Scalar) {
+                Some(res) => res?,
+                None => Value::UNDEF,
+            };
+            self.heap.release(iv);
+            if !has_qr && self.val_has_qr_closures(elem) {
+                has_qr = true;
+            }
+            items.push(elem);
+        }
+        if has_qr {
+            let sep_v = self.heap.alloc_str(sep.to_owned());
+            let mut vals: Vec<Value> = Vec::with_capacity(items.len() * 2);
+            for (i, &it) in items.iter().enumerate() {
+                if i > 0 {
+                    vals.push(sep_v);
+                }
+                vals.push(it);
+            }
+            let res = self.concat_overload_or_qr_for_regex_cold(&vals);
+            self.heap.release(sep_v);
+            for it in items {
+                if it.is_heap() {
+                    self.heap.release(it);
+                }
+            }
+            if let Some(ov) = ov_opt {
+                self.heap.release(ov);
+            }
+            return match res {
+                Some(r) => Ok(Some(r?)),
+                None => Ok(None),
+            };
+        }
+        let mut out = String::new();
+        for (i, elem) in items.into_iter().enumerate() {
+            if i > 0 {
+                out.push_str(sep);
+            }
+            out.push_str(&elem.to_perl_string(&self.heap, &self.interner));
+            self.heap.release(elem);
+        }
+        if let Some(ov) = ov_opt {
+            self.heap.release(ov);
+        }
+        Ok(Some(self.heap.alloc_str(out)))
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    fn resolve_subst_tied_hash_repl_cold(&self, fid: usize, ip: usize, base: usize, repl_reg: Reg) -> Option<(Value, Value)> {
+        let ops = &self.subs.get(fid)?.ops;
+        let mut cur = repl_reg;
+        let mut limit = ip.saturating_sub(1).min(ops.len());
+        for _ in 0..8 {
+            let lo = limit.saturating_sub(16);
+            let mut found = None;
+            for j in (lo..limit).rev() {
+                if Self::op_writes_reg(&ops[j], cur) {
+                    found = Some(j);
+                    break;
+                }
+            }
+            let j = found?;
+            match ops[j] {
+                Op::Move { dst, src } if dst == cur => {
+                    cur = src;
+                    limit = j;
+                }
+                Op::ConcatRange { dst, start, count: 1, .. } if dst == cur => {
+                    cur = start;
+                    limit = j;
+                }
+                Op::IndexGet { dst, target, key, is_hash: true } if dst == cur => {
+                    let mut tgt = self.reg_at(base + target as usize);
+                    if let Some(cid) = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap()) {
+                        if let Some(HeapObj::ScalarCell(inner)) = self.heap.get(cid) {
+                            tgt = *inner;
+                        }
+                    }
+                    let id = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap())?;
+                    let tie_obj = self.tied_hashes.get_live(id, &self.heap)?;
+                    let kv = self.reg_at(base + key as usize);
+                    return Some((tie_obj, kv));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    fn exec_subst_tied_hash_repl_cold(
+        &mut self,
+        rx: &CompiledRegex,
+        text: &str,
+        start_pos: usize,
+        tie_obj: Value,
+        key_val: Value,
+        repl_tainted: &mut bool,
+    ) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
+        self.heap.retain(tie_obj);
+        self.heap.retain(key_val);
+        let mut out = String::with_capacity(text.len());
+        let mut pos = start_pos.min(text.len());
+        let mut copy_from = 0usize;
+        let mut count = 0usize;
+        let mut err: Option<String> = None;
+        loop {
+            let Some(m) = rx.find_from(text, pos) else {
+                break;
+            };
+            let (ms, me) = m.full_span;
+            self.record_match(text, &m, rx.flags.preserve_match);
+            let fetched = match self.call_tied_container_method(tie_obj, SymId::FETCH, &[key_val], Context::Scalar) {
+                Some(Ok(v)) => v,
+                Some(Err(e)) => {
+                    err = Some(e);
+                    break;
+                }
+                None => Value::UNDEF,
+            };
+            if self.taint_mode != 0 && self.is_value_tainted(fetched) {
+                *repl_tainted = true;
+            }
+            let rstr = fetched.to_perl_string(&self.heap, &self.interner).into_owned();
+            if fetched.is_heap() {
+                self.heap.release(fetched);
+            }
+            out.push_str(&text[copy_from..ms]);
+            out.push_str(&rstr);
+            copy_from = me;
+            count += 1;
+            if !rx.flags.global {
+                break;
+            }
+            if me == ms {
+                if me >= text.len() {
+                    break;
+                }
+                let step = text[me..].chars().next().map_or(1, |c| c.len_utf8());
+                pos = me + step;
+            } else {
+                pos = me;
+            }
+        }
+        self.heap.release(key_val);
+        self.heap.release(tie_obj);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if count == 0 {
+            return Ok((None, 0, None));
+        }
+        out.push_str(&text[copy_from..]);
+        Ok((Some(out), count, None))
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
