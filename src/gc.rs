@@ -13,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use rustc_hash::FxHashMap;
 
 use crate::intern::SymId;
-use crate::regex_engine::CompiledRegex;
+use crate::regex_engine::{CompiledRegex, RegexFlags};
 use crate::value::Value;
 
 /// Stable index into `Heap::slots`.
@@ -1350,22 +1350,143 @@ impl IoObj {
             for &b in slice {
                 dst.push(b as char);
             }
-        } else if let Ok(s) = std::str::from_utf8(slice) {
-            dst.push_str(s);
         } else {
-            if utf8_layer {
-                if let Err(e) = std::str::from_utf8(slice) {
-                    if bad_utf8.is_none() {
+            match std::str::from_utf8(slice) {
+                Ok(s) => dst.push_str(s),
+                Err(e) => {
+                    if utf8_layer && bad_utf8.is_none() {
                         *bad_utf8 = slice.get(e.valid_up_to()).copied();
+                    }
+                    dst.push_str(&String::from_utf8_lossy(slice));
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub(crate) fn clone_for_snapshot_cold(&self) -> Self {
+        let inner = match &self.inner {
+            IoInner::Stdin => IoInner::Stdin,
+            IoInner::Stdout => IoInner::Stdout,
+            IoInner::Stderr => IoInner::Stderr,
+            IoInner::InMemoryRead(c) => {
+                let mut nc = Cursor::new(c.get_ref().clone());
+                nc.set_position(c.position());
+                IoInner::InMemoryRead(nc)
+            }
+            IoInner::InMemoryWrite(buf, cell) => IoInner::InMemoryWrite(buf.clone(), *cell),
+            IoInner::InMemoryRw(c, cell) => {
+                let mut nc = Cursor::new(c.get_ref().clone());
+                nc.set_position(c.position());
+                IoInner::InMemoryRw(nc, *cell)
+            }
+            IoInner::DirRead(entries, idx) => IoInner::DirRead(entries.clone(), *idx),
+            IoInner::PipeRead(_, _) | IoInner::PipeWrite(_, _) | IoInner::Closed => IoInner::Closed,
+            IoInner::File(f) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    match f.try_clone() {
+                        Ok(cf) => IoInner::File(cf),
+                        Err(_) => IoInner::Closed,
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = f;
+                    IoInner::Closed
+                }
+            }
+            IoInner::ReadBuf(r) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    match r.get_ref().try_clone() {
+                        Ok(cf) => IoInner::ReadBuf(BufReader::new(cf)),
+                        Err(_) => IoInner::Closed,
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = r;
+                    IoInner::Closed
+                }
+            }
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::RawFd {
+                fd,
+                readable,
+                writable,
+                owned,
+            } => {
+                if *owned && *fd > 2 {
+                    match crate::platform::os_dup(*fd) {
+                        Ok(new_fd) => IoInner::RawFd {
+                            fd: new_fd,
+                            readable: *readable,
+                            writable: *writable,
+                            owned: true,
+                        },
+                        Err(_) => IoInner::Closed,
+                    }
+                } else {
+                    IoInner::RawFd {
+                        fd: *fd,
+                        readable: *readable,
+                        writable: *writable,
+                        owned: false,
                     }
                 }
             }
-            dst.push_str(&String::from_utf8_lossy(slice));
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpListener(l) => match l.try_clone() {
+                Ok(cl) => IoInner::TcpListener(cl),
+                Err(_) => IoInner::Closed,
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            IoInner::TcpStream(s) => match s.try_clone() {
+                Ok(cs) => IoInner::TcpStream(cs),
+                Err(_) => IoInner::Closed,
+            },
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixListener(l) => match l.try_clone() {
+                Ok(cl) => IoInner::UnixListener(cl),
+                Err(_) => IoInner::Closed,
+            },
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            IoInner::UnixStream(s) => match s.try_clone() {
+                Ok(cs) => IoInner::UnixStream(cs),
+                Err(_) => IoInner::Closed,
+            },
+        };
+        let is_closed = matches!(inner, IoInner::Closed);
+        Self {
+            inner,
+            lineno: self.lineno,
+            eof: if is_closed { true } else { self.eof },
+            autoflush: self.autoflush,
+            binmode: self.binmode,
+            utf8_layer: self.utf8_layer,
+            crlf_layer: self.crlf_layer,
+            layers: self.layers.clone(),
+            name: self.name.clone(),
+            mode: self.mode.clone(),
+            pushback: if is_closed { String::new() } else { self.pushback.clone() },
+            raw_buf: if is_closed { Vec::new() } else { self.raw_buf.clone() },
+            raw_pos: if is_closed { 0 } else { self.raw_pos },
+            raw_is_ascii: if is_closed { false } else { self.raw_is_ascii },
+            is_eof_reached: if is_closed { true } else { self.is_eof_reached },
+            had_read: self.had_read,
+            read_chunk_cap: self.read_chunk_cap,
+            last_bad_utf8_byte: self.last_bad_utf8_byte,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_perms: None,
         }
     }
 
     /// Read one record delimited by `irs` (`None` = slurp mode, `Some("")` = paragraph mode).
     pub fn read_record(&mut self, irs: Option<&str>) -> std::io::Result<Option<String>> {
+        self.last_bad_utf8_byte = None;
         // Slurp mode ($/ = undef)
         if irs.is_none() {
             let was_eof = self.eof || self.is_eof_reached;
@@ -1641,8 +1762,68 @@ impl IoObj {
     /// Returns `Ok(true)` if a line was read, `Ok(false)` on EOF.
     pub fn read_line_into(&mut self, dst: &mut String) -> std::io::Result<bool> {
         dst.clear();
+        self.last_bad_utf8_byte = None;
+        let mut pending_utf8 = [0u8; 4];
+        let mut pending_len = 0usize;
         loop {
             if self.raw_pos < self.raw_buf.len() {
+                if pending_len > 0 {
+                    let avail = &self.raw_buf[self.raw_pos..];
+                    let take_more = (4 - pending_len).min(avail.len());
+                    let mut combined = [0u8; 4];
+                    combined[..pending_len].copy_from_slice(&pending_utf8[..pending_len]);
+                    combined[pending_len..pending_len + take_more]
+                        .copy_from_slice(&avail[..take_more]);
+                    let comb_slice = &combined[..pending_len + take_more];
+                    match std::str::from_utf8(comb_slice) {
+                        Ok(s) => {
+                            let first_ch = s.chars().next().unwrap();
+                            let ch_len = first_ch.len_utf8();
+                            dst.push(first_ch);
+                            self.raw_pos += ch_len - pending_len;
+                            pending_len = 0;
+                        }
+                        Err(e) => {
+                            if e.valid_up_to() > 0 {
+                                let valid = unsafe {
+                                    std::str::from_utf8_unchecked(&comb_slice[..e.valid_up_to()])
+                                };
+                                let first_ch = valid.chars().next().unwrap();
+                                let ch_len = first_ch.len_utf8();
+                                dst.push(first_ch);
+                                self.raw_pos += ch_len - pending_len;
+                                pending_len = 0;
+                            } else if let Some(elen) = e.error_len() {
+                                if self.utf8_layer && self.last_bad_utf8_byte.is_none() {
+                                    self.last_bad_utf8_byte = Some(comb_slice[0]);
+                                }
+                                dst.push('\u{FFFD}');
+                                if elen < pending_len {
+                                    pending_utf8.copy_within(elen..pending_len, 0);
+                                    pending_len -= elen;
+                                } else {
+                                    self.raw_pos += elen - pending_len;
+                                    pending_len = 0;
+                                }
+                            } else {
+                                // Still incomplete after consuming all available bytes from this tiny chunk.
+                                pending_utf8[pending_len..pending_len + take_more]
+                                    .copy_from_slice(&avail[..take_more]);
+                                pending_len += take_more;
+                                self.raw_pos += take_more;
+                            }
+                        }
+                    }
+                    if self.raw_pos >= self.raw_buf.len() {
+                        self.raw_buf.clear();
+                        self.raw_pos = 0;
+                        self.raw_is_ascii = false;
+                        continue;
+                    }
+                    if pending_len > 0 {
+                        continue;
+                    }
+                }
                 let avail = &self.raw_buf[self.raw_pos..];
                 if let Some(pos) = memchr::memchr(b'\n', avail) {
                     let take = pos + 1;
@@ -1669,27 +1850,60 @@ impl IoObj {
                 let is_raw = self.is_raw_layer();
                 let raw_is_ascii = self.raw_is_ascii;
                 let utf8_layer = self.utf8_layer;
-                Self::push_decoded_slice_parts(
-                    raw_is_ascii,
-                    is_raw,
-                    utf8_layer,
-                    &mut self.last_bad_utf8_byte,
-                    dst,
-                    &self.raw_buf[self.raw_pos..],
-                );
+                if raw_is_ascii || is_raw {
+                    Self::push_decoded_slice_parts(
+                        raw_is_ascii,
+                        is_raw,
+                        utf8_layer,
+                        &mut self.last_bad_utf8_byte,
+                        dst,
+                        &self.raw_buf[self.raw_pos..],
+                    );
+                } else {
+                    let mut rem = &self.raw_buf[self.raw_pos..];
+                    while !rem.is_empty() {
+                        match std::str::from_utf8(rem) {
+                            Ok(s) => {
+                                dst.push_str(s);
+                                break;
+                            }
+                            Err(e) => {
+                                if e.valid_up_to() > 0 {
+                                    dst.push_str(unsafe {
+                                        std::str::from_utf8_unchecked(&rem[..e.valid_up_to()])
+                                    });
+                                }
+                                match e.error_len() {
+                                    Some(elen) => {
+                                        if utf8_layer && self.last_bad_utf8_byte.is_none() {
+                                            self.last_bad_utf8_byte = Some(rem[e.valid_up_to()]);
+                                        }
+                                        dst.push('\u{FFFD}');
+                                        rem = &rem[e.valid_up_to() + elen..];
+                                    }
+                                    None => {
+                                        let tail = &rem[e.valid_up_to()..];
+                                        pending_len = tail.len();
+                                        pending_utf8[..pending_len].copy_from_slice(tail);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.raw_buf.clear();
                 self.raw_pos = 0;
                 self.raw_is_ascii = false;
             }
-            if self.is_eof_reached {
-                self.eof = true;
-                if dst.is_empty() {
-                    return Ok(false);
+            if self.is_eof_reached || self.fill_raw_buf()? == 0 {
+                if pending_len > 0 {
+                    if self.utf8_layer && self.last_bad_utf8_byte.is_none() {
+                        self.last_bad_utf8_byte = Some(pending_utf8[0]);
+                    }
+                    dst.push('\u{FFFD}');
                 }
-                self.lineno += 1; self.had_read = true;
-                return Ok(true);
-            }
-            if self.fill_raw_buf()? == 0 {
+                self.eof = true;
                 if dst.is_empty() {
                     return Ok(false);
                 }
@@ -1701,6 +1915,7 @@ impl IoObj {
 
     /// Read up to `max_chars` UTF-8 characters on a `:utf8` handle, returning `(text, all_valid_utf8)`.
     pub fn read_n_utf8_chars(&mut self, max_chars: usize) -> std::io::Result<Option<(String, bool)>> {
+        self.last_bad_utf8_byte = None;
         if max_chars == 0 {
             return Ok(None);
         }
@@ -1736,10 +1951,15 @@ impl IoObj {
             };
             if avail.len() < need && !self.is_eof_reached {
                 let mut rem = avail.to_vec();
-                let extra = self.read_some(4096)?;
-                if extra.is_empty() {
-                    self.is_eof_reached = true;
-                } else {
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.raw_is_ascii = false;
+                while rem.len() < need && !self.is_eof_reached {
+                    let extra = self.read_some(4096)?;
+                    if extra.is_empty() {
+                        self.is_eof_reached = true;
+                        break;
+                    }
                     rem.extend_from_slice(&extra);
                 }
                 self.raw_is_ascii = rem.is_ascii();
@@ -1777,6 +1997,7 @@ impl IoObj {
 
     /// Read up to `max_bytes` raw bytes (or `max_bytes` UTF-8 chars when `:utf8` layer is active; used for `$/ = \N`).
     pub fn read_n_bytes(&mut self, max_bytes: usize) -> std::io::Result<Option<String>> {
+        self.last_bad_utf8_byte = None;
         if max_bytes == 0 {
             return Ok(None);
         }
@@ -3845,6 +4066,39 @@ impl PerlHash {
                 am.insert(&k, v);
             }
             PerlHash::Map(am)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub(crate) fn clone_cold(&self) -> Self {
+        match self {
+            PerlHash::Small { entries, len } => PerlHash::Small {
+                entries: *entries,
+                len: *len,
+            },
+            PerlHash::SmallKeys(m) => PerlHash::SmallKeys(SmallKeyMap {
+                slots: m.slots.clone(),
+                mask: m.mask,
+                shift: m.shift,
+                len: m.len,
+            }),
+            PerlHash::MedKeys(m) => PerlHash::MedKeys(MedKeyMap {
+                slots: m.slots.clone(),
+                mask: m.mask,
+                shift: m.shift,
+                len: m.len,
+                last_idx: std::cell::Cell::new(m.last_idx.get()),
+            }),
+            PerlHash::Map(m) => PerlHash::Map(ArenaStrMap {
+                slots: m.slots.clone(),
+                arena: m.arena.clone(),
+                mask: m.mask,
+                shift: m.shift,
+                len: m.len,
+                dead_bytes: m.dead_bytes,
+            }),
         }
     }
 }
@@ -6149,5 +6403,501 @@ impl Heap {
 
     pub fn purple_len(&self) -> usize {
         self.purple_roots.len()
+    }
+
+    /// Capture a slot-preserving, `Send` snapshot of the entire heap for spawning an
+    /// isolated concurrent OS thread (zero `GcId`/generation remapping required).
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn snapshot_cold(&self) -> HeapSnapshot {
+        let mut slots = Vec::with_capacity(self.slots.len());
+        for slot_opt in &self.slots {
+            let snap_slot = slot_opt.as_ref().map(|slot| {
+                let obj = match &slot.obj {
+                    HeapObj::Str(s) => SnapObj::Str(s.clone()),
+                    HeapObj::DualVar { num, iv, str_val } => SnapObj::DualVar {
+                        num: *num,
+                        iv: *iv,
+                        str_val: str_val.clone(),
+                    },
+                    HeapObj::BigInt(n) => SnapObj::BigInt(*n),
+                    HeapObj::ScalarCell(v) => SnapObj::ScalarCell(*v),
+                    HeapObj::Ref(t) => SnapObj::Ref(*t),
+                    HeapObj::WeakRef(t, gen) => SnapObj::WeakRef(*t, *gen),
+                    HeapObj::Array(arr) => SnapObj::Array(arr.clone()),
+                    HeapObj::Hash(h) => SnapObj::Hash(h.clone_cold()),
+                    HeapObj::Closure {
+                        func_id,
+                        upvalues,
+                        package,
+                    } => SnapObj::Closure {
+                        func_id: *func_id,
+                        upvalues: upvalues.clone(),
+                        package: *package,
+                    },
+                    HeapObj::Glob(g) => SnapObj::Glob(GlobObj {
+                        package: g.package,
+                        name: g.name,
+                        scalar: g.scalar,
+                        array: g.array,
+                        hash: g.hash,
+                        code: g.code,
+                        io: g.io,
+                    }),
+                    HeapObj::Io(io) => SnapObj::Io(Box::new(io.clone_for_snapshot_cold())),
+                    HeapObj::Regex(rc) => SnapObj::Regex {
+                        pattern: rc.pattern.clone(),
+                        flags: rc.flags,
+                    },
+                    HeapObj::LvalueElem {
+                        container,
+                        key,
+                        is_hash,
+                    } => SnapObj::LvalueElem {
+                        container: *container,
+                        key: *key,
+                        is_hash: *is_hash,
+                    },
+                    HeapObj::LvalueSubstr {
+                        target,
+                        offset,
+                        len,
+                        is_vec,
+                    } => SnapObj::LvalueSubstr {
+                        target: *target,
+                        offset: *offset,
+                        len: *len,
+                        is_vec: *is_vec,
+                    },
+                };
+                SnapSlot {
+                    header: slot.header,
+                    obj,
+                }
+            });
+            slots.push(snap_slot);
+        }
+        HeapSnapshot {
+            slots,
+            free_list: self.free_list.clone(),
+            generations: self.generations.clone(),
+            purple_roots: self.purple_roots.clone(),
+            cycle_threshold: self.cycle_threshold,
+            dead_purple_hint: self.dead_purple_hint,
+            has_any_destroy: self.has_any_destroy,
+            pending_destroys: self.pending_destroys.clone(),
+            stats: self.stats,
+        }
+    }
+
+    /// Reconstruct a `Heap` from a `Send` `HeapSnapshot`, preserving exact
+    /// `(GcId, generation, refcnt, ObjHeader flags/ascii_state, blessed)` for every slot.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn from_snapshot_cold(snap: HeapSnapshot) -> Self {
+        let mut slots = Vec::with_capacity(snap.slots.len());
+        let mut live_string_bytes = 0u64;
+        for snap_opt in snap.slots {
+            let slot_opt = snap_opt.map(|ss| {
+                let obj = match ss.obj {
+                    SnapObj::Str(s) => {
+                        live_string_bytes += s.capacity() as u64;
+                        HeapObj::Str(s)
+                    }
+                    SnapObj::DualVar { num, iv, str_val } => {
+                        HeapObj::DualVar { num, iv, str_val }
+                    }
+                    SnapObj::BigInt(n) => HeapObj::BigInt(n),
+                    SnapObj::ScalarCell(v) => HeapObj::ScalarCell(v),
+                    SnapObj::Ref(t) => HeapObj::Ref(t),
+                    SnapObj::WeakRef(t, gen) => HeapObj::WeakRef(t, gen),
+                    SnapObj::Array(arr) => HeapObj::Array(arr),
+                    SnapObj::Hash(h) => HeapObj::Hash(h),
+                    SnapObj::Closure {
+                        func_id,
+                        upvalues,
+                        package,
+                    } => HeapObj::Closure {
+                        func_id,
+                        upvalues,
+                        package,
+                    },
+                    SnapObj::Glob(g) => HeapObj::Glob(g),
+                    SnapObj::Io(io) => HeapObj::Io(io),
+                    SnapObj::Regex { pattern, flags } => {
+                        let compiled = CompiledRegex::compile(&pattern, flags).unwrap_or_else(|_| {
+                            CompiledRegex::compile("", RegexFlags::default())
+                                .expect("empty regex must compile")
+                        });
+                        HeapObj::Regex(Rc::new(compiled))
+                    }
+                    SnapObj::LvalueElem {
+                        container,
+                        key,
+                        is_hash,
+                    } => HeapObj::LvalueElem {
+                        container,
+                        key,
+                        is_hash,
+                    },
+                    SnapObj::LvalueSubstr {
+                        target,
+                        offset,
+                        len,
+                        is_vec,
+                    } => HeapObj::LvalueSubstr {
+                        target,
+                        offset,
+                        len,
+                        is_vec,
+                    },
+                };
+                Slot {
+                    header: ss.header,
+                    obj,
+                }
+            });
+            slots.push(slot_opt);
+        }
+        let mut stats = snap.stats;
+        stats.live_string_bytes = live_string_bytes;
+        Self {
+            slots,
+            free_list: snap.free_list,
+            generations: snap.generations,
+            free_strings: Vec::new(),
+            free_vecs: Vec::new(),
+            free_gcid_vecs: Vec::new(),
+            purple_roots: snap.purple_roots,
+            ring_refs: Vec::new(),
+            ring_containers: Vec::new(),
+            ring_leaves: Vec::new(),
+            ring_tmp: Vec::new(),
+            gc_live_roots: Vec::new(),
+            gc_deferred: Vec::new(),
+            gc_stack: Vec::new(),
+            gc_kids: Vec::new(),
+            gc_black: Vec::new(),
+            gc_white: Vec::new(),
+            gc_ext: Vec::new(),
+            cycle_threshold: snap.cycle_threshold,
+            dead_purple_hint: snap.dead_purple_hint,
+            utf8_cursor: (u32::MAX, 0, 0, 0),
+            has_any_destroy: snap.has_any_destroy,
+            pending_destroys: snap.pending_destroys,
+            stats,
+        }
+    }
+}
+
+enum SnapObj {
+    Str(String),
+    DualVar {
+        num: f64,
+        iv: Option<i64>,
+        str_val: String,
+    },
+    BigInt(i128),
+    ScalarCell(Value),
+    Ref(GcId),
+    WeakRef(GcId, u32),
+    Array(Vec<Value>),
+    Hash(PerlHash),
+    Closure {
+        func_id: u32,
+        upvalues: Vec<GcId>,
+        package: SymId,
+    },
+    Glob(GlobObj),
+    Io(Box<IoObj>),
+    Regex {
+        pattern: String,
+        flags: RegexFlags,
+    },
+    LvalueElem {
+        container: GcId,
+        key: Value,
+        is_hash: bool,
+    },
+    LvalueSubstr {
+        target: GcId,
+        offset: i64,
+        len: Option<i64>,
+        is_vec: bool,
+    },
+}
+
+struct SnapSlot {
+    header: ObjHeader,
+    obj: SnapObj,
+}
+
+/// `Send` slot-preserving snapshot of a `Heap` for spawning concurrent OS threads.
+pub struct HeapSnapshot {
+    slots: Vec<Option<SnapSlot>>,
+    free_list: Vec<u32>,
+    generations: Vec<u32>,
+    purple_roots: Vec<GcId>,
+    cycle_threshold: usize,
+    dead_purple_hint: u32,
+    has_any_destroy: bool,
+    pending_destroys: Vec<PendingDestroy>,
+    stats: GcStats,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn heap_snapshot_is_send_and_preserves_slots_flags_weakrefs_and_regex() {
+        assert_send::<HeapSnapshot>();
+
+        let mut heap = Heap::new();
+
+        // Allocate & free slot 0 so we have a hole + bumped generation in `free_list`/`generations`.
+        let freed_id = heap.alloc(HeapObj::Str("ephemeral_long_string_value".to_owned()));
+        let freed_gen = heap.slot_gen(freed_id);
+        let dead_weak_val = heap.alloc_weak_ref(freed_id);
+        let dead_weak_id = dead_weak_val.as_heap().unwrap();
+        heap.release_id(freed_id);
+        assert!(!heap.is_alive_gen(freed_id, freed_gen));
+
+        // Live string with VSTRING + UTF8 + TAINTED flags + cached ascii_state + blessed + rc=2.
+        // Reuses `freed_id` with a bumped generation, keeping `dead_weak_id` dead via gen guard.
+        let flagged_id = heap.alloc(HeapObj::Str("v5.40.0_long_string".to_owned()));
+        assert_eq!(flagged_id, freed_id);
+        heap.set_vstring(flagged_id, true);
+        heap.set_utf8_flag(flagged_id, true);
+        heap.set_tainted(flagged_id, true);
+        heap.set_blessed(flagged_id, Some(SymId::UNIVERSAL));
+        let _ = heap.str_encoding_state(flagged_id); // caches ascii_state = 1 (after set_blessed/slot_mut)
+        heap.retain_id(flagged_id);
+        let flagged_gen = heap.slot_gen(flagged_id);
+        assert_ne!(flagged_gen, freed_gen);
+        let live_weak_val = heap.alloc_weak_ref(flagged_id);
+        let live_weak_id = live_weak_val.as_heap().unwrap();
+
+        // CompiledRegex slot.
+        let mut rflags = RegexFlags::default();
+        rflags.case_insensitive = true;
+        let compiled = CompiledRegex::compile("hello\\s+(\\w+)", rflags).unwrap();
+        let re_id = heap.alloc(HeapObj::Regex(Rc::new(compiled)));
+
+        // Multi-tier hashes (Small, SmallKeys, MedKeys, Map).
+        let mut h_med = PerlHash::new();
+        h_med.insert("medium_key_123".to_owned(), Value::from_i48_unchecked(42));
+        let h_med_id = heap.alloc(HeapObj::Hash(h_med));
+
+        let mut h_map = PerlHash::new();
+        h_map.insert(
+            "very_long_hash_key_exceeding_15_bytes".to_owned(),
+            Value::from_i48_unchecked(99),
+        );
+        let h_map_id = heap.alloc(HeapObj::Hash(h_map));
+
+        // IO slots: Stdin with layers, InMemoryRead with cursor, InMemoryWrite with target cell, DirRead.
+        let mut io_stdin = IoObj::stdin();
+        io_stdin.binmode_layer(":utf8").unwrap();
+        let io_stdin_id = heap.alloc_io(io_stdin);
+
+        let io_mem_read = IoObj::from_in_memory_read_at(b"abcdef".to_vec(), 2);
+        let io_mem_read_id = heap.alloc_io(io_mem_read);
+
+        let cell_id = heap.alloc_cell(Value::UNDEF);
+        let mut io_mem_write = IoObj::from_in_memory_write(Some(cell_id));
+        io_mem_write.write_bytes(b"hello").unwrap();
+        let io_mem_write_id = heap.alloc_io(io_mem_write);
+
+        let mut io_dir = IoObj::from_in_memory_read(Vec::new());
+        io_dir.inner = IoInner::DirRead(vec!["a.pl".to_owned(), "b.pl".to_owned()], 1);
+        let io_dir_id = heap.alloc_io(io_dir);
+
+        // Allocate a slot and free it right before snapshotting to leave an active `None` hole.
+        let hole_id = heap.alloc(HeapObj::Str("slot_hole_before_snapshot".to_owned()));
+        let hole_gen = heap.slot_gen(hole_id);
+        let hole_weak_val = heap.alloc_weak_ref(hole_id);
+        let hole_weak_id = hole_weak_val.as_heap().unwrap();
+        heap.release_id(hole_id);
+        assert!(heap.get(hole_id).is_none());
+
+        // Snapshot and send across a real OS thread (non-wasm) or restore directly.
+        let snap = heap.snapshot_cold();
+        let verify = move || {
+            let mut restored = Heap::from_snapshot_cold(snap);
+
+            // Verify reused-slot dead WeakRef remains dead due to preserved generation.
+            assert!(!restored.is_alive_gen(freed_id, freed_gen));
+            if let Some(HeapObj::WeakRef(tid, tgen)) = restored.get(dead_weak_id) {
+                assert_eq!(*tid, freed_id);
+                assert_eq!(*tgen, freed_gen);
+                assert!(!restored.is_alive_gen(*tid, *tgen));
+            } else {
+                panic!("dead_weak_id missing");
+            }
+
+            // Verify active `None` hole stays None and its WeakRef stays dead before & after realloc.
+            assert!(restored.get(hole_id).is_none());
+            assert!(!restored.is_alive_gen(hole_id, hole_gen));
+            if let Some(HeapObj::WeakRef(tid, tgen)) = restored.get(hole_weak_id) {
+                assert_eq!(*tid, hole_id);
+                assert_eq!(*tgen, hole_gen);
+                assert!(!restored.is_alive_gen(*tid, *tgen));
+            } else {
+                panic!("hole_weak_id missing");
+            }
+            let reused_id = restored.alloc(HeapObj::BigInt(7));
+            assert_eq!(reused_id, hole_id);
+            assert_ne!(restored.slot_gen(reused_id), hole_gen);
+            assert!(!restored.is_alive_gen(hole_id, hole_gen));
+
+            // Verify exact GcId, gen, rc, blessed, ascii_state, VSTRING/UTF8/TAINTED flags.
+            let fslot = restored.slot(flagged_id).expect("flagged slot preserved");
+            assert_eq!(fslot.header.gen, flagged_gen);
+            assert_eq!(fslot.header.rc, 2);
+            assert_eq!(fslot.header.blessed(), Some(SymId::UNIVERSAL));
+            assert!(fslot.header.is_vstring());
+            assert!(fslot.header.is_utf8());
+            assert!(fslot.header.is_tainted());
+            assert_eq!(fslot.header.ascii_state(), 1);
+            assert!(matches!(&fslot.obj, HeapObj::Str(s) if s == "v5.40.0_long_string"));
+
+            if let Some(HeapObj::WeakRef(tid, tgen)) = restored.get(live_weak_id) {
+                assert_eq!(*tid, flagged_id);
+                assert_eq!(*tgen, flagged_gen);
+                assert!(restored.is_alive_gen(*tid, *tgen));
+            } else {
+                panic!("live_weak_id missing");
+            }
+
+            // Verify recompiled Regex.
+            if let Some(HeapObj::Regex(rc)) = restored.get(re_id) {
+                assert_eq!(rc.pattern, "hello\\s+(\\w+)");
+                assert!(rc.flags.case_insensitive);
+                assert!(rc.find_from("HELLO   world", 0).is_some());
+            } else {
+                panic!("re_id missing");
+            }
+
+            // Verify hashes.
+            if let Some(HeapObj::Hash(h)) = restored.get(h_med_id) {
+                assert_eq!(h.get_str("medium_key_123"), Some(Value::from_i48_unchecked(42)));
+            } else {
+                panic!("h_med_id missing");
+            }
+            if let Some(HeapObj::Hash(h)) = restored.get(h_map_id) {
+                assert_eq!(
+                    h.get_str("very_long_hash_key_exceeding_15_bytes"),
+                    Some(Value::from_i48_unchecked(99))
+                );
+            } else {
+                panic!("h_map_id missing");
+            }
+
+            // Verify IO clones.
+            if let Some(HeapObj::Io(io)) = restored.get(io_stdin_id) {
+                assert!(matches!(io.inner, IoInner::Stdin));
+                assert!(io.utf8_layer);
+            } else {
+                panic!("io_stdin_id missing");
+            }
+            if let Some(HeapObj::Io(io)) = restored.get_mut(io_mem_read_id) {
+                assert_eq!(io.read_record(None).unwrap().as_deref(), Some("cdef"));
+            } else {
+                panic!("io_mem_read_id missing");
+            }
+            if let Some(HeapObj::Io(io)) = restored.get(io_mem_write_id) {
+                assert!(matches!(
+                    &io.inner,
+                    IoInner::InMemoryWrite(buf, Some(cid)) if buf == b"hello" && *cid == cell_id
+                ));
+            } else {
+                panic!("io_mem_write_id missing");
+            }
+            if let Some(HeapObj::Io(io)) = restored.get(io_dir_id) {
+                assert!(matches!(
+                    &io.inner,
+                    IoInner::DirRead(entries, 1) if entries == &["a.pl", "b.pl"]
+                ));
+            } else {
+                panic!("io_dir_id missing");
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(verify).join().unwrap();
+        #[cfg(target_arch = "wasm32")]
+        verify();
+    }
+
+    #[test]
+    fn io_bad_utf8_tracking_across_readline_rcatline_and_fixed_records() {
+        // Tests 53 & 54 pattern: two lines with bad UTF-8 bytes 0xE4 and 0xF6, followed by clean line.
+        let mut io = IoObj::from_in_memory_read(b"foo\xE4\nfoo\xF6\nvalid\n".to_vec());
+        io.utf8_layer = true;
+
+        let l1 = io.read_record(Some("\n")).unwrap().unwrap();
+        assert_eq!(l1, "foo\u{FFFD}\n");
+        assert_eq!(io.last_bad_utf8_byte.take(), Some(0xE4));
+
+        let l2 = io.read_record(Some("\n")).unwrap().unwrap();
+        assert_eq!(l2, "foo\u{FFFD}\n");
+        assert_eq!(io.last_bad_utf8_byte.take(), Some(0xF6));
+
+        let l3 = io.read_record(Some("\n")).unwrap().unwrap();
+        assert_eq!(l3, "valid\n");
+        assert_eq!(io.last_bad_utf8_byte.take(), None);
+
+        // Same via read_line_into, including stale-byte reset on clean line.
+        let mut io2 = IoObj::from_in_memory_read(b"foo\xE4\nfoo\xF6\nok\n".to_vec());
+        io2.utf8_layer = true;
+        let mut buf = String::new();
+        assert!(io2.read_line_into(&mut buf).unwrap());
+        assert_eq!(io2.last_bad_utf8_byte, Some(0xE4));
+        assert!(io2.read_line_into(&mut buf).unwrap());
+        assert_eq!(io2.last_bad_utf8_byte, Some(0xF6));
+        assert!(io2.read_line_into(&mut buf).unwrap());
+        assert_eq!(buf, "ok\n");
+        assert_eq!(io2.last_bad_utf8_byte, None);
+
+        // Test 60 pattern: fixed-record $/ = \4 on truncated UTF-8 at EOF ("foo\xEF\xAC").
+        let mut io3 = IoObj::from_in_memory_read(b"foo\xEF\xAC".to_vec());
+        io3.utf8_layer = true;
+        let rec = io3.read_n_bytes(4).unwrap().unwrap();
+        assert_eq!(rec.chars().count(), 4);
+        assert_eq!(io3.last_bad_utf8_byte.take(), Some(0xEF));
+        // Must NOT duplicate remaining bytes; only 0xAC remains, then EOF!
+        let rec2 = io3.read_n_bytes(4).unwrap().unwrap();
+        assert_eq!(rec2.chars().count(), 1);
+        assert_eq!(io3.last_bad_utf8_byte.take(), Some(0xAC));
+        assert_eq!(io3.read_n_bytes(4).unwrap(), None);
+
+        // Valid 3-byte UTF-8 character straddling a 4096-byte buffer boundary in read_n_utf8_chars.
+        let mut big = vec![b'a'; 4095];
+        big.extend_from_slice("\u{FB04}z".as_bytes()); // 0xEF at index 4095, 0xAC 0x84 at 4096..4098
+        let mut io4 = IoObj::from_in_memory_read(big);
+        io4.utf8_layer = true;
+        let (s, valid) = io4.read_n_utf8_chars(4097).unwrap().unwrap();
+        assert!(valid);
+        assert_eq!(io4.last_bad_utf8_byte, None);
+        assert!(s.ends_with("\u{FB04}z"));
+
+        // read_line_into with a 2-byte UTF-8 char split across raw_buf chunk boundary right before '\n',
+        // followed by invalid UTF-8 on the next line (must not consume '\n' or misfire bad byte on line 1).
+        let mut io5 = IoObj::from_in_memory_read(b"\xA4\n\xF6\n".to_vec());
+        io5.utf8_layer = true;
+        io5.raw_buf = b"foo\xC3".to_vec();
+        io5.raw_pos = 0;
+        io5.raw_is_ascii = false;
+        let mut line = String::new();
+        assert!(io5.read_line_into(&mut line).unwrap());
+        assert_eq!(line, "foo\u{00E4}\n");
+        assert_eq!(io5.last_bad_utf8_byte, None);
+        assert!(io5.read_line_into(&mut line).unwrap());
+        assert_eq!(line, "\u{FFFD}\n");
+        assert_eq!(io5.last_bad_utf8_byte, Some(0xF6));
     }
 }

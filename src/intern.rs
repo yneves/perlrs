@@ -278,4 +278,85 @@ impl Interner {
             &self.strings[idx - BUILTIN_NAMES_LEN]
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn snapshot_dynamic_strings(&self) -> Vec<String> {
+        self.strings.clone()
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn from_dynamic_strings(strings: Vec<String>) -> Self {
+        let mut map = FxHashMap::with_capacity_and_hasher(strings.len(), Default::default());
+        for (idx, s) in strings.iter().enumerate() {
+            let id = SymId((BUILTIN_NAMES_LEN + idx) as u32);
+            map.insert(s.clone(), id);
+        }
+        Self { strings, map }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn dynamic_len(&self) -> usize {
+        self.strings.len()
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn dynamic_slice_from(&self, start: usize) -> Vec<String> {
+        if start >= self.strings.len() {
+            Vec::new()
+        } else {
+            self.strings[start..].to_vec()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interner_snapshot_preserves_exact_symids() {
+        let mut parent = Interner::new();
+        assert_eq!(parent.dynamic_len(), 0);
+        assert!(parent.dynamic_slice_from(0).is_empty());
+
+        let s1 = parent.intern("Foo::Bar");
+        let s2 = parent.intern("baz_qux");
+        let s3 = parent.intern("main"); // builtin
+        let s4 = parent.intern("thread_worker");
+
+        assert_eq!(s3, SymId::MAIN);
+        assert_eq!(parent.dynamic_len(), 3);
+        assert_eq!(
+            parent.dynamic_slice_from(1),
+            vec!["baz_qux".to_owned(), "thread_worker".to_owned()]
+        );
+        assert!(parent.dynamic_slice_from(3).is_empty());
+        assert!(parent.dynamic_slice_from(99).is_empty());
+
+        let snap = parent.snapshot_dynamic_strings();
+        let mut child = Interner::from_dynamic_strings(snap);
+        assert_eq!(child.dynamic_len(), 3);
+        assert_eq!(child.get("Foo::Bar"), Some(s1));
+        assert_eq!(child.get("baz_qux"), Some(s2));
+        assert_eq!(child.get("main"), Some(SymId::MAIN));
+        assert_eq!(child.get("thread_worker"), Some(s4));
+        assert_eq!(child.resolve(s1), "Foo::Bar");
+        assert_eq!(child.resolve(s2), "baz_qux");
+        assert_eq!(child.resolve(s4), "thread_worker");
+
+        // Re-interning existing strings returns identical SymIds; new strings append cleanly.
+        assert_eq!(child.intern("baz_qux"), s2);
+        let s5 = child.intern("child_only_sym");
+        assert_eq!(child.dynamic_len(), 4);
+        assert_eq!(child.dynamic_slice_from(3), vec!["child_only_sym".to_owned()]);
+        assert_eq!(child.resolve(s5), "child_only_sym");
+    }
 }
