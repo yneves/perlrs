@@ -1159,9 +1159,8 @@ impl CompiledSub {
         self.detect_leaf_method_slow(&active_buf[..active_len]);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn detect_leaf_method_slow(&mut self, active: &[Op]) {
         // Detect pure 0-arg or 1-arg forwarding method:
         //   `sub inc { $_[0]->_bump() }`
@@ -2457,9 +2456,7 @@ pub fn disassemble(sub: &CompiledSub, interner: &Interner) -> String {
 
 /// Helper for `detect_leaf_method`: check if `ops` computes `dst_val = $_[0]->{small_const_key}`
 /// matching the same target/key registers used by `IndexSet`.
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn find_arg0_hash_get_const_key(
     ops: &[Op],
     const_strs: &[String],
@@ -2499,9 +2496,7 @@ fn find_arg0_hash_get_const_key(
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn find_arg0_hash_get(
     ops: &[Op],
     const_strs: &[String],

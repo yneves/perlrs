@@ -648,9 +648,7 @@ impl Parser {
         Ok(stmts)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn looks_like_hashref_stmt(&self) -> bool {
         let Some(first) = self.tokens.get(self.pos + 1) else {
             return false;
@@ -1060,9 +1058,7 @@ impl Parser {
         Err(format!("syntax error at line {}, near \"...\"", line))
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_phase_block_stmt(&mut self, line: u32) -> Result<Stmt, String> {
         let phase = match self.bump().kind {
             TokenKind::Ident(s) => s,
@@ -1070,6 +1066,22 @@ impl Parser {
         };
         let mut body = self.parse_block()?;
         if phase == "BEGIN" {
+            self.postprocess_begin_block_cold(&mut body);
+        }
+        if phase == "BEGIN" || phase == "UNITCHECK" {
+            self.begin_count += 1;
+        }
+        Ok(Stmt {
+            kind: StmtKind::PhaseBlock { phase, body },
+            line,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn postprocess_begin_block_cold(&mut self, body: &mut [Stmt]) {
+        {
             let mut eval_strs: Vec<String> = Vec::new();
             #[cold]
             #[inline(never)]
@@ -1168,7 +1180,7 @@ impl Parser {
                     _ => {}
                 }
             }
-            for st in &mut body {
+            for st in body.iter_mut() {
                 let mut req_path = None;
                 if let StmtKind::Expr(e) = &mut st.kind {
                     collect_eval_use_strs(e, &mut eval_strs);
@@ -1228,13 +1240,6 @@ impl Parser {
                 }
             }
         }
-        if phase == "BEGIN" || phase == "UNITCHECK" {
-            self.begin_count += 1;
-        }
-        Ok(Stmt {
-            kind: StmtKind::PhaseBlock { phase, body },
-            line,
-        })
     }
 
     #[cold]
@@ -1273,9 +1278,7 @@ impl Parser {
         })
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_primary_lt(&mut self, line: u32) -> Result<Expr, String> {
         self.bump();
         if self.eat(&TokenKind::Gt) {
@@ -1649,9 +1652,7 @@ impl Parser {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_labeled_stmt(&mut self, name: String, line: u32) -> Result<Stmt, String> {
         self.bump(); // ident
         self.bump(); // :
@@ -2545,7 +2546,9 @@ impl Parser {
         } else {
             user_body
         };
-        patch_trailing_empty_label_sub_body_cold(&mut body);
+        if matches!(body.last().map(|s| &s.kind), Some(StmtKind::Labeled { .. })) {
+            patch_trailing_empty_label_sub_body_cold(&mut body);
+        }
         if self.has_line_file_directive && !body.is_empty() {
             let is_const_lit = proto.as_deref() == Some("")
                 && body.len() == 1
@@ -6437,6 +6440,147 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn parse_word_decl(&mut self, word: &str, line: u32) -> Result<Expr, String> {
+        let kind = match word {
+            "my" => DeclKind::My,
+            "our" => DeclKind::Our,
+            "local" => DeclKind::Local,
+            _ => return self.parse_word_decl_cold(word, line),
+        };
+        #[inline]
+        fn simple_decl_var(kind: DeclKind, tok: &TokenKind) -> Option<(VarSigil, &str)> {
+            let (sigil, name) = match tok {
+                TokenKind::VarScalar(n) => (VarSigil::Scalar, n.as_str()),
+                TokenKind::VarArray(n) => (VarSigil::Array, n.as_str()),
+                TokenKind::VarHash(n) => (VarSigil::Hash, n.as_str()),
+                _ => return None,
+            };
+            if name.contains("::") {
+                return None;
+            }
+            if kind == DeclKind::My
+                && (name == "_"
+                    || !name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || (c == '_' && name.len() > 1)))
+            {
+                return None;
+            }
+            Some((sigil, name))
+        }
+        if simple_decl_var(kind, &self.peek().kind).is_some()
+            && !matches!(
+                self.peek_at(1).kind,
+                TokenKind::Colon
+                    | TokenKind::ColonEq
+                    | TokenKind::LBracket
+                    | TokenKind::LBrace
+                    | TokenKind::Arrow
+            )
+        {
+            let (sigil, name) = match self.bump().kind {
+                TokenKind::VarScalar(n) => (VarSigil::Scalar, n),
+                TokenKind::VarArray(n) => (VarSigil::Array, n),
+                TokenKind::VarHash(n) => (VarSigil::Hash, n),
+                _ => unreachable!(),
+            };
+            if kind == DeclKind::My {
+                match sigil {
+                    VarSigil::Scalar => { self.lexical_scalars.insert(name.clone()); }
+                    VarSigil::Array => { self.lexical_arrays.insert(name.clone()); }
+                    VarSigil::Hash => { self.lexical_hashes.insert(name.clone()); }
+                    _ => {}
+                }
+            }
+            return Ok(Expr {
+                kind: ExprKind::Decl {
+                    kind,
+                    target: Box::new(Expr {
+                        kind: ExprKind::Var { sigil, name },
+                        line,
+                    }),
+                },
+                line,
+            });
+        }
+        if self.at(&TokenKind::LParen) {
+            let mut off = 1usize;
+            let mut count = 0usize;
+            let mut ok = false;
+            loop {
+                if simple_decl_var(kind, &self.peek_at(off).kind).is_some() {
+                    count += 1;
+                    off += 1;
+                    if matches!(self.peek_at(off).kind, TokenKind::Comma) {
+                        off += 1;
+                        if matches!(self.peek_at(off).kind, TokenKind::RParen) {
+                            ok = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if matches!(self.peek_at(off).kind, TokenKind::RParen) {
+                        ok = true;
+                        break;
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if ok
+                && count > 0
+                && !matches!(
+                    self.peek_at(off + 1).kind,
+                    TokenKind::Colon
+                        | TokenKind::ColonEq
+                        | TokenKind::LBracket
+                        | TokenKind::LBrace
+                        | TokenKind::Arrow
+                )
+            {
+                self.bump(); // (
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let vline = self.line();
+                    let (sigil, name) = match self.bump().kind {
+                        TokenKind::VarScalar(n) => (VarSigil::Scalar, n),
+                        TokenKind::VarArray(n) => (VarSigil::Array, n),
+                        TokenKind::VarHash(n) => (VarSigil::Hash, n),
+                        _ => unreachable!(),
+                    };
+                    if kind == DeclKind::My {
+                        match sigil {
+                            VarSigil::Scalar => { self.lexical_scalars.insert(name.clone()); }
+                            VarSigil::Array => { self.lexical_arrays.insert(name.clone()); }
+                            VarSigil::Hash => { self.lexical_hashes.insert(name.clone()); }
+                            _ => {}
+                        }
+                    }
+                    items.push(Expr {
+                        kind: ExprKind::Var { sigil, name },
+                        line: vline,
+                    });
+                    let _ = self.eat(&TokenKind::Comma);
+                }
+                self.bump(); // )
+                return Ok(Expr {
+                    kind: ExprKind::Decl {
+                        kind,
+                        target: Box::new(Expr {
+                            kind: ExprKind::List(items),
+                            line,
+                        }),
+                    },
+                    line,
+                });
+            }
+        }
+        self.parse_word_decl_cold(word, line)
+    }
+
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -6744,9 +6888,7 @@ impl Parser {
         })
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_word_anon_sub_cold(&mut self, line: u32) -> Result<Expr, String> {
         let mut proto: Option<String> = None;
         let mut sig_opt: Option<Vec<SigParam>> = None;
@@ -6804,7 +6946,9 @@ impl Parser {
         } else {
             user_body
         };
-        patch_trailing_empty_label_sub_body_cold(&mut body);
+        if matches!(body.last().map(|s| &s.kind), Some(StmtKind::Labeled { .. })) {
+            patch_trailing_empty_label_sub_body_cold(&mut body);
+        }
         if has_const_attr {
             let inner = proto.unwrap_or_default();
             proto = Some(format!("\x01const:{}", inner));
@@ -6920,9 +7064,7 @@ impl Parser {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_word_map_grep_cold(&mut self, is_map: bool, line: u32) -> Result<Expr, String> {
         let is_hashref_followed_by_comma = if self.at(&TokenKind::LBrace) {
             let mut d = 0usize;
@@ -7227,7 +7369,7 @@ impl Parser {
                 kind: ExprKind::SpecialConst(SpecialConst::Sub),
                 line,
             }),
-            "my" | "our" | "state" | "local" => self.parse_word_decl_cold(&word, line),
+            "my" | "our" | "state" | "local" => self.parse_word_decl(&word, line),
             "sub" => self.parse_word_anon_sub_cold(line),
             "do" => {
                 if self.at(&TokenKind::LBrace) {
@@ -7553,8 +7695,13 @@ impl Parser {
                         Vec::new()
                     } else {
                         // Check `print($fh @args)` or `print(STDERR "hi")`
-                        if let Some(fh) = self.try_parse_print_fh() {
-                            filehandle = Some(Box::new(fh));
+                        if matches!(
+                            self.peek().kind,
+                            TokenKind::VarScalar(_) | TokenKind::Ident(_) | TokenKind::LBrace
+                        ) {
+                            if let Some(fh) = self.try_parse_print_fh() {
+                                filehandle = Some(Box::new(fh));
+                            }
                         }
                         let args = if self.at(&TokenKind::RParen) {
                             Vec::new()
@@ -7565,8 +7712,13 @@ impl Parser {
                         args
                     }
                 } else if self.starts_list_arg() {
-                    if let Some(fh) = self.try_parse_print_fh() {
-                        filehandle = Some(Box::new(fh));
+                    if matches!(
+                        self.peek().kind,
+                        TokenKind::VarScalar(_) | TokenKind::Ident(_) | TokenKind::LBrace
+                    ) {
+                        if let Some(fh) = self.try_parse_print_fh() {
+                            filehandle = Some(Box::new(fh));
+                        }
                     }
                     if self.starts_list_arg() {
                         flatten_comma(self.parse_expr(11)?)
@@ -7688,25 +7840,7 @@ impl Parser {
                             line,
                         });
                     }
-                    if matches!(
-                        word.as_str(),
-                        "tie"
-                            | "read"
-                            | "sysread"
-                            | "open"
-                            | "delete"
-                            | "exists"
-                            | "push"
-                            | "pop"
-                            | "shift"
-                            | "unshift"
-                            | "keys"
-                            | "values"
-                            | "each"
-                            | "chop"
-                            | "chomp"
-                    ) && !self.is_declared_sub(&word)
-                    {
+                    if needs_builtin_arg_check(&word, &args) && !self.is_declared_sub(&word) {
                         if let Some(err) =
                             self.check_builtin_call_args_cold(&word, &args, line)
                         {
@@ -7827,25 +7961,7 @@ impl Parser {
                     && self.starts_list_arg()
                 {
                     let mut args = flatten_comma(self.parse_expr(11)?);
-                    if matches!(
-                        word.as_str(),
-                        "tie"
-                            | "read"
-                            | "sysread"
-                            | "open"
-                            | "delete"
-                            | "exists"
-                            | "push"
-                            | "pop"
-                            | "shift"
-                            | "unshift"
-                            | "keys"
-                            | "values"
-                            | "each"
-                            | "chop"
-                            | "chomp"
-                    ) && !self.is_declared_sub(&word)
-                    {
+                    if needs_builtin_arg_check(&word, &args) && !self.is_declared_sub(&word) {
                         if let Some(err) =
                             self.check_builtin_call_args_cold(&word, &args, line)
                         {
@@ -7883,11 +7999,7 @@ impl Parser {
                 {
                     let arg = self.parse_expr(45)?;
                     let args = vec![arg];
-                    if matches!(
-                        word.as_str(),
-                        "delete" | "exists" | "pop" | "shift" | "keys" | "values" | "each"
-                    ) && !self.is_declared_sub(&word)
-                    {
+                    if needs_builtin_arg_check(&word, &args) && !self.is_declared_sub(&word) {
                         if let Some(err) =
                             self.check_builtin_call_args_cold(&word, &args, line)
                         {
@@ -8203,9 +8315,7 @@ impl Parser {
     }
 
     /// Detect `print $fh "hello"` or `print STDERR "err"` (where there is NO comma/operator after the handle).
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn try_parse_print_fh(&mut self) -> Option<Expr> {
         let line = self.line();
         match self.peek().kind.clone() {
@@ -8321,9 +8431,7 @@ impl Parser {
         None
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn peek_at_starts_print_arg(&self, off: usize) -> bool {
         matches!(
             self.peek_at(off).kind,
@@ -10141,9 +10249,7 @@ impl Parser {
         Ok(stmts)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_sub_expr_with_context(&self, code: &str, base_line: u32) -> Result<Expr, String> {
         let (mut tokens, data_section) = Lexer::new(code).tokenize_all()?;
         let delta = base_line.saturating_sub(1);
@@ -10597,9 +10703,7 @@ impl Parser {
         Ok(out)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn make_regex_lit(
         &self,
         pattern: String,
@@ -10607,31 +10711,38 @@ impl Parser {
         flags: String,
         base_line: u32,
     ) -> Result<RegexLit, String> {
-        if pattern.contains("(?{") || pattern.contains("(??{") {
+        let has_code_eval = pattern.contains("(?{") || pattern.contains("(??{");
+        if has_code_eval {
             self.register_regex_code_subs(&pattern);
         }
-        let interp_parts = if extract_pure_code_eval(&pattern).is_some() {
-            None
-        } else if let Some(branches) = extract_alt_code_eval(&pattern) {
-            let combined = branches
-                .iter()
-                .map(|(p, _)| p.as_str())
-                .collect::<Vec<_>>()
-                .join("|");
-            if interpolate && has_var_interp(&combined) {
-                Some(self.tokenize_and_convert_regex_interp(&combined, base_line)?)
-            } else {
+        let interp_parts = if has_code_eval {
+            if extract_pure_code_eval(&pattern).is_some() {
                 None
-            }
-        } else if let Some((prefix, _)) = extract_prefix_code_eval(&pattern).or_else(|| {
-            if pattern.starts_with("(?p:") && pattern.ends_with(')') {
-                extract_prefix_code_eval(&pattern[4..pattern.len() - 1])
-            } else {
-                None
-            }
-        }) {
-            if interpolate && has_var_interp(prefix) {
-                Some(self.tokenize_and_convert_regex_interp(prefix, base_line)?)
+            } else if let Some(branches) = extract_alt_code_eval(&pattern) {
+                let combined = branches
+                    .iter()
+                    .map(|(p, _)| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                if interpolate && has_var_interp(&combined) {
+                    Some(self.tokenize_and_convert_regex_interp(&combined, base_line)?)
+                } else {
+                    None
+                }
+            } else if let Some((prefix, _)) = extract_prefix_code_eval(&pattern).or_else(|| {
+                if pattern.starts_with("(?p:") && pattern.ends_with(')') {
+                    extract_prefix_code_eval(&pattern[4..pattern.len() - 1])
+                } else {
+                    None
+                }
+            }) {
+                if interpolate && has_var_interp(prefix) {
+                    Some(self.tokenize_and_convert_regex_interp(prefix, base_line)?)
+                } else {
+                    None
+                }
+            } else if interpolate && has_var_interp(&pattern) {
+                Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
             } else {
                 None
             }
@@ -10647,9 +10758,7 @@ impl Parser {
         })
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn make_subst_lit(
         &self,
         pattern: String,
@@ -13623,9 +13732,7 @@ pub fn extract_alt_code_eval(pattern: &str) -> Option<Vec<(String, Option<String
     Some(out)
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 pub fn has_var_interp(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -13709,9 +13816,7 @@ pub fn has_var_interp(s: &str) -> bool {
     false
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn has_var_interp_str(s: &str) -> bool {
     if has_var_interp(s) {
         return true;
@@ -15594,6 +15699,21 @@ fn record_lexical_arrays(e: &Expr, out: &mut FxHashSet<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn needs_builtin_arg_check(word: &str, args: &[Expr]) -> bool {
+    match word {
+        "chop" | "chomp" => args.iter().any(|a| matches!(a.kind, ExprKind::Translit { .. })),
+        "keys" | "values" | "each" => matches!(args.first().map(|a| &a.kind), Some(ExprKind::Bareword(_))),
+        "exists" => !matches!(args.first().map(|a| &a.kind), None | Some(ExprKind::Index { .. })),
+        "push" | "pop" | "shift" | "unshift" => matches!(
+            args.first().map(|a| &a.kind),
+            Some(ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Glob, .. } | ExprKind::Bareword(_))
+        ),
+        "tie" | "read" | "sysread" | "open" | "delete" => true,
+        _ => false,
     }
 }
 
