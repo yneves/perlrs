@@ -14368,6 +14368,28 @@ impl CompiledRegex {
     ) -> Result<(String, Vec<(String, bool, bool)>), String> {
         let bytes = pattern.as_bytes();
         let len = bytes.len();
+        // Reserve indices above any pre-existing compile-time code-eval sentinels
+        // (`\x01REEVAL:<n>\x01`, `\x01REPOST:<n>\x01`, `\x01RECOND:<n>\x01`) so raw
+        // runtime blocks do not collide with compile-time closure slots.
+        let mut base_idx = 0usize;
+        if bytes.contains(&0x01) {
+            let mut j = 0usize;
+            while j < len {
+                if bytes[j] == 0x01 {
+                    if let Some((_kind, existing_idx, end)) =
+                        crate::regex_vm::parse_code_sentinel_at(pattern, j)
+                    {
+                        let next = (existing_idx as usize).saturating_add(1);
+                        if next > base_idx {
+                            base_idx = next;
+                        }
+                        j = end;
+                        continue;
+                    }
+                }
+                j += 1;
+            }
+        }
         let mut out = String::with_capacity(len);
         let mut raw_blocks: Vec<(String, bool, bool)> = Vec::new();
         let mut i = 0usize;
@@ -14503,6 +14525,9 @@ impl CompiledRegex {
                                 .to_owned()
                         })?;
                     let body = pattern[open_brace + 1..close_brace].to_owned();
+                    if raw_blocks.len() < base_idx {
+                        raw_blocks.resize_with(base_idx, || (String::new(), false, false));
+                    }
                     let idx = u32::try_from(raw_blocks.len())
                         .map_err(|_| "Too many regex code blocks".to_owned())?;
                     raw_blocks.push((body, is_postponed, true));
@@ -14522,6 +14547,9 @@ impl CompiledRegex {
                                 .to_owned()
                         })?;
                     let body = pattern[open_brace + 1..close_brace].to_owned();
+                    if raw_blocks.len() < base_idx {
+                        raw_blocks.resize_with(base_idx, || (String::new(), false, false));
+                    }
                     let idx = u32::try_from(raw_blocks.len())
                         .map_err(|_| "Too many regex code blocks".to_owned())?;
                     raw_blocks.push((body, false, false));
@@ -14540,6 +14568,9 @@ impl CompiledRegex {
                                 .to_owned()
                         })?;
                     let body = pattern[open_brace + 1..close_brace].to_owned();
+                    if raw_blocks.len() < base_idx {
+                        raw_blocks.resize_with(base_idx, || (String::new(), false, false));
+                    }
                     let idx = u32::try_from(raw_blocks.len())
                         .map_err(|_| "Too many regex code blocks".to_owned())?;
                     raw_blocks.push((body, true, false));
@@ -22116,5 +22147,55 @@ $x })b"#,
 
         // Compile without allow_eval still fails closed on raw (?{...})
         assert!(CompiledRegex::compile(r"a(?{ 1 })b", RegexFlags::default()).is_err());
+    }
+
+    #[test]
+    fn r26_lane3_sentinel_offset_and_cache_key() {
+        // Raw code blocks extracted after compile-time sentinels must not collide with index 0..=max.
+        let (work, raw) = CompiledRegex::extract_raw_code_evals(
+            "abc\x01REEVAL:0\x01def(?{$run++})",
+            RegexFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(work, "abc\x01REEVAL:0\x01def\x01REEVAL:1\x01");
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[0].0, "");
+        assert_eq!(raw[1].0, "$run++");
+
+        // Also handles higher existing REPOST/RECOND indices cleanly.
+        let (work2, raw2) = CompiledRegex::extract_raw_code_evals(
+            "\x01REPOST:2\x01(?{1})(?(??{2})a|b)",
+            RegexFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(work2, "\x01REPOST:2\x01\x01REEVAL:3\x01(?(\x01RECOND:4\x01)a|b)");
+        assert_eq!(raw2.len(), 5);
+        assert_eq!(raw2[3], ("1".to_owned(), false, false));
+        assert_eq!(raw2[4], ("2".to_owned(), true, true));
+
+        // When no raw blocks are present, existing sentinels do not allocate placeholder raw_blocks.
+        let (work3, raw3) = CompiledRegex::extract_raw_code_evals(
+            "abc\x01REEVAL:0\x01def",
+            RegexFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(work3, "abc\x01REEVAL:0\x01def");
+        assert!(raw3.is_empty());
+
+        // RegexFlags::cache_key must distinguish keep_pos (/c) and explicit /u from /d and /a.
+        let f_plain = RegexFlags::from_str("g");
+        let f_keep = RegexFlags::from_str("gc");
+        let f_d = RegexFlags::from_str("d");
+        let f_u = RegexFlags::from_str("u");
+        let f_a = RegexFlags::from_str("a");
+        assert_ne!(f_plain.cache_key(), f_keep.cache_key());
+        assert!(f_u.is_unicode_u());
+        assert!(!f_u.is_ascii_a());
+        assert!(!f_d.is_unicode_u());
+        assert!(!f_a.is_unicode_u());
+        assert!(f_a.is_ascii_a());
+        assert_ne!(f_u.cache_key(), f_d.cache_key());
+        assert_ne!(f_u.cache_key(), f_a.cache_key());
+        assert_ne!(f_u.cache_key(), RegexFlags::default().cache_key());
     }
 }

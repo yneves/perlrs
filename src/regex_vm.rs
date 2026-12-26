@@ -3889,7 +3889,9 @@ impl<'a> MiniCompiler<'a> {
                             (false, inner)
                         };
                         if is_valid_posix_name(pname) {
-                            if cur.perl_d && pname != "ascii" {
+                            if cur.perl_d && pname != "ascii"
+                                || (!cur.ascii_a && pname == "cntrl")
+                            {
                                 let pos_cls = self.build_posix_class(
                                     pname,
                                     false,
@@ -7691,6 +7693,7 @@ impl RegexFlags {
         let mut f = Self::default();
         let mut a_count = 0u8;
         let mut x_count = 0u8;
+        let mut has_u = false;
         for ch in s.chars() {
             match ch {
                 'i' => f.case_insensitive = true,
@@ -7705,6 +7708,7 @@ impl RegexFlags {
                 }
                 'a' => {
                     a_count = a_count.saturating_add(1);
+                    has_u = false;
                 }
                 'g' => f.global = true,
                 'c' => {
@@ -7712,9 +7716,18 @@ impl RegexFlags {
                     f.translit_comp = true;
                 }
                 'o' => f.compile_once = true,
-                'l' => f.non_destructive = true,
+                'l' => {
+                    f.non_destructive = true;
+                    has_u = false;
+                }
                 'e' => f.eval_replace = true,
-                'd' => f.translit_del = true,
+                'd' => {
+                    f.translit_del = true;
+                    has_u = false;
+                }
+                'u' => {
+                    has_u = true;
+                }
                 'n' => f.no_capture = true,
                 'p' => f.preserve_match = true,
                 '?' => f.match_once = true,
@@ -7727,6 +7740,11 @@ impl RegexFlags {
             // Reuse `translit_comp` (unused by regexes when `keep_pos` is false) to track single `/a`
             // without changing `RegexFlags` struct layout.
             f.translit_comp = true;
+        } else if has_u && !f.keep_pos && !f.ascii_aa && !f.translit_del && !f.non_destructive {
+            // Reuse `translit_del && translit_comp` (impossible for `tr///` since `c` sets `keep_pos`)
+            // to track explicit `/u` without changing `RegexFlags` struct layout.
+            f.translit_del = true;
+            f.translit_comp = true;
         }
         if x_count >= 2 {
             f.extended_xx = true;
@@ -7736,8 +7754,14 @@ impl RegexFlags {
 
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn is_unicode_u(&self) -> bool {
+        self.translit_del && self.translit_comp && !self.keep_pos && !self.ascii_aa
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn is_ascii_a(&self) -> bool {
-        self.translit_comp && !self.keep_pos && !self.ascii_aa
+        self.translit_comp && !self.translit_del && !self.keep_pos && !self.ascii_aa
     }
 
     #[inline]
@@ -7786,6 +7810,8 @@ impl RegexFlags {
             out.push_str("aa");
         } else if self.is_ascii_a() {
             out.push('a');
+        } else if self.is_unicode_u() {
+            out.push('u');
         } else if self.is_locale() {
             out.push('l');
         }
@@ -7814,6 +7840,8 @@ impl RegexFlags {
             | ((self.match_once as u16) << 10)
             | ((self.is_locale() as u16) << 11)
             | ((self.is_ascii_a() as u16) << 12)
+            | ((self.keep_pos as u16) << 13)
+            | ((self.is_unicode_u() as u16) << 14)
     }
 }
 
@@ -8479,6 +8507,7 @@ pub fn normalize_perl_regex(
     let emit_l_prefix = flags.is_locale()
         && (flags.case_insensitive || pattern.contains("(?i") || pattern.contains("(?^"));
     let emit_d_prefix = flags.translit_del
+        && !flags.is_unicode_u()
         && !flags.is_locale()
         && !flags.ascii_aa
         && !flags.is_ascii_a()
@@ -8512,6 +8541,8 @@ pub fn normalize_perl_regex(
         CharsetMode::AsciiAA
     } else if flags.is_ascii_a() {
         CharsetMode::Ascii
+    } else if flags.is_unicode_u() {
+        CharsetMode::Unicode
     } else if emit_d_prefix {
         CharsetMode::DefaultExplicit
     } else {
@@ -8767,6 +8798,9 @@ pub fn normalize_perl_regex(
                                     | CharsetMode::DefaultExplicit
                             ) {
                                 out.push_str(&pattern[i..end]);
+                            } else if cur_charset == CharsetMode::Default && name == "cntrl" {
+                                out.push_str(&pattern[i..end]);
+                                needs_perl_vm = true;
                             } else if emit_posix_unicode_class(name, neg, &mut out) {
                             } else {
                                 if name == "ascii" && cur_i {
