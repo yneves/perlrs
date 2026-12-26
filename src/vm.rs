@@ -3197,7 +3197,9 @@ impl Vm {
                             let gid = self.get_or_create_glob(pkg, sym);
                             if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
                                 if g.io.is_none() {
-                                    let io_id = self.heap.alloc(HeapObj::Io(IoObj::default()));
+                                    let mut io = IoObj::from_in_memory_read(Vec::new());
+                                    io.inner = crate::gc::IoInner::Closed;
+                                    let io_id = self.heap.alloc_io(io);
                                     if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
                                         gm.io = Some(io_id);
                                     }
@@ -9142,18 +9144,17 @@ impl Vm {
             Op::GetGlobalContainer { dst, sigil, pkg, name } => {
                 if self.pending_match_vars.is_some()
                     && pkg == SymId::MAIN
-                    && matches!(
+                    && (matches!(
                         name,
                         SymId::AMP
                             | SymId::PREMATCH
                             | SymId::POSTMATCH
                             | SymId::LAST_PAREN
-                            | SymId::CARET_PREMATCH
-                            | SymId::CARET_MATCH
-                            | SymId::CARET_POSTMATCH
                             | SymId::MINUS
-                            | SymId::PLUS
-                    )
+                    ) || matches!(
+                        self.interner.resolve(name),
+                        "^PREMATCH" | "^MATCH" | "^POSTMATCH" | "^N"
+                    ))
                 {
                     self.flush_pending_match_vars();
                 }
@@ -19634,9 +19635,6 @@ impl Vm {
             if let Some((pkg, file, line, sub_name, has_args, want, eval_text, is_req)) = self.caller_tuple(depth) {
                 if ctx == Context::List {
                     self.list_buf.clear();
-                    let pv = self.heap.alloc_str(pkg);
-                    let fv = self.heap.alloc_str(file);
-                    let lv = Value::from_i48_unchecked(line as i64);
                     let clean_sub = if let Some(rest) = sub_name.strip_prefix("__perlrs_lexsub_") {
                         if let Some((_, tail)) = rest.split_once("::") {
                             format!("{}::{}", pkg, tail)
@@ -19646,6 +19644,9 @@ impl Vm {
                     } else {
                         sub_name
                     };
+                    let pv = self.heap.alloc_str(pkg);
+                    let fv = self.heap.alloc_str(file);
+                    let lv = Value::from_i48_unchecked(line as i64);
                     let sv = self.heap.alloc_str(clean_sub);
                     let hv = if has_args { Value::ONE } else { Value::FALSE };
                     let wv = match want {
