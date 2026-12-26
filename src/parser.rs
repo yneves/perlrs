@@ -11114,6 +11114,194 @@ impl Parser {
                     if i < bytes.len() { i += 1; }
                 }
                 b'(' if bytes.get(i + 1) == Some(&b'?') => {
+                    if i + 2 == bytes.len() {
+                        return Ok(());
+                    }
+                    let (mut j, mut neg, mut set_x, mut is_mod) = (i + 2, false, None, false);
+                    while j < bytes.len() {
+                        match bytes[j] {
+                            b'-' if !neg => { neg = true; is_mod = true; }
+                            b'^' if j == i + 2 => { is_mod = true; set_x = Some(false); }
+                            b'x' => { is_mod = true; set_x = Some(!neg); }
+                            b'a' | b'd' | b'l' | b'u' | b'i' | b'm' | b's' | b'n' | b'p' => is_mod = true,
+                            _ => break,
+                        }
+                        j += 1;
+                    }
+                    if is_mod && j == bytes.len() {
+                        return Ok(());
+                    }
+                    if is_mod && bytes.get(j) == Some(&b')') {
+                        if let Some(nx) = set_x { x_mode = nx; }
+                        i = j + 1;
+                    } else if is_mod && bytes.get(j) == Some(&b':') {
+                        paren_stack.push((i, x_mode));
+                        if let Some(nx) = set_x { x_mode = nx; }
+                        i = j + 1;
+                    } else {
+                        paren_stack.push((i, x_mode));
+                        i += 1;
+                    }
+                }
+                b'(' => { paren_stack.push((i, x_mode)); i += 1; }
+                b')' => {
+                    let Some((_, prev_x)) = paren_stack.pop() else {
+                        return Ok(());
+                    };
+                    x_mode = prev_x;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if let Some((open_pos, _)) = paren_stack.into_iter().next() {
+            let before = Self::restore_re_code_placeholders_cold(&pattern[..open_pos + 1], code_blocks);
+            let after = Self::restore_re_code_placeholders_cold(&pattern[open_pos + 1..], code_blocks);
+            return Err(format!(
+                "Unmatched ( in regex; marked by <-- HERE in m/{} <-- HERE {}/ at {} line {}.",
+                before, after, self.current_file, base_line
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn is_n_quantifier_brace_content(inner: &[u8]) -> bool {
+        let mut i = 0usize;
+        while i < inner.len() && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let d_start = i;
+        while i < inner.len() && inner[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == d_start {
+            return false;
+        }
+        while i < inner.len() && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == inner.len() {
+            return true;
+        }
+        if inner[i] != b',' {
+            return false;
+        }
+        i += 1;
+        while i < inner.len() && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        while i < inner.len() && inner[i].is_ascii_digit() {
+            i += 1;
+        }
+        while i < inner.len() && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i == inner.len()
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn pattern_forces_unicode_charset(pattern: &str, flags: &str, interpolate: bool) -> bool {
+        if !pattern.contains("\\N{") && !pattern.contains("\\p") && !pattern.contains("\\P") {
+            return false;
+        }
+        let bytes = pattern.as_bytes();
+        let mut x_mode = flags.contains('x');
+        let mut paren_x: Vec<bool> = Vec::new();
+        let mut in_class = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    let Some(&next) = bytes.get(i + 1) else { break };
+                    if interpolate && next == b'Q' && !in_class {
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'E') {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if next == b'N' && bytes.get(i + 2) == Some(&b'{') {
+                        let start = i + 3;
+                        let mut end = start;
+                        while end < bytes.len() && bytes[end] != b'}' {
+                            end += 1;
+                        }
+                        if end < bytes.len()
+                            && !Self::is_n_quantifier_brace_content(&bytes[start..end])
+                        {
+                            return true;
+                        }
+                        i = if end < bytes.len() { end + 1 } else { end };
+                        continue;
+                    }
+                    if (next == b'p' || next == b'P')
+                        && bytes
+                            .get(i + 2)
+                            .is_some_and(|&c| c == b'{' || c.is_ascii_alphabetic())
+                    {
+                        return true;
+                    }
+                    i += 2;
+                }
+                b'#' if x_mode && !in_class => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'[' if !in_class => {
+                    in_class = true;
+                    i += 1;
+                    if bytes.get(i) == Some(&b'^') {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b']') {
+                        i += 1;
+                    }
+                }
+                b'[' if in_class && bytes.get(i + 1).is_some_and(|c| matches!(c, b':' | b'=' | b'.')) => {
+                    let kind = bytes[i + 1];
+                    let mut j = i + 2;
+                    let mut matched = false;
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == kind && bytes.get(j + 1) == Some(&b']') {
+                            i = j + 2;
+                            matched = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !matched {
+                        i += 1;
+                    }
+                }
+                b']' if in_class => {
+                    in_class = false;
+                    i += 1;
+                }
+                b'(' if !in_class
+                    && bytes.get(i + 1) == Some(&b'?')
+                    && bytes.get(i + 2) == Some(&b'#') =>
+                {
+                    i += 3;
+                    while i < bytes.len() && bytes[i] != b')' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b'(' if !in_class && bytes.get(i + 1) == Some(&b'?') => {
                     let (mut j, mut neg, mut set_x, mut is_mod) = (i + 2, false, None, false);
                     while j < bytes.len() {
                         match bytes[j] {
@@ -11129,28 +11317,49 @@ impl Parser {
                         if let Some(nx) = set_x { x_mode = nx; }
                         i = j + 1;
                     } else if is_mod && bytes.get(j) == Some(&b':') {
-                        paren_stack.push((i, x_mode));
+                        paren_x.push(x_mode);
                         if let Some(nx) = set_x { x_mode = nx; }
                         i = j + 1;
                     } else {
-                        paren_stack.push((i, x_mode));
+                        paren_x.push(x_mode);
                         i += 1;
                     }
                 }
-                b'(' => { paren_stack.push((i, x_mode)); i += 1; }
-                b')' => { if let Some((_, prev_x)) = paren_stack.pop() { x_mode = prev_x; } i += 1; }
+                b'(' if !in_class => {
+                    paren_x.push(x_mode);
+                    i += 1;
+                }
+                b')' if !in_class => {
+                    if let Some(prev_x) = paren_x.pop() {
+                        x_mode = prev_x;
+                    }
+                    i += 1;
+                }
                 _ => i += 1,
             }
         }
-        if let Some((open_pos, _)) = paren_stack.into_iter().next() {
-            let before = Self::restore_re_code_placeholders_cold(&pattern[..open_pos + 1], code_blocks);
-            let after = Self::restore_re_code_placeholders_cold(&pattern[open_pos + 1..], code_blocks);
-            return Err(format!(
-                "Unmatched ( in regex; marked by <-- HERE in m/{} <-- HERE {}/ at {} line {}.",
-                before, after, self.current_file, base_line
-            ));
+        false
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn promote_unicode_charset_flag(
+        &self,
+        had_explicit_charset: bool,
+        mut flags: String,
+        pattern: &str,
+        interpolate: bool,
+    ) -> String {
+        if !had_explicit_charset
+            && !flags.bytes().any(|b| matches!(b, b'a' | b'l' | b'u'))
+            && Self::pattern_forces_unicode_charset(pattern, &flags, interpolate)
+        {
+            if let Some(pos) = flags.find('d') {
+                flags.remove(pos);
+            }
+            flags.push('u');
         }
-        Ok(())
+        flags
     }
 
     #[inline(never)]
@@ -11177,9 +11386,12 @@ impl Parser {
         flags: String,
         base_line: u32,
     ) -> Result<RegexLit, String> {
+        let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
         let (pattern, code_blocks) =
             self.extract_and_parse_re_code_blocks(&pattern, interpolate, &flags, base_line)?;
+        let flags =
+            self.promote_unicode_charset_flag(had_explicit_charset, flags, &pattern, interpolate);
         let interp_parts = if interpolate && has_var_interp(&pattern) {
             Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
         } else {
@@ -11232,9 +11444,16 @@ impl Parser {
         flags: String,
         base_line: u32,
     ) -> Result<SubstLit, String> {
+        let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
         let (pattern, code_blocks) =
             self.extract_and_parse_re_code_blocks(&pattern, pattern_interp, &flags, base_line)?;
+        let flags = self.promote_unicode_charset_flag(
+            had_explicit_charset,
+            flags,
+            &pattern,
+            pattern_interp,
+        );
         let p_interp = if pattern_interp && has_var_interp(&pattern) {
             Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
         } else {
@@ -14402,6 +14621,51 @@ mod re_code_block_parser_tests {
         let r = first_match_regex("\n\n\"a\" =~ /a\n(?{ 1 })/");
         assert_eq!(r.code_blocks.len(), 1);
         assert_eq!(r.code_blocks[0].line, 4);
+    }
+
+    #[test]
+    fn unmatched_open_paren_and_unicode_charset_promotion() {
+        for ok_src in [
+            r#"qr/)(/"#,
+            r#"qr')('i"#,
+            r#"qr/(?/"#,
+            r#"qr/(?i/"#,
+            r#"qr/(?a-x/"#,
+            r#"qr/\p{upper:]}|\337(?|ss)|)(?0/"#,
+        ] {
+            assert!(Parser::parse_source(ok_src).is_ok(), "should defer: {ok_src}");
+        }
+        let err = Parser::parse_source(r#"qr{(?{a})(?<b>\g{c}})}"#).unwrap_err();
+        assert!(
+            err.contains(r"Unmatched ( in regex; marked by <-- HERE in m/(?{a})( <-- HERE ?<b>\g{c}/"),
+            "got: {err}"
+        );
+
+        for promoted in [
+            r#"qr/\N{U+41}\x{c1}/i"#,
+            r#"qr'\N{U+41}\x{c1}'i"#,
+            r#"qr/[\N{U+41}\x{c1}]/i"#,
+            r#"qr/\xe0\pL/i"#,
+            r#"qr/\N{EMPTY-STR}\xdc/i"#,
+            r#"qr/\N{EMPTY-STR}$s/i"#,
+            r#"use re "/d"; qr/\N{U+41}\x{c1}/i"#,
+        ] {
+            let r = first_match_regex(promoted);
+            assert!(r.flags.contains('u'), "expected /u for {promoted}, got flags={:?}", r.flags);
+        }
+
+        for unchanged in [
+            r#"qr/\N{1}\xdc/i"#,
+            r#"qr/\\N{U+41}\xdc/i"#,
+            r#"qr/\Q\N{U+41}\E/i"#,
+            r#"qr/(?#\N{U+41})/i"#,
+            r#"qr/\N{U+41}/a"#,
+            r#"qr/\N{U+41}/l"#,
+            r#"qr/\N{U+41}/d"#,
+        ] {
+            let r = first_match_regex(unchanged);
+            assert!(!r.flags.contains('u'), "unexpected /u for {unchanged}, got flags={:?}", r.flags);
+        }
     }
 }
 
