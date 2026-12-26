@@ -920,6 +920,21 @@ pub fn call_tied_method_opt(
             mname
         ))));
     }
+    if eff_obj.as_ref_target(&vm.heap).is_some()
+        && eff_obj
+            .as_blessable_or_target(&vm.heap)
+            .and_then(|id| vm.heap.blessed(id))
+            .is_none()
+    {
+        let mname = vm.interner.resolve(method);
+        if mname == "UNTIE" || mname == "DESTROY" {
+            return None;
+        }
+        return Some(Err(vm.err_at(&format!(
+            "Can't call method \"{}\" on unblessed reference",
+            mname
+        ))));
+    }
     let mval = find_method_on_obj(vm, eff_obj, method)?;
     let mut call_args = Vec::with_capacity(1 + extra.len());
     vm.heap.retain(eff_obj);
@@ -1456,6 +1471,14 @@ pub fn call_builtin(
             let Some(id) = arr_id else {
                 return Ok(Value::UNDEF);
             };
+            if !vm.tied_arrays.is_empty() {
+                if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
+                    if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::SHIFT_METHOD, &[], Context::Scalar) {
+                        return res;
+                    }
+                    return Ok(Value::UNDEF);
+                }
+            }
             let shifted = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(id) {
                 if arr.is_empty() {
                     None
@@ -3896,6 +3919,14 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
+            if !vm.tied_arrays.is_empty() {
+                if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
+                    if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::PUSH_METHOD, &args[1..], Context::Scalar) {
+                        return res;
+                    }
+                    return Ok(Value::ZERO);
+                }
+            }
             if args.len() > 1 && vm.is_readonly(arr_id) {
                 return Err(vm.err_at("Modification of a read-only value attempted"));
             }
@@ -3921,6 +3952,14 @@ fn call_builtin_rest(
             let Some(id) = arr_id else {
                 return Ok(Value::UNDEF);
             };
+            if !vm.tied_arrays.is_empty() {
+                if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
+                    if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::POP_METHOD, &[], Context::Scalar) {
+                        return res;
+                    }
+                    return Ok(Value::UNDEF);
+                }
+            }
             if vm.is_readonly(id) {
                 return Err(vm.err_at("Modification of a read-only value attempted"));
             }
@@ -3942,6 +3981,14 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
+            if !vm.tied_arrays.is_empty() {
+                if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
+                    if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::UNSHIFT_METHOD, &args[1..], Context::Scalar) {
+                        return res;
+                    }
+                    return Ok(Value::ZERO);
+                }
+            }
             if vm.is_readonly(arr_id) {
                 return Err("Modification of a read-only value attempted\n".to_owned());
             }
@@ -3967,39 +4014,18 @@ fn call_builtin_rest(
                 return Ok(Value::UNDEF);
             };
             if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
-                let arr_len = match call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
-                    Some(r) => r?.to_i64(&vm.heap).max(0) as usize,
-                    None => 0,
-                };
-                let len = arr_len as i64;
-                let off = args
-                    .get(1)
-                    .map(|v| {
-                        let o = v.to_i64(&vm.heap);
-                        if o < 0 { (len + o).max(0) as usize } else { (o as usize).min(arr_len) }
-                    })
-                    .unwrap_or(0);
-                let count = args
-                    .get(2)
-                    .map(|v| {
-                        let c = v.to_i64(&vm.heap);
-                        if c < 0 {
-                            ((len + c) - off as i64).max(0) as usize
-                        } else {
-                            (c as usize).min(arr_len.saturating_sub(off))
-                        }
-                    })
-                    .unwrap_or(arr_len.saturating_sub(off));
-                let mut extra = Vec::with_capacity(2 + args.len().saturating_sub(3));
-                extra.push(Value::from_i48_unchecked(off as i64));
-                extra.push(Value::from_i48_unchecked(count as i64));
-                if args.len() > 3 {
-                    extra.extend_from_slice(&args[3..]);
-                }
-                if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::SPLICE_METHOD, &extra, ctx) {
+                if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::SPLICE_METHOD, &args[1..], ctx) {
                     return res;
                 }
-                return Ok(Value::UNDEF);
+                let eff_obj = tie_obj.deref_cell(&vm.heap);
+                let pkg = eff_obj
+                    .as_blessable_or_target(&vm.heap)
+                    .and_then(|tid| vm.heap.blessed(tid))
+                    .unwrap_or(SymId::MAIN);
+                return Err(vm.err_at(&format!(
+                    "Can't locate object method \"SPLICE\" via package \"{}\"",
+                    vm.interner.resolve(pkg)
+                )));
             }
             if vm.is_readonly(arr_id) {
                 return Err(vm.err_at("Modification of a read-only value attempted"));
@@ -4129,7 +4155,12 @@ fn call_builtin_rest(
             }
             if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                 let sz = match call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
-                    Some(r) => r?.to_i64(&vm.heap).max(0) as usize,
+                    Some(r) => {
+                        let rv = r?;
+                        let n = rv.to_i64(&vm.heap).max(0) as usize;
+                        vm.heap.release(rv);
+                        n
+                    }
                     None => 0,
                 };
                 if ctx == Context::List {
@@ -4220,7 +4251,12 @@ fn call_builtin_rest(
             }
             if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                 let sz = match call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
-                    Some(r) => r?.to_i64(&vm.heap).max(0) as usize,
+                    Some(r) => {
+                        let rv = r?;
+                        let n = rv.to_i64(&vm.heap).max(0) as usize;
+                        vm.heap.release(rv);
+                        n
+                    }
                     None => 0,
                 };
                 if ctx == Context::List {
@@ -5858,6 +5894,25 @@ fn is_builtin_ref_context(vm: &Vm) -> bool {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_lvalue_tie_ctor(vm: &Vm, callee: Value) -> bool {
+    use crate::bytecode::Op;
+    let Some(cid) = callee.as_heap() else {
+        return false;
+    };
+    let Some(HeapObj::Closure { func_id, .. }) = vm.heap.get(cid) else {
+        return false;
+    };
+    if *func_id == u32::MAX || (*func_id & 0x8000_0000) != 0 {
+        return false;
+    }
+    vm.subs
+        .get(*func_id as usize)
+        .is_some_and(|s| s.ops.iter().any(|op| matches!(op, Op::LoadLvalueCtx { .. })))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -5922,8 +5977,13 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         .iter()
         .find_map(|&c| vm.find_sub_in_pkg(c, method_sym))
         .or_else(|| vm.find_sub_in_pkg(SymId::UNIVERSAL, method_sym));
-    let obj = if let Some(code) = code_opt {
-        vm.call_value(code, margs, Context::Scalar)?
+    let (obj, called_lvalue) = if let Some(code) = code_opt {
+        let lv = is_lvalue_tie_ctor(vm, code);
+        let prev_lv = vm.next_call_lvalue;
+        vm.next_call_lvalue = lv;
+        let res = vm.call_value(code, margs, Context::Scalar);
+        vm.next_call_lvalue = prev_lv;
+        (res?, lv)
     } else if let Some((owner_pkg, al)) = mro
         .iter()
         .find_map(|&c| vm.find_sub_in_pkg(c, SymId::AUTOLOAD).map(|cv| (c, cv)))
@@ -5940,7 +6000,12 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         let sv = vm.heap.alloc_str(full);
         vm.set_global_scalar(owner_pkg, SymId::AUTOLOAD, sv);
         vm.heap.release(sv);
-        vm.call_value(al, margs, Context::Scalar)?
+        let lv = is_lvalue_tie_ctor(vm, al);
+        let prev_lv = vm.next_call_lvalue;
+        vm.next_call_lvalue = lv;
+        let res = vm.call_value(al, margs, Context::Scalar);
+        vm.next_call_lvalue = prev_lv;
+        (res?, lv)
     } else {
         for a in margs {
             vm.heap.release(a);
@@ -5968,23 +6033,49 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         };
         return Err(msg);
     };
+    let obj = if called_lvalue {
+        if let Some(tid) = obj.as_heap().and_then(|id| match vm.heap.get(id) {
+            Some(HeapObj::Ref(tid))
+                if vm.heap.blessed(id).is_none()
+                    && matches!(vm.heap.get(*tid), Some(HeapObj::ScalarCell(_))) =>
+            {
+                Some(*tid)
+            }
+            Some(HeapObj::LvalueElem { container, key, is_hash: false })
+                if key.is_undef()
+                    && matches!(vm.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+            {
+                Some(*container)
+            }
+            _ => None,
+        }) {
+            vm.heap.retain_id(tid);
+            vm.heap.release(obj);
+            Value::from_heap(tid)
+        } else {
+            obj
+        }
+    } else {
+        obj
+    };
+    let obj_eff = obj.deref_cell(&vm.heap);
     if matches!(
         target,
         TieTarget::Array(id) | TieTarget::Hash(id)
-            if obj.as_blessable_or_target(&vm.heap) == Some(id)
+            if obj_eff.as_blessable_or_target(&vm.heap) == Some(id)
     ) {
         vm.heap.release(obj);
         return Err(vm.err_at("Self-ties of arrays and hashes are not supported"));
     }
     let self_tie_tid = match target {
         TieTarget::Scalar(cid) => {
-            if obj.as_blessable_or_target(&vm.heap) == Some(cid) {
+            if obj_eff.as_blessable_or_target(&vm.heap) == Some(cid) {
                 Some(cid)
             } else {
                 None
             }
         }
-        TieTarget::Handle(io_id) => obj.as_blessable_or_target(&vm.heap).filter(|&tid| {
+        TieTarget::Handle(io_id) => obj_eff.as_blessable_or_target(&vm.heap).filter(|&tid| {
             tid == io_id
                 || matches!(vm.heap.get(tid), Some(HeapObj::Glob(g)) if g.io == Some(io_id))
         }),
@@ -6092,11 +6183,12 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if let Some(old) = old_opt {
         let inner_refs = count_tied_inner_refs(vm, old);
         let cnt_val = Value::from_i48_unchecked(inner_refs as i64);
-        if let Some(res) = call_tied_method_opt(vm, old, untie_sym, &[cnt_val], Context::Void) {
+        let untie_res = call_tied_method_opt(vm, old, untie_sym, &[cnt_val], Context::Void);
+        vm.heap.release(old);
+        if let Some(res) = untie_res {
             let r = res?;
             vm.heap.release(r);
         }
-        vm.heap.release(old);
         if inner_refs > 0 {
             warn_untie_inner_refs(vm, inner_refs);
         }
@@ -18140,16 +18232,23 @@ fn is_core_sub_ref_context(vm: &Vm) -> bool {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
+fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if let Some(&a0) = args.first() {
         let eff = read_lvalue_slot(vm, a0).deref_cell(&vm.heap);
         if let Some(tid) = eff.as_blessable_or_target(&vm.heap) {
             match vm.heap.get(tid) {
                 Some(HeapObj::ScalarCell(_)) => {
-                    vm.heap.cell_set(tid, Value::UNDEF);
+                    vm.write_cell_maybe_tied(tid, Value::UNDEF)?;
                 }
                 Some(HeapObj::Array(_)) => {
-                    if let Some(HeapObj::Array(a)) = vm.heap.get_mut(tid) {
+                    if let Some(tie_obj) = vm.tied_arrays.get_live(tid, &vm.heap) {
+                        if let Some(res) =
+                            call_tied_method_opt(vm, tie_obj, SymId::CLEAR_METHOD, &[], Context::Void)
+                        {
+                            let r = res?;
+                            vm.heap.release(r);
+                        }
+                    } else if let Some(HeapObj::Array(a)) = vm.heap.get_mut(tid) {
                         let old = std::mem::take(a);
                         for v in old {
                             vm.heap.release(v);
@@ -18157,16 +18256,41 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
                     }
                 }
                 Some(HeapObj::Hash(_)) => {
-                    let old_vals: Vec<Value> = if let Some(HeapObj::Hash(h)) = vm.heap.get_mut(tid) {
-                        std::mem::take(h).into_values_vec()
+                    if !vm.each_iters.is_empty() {
+                        vm.each_iters.remove(&tid.0);
+                        EACH_HASH_KEYS.with(|m| {
+                            m.borrow_mut().remove(&tid.0);
+                        });
+                        TIED_EACH_LAST_KEY.with(|m| {
+                            m.borrow_mut().remove(&(vm as *const Vm as usize, tid.0));
+                        });
+                    }
+                    if let Some(tie_obj) = vm.tied_hashes.get_live(tid, &vm.heap) {
+                        if let Some(res) =
+                            call_tied_method_opt(vm, tie_obj, SymId::CLEAR_METHOD, &[], Context::Void)
+                        {
+                            let r = res?;
+                            vm.heap.release(r);
+                        }
                     } else {
-                        Vec::new()
-                    };
-                    for v in old_vals {
-                        vm.heap.release(v);
+                        let old_vals: Vec<Value> = if let Some(HeapObj::Hash(h)) = vm.heap.get_mut(tid) {
+                            std::mem::take(h).into_values_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        for v in old_vals {
+                            vm.heap.release(v);
+                        }
                     }
                 }
-                Some(HeapObj::Closure { .. }) => {
+                Some(HeapObj::Closure { func_id, .. }) => {
+                    let fid = *func_id;
+                    if fid != u32::MAX
+                        && (fid & 0x8000_0000) == 0
+                        && vm.frames.iter().any(|f| f.func_id == fid)
+                    {
+                        return Err(vm.err_at("Can't undef active subroutine"));
+                    }
                     let target_val = Value::from_heap(tid);
                     let mut matching_globs: Vec<(SymId, SymId, GcId)> = Vec::new();
                     for (&(gp, gn), &gid) in &vm.stashes {
@@ -18235,9 +18359,9 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
             id
         };
         vm.heap.retain_id(undef_id);
-        return Value::from_heap(undef_id);
+        return Ok(Value::from_heap(undef_id));
     }
-    Value::UNDEF
+    Ok(Value::UNDEF)
 }
 
 #[cold]
@@ -18478,7 +18602,7 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
             };
             break 'core_dispatch Ok(if !t { Value::ONE } else { Value::FALSE });
         }
-        "undef" => break 'core_dispatch Ok(core_sub_undef(vm, &args)),
+        "undef" => break 'core_dispatch core_sub_undef(vm, &args),
         "lock" => {
             let v = args.first().copied().unwrap_or(Value::UNDEF);
             let eff = read_lvalue_slot(vm, v).deref_cell(&vm.heap);
@@ -18889,6 +19013,20 @@ fn find_stub_sub_proto(vm: &Vm, arg: Value) -> Option<String> {
                 }
                 return None;
             }
+            HeapObj::Closure { func_id, .. } if (*func_id & 0x8000_0000) != 0 => {
+                let idx = (*func_id & 0x7FFF_FFFF) as usize;
+                return match vm.native_entries.get(idx) {
+                    Some(crate::vm::SubEntry::Constant(_) | crate::vm::SubEntry::ConstantList(_)) => {
+                        Some(String::new())
+                    }
+                    Some(crate::vm::SubEntry::CoreSub(sym)) => {
+                        core_keyword_proto(vm.interner.resolve(*sym))
+                            .flatten()
+                            .map(str::to_owned)
+                    }
+                    _ => None,
+                };
+            }
             HeapObj::Ref(tid) => cur = Value::from_heap(*tid),
             HeapObj::WeakRef(tid, gen) if vm.heap.is_alive_gen(*tid, *gen) => {
                 cur = Value::from_heap(*tid);
@@ -18905,9 +19043,16 @@ fn find_stub_sub_proto(vm: &Vm, arg: Value) -> Option<String> {
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_stub_sub_proto_by_name(vm: &Vm, name: &str) -> Option<String> {
-    let (pkg, short) = if let Some(pos) = name.rfind("::") {
-        let p = &name[..pos];
-        let s = &name[pos + 2..];
+    let norm_owned;
+    let norm: &str = if name.contains('\'') {
+        norm_owned = name.replace('\'', "::");
+        &norm_owned
+    } else {
+        name
+    };
+    let (pkg, short) = if let Some(pos) = norm.rfind("::") {
+        let p = &norm[..pos];
+        let s = &norm[pos + 2..];
         let psym = if p.is_empty() {
             SymId::MAIN
         } else {
@@ -18915,29 +19060,44 @@ fn find_stub_sub_proto_by_name(vm: &Vm, name: &str) -> Option<String> {
         };
         (psym, vm.interner.get(s)?)
     } else {
-        (vm.current_package(), vm.interner.get(name)?)
+        (vm.current_package(), vm.interner.get(norm)?)
     };
     let (found_pkg, cv) = if let Some(cv) = vm.find_sub_in_pkg(pkg, short) {
         (pkg, cv)
-    } else if !name.contains("::") {
-        (SymId::MAIN, vm.find_sub_in_pkg(SymId::MAIN, short)?)
+    } else if !norm.contains("::") {
+        if let Some(p) = vm.sub_proto_cache.get(&(pkg, short)) {
+            return Some(p.clone());
+        }
+        if let Some(cv) = vm.find_sub_in_pkg(SymId::MAIN, short) {
+            (SymId::MAIN, cv)
+        } else {
+            return vm.sub_proto_cache.get(&(SymId::MAIN, short)).cloned();
+        }
     } else {
-        return None;
+        return vm.sub_proto_cache.get(&(pkg, short)).cloned();
     };
     if let Some(cid) = cv.as_heap() {
         match vm.heap.get(cid) {
             Some(HeapObj::Closure { func_id: u32::MAX, .. }) => {
                 return vm.sub_proto_cache.get(&(found_pkg, short)).cloned();
             }
+            Some(HeapObj::Closure { func_id, .. }) if (*func_id & 0x8000_0000) == 0 => {
+                return vm.subs.get(*func_id as usize).and_then(|s| s.proto.clone());
+            }
             Some(HeapObj::Closure { func_id, .. })
                 if (*func_id & 0x8000_0000) != 0 =>
             {
                 let idx = (*func_id & 0x7FFF_FFFF) as usize;
-                if matches!(
-                    vm.native_entries.get(idx),
-                    Some(crate::vm::SubEntry::Constant(_) | crate::vm::SubEntry::ConstantList(_))
-                ) {
-                    return Some(String::new());
+                match vm.native_entries.get(idx) {
+                    Some(crate::vm::SubEntry::Constant(_) | crate::vm::SubEntry::ConstantList(_)) => {
+                        return Some(String::new());
+                    }
+                    Some(crate::vm::SubEntry::CoreSub(sym)) => {
+                        return core_keyword_proto(vm.interner.resolve(*sym))
+                            .flatten()
+                            .map(str::to_owned);
+                    }
+                    _ => {}
                 }
             }
             _ => {}
