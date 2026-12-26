@@ -1639,6 +1639,7 @@ impl<'a> Compiler<'a> {
                             | ExprKind::GlobLit(_)
                             | ExprKind::Qx(_)
                             | ExprKind::Match { .. }
+                            | ExprKind::Binary { op: BinOp::Match | BinOp::NotMatch, .. }
                     )
             );
         self.cur().sub.emit(
@@ -8871,6 +8872,7 @@ impl<'a> Compiler<'a> {
             | ExprKind::Grep { .. }
             | ExprKind::Sort { .. }
             | ExprKind::Match { .. }
+            | ExprKind::Binary { op: BinOp::Match | BinOp::NotMatch, .. }
             | ExprKind::Subst { .. }
             | ExprKind::Translit { .. }
             | ExprKind::Readline(_)
@@ -23398,6 +23400,13 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 }
+                let folded_rx;
+                let regex = if let Some(frx) = fold_const_repost_verbs(regex) {
+                    folded_rx = frx;
+                    &folded_rx
+                } else {
+                    regex
+                };
                 let code_descs = if !regex.code_blocks.is_empty() {
                     self.cur().sub.uses_match_vars = true;
                     Some(self.compile_re_code_blocks(&regex.code_blocks, false)?)
@@ -27358,6 +27367,7 @@ impl<'a> Compiler<'a> {
             | ExprKind::RefLastIdx(e)
             | ExprKind::Unary { operand: e, .. }
             | ExprKind::Decl { target: e, .. } => self.expr_may_clobber_list(e),
+            ExprKind::Binary { op: BinOp::Match | BinOp::NotMatch, .. } => true,
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.expr_may_clobber_list(lhs) || self.expr_may_clobber_list(rhs)
             }
@@ -30243,6 +30253,7 @@ fn expr_is_list_capable(e: &Expr) -> bool {
         | ExprKind::Grep { .. }
         | ExprKind::Sort { .. }
         | ExprKind::Match { .. }
+        | ExprKind::Binary { op: BinOp::Match | BinOp::NotMatch, .. }
         | ExprKind::Readline(_)
         | ExprKind::GlobLit(_)
         | ExprKind::Qx(_)
@@ -34212,6 +34223,103 @@ fn expr_mentions_caret_p(e: &Expr) -> bool {
         ExprKind::Return(Some(ex)) => expr_mentions_caret_p(ex),
         _ => false,
     }
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn fold_const_repost_verbs(regex: &RegexLit) -> Option<RegexLit> {
+    if regex.interp_parts.is_some()
+        || regex.code_blocks.is_empty()
+        || !regex.pattern.contains("\x01REPOST:")
+    {
+        return None;
+    }
+    let mut folded: Vec<Option<&'static str>> = Vec::with_capacity(regex.code_blocks.len());
+    let mut any_folded = false;
+    for cb in &regex.code_blocks {
+        let verb = if cb.is_postponed && !cb.is_cond && cb.from_literal && cb.stmts.len() == 1 {
+            match &cb.stmts[0].kind {
+                StmtKind::Expr(Expr { kind: ExprKind::Str(s), .. }) => match s.as_str() {
+                    "(*PRUNE)" => Some("(*PRUNE)"),
+                    "(*SKIP)" => Some("(*SKIP)"),
+                    "(*COMMIT)" => Some("(*COMMIT)"),
+                    "(*FAIL)" => Some("(*FAIL)"),
+                    "(*F)" => Some("(*F)"),
+                    "(*THEN)" => Some("(*THEN)"),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if verb.is_some() {
+            any_folded = true;
+        }
+        folded.push(verb);
+    }
+    if !any_folded {
+        return None;
+    }
+    let mut remap: Vec<Option<usize>> = Vec::with_capacity(folded.len());
+    let mut new_blocks = Vec::with_capacity(folded.len());
+    for (i, verb) in folded.iter().enumerate() {
+        if verb.is_some() {
+            remap.push(None);
+        } else {
+            remap.push(Some(new_blocks.len()));
+            new_blocks.push(regex.code_blocks[i].clone());
+        }
+    }
+    let pat = &regex.pattern;
+    let bytes = pat.as_bytes();
+    let mut new_pat = String::with_capacity(pat.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x01 {
+            let rest = &pat[i + 1..];
+            let kind_opt = if let Some(t) = rest.strip_prefix("REEVAL:") {
+                Some(("REEVAL", t))
+            } else if let Some(t) = rest.strip_prefix("REPOST:") {
+                Some(("REPOST", t))
+            } else {
+                rest.strip_prefix("RECOND:").map(|t| ("RECOND", t))
+            };
+            if let Some((kind, after)) = kind_opt {
+                if let Some(end_rel) = after.find('\x01') {
+                    if let Ok(old_idx) = after[..end_rel].parse::<usize>() {
+                        if let Some(&verb_opt) = folded.get(old_idx) {
+                            if kind == "REPOST" {
+                                if let Some(v) = verb_opt {
+                                    new_pat.push_str(v);
+                                    i += 1 + kind.len() + 1 + end_rel + 1;
+                                    continue;
+                                }
+                            }
+                            if let Some(Some(new_idx)) = remap.get(old_idx) {
+                                new_pat.push('\x01');
+                                new_pat.push_str(kind);
+                                new_pat.push(':');
+                                new_pat.push_str(&new_idx.to_string());
+                                new_pat.push('\x01');
+                                i += 1 + kind.len() + 1 + end_rel + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = pat[i..].chars().next().unwrap();
+        new_pat.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(RegexLit {
+        pattern: new_pat,
+        interp_parts: None,
+        flags: regex.flags.clone(),
+        code_blocks: new_blocks,
+    })
 }
 
 #[cfg(test)]
