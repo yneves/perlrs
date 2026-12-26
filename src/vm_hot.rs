@@ -2398,6 +2398,14 @@ impl VmHotExt for Vm {
                         Op::SaveLocalGlobal { sigil: GlobalSigil::Scalar, pkg, name }
                             if pkg == SymId::MAIN && name == SymId::UNDERSCORE && !has_tied_scalars && !has_lvalue_substr && pos_map.is_empty() =>
                         {
+                            if Some(underscore_cell) == self.sv_undef_cell
+                                || Some(underscore_cell) == self.sv_yes_cell
+                                || Some(underscore_cell) == self.sv_no_cell
+                                || (!readonly_ids.is_empty()
+                                    && readonly_ids.get(&underscore_cell).copied() == Some(heap.slot_gen(underscore_cell)))
+                            {
+                                break Some(cur_op);
+                            }
                             let old = heap.cell_get(underscore_cell);
                             if old.is_heap() {
                                 heap.retain(old);

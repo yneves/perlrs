@@ -506,7 +506,7 @@ impl Value {
                         Cow::Borrowed("")
                     }
                 }
-                Some(HeapObj::Regex(rx)) => Cow::Owned(rx.to_perl_string()),
+                Some(HeapObj::Regex(rx)) => Cow::Owned(rx.to_perl_display_string()),
                 Some(HeapObj::Glob(g)) => {
                     Cow::Owned(format!("*{}::{}", interner.resolve(g.package), interner.resolve(g.name)))
                 }
@@ -893,10 +893,10 @@ fn perl_str_to_u64(s: &str) -> u64 {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn format_ref_or_regex(target: GcId, heap: &Heap, interner: &Interner) -> String {
     match heap.get(target) {
-        Some(HeapObj::Regex(rx)) => rx.to_perl_string(),
+        Some(HeapObj::Regex(rx)) => rx.to_perl_display_string(),
         Some(HeapObj::ScalarCell(inner)) => {
             if let Some(HeapObj::Regex(rx)) = inner.as_heap().and_then(|cid| heap.get(cid)) {
-                rx.to_perl_string()
+                rx.to_perl_display_string()
             } else {
                 format_ref(target, heap, interner)
             }

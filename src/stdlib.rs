@@ -13021,6 +13021,7 @@ struct SnapCompiledSub {
     const_dedup: Option<Box<ConstDedup>>,
     regex_specs: Vec<(String, String)>,
     regexes_len: usize,
+    re_code_subs: Option<Box<Vec<Vec<crate::bytecode::ReCodeSubDesc>>>>,
     sub_protos: Vec<u32>,
     upvalues: Vec<UpvalDesc>,
     eval_envs: Vec<Vec<EvalLocalDesc>>,
@@ -13062,6 +13063,7 @@ impl SnapCompiledSub {
             const_dedup: sub.const_dedup.clone(),
             regex_specs: sub.regex_specs.clone(),
             regexes_len: sub.regexes.len(),
+            re_code_subs: sub.re_code_subs.clone(),
             sub_protos: sub.sub_protos.clone(),
             upvalues: sub.upvalues.clone(),
             eval_envs: sub.eval_envs.clone(),
@@ -13102,6 +13104,7 @@ impl SnapCompiledSub {
             const_dedup: None,
             regex_specs: Vec::new(),
             regexes_len: 0,
+            re_code_subs: None,
             sub_protos: Vec::new(),
             upvalues: Vec::new(),
             eval_envs: Vec::new(),
@@ -13142,7 +13145,7 @@ impl SnapCompiledSub {
             const_dedup: self.const_dedup,
             regex_specs: self.regex_specs,
             regexes: vec![None; self.regexes_len],
-            re_code_subs: None,
+            re_code_subs: self.re_code_subs,
             sub_protos: self.sub_protos,
             upvalues: self.upvalues,
             eval_envs: self.eval_envs,
@@ -16203,12 +16206,14 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         let s = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
         match s.as_str() {
             "debug" | "debugcolor" | "DEBUG" | "DEBUGCOLOR" => {
+                vm.re_debug = true;
                 vm.set_global_scalar(re_pkg, debug_sym, Value::ONE);
                 vm.set_live_hint_str("re/debug", Some("1"));
                 h_bits |= 0x0002_0000;
                 h_changed = true;
             }
             "Debug" | "Debugcolor" => {
+                vm.re_debug = true;
                 vm.set_global_scalar(re_pkg, debug_sym, Value::ONE);
                 vm.set_live_hint_str("re/debug", Some("1"));
                 h_bits |= 0x0002_0000;
