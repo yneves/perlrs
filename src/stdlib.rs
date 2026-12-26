@@ -3304,7 +3304,9 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
             register_native(vm, pkg, "prop_invmap", ucd_prop_invmap, false);
             register_native(vm, pkg, "all_casefolds", ucd_all_casefolds, false);
             let max_cp_sym = vm.interner.intern("MAX_CP");
-            vm.set_global_scalar(pkg, max_cp_sym, Value::from_i48_unchecked(0x10FFFF));
+            let max_cp_val = Value::from_i64(i64::MAX, &mut vm.heap);
+            vm.set_global_scalar(pkg, max_cp_sym, max_cp_val);
+            vm.heap.release(max_cp_val);
             let ok_id = vm.get_global_array(pkg, SymId::EXPORT_OK);
             for nm in ["UnicodeVersion", "prop_invmap", "all_casefolds"] {
                 let sv = vm.heap.alloc_str(nm.to_owned());
@@ -17834,6 +17836,23 @@ mod gap04_tests {
         assert_eq!(
             String::from_utf8_lossy(vm.capture_stdout.as_ref().unwrap()),
             "|PLAIN|1"
+        );
+
+        // 5. Unicode::UCD::MAX_CP matches 64-bit Perl 5 (i64::MAX == 0x7FFF_FFFF_FFFF_FFFF)
+        vm.capture_stdout = Some(Vec::new());
+        vm.run_source(
+            r#"
+            use Unicode::UCD;
+            my $hex = sprintf("%X", $Unicode::UCD::MAX_CP);
+            my $inf = $hex =~ s/^7/F/r;
+            print "$hex:$inf";
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm.capture_stdout.as_ref().unwrap()),
+            "7FFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF"
         );
     }
 }
