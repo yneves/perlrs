@@ -176,6 +176,9 @@ pub struct Lexer {
     pending_line_file: Option<String>,
     pending_semi: bool,
     utf8_mode: bool,
+    utf8_from_hint_h: bool,
+    begin_brace_start: Option<(usize, usize)>,
+    signatures_mode: bool,
     pub warnings: Vec<(u32, String)>,
 }
 
@@ -212,6 +215,9 @@ impl Lexer {
             pending_line_file: None,
             pending_semi: false,
             utf8_mode,
+            utf8_from_hint_h: false,
+            begin_brace_start: None,
+            signatures_mode: false,
             warnings: Vec::new(),
         }
     }
@@ -220,15 +226,14 @@ impl Lexer {
     fn is_ident_start(&self, c: char) -> bool {
         c.is_ascii_alphabetic()
             || c == '_'
-            || ((self.utf8_mode || (c as u32) > 0xFF) && c.is_alphabetic())
+            || ((self.utf8_mode || (c as u32) > 0xFF) && is_unicode_xid_start(c))
     }
 
     #[inline]
     fn is_ident_cont(&self, c: char) -> bool {
         c.is_ascii_alphanumeric()
             || c == '_'
-            || ((self.utf8_mode || (c as u32) > 0xFF)
-                && (c.is_alphanumeric() || is_unicode_combining_mark(c)))
+            || ((self.utf8_mode || (c as u32) > 0xFF) && is_unicode_xid_cont(c))
     }
 
     #[inline]
@@ -966,6 +971,9 @@ impl Lexer {
                 {
                     self.pending_semi = true;
                 }
+                if self.prev_word.as_deref() == Some("BEGIN") && self.begin_brace_start.is_none() {
+                    self.begin_brace_start = Some((self.brace_is_stmt.len(), self.tokens.len()));
+                }
                 self.brace_is_stmt.push(is_stmt);
                 self.lex_sub_scopes.push(Vec::new());
                 self.last_rparen_was_cond = false;
@@ -976,6 +984,14 @@ impl Lexer {
             '}' => {
                 self.bump();
                 let is_stmt = self.brace_is_stmt.pop().unwrap_or(false);
+                if let Some((depth, start_tok)) = self.begin_brace_start {
+                    if self.brace_is_stmt.len() == depth {
+                        self.begin_brace_start = None;
+                        if self.check_begin_utf8_hint(start_tok) {
+                            self.utf8_from_hint_h = true;
+                        }
+                    }
+                }
                 if self.lex_sub_scopes.len() > 1 {
                     self.lex_sub_scopes.pop();
                 }
@@ -1314,7 +1330,7 @@ impl Lexer {
                                     c,
                                     '!' | '+' | '-' | ':' | '^' | ';' | '_' | '?' | '@' | '"'
                                         | '/' | '\\' | ',' | '.' | '|' | '&' | '`' | '\'' | '<'
-                                        | '>' | '~' | '[' | ']' | '}'
+                                        | '>' | '~' | '[' | ']' | '}' | '#'
                                 )
                         })
                         .unwrap_or(false))
@@ -1712,12 +1728,18 @@ impl Lexer {
             }
             '\'' => {
                 let s = self.read_single_quoted()?;
+                if s == "signatures" {
+                    self.maybe_update_signatures_mode();
+                }
                 self.expect_term = false;
                 self.prev_word = None;
                 TokenKind::Str(s)
             }
             '"' => {
                 let raw = self.read_delimited_raw('"', '"', true)?;
+                if raw == "signatures" {
+                    self.maybe_update_signatures_mode();
+                }
                 self.expect_term = false;
                 self.prev_word = None;
                 if raw.contains('$') || raw.contains('@') || raw.contains('\\') {
@@ -1756,13 +1778,25 @@ impl Lexer {
                 tok
             }
             other => {
+                let code = other as u32;
+                if self.signatures_mode && code >= 0x80 && self.is_in_sub_signature_param_start() {
+                    self.bump();
+                    self.expect_term = false;
+                    self.prev_word = None;
+                    return Ok(Token {
+                        kind: TokenKind::Ident(other.to_string()),
+                        line,
+                    });
+                }
+                if self.utf8_from_hint_h && (0x80..=0xFF).contains(&code) {
+                    return Err(self.format_malformed_utf8_err(code as u8, line));
+                }
                 let mut ls = self.pos;
                 while ls > 0 && self.chars[ls - 1] != '\n' {
                     ls -= 1;
                 }
                 let before: String = self.chars[ls..self.pos].iter().collect();
                 let col = self.pos - ls + 1;
-                let code = other as u32;
                 let hex = if (self.utf8_mode && (code == 0 || code >= 0x80)) || code > 0xFF {
                     format!("\\x{{{:x}}}", code)
                 } else {
@@ -2499,6 +2533,14 @@ impl Lexer {
                 self.utf8_mode = true;
             } else if self.prev_word.as_deref() == Some("no") {
                 self.utf8_mode = false;
+            }
+        }
+
+        if word == "sub" && !after_arrow {
+            if let Some(decl @ ("my" | "our" | "state")) = self.prev_word.as_deref() {
+                if matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(k)) if k == decl) {
+                    self.check_lexical_sub_missing_name(decl)?;
+                }
             }
         }
 
@@ -3870,11 +3912,18 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::UpperAll));
                 }
-                'L' | 'F' => {
+                'L' => {
                     if !lit.is_empty() {
                         parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                     }
                     parts.push(RawInterpPart::CaseMode(CaseMode::LowerAll));
+                }
+                'F' => {
+                    if !lit.is_empty() {
+                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
+                    }
+                    parts.push(RawInterpPart::CaseMode(CaseMode::LowerAll));
+                    parts.push(RawInterpPart::Lit("\u{FDD0}\u{FDD1}FC\u{FDD0}".to_owned()));
                 }
                 'Q' => {
                     if !lit.is_empty() {
@@ -4468,14 +4517,23 @@ fn resolve_multiline_heredocs_in_str(s: &str) -> String {
     out
 }
 
-/// Apply Perl `\u`, `\l`, `\U...\E`, `\L...\E`, `\Q...\E` case modes to a sequence of evaluated pieces.
+/// Apply Perl `\u`, `\l`, `\U...\E`, `\L...\E`, `\F...\E`, `\Q...\E` case modes to a sequence of evaluated pieces.
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SpanMode {
+        UpperAll,
+        LowerAll,
+        FoldAll,
+        QuoteMeta,
+    }
+
     let mut out = String::new();
-    // Perl maintains a stack of `\Q` and case-span (`\U`/`\L`) scopes; `\E` pops only the innermost frame,
-    // while `\U` replaces an active `\L` (and vice versa) on the same case-span tier.
-    let mut stack: Vec<CaseMode> = Vec::new();
+    // Perl maintains a stack of `\Q` and case-span (`\U`/`\L`/`\F`) scopes; `\E` pops only the innermost frame,
+    // while `\U`/`\L`/`\F` replace an active case-span on the same tier.
+    let mut stack: Vec<SpanMode> = Vec::new();
     let mut upper_next = false;
     let mut lower_next = false;
 
@@ -4491,17 +4549,22 @@ pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
                     upper_next = false;
                 }
                 CaseMode::UpperAll | CaseMode::LowerAll => {
+                    let sm = if matches!(m, CaseMode::UpperAll) {
+                        SpanMode::UpperAll
+                    } else {
+                        SpanMode::LowerAll
+                    };
                     if let Some(pos) = stack
                         .iter()
-                        .rposition(|x| matches!(x, CaseMode::UpperAll | CaseMode::LowerAll))
+                        .rposition(|x| matches!(x, SpanMode::UpperAll | SpanMode::LowerAll | SpanMode::FoldAll))
                     {
-                        stack[pos] = m;
+                        stack[pos] = sm;
                     } else {
-                        stack.push(m);
+                        stack.push(sm);
                     }
                 }
                 CaseMode::QuoteMeta => {
-                    stack.push(CaseMode::QuoteMeta);
+                    stack.push(SpanMode::QuoteMeta);
                 }
                 CaseMode::End => {
                     upper_next = false;
@@ -4511,22 +4574,34 @@ pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
             }
             continue;
         }
-        let quote_meta = stack.iter().any(|x| matches!(x, CaseMode::QuoteMeta));
+        if text == "\u{FDD0}\u{FDD1}FC\u{FDD0}" {
+            if let Some(pos) = stack
+                .iter()
+                .rposition(|x| matches!(x, SpanMode::UpperAll | SpanMode::LowerAll | SpanMode::FoldAll))
+            {
+                stack[pos] = SpanMode::FoldAll;
+            }
+            continue;
+        }
+        let quote_meta = stack.iter().any(|x| matches!(x, SpanMode::QuoteMeta));
         let case_span = stack
             .iter()
             .rev()
-            .find(|x| matches!(x, CaseMode::UpperAll | CaseMode::LowerAll))
+            .find(|x| matches!(x, SpanMode::UpperAll | SpanMode::LowerAll | SpanMode::FoldAll))
             .copied();
+        let has_wide = quote_meta && text.chars().any(|c| (c as u32) > 0xFF);
         for ch in text.chars() {
             let mut c_str = if upper_next {
                 upper_next = false;
-                ch.to_uppercase().to_string()
+                lexer_titlecase_char(ch)
             } else if lower_next {
                 lower_next = false;
                 ch.to_lowercase().to_string()
-            } else if matches!(case_span, Some(CaseMode::UpperAll)) {
+            } else if matches!(case_span, Some(SpanMode::UpperAll)) {
                 ch.to_uppercase().to_string()
-            } else if matches!(case_span, Some(CaseMode::LowerAll)) {
+            } else if matches!(case_span, Some(SpanMode::FoldAll)) {
+                lexer_foldcase_char(ch)
+            } else if matches!(case_span, Some(SpanMode::LowerAll)) {
                 ch.to_lowercase().to_string()
             } else {
                 ch.to_string()
@@ -4534,7 +4609,12 @@ pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
             if quote_meta {
                 let mut q = String::new();
                 for qc in c_str.chars() {
-                    if !qc.is_ascii_alphanumeric() && qc != '_' {
+                    let is_word = if has_wide || (qc as u32) > 0xFF {
+                        qc.is_alphanumeric() || qc == '_'
+                    } else {
+                        qc.is_ascii_alphanumeric() || qc == '_'
+                    };
+                    if !is_word {
                         q.push('\\');
                     }
                     q.push(qc);
@@ -4549,6 +4629,52 @@ pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn lookup_unicode_script_digit(up: &str) -> Option<char> {
+    let (prefix, digit_word) = up.rsplit_once("DIGIT ")?;
+    let offset: u32 = match digit_word {
+        "ZERO" => 0,
+        "ONE" => 1,
+        "TWO" => 2,
+        "THREE" => 3,
+        "FOUR" => 4,
+        "FIVE" => 5,
+        "SIX" => 6,
+        "SEVEN" => 7,
+        "EIGHT" => 8,
+        "NINE" => 9,
+        _ => return None,
+    };
+    let base: u32 = match prefix {
+        "" => 0x0030,
+        "ARABIC-INDIC " => 0x0660,
+        "EXTENDED ARABIC-INDIC " => 0x06F0,
+        "NKO " => 0x07C0,
+        "DEVANAGARI " => 0x0966,
+        "BENGALI " => 0x09E6,
+        "GURMUKHI " => 0x0A66,
+        "GUJARATI " => 0x0AE6,
+        "ORIYA " => 0x0B66,
+        "TAMIL " => 0x0BE6,
+        "TELUGU " => 0x0C66,
+        "KANNADA " => 0x0CE6,
+        "MALAYALAM " => 0x0D66,
+        "SINHALA LITH " => 0x0DE6,
+        "THAI " => 0x0E50,
+        "LAO " => 0x0ED0,
+        "TIBETAN " => 0x0F20,
+        "MYANMAR " => 0x1040,
+        "KHMER " => 0x17E0,
+        "MONGOLIAN " => 0x1810,
+        "FULLWIDTH " => 0xFF10,
+        _ => return None,
+    };
+    char::from_u32(base + offset)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_unicode_char_name(name: &str) -> Option<char> {
     let up = name.trim().to_ascii_uppercase();
     // Single-letter ASCII names: LATIN CAPITAL LETTER X / LATIN SMALL LETTER X
@@ -4567,6 +4693,9 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
                 return Some((b + 32) as char);
             }
         }
+    }
+    if let Some(d) = lookup_unicode_script_digit(&up) {
+        return Some(d);
     }
     Some(match up.as_str() {
         "NULL" | "NUL" => '\u{0000}',
@@ -4679,7 +4808,29 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
         "LATIN SMALL LETTER LONG S" => '\u{017F}',
         "LATIN CAPITAL LETTER I WITH DOT ABOVE" => '\u{0130}',
         "LATIN SMALL LETTER DOTLESS I" => '\u{0131}',
+        "MODIFIER LETTER SMALL Y" => '\u{02B8}',
+        "MODIFIER LETTER PRIME" => '\u{02B9}',
+        "COMBINING GRAVE ACCENT" => '\u{0300}',
+        "COMBINING ACUTE ACCENT" => '\u{0301}',
+        "COMBINING DIAERESIS" => '\u{0308}',
+        "COMBINING CEDILLA" => '\u{0327}',
+        "GREEK CAPITAL LETTER GAMMA" => '\u{0393}',
+        "GREEK CAPITAL LETTER SIGMA" => '\u{03A3}',
         "GREEK SMALL LETTER MU" => '\u{03BC}',
+        "GREEK SMALL LETTER FINAL SIGMA" => '\u{03C2}',
+        "GREEK SMALL LETTER SIGMA" => '\u{03C3}',
+        "CYRILLIC SMALL LETTER A" => '\u{0430}',
+        "CYRILLIC SMALL LETTER ER" => '\u{0440}',
+        "CYRILLIC THOUSANDS SIGN" => '\u{0482}',
+        "COMBINING CYRILLIC TITLO" => '\u{0483}',
+        "COMBINING CYRILLIC PALATALIZATION" => '\u{0484}',
+        "HEBREW LETTER ALEF" => '\u{05D0}',
+        "HEBREW LETTER TAV" => '\u{05EA}',
+        "ARABIC LETTER HAMZA" => '\u{0621}',
+        "ARABIC LETTER ALEF" => '\u{0627}',
+        "THAANA LETTER HAA" => '\u{0780}',
+        "BENGALI LETTER A" => '\u{0985}',
+        "THAI CHARACTER SARA I" => '\u{0E34}',
         "MICRO SIGN" => '\u{00B5}',
         "ZERO WIDTH NON-JOINER" | "ZWNJ" => '\u{200C}',
         "ZERO WIDTH JOINER" | "ZWJ" => '\u{200D}',
@@ -4687,6 +4838,10 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
         "PARAGRAPH SEPARATOR" => '\u{2029}',
         "KELVIN SIGN" => '\u{212A}',
         "ANGSTROM SIGN" => '\u{212B}',
+        "ROMAN NUMERAL ONE" => '\u{2160}',
+        "SMALL ROMAN NUMERAL ONE" => '\u{2170}',
+        "WHITE SMILING FACE" => '\u{263A}',
+        "GLAGOLITIC CAPITAL LETTER AZU" => '\u{2C00}',
         "LATIN SMALL LIGATURE FF" => '\u{FB00}',
         "LATIN SMALL LIGATURE FI" => '\u{FB01}',
         "LATIN SMALL LIGATURE FL" => '\u{FB02}',
@@ -4696,13 +4851,16 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
         "LATIN SMALL LIGATURE ST" => '\u{FB06}',
         "IDEOGRAPHIC SPACE" => '\u{3000}',
         "BOM" | "BYTE ORDER MARK" | "ZERO WIDTH NO-BREAK SPACE" => '\u{FEFF}',
+        "FULLWIDTH LEFT PARENTHESIS" => '\u{FF08}',
+        "FULLWIDTH RIGHT PARENTHESIS" => '\u{FF09}',
         "REPLACEMENT CHARACTER" => '\u{FFFD}',
+        "OLD PERMIC LETTER AN" => '\u{10350}',
+        "DESERET SMALL LETTER WU" => '\u{10436}',
         "DROMEDARY CAMEL" => '\u{1F42A}',
         "EM DASH" => '\u{2014}',
         "POUND SIGN" => '\u{00A3}',
-        "SOFT HYPHEN" => '\u{00AD}',
+        "SOFT HYPHEN" | "SHY" => '\u{00AD}',
         "THIN SPACE" => '\u{2009}',
-        "COMBINING DIAERESIS" => '\u{0308}',
         "COMBINING ENCLOSING CIRCLE BACKSLASH" => '\u{20E0}',
         _ => return None,
     })
@@ -4710,6 +4868,156 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn lexer_titlecase_char(c: char) -> String {
+    match c {
+        '\u{00DF}' => "Ss".to_owned(),
+        '\u{0149}' => "\u{02BC}N".to_owned(),
+        '\u{01C4}' | '\u{01C5}' | '\u{01C6}' => "\u{01C5}".to_owned(),
+        '\u{01C7}' | '\u{01C8}' | '\u{01C9}' => "\u{01C8}".to_owned(),
+        '\u{01CA}' | '\u{01CB}' | '\u{01CC}' => "\u{01CB}".to_owned(),
+        '\u{01F1}' | '\u{01F2}' | '\u{01F3}' => "\u{01F2}".to_owned(),
+        '\u{0587}' => "\u{0535}\u{0582}".to_owned(),
+        '\u{FB00}' => "Ff".to_owned(),
+        '\u{FB01}' => "Fi".to_owned(),
+        '\u{FB02}' => "Fl".to_owned(),
+        '\u{FB03}' => "Ffi".to_owned(),
+        '\u{FB04}' => "Ffl".to_owned(),
+        '\u{FB05}' | '\u{FB06}' => "St".to_owned(),
+        '\u{FB13}' => "\u{0544}\u{0576}".to_owned(),
+        '\u{FB14}' => "\u{0544}\u{0565}".to_owned(),
+        '\u{FB15}' => "\u{0544}\u{056B}".to_owned(),
+        '\u{FB16}' => "\u{054E}\u{0576}".to_owned(),
+        '\u{FB17}' => "\u{0544}\u{056D}".to_owned(),
+        _ => {
+            let mut it = c.to_uppercase();
+            let Some(first) = it.next() else {
+                return String::new();
+            };
+            let rest: String = it.collect();
+            if rest.is_empty() {
+                first.to_string()
+            } else {
+                let mut out = first.to_string();
+                out.push_str(&rest.to_lowercase());
+                out
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn lexer_foldcase_char(c: char) -> String {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase().to_string();
+    }
+    match c {
+        '\u{00B5}' => "\u{03BC}".to_owned(),
+        '\u{00DF}' | '\u{1E9E}' => "ss".to_owned(),
+        '\u{0130}' => "i\u{0307}".to_owned(),
+        '\u{0149}' => "\u{02BC}n".to_owned(),
+        '\u{017F}' => "s".to_owned(),
+        '\u{01F0}' => "j\u{030C}".to_owned(),
+        '\u{0345}' => "\u{03B9}".to_owned(),
+        '\u{0390}' => "\u{03B9}\u{0308}\u{0301}".to_owned(),
+        '\u{03B0}' => "\u{03C5}\u{0308}\u{0301}".to_owned(),
+        '\u{03C2}' => "\u{03C3}".to_owned(),
+        '\u{03D0}' => "\u{03B2}".to_owned(),
+        '\u{03D1}' => "\u{03B8}".to_owned(),
+        '\u{03D5}' => "\u{03C6}".to_owned(),
+        '\u{03D6}' => "\u{03C0}".to_owned(),
+        '\u{03F0}' => "\u{03BA}".to_owned(),
+        '\u{03F1}' => "\u{03C1}".to_owned(),
+        '\u{03F4}' => "\u{03B8}".to_owned(),
+        '\u{03F5}' => "\u{03B5}".to_owned(),
+        '\u{0587}' => "\u{0565}\u{0582}".to_owned(),
+        '\u{1C80}' => "\u{0432}".to_owned(),
+        '\u{1C81}' => "\u{0434}".to_owned(),
+        '\u{1C82}' => "\u{043E}".to_owned(),
+        '\u{1C83}' => "\u{0441}".to_owned(),
+        '\u{1C84}' | '\u{1C85}' => "\u{0442}".to_owned(),
+        '\u{1C86}' => "\u{044A}".to_owned(),
+        '\u{1C87}' => "\u{0463}".to_owned(),
+        '\u{1C88}' => "\u{A64B}".to_owned(),
+        '\u{1E96}' => "h\u{0331}".to_owned(),
+        '\u{1E97}' => "t\u{0308}".to_owned(),
+        '\u{1E98}' => "w\u{030A}".to_owned(),
+        '\u{1E99}' => "y\u{030A}".to_owned(),
+        '\u{1E9A}' => "a\u{02BE}".to_owned(),
+        '\u{1E9B}' => "\u{1E61}".to_owned(),
+        '\u{1F50}' => "\u{03C5}\u{0313}".to_owned(),
+        '\u{1F52}' => "\u{03C5}\u{0313}\u{0300}".to_owned(),
+        '\u{1F54}' => "\u{03C5}\u{0313}\u{0301}".to_owned(),
+        '\u{1F56}' => "\u{03C5}\u{0313}\u{0342}".to_owned(),
+        '\u{1F80}'..='\u{1F87}' => {
+            let base = char::from_u32(0x1F00 + (c as u32 - 0x1F80)).unwrap();
+            format!("{}\u{03B9}", base)
+        }
+        '\u{1F88}'..='\u{1F8F}' => {
+            let base = char::from_u32(0x1F00 + (c as u32 - 0x1F88)).unwrap();
+            format!("{}\u{03B9}", base)
+        }
+        '\u{1F90}'..='\u{1F97}' => {
+            let base = char::from_u32(0x1F20 + (c as u32 - 0x1F90)).unwrap();
+            format!("{}\u{03B9}", base)
+        }
+        '\u{1F98}'..='\u{1F9F}' => {
+            let base = char::from_u32(0x1F20 + (c as u32 - 0x1F98)).unwrap();
+            format!("{}\u{03B9}", base)
+        }
+        '\u{1FA0}'..='\u{1FA7}' => {
+            let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA0)).unwrap();
+            format!("{}\u{03B9}", base)
+        }
+        '\u{1FA8}'..='\u{1FAF}' => {
+            let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA8)).unwrap();
+            format!("{}\u{03B9}", base)
+        }
+        '\u{1FB2}' => "\u{1F70}\u{03B9}".to_owned(),
+        '\u{1FB3}' | '\u{1FBC}' => "\u{03B1}\u{03B9}".to_owned(),
+        '\u{1FB4}' => "\u{03AC}\u{03B9}".to_owned(),
+        '\u{1FB6}' => "\u{03B1}\u{0342}".to_owned(),
+        '\u{1FB7}' => "\u{03B1}\u{0342}\u{03B9}".to_owned(),
+        '\u{1FBE}' => "\u{03B9}".to_owned(),
+        '\u{1FC2}' => "\u{1F74}\u{03B9}".to_owned(),
+        '\u{1FC3}' | '\u{1FCC}' => "\u{03B7}\u{03B9}".to_owned(),
+        '\u{1FC4}' => "\u{03AE}\u{03B9}".to_owned(),
+        '\u{1FC6}' => "\u{03B7}\u{0342}".to_owned(),
+        '\u{1FC7}' => "\u{03B7}\u{0342}\u{03B9}".to_owned(),
+        '\u{1FD2}' => "\u{03B9}\u{0308}\u{0300}".to_owned(),
+        '\u{1FD3}' => "\u{03B9}\u{0308}\u{0301}".to_owned(),
+        '\u{1FD6}' => "\u{03B9}\u{0342}".to_owned(),
+        '\u{1FD7}' => "\u{03B9}\u{0308}\u{0342}".to_owned(),
+        '\u{1FE2}' => "\u{03C5}\u{0308}\u{0300}".to_owned(),
+        '\u{1FE3}' => "\u{03C5}\u{0308}\u{0301}".to_owned(),
+        '\u{1FE4}' => "\u{03C1}\u{0313}".to_owned(),
+        '\u{1FE6}' => "\u{03C5}\u{0342}".to_owned(),
+        '\u{1FE7}' => "\u{03C5}\u{0308}\u{0342}".to_owned(),
+        '\u{1FF2}' => "\u{1F7C}\u{03B9}".to_owned(),
+        '\u{1FF3}' | '\u{1FFC}' => "\u{03C9}\u{03B9}".to_owned(),
+        '\u{1FF4}' => "\u{03CE}\u{03B9}".to_owned(),
+        '\u{1FF6}' => "\u{03C9}\u{0342}".to_owned(),
+        '\u{1FF7}' => "\u{03C9}\u{0342}\u{03B9}".to_owned(),
+        '\u{FB00}' => "ff".to_owned(),
+        '\u{FB01}' => "fi".to_owned(),
+        '\u{FB02}' => "fl".to_owned(),
+        '\u{FB03}' => "ffi".to_owned(),
+        '\u{FB04}' => "ffl".to_owned(),
+        '\u{FB05}' | '\u{FB06}' => "st".to_owned(),
+        '\u{FB13}' => "\u{0574}\u{0576}".to_owned(),
+        '\u{FB14}' => "\u{0574}\u{0565}".to_owned(),
+        '\u{FB15}' => "\u{0574}\u{056B}".to_owned(),
+        '\u{FB16}' => "\u{057E}\u{0576}".to_owned(),
+        '\u{FB17}' => "\u{0574}\u{056D}".to_owned(),
+        _ => c.to_lowercase().to_string(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_unicode_combining_mark(c: char) -> bool {
     matches!(
         c as u32,
@@ -4721,6 +5029,20 @@ fn is_unicode_combining_mark(c: char) -> bool {
             | 0x200C
             | 0x200D
     )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_unicode_xid_start(c: char) -> bool {
+    c.is_alphabetic() && !is_unicode_combining_mark(c) && !matches!(c as u32, 0x037A | 0x0E33 | 0x0EB3)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_unicode_xid_cont(c: char) -> bool {
+    c.is_alphanumeric() || is_unicode_combining_mark(c)
 }
 
 #[cold]
@@ -4830,7 +5152,7 @@ fn check_interp_str_syntax(
                 i += 2;
                 continue;
             }
-            if !next.is_ascii() && !next.is_alphabetic() {
+            if !next.is_ascii() && !is_unicode_xid_start(next) {
                 return Err(format!(
                     "syntax error at - line {}, near \"${}\"\nExecution of - aborted due to compilation errors.",
                     line, next
@@ -5376,6 +5698,151 @@ impl Lexer {
         }
         let needed = if matches!(op, "s" | "tr" | "y") { 2 } else { 1 };
         self.has_enough_closing_delims(delim, needed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_begin_utf8_hint(&self, start_tok: usize) -> bool {
+        let toks = &self.tokens[start_tok..];
+        for i in 0..toks.len() {
+            if matches!(&toks[i].kind, TokenKind::VarScalar(n) if n == "^H") {
+                if let Some(op) = toks.get(i + 1) {
+                    if matches!(op.kind, TokenKind::Eq | TokenKind::BitOrEq) {
+                        match toks.get(i + 2).map(|t| &t.kind) {
+                            Some(TokenKind::Int(v)) if (*v & 0x0080_0000) != 0 => return true,
+                            Some(TokenKind::Minus | TokenKind::Tilde) => return true,
+                            Some(TokenKind::Ident(w))
+                                if w == "hex"
+                                    && matches!(
+                                        toks.get(i + 3).map(|t| &t.kind),
+                                        Some(TokenKind::Tilde | TokenKind::Minus)
+                                    ) =>
+                            {
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn format_malformed_utf8_err(&self, b: u8, line: u32) -> String {
+        if (0x80..=0xBF).contains(&b) {
+            return format!(
+                "Malformed UTF-8 character: \\x{:02x} (unexpected continuation byte 0x{:02x}, with no preceding start byte) at - line {}.\nMalformed UTF-8 character (fatal) at - line {}.",
+                b, b, line, line
+            );
+        }
+        let need: usize = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            0xF8..=0xFB => 5,
+            0xFC..=0xFD => 6,
+            0xFE => 7,
+            _ => 13,
+        };
+        let mut avail = 1usize;
+        let mut idx = self.pos + 1;
+        while avail < need {
+            if let Some(&nc) = self.chars.get(idx) {
+                let nc_u32 = nc as u32;
+                if (0x80..=0xBF).contains(&nc_u32) {
+                    avail += 1;
+                    idx += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        let unit = if avail == 1 { "byte" } else { "bytes" };
+        format!(
+            "Malformed UTF-8 character: \\x{:02x} (too short; {} {} available, need {}) at - line {}.\nMalformed UTF-8 character (fatal) at - line {}.",
+            b, avail, unit, need, line, line
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn maybe_update_signatures_mode(&mut self) {
+        let len = self.tokens.len();
+        let lookback = len.saturating_sub(8);
+        let mut saw_feature = false;
+        for tok in self.tokens[lookback..].iter().rev() {
+            match &tok.kind {
+                TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace => break,
+                TokenKind::Ident(w) if w == "feature" => saw_feature = true,
+                TokenKind::Ident(w) if saw_feature && w == "use" => {
+                    self.signatures_mode = true;
+                    return;
+                }
+                TokenKind::Ident(w) if saw_feature && w == "no" => {
+                    self.signatures_mode = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn is_in_sub_signature_param_start(&self) -> bool {
+        let len = self.tokens.len();
+        if len >= 2
+            && matches!(self.tokens[len - 1].kind, TokenKind::LParen)
+            && matches!(&self.tokens[len - 2].kind, TokenKind::Ident(w) if w == "sub")
+        {
+            return true;
+        }
+        if len >= 3
+            && matches!(self.tokens[len - 1].kind, TokenKind::LParen)
+            && matches!(self.tokens[len - 2].kind, TokenKind::Ident(_))
+            && matches!(&self.tokens[len - 3].kind, TokenKind::Ident(w) if w == "sub")
+        {
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_lexical_sub_missing_name(&self, decl: &str) -> Result<(), String> {
+        let mut i = self.pos;
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_ascii_whitespace() || c == '\0' {
+                i += 1;
+            } else if c == '#' {
+                while let Some(&cc) = self.chars.get(i) {
+                    i += 1;
+                    if cc == '\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if self.chars.get(i) == Some(&'=') && self.chars.get(i + 1) == Some(&'>') {
+            return Ok(());
+        }
+        match self.chars.get(i) {
+            Some(&c) if self.is_ident_start(c) || c == ':' => Ok(()),
+            _ => Err(format!(
+                "Missing name in \"{} sub\" at - line {}.",
+                decl, self.line
+            )),
+        }
     }
 }
 
