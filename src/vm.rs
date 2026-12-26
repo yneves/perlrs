@@ -3195,6 +3195,14 @@ impl Vm {
                                 (self.current_package(), self.interner.intern(&s))
                             };
                             let gid = self.get_or_create_glob(pkg, sym);
+                            if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                                if g.io.is_none() {
+                                    let io_id = self.heap.alloc(HeapObj::Io(IoObj::default()));
+                                    if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
+                                        gm.io = Some(io_id);
+                                    }
+                                }
+                            }
                             self.heap.retain_id(gid);
                             Some(Value::from_heap(gid))
                         } else {
@@ -3511,7 +3519,12 @@ impl Vm {
         let redef_off = frame_redef_off || sub_redef_off;
         let proto_off = frame_proto_off || sub_proto_off;
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
-        if old_proto != new_proto && !proto_off {
+        let protos_equal = match (&old_proto, &new_proto) {
+            (Some(a), Some(b)) => a.chars().filter(|c| !c.is_whitespace()).eq(b.chars().filter(|c| !c.is_whitespace())),
+            (None, None) => true,
+            _ => false,
+        };
+        if !protos_equal && !proto_off {
             let old_fmt = match old_proto {
                 Some(ref p) => format!(" ({})", p),
                 None => ": none".to_owned(),
@@ -8298,7 +8311,12 @@ impl Vm {
                     let old_code = self.find_sub_in_pkg(pkg, name);
                     let old_proto = old_code.and_then(|old_cv| self.get_sub_proto(old_cv));
                     let new_proto = self.get_sub_proto(v);
-                    if old_code.is_some() && old_proto != new_proto {
+                    let protos_equal = match (&old_proto, &new_proto) {
+                        (Some(a), Some(b)) => a.chars().filter(|c| !c.is_whitespace()).eq(b.chars().filter(|c| !c.is_whitespace())),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if old_code.is_some() && !protos_equal {
                         let wmask = self.caller_warnings_mask(0);
                         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
                         if warn_flag || (wmask & warn_flags::PROTOTYPE) != 0 {
@@ -9122,6 +9140,23 @@ impl Vm {
                 self.exec_store_global_op(base, sigil, pkg, name, src)?;
             }
             Op::GetGlobalContainer { dst, sigil, pkg, name } => {
+                if self.pending_match_vars.is_some()
+                    && pkg == SymId::MAIN
+                    && matches!(
+                        name,
+                        SymId::AMP
+                            | SymId::PREMATCH
+                            | SymId::POSTMATCH
+                            | SymId::LAST_PAREN
+                            | SymId::CARET_PREMATCH
+                            | SymId::CARET_MATCH
+                            | SymId::CARET_POSTMATCH
+                            | SymId::MINUS
+                            | SymId::PLUS
+                    )
+                {
+                    self.flush_pending_match_vars();
+                }
                 let id = match sigil {
                     GlobalSigil::Scalar => self.ensure_global_scalar_cell(pkg, name),
                     GlobalSigil::Array => {
@@ -12124,6 +12159,15 @@ impl Vm {
                         4 => ia == ib,
                         _ => ia != ib,
                     }
+                } else if let (Some(ia), Some(ib)) = (self.as_exact_bigint_i128(va), self.as_exact_bigint_i128(vb)) {
+                    match cmp {
+                        0 => ia < ib,
+                        1 => ia <= ib,
+                        2 => ia > ib,
+                        3 => ia >= ib,
+                        4 => ia == ib,
+                        _ => ia != ib,
+                    }
                 } else {
                     let fa = va.to_f64(&self.heap);
                     let fb = vb.to_f64(&self.heap);
@@ -12509,6 +12553,11 @@ impl Vm {
                 } else {
                     Some(tv.to_perl_string(&self.heap, &self.interner).into_owned())
                 };
+                let rx = if !rx.deferred_user_props().is_empty() {
+                    self.resolve_deferred_user_props_for_match(&rx, self.frame_at(fidx).package)?
+                } else {
+                    rx
+                };
                 let default_utf8 = self.match_default_is_utf8(&rx, tv, None);
                 Self::set_default_match_is_utf8_hook(default_utf8);
                 let res = if let Some(ref text) = text_owned {
@@ -12543,6 +12592,8 @@ impl Vm {
                     }
                     if matched {
                         self.last_successful_regex = Some(Rc::clone(&rx));
+                    } else {
+                        self.update_failed_match_regerror();
                     }
                     if matched ^ negated {
                         Value::ONE
@@ -12756,7 +12807,7 @@ impl Vm {
                 self.exec_push_case_mode_op(mode);
             }
             Op::PushCaseText { src } => {
-                self.exec_push_case_text_op(base, src);
+                self.exec_push_case_text_op(base, src)?;
             }
             Op::ApplyCaseModes { dst, .. } => {
                 self.exec_apply_case_modes_op(base, dst);
@@ -12796,28 +12847,71 @@ impl Vm {
         if !self.hint_snapshots.is_empty() {
             self.apply_frame_re_flags_hint(&mut flags);
         }
-        let rx = Rc::new(
-            CompiledRegex::compile_static(&pat, flags)
-                .map_err(|e| self.format_regex_compile_err(e))?,
-        );
-        if pat.contains("\\p{") || pat.contains("\\P{") {
-            self.maybe_emit_deprecated_uniprop_warnings(&pat)?;
-        }
-        if pat.contains("(?") {
-            self.maybe_emit_useless_modifier_warnings(&pat)?;
-        }
+        let compiling_pkg = self.subs[fid].package;
+        let expanded_opt = if pat.contains("\\p{") || pat.contains("\\P{") {
+            crate::stdlib::expand_user_props(self, &pat, flags.case_insensitive, compiling_pkg)?
+        } else {
+            None
+        };
+        let eff_pat = expanded_opt.as_deref().unwrap_or(&pat);
+        let rx = if eff_pat.contains("(?{") || eff_pat.contains("(??{") {
+            Rc::new(
+                CompiledRegex::compile_static(eff_pat, flags)
+                    .map_err(|e| self.format_regex_compile_err(e))?,
+            )
+        } else {
+            self.regex_cache
+                .get_or_compile(eff_pat, flags)
+                .map_err(|e| self.format_regex_compile_err(e))?
+        };
+        self.maybe_emit_regex_compile_warnings(&pat, flags)?;
         if self.re_debug {
             let is_utf8 = pat.as_bytes().iter().any(|&b| b >= 0xC4);
             self.emit_re_debug(&pat, flags, is_utf8, pat.contains("(??{"));
         }
-        self.subs[fid].regexes[rx_idx as usize] = Some(Rc::clone(&rx));
+        if expanded_opt.is_none() && rx.deferred_user_props().is_empty() {
+            self.subs[fid].regexes[rx_idx as usize] = Some(Rc::clone(&rx));
+        }
         Ok(rx)
     }
 
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-    fn maybe_emit_deprecated_uniprop_warnings(&mut self, pat: &str) -> VmResult<()> {
+    fn resolve_deferred_user_props_for_match(
+        &mut self,
+        rx: &Rc<CompiledRegex>,
+        cur_pkg: SymId,
+    ) -> VmResult<Rc<CompiledRegex>> {
+        if let Some(expanded) =
+            crate::stdlib::expand_user_props(self, &rx.pattern, rx.flags.case_insensitive, cur_pkg)?
+        {
+            return self
+                .regex_cache
+                .get_or_compile(&expanded, rx.flags)
+                .map_err(|e| self.format_regex_compile_err(e));
+        }
+        if let Some(prop) = rx.deferred_user_props().first() {
+            let msg = format!(
+                "Can't find Unicode property definition \"{}\" in regex; marked by <-- HERE in m/{} <-- HERE / at (eval) line 1.\n",
+                prop, rx.pattern
+            );
+            return Err(self.format_regex_compile_err(msg));
+        }
+        Ok(Rc::clone(rx))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn maybe_emit_regex_compile_warnings(&mut self, pat: &str, flags: RegexFlags) -> VmResult<()> {
+        if !pat.contains('\\') && !pat.contains('(') && !pat.contains('[') && !pat.contains('{') && !pat.contains('?') && !pat.contains('*') && !pat.contains('}') && !pat.contains(']') {
+            return Ok(());
+        }
+        let warnings = crate::regex_engine::collect_regex_compile_warnings(pat, flags);
+        if warnings.is_empty() {
+            return Ok(());
+        }
         let mut wmask = self.caller_warnings_mask(0);
         if (wmask & !warn_flags::SPECIAL_BITS) == 0 {
             if let Some(f) = self.frames.last() {
@@ -12838,38 +12932,24 @@ impl Vm {
             }
         }
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
-        if !warn_flag && (wmask & warn_flags::DEPRECATED) == 0 {
-            return Ok(());
-        }
-        let msgs = crate::regex_engine::collect_deprecated_uniprop_warnings(pat);
-        for msg in msgs {
-            self.emit_runtime_warning(format!(
-                "{} at {} line {}.\n",
-                msg,
-                self.current_file(),
-                self.current_line()
-            ))?;
-        }
-        Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-    fn maybe_emit_useless_modifier_warnings(&mut self, pat: &str) -> VmResult<()> {
-        let wmask = self.caller_warnings_mask(0);
-        let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
-        if !warn_flag && (wmask & warn_flags::REGEXP) == 0 {
-            return Ok(());
-        }
-        let msgs = crate::regex_engine::collect_useless_modifier_warnings(pat);
-        for msg in msgs {
-            self.emit_runtime_warning(format!(
-                "{} at {} line {}.\n",
-                msg,
-                self.current_file(),
-                self.current_line()
-            ))?;
+        for (cat, msg) in warnings {
+            let enabled = match cat {
+                "experimental::regex_sets" => (wmask & warn_flags::REGEX_SETS_OFF) == 0,
+                "experimental::uniprop_wildcards" => (wmask & warn_flags::UNIPROP_WILDCARDS_OFF) == 0,
+                "deprecated" => warn_flag || (wmask & warn_flags::DEPRECATED) != 0,
+                "regexp" => warn_flag || (wmask & warn_flags::REGEXP) != 0,
+                "digit" => warn_flag || (wmask & warn_flags::DIGIT) != 0,
+                "syntax" => warn_flag || (wmask & warn_flags::SYNTAX) != 0,
+                _ => warn_flag || (wmask & !warn_flags::SPECIAL_BITS) != 0,
+            };
+            if enabled {
+                self.emit_runtime_warning(format!(
+                    "{} at {} line {}.\n",
+                    msg,
+                    self.current_file(),
+                    self.current_line()
+                ))?;
+            }
         }
         Ok(())
     }
@@ -13329,6 +13409,7 @@ impl Vm {
                 }
                 self.last_match_pos = 0;
             }
+            self.update_failed_match_regerror();
             if ctx == Context::List {
                 for old in self.list_buf.drain(..) {
                     self.heap.release(old);
@@ -14073,6 +14154,53 @@ impl Vm {
         if !info.named.is_empty() {
             self.apply_named_captures(&info.named);
         }
+        self.update_match_caret_n_and_regmark();
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn update_match_caret_n_and_regmark(&mut self) {
+        let caret_n_sym = self.interner.intern("^N");
+        let n_val = if let Some(slot) = crate::regex_engine::last_closed_capture_slot() {
+            self.last_captures.load_val(slot, &mut self.heap)
+        } else {
+            Value::UNDEF
+        };
+        self.set_global_scalar(SymId::MAIN, caret_n_sym, n_val);
+        if n_val.is_heap() {
+            self.heap.release(n_val);
+        }
+        if let Some(mk) = crate::regex_engine::last_match_regmark() {
+            let rm_sym = self.interner.intern("REGMARK");
+            let mv = if mk.is_empty() {
+                Value::ONE
+            } else {
+                self.heap.alloc_str(mk)
+            };
+            self.set_global_scalar(SymId::MAIN, rm_sym, mv);
+            if mv.is_heap() {
+                self.heap.release(mv);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn update_failed_match_regerror(&mut self) {
+        if let Some(err) = crate::regex_engine::last_failed_regerror() {
+            let re_sym = self.interner.intern("REGERROR");
+            let ev = if err.is_empty() {
+                Value::ONE
+            } else {
+                self.heap.alloc_str(err)
+            };
+            self.set_global_scalar(SymId::MAIN, re_sym, ev);
+            if ev.is_heap() {
+                self.heap.release(ev);
+            }
+        }
     }
 
     fn record_match(&mut self, text: &str, m: &crate::regex_engine::MatchResult, preserve_match: bool) {
@@ -14128,6 +14256,7 @@ impl Vm {
         if !m.named.is_empty() {
             self.apply_named_captures(&m.named);
         }
+        self.update_match_caret_n_and_regmark();
     }
 
     fn exec_subst(&mut self, rx: &CompiledRegex, text: &str, repl: &str) -> (String, usize) {
@@ -15395,9 +15524,15 @@ impl Vm {
     #[cold]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
-    fn exec_push_case_text_op(&mut self, base: usize, src: Reg) {
-        let s = self.reg_at(base + src as usize).to_perl_string(&self.heap, &self.interner).into_owned();
+    fn exec_push_case_text_op(&mut self, base: usize, src: Reg) -> VmResult<()> {
+        let v = self.reg_at(base + src as usize);
+        let s = if !self.overloads.is_empty() && self.is_overloaded(v) {
+            self.overload_to_perl_string(v)?
+        } else {
+            v.to_perl_string(&self.heap, &self.interner).into_owned()
+        };
         self.case_buf.push((None, s));
+        Ok(())
     }
 
     #[inline(never)]
@@ -15883,15 +16018,17 @@ impl Vm {
             if !self.hint_snapshots.is_empty() {
                 self.apply_frame_re_flags_hint(&mut fl);
             }
-            if pat.contains("\\p{") || pat.contains("\\P{") {
-                self.maybe_emit_deprecated_uniprop_warnings(&pat)?;
-            }
-            if pat.contains("(?") {
-                self.maybe_emit_useless_modifier_warnings(&pat)?;
-            }
+            let compiling_pkg = self.subs[fid].package;
+            let expanded_opt = if pat.contains("\\p{") || pat.contains("\\P{") {
+                crate::stdlib::expand_user_props(self, &pat, fl.case_insensitive, compiling_pkg)?
+            } else {
+                None
+            };
+            let eff_pat = expanded_opt.as_deref().unwrap_or(&pat);
+            self.maybe_emit_regex_compile_warnings(&pat, fl)?;
             (
                 self.regex_cache
-                    .get_or_compile(&pat, fl)
+                    .get_or_compile(eff_pat, fl)
                     .map_err(|e| self.format_regex_compile_err(e))?,
                 Some(pat),
                 fl,
@@ -17754,6 +17891,11 @@ impl Vm {
         } else {
             Some(tv.to_perl_string(&self.heap, &self.interner).into_owned())
         };
+        let rx = if !rx.deferred_user_props().is_empty() {
+            self.resolve_deferred_user_props_for_match(&rx, self.frame_at(fidx).package)?
+        } else {
+            rx
+        };
         let pv_for_utf8 = self.reg_at(base + pat_reg as usize);
         let default_utf8 = self.match_default_is_utf8(&rx, tv, Some(pv_for_utf8));
         Self::set_default_match_is_utf8_hook(default_utf8);
@@ -17786,6 +17928,11 @@ impl Vm {
             );
             if let Some(info) = info_opt {
                 self.apply_match_info_val(Some(tv), info);
+            }
+            if matched {
+                self.last_successful_regex = Some(Rc::clone(&rx));
+            } else {
+                self.update_failed_match_regerror();
             }
             if matched ^ negated {
                 Value::ONE
@@ -19490,7 +19637,16 @@ impl Vm {
                     let pv = self.heap.alloc_str(pkg);
                     let fv = self.heap.alloc_str(file);
                     let lv = Value::from_i48_unchecked(line as i64);
-                    let sv = self.heap.alloc_str(sub_name);
+                    let clean_sub = if let Some(rest) = sub_name.strip_prefix("__perlrs_lexsub_") {
+                        if let Some((_, tail)) = rest.split_once("::") {
+                            format!("{}::{}", pkg, tail)
+                        } else {
+                            sub_name
+                        }
+                    } else {
+                        sub_name
+                    };
+                    let sv = self.heap.alloc_str(clean_sub);
                     let hv = if has_args { Value::ONE } else { Value::FALSE };
                     let wv = match want {
                         Context::List => Value::ONE,
@@ -19759,11 +19915,6 @@ impl Vm {
                 BuiltinId::Print
                     | BuiltinId::Say
                     | BuiltinId::Printf
-                    | BuiltinId::Lc
-                    | BuiltinId::Uc
-                    | BuiltinId::Lcfirst
-                    | BuiltinId::Ucfirst
-                    | BuiltinId::Fc
                     | BuiltinId::Quotemeta
                     | BuiltinId::Ord
                     | BuiltinId::Join
