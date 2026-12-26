@@ -1275,7 +1275,15 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBackend, Vec<Option<String>>)> {
-    if flags.case_insensitive || flags.multiline || flags.singleline || flags.extended || flags.ascii_aa || flags.no_capture {
+    if flags.case_insensitive
+        || flags.multiline
+        || flags.singleline
+        || flags.extended
+        || flags.ascii_aa
+        || flags.is_ascii_a()
+        || flags.non_destructive
+        || flags.no_capture
+    {
         return None;
     }
     let (inner, capture) = if let Some(s) = pattern.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -2996,6 +3004,8 @@ fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
         || flags.singleline
         || flags.extended
         || flags.is_ascii_aa()
+        || flags.is_ascii_a()
+        || flags.non_destructive
         || !pattern.is_ascii()
     {
         return None;
@@ -4390,10 +4400,7 @@ fn preprocess_perl_pattern(
     const ASCII_NWB: &str = "(?:(?<=[0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<![0-9A-Za-z_])(?![0-9A-Za-z_]))";
 
     let parse_loose_hex_brace = |inner: &str| -> u32 {
-        let mut s = inner.trim_start();
-        if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            s = rest;
-        }
+        let s = inner.trim_start();
         let mut val: u64 = 0;
         let mut any = false;
         for b in s.bytes() {
@@ -9120,6 +9127,7 @@ fn lookup_regex_charname(name: &str) -> Option<char> {
         "ROMAN NUMERAL ONE" => Some('\u{2160}'),
         "SMALL ROMAN NUMERAL ONE" => Some('\u{2170}'),
         "WHITE SMILING FACE" => Some('\u{263A}'),
+        "SNOWFLAKE" => Some('\u{2744}'),
         "FULLWIDTH LEFT PARENTHESIS" => Some('\u{FF08}'),
         "FULLWIDTH RIGHT PARENTHESIS" => Some('\u{FF09}'),
         "NEXT LINE" | "NEL" => Some('\u{0085}'),
@@ -15767,8 +15775,84 @@ impl CompiledRegex {
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn restore_code_eval_sentinels<'a>(
+        pattern: &'a str,
+        raw_blocks: &[(String, bool, bool)],
+    ) -> std::borrow::Cow<'a, str> {
+        if !pattern.as_bytes().contains(&0x01) {
+            return std::borrow::Cow::Borrowed(pattern);
+        }
+        let mut out = String::with_capacity(pattern.len());
+        let bytes = pattern.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == 0x01 {
+                if let Some((kind, idx, end)) = crate::regex_vm::parse_code_sentinel_at(pattern, i)
+                {
+                    let (body, is_post) = raw_blocks
+                        .get(idx as usize)
+                        .map(|b| (b.0.as_str(), b.1))
+                        .unwrap_or(("", kind == "REPOST"));
+                    match kind {
+                        "REEVAL" => {
+                            out.push_str("(?{");
+                            out.push_str(body);
+                            out.push_str("})");
+                        }
+                        "REPOST" => {
+                            out.push_str("(??{");
+                            out.push_str(body);
+                            out.push_str("})");
+                        }
+                        "RECOND" => {
+                            if is_post {
+                                out.push_str("(??{");
+                            } else {
+                                out.push_str("(?{");
+                            }
+                            out.push_str(body);
+                            out.push_str("})");
+                        }
+                        _ => {}
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            let ch = pattern[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Format this regex for Perl `qr/.../` display, restoring `\x01REEVAL:` / `\x01REPOST:` /
+    /// `\x01RECOND:` sentinels to `(?{...})` / `(??{...})`.
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn to_perl_display_string(&self) -> String {
+        let raw_pos = self.flags.perl_flag_string();
+        let pos = if raw_pos.contains("sm") {
+            raw_pos.replacen("sm", "ms", 1)
+        } else {
+            raw_pos
+        };
+        let display_pat = Self::restore_code_eval_sentinels(&self.pattern, self.raw_code_blocks());
+        let needs_nl = self.flags.extended
+            && !display_pat.ends_with('\n')
+            && Self::pattern_ends_in_x_comment(&display_pat);
+        if needs_nl {
+            format!("(?^{}:{}\n)", pos, display_pat)
+        } else {
+            format!("(?^{}:{})", pos, display_pat)
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn to_perl_string(&self) -> String {
         // Perl 5 canonical `(?^...)` flag order puts `m` before `s` (`msix`, not `smix`).
+        // Keep internal `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:` sentinels intact here so
+        // `vm.rs::concat_with_qr_closures_cold` can relocate closure indices when embedding `qr//`.
+        // Callers rendering user-facing `qr//` text should use `to_perl_display_string()`.
         let raw_pos = self.flags.perl_flag_string();
         let pos = if raw_pos.contains("sm") {
             raw_pos.replacen("sm", "ms", 1)
@@ -15881,6 +15965,47 @@ impl CompiledRegex {
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn collect_anchored_ends_for_postponed(
+        &self,
+        text: &str,
+        start_byte: usize,
+    ) -> Option<Vec<usize>> {
+        if self.has_code_eval() || self.deferred_user_props.is_some() {
+            return None;
+        }
+        match &self.backend {
+            RegexBackend::Mini(prog) => {
+                Some(prog.find_all_ends_anchored(text, start_byte, &self.capture_names))
+            }
+            RegexBackend::AnchoredGMini(prog) => Some(
+                prog.find_all_ends_anchored(&text[start_byte..], 0, &self.capture_names)
+                    .into_iter()
+                    .map(|e| e + start_byte)
+                    .collect(),
+            ),
+            _ => {
+                let (normalized, _, _, _, has_huge_quant) =
+                    normalize_perl_regex(&self.pattern, self.flags);
+                if has_huge_quant || normalized.starts_with("(?@PERL_ERR:") {
+                    return None;
+                }
+                let mini = try_compile_mini(
+                    &normalized,
+                    (
+                        self.flags.case_insensitive,
+                        self.flags.multiline,
+                        self.flags.singleline,
+                        self.flags.extended,
+                        self.flags.is_ascii_aa(),
+                    ),
+                    false,
+                )?;
+                Some(mini.find_all_ends_anchored(text, start_byte, &self.capture_names))
+            }
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn find_from_ascii_inner(
         &self,
         text: &str,
@@ -15891,6 +16016,17 @@ impl CompiledRegex {
     ) -> Option<MatchResult> {
         if start_byte > text.len() {
             return None;
+        }
+        if crate::regex_vm::take_postponed_collect_armed() {
+            if let Some(ends) = self.collect_anchored_ends_for_postponed(text, start_byte) {
+                let first = ends.first().copied();
+                crate::regex_vm::store_postponed_ends(ends);
+                return first.map(|end_pos| MatchResult {
+                    full_span: (start_byte, end_pos),
+                    captures: Vec::new(),
+                    named: Vec::new(),
+                });
+            }
         }
         let check_ascii = || text_is_ascii.unwrap_or_else(|| text.is_ascii());
         match &self.backend {
@@ -15926,7 +16062,7 @@ impl CompiledRegex {
                 if start_byte != 0 {
                     return None;
                 }
-                if check_ascii() || self.flags.is_ascii_aa() {
+                if check_ascii() || self.flags.is_ascii_aa() || self.flags.is_ascii_a() {
                     return match_signed_int_bytes(
                         text.as_bytes(),
                         *allow_minus,
@@ -21947,5 +22083,38 @@ $x })b"#,
             cond_result: false,
         };
         assert_eq!(rx_alt.exec_mini_with_eval("ac", 0, &mut h_err).err().as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn r25_lane3_ascii_a_shorthands_display_and_pat_advanced() {
+        // /a restricts \d, \w, \s, \d+ to ASCII (re/regexp.t #1811)
+        let fa = RegexFlags::from_str("a");
+        assert!(CompiledRegex::compile(r"^\d$", fa).unwrap().find_from("\u{0660}", 0).is_none());
+        assert!(CompiledRegex::compile(r"\d", fa).unwrap().find_from("\u{0660}", 0).is_none());
+        assert!(CompiledRegex::compile(r"^\d+$", fa).unwrap().find_from("\u{0660}", 0).is_none());
+        assert!(CompiledRegex::compile(r"^\w$", fa).unwrap().find_from("\u{00E9}", 0).is_none());
+        assert!(CompiledRegex::compile(r"^\s$", fa).unwrap().find_from("\u{00A0}", 0).is_none());
+        assert!(CompiledRegex::compile(r"^\d$", fa).unwrap().find_from("5", 0).is_some());
+        assert!(CompiledRegex::compile(r"^\d+$", fa).unwrap().find_from("123", 0).is_some());
+
+        // to_perl_string preserves sentinels for qr embedding; to_perl_display_string restores (?{})
+        let rx_sent = CompiledRegex::compile_static("1 2 3\x01REEVAL:0\x01", RegexFlags::default()).unwrap();
+        assert_eq!(rx_sent.to_perl_string(), "(?^:1 2 3\x01REEVAL:0\x01)");
+        assert_eq!(rx_sent.to_perl_display_string(), "(?^:1 2 3(?{}))");
+
+        let rx_raw = CompiledRegex::compile_with_eval("a(?{ 1 })b(??{ 'c' })d", RegexFlags::default(), true).unwrap();
+        assert_eq!(rx_raw.to_perl_display_string(), "(?^:a(?{ 1 })b(??{ 'c' })d)");
+
+        // \x{0x9b} parses as \x{0} (not 0x9b) in Perl 5 (re/pat_advanced.t #111, #118)
+        assert!(CompiledRegex::compile(r"^\x{0x9b}y$", RegexFlags::default()).unwrap().find_from("\0y", 0).is_some());
+        assert!(CompiledRegex::compile(r"^\x{0x9b}y$", RegexFlags::default()).unwrap().find_from("\u{009B}y", 0).is_none());
+        assert!(CompiledRegex::compile(r"^[\x{0x9b}y]{2}$", RegexFlags::default()).unwrap().find_from("\0y", 0).is_some());
+        assert!(CompiledRegex::compile(r"^\x{09b}y$", RegexFlags::default()).unwrap().find_from("\u{009B}y", 0).is_some());
+
+        // \N{SNOWFLAKE} -> U+2744 (re/pat_advanced.t)
+        assert!(CompiledRegex::compile(r"\N{SNOWFLAKE}", RegexFlags::default()).unwrap().find_from("\u{2744}", 0).is_some());
+
+        // Compile without allow_eval still fails closed on raw (?{...})
+        assert!(CompiledRegex::compile(r"a(?{ 1 })b", RegexFlags::default()).is_err());
     }
 }

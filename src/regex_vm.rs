@@ -43,11 +43,90 @@ pub trait ReEvalHook {
         start_byte: usize,
     ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String>;
 
+    /// Match a postponed `(??{...})` sub-expression at `cur_pos`, returning all candidate
+    /// `(end_pos, next_caps)` matches in Perl backtracking order (first tried first).
+    ///
+    /// Default implementation delegates to `match_postponed` for backwards compatibility.
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn match_postponed_all(
+        &mut self,
+        token: u64,
+        text: &str,
+        cur_pos: usize,
+        start_byte: usize,
+    ) -> Result<Vec<(usize, Vec<Option<(usize, usize)>>)>, String> {
+        match self.match_postponed(token, text, cur_pos, start_byte)? {
+            Some(m) => Ok(vec![m]),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Unwind host `local` mutations and `$^R` back to `undo_mark` when backtracking past a code block.
     fn unwind_to(&mut self, undo_mark: usize);
 
     /// Discard a temporary undo mark on match success (keeping `$^R` / side effects).
     fn commit_mark(&mut self, undo_mark: usize);
+}
+
+enum PostponedCollectState {
+    Armed,
+    Collected(Vec<usize>),
+}
+
+std::thread_local! {
+    static POSTPONED_ENDS_SLOT: std::cell::RefCell<Option<PostponedCollectState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct PostponedCollectGuard {
+    prev: Option<PostponedCollectState>,
+}
+
+impl Drop for PostponedCollectGuard {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        POSTPONED_ENDS_SLOT.with(|s| {
+            *s.borrow_mut() = prev;
+        });
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn arm_postponed_collect() -> PostponedCollectGuard {
+    let prev = POSTPONED_ENDS_SLOT.with(|s| s.borrow_mut().replace(PostponedCollectState::Armed));
+    PostponedCollectGuard { prev }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn take_postponed_ends() -> Option<Vec<usize>> {
+    POSTPONED_ENDS_SLOT.with(|s| match s.borrow_mut().take() {
+        Some(PostponedCollectState::Collected(ends)) => Some(ends),
+        _ => None,
+    })
+}
+
+/// Disarm the postponed end-position collector if armed by an enclosing `CodeEval`.
+/// Returns `true` when the caller should collect all anchored match end positions.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn take_postponed_collect_armed() -> bool {
+    POSTPONED_ENDS_SLOT.with(|s| {
+        let mut slot = s.borrow_mut();
+        if matches!(*slot, Some(PostponedCollectState::Armed)) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Store collected anchored match end positions for an enclosing postponed `(??{...})` step.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn store_postponed_ends(ends: Vec<usize>) {
+    POSTPONED_ENDS_SLOT.with(|s| {
+        *s.borrow_mut() = Some(PostponedCollectState::Collected(ends));
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -1997,7 +2076,7 @@ pub fn has_code_eval_sentinel(pat: &str) -> bool {
 
 /// Parse `\x01REEVAL:<idx>\x01`, `\x01REPOST:<idx>\x01`, or `\x01RECOND:<idx>\x01` at byte offset `pos`.
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
-fn parse_code_sentinel_at(pat: &str, pos: usize) -> Option<(&'static str, u32, usize)> {
+pub(crate) fn parse_code_sentinel_at(pat: &str, pos: usize) -> Option<(&'static str, u32, usize)> {
     let rest = pat.get(pos..)?;
     if !rest.starts_with('\x01') {
         return None;
@@ -5979,6 +6058,46 @@ impl MiniProg {
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn named_groups(&self) -> &[(String, usize)] {
+        &self.named_groups
+    }
+
+    /// Collect all distinct match end positions starting strictly at `start_byte`,
+    /// ordered in Perl backtracking order (first match tried first).
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn find_all_ends_anchored(
+        &self,
+        text: &str,
+        start_byte: usize,
+        _capture_names: &[Option<String>],
+    ) -> Vec<usize> {
+        if start_byte > text.len() || !text.is_char_boundary(start_byte) {
+            return Vec::new();
+        }
+        let mut steps = 0usize;
+        let mut fail_memo: FxHashSet<(u32, u32, u64)> = FxHashSet::default();
+        let mut last_failed_mark: Option<u32> = None;
+        let mut state = self.new_state(start_byte);
+        let mut collector = (Vec::<usize>::new(), FxHashSet::<usize>::default());
+        let _ = self.exec_at(
+            text,
+            0,
+            start_byte,
+            start_byte,
+            &mut state,
+            &mut steps,
+            &mut fail_memo,
+            &mut last_failed_mark,
+            None,
+            0,
+            0,
+            None,
+            Some(&mut collector),
+        );
+        collector.0
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn find_from(
         &self,
         text: &str,
@@ -6020,6 +6139,7 @@ impl MiniProg {
                 0,
                 0,
                 None,
+                None,
             ) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
                     return (
@@ -6055,6 +6175,7 @@ impl MiniProg {
                 None,
                 0,
                 0,
+                None,
                 None,
             ) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
@@ -6225,6 +6346,7 @@ impl MiniProg {
                 0,
                 0,
                 Some(&mut eval_ctx),
+                None,
             ) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
                     for m in eval_ctx.marks.drain(..) {
@@ -6272,6 +6394,7 @@ impl MiniProg {
                 0,
                 0,
                 Some(&mut eval_ctx),
+                None,
             ) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
                     for m in eval_ctx.marks.drain(..) {
@@ -6400,6 +6523,7 @@ impl MiniProg {
         depth: usize,
         base_call_depth: usize,
         mut eval_ctx: Option<&mut EvalCtx<'_>>,
+        mut collect_ends: Option<&mut (Vec<usize>, FxHashSet<usize>)>,
     ) -> MiniOutcome {
         if depth > 256 {
             return MiniOutcome::Backtrack;
@@ -6433,22 +6557,32 @@ impl MiniProg {
                         }
                         break 'exec MiniOutcome::Backtrack;
                     }
+                    if let Some((out, seen)) = collect_ends.as_deref_mut() {
+                        if seen.insert(pos) {
+                            out.push(pos);
+                        }
+                        if out.len() >= 16_384 {
+                            return MiniOutcome::Matched(pos);
+                        }
+                        break 'exec MiniOutcome::Backtrack;
+                    }
                     return MiniOutcome::Matched(pos);
                 }
                 MiniInst::Jump(target) => {
                     pc = *target;
                 }
                 MiniInst::Split(a, b) => {
-                    let memo_key = if self.can_memo_fail && exact_end.is_none() {
-                        let sig = Self::call_stack_sig(&state.call_stack[base_call_depth..]);
-                        let k = (pc as u32, pos as u32, sig);
-                        if fail_memo.contains(&k) {
-                            break 'exec MiniOutcome::Backtrack;
-                        }
-                        Some(k)
-                    } else {
-                        None
-                    };
+                    let memo_key =
+                        if self.can_memo_fail && exact_end.is_none() && collect_ends.is_none() {
+                            let sig = Self::call_stack_sig(&state.call_stack[base_call_depth..]);
+                            let k = (pc as u32, pos as u32, sig);
+                            if fail_memo.contains(&k) {
+                                break 'exec MiniOutcome::Backtrack;
+                            }
+                            Some(k)
+                        } else {
+                            None
+                        };
                     let saved = state.clone();
                     let pre_marks = eval_ctx_mark_len(&eval_ctx);
                     bt_stack.push(MiniBtFrame::Choice {
@@ -6463,16 +6597,17 @@ impl MiniProg {
                     pc = *a;
                 }
                 MiniInst::AltSplit(a, b) => {
-                    let memo_key = if self.can_memo_fail && exact_end.is_none() {
-                        let sig = Self::call_stack_sig(&state.call_stack[base_call_depth..]);
-                        let k = (pc as u32, pos as u32, sig);
-                        if fail_memo.contains(&k) {
-                            break 'exec MiniOutcome::Backtrack;
-                        }
-                        Some(k)
-                    } else {
-                        None
-                    };
+                    let memo_key =
+                        if self.can_memo_fail && exact_end.is_none() && collect_ends.is_none() {
+                            let sig = Self::call_stack_sig(&state.call_stack[base_call_depth..]);
+                            let k = (pc as u32, pos as u32, sig);
+                            if fail_memo.contains(&k) {
+                                break 'exec MiniOutcome::Backtrack;
+                            }
+                            Some(k)
+                        } else {
+                            None
+                        };
                     let saved = state.clone();
                     let pre_marks = eval_ctx_mark_len(&eval_ctx);
                     bt_stack.push(MiniBtFrame::Choice {
@@ -6944,6 +7079,7 @@ impl MiniProg {
                         depth + 1,
                         sub_base,
                         eval_ctx.as_deref_mut(),
+                        None,
                     ) {
                         MiniOutcome::Error(e) => break 'exec MiniOutcome::Error(e),
                         MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => true,
@@ -7003,6 +7139,7 @@ impl MiniProg {
                                     depth + 1,
                                     sub_base,
                                     eval_ctx.as_deref_mut(),
+                                    None,
                                 ) {
                                     MiniOutcome::Error(e) => break 'exec MiniOutcome::Error(e),
                                     MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
@@ -7046,6 +7183,7 @@ impl MiniProg {
                         depth + 1,
                         sub_base,
                         eval_ctx.as_deref_mut(),
+                        None,
                     ) {
                         MiniOutcome::Matched(new_pos) | MiniOutcome::Accepted(new_pos) => {
                             pos = new_pos;
@@ -7115,6 +7253,7 @@ impl MiniProg {
                                         depth + 1,
                                         sub_base,
                                         eval_ctx.as_deref_mut(),
+                                        None,
                                     ) {
                                         MiniOutcome::Error(e) => break 'exec MiniOutcome::Error(e),
                                         MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
@@ -7153,6 +7292,7 @@ impl MiniProg {
                             depth + 1,
                             sub_base,
                             eval_ctx.as_deref_mut(),
+                            None,
                         ) {
                             MiniOutcome::Error(e) => break 'exec MiniOutcome::Error(e),
                             MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
@@ -7233,30 +7373,48 @@ impl MiniProg {
                                     "Dynamic regex recursion depth exceeded (max 64)".to_owned(),
                                 );
                             }
-                            let post_res = ctx.hook.match_postponed(tok, text, pos, g_pos);
+                            let keep_marks = ctx.marks.len();
+                            let _guard = arm_postponed_collect();
+                            let post_res = ctx.hook.match_postponed_all(tok, text, pos, g_pos);
+                            let collected_ends = take_postponed_ends();
                             ctx.depth -= 1;
                             match post_res {
-                                Ok(Some((end_pos, sub_caps))) => {
-                                    let saved_caps = state.caps.clone();
-                                    let saved_last_closed = state.last_closed_capture;
-                                    for (i, c) in sub_caps.into_iter().enumerate() {
-                                        if let Some(sp) = c {
-                                            if i + 1 < state.caps.len() {
-                                                state.caps[i + 1] = Some(sp);
-                                                state.last_closed_capture = Some(i);
-                                            }
+                                Ok(alts) => {
+                                    // Prefer direct `match_postponed_all` results when the host VM
+                                    // returned multiple alternatives; otherwise use collected
+                                    // anchored ends from the default `match_postponed` path.
+                                    let end_positions: Vec<usize> = if alts.len() > 1 {
+                                        alts.into_iter().map(|(e, _)| e).collect()
+                                    } else if let Some(ends) = collected_ends {
+                                        ends
+                                    } else {
+                                        alts.into_iter().map(|(e, _)| e).collect()
+                                    };
+                                    if let Some((&first_end, rest_ends)) =
+                                        end_positions.split_first()
+                                    {
+                                        // Perl 5 capture isolation: captures inside `(??{...})`
+                                        // do NOT overwrite the outer pattern's `$1..$N` or `$^N`.
+                                        bt_stack.push(MiniBtFrame::CodeUndo {
+                                            mark_len,
+                                            prev_reg_val,
+                                            saved_caps: None,
+                                        });
+                                        for &alt_end in rest_ends.iter().rev() {
+                                            bt_stack.push(MiniBtFrame::Choice {
+                                                alt_pc: pc + 1,
+                                                pos: alt_end,
+                                                saved: state.clone(),
+                                                pre_marks: keep_marks,
+                                                memo_key: None,
+                                                is_alt: false,
+                                                loop_action: LoopAltAction::None,
+                                            });
                                         }
+                                        pc += 1;
+                                        pos = first_end;
+                                        continue 'exec;
                                     }
-                                    bt_stack.push(MiniBtFrame::CodeUndo {
-                                        mark_len,
-                                        prev_reg_val,
-                                        saved_caps: Some((saved_caps, saved_last_closed)),
-                                    });
-                                    pc += 1;
-                                    pos = end_pos;
-                                    continue 'exec;
-                                }
-                                Ok(None) => {
                                     state.last_reg_val = prev_reg_val;
                                     unwind_eval_marks(&mut eval_ctx, mark_len);
                                     break 'exec MiniOutcome::Backtrack;
@@ -7365,6 +7523,15 @@ impl MiniProg {
                                 state.last_closed_capture = Some(g - 1);
                             }
                         }
+                    }
+                    if let Some((out, seen)) = collect_ends.as_deref_mut() {
+                        if seen.insert(pos) {
+                            out.push(pos);
+                        }
+                        if out.len() >= 16_384 {
+                            return MiniOutcome::Accepted(pos);
+                        }
+                        break 'exec MiniOutcome::Backtrack;
                     }
                     return MiniOutcome::Accepted(pos);
                 }
@@ -14621,6 +14788,83 @@ mod uniprop_tests {
         let mut h_sib = TestHook::default();
         assert!(prog_sib.find_from_with_eval("", 0, &[], &mut h_sib).unwrap().0.is_some());
         assert_eq!(h_sib.events.len(), 65);
+    }
+
+    #[test]
+    fn r25_lane3_postponed_backtrack_and_capture_isolation() {
+        #[derive(Default)]
+        struct MultiHook {
+            alts: Vec<(usize, Vec<Option<(usize, usize)>>)>,
+            unwound: Vec<usize>,
+        }
+        impl ReEvalHook for MultiHook {
+            fn eval_block(
+                &mut self,
+                _idx: u32,
+                is_postponed: bool,
+                _is_cond: bool,
+                _text: &str,
+                _cur_pos: usize,
+                _match_start: usize,
+                _captures: &[Option<(usize, usize)>],
+                _regmark: Option<&str>,
+            ) -> Result<ReEvalStep, String> {
+                Ok(ReEvalStep {
+                    truthy: true,
+                    undo_mark: 0,
+                    postponed_token: if is_postponed { Some(1) } else { None },
+                    new_reg_val_id: None,
+                })
+            }
+            fn match_postponed(
+                &mut self,
+                _token: u64,
+                _text: &str,
+                _cur_pos: usize,
+                _start_byte: usize,
+            ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
+                Ok(self.alts.first().cloned())
+            }
+            fn match_postponed_all(
+                &mut self,
+                _token: u64,
+                _text: &str,
+                _cur_pos: usize,
+                _start_byte: usize,
+            ) -> Result<Vec<(usize, Vec<Option<(usize, usize)>>)>, String> {
+                Ok(self.alts.clone())
+            }
+            fn unwind_to(&mut self, undo_mark: usize) {
+                self.unwound.push(undo_mark);
+            }
+            fn commit_mark(&mut self, _undo_mark: usize) {}
+        }
+
+        // Backtracking through postponed end positions (2 -> 1)
+        let prog_bt = try_compile_mini("^\x01REPOST:0\x01a", (false, false, false, false, false), false).unwrap();
+        let mut h_bt = MultiHook {
+            alts: vec![(2, vec![]), (1, vec![])],
+            unwound: Vec::new(),
+        };
+        let m = prog_bt.find_from_with_eval("aa", 0, &[], &mut h_bt).unwrap().0.unwrap();
+        assert_eq!(m.full_span, (0, 2));
+        assert!(h_bt.unwound.is_empty());
+
+        // Capture isolation: sub-pattern captures must NOT overwrite outer $1/$2
+        let prog_iso = try_compile_mini("^(.)\x01REPOST:0\x01(.)$", (false, false, false, false, false), false).unwrap();
+        let mut h_iso = MultiHook {
+            alts: vec![(3, vec![Some((1, 2)), Some((2, 3))])],
+            unwound: Vec::new(),
+        };
+        let m = prog_iso.find_from_with_eval("abcd", 0, &[], &mut h_iso).unwrap().0.unwrap();
+        assert_eq!(m.captures, vec![Some((0, 1)), Some((3, 4))]);
+        assert_eq!(m.last_closed_capture, Some(1));
+
+        // find_all_ends_anchored preserves Perl greedy order (longest first)
+        let prog_ends = try_compile_mini("a+", (false, false, false, false, false), false).unwrap();
+        assert_eq!(prog_ends.find_all_ends_anchored("aaa", 0, &[]), vec![3, 2, 1]);
+        let prog_lazy = try_compile_mini("a+?", (false, false, false, false, false), false).unwrap();
+        assert_eq!(prog_lazy.find_all_ends_anchored("aaa", 0, &[]), vec![1, 2, 3]);
     }
 }
 
