@@ -1786,11 +1786,11 @@ impl<'a> Compiler<'a> {
             (None, None) => {}
         }
 
-        // Resolve upvalue from enclosing functions (skip cold call when no enclosing locals exist)
+        // Resolve upvalue from enclosing functions (skip cold call when no enclosing locals/eval_env exist)
         if self.stack.len() > 1
             && self.stack[..self.stack.len() - 1]
                 .iter()
-                .any(|fc| !fc.locals.is_empty() || !fc.closure_state_vars.is_empty())
+                .any(|fc| !fc.locals.is_empty() || !fc.closure_state_vars.is_empty() || !fc.eval_env.is_empty())
         {
             if let Some(up_idx) = self.resolve_upvalue(self.stack.len() - 1, sigil, name) {
                 return VarResolution::Upvalue(up_idx);
@@ -30225,7 +30225,7 @@ fn stmts_may_have_phase_or_sub(stmts: &[Stmt]) -> bool {
                 }
             }
             StmtKind::Expr(e) => {
-                if matches!(e.kind, ExprKind::DoBlock(_) | ExprKind::EvalBlock(_) | ExprKind::AnonSub { .. }) {
+                if expr_may_have_phase_or_sub(e) {
                     return true;
                 }
             }
@@ -30233,6 +30233,32 @@ fn stmts_may_have_phase_or_sub(stmts: &[Stmt]) -> bool {
         }
     }
     false
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn expr_may_have_phase_or_sub(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::DoBlock(_) | ExprKind::EvalBlock(_) | ExprKind::AnonSub { .. } => true,
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_may_have_phase_or_sub(lhs) || expr_may_have_phase_or_sub(rhs)
+        }
+        ExprKind::Unary { operand, .. } => expr_may_have_phase_or_sub(operand),
+        ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+            items.iter().any(expr_may_have_phase_or_sub)
+        }
+        ExprKind::Call { callee, args, .. } => {
+            expr_may_have_phase_or_sub(callee) || args.iter().any(expr_may_have_phase_or_sub)
+        }
+        ExprKind::MethodCall { invocant, args, .. } => {
+            expr_may_have_phase_or_sub(invocant) || args.iter().any(expr_may_have_phase_or_sub)
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_may_have_phase_or_sub(cond)
+                || expr_may_have_phase_or_sub(then_expr)
+                || expr_may_have_phase_or_sub(else_expr)
+        }
+        _ => false,
+    }
 }
 
 #[cold]
