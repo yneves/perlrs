@@ -2586,7 +2586,7 @@ impl Lexer {
                             }
                         }
                     }
-                    return Ok(TokenKind::Str(vs));
+                    return Ok(TokenKind::VStr(vs));
                 }
             } else if matches!(
                 self.peek_at(1),
@@ -3230,7 +3230,7 @@ impl Lexer {
                 }
                 self.expect_term = false;
                 self.prev_word = None;
-                return Ok(TokenKind::Str(vs));
+                return Ok(TokenKind::VStr(vs));
             }
         }
 

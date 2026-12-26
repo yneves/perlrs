@@ -1823,13 +1823,20 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         vm.heap.release(v);
     }
 
-    // Initialize `$^P` (and `$ENV{PERL5DB}` for `-d:Mod`) when `-d` / `-d:Mod` is active
+    // Initialize `$^P`, `$DB::single = 1` (and `$ENV{PERL5DB}` for `-d:Mod`) when `-d` / `-d:Mod` is active
     if let Some(ref dbg) = cfg.debugger {
         let p_sym = vm.interner.intern("^P");
         vm.set_global_scalar(
             SymId::MAIN,
             p_sym,
             crate::value::Value::from_i48_unchecked(0x73f),
+        );
+        let db_pkg = vm.interner.intern("DB");
+        let single_sym = vm.interner.intern("single");
+        vm.set_global_scalar(
+            db_pkg,
+            single_sym,
+            crate::value::Value::from_i48_unchecked(1),
         );
         if let DebuggerSpec::Module {
             mod_name,
@@ -2362,7 +2369,10 @@ pub fn execute_captured(
             }
         };
         let mut interner = Interner::new();
-        let compiler = Compiler::new(&mut interner, &file_name);
+        let mut compiler = Compiler::new(&mut interner, &file_name);
+        if cfg.debugger.is_some() {
+            compiler.emit_debug_lines = true;
+        }
         return match compiler.compile_program(&prog, SymId::MAIN) {
             Ok(compiled) => {
                 let mut out = String::new();
@@ -2533,7 +2543,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
     };
 
     if cfg.disasm {
-        return execute_cli_disasm(&source, &file_name);
+        return execute_cli_disasm(&source, &file_name, cfg.debugger.is_some());
     }
 
     if cfg.check_only {
@@ -2548,6 +2558,9 @@ pub fn execute_cli(args: &[String]) -> i32 {
         let precompiled = match Parser::parse_source_partial(&source) {
             Ok(prog) => {
                 let mut compiler = Compiler::new(&mut interner, &file_name);
+                if cfg.debugger.is_some() {
+                    compiler.emit_debug_lines = true;
+                }
                 if cfg.enable_features {
                     compiler.set_initial_pragmas(true, false, false);
                 }
@@ -2818,7 +2831,7 @@ fn execute_cli_stdin_with_preloads_cold(cfg: &mut RunConfig) -> i32 {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn execute_cli_disasm(source: &str, file_name: &str) -> i32 {
+fn execute_cli_disasm(source: &str, file_name: &str, emit_debug_lines: bool) -> i32 {
     let prog = match Parser::parse_source(source) {
         Ok(p) => p,
         Err(e) => {
@@ -2827,7 +2840,10 @@ fn execute_cli_disasm(source: &str, file_name: &str) -> i32 {
         }
     };
     let mut interner = Interner::new();
-    let compiler = Compiler::new(&mut interner, file_name);
+    let mut compiler = Compiler::new(&mut interner, file_name);
+    if emit_debug_lines {
+        compiler.emit_debug_lines = true;
+    }
     match compiler.compile_program(&prog, SymId::MAIN) {
         Ok(compiled) => {
             for sub in &compiled.subs {

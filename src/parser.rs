@@ -200,6 +200,14 @@ impl Parser {
         }
         for s in extra_subs {
             declared_subs.insert(s.clone());
+            if !s.contains("::") {
+                declared_subs.insert(format!("main::{}", s));
+            } else if let Some(short) = s.strip_prefix("main::") {
+                declared_subs.insert(short.to_owned());
+            } else if let Some(short) = s.strip_prefix("::") {
+                declared_subs.insert(short.to_owned());
+                declared_subs.insert(format!("main::{}", short));
+            }
         }
         let mut sub_protos = FxHashMap::default();
         if extra_subs.is_empty() && HAS_REGEX_CODE_SUBS.load(Ordering::Relaxed) {
@@ -756,6 +764,7 @@ impl Parser {
                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
                 Some(
                     TokenKind::Str(_)
+                        | TokenKind::VStr(_)
                         | TokenKind::InterpStr(_)
                         | TokenKind::Int(_)
                         | TokenKind::Float(_)
@@ -1293,7 +1302,7 @@ impl Parser {
                     glob_pat.push('$');
                     glob_pat.push_str(&v);
                 }
-                TokenKind::Str(s) => glob_pat.push_str(&s),
+                TokenKind::Str(s) | TokenKind::VStr(s) => glob_pat.push_str(&s),
                 TokenKind::Int(i) => glob_pat.push_str(&i.to_string()),
                 _ => {}
             }
@@ -2516,7 +2525,7 @@ impl Parser {
                     StmtKind::Expr(e)
                         if matches!(
                             e.kind,
-                            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_)
+                            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::VStr(_)
                         )
                 );
             if !is_const_lit {
@@ -2785,7 +2794,7 @@ impl Parser {
                 TokenKind::ColonEq => out.push_str(":="),
                 TokenKind::Int(n) => out.push_str(&n.to_string()),
                 TokenKind::Float(f) => out.push_str(&f.to_string()),
-                TokenKind::Str(s) => {
+                TokenKind::Str(s) | TokenKind::VStr(s) => {
                     if !is_proto {
                         let mut chars = s.chars().peekable();
                         while let Some(c) = chars.next() {
@@ -3043,7 +3052,7 @@ impl Parser {
                     s
                 }
             }
-            TokenKind::Str(v) => {
+            TokenKind::Str(v) | TokenKind::VStr(v) => {
                 self.bump();
                 version = Some(v.clone());
                 v
@@ -3114,6 +3123,22 @@ impl Parser {
         }
         let args = if self.at(&TokenKind::Semi) || self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
             None
+        } else if version.is_none()
+            && matches!(self.peek().kind, TokenKind::VStr(_))
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+            )
+        {
+            let vline = self.line();
+            let v = match self.bump().kind {
+                TokenKind::VStr(s) => s,
+                _ => unreachable!(),
+            };
+            Some(Expr {
+                kind: ExprKind::Str(v),
+                line: vline,
+            })
         } else if self.at(&TokenKind::LParen) {
             let e = self.parse_expr(0)?;
             Some(match e.kind {
@@ -4148,6 +4173,7 @@ impl Parser {
                             let rhs = if matches!(
                                 rhs_raw.kind,
                                 ExprKind::Str(_)
+                                    | ExprKind::VStr(_)
                                     | ExprKind::Int(_)
                                     | ExprKind::Float(_)
                                     | ExprKind::Qr(_)
@@ -5154,6 +5180,7 @@ impl Parser {
                             TokenKind::Int(_)
                                 | TokenKind::Float(_)
                                 | TokenKind::Str(_)
+                                | TokenKind::VStr(_)
                                 | TokenKind::VarScalar(_)
                                 | TokenKind::VarArray(_)
                                 | TokenKind::VarHash(_)
@@ -5162,7 +5189,7 @@ impl Parser {
                         let next_tok = match &self.peek_at(1).kind {
                             TokenKind::Int(n) => n.to_string(),
                             TokenKind::Float(f) => f.to_string(),
-                            TokenKind::Str(st) => format!("\"{}\"", st),
+                            TokenKind::Str(st) | TokenKind::VStr(st) => format!("\"{}\"", st),
                             TokenKind::VarScalar(v) => format!("${}", v),
                             _ => String::new(),
                         };
@@ -5555,6 +5582,13 @@ impl Parser {
                 self.bump();
                 Ok(Expr {
                     kind: ExprKind::Str(s),
+                    line,
+                })
+            }
+            TokenKind::VStr(s) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::VStr(s),
                     line,
                 })
             }
@@ -8198,6 +8232,7 @@ impl Parser {
         matches!(
             self.peek_at(off).kind,
             TokenKind::Str(_)
+                | TokenKind::VStr(_)
                 | TokenKind::InterpStr(_)
                 | TokenKind::Int(_)
                 | TokenKind::Float(_)
@@ -8225,6 +8260,7 @@ impl Parser {
             TokenKind::Int(_)
             | TokenKind::Float(_)
             | TokenKind::Str(_)
+            | TokenKind::VStr(_)
             | TokenKind::InterpStr(_)
             | TokenKind::Qw(_)
             | TokenKind::Qx(_)
@@ -10696,6 +10732,14 @@ impl Parser {
                 let pat = it.next().unwrap_or(0);
                 Some((maj, min, pat))
             }
+            TokenKind::VStr(s) if !s.is_empty() => {
+                self.bump();
+                let mut it = s.chars().map(|c| c as u32);
+                let maj = it.next().unwrap_or(0);
+                let min = it.next().unwrap_or(0);
+                let pat = it.next().unwrap_or(0);
+                Some((maj, min, pat))
+            }
             _ => None,
         };
         let Some((maj, min, pat)) = ver_opt else {
@@ -10740,6 +10784,9 @@ impl Parser {
             let is_vstring_tok = matches!(
                 first_tok,
                 Some(TokenKind::Ident(s)) if s.starts_with('v')
+            ) || matches!(
+                first_tok,
+                Some(TokenKind::VStr(s)) if !s.is_empty()
             ) || matches!(
                 first_tok,
                 Some(TokenKind::Str(s)) if !s.is_empty() && (s.chars().next().unwrap() as u32) < 0x20
@@ -11160,6 +11207,9 @@ impl Parser {
             self.declared_subs.insert(name.to_owned());
             if let Some(short) = name.strip_prefix("main::") {
                 self.declared_subs.insert(short.to_owned());
+            } else if let Some(short) = name.strip_prefix("::") {
+                self.declared_subs.insert(short.to_owned());
+                self.declared_subs.insert(format!("main::{}", short));
             }
         } else if self.current_package == "main" {
             self.declared_subs.insert(name.to_owned());
@@ -11176,6 +11226,10 @@ impl Parser {
                         self.sub_protos.insert(name.to_owned(), clean_p.to_owned());
                         if let Some(short) = name.strip_prefix("main::") {
                             self.sub_protos.insert(short.to_owned(), clean_p.to_owned());
+                        } else if let Some(short) = name.strip_prefix("::") {
+                            self.sub_protos.insert(short.to_owned(), clean_p.to_owned());
+                            self.sub_protos
+                                .insert(format!("main::{}", short), clean_p.to_owned());
                         }
                     } else if self.current_package == "main" {
                         self.sub_protos.insert(name.to_owned(), clean_p.to_owned());
@@ -15105,6 +15159,7 @@ fn check_binding_lhs_modifiable(
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_)
+        | ExprKind::VStr(_)
         | ExprKind::InterpStr(_)
         | ExprKind::Qw(_)
         | ExprKind::Undef => "constant item",
@@ -15123,7 +15178,7 @@ fn expr_short_repr_cold(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Int(n) => n.to_string(),
         ExprKind::Float(f) => f.to_string(),
-        ExprKind::Str(s) => format!("\"{}\"", s),
+        ExprKind::Str(s) | ExprKind::VStr(s) => format!("\"{}\"", s),
         ExprKind::Bareword(w) => w.clone(),
         ExprKind::Var { sigil, name } => {
             let s = match sigil {
