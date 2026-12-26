@@ -2138,8 +2138,126 @@ struct CondAssertInst {
     no_pc: usize,
 }
 
+struct LiteralTrieNode {
+    edges_start: u32,
+    edges_len: u16,
+    accept: bool,
+}
+
+struct LiteralTrie {
+    nodes: Vec<LiteralTrieNode>,
+    edges: Vec<(u8, u32)>,
+    min_len: usize,
+    max_len: usize,
+}
+
+impl LiteralTrie {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn try_from_branches(branches: &[Vec<MiniInst>]) -> Option<Self> {
+        if branches.len() < 16 {
+            return None;
+        }
+        // Build prefix-free byte trie; bail out to ordered AltSplit if any branch
+        // is non-literal, empty, or a strict prefix of another branch.
+        let mut build_edges: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
+        let mut build_accept: Vec<bool> = vec![false];
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+
+        for branch in branches {
+            if branch.is_empty() {
+                return None;
+            }
+            let mut node = 0usize;
+            for (idx, inst) in branch.iter().enumerate() {
+                let MiniInst::Byte(b) = *inst else {
+                    return None;
+                };
+                if build_accept[node] {
+                    return None;
+                }
+                let next = if let Some(&(_, ni)) = build_edges[node].iter().find(|&&(eb, _)| eb == b) {
+                    ni as usize
+                } else {
+                    let ni = build_edges.len();
+                    if ni >= u32::MAX as usize {
+                        return None;
+                    }
+                    build_edges.push(Vec::new());
+                    build_accept.push(false);
+                    build_edges[node].push((b, ni as u32));
+                    ni
+                };
+                node = next;
+                if idx + 1 == branch.len() {
+                    if !build_edges[node].is_empty() {
+                        return None;
+                    }
+                    build_accept[node] = true;
+                }
+            }
+            min_len = min_len.min(branch.len());
+            max_len = max_len.max(branch.len());
+        }
+
+        let mut nodes = Vec::with_capacity(build_edges.len());
+        let mut edges = Vec::new();
+        for (mut list, accept) in build_edges.into_iter().zip(build_accept) {
+            if list.len() > 12 {
+                list.sort_unstable_by_key(|&(eb, _)| eb);
+            }
+            let edges_start = u32::try_from(edges.len()).ok()?;
+            let edges_len = u16::try_from(list.len()).ok()?;
+            edges.extend_from_slice(&list);
+            nodes.push(LiteralTrieNode {
+                edges_start,
+                edges_len,
+                accept,
+            });
+        }
+        Some(Self {
+            nodes,
+            edges,
+            min_len,
+            max_len,
+        })
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn match_at(&self, hay: &[u8], mut pos: usize) -> Option<usize> {
+        let mut node_idx = 0usize;
+        loop {
+            let node = &self.nodes[node_idx];
+            if node.accept {
+                return Some(pos);
+            }
+            if pos >= hay.len() {
+                return None;
+            }
+            let b = hay[pos];
+            let start = node.edges_start as usize;
+            let end = start + node.edges_len as usize;
+            let slice = &self.edges[start..end];
+            let next = if slice.len() <= 12 {
+                slice.iter().find(|&&(eb, _)| eb == b).map(|&(_, ni)| ni)
+            } else {
+                slice.binary_search_by_key(&b, |&(eb, _)| eb).ok().map(|i| slice[i].1)
+            };
+            match next {
+                Some(ni) => {
+                    node_idx = ni as usize;
+                    pos += 1;
+                }
+                None => return None,
+            }
+        }
+    }
+}
+
 enum MiniInst {
     Byte(u8),
+    LiteralTrie(Box<LiteralTrie>),
     ByteCI { b: u8, fold_mode: FoldMode },
     Char(char),
     CharCI { ch: char, fold_mode: FoldMode },
@@ -2393,6 +2511,11 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
                 max_l = max_l.map(|m| m.saturating_add(1));
                 pc += 1;
             }
+            MiniInst::LiteralTrie(trie) => {
+                min_l = min_l.saturating_add(trie.min_len);
+                max_l = max_l.map(|m| m.saturating_add(trie.max_len));
+                pc += 1;
+            }
             MiniInst::ByteCI { fold_mode, .. } => {
                 min_l += 1;
                 let mx = if *fold_mode != FoldMode::Default { 1 } else { 3 };
@@ -2543,6 +2666,10 @@ fn measure_mini_max_chars(insts: &[MiniInst], start: usize, end: usize) -> Optio
     let mut has_sub = false;
     while pc < end {
         match &insts[pc] {
+            MiniInst::LiteralTrie(trie) => {
+                max_c = max_c.saturating_add(trie.max_len);
+                pc += 1;
+            }
             MiniInst::Byte(_)
             | MiniInst::ByteCI { .. }
             | MiniInst::Char(_)
@@ -2850,6 +2977,11 @@ impl<'a> MiniCompiler<'a> {
         }
         if branches.len() == 1 {
             return branches.pop();
+        }
+        if branches.len() >= 16 {
+            if let Some(trie) = LiteralTrie::try_from_branches(&branches) {
+                return Some(vec![MiniInst::LiteralTrie(Box::new(trie))]);
+            }
         }
         let mut out = branches.pop().unwrap();
         while let Some(mut left) = branches.pop() {
@@ -6527,6 +6659,7 @@ impl MiniProg {
                         stack.push(lb.end_pc);
                     }
                     MiniInst::Byte(_)
+                    | MiniInst::LiteralTrie(_)
                     | MiniInst::ByteCI { .. }
                     | MiniInst::Char(_)
                     | MiniInst::CharCI { .. }
@@ -6867,6 +7000,13 @@ impl MiniProg {
                     min_len += 1;
                     max_len = max_len.map(|m| m + 1);
                     cur_lit.push(*b);
+                }
+                MiniInst::LiteralTrie(trie) => {
+                    min_len += trie.min_len;
+                    max_len = max_len.map(|m| m + trie.max_len);
+                    if !cur_lit.is_empty() {
+                        req_lits.push(std::mem::take(&mut cur_lit));
+                    }
                 }
                 MiniInst::ByteCI { fold_mode, .. } => {
                     min_len += 1;
@@ -7462,6 +7602,14 @@ impl MiniProg {
                 MiniInst::Byte(b) => {
                     if pos < hay.len() && hay[pos] == *b {
                         pos += 1;
+                        pc += 1;
+                    } else {
+                        break 'exec MiniOutcome::Backtrack;
+                    }
+                }
+                MiniInst::LiteralTrie(trie) => {
+                    if let Some(next_pos) = trie.match_at(hay, pos) {
+                        pos = next_pos;
                         pc += 1;
                     } else {
                         break 'exec MiniOutcome::Backtrack;
@@ -9226,6 +9374,38 @@ fn scan_regex_set_end(pattern: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// Returns `true` when `pattern` contains an unescaped Unicode escape that promotes
+/// Perl 5.34.1 `/d` matching semantics to `/u`: `\N{...}`, `\p{...}`, `\P{...}`,
+/// `\p<alpha>`, or `\P<alpha>`.
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub(crate) fn pattern_promotes_d_to_u(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'\\' {
+            if let Some(&nx) = bytes.get(i + 1) {
+                match nx {
+                    b'N' if bytes.get(i + 2) == Some(&b'{') => return true,
+                    b'p' | b'P' => {
+                        if let Some(&c2) = bytes.get(i + 2) {
+                            if c2 == b'{' || c2.is_ascii_alphabetic() {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn normalize_perl_regex(
     pattern: &str,
@@ -9250,11 +9430,16 @@ pub fn normalize_perl_regex(
         && !flags.ascii_aa
         && !flags.is_locale()
         && (has_locale_sensitive || pattern.contains("[:"));
+    let promotes_d_to_u = !flags.is_unicode_u()
+        && !flags.is_locale()
+        && !flags.ascii_aa
+        && !flags.is_ascii_a()
+        && pattern_promotes_d_to_u(pattern);
     let has_implicit_d_ci = !flags.is_unicode_u()
         && !flags.is_locale()
         && !flags.ascii_aa
         && !flags.is_ascii_a()
-        && !pattern.contains(r"\N{")
+        && !promotes_d_to_u
         && (flags.case_insensitive || pattern.contains("(?i"))
         && (!pattern.is_ascii() || pattern.contains(r"\x") || pattern.contains(r"\o"));
     let emit_d_prefix = (flags.translit_del || has_implicit_d_ci)
@@ -9262,8 +9447,10 @@ pub fn normalize_perl_regex(
         && !flags.is_locale()
         && !flags.ascii_aa
         && !flags.is_ascii_a()
+        && !promotes_d_to_u
         && !pattern.contains(r"\X");
-    if !f.is_empty() || emit_l_prefix || emit_d_prefix || emit_a_prefix {
+    let emit_u_prefix = promotes_d_to_u && (flags.case_insensitive || pattern.contains("(?i"));
+    if !f.is_empty() || emit_l_prefix || emit_d_prefix || emit_a_prefix || emit_u_prefix {
         prefix.push_str("(?");
         prefix.push_str(&f);
         if emit_l_prefix {
@@ -9272,6 +9459,8 @@ pub fn normalize_perl_regex(
             prefix.push('d');
         } else if emit_a_prefix {
             prefix.push('a');
+        } else if emit_u_prefix {
+            prefix.push('u');
         }
         prefix.push(')');
     }
@@ -9294,7 +9483,7 @@ pub fn normalize_perl_regex(
         CharsetMode::AsciiAA
     } else if flags.is_ascii_a() {
         CharsetMode::Ascii
-    } else if flags.is_unicode_u() {
+    } else if flags.is_unicode_u() || promotes_d_to_u {
         CharsetMode::Unicode
     } else if emit_d_prefix {
         CharsetMode::DefaultExplicit
@@ -10426,6 +10615,7 @@ pub fn normalize_perl_regex(
                             let mut on = String::new();
                             let mut a_cnt = 0u8;
                             let mut x_cnt = 0u8;
+                            let mut saw_u = false;
                             let mut n_on = false;
                             let mut new_charset = CharsetMode::Default;
                             while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
@@ -10451,7 +10641,10 @@ pub fn normalize_perl_regex(
                                             CharsetMode::Ascii
                                         };
                                     }
-                                    'u' => new_charset = CharsetMode::Unicode,
+                                    'u' => {
+                                        saw_u = true;
+                                        new_charset = CharsetMode::Unicode;
+                                    }
                                     'd' => {
                                         new_charset = if !pattern.contains(r"\X") {
                                             CharsetMode::DefaultExplicit
@@ -10470,6 +10663,8 @@ pub fn normalize_perl_regex(
                             } else if new_charset == CharsetMode::DefaultExplicit {
                                 needs_perl_vm = true;
                                 on.push('d');
+                            } else if new_charset == CharsetMode::Unicode && saw_u {
+                                on.push('u');
                             } else if new_charset == CharsetMode::Locale
                                 && (on.contains('i') || pattern.contains("(?i") || has_locale_sensitive)
                             {
@@ -10690,6 +10885,7 @@ pub fn normalize_perl_regex(
                             let mut valid = false;
                             let mut a_cnt = 0u8;
                             let mut x_cnt = 0u8;
+                            let mut saw_u = false;
                             let mut n_opt: Option<bool> = None;
                             let mut new_charset = cur_charset;
                             while j < bytes.len() {
@@ -10732,7 +10928,10 @@ pub fn normalize_perl_regex(
                                                 CharsetMode::Ascii
                                             };
                                         }
-                                        b'u' if !in_off => new_charset = CharsetMode::Unicode,
+                                        b'u' if !in_off => {
+                                            saw_u = true;
+                                            new_charset = CharsetMode::Unicode;
+                                        }
                                         b'd' if !in_off => {
                                             new_charset = if !pattern.contains(r"\X") {
                                                 CharsetMode::DefaultExplicit
@@ -10765,6 +10964,8 @@ pub fn normalize_perl_regex(
                                 } else if new_charset == CharsetMode::DefaultExplicit {
                                     needs_perl_vm = true;
                                     on.push('d');
+                                } else if new_charset == CharsetMode::Unicode && saw_u {
+                                    on.push('u');
                                 } else if new_charset == CharsetMode::Locale
                                     && (eff_i || pattern.contains("(?i") || has_locale_sensitive)
                                 {
@@ -15816,6 +16017,57 @@ mod uniprop_tests {
         assert!(p7.find_from_with_gpos("abcdef", 3, 0, &[]).0.is_none());
         let m7 = p7.find_from_with_gpos("abcdef", 0, 0, &[]).0.unwrap();
         assert_eq!(m7.full_span, (1, 3));
+    }
+
+    #[test]
+    fn r38_literal_trie_and_d_to_u_promotion() {
+        // Prefix-free literal alternation (>=16 branches) compiles into LiteralTrie node.
+        let alts: Vec<String> = (1000..1040).map(|n| n.to_string()).collect();
+        let pat = format!("a(?:{})z", alts.join("|"));
+        let prog = try_compile_mini(&pat, (false, false, false, false, false), false).unwrap();
+        assert!(prog.code.iter().any(|inst| matches!(inst, MiniInst::LiteralTrie(_))));
+        assert!(prog.find_from("xxa1025zyy", 0, &[]).is_some());
+        assert!(prog.find_from("xxa1099zyy", 0, &[]).is_none());
+
+        // Variable-length prefix-free literal alternation (`8120..8150` + `10000..10020`).
+        let mut var_alts: Vec<String> = (8120..8150).map(|n| n.to_string()).collect();
+        var_alts.extend((10000..10020).map(|n| n.to_string()));
+        let var_pat = format!("a(?:{})z", var_alts.join("|"));
+        let var_prog = try_compile_mini(&var_pat, (false, false, false, false, false), false).unwrap();
+        assert!(var_prog.code.iter().any(|inst| matches!(inst, MiniInst::LiteralTrie(_))));
+        assert!(var_prog.find_from("a8135z", 0, &[]).is_some());
+        assert!(var_prog.find_from("a10012z", 0, &[]).is_some());
+        assert!(var_prog.find_from("a813z", 0, &[]).is_none());
+
+        // Non-prefix-free alternation falls back to ordered AltSplit (matches `ab`, not `abc`).
+        let mut non_pf: Vec<String> = (100..120).map(|n| n.to_string()).collect();
+        non_pf.insert(0, "ab".to_owned());
+        non_pf.insert(1, "abc".to_owned());
+        let npf_pat = format!("({})", non_pf.join("|"));
+        let npf_prog = try_compile_mini(&npf_pat, (false, false, false, false, false), false).unwrap();
+        assert!(!npf_prog.code.iter().any(|inst| matches!(inst, MiniInst::LiteralTrie(_))));
+        let m = npf_prog.find_from("abc", 0, &[]).unwrap();
+        assert_eq!(m.full_span, (0, 2));
+
+        // `/d` -> `/u` promotion predicate.
+        assert!(pattern_promotes_d_to_u(r"\xe0\pL"));
+        assert!(pattern_promotes_d_to_u(r"\xe0\p{L}"));
+        assert!(pattern_promotes_d_to_u(r"\PL"));
+        assert!(pattern_promotes_d_to_u(r"\P{Latin}"));
+        assert!(pattern_promotes_d_to_u(r"\N{U+41}\x{c1}"));
+        assert!(!pattern_promotes_d_to_u(r"\xe0\\pL"));
+        assert!(!pattern_promotes_d_to_u(r"\xe0\N"));
+        assert!(!pattern_promotes_d_to_u(r"\x{41}\x{c1}"));
+
+        // Inline `(?iu)` / `(?u:...)` preserve `u` in normalized output.
+        let (norm_iu, _, _, _, _) = normalize_perl_regex(r"(?iu)A\x{c1}", RegexFlags::default());
+        assert!(norm_iu.contains("u"), "expected 'u' in {norm_iu}");
+        let (norm_pl, _, _, _, _) = normalize_perl_regex(
+            r"\xe0\pL",
+            RegexFlags::from_str("i"),
+        );
+        assert!(norm_pl.starts_with("(?iu)"), "expected (?iu) prefix in {norm_pl}");
+        assert!(!norm_pl.starts_with("(?id)"), "must not emit (?id) in {norm_pl}");
     }
 }
 
