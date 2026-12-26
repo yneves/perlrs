@@ -4223,10 +4223,17 @@ fn posix_setlocale(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
             let cur = POSIX_CTYPE_LOCALE.with(|c| c.borrow().clone());
             Ok(vm.heap.alloc_str(cur))
         }
-        Some(ref s) if s.is_empty() || s == "C" || s == "POSIX" || s == "C.UTF-8" => {
+        Some(ref s)
+            if s.is_empty()
+                || s == "C"
+                || s == "POSIX"
+                || s.to_ascii_lowercase().contains("utf-8")
+                || s.to_ascii_lowercase().contains("utf8") =>
+        {
             let new_loc = if s.is_empty() { "C".to_owned() } else { s.clone() };
             if cat == 0 || cat == 2 {
-                let is_utf8 = new_loc.eq_ignore_ascii_case("C.UTF-8");
+                let lower = new_loc.to_ascii_lowercase();
+                let is_utf8 = lower.contains("utf-8") || lower.contains("utf8");
                 crate::regex_engine::set_locale_is_utf8(is_utf8);
                 POSIX_CTYPE_LOCALE.with(|c| *c.borrow_mut() = new_loc.clone());
             }
@@ -10604,6 +10611,9 @@ fn append_perl_ranges_body(ranges: &[(u32, u32)], out: &mut String) {
     }
 }
 
+const SUPER_UNICODE_MARKER: (u32, u32) = (u32::MAX, u32::MAX);
+const SUPER_UNICODE_PAT: &str = "(?:\u{10FFFE}\u{10FFFF}\u{10FFFE}(?:1[1-9a-fA-F][0-9a-fA-F]{4}|[2-9a-fA-F][0-9a-fA-F]{5}|[1-9a-fA-F][0-9a-fA-F]{6,14}|[1-7][0-9a-fA-F]{15})\u{10FFFF})";
+
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -10613,13 +10623,42 @@ fn format_ranges_as_perl_class(
     in_char_class: bool,
     folded: bool,
 ) -> String {
+    if !in_char_class && !neg && ranges == [SUPER_UNICODE_MARKER] {
+        return SUPER_UNICODE_PAT.to_owned();
+    }
+    if !in_char_class && ranges.contains(&SUPER_UNICODE_MARKER) {
+        let normal: Vec<(u32, u32)> = ranges
+            .iter()
+            .copied()
+            .filter(|&r| r != SUPER_UNICODE_MARKER)
+            .collect();
+        if normal.is_empty() {
+            return if neg {
+                "[\\x{0000}-\\x{D7FF}\\x{E000}-\\x{10FFFF}]".to_owned()
+            } else {
+                SUPER_UNICODE_PAT.to_owned()
+            };
+        }
+        let mut norm_cls = format_ranges_as_perl_class(&normal, neg, false, folded);
+        if !neg {
+            return format!("(?:{}|{})", norm_cls, SUPER_UNICODE_PAT);
+        }
+        norm_cls.insert_str(0, "(?!");
+        norm_cls.push(')');
+        return norm_cls;
+    }
     if in_char_class {
+        let filtered: Vec<(u32, u32)> = ranges
+            .iter()
+            .copied()
+            .filter(|&r| r != SUPER_UNICODE_MARKER)
+            .collect();
         let mut out = String::new();
         if neg {
-            let comp = ranges_complement(ranges);
+            let comp = ranges_complement(&filtered);
             append_perl_ranges_body(&comp, &mut out);
         } else {
-            append_perl_ranges_body(ranges, &mut out);
+            append_perl_ranges_body(&filtered, &mut out);
         }
         return out;
     }
@@ -11074,7 +11113,11 @@ fn resolve_user_prop_ranges(
                     '-' => ranges_diff(&acc, &rhs),
                     '&' => ranges_intersect(&acc, &rhs),
                     '!' => {
-                        let comp = ranges_complement(&rhs);
+                        let comp = if rest == "utf8::Any" {
+                            vec![SUPER_UNICODE_MARKER]
+                        } else {
+                            ranges_complement(&rhs)
+                        };
                         ranges_union(&acc, &comp)
                     }
                     _ => acc,
@@ -16357,20 +16400,34 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut h_changed = false;
     let mut exports: Vec<Value> = Vec::new();
 
-    for &arg in args.iter().skip(1) {
+    let mut args_iter = args.iter().skip(1).peekable();
+    while let Some(&arg) = args_iter.next() {
         let s = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
         match s.as_str() {
             "debug" | "debugcolor" | "DEBUG" | "DEBUGCOLOR" => {
                 vm.re_debug = true;
                 vm.set_global_scalar(re_pkg, debug_sym, Value::ONE);
                 vm.set_live_hint_str("re/debug", Some("1"));
+                vm.set_live_hint_str("re/debug_mode", Some("ALL"));
                 h_bits |= 0x0002_0000;
                 h_changed = true;
             }
             "Debug" | "Debugcolor" => {
+                let mut mode = String::new();
+                for &m_arg in args_iter.by_ref() {
+                    let ms = m_arg.to_perl_string(&vm.heap, &vm.interner);
+                    if !mode.is_empty() {
+                        mode.push(',');
+                    }
+                    mode.push_str(ms.trim());
+                }
+                if mode.is_empty() {
+                    mode.push_str("ALL");
+                }
                 vm.re_debug = true;
                 vm.set_global_scalar(re_pkg, debug_sym, Value::ONE);
                 vm.set_live_hint_str("re/debug", Some("1"));
+                vm.set_live_hint_str("re/debug_mode", Some(&mode));
                 h_bits |= 0x0002_0000;
                 h_changed = true;
                 break;
@@ -16437,6 +16494,7 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     if args.len() <= 1 {
         vm.set_global_scalar(re_pkg, debug_sym, Value::ZERO);
         vm.set_live_hint_str("re/debug", None);
+        vm.set_live_hint_str("re/debug_mode", None);
         vm.set_live_hint_str("re/strict", None);
         vm.set_live_hint_str("re/flags", None);
         vm.set_live_hint_str("reflags", None);
@@ -16449,6 +16507,7 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                 "debug" | "Debug" | "debugcolor" | "Debugcolor" | "DEBUG" | "DEBUGCOLOR" => {
                     vm.set_global_scalar(re_pkg, debug_sym, Value::ZERO);
                     vm.set_live_hint_str("re/debug", None);
+                    vm.set_live_hint_str("re/debug_mode", None);
                 }
                 "eval" => {
                     h_bits &= !0x0020_0000;

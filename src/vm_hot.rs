@@ -10881,7 +10881,9 @@ pub fn exec_match_scalar_borrowed_hot(
     bytes_capture_locs: &mut Option<(usize, regex::bytes::CaptureLocations)>,
     known_ascii: Option<bool>,
 ) -> (bool, Option<MatchInfo>) {
-    let start = if rx.flags.global || (!pos_map.is_empty() && rx.pattern.contains("\\G")) {
+    let has_floating_g = rx.has_g_anchor() && matches!(&rx.backend, crate::regex_engine::RegexBackend::Mini(_));
+    let has_any_g = rx.has_g_anchor() || matches!(&rx.backend, crate::regex_engine::RegexBackend::AnchoredGMini(_));
+    let start = if rx.flags.global || (!pos_map.is_empty() && has_any_g) {
         if let Some((k, sig)) = pos_info {
             match pos_map.get_copied(&k) {
                 Some((bp, saved_sig)) if saved_sig == sig => bp.min(text.len()),
@@ -11316,7 +11318,12 @@ pub fn exec_match_scalar_borrowed_hot(
     }
 
     if !handled {
-        if let Some(m) = rx.find_from_ascii(text, start, known_ascii) {
+        let m_opt = if has_floating_g {
+            rx.find_from_with_gpos_ascii(text, 0, start, known_ascii)
+        } else {
+            rx.find_from_ascii(text, start, known_ascii)
+        };
+        if let Some(m) = m_opt {
             let nc = m.captures.len();
             last_captures.set_len(nc);
             for (i, c) in m.captures.iter().enumerate() {
@@ -11335,15 +11342,11 @@ pub fn exec_match_scalar_borrowed_hot(
         if rx.flags.global {
             if let Some((k, sig)) = pos_info {
                 pos_map.insert(k, (e, sig));
-                if s == e {
+                if s == e || e <= start {
                     pos_map.zero_width = Some((k, e, sig));
                 }
             }
             *last_match_pos = e;
-        } else if !rx.flags.keep_pos {
-            if let Some((k, _)) = pos_info {
-                pos_map.remove(&k);
-            }
         }
         let info = if uses_match_vars || !named_out.is_empty() {
             let lazy_span = if uses_match_vars {
