@@ -6792,7 +6792,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             io.name = target;
             io
         } else {
-            if vm.taint_mode < 0 && base_mode.contains('>') {
+            if vm.taint_mode != 0 && base_mode.contains('>') {
                 if let Err(e) = vm.check_taint_op("dependency in open") {
                     if target_owned {
                         vm.heap.release(target_val);
