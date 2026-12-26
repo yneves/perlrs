@@ -3637,7 +3637,9 @@ fn call_builtin_rest(
                             Some(HeapObj::Regex(r)) => r.clone(),
                             _ => unreachable!(),
                         };
-                        if rx.pattern == "^" && !rx.flags.multiline {
+                        if rx.has_code_eval() {
+                            vm.exec_split_with_eval_cold(Some(id), None, &rx, &text, limit)?
+                        } else if rx.pattern == "^" && !rx.flags.multiline {
                             let mut fl = rx.flags;
                             fl.multiline = true;
                             let mrx = vm.regex_cache.get_or_compile("^", fl)?;
@@ -3686,8 +3688,17 @@ fn call_builtin_rest(
                             if ps == "^" {
                                 fl.multiline = true;
                             }
-                            let rx = vm.regex_cache.get_or_compile(&ps, fl)?;
-                            split_regex_vals(&rx, &text, limit)
+                            if crate::regex_vm::has_code_eval_sentinel(&ps) {
+                                let trusted = vm.lookup_qr_interp_info(pv) == Some(false);
+                                let allow = trusted || vm.current_frame_re_eval_hint();
+                                let rx = std::rc::Rc::new(
+                                    crate::regex_engine::CompiledRegex::compile_with_eval(&ps, fl, allow)?,
+                                );
+                                vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?
+                            } else {
+                                let rx = vm.regex_cache.get_or_compile(&ps, fl)?;
+                                split_regex_vals(&rx, &text, limit)
+                            }
                         }
                     }
                 }
