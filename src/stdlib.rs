@@ -21,6 +21,11 @@ use crate::vm::{NativeFn, Vm, VmResult};
 
 static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
 
+struct LockEntry {
+    owner_tid: i64,
+    count: u32,
+}
+
 struct ThreadSnapshot {
     dir_positions: Vec<(GcId, u32, usize)>,
     scalars: Vec<(GcId, u32, Value)>,
@@ -35,6 +40,14 @@ thread_local! {
     static ATTR_REGISTRY: RefCell<FxHashMap<(usize, u32, u32), Vec<String>>> =
         RefCell::new(FxHashMap::default());
     static SHARED_IDS: RefCell<FxHashSet<(usize, u32, u32)>> =
+        RefCell::new(FxHashSet::default());
+    static ACTIVE_LOCKS: RefCell<FxHashMap<(usize, u32, u32), LockEntry>> =
+        RefCell::new(FxHashMap::default());
+    static THREAD_LOCK_STACK: RefCell<Vec<Vec<(usize, u32, u32)>>> =
+        const { RefCell::new(Vec::new()) };
+    static THREAD_TID_STACK: RefCell<Vec<i64>> =
+        const { RefCell::new(Vec::new()) };
+    static THREADS_INTERNAL_GLOBS: RefCell<FxHashSet<(usize, u32, u32)>> =
         RefCell::new(FxHashSet::default());
     static THREAD_SNAPS: RefCell<Vec<ThreadSnapshot>> =
         const { RefCell::new(Vec::new()) };
@@ -814,9 +827,12 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
 
                 sub _parse_attr_spec {
                     my ($raw) = @_;
-                    if ($raw =~ /\A([A-Za-z_]\w*)\((.*)\)\z/s) {
+                    return ('', 0, undef) unless defined $raw;
+                    if ($raw =~ /\A\s*([A-Za-z_]\w*)\((.*)\)\s*\z/s) {
                         return ($1, 1, $2);
                     }
+                    $raw =~ s/\A\s+//;
+                    $raw =~ s/\s+\z//;
                     return ($raw, 0, undef);
                 }
 
@@ -912,7 +928,8 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                         my $data = _decode_data($pkg, $has_parens, $arg_str, $h->{rawdata});
                         my $phase = $h->{phase};
                         my $inv = [ $h->{code}, $pkg, $sym, $ref, $name, $data, $phase, $file, $line ];
-                        if ($phase eq 'BEGIN' || $reftype ne 'CODE' || $PHASE_DONE{$phase}) {
+                        my $gp = defined(${^GLOBAL_PHASE}) ? ${^GLOBAL_PHASE} : '';
+                        if ($phase eq 'BEGIN' || $reftype ne 'CODE' || $PHASE_DONE{$phase} || ($phase eq 'CHECK' && $gp eq 'RUN')) {
                             $h->{code}->($pkg, $sym, $ref, $name, $data, $phase, $file, $line);
                         } else {
                             push @{$DEFERRED{$phase}}, $inv;
@@ -934,9 +951,13 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     }
                 }
 
-                CHECK { _run_phase('CHECK'); }
-                INIT  { _run_phase('INIT'); }
-                END   { _run_phase('END'); }
+                # Flush any deferred CHECK/INIT/END handlers at END (LIFO before test.pl END)
+                # rather than during `require Attribute::Handlers` when CHECK runs prematurely.
+                END {
+                    _run_phase('CHECK');
+                    _run_phase('INIT');
+                    _run_phase('END');
+                }
 
                 sub import {
                     my $class = shift;
@@ -1082,6 +1103,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let thr_pkg = vm.interner.intern("threads");
             register_native(vm, thr_pkg, "_snapshot_state", threads_snapshot_state, false);
             register_native(vm, thr_pkg, "_restore_state", threads_restore_state, false);
+            let pre_globs = snapshot_internal_plex_globs(vm);
             let _ = vm.run_source_in_file(
                 r#"
                 package threads;
@@ -1203,7 +1225,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     my $prev_tid = $CUR_TID;
                     $CUR_TID = $tid;
                     local $_IN_RESUMED = $resumed ? 1 : 0;
-                    threads::_snapshot_state();
+                    threads::_snapshot_state($code, $self, \@args, $tid);
                     my $err;
                     if (!defined $code) {
                         $err = "Not a CODE reference\n";
@@ -1344,9 +1366,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 "<threads.pm>",
                 SymId::MAIN,
             );
+            record_new_threads_internal_globs(vm, &pre_globs);
         }
         "threads::shared" => {
             let ts_pkg = vm.interner.intern("threads::shared");
+            let pre_globs = snapshot_internal_plex_globs(vm);
             let _ = vm.run_source_in_file(
                 r#"
                 package threads::shared;
@@ -1391,17 +1415,23 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 }
 
                 sub cond_wait (\[$@%];\[$@%]) {
+                    my $lockvar = @_ >= 2 ? $_[1] : $_[0];
+                    my $had_lock = threads::shared::_cond_unlock($lockvar);
                     if (defined(&threads::tid) && threads::tid() != 0 && !$threads::_IN_RESUMED) {
                         die "__THREADS_DEFER__\n";
                     }
                     threads::_drain_pending() if defined &threads::_drain_pending;
+                    threads::shared::_cond_relock($lockvar, $had_lock) if $had_lock;
                     return 1;
                 }
                 sub cond_timedwait (\[$@%]$;\[$@%]) {
+                    my $lockvar = @_ >= 3 ? $_[2] : $_[0];
+                    my $had_lock = threads::shared::_cond_unlock($lockvar);
                     if (defined(&threads::tid) && threads::tid() != 0 && !$threads::_IN_RESUMED) {
                         die "__THREADS_DEFER__\n";
                     }
                     threads::_drain_pending() if defined &threads::_drain_pending;
+                    threads::shared::_cond_relock($lockvar, $had_lock) if $had_lock;
                     return 1;
                 }
                 sub cond_signal (\[$@%]) { threads::_drain_pending() if defined &threads::_drain_pending; return 1; }
@@ -1410,6 +1440,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     my ($ref, $pkg) = @_;
                     $pkg = scalar caller unless defined $pkg;
                     return CORE::bless($ref, $pkg);
+                }
+                sub _lock_guard {
+                    my ($ref) = @_;
+                    threads::shared::lock($ref);
+                    return CORE::bless([$ref], 'threads::shared::_LockGuard');
                 }
                 sub MODIFY_SCALAR_ATTRIBUTES {
                     my ($pkg, $ref, @attrs) = @_;
@@ -1422,15 +1457,26 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 }
                 sub MODIFY_ARRAY_ATTRIBUTES  { goto &MODIFY_SCALAR_ATTRIBUTES }
                 sub MODIFY_HASH_ATTRIBUTES   { goto &MODIFY_SCALAR_ATTRIBUTES }
+                package threads::shared::_LockGuard;
+                sub DESTROY {
+                    my ($self) = @_;
+                    threads::shared::_lock_release($self->[0]) if $self && defined $self->[0];
+                }
+                package threads::shared;
                 1;
                 "#,
                 "<threads/shared.pm>",
                 SymId::MAIN,
             );
+            record_new_threads_internal_globs(vm, &pre_globs);
             register_native(vm, ts_pkg, "share", ts_share, false);
             register_native(vm, ts_pkg, "is_shared", ts_is_shared, false);
             register_native(vm, ts_pkg, "lock", ts_lock, false);
             register_native(vm, ts_pkg, "_mark_shared", ts_mark_shared, false);
+            register_native(vm, ts_pkg, "_lock_release", ts_lock_release, false);
+            register_native(vm, ts_pkg, "_lock_count", ts_lock_count, false);
+            register_native(vm, ts_pkg, "_cond_unlock", ts_cond_unlock, false);
+            register_native(vm, ts_pkg, "_cond_relock", ts_cond_relock, false);
         }
         "Tie::Array" | "Tie::StdArray" => {
             let _ = vm.run_source_in_file(
@@ -2081,23 +2127,209 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             let _ = vm.run_source_in_file(
                 r#"
                 package Hash::Util;
+                no warnings 'prototype';
                 our @EXPORT_OK = qw(
                     bucket_ratio num_buckets used_buckets bucket_info
+                    bucket_array bucket_stats
                     lock_keys unlock_keys lock_hash unlock_hash
                     lock_ref_keys unlock_ref_keys lock_hashref unlock_hashref
                     lock_value unlock_value lock_ref_value unlock_ref_value
-                    hash_seed hash_locked hashref_locked
+                    lock_hash_recurse unlock_hash_recurse
+                    lock_hashref_recurse unlock_hashref_recurse
+                    hash_seed hash_value hash_locked hashref_locked
+                    hash_unlocked hashref_unlocked all_keys hidden_keys legal_keys
                 );
                 sub bucket_ratio (\%) { _bucket_ratio($_[0]) }
                 sub num_buckets (\%) { _num_buckets($_[0]) }
                 sub used_buckets (\%) { _used_buckets($_[0]) }
-                sub bucket_info (\%) { _bucket_info($_[0]) }
+                sub bucket_info ($) { _bucket_info($_[0]) }
+                sub bucket_array ($) { my ($k, $t, $u) = _bucket_info($_[0]); return [ (0) x $t ]; }
+                sub bucket_stats ($) { return (); }
                 sub hash_seed () { "01234567" }
+                sub hash_value ($;$) { my $s = $_[0] // ''; my $h = 0; for (unpack('C*', $s)) { $h = ($h * 33 + $_) & 0x7fffffff; } return $h; }
                 sub hash_locked (\%) { 0 }
                 sub hashref_locked ($) { 0 }
+                sub hash_unlocked (\%) { 1 }
+                sub hashref_unlocked ($) { 1 }
+                sub lock_hash_recurse (\%) { $_[0] }
+                sub unlock_hash_recurse (\%) { $_[0] }
+                sub lock_hashref_recurse ($) { $_[0] }
+                sub unlock_hashref_recurse ($) { $_[0] }
+                sub all_keys (\%\@\@) { my ($h, $k, $p) = @_; @$k = keys %$h; @$p = (); return $h; }
+                sub hidden_keys (\%) { () }
+                sub legal_keys (\%) { keys %{$_[0]} }
                 1;
                 "#,
                 "<Hash/Util.pm>",
+                SymId::MAIN,
+            );
+            true
+        }
+        "Text::ParseWords" => {
+            register_native(vm, pkg, "import", exporter_import, false);
+            let _ = vm.run_source_in_file(
+                r#"
+                package Text::ParseWords;
+                our $VERSION = '3.31';
+                our @EXPORT = qw(shellwords quotewords nested_quotewords parse_line);
+                our @EXPORT_OK = qw(old_shellwords);
+                our $PERL_SINGLE_QUOTE = 0;
+
+                sub shellwords {
+                    my (@lines) = @_;
+                    my @allwords;
+                    for (@lines) {
+                        next unless defined $_;
+                        s/^\s+//;
+                        my @words = parse_line('\s+', 0, $_);
+                        pop @words if @words && !defined $words[-1];
+                        return () unless (@words || !length);
+                        push @allwords, @words;
+                    }
+                    return @allwords;
+                }
+
+                sub old_shellwords {
+                    local $_ = join('', @_);
+                    my @words;
+                    s/^\s+//;
+                    while (length $_) {
+                        my $field = '';
+                        while (length $_) {
+                            if (s/^"((?:[^"\\]|\\.)*)"//s) {
+                                my $snippet = $1;
+                                $snippet =~ s/\\(.)/$1/gs;
+                                $field .= $snippet;
+                            } elsif (s/^'([^']*)'//s) {
+                                $field .= $1;
+                            } elsif (s/^\\(.)//s) {
+                                $field .= $1;
+                            } elsif (s/^([^\s\\'"']+)//s) {
+                                $field .= $1;
+                            } else {
+                                last;
+                            }
+                        }
+                        push @words, $field;
+                        s/^\s+//;
+                    }
+                    return @words;
+                }
+
+                sub quotewords {
+                    my ($delim, $keep, @lines) = @_;
+                    my @allwords;
+                    for my $line (@lines) {
+                        my @words = parse_line($delim, $keep, $line);
+                        return () unless (@words || !defined($line) || !length($line));
+                        push @allwords, @words;
+                    }
+                    return @allwords;
+                }
+
+                sub nested_quotewords {
+                    my ($delim, $keep, @lines) = @_;
+                    my @allwords;
+                    for my $line (@lines) {
+                        my @words = parse_line($delim, $keep, $line);
+                        return () unless (@words || !defined($line) || !length($line));
+                        push @allwords, \@words;
+                    }
+                    return @allwords;
+                }
+
+                sub parse_line {
+                    my ($delimiter, $keep, $line) = @_;
+                    return () unless defined $line;
+                    my @pieces;
+                    my $len = length($line);
+                    my $pos = 0;
+                    my $delim_re = qr/\A($delimiter)/;
+                    my $keep_delims = (defined($keep) && $keep eq 'delimiters') ? 1 : 0;
+                    my $keep_quotes = ($keep && !$keep_delims) ? 1 : 0;
+
+                    while ($pos <= $len) {
+                        my $word = '';
+                        my $saw_token = 0;
+                        my $matched_delim;
+                        while ($pos < $len) {
+                            my $rest = substr($line, $pos);
+                            if ($rest =~ $delim_re) {
+                                $matched_delim = $1;
+                                $pos += length($1);
+                                last;
+                            }
+                            $saw_token = 1;
+                            my $ch = substr($line, $pos, 1);
+                            if ($ch eq '"') {
+                                $pos++;
+                                $word .= '"' if $keep_quotes;
+                                my $closed = 0;
+                                while ($pos < $len) {
+                                    my $c = substr($line, $pos, 1);
+                                    if ($c eq '\\' && $pos + 1 < $len) {
+                                        my $nxt = substr($line, $pos + 1, 1);
+                                        $word .= $keep_quotes ? "\\$nxt" : $nxt;
+                                        $pos += 2;
+                                    } elsif ($c eq '"') {
+                                        $word .= '"' if $keep_quotes;
+                                        $pos++;
+                                        $closed = 1;
+                                        last;
+                                    } else {
+                                        $word .= $c;
+                                        $pos++;
+                                    }
+                                }
+                                return () unless $closed;
+                            } elsif ($ch eq "'") {
+                                $pos++;
+                                $word .= "'" if $keep_quotes;
+                                my $closed = 0;
+                                while ($pos < $len) {
+                                    my $c = substr($line, $pos, 1);
+                                    if ($PERL_SINGLE_QUOTE && $c eq '\\' && $pos + 1 < $len) {
+                                        my $nxt = substr($line, $pos + 1, 1);
+                                        $word .= $keep_quotes ? "\\$nxt" : $nxt;
+                                        $pos += 2;
+                                    } elsif ($c eq "'") {
+                                        $word .= "'" if $keep_quotes;
+                                        $pos++;
+                                        $closed = 1;
+                                        last;
+                                    } else {
+                                        $word .= $c;
+                                        $pos++;
+                                    }
+                                }
+                                return () unless $closed;
+                            } elsif ($ch eq '\\') {
+                                if ($pos + 1 < $len) {
+                                    my $nxt = substr($line, $pos + 1, 1);
+                                    $word .= $keep_quotes ? "\\$nxt" : $nxt;
+                                    $pos += 2;
+                                } else {
+                                    return ();
+                                }
+                            } else {
+                                $word .= $ch;
+                                $pos++;
+                            }
+                        }
+                        if ($saw_token || defined $matched_delim) {
+                            push @pieces, ($saw_token ? $word : undef);
+                            push @pieces, $matched_delim if $keep_delims && defined $matched_delim;
+                        }
+                        if ($pos >= $len) {
+                            push @pieces, undef if defined $matched_delim && $len > 0 && $delimiter ne '\s+';
+                            last;
+                        }
+                    }
+                    return @pieces;
+                }
+                1;
+                "#,
+                "<Text/ParseWords.pm>",
                 SymId::MAIN,
             );
             true
@@ -3064,9 +3296,17 @@ pub fn native_wants_lvalue(f: NativeFn) -> bool {
         || p == (su_unweaken as NativeFn) as usize
         || p == (encode_utf8_on as NativeFn) as usize
         || p == (encode_utf8_off as NativeFn) as usize
+        || p == (utf8_upgrade as NativeFn) as usize
+        || p == (utf8_downgrade as NativeFn) as usize
+        || p == (utf8_encode as NativeFn) as usize
+        || p == (utf8_decode as NativeFn) as usize
         || p == (ts_share as NativeFn) as usize
         || p == (ts_is_shared as NativeFn) as usize
         || p == (ts_lock as NativeFn) as usize
+        || p == (ts_lock_release as NativeFn) as usize
+        || p == (ts_lock_count as NativeFn) as usize
+        || p == (ts_cond_unlock as NativeFn) as usize
+        || p == (ts_cond_relock as NativeFn) as usize
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -4335,8 +4575,50 @@ fn utf8_cell_str(vm: &mut Vm, v: Value) -> VmResult<String> {
             vm.heap.release(rv);
             return Ok(s);
         }
+        if matches!(vm.heap.get(id), Some(HeapObj::LvalueElem { .. })) {
+            let rv = su_read_slot(vm, v);
+            return Ok(rv.to_perl_string(&vm.heap, &vm.interner).into_owned());
+        }
     }
     Ok(v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn utf8_cell_target(vm: &Vm, v: Value) -> Option<GcId> {
+    let id = v.as_heap()?;
+    match vm.heap.get(id) {
+        Some(HeapObj::ScalarCell(_)) => Some(id),
+        Some(HeapObj::LvalueElem { container, is_hash: false, .. })
+            if matches!(vm.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+        {
+            Some(*container)
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn utf8_write_back(vm: &mut Vm, target_v: Value, nv: Value) -> VmResult<()> {
+    if let Some(id) = target_v.as_heap() {
+        match vm.heap.get(id) {
+            Some(HeapObj::ScalarCell(_)) => {
+                vm.write_cell_maybe_tied(id, nv)?;
+            }
+            Some(HeapObj::LvalueElem { container, is_hash: false, .. })
+                if matches!(vm.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+            {
+                let cid = *container;
+                vm.write_cell_maybe_tied(cid, nv)?;
+            }
+            Some(HeapObj::LvalueElem { .. }) => {
+                su_write_slot(vm, target_v, nv);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -4356,14 +4638,15 @@ fn utf8_upgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let s = utf8_cell_str(vm, v)?;
     let byte_len = s.len() as i64;
-    if let Some(id) = v.as_heap() {
-        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
-            let sid = vm.heap.alloc(HeapObj::Str(s));
-            let nv = Value::from_heap(sid);
-            mark_utf8_str_val(vm, nv);
-            vm.write_cell_maybe_tied(id, nv)?;
-            vm.heap.release(nv);
+    if v.as_heap().is_some() {
+        let sid = vm.heap.alloc(HeapObj::Str(s));
+        if let Some(slot) = vm.heap.slot_mut(sid) {
+            slot.header.ascii_state = 2;
         }
+        let nv = Value::from_heap(sid);
+        mark_utf8_str_val(vm, nv);
+        utf8_write_back(vm, v, nv)?;
+        vm.heap.release(nv);
     }
     Ok(Value::from_i48_unchecked(byte_len))
 }
@@ -4374,12 +4657,15 @@ fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     let fail_ok = args.get(1).copied().map(|x| x.is_truthy(&vm.heap)).unwrap_or(false);
     let s = utf8_cell_str(vm, v)?;
     if s.chars().all(|c| (c as u32) <= 0xFF) {
-        if let Some(id) = v.as_heap() {
-            if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
-                let nv = vm.heap.alloc_str(s);
-                vm.write_cell_maybe_tied(id, nv)?;
-                vm.heap.release(nv);
+        if v.as_heap().is_some() {
+            let is_ascii = s.is_ascii();
+            let sid = vm.heap.alloc(HeapObj::Str(s));
+            if let Some(slot) = vm.heap.slot_mut(sid) {
+                slot.header.ascii_state = if is_ascii { 1 } else { 3 };
             }
+            let nv = Value::from_heap(sid);
+            utf8_write_back(vm, v, nv)?;
+            vm.heap.release(nv);
         }
         Ok(Value::ONE)
     } else if fail_ok {
@@ -4390,27 +4676,13 @@ fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn utf8_cell_target(vm: &Vm, v: Value) -> Option<GcId> {
-    let id = v.as_heap()?;
-    match vm.heap.get(id) {
-        Some(HeapObj::ScalarCell(_)) => Some(id),
-        Some(HeapObj::LvalueElem { container, is_hash: false, .. })
-            if matches!(vm.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
-        {
-            Some(*container)
-        }
-        _ => None,
-    }
-}
-
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let s = utf8_cell_str(vm, v)?;
     let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
-    if let Some(id) = utf8_cell_target(vm, v) {
+    if v.as_heap().is_some() {
         let nv = vm.heap.alloc_str(encoded);
-        vm.write_cell_maybe_tied(id, nv)?;
+        utf8_write_back(vm, v, nv)?;
         vm.heap.release(nv);
     }
     Ok(Value::UNDEF)
@@ -4431,16 +4703,19 @@ fn utf8_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     match String::from_utf8(bytes) {
         Ok(decoded) => {
             let non_ascii = !decoded.is_ascii();
-            if let Some(id) = utf8_cell_target(vm, v) {
+            if v.as_heap().is_some() {
                 let nv = if non_ascii {
                     let sid = vm.heap.alloc(HeapObj::Str(decoded));
+                    if let Some(slot) = vm.heap.slot_mut(sid) {
+                        slot.header.ascii_state = 2;
+                    }
                     let val = Value::from_heap(sid);
                     mark_utf8_str_val(vm, val);
                     val
                 } else {
                     vm.heap.alloc_str(decoded)
                 };
-                vm.write_cell_maybe_tied(id, nv)?;
+                utf8_write_back(vm, v, nv)?;
                 vm.heap.release(nv);
             }
             Ok(Value::ONE)
@@ -6446,16 +6721,19 @@ pub(crate) fn format_cant_locate_error(vm: &Vm, inc_key: &str) -> String {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn hash_util_bucket_ratio(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
-        return Ok(vm.heap.alloc_str("0/0".to_owned()));
+        return Ok(vm.heap.alloc_str("0".to_owned()));
     };
     let hid = v.as_ref_target(&vm.heap).or_else(|| v.as_heap());
     if let Some(id) = hid {
         if let Some(HeapObj::Hash(m)) = vm.heap.get(id) {
             let (used, total) = m.bucket_stats();
+            if total == 0 {
+                return Ok(vm.heap.alloc_str("0".to_owned()));
+            }
             return Ok(vm.heap.alloc_str(format!("{}/{}", used, total)));
         }
     }
-    Ok(vm.heap.alloc_str("0/0".to_owned()))
+    Ok(vm.heap.alloc_str("0".to_owned()))
 }
 
 #[cold]
@@ -8107,13 +8385,27 @@ fn resolve_share_target(vm: &Vm, v: Value) -> Option<GcId> {
             Some(HeapObj::ScalarCell(_) | HeapObj::Array(_) | HeapObj::Hash(_)) => {
                 return Some(id);
             }
-            Some(HeapObj::LvalueElem { container, key, .. }) if key.is_undef() => {
-                if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(*container) {
-                    if let Some(tid) = inner.as_ref_target(&vm.heap) {
-                        return Some(tid);
+            Some(HeapObj::LvalueElem { container, key, .. }) => {
+                if key.is_undef() {
+                    if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(*container) {
+                        if let Some(tid) = inner.as_ref_target(&vm.heap) {
+                            return Some(tid);
+                        }
+                    }
+                    return Some(*container);
+                }
+                let elem = su_read_slot(vm, v);
+                if let Some(tid) = elem.as_ref_target(&vm.heap) {
+                    return Some(tid);
+                }
+                if let Some(eid) = elem.as_heap() {
+                    if matches!(
+                        vm.heap.get(eid),
+                        Some(HeapObj::ScalarCell(_) | HeapObj::Array(_) | HeapObj::Hash(_))
+                    ) {
+                        return Some(eid);
                     }
                 }
-                return Some(*container);
             }
             _ => {}
         }
@@ -8158,19 +8450,190 @@ fn ts_is_shared(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn sync_ts_locked_global(vm: &mut Vm) {
+    let vm_addr = vm as *const Vm as usize;
+    let total: i64 = ACTIVE_LOCKS.with(|map| {
+        map.borrow()
+            .iter()
+            .filter(|(&(va, _, _), _)| va == vm_addr)
+            .map(|(_, e)| e.count as i64)
+            .sum()
+    });
+    let pkg = vm.interner.intern("threads::shared");
+    let sym = vm.interner.intern("LOCKED");
+    vm.set_global_scalar(pkg, sym, Value::from_i48_unchecked(total));
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn release_lock_key(vm: &mut Vm, key: (usize, u32, u32)) {
+    ACTIVE_LOCKS.with(|map| {
+        let mut m = map.borrow_mut();
+        if let Some(entry) = m.get_mut(&key) {
+            if entry.count > 1 {
+                entry.count -= 1;
+            } else {
+                m.remove(&key);
+            }
+        }
+    });
+    sync_ts_locked_global(vm);
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn ts_lock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
-        return Ok(Value::UNDEF);
+        return Err(format!(
+            "lock can only be used on shared values at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        ));
     };
+    let Some(tid) = resolve_share_target(vm, v) else {
+        return Err(format!(
+            "lock can only be used on shared values at {} line {}.\n",
+            vm.current_file(),
+            vm.current_line()
+        ));
+    };
+    let vm_addr = vm as *const Vm as usize;
+    let gen = vm.heap.slot_gen(tid);
+    let key = (vm_addr, tid.0, gen);
+    let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+
+    let conflict = ACTIVE_LOCKS.with(|map| {
+        let mut m = map.borrow_mut();
+        if m.len() > 256 {
+            m.retain(|&(va, gid, g), _| va != vm_addr || vm.heap.is_alive_gen(GcId(gid), g));
+        }
+        if let Some(entry) = m.get_mut(&key) {
+            if entry.count > 0 && entry.owner_tid != cur_tid {
+                return true;
+            }
+            entry.owner_tid = cur_tid;
+            entry.count = entry.count.saturating_add(1);
+        } else {
+            m.insert(key, LockEntry { owner_tid: cur_tid, count: 1 });
+        }
+        false
+    });
+    if conflict && cur_tid != 0 {
+        return Err("__THREADS_DEFER__\n".to_owned());
+    }
+    THREAD_LOCK_STACK.with(|st| {
+        let mut stack = st.borrow_mut();
+        if let Some(top) = stack.last_mut() {
+            top.push(key);
+        }
+    });
+    sync_ts_locked_global(vm);
+
     if v.as_ref_target(&vm.heap).is_some() {
         vm.heap.retain(v);
         return Ok(v);
     }
-    if let Some(tid) = resolve_share_target(vm, v) {
-        return Ok(vm.heap.alloc_ref(tid));
+    Ok(vm.heap.alloc_ref(tid))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ts_lock_release(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(&v) = args.first() {
+        if let Some(tid) = resolve_share_target(vm, v) {
+            let vm_addr = vm as *const Vm as usize;
+            let gen = vm.heap.slot_gen(tid);
+            let key = (vm_addr, tid.0, gen);
+            release_lock_key(vm, key);
+            THREAD_LOCK_STACK.with(|st| {
+                let mut stack = st.borrow_mut();
+                if let Some(top) = stack.last_mut() {
+                    if let Some(pos) = top.iter().rposition(|k| *k == key) {
+                        top.remove(pos);
+                    }
+                }
+            });
+        }
     }
-    vm.heap.retain(v);
-    Ok(v)
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ts_lock_count(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(&v) = args.first() {
+        if let Some(tid) = resolve_share_target(vm, v) {
+            let vm_addr = vm as *const Vm as usize;
+            let gen = vm.heap.slot_gen(tid);
+            let cnt = ACTIVE_LOCKS.with(|map| {
+                map.borrow()
+                    .get(&(vm_addr, tid.0, gen))
+                    .map(|e| e.count as i64)
+                    .unwrap_or(0)
+            });
+            return Ok(Value::from_i48_unchecked(cnt));
+        }
+    }
+    Ok(Value::ZERO)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ts_cond_unlock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(Value::ZERO);
+    };
+    let Some(tid) = resolve_share_target(vm, v) else {
+        return Ok(Value::ZERO);
+    };
+    let vm_addr = vm as *const Vm as usize;
+    let gen = vm.heap.slot_gen(tid);
+    let key = (vm_addr, tid.0, gen);
+    let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+    let prev = ACTIVE_LOCKS.with(|map| {
+        let mut m = map.borrow_mut();
+        if let Some(entry) = m.get(&key) {
+            if entry.owner_tid == cur_tid {
+                let c = entry.count;
+                m.remove(&key);
+                return c;
+            }
+        }
+        0
+    });
+    if prev > 0 {
+        sync_ts_locked_global(vm);
+    }
+    Ok(Value::from_i48_unchecked(prev as i64))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn ts_cond_relock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(Value::ONE);
+    };
+    let count = args.get(1).copied().map(|x| x.to_i64(&vm.heap)).unwrap_or(1).max(1) as u32;
+    if let Some(tid) = resolve_share_target(vm, v) {
+        let vm_addr = vm as *const Vm as usize;
+        let gen = vm.heap.slot_gen(tid);
+        let key = (vm_addr, tid.0, gen);
+        let cur_tid = THREAD_TID_STACK.with(|st| st.borrow().last().copied().unwrap_or(0));
+        ACTIVE_LOCKS.with(|map| {
+            let mut m = map.borrow_mut();
+            let entry = m.entry(key).or_insert(LockEntry { owner_tid: cur_tid, count: 0 });
+            entry.owner_tid = cur_tid;
+            entry.count = entry.count.saturating_add(count);
+        });
+        sync_ts_locked_global(vm);
+    }
+    Ok(Value::ONE)
 }
 
 #[cold]
@@ -8188,18 +8651,7 @@ fn ts_mark_shared(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn should_snapshot_glob(vm: &Vm, pkg_sym: SymId, name_sym: SymId) -> bool {
-    let name = vm.interner.resolve(name_sym);
-    if name.is_empty() || name.ends_with("::") {
-        return false;
-    }
-    if matches!(
-        name,
-        "ISA" | "EXPORT" | "EXPORT_OK" | "EXPORT_TAGS" | "VERSION" | "AUTOLOAD" | "DESTROY"
-            | "FIELDS" | "OVERLOAD"
-    ) {
-        return false;
-    }
+fn should_snapshot_pkg(vm: &Vm, pkg_sym: SymId) -> bool {
     let pkg = vm.interner.resolve(pkg_sym);
     if matches!(
         pkg,
@@ -8210,7 +8662,7 @@ fn should_snapshot_glob(vm: &Vm, pkg_sym: SymId, name_sym: SymId) -> bool {
             | "IO" | "B" | "UNIVERSAL" | "CORE" | "PerlIO" | "Encode" | "charnames"
             | "unicore" | "Fcntl" | "File::Basename" | "Time::HiRes" | "Hash::Util"
             | "Scalar::Util::PP" | "Data::Dumper" | "Tie::Hash" | "Tie::Array"
-            | "Tie::Scalar" | "Tie::Handle"
+            | "Tie::Scalar" | "Tie::Handle" | "Text::ParseWords"
     ) || pkg.starts_with("threads::")
         || pkg.starts_with("Test::")
         || pkg.starts_with("Config::")
@@ -8223,6 +8675,84 @@ fn should_snapshot_glob(vm: &Vm, pkg_sym: SymId, name_sym: SymId) -> bool {
     {
         return false;
     }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn snapshot_internal_plex_globs(vm: &Vm) -> FxHashSet<GcId> {
+    let mut set = FxHashSet::default();
+    let limit = (vm.heap.stats.peak_live_objects as u32).saturating_add(16);
+    for idx in 0..limit {
+        let id = GcId(idx);
+        if let Some(HeapObj::Glob(g)) = vm.heap.get(id) {
+            if vm.interner.resolve(g.name).starts_with("__perlrs_") {
+                set.insert(id);
+            }
+        }
+    }
+    set
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn record_new_threads_internal_globs(vm: &Vm, before: &FxHashSet<GcId>) {
+    let vm_addr = vm as *const Vm as usize;
+    let limit = (vm.heap.stats.peak_live_objects as u32).saturating_add(16);
+    THREADS_INTERNAL_GLOBS.with(|set| {
+        let mut s = set.borrow_mut();
+        if s.len() > 512 {
+            s.retain(|&(va, gid, g)| va != vm_addr || vm.heap.is_alive_gen(GcId(gid), g));
+        }
+        for idx in 0..limit {
+            let id = GcId(idx);
+            if before.contains(&id) {
+                continue;
+            }
+            if let Some(slot) = vm.heap.slot(id) {
+                if let HeapObj::Glob(g) = &slot.obj {
+                    if vm.interner.resolve(g.name).starts_with("__perlrs_") {
+                        s.insert((vm_addr, id.0, slot.header.gen));
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_threads_internal_glob(vm: &Vm, id: GcId) -> bool {
+    let vm_addr = vm as *const Vm as usize;
+    let gen = vm.heap.slot_gen(id);
+    THREADS_INTERNAL_GLOBS.with(|set| {
+        let s = set.borrow();
+        !s.is_empty() && s.contains(&(vm_addr, id.0, gen))
+    })
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn should_snapshot_glob(vm: &Vm, glob_id: GcId, pkg_sym: SymId, name_sym: SymId) -> bool {
+    let name = vm.interner.resolve(name_sym);
+    if name.is_empty() || name.ends_with("::") {
+        return false;
+    }
+    if matches!(
+        name,
+        "ISA" | "EXPORT" | "EXPORT_OK" | "EXPORT_TAGS" | "VERSION" | "AUTOLOAD" | "DESTROY"
+            | "FIELDS" | "OVERLOAD"
+    ) {
+        return false;
+    }
+    if !should_snapshot_pkg(vm, pkg_sym) {
+        return false;
+    }
+    let pkg = vm.interner.resolve(pkg_sym);
     if pkg == "main" {
         let b0 = name.as_bytes()[0];
         if !(b0.is_ascii_alphabetic() || b0 == b'_') {
@@ -8233,9 +8763,17 @@ fn should_snapshot_glob(vm: &Vm, pkg_sym: SymId, name_sym: SymId) -> bool {
             "_" | "INC" | "ENV" | "SIG" | "ARGV" | "ARGVOUT" | "STDIN" | "STDOUT" | "STDERR"
                 | "DATA" | "TODO" | "Level" | "NO_ENDING" | "Tests_Are_Passing"
                 | "IS_ASCII" | "IS_EBCDIC" | "WARNING_BITS"
-        ) || name.starts_with("__perlrs_")
-        {
+        ) {
             return false;
+        }
+        if name.starts_with("__perlrs_") {
+            if is_threads_internal_glob(vm, glob_id) {
+                return false;
+            }
+            return name.starts_with("__perlrs_plex_")
+                || name.starts_with("__perlrs_state_")
+                || name.starts_with("__perlrs_cstate_")
+                || name.starts_with("__perlrs_ff_");
         }
     }
     true
@@ -8244,14 +8782,158 @@ fn should_snapshot_glob(vm: &Vm, pkg_sym: SymId, name_sym: SymId) -> bool {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn threads_snapshot_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+fn collect_threads_internal_excludes(vm: &Vm, self_val: Option<Value>, args_ref: Option<Value>, limit: u32) -> FxHashSet<GcId> {
+    let mut exclude = FxHashSet::default();
+    let mut work = Vec::new();
+
+    if let Some(sv) = self_val {
+        if let Some(id) = sv.as_heap() {
+            if exclude.insert(id) {
+                work.push(id);
+            }
+        }
+    }
+    if let Some(av) = args_ref {
+        if let Some(id) = av.as_heap() {
+            exclude.insert(id);
+        }
+        if let Some(tid) = av.as_ref_target(&vm.heap) {
+            exclude.insert(tid);
+        }
+    }
+
+    for idx in 0..limit {
+        let id = GcId(idx);
+        let Some(slot) = vm.heap.slot(id) else {
+            continue;
+        };
+        if let HeapObj::Glob(g) = &slot.obj {
+            let pkg = vm.interner.resolve(g.package);
+            if pkg == "threads" || pkg.starts_with("threads::") {
+                for opt in [g.scalar, g.array, g.hash, g.code.and_then(|v| v.as_heap())] {
+                    if let Some(gid) = opt {
+                        if exclude.insert(gid) {
+                            work.push(gid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Walk immediate internal containers of `threads` closures (`$CUR_TID`, `%THREADS`, `@PENDING`, `$MAIN_THR`, `$self`)
+    while let Some(id) = work.pop() {
+        let Some(slot) = vm.heap.slot(id) else {
+            continue;
+        };
+        match &slot.obj {
+            HeapObj::Closure { upvalues, package, .. } => {
+                let pkg = vm.interner.resolve(*package);
+                if pkg == "threads" || pkg.starts_with("threads::") {
+                    for &uid in upvalues {
+                        if exclude.insert(uid) {
+                            work.push(uid);
+                        }
+                    }
+                }
+            }
+            HeapObj::Ref(target) => {
+                if exclude.insert(*target) {
+                    work.push(*target);
+                }
+            }
+            HeapObj::ScalarCell(inner) => {
+                if let Some(cid) = inner.as_heap() {
+                    if exclude.insert(cid) {
+                        work.push(cid);
+                    }
+                }
+            }
+            HeapObj::Array(elems) => {
+                // Stop before recursing into user-supplied code/args stored inside `$self`
+                for &ev in elems {
+                    if let Some(cid) = ev.as_heap() {
+                        if matches!(
+                            vm.heap.get(cid),
+                            Some(HeapObj::Ref(_) | HeapObj::Hash(_) | HeapObj::Array(_))
+                        ) && exclude.insert(cid)
+                        {
+                            work.push(cid);
+                        }
+                    }
+                }
+            }
+            HeapObj::Hash(m) => {
+                for (k, ev) in m.entries_vec() {
+                    if matches!(k.as_str(), "code" | "args" | "res") {
+                        if let Some(cid) = ev.as_heap() {
+                            exclude.insert(cid);
+                        }
+                        continue;
+                    }
+                    if let Some(cid) = ev.as_heap() {
+                        if exclude.insert(cid) {
+                            work.push(cid);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    exclude
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let code_val = args.first().copied();
+    let self_val = args.get(1).copied();
+    let args_ref = args.get(2).copied();
+    let cur_tid = args.get(3).copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(1);
+
+    THREAD_TID_STACK.with(|st| st.borrow_mut().push(cur_tid));
+    THREAD_LOCK_STACK.with(|st| st.borrow_mut().push(Vec::new()));
+
     let limit = (vm.heap.stats.peak_live_objects as u32).saturating_add(16);
+    let threads_pkg = vm.interner.intern("threads");
+    let exclude = collect_threads_internal_excludes(vm, self_val, args_ref, limit);
+
     let mut dir_positions = Vec::new();
     let mut scalar_ids: Vec<(GcId, u32)> = Vec::new();
     let mut empty_glob_scalars: Vec<(GcId, u32)> = Vec::new();
     let mut array_ids: Vec<(GcId, u32)> = Vec::new();
     let mut hash_ids: Vec<(GcId, u32)> = Vec::new();
 
+    let mut visited = FxHashSet::default();
+    let mut worklist: Vec<GcId> = Vec::new();
+
+    let enqueue = |id: GcId, exclude: &FxHashSet<GcId>, visited: &mut FxHashSet<GcId>, worklist: &mut Vec<GcId>| {
+        if !exclude.contains(&id) && visited.insert(id) {
+            worklist.push(id);
+        }
+    };
+
+    // 1. Seed from thread entry `$code` closure (captures lexical scalars, arrays, hashes, refs)
+    if let Some(cv) = code_val {
+        if let Some(id) = cv.as_heap() {
+            enqueue(id, &exclude, &mut visited, &mut worklist);
+        }
+    }
+    // 2. Seed from thread `@args` elements (cloning passed refs/containers while skipping the wrapper array itself)
+    if let Some(av) = args_ref {
+        if let Some(aid) = av.as_ref_target(&vm.heap) {
+            if let Some(HeapObj::Array(elems)) = vm.heap.get(aid) {
+                for &ev in elems {
+                    if let Some(id) = ev.as_heap() {
+                        enqueue(id, &exclude, &mut visited, &mut worklist);
+                    }
+                }
+            }
+        }
+    }
+    // 3. Seed from open directory handles and user-package globs (scalars, arrays, hashes, and sub closures/state vars)
     for idx in 0..limit {
         let id = GcId(idx);
         let Some(slot) = vm.heap.slot(id) else {
@@ -8265,36 +8947,100 @@ fn threads_snapshot_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmRe
                 }
             }
             HeapObj::Glob(g) => {
-                if !should_snapshot_glob(vm, g.package, g.name) {
+                if !should_snapshot_glob(vm, id, g.package, g.name) {
                     continue;
                 }
                 match g.scalar {
-                    Some(cid) => {
-                        if !is_shared_id(vm, cid)
-                            && !vm.tied_scalars.contains_live(cid, &vm.heap)
-                            && !vm.readonly_ids.contains_key(&cid)
-                        {
-                            scalar_ids.push((cid, vm.heap.slot_gen(cid)));
-                        }
-                    }
-                    None => {
-                        empty_glob_scalars.push((id, gen));
-                    }
+                    Some(cid) => enqueue(cid, &exclude, &mut visited, &mut worklist),
+                    None => empty_glob_scalars.push((id, gen)),
                 }
                 if let Some(aid) = g.array {
-                    if !is_shared_id(vm, aid) && !vm.tied_arrays.contains_live(aid, &vm.heap) {
-                        array_ids.push((aid, vm.heap.slot_gen(aid)));
-                    }
+                    enqueue(aid, &exclude, &mut visited, &mut worklist);
                 }
                 if let Some(hid) = g.hash {
-                    if !is_shared_id(vm, hid)
-                        && !vm.tied_hashes.contains_live(hid, &vm.heap)
-                        && vm.stash_hash_pkg(hid).is_none()
-                    {
-                        hash_ids.push((hid, vm.heap.slot_gen(hid)));
+                    enqueue(hid, &exclude, &mut visited, &mut worklist);
+                }
+                if let Some(code_id) = g.code.and_then(|v| v.as_heap()) {
+                    if let Some(HeapObj::Closure { package, .. }) = vm.heap.get(code_id) {
+                        if should_snapshot_pkg(vm, *package) {
+                            enqueue(code_id, &exclude, &mut visited, &mut worklist);
+                        }
                     }
                 }
             }
+            _ => {}
+        }
+    }
+
+    // 4. Transitively walk closure upvalues & reachable non-shared mutable containers
+    while let Some(id) = worklist.pop() {
+        if exclude.contains(&id) || is_shared_id(vm, id) {
+            continue;
+        }
+        if vm.heap.blessed(id) == Some(threads_pkg) {
+            continue;
+        }
+        let Some(slot) = vm.heap.slot(id) else {
+            continue;
+        };
+        let gen = slot.header.gen;
+        match &slot.obj {
+            HeapObj::ScalarCell(inner) => {
+                if !vm.tied_scalars.contains_live(id, &vm.heap)
+                    && !vm.readonly_ids.contains_key(&id)
+                {
+                    scalar_ids.push((id, gen));
+                }
+                if let Some(cid) = inner.as_heap() {
+                    enqueue(cid, &exclude, &mut visited, &mut worklist);
+                }
+            }
+            HeapObj::Array(elems) => {
+                if !vm.tied_arrays.contains_live(id, &vm.heap) {
+                    array_ids.push((id, gen));
+                    for &ev in elems {
+                        if let Some(cid) = ev.as_heap() {
+                            enqueue(cid, &exclude, &mut visited, &mut worklist);
+                        }
+                    }
+                }
+            }
+            HeapObj::Hash(m) => {
+                if !vm.tied_hashes.contains_live(id, &vm.heap)
+                    && vm.stash_hash_pkg(id).is_none()
+                {
+                    hash_ids.push((id, gen));
+                    m.for_each_child(|cid| {
+                        enqueue(cid, &exclude, &mut visited, &mut worklist);
+                    });
+                }
+            }
+            HeapObj::Ref(target) => {
+                enqueue(*target, &exclude, &mut visited, &mut worklist);
+            }
+            HeapObj::Closure { upvalues, package, .. } => {
+                if should_snapshot_pkg(vm, *package) {
+                    for &uid in upvalues {
+                        enqueue(uid, &exclude, &mut visited, &mut worklist);
+                    }
+                }
+            }
+            HeapObj::LvalueElem { container, key, .. } => {
+                enqueue(*container, &exclude, &mut visited, &mut worklist);
+                if let Some(kid) = key.as_heap() {
+                    enqueue(kid, &exclude, &mut visited, &mut worklist);
+                }
+            }
+            HeapObj::Glob(g) => {
+                if should_snapshot_glob(vm, id, g.package, g.name) {
+                    for opt in [g.scalar, g.array, g.hash, g.code.and_then(|v| v.as_heap())] {
+                        if let Some(gid) = opt {
+                            enqueue(gid, &exclude, &mut visited, &mut worklist);
+                        }
+                    }
+                }
+            }
+            // Do not follow WeakRef targets (prevents perturbing weak refcounts) or leaf values
             _ => {}
         }
     }
@@ -8344,6 +9090,16 @@ fn threads_snapshot_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmRe
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn threads_restore_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    THREAD_TID_STACK.with(|st| {
+        st.borrow_mut().pop();
+    });
+    let held_locks = THREAD_LOCK_STACK.with(|st| st.borrow_mut().pop()).unwrap_or_default();
+    if !held_locks.is_empty() {
+        for key in held_locks.into_iter().rev() {
+            release_lock_key(vm, key);
+        }
+    }
+
     let snap = THREAD_SNAPS.with(|st| st.borrow_mut().pop());
     let Some(snap) = snap else {
         return Ok(Value::ONE);
