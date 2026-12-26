@@ -212,11 +212,12 @@ enum OverloadConstKind {
 }
 
 impl Lexer {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn new(source: &str) -> Self {
         Self::new_with_utf8(source, false)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn new_with_utf8(source: &str, utf8_mode: bool) -> Self {
         let mut s = source;
         // Strip UTF-8 BOM if present
@@ -262,6 +263,7 @@ impl Lexer {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_ident_start(&self, c: char) -> bool {
         c.is_ascii_alphabetic()
             || c == '_'
@@ -269,6 +271,7 @@ impl Lexer {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_ident_cont(&self, c: char) -> bool {
         c.is_ascii_alphanumeric()
             || c == '_'
@@ -276,6 +279,7 @@ impl Lexer {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn prev_allows_unexpect_sigil(&self, had_ws: bool, was_indirect_var: bool) -> bool {
         had_ws
             && (was_indirect_var
@@ -311,17 +315,20 @@ impl Lexer {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_lex_sub(&self, w: &str) -> bool {
         self.lex_sub_scopes
             .iter()
             .any(|scope| scope.iter().any(|n| n == w))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn tokenize_all(self) -> Result<(Vec<Token>, Option<String>), String> {
         let (toks, data, _) = self.tokenize_all_with_warnings()?;
         Ok((toks, data))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn tokenize_all_with_warnings(
         mut self,
     ) -> Result<(Vec<Token>, Option<String>, Vec<(u32, String)>), String> {
@@ -455,16 +462,19 @@ impl Lexer {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn peek_at(&self, offset: usize) -> Option<char> {
         self.chars.get(self.pos + offset).copied()
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn bump(&mut self) -> Option<char> {
         let ch = self.chars.get(self.pos).copied()?;
         self.pos += 1;
@@ -474,6 +484,7 @@ impl Lexer {
         Some(ch)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn skip_ws_and_comments(&mut self) -> Result<(), String> {
         loop {
             // Skip whitespace
@@ -572,6 +583,7 @@ impl Lexer {
         false
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn peek_word_from(&self, start: usize) -> String {
         let mut s = String::new();
         let mut i = start;
@@ -884,7 +896,7 @@ impl Lexer {
         out
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn next_token(&mut self) -> Result<Token, String> {
         if let Some(tok) = self.pending_tokens.pop() {
             return Ok(tok);
@@ -2172,6 +2184,7 @@ impl Lexer {
         Err(unrec)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn lex_number(&mut self, expect: bool) -> Result<TokenKind, String> {
         let start = self.pos;
         if self.begin_overload_const.is_none()
@@ -2771,10 +2784,12 @@ impl Lexer {
         TokenKind::Plus
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn read_qualified_ident(&mut self) -> String {
         self.read_qualified_ident_inner(true)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn read_qualified_ident_inner(&mut self, allow_quotelike_apostrophe: bool) -> String {
         let mut s = String::new();
         while let Some(ch) = self.peek() {
@@ -2831,6 +2846,7 @@ impl Lexer {
         s
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn read_var_name(&mut self, sigil: char) -> String {
         let Some(ch) = self.peek() else {
             return String::new();
@@ -2981,6 +2997,7 @@ impl Lexer {
         Ok(None)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn lex_word_or_quotelike(&mut self, expect: bool) -> Result<TokenKind, String> {
         let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
         let after_sub = matches!(
@@ -3375,6 +3392,7 @@ impl Lexer {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn peek_after_ws_at(&self, offset: usize) -> Option<char> {
         let mut i = self.pos;
         loop {
@@ -3609,6 +3627,7 @@ impl Lexer {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn read_single_quoted(&mut self) -> Result<String, String> {
         let start_line = self.line;
         self.bump(); // opening '
@@ -3635,9 +3654,7 @@ impl Lexer {
         ))
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn read_delimited_raw(
         &mut self,
         open: char,
@@ -3728,6 +3745,7 @@ impl Lexer {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_after_filetest_for_underscore(&self) -> bool {
         let is_ft_or_stat = |k: &TokenKind| {
             matches!(k, TokenKind::FileTest(_))
@@ -4220,6 +4238,7 @@ impl Lexer {
         Ok((pattern, flags))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn read_regex_flags(&mut self) -> String {
         let mut flags = String::new();
         while let Some(ch) = self.peek() {
@@ -4579,6 +4598,7 @@ impl Lexer {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn looks_like_diamond(&self) -> bool {
         let mut i = self.pos + 1;
         while let Some(&c) = self.chars.get(i) {
@@ -4611,6 +4631,7 @@ impl Lexer {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn matching_delim(open: char) -> (char, bool) {
     match open {
         '(' => (')', true),
@@ -4623,12 +4644,18 @@ fn matching_delim(open: char) -> (char, bool) {
 
 /// Tokenize a double-quoted string into literal segments, escape sequences,
 /// case-folding modes, and interpolated variable expressions.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn tokenize_interp_str(raw: &str) -> Vec<RawInterpPart> {
     tokenize_interp_impl(raw, false)
 }
 
 /// Tokenize an interpolated regex pattern, avoiding greedy array subscript capture
 /// for regex character classes like `/$foo[:]/` or `/$foo[$A-Z]/`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn tokenize_interp_regex(raw: &str) -> Vec<RawInterpPart> {
     tokenize_interp_impl(raw, true)
 }

@@ -308,6 +308,7 @@ pub enum BuiltinId {
 }
 
 impl BuiltinId {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "print" => Self::Print,
@@ -500,6 +501,8 @@ impl BuiltinId {
         })
     }
 
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn from_u16(v: u16) -> Option<Self> {
         if v <= Self::Utime as u16 {
             Some(unsafe { std::mem::transmute(v) })
@@ -1009,7 +1012,7 @@ pub struct CompiledSub {
 }
 
 impl CompiledSub {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn new(id: u32, name: SymId, package: SymId, file: SymId) -> Self {
         Self {
             id,
@@ -1132,9 +1135,11 @@ impl CompiledSub {
 
     /// Detect 1..=4 straight-line leaf hash/array operations on `$_[0]` (or `my $self = $_[0]` / `my $self = shift`)
     /// (`HashInc`, `HashAddArg`, `HashGet`, `ArrayInc`, `ArrayGet`) for zero-frame inline dispatch.
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn detect_leaf_method(&mut self) {
         let mut active_buf = [Op::Nop; 24];
         let mut active_len = 0usize;
+        let mut has_self_arg = false;
         for &op in &self.ops {
             if matches!(op, Op::Nop | Op::DrainDestroys | Op::ClearReg { .. } | Op::ClearRegs { .. }) {
                 continue;
@@ -1142,13 +1147,22 @@ impl CompiledSub {
             if active_len >= 24 {
                 return;
             }
+            if matches!(op, Op::LoadArgElem { idx: 0, .. } | Op::ShiftArg { .. }) {
+                has_self_arg = true;
+            }
             active_buf[active_len] = op;
             active_len += 1;
         }
-        if active_len == 0 {
+        if active_len == 0 || !has_self_arg {
             return;
         }
-        let active = &active_buf[..active_len];
+        self.detect_leaf_method_slow(&active_buf[..active_len]);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn detect_leaf_method_slow(&mut self, active: &[Op]) {
         // Detect pure 0-arg or 1-arg forwarding method:
         //   `sub inc { $_[0]->_bump() }`
         //   `sub add { $_[0]->_add($_[1]) }` / `my ($s,$x)=@_; $s->_add($x)` / `my $s=shift; my $x=shift; $s->_add($x)`
@@ -2079,6 +2093,7 @@ impl CompiledSub {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn add_const_val(&mut self, v: Value) -> u32 {
         debug_assert!(!v.is_heap(), "const_vals must only hold unboxed values");
         if let Some(dedup) = self.const_dedup.as_mut() {
@@ -2124,6 +2139,7 @@ impl CompiledSub {
         idx
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn add_const_str(&mut self, s: String) -> u32 {
         if let Some(dedup) = self.const_dedup.as_mut() {
             if !dedup.strs.is_empty() || self.const_strs.len() >= 64 {
@@ -2168,6 +2184,7 @@ impl CompiledSub {
         idx
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn add_regex_spec(&mut self, pattern: String, flags: String) -> u16 {
         let idx = self.regex_specs.len() as u16;
         self.regex_specs.push((pattern, flags));
@@ -2175,6 +2192,7 @@ impl CompiledSub {
         idx
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn emit(&mut self, op: Op, line: u32) -> usize {
         if let Op::Move { dst, src } = op {
             if dst == src {
@@ -2187,6 +2205,7 @@ impl CompiledSub {
         idx
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn patch_jump(&mut self, idx: usize, target: u32) {
         match &mut self.ops[idx] {
             Op::Jump { target: t }
@@ -2438,6 +2457,9 @@ pub fn disassemble(sub: &CompiledSub, interner: &Interner) -> String {
 
 /// Helper for `detect_leaf_method`: check if `ops` computes `dst_val = $_[0]->{small_const_key}`
 /// matching the same target/key registers used by `IndexSet`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_arg0_hash_get_const_key(
     ops: &[Op],
     const_strs: &[String],
@@ -2477,6 +2499,9 @@ fn find_arg0_hash_get_const_key(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_arg0_hash_get(
     ops: &[Op],
     const_strs: &[String],

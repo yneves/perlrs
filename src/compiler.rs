@@ -111,6 +111,7 @@ struct FuncCompiler {
 }
 
 impl FuncCompiler {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn new(id: u32, name: SymId, package: SymId, _file: SymId, _in_anon_or_sub: bool) -> Self {
         Self {
             sub: CompiledSub::new(id, name, package, _file),
@@ -173,11 +174,19 @@ impl FuncCompiler {
         self.label_defs.entry(label).or_default().push((target, depth, sp, cs));
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn patch_gotos(&mut self) {
+        self.next_reg = self.peak_reg;
+        if self.goto_patches.is_empty() && self.computed_gotos.is_empty() {
+            return;
+        }
+        self.patch_gotos_cold();
+    }
+
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-    fn patch_gotos(&mut self) {
-        self.next_reg = self.peak_reg;
+    fn patch_gotos_cold(&mut self) {
         let patches = std::mem::take(&mut self.goto_patches);
         for (label, sym, jump_idx, from_depth, goto_line, from_scope_path, from_constructs, dep_off) in patches {
             let resolved = self.label_defs.get(&label).and_then(|defs| {
@@ -360,6 +369,7 @@ impl FuncCompiler {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn alloc_reg(&mut self) -> Reg {
         let r = self.next_reg;
         self.next_reg += 1;
@@ -372,11 +382,13 @@ impl FuncCompiler {
         r
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn free_to(&mut self, mark: Reg) {
         let min_safe = self.locals.iter().map(|l| l.reg + 1).max().unwrap_or(0);
         self.next_reg = mark.max(min_safe);
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn lookup_local(&self, sigil: VarSigil, name: &str) -> Option<&LocalVar> {
         self.locals
             .iter()
@@ -384,6 +396,7 @@ impl FuncCompiler {
             .find(|l| l.sigil == sigil && l.name == name)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn lookup_our(&self, sigil: VarSigil, name: &str) -> Option<(SymId, u32, u32)> {
         self.our_vars
             .iter()
@@ -392,6 +405,7 @@ impl FuncCompiler {
             .map(|(_, _, pkg, depth, seq)| (*pkg, *depth, *seq))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn lookup_state(&self, sigil: VarSigil, name: &str) -> Option<(SymId, u32, u32)> {
         self.state_vars
             .iter()
@@ -400,6 +414,7 @@ impl FuncCompiler {
             .map(|(_, _, val_sym, _, depth, seq)| (*val_sym, *depth, *seq))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn lookup_closure_state(&self, sigil: VarSigil, name: &str) -> Option<(&str, &str, u32, u32)> {
         self.closure_state_vars
             .iter()
@@ -408,12 +423,14 @@ impl FuncCompiler {
             .map(|(_, _, val_alias, init_alias, depth, seq)| (val_alias.as_str(), init_alias.as_str(), *depth, *seq))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn next_seq(&mut self) -> u32 {
         let s = self.decl_seq;
         self.decl_seq = self.decl_seq.saturating_add(1);
         s
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn declare_local(&mut self, sigil: VarSigil, name: &str, line: u32) -> (Reg, bool) {
         let captured = self.captured_names.contains(&(sigil, name.to_owned()));
         let reg = if self.preserve_cells_on_goto && sigil == VarSigil::Scalar && captured {
@@ -484,6 +501,7 @@ impl FuncCompiler {
         (reg, is_cell)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn declare_local_scalar_uninit(&mut self, name: &str, line: u32) -> (Reg, bool) {
         let captured = self.captured_names.contains(&(VarSigil::Scalar, name.to_owned()));
         let reg = if self.preserve_cells_on_goto && captured {
@@ -536,6 +554,7 @@ enum InterpPartRef<'a> {
     CaseMode(CaseMode),
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn shrink_compiled_sub(sub: &mut CompiledSub) {
     sub.const_dedup = None;
 }
@@ -637,6 +656,7 @@ impl<'a> Compiler<'a> {
         format!("{} at {} line {}.\n", msg, self.current_file, line)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn new(interner: &'a mut Interner, file_name: &str) -> Self {
         let file = interner.intern(file_name);
         Self {
@@ -702,12 +722,14 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn set_initial_pragmas(&mut self, current_sub: bool, bitwise: bool, mro_c3: bool) {
         self.initial_current_sub = current_sub;
         self.initial_bitwise = bitwise;
         self.initial_mro_c3 = mro_c3;
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn set_initial_warnings(&mut self, uses_warnings: bool, warnings_mask: u32) {
         self.initial_uses_warnings = uses_warnings;
         self.initial_warnings_mask = warnings_mask;
@@ -723,6 +745,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn add_str_const(&mut self, s: String) -> u32 {
         let is_utf8 = self.cur().utf8_mode && !self.cur().bytes_mode && !s.is_ascii();
         let sub_id = self.cur().sub.id;
@@ -810,6 +833,7 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn finalize_once_warnings(&mut self) {
         for &key in &self.global_mention_order {
             if let Some(info) = self.global_mentions.get(&key) {
@@ -868,6 +892,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn record_global_mention(&mut self, node_ptr: usize, sigil: VarSigil, pkg: SymId, name: SymId, line: u32) {
         let eff_line = if line != 0 { line } else { self.cur().current_line };
         if sigil == VarSigil::Code || eff_line == 0 {
@@ -1324,10 +1349,12 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn compile_program(self, prog: &Program, initial_pkg: SymId) -> Result<CompiledProgram, String> {
         self.compile_program_with_warnings(prog, initial_pkg, false)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn compile_program_with_warnings(
         mut self,
         prog: &Program,
@@ -1414,7 +1441,8 @@ impl<'a> Compiler<'a> {
         main_fc.patch_gotos();
         shrink_compiled_sub(&mut main_fc.sub);
         self.subs[main_id as usize] = main_fc.sub;
-        if !self.current_file.ends_with(".pm")
+        if !self.global_mention_order.is_empty()
+            && !self.current_file.ends_with(".pm")
             && !self.current_file.ends_with(".pl")
             && !self.current_file.starts_with("(eval ")
         {
@@ -1625,6 +1653,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn alloc_sub(&mut self, name: SymId, package: SymId, in_sub: bool) -> u32 {
         let id = self.subs.len() as u32;
         let mut fc = FuncCompiler::new(id, name, package, self.file, in_sub);
@@ -1672,10 +1701,12 @@ impl<'a> Compiler<'a> {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn cur(&mut self) -> &mut FuncCompiler {
         self.stack.last_mut().unwrap()
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn resolve_var_target(&mut self, sigil: VarSigil, name: &str) -> VarResolution {
         // Explicit package-qualified variable (e.g. `Foo::x` or `::x`)
         if name.contains("::") {
@@ -1835,6 +1866,7 @@ impl<'a> Compiler<'a> {
         None
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn add_upvalue(&mut self, fn_idx: usize, desc: UpvalDesc) -> u16 {
         let upvals = &mut self.stack[fn_idx].sub.upvalues;
         for (i, existing) in upvals.iter().enumerate() {
@@ -1847,6 +1879,7 @@ impl<'a> Compiler<'a> {
         idx
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn split_qualified(&mut self, name: &str) -> (SymId, SymId) {
         if let Some(rest) = name.strip_prefix("::") {
             let short = self.interner.intern(rest);
@@ -1865,6 +1898,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn push_begin_with_hints(&mut self, fid: u32) {
         let bidx = self.begin_ids.len();
         self.begin_ids.push(fid);
@@ -1880,6 +1914,7 @@ impl<'a> Compiler<'a> {
         self.cur().sub.hint_ranges.push((pc, slot));
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn push_scope(&mut self) {
         self.hint_events.push(crate::bytecode::CompileHintEvent::PushScope);
         self.hint_scope_stack.push(self.active_hint_slot);
@@ -1909,10 +1944,12 @@ impl<'a> Compiler<'a> {
         self.cur().scope_stack.push(st);
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn pop_scope(&mut self, line: u32) {
         self.pop_scope_with_deferred(line, None);
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn record_scope_first_local(&mut self) {
         let cur_seq = self.cur().decl_seq;
         if let Some(top) = self.cur().scope_stack.last_mut() {
@@ -1922,6 +1959,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_clear_local_regs(&mut self, regs: &[Reg], line: u32) {
         if regs.is_empty() {
             return;
@@ -2109,6 +2147,7 @@ impl<'a> Compiler<'a> {
         self.cur().scope_depth -= 1;
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_scope_clears_down_to(&mut self, target_depth: u32, line: u32) {
         let regs: Vec<Reg> = self
             .cur()
@@ -2158,7 +2197,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_block_stmts(
         &mut self,
         stmts: &[Stmt],
@@ -2169,6 +2208,7 @@ impl<'a> Compiler<'a> {
         self.compile_block_stmts_inner(stmts, ctx, dst, new_scope, None, new_scope)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_block_stmts_inner(
         &mut self,
         stmts: &[Stmt],
@@ -2593,7 +2633,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_stmt(&mut self, stmt: &Stmt, ctx: Context, dst: Reg) -> Result<(), String> {
         let line = stmt.line;
         if line != 0 {
@@ -4262,6 +4302,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_sub_body(
         &mut self,
         name: SymId,
@@ -4272,6 +4313,7 @@ impl<'a> Compiler<'a> {
         self.compile_sub_body_in_pkg(name, pkg, pkg, body, is_anon)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_sub_body_in_pkg(
         &mut self,
         name: SymId,
@@ -4283,9 +4325,7 @@ impl<'a> Compiler<'a> {
         self.compile_sub_body_in_pkg_lvalue(name, sub_pkg, lex_pkg, body, is_anon, false)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_sub_body_in_pkg_lvalue(
         &mut self,
         name: SymId,
@@ -4567,9 +4607,7 @@ impl<'a> Compiler<'a> {
         Ok(fid)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_if(
         &mut self,
         cond: &Expr,
@@ -4656,9 +4694,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_while(
         &mut self,
         cond: &Expr,
@@ -4815,9 +4851,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn finish_loop(&mut self, lctx: LoopCtx, end: u32, next_ip: u32) {
         let redo_ip = lctx.redo_target;
         let label = lctx.label;
@@ -4840,9 +4874,7 @@ impl<'a> Compiler<'a> {
         });
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_while_cond(&mut self, expr: &Expr, dst: Reg, line: u32) -> Result<(), String> {
         if is_defins_source(expr) {
             let v = self.cur().alloc_reg();
@@ -5059,9 +5091,7 @@ impl<'a> Compiler<'a> {
         Ok(Some(j))
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_hash_inc(
         &mut self,
         target: Reg,
@@ -5188,9 +5218,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn match_counted_for(&mut self, cond: &Expr, step: &Expr) -> Option<(String, Reg, BinOp, Expr, i8)> {
         let ExprKind::Binary { op, lhs, rhs } = &cond.kind else {
             return None;
@@ -8759,9 +8787,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_list_args(&mut self, args: &[Expr], line: u32) -> Result<(), String> {
         if let Some((first, rest)) = args.split_first() {
             let first_may_be_list = expr_is_list_capable(first)
@@ -10250,6 +10276,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn record_bareword_glob_mention(&mut self, expr: &Expr, line: u32) {
         if let ExprKind::Bareword(w) = &expr.kind {
             self.bareword_fh_ptrs.insert(expr as *const Expr as usize);
@@ -10302,6 +10329,7 @@ impl<'a> Compiler<'a> {
         self.cur().free_to(len_r);
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn resolve_and_record(
         &mut self,
         node_ptr: usize,
@@ -10319,10 +10347,12 @@ impl<'a> Compiler<'a> {
         res
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_load_container(&mut self, sigil: VarSigil, name: &str, dst: Reg, line: u32) {
         self.emit_load_container_with(sigil, name, dst, line, None);
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_load_container_at(
         &mut self,
         node_ptr: usize,
@@ -10334,6 +10364,7 @@ impl<'a> Compiler<'a> {
         self.emit_load_container_with(sigil, name, dst, line, Some(node_ptr));
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_load_container_with(
         &mut self,
         sigil: VarSigil,
@@ -10374,14 +10405,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_load_scalar_var(&mut self, name: &str, dst: Reg, line: u32) {
         self.emit_load_scalar_var_with(name, dst, line, None);
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_load_scalar_var_at(&mut self, node_ptr: usize, name: &str, dst: Reg, line: u32) {
         self.emit_load_scalar_var_with(name, dst, line, Some(node_ptr));
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_load_scalar_var_with(
         &mut self,
         name: &str,
@@ -10424,6 +10458,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_store_var(&mut self, res: VarResolution, src: Reg, line: u32) {
         match res {
             VarResolution::Local(reg, true) => {
@@ -10468,12 +10503,14 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_top_phase_lexical(&self, sigil: VarSigil, name: &str) -> bool {
         self.stack.len() == 1
             && self.stack[0].scope_depth == 0
             && self.phase_lexicals.contains_key(&(sigil, name.to_owned()))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_block_phase_lexical(&self, sigil: VarSigil, name: &str) -> bool {
         self.stack.len() == 1
             && self.stack[0].scope_depth > 0
@@ -10496,7 +10533,7 @@ impl<'a> Compiler<'a> {
         (val_sym, init_sym)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_expr(&mut self, expr: &Expr, ctx: Context, dst: Reg) -> Result<(), String> {
         let line = expr.line;
         if line != 0 {
@@ -11438,6 +11475,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn cur_ref(&self) -> &FuncCompiler {
         self.stack.last().unwrap()
     }
@@ -11475,6 +11513,7 @@ impl<'a> Compiler<'a> {
         self.compile_interp_str_refs(&rewritten, dst, line)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_interp_str(&mut self, parts: &[InterpPart], dst: Reg, line: u32) -> Result<(), String> {
         let refs: Vec<InterpPartRef<'_>> = parts
             .iter()
@@ -11917,9 +11956,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_decl(&mut self, kind: DeclKind, target: &Expr, dst: Reg, line: u32) -> Result<(), String> {
         if kind == DeclKind::Local {
             self.record_scope_first_local();
@@ -13724,7 +13761,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_list_return_expr(e: &Expr) -> bool {
         matches!(
             e.kind,
@@ -13741,7 +13778,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_container_result(&mut self, reg: Reg, is_hash: bool, ctx: Context, dst: Reg, line: u32) {
         if ctx == Context::List {
             self.cur().sub.emit(Op::ClearList, line);
@@ -14226,7 +14263,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn eval_hash_lvalue_target(&mut self, target: &Expr, is_arrow: bool, line: u32) -> Result<Reg, String> {
         if !is_arrow {
             if let ExprKind::Var { name, .. } = &target.kind {
@@ -14244,7 +14281,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn eval_scalar_or_local(&mut self, expr: &Expr) -> Result<(Reg, bool), String> {
         if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &expr.kind {
             if let VarResolution::Local(lr, false) = self.resolve_var_target(VarSigil::Scalar, name) {
@@ -14750,9 +14787,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[inline(never)]
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn make_compound_assign_op(&self, op: BinOp, dst: Reg, a: Reg, b: Reg) -> Op {
         let im = self.cur_ref().integer_mode;
         let bm = self.cur_ref().bitwise_mode;
@@ -15251,7 +15286,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     #[inline(never)]
     fn try_compile_array_assign_fast(
         &mut self,
@@ -15419,7 +15454,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_binary(
         &mut self,
         op: BinOp,
@@ -16655,6 +16690,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_assign(&mut self, lhs: &Expr, rhs: &Expr, ctx: Context, dst: Reg, line: u32) -> Result<(), String> {
         // Fold `*foo = *foo = expr` (classic Perl idiom to silence "used only once") so the
         // glob slot is not assigned twice (avoiding spurious "Subroutine ... redefined" under -w).
@@ -17419,9 +17455,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn assign_list_targets(&mut self, items: &[Expr], line: u32) -> Result<(), String> {
         let has_slice = list_has_slice_target(items);
         let has_repeat_or_call = items.iter().any(|it| {
@@ -20003,9 +20037,7 @@ impl<'a> Compiler<'a> {
         self.synthetic_begin_count += 1;
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn emit_print_nonempty_guard_cold(&mut self, args: &[Expr], line: u32) {
         if !args.is_empty()
             && args
@@ -20365,6 +20397,8 @@ impl<'a> Compiler<'a> {
     }
 
     #[inline(never)]
+    #[cold]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn check_pos_target_type(&self, arg: &Expr, line: u32) -> Result<(), String> {
         match &arg.kind {
             ExprKind::Var { sigil: VarSigil::Array, .. }
@@ -20908,6 +20942,9 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn is_defined_non_lvalue_sub(&self, pkg: SymId, short: SymId) -> bool {
         if self.lvalue_subs.contains(&(pkg, short)) {
             return false;
@@ -20970,6 +21007,9 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn expr_lvalue_kv_slice_sub(&mut self, expr: &Expr) -> Option<bool> {
         if self.lvalue_kv_slice_subs.is_empty() {
             return None;
@@ -20990,6 +21030,9 @@ impl<'a> Compiler<'a> {
         self.lvalue_kv_slice_subs.get(&(pkg, short)).copied()
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn expr_is_named_lvalue_sub_call(&mut self, expr: &Expr) -> bool {
         if self.lvalue_subs.is_empty() {
             return false;
@@ -21011,6 +21054,9 @@ impl<'a> Compiler<'a> {
         self.lvalue_subs.contains(&(pkg, short))
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn expr_is_lvalue_sub_call(&mut self, expr: &Expr) -> bool {
         if let ExprKind::Call { callee, filehandle: None, .. } = &expr.kind {
             if let ExprKind::AnonSub { proto: Some(p), .. } = &callee.kind {
@@ -21022,6 +21068,7 @@ impl<'a> Compiler<'a> {
         self.expr_is_named_lvalue_sub_call(expr)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn expr_is_callable_lvalue_lhs(&mut self, expr: &Expr) -> bool {
         if let ExprKind::Unary { op: UnOp::Pos, operand } = &expr.kind {
             return self.expr_is_callable_lvalue_lhs(operand);
@@ -22889,7 +22936,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn compile_call(
         &mut self,
         callee: &Expr,
@@ -26134,6 +26181,7 @@ impl<'a> Compiler<'a> {
         self.cur().free_to(len_r);
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_bareword_sub(&self, w: &str) -> bool {
         let cur_pkg = self.stack.last().map(|f| f.package).unwrap_or(SymId::MAIN);
         if self.known_bareword_subs.get(&cur_pkg).map_or(false, |s| s.contains(w)) {
@@ -26584,6 +26632,7 @@ enum VarResolution {
     Capture(u16),
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn to_global_sigil(s: VarSigil) -> GlobalSigil {
     match s {
         VarSigil::Scalar => GlobalSigil::Scalar,
@@ -26594,6 +26643,9 @@ fn to_global_sigil(s: VarSigil) -> GlobalSigil {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_signature_not_proto(p: &str) -> bool {
     let bytes = p.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
@@ -26611,9 +26663,7 @@ fn is_signature_not_proto(p: &str) -> bool {
     false
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_strict_vars_exempt(sigil: VarSigil, name: &str, utf8_mode: bool) -> bool {
     (sigil == VarSigil::Hash && name == "Config")
         || (sigil == VarSigil::Array && name == "F")
@@ -26655,6 +26705,7 @@ fn is_strict_vars_exempt(sigil: VarSigil, name: &str, utf8_mode: bool) -> bool {
         || name.chars().all(|c| !c.is_alphanumeric() && c != '_')
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_always_global_var(sigil: VarSigil, name: &str) -> bool {
     if name.starts_with('^') {
         return true;
@@ -26697,6 +26748,7 @@ fn mark_scalar_cell_lvalue(expr: &Expr, captured: &mut FxHashSet<(VarSigil, Stri
         _ => {}
     }
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn collect_captured_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> {
     let mut captured = FxHashSet::default();
     let mut has_eval_str = false;
@@ -26714,6 +26766,7 @@ fn collect_captured_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> {
     captured
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmt_has_eval_str(s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Expr(e) => expr_has_eval_str(e),
@@ -26753,6 +26806,7 @@ fn stmt_has_eval_str(s: &Stmt) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_has_eval_str(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::EvalStr(_) | ExprKind::EvalBytes(_) => true,
@@ -26966,6 +27020,8 @@ fn collect_scalar_decls_expr(e: &Expr, captured: &mut FxHashSet<(VarSigil, Strin
 }
 
 #[inline(never)]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stmts_safe_direct_foreach(
     body: &[Stmt],
     continue_block: Option<&[Stmt]>,
@@ -26979,6 +27035,9 @@ fn stmts_safe_direct_foreach(
             .unwrap_or(true)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stmt_safe_direct_foreach(s: &Stmt, lv: &str, cs: VarSigil, cn: &str) -> bool {
     match &s.kind {
         StmtKind::Empty | StmtKind::SetFile(_) => true,
@@ -27048,6 +27107,9 @@ fn stmt_safe_direct_foreach(s: &Stmt, lv: &str, cs: VarSigil, cn: &str) -> bool 
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_targets_var(e: &Expr, sig: VarSigil, name: &str) -> bool {
     match &e.kind {
         ExprKind::Var { sigil, name: vn } => *sigil == sig && vn == name,
@@ -27149,6 +27211,9 @@ fn expr_safe_direct_foreach(e: &Expr, lv: &str, cs: VarSigil, cn: &str) -> bool 
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stmt_clears_or_replaces_array(s: &Stmt, target: &str) -> bool {
     match &s.kind {
         StmtKind::Expr(e) => match &e.kind {
@@ -27172,6 +27237,9 @@ fn stmt_clears_or_replaces_array(s: &Stmt, target: &str) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn subst_str_has_literal_cap(s: &str) -> bool {
     let b = s.as_bytes();
     for i in 0..b.len().saturating_sub(1) {
@@ -27182,6 +27250,9 @@ fn subst_str_has_literal_cap(s: &str) -> bool {
     false
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stmt_assigns_array(s: &Stmt, target: &str) -> bool {
     match &s.kind {
         StmtKind::Expr(e) => expr_assigns_array(e, target),
@@ -27216,6 +27287,7 @@ fn expr_assigns_array(e: &Expr, target: &str) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn push_decl_target_bound(e: &Expr, bound: &mut Vec<(VarSigil, String)>) {
     match &e.kind {
         ExprKind::Var { sigil, name } => bound.push((*sigil, name.clone())),
@@ -27232,9 +27304,7 @@ fn push_decl_target_bound(e: &Expr, bound: &mut Vec<(VarSigil, String)>) {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>) {
     match &s.kind {
         StmtKind::Empty => {}
@@ -27517,9 +27587,7 @@ fn scan_stmt_refs(
         _ => {}
     }
 }
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn scan_expr_for_closures(
     e: &Expr,
     inside: bool,
@@ -27892,6 +27960,7 @@ fn leading_unconditional_my_scalars(body: &[Stmt]) -> Vec<String> {
     names
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_mentions_scalar(e: &Expr, target: &str) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Scalar, name } => name == target,
@@ -27936,6 +28005,9 @@ fn expr_mentions_scalar(e: &Expr, target: &str) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn body_has_dynamic_eval(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|st| match &st.kind {
         StmtKind::Expr(e) => expr_has_dynamic_eval(e),
@@ -27978,6 +28050,7 @@ fn body_has_dynamic_eval(stmts: &[Stmt]) -> bool {
     })
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn block_or_expr_mentions_array(boe: &BlockOrExpr, target: &str) -> bool {
     match boe {
         BlockOrExpr::Block(stmts) => stmts.iter().any(|s| stmt_mentions_array(s, target)),
@@ -27985,6 +28058,7 @@ fn block_or_expr_mentions_array(boe: &BlockOrExpr, target: &str) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmt_mentions_array(st: &Stmt, target: &str) -> bool {
     match &st.kind {
         StmtKind::Expr(e) => expr_mentions_array(e, target),
@@ -28001,6 +28075,7 @@ fn stmt_mentions_array(st: &Stmt, target: &str) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_mentions_array(e: &Expr, target: &str) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Array, name } => name == target,
@@ -28057,6 +28132,7 @@ fn expr_mentions_array(e: &Expr, target: &str) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_mentions_hash(e: &Expr, target: &str) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Hash, name } => name == target,
@@ -28110,6 +28186,7 @@ fn expr_mentions_hash(e: &Expr, target: &str) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn decl_target_var(expr: &Expr) -> Option<(VarSigil, &str)> {
     match &expr.kind {
         ExprKind::Var { sigil, name } => Some((*sigil, name.as_str())),
@@ -28233,6 +28310,9 @@ fn extract_use_module_version_arg(expr: &Expr, is_pragma: bool) -> Option<(f64, 
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_contains_lvalue_call_candidate(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Deref { sigil: VarSigil::Code, .. } => true,
@@ -28246,6 +28326,9 @@ fn expr_contains_lvalue_call_candidate(e: &Expr) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn collect_comma_expr_items<'b>(e: &'b Expr, out: &mut Vec<&'b Expr>) {
     match &e.kind {
         ExprKind::List(items) => {
@@ -28261,6 +28344,9 @@ fn collect_comma_expr_items<'b>(e: &'b Expr, out: &mut Vec<&'b Expr>) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_all_comma_items_anon_lvalue_var(e: &Expr) -> bool {
     if !matches!(e.kind, ExprKind::List(_) | ExprKind::Binary { op: BinOp::Comma, .. }) {
         return false;
@@ -28270,6 +28356,9 @@ fn expr_all_comma_items_anon_lvalue_var(e: &Expr) -> bool {
     !items.is_empty() && items.iter().all(|it| expr_is_anon_lvalue_var_call(it))
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_is_anon_lvalue_var_call(e: &Expr) -> bool {
     if let ExprKind::Call { callee, filehandle: None, .. } = &e.kind {
         let anon = match &callee.kind {
@@ -28322,6 +28411,9 @@ fn stmts_localize_scalar_var(stmts: &[Stmt], name: &str) -> bool {
     })
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_lvalue_pos(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Bareword(w) => w == "pos",
@@ -28332,6 +28424,9 @@ fn is_lvalue_pos(e: &Expr) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_tail_has_container_expr(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
@@ -28351,7 +28446,13 @@ fn expr_tail_has_container_expr(e: &Expr) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stmt_tail_has_container_expr(st: &Stmt) -> bool {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn block_tail_has_container(stmts: &[Stmt]) -> bool {
         let Some(last) = stmts.iter().rev().find(|s| {
             !matches!(
@@ -28391,6 +28492,9 @@ fn collect_stmt_my_vars(expr: &Expr, out: &mut Vec<(VarSigil, String)>) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn collect_decl_var_names(target: &Expr, out: &mut Vec<(VarSigil, String)>) {
     if let Some((sig, name)) = decl_target_var(target) {
         out.push((sig, name.to_owned()));
@@ -28401,9 +28505,7 @@ fn collect_decl_var_names(target: &Expr, out: &mut Vec<(VarSigil, String)>) {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn same_pure_hash_index(a: &Expr, b: &Expr) -> bool {
     let (
         ExprKind::Index { target: ta, index: ia, is_hash: true, is_arrow: aa },
@@ -28439,6 +28541,7 @@ fn same_pure_hash_index(a: &Expr, b: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_plain_literal_str(s: &str) -> bool {
     !s.is_empty()
         && !s.bytes().any(|b| {
@@ -28449,9 +28552,7 @@ fn is_plain_literal_str(s: &str) -> bool {
         })
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn match_const_affix_concat<'a>(expr: &'a Expr) -> Option<(&'a str, &'a Expr, bool)> {
     match &expr.kind {
         ExprKind::Binary { op: BinOp::Concat, lhs, rhs } => {
@@ -28488,9 +28589,7 @@ fn match_const_affix_concat<'a>(expr: &'a Expr) -> Option<(&'a str, &'a Expr, bo
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn match_concat2<'a>(expr: &'a Expr) -> Option<(&'a Expr, Option<&'a str>, &'a Expr)> {
     match &expr.kind {
         ExprKind::Binary { op: BinOp::Concat, lhs, rhs } => {
@@ -28525,6 +28624,9 @@ fn match_concat2<'a>(expr: &'a Expr) -> Option<(&'a Expr, Option<&'a str>, &'a E
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn block_or_expr_is_pure_no_call(boe: &BlockOrExpr) -> bool {
     match boe {
         BlockOrExpr::Block(stmts) => stmts.iter().all(stmt_is_pure_no_call),
@@ -28532,6 +28634,9 @@ fn block_or_expr_is_pure_no_call(boe: &BlockOrExpr) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stmt_is_pure_no_call(st: &Stmt) -> bool {
     match &st.kind {
         StmtKind::Expr(e) => expr_is_pure_no_call(e),
@@ -28548,6 +28653,9 @@ fn stmt_is_pure_no_call(st: &Stmt) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_is_pure_no_call(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_)
@@ -28576,6 +28684,9 @@ fn expr_is_pure_no_call(e: &Expr) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_has_dynamic_eval(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::EvalStr(_) | ExprKind::EvalBytes(_) | ExprKind::EvalBlock(_) | ExprKind::AnonSub { .. } => true,
@@ -28612,6 +28723,7 @@ fn expr_has_dynamic_eval(e: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn list_has_slice_target(items: &[Expr]) -> bool {
     items.iter().any(|it| match &it.kind {
         ExprKind::Slice { is_kv: false, .. } => true,
@@ -28715,6 +28827,9 @@ fn parse_proto_slots(proto: &str) -> Vec<ProtoEntry> {
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn extract_pragma_strings(expr: &Expr, out: &mut Vec<String>) {
     match &expr.kind {
         ExprKind::Str(s) | ExprKind::Bareword(s) => out.push(s.clone()),
@@ -28732,6 +28847,7 @@ fn extract_pragma_strings(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_list_ref_call_operand(operand: &Expr) -> bool {
     matches!(
         &operand.kind,
@@ -28770,6 +28886,7 @@ fn is_list_ref_call_operand(operand: &Expr) -> bool {
     )
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_is_list_capable(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::List(_)
@@ -28855,6 +28972,7 @@ fn when_is_boolean(expr: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmt_is_list_capable(s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Expr(e) => expr_is_list_capable(e),
@@ -28877,6 +28995,7 @@ fn stmt_is_list_capable(s: &Stmt) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmts_is_list_capable(stmts: &[Stmt]) -> bool {
     stmts.last().map(stmt_is_list_capable).unwrap_or(false)
 }
@@ -28898,6 +29017,9 @@ fn expr_has_my_decl(e: &Expr) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_has_mutable_substr(e: &Expr) -> bool {
     match &unwrap_scalar_expr(e).kind {
         ExprKind::Binary { op: BinOp::Comma | BinOp::Or, lhs, rhs } => {
@@ -28918,6 +29040,7 @@ fn expr_has_mutable_substr(e: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn flatten_comma_refs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     match &e.kind {
         ExprKind::List(items) => {
@@ -28947,6 +29070,7 @@ fn is_lvalue_substr_or_vec(e: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn unwrap_scalar_expr(mut e: &Expr) -> &Expr {
     while let ExprKind::Call { callee, args, filehandle: None } = &e.kind {
         if matches!(&callee.kind, ExprKind::Bareword(w) if w == "scalar") && args.len() == 1 {
@@ -28958,6 +29082,9 @@ fn unwrap_scalar_expr(mut e: &Expr) -> &Expr {
     e
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_mutable_substr_target(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Scalar, .. }
@@ -28973,6 +29100,7 @@ fn is_mutable_substr_target(e: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn list_contains_state_decl(items: &[Expr]) -> bool {
     items.iter().any(|it| match &it.kind {
         ExprKind::Decl { kind: DeclKind::State, .. } => true,
@@ -28981,9 +29109,7 @@ fn list_contains_state_decl(items: &[Expr]) -> bool {
     })
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_has_do_block(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::DoBlock(_) => true,
@@ -29002,13 +29128,12 @@ fn expr_has_do_block(e: &Expr) -> bool {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_list_slice_target(target: &Expr, is_hash: bool) -> bool {
     !is_hash && !matches!(target.kind, ExprKind::Var { .. } | ExprKind::Deref { .. })
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_rvalue_list_index(e: &Expr) -> bool {
     matches!(
         &e.kind,
@@ -29032,10 +29157,12 @@ fn is_rvalue_list_index(e: &Expr) -> bool {
     )
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_list_repeat_lhs(lhs: &Expr) -> bool {
     matches!(lhs.kind, ExprKind::List(_) | ExprKind::Qw(_))
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_list_like_lvalue(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
@@ -29047,6 +29174,7 @@ fn is_list_like_lvalue(e: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_pure_scalar_expr(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Undef
@@ -29119,6 +29247,7 @@ fn is_pure_scalar_expr(e: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn collect_pure_scalar_list<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) -> bool {
     match &e.kind {
         ExprKind::List(items) => {
@@ -29140,6 +29269,7 @@ fn collect_pure_scalar_list<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn as_pure_scalar_list(e: &Expr) -> Option<Vec<&Expr>> {
     if !matches!(
         e.kind,
@@ -29155,6 +29285,7 @@ fn as_pure_scalar_list(e: &Expr) -> Option<Vec<&Expr>> {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn collect_concat_parts<'a>(e: &'a Expr, out: &mut Vec<InterpPartRef<'a>>) -> bool {
     match &e.kind {
         ExprKind::Str(s) => {
@@ -29182,10 +29313,12 @@ fn collect_concat_parts<'a>(e: &'a Expr, out: &mut Vec<InterpPartRef<'a>>) -> bo
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmts_contain_local_in_scope(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_contains_local_in_scope)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmt_contains_local_in_scope(st: &Stmt) -> bool {
     match &st.kind {
         StmtKind::Expr(e) => expr_contains_local_in_scope(e),
@@ -29202,6 +29335,7 @@ fn stmt_contains_local_in_scope(st: &Stmt) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_contains_local_in_scope(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Decl { kind: DeclKind::Local, .. } => true,
@@ -29247,9 +29381,11 @@ fn expr_contains_local_in_scope(e: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn collect_top_my_decls(stmts: &[Stmt]) -> Vec<(VarSigil, String)> {
     let mut out = Vec::new();
     let mut seen = FxHashSet::default();
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn add_target(e: &Expr, out: &mut Vec<(VarSigil, String)>, seen: &mut FxHashSet<(VarSigil, String)>) {
         match &e.kind {
             ExprKind::Var { sigil, name } if matches!(sigil, VarSigil::Scalar | VarSigil::Array | VarSigil::Hash) => {
@@ -29265,6 +29401,7 @@ fn collect_top_my_decls(stmts: &[Stmt]) -> Vec<(VarSigil, String)> {
             _ => {}
         }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn scan_expr_my(e: &Expr, out: &mut Vec<(VarSigil, String)>, seen: &mut FxHashSet<(VarSigil, String)>) {
         match &e.kind {
             ExprKind::Decl { kind: DeclKind::My, target } => add_target(target, out, seen),
@@ -29289,9 +29426,7 @@ fn collect_top_my_decls(stmts: &[Stmt]) -> Vec<(VarSigil, String)> {
     out
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmts_have_phase_block(stmts: &[Stmt]) -> bool {
     for st in stmts {
         match &st.kind {
@@ -29700,6 +29835,9 @@ fn collect_phase_refs_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> 
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn local_slice_parts(e: &Expr) -> Option<(&Expr, &Expr, bool)> {
     match &e.kind {
         ExprKind::Slice { target, indices, is_hash, .. } => {
@@ -30420,6 +30558,9 @@ fn ops_may_leave_heap_in_reg(ops: &[Op], reg: Reg) -> bool {
     dirty
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn expr_refs_regex_capture(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Scalar, name } => {
@@ -31371,6 +31512,9 @@ fn collect_require_str_paths(stmts: &[Stmt], out: &mut Vec<String>) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn collect_require_str_expr(e: &Expr, out: &mut Vec<String>) {
     match &e.kind {
         ExprKind::Require(inner) => {
@@ -31390,6 +31534,7 @@ fn collect_require_str_expr(e: &Expr, out: &mut Vec<String>) {
 
 pub(crate) use crate::parser::extract_file_sub_protos;
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_defins_source(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Readline(_) | ExprKind::GlobLit(_) => true,
@@ -31402,6 +31547,7 @@ fn is_defins_source(expr: &Expr) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_const_false_cond(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Int(0) | ExprKind::Undef => true,
@@ -31413,6 +31559,7 @@ fn is_const_false_cond(expr: &Expr) -> bool {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_const_true_cond(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Int(n) => *n != 0,
@@ -31423,9 +31570,7 @@ fn is_const_true_cond(expr: &Expr) -> bool {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_has_top_my_decl(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Decl { kind: DeclKind::My, .. } => true,
@@ -31434,9 +31579,7 @@ fn expr_has_top_my_decl(expr: &Expr) -> bool {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmt_has_top_my_decl(stmt: &Stmt) -> bool {
     match &stmt.kind {
         StmtKind::Expr(e) => expr_has_top_my_decl(e),
@@ -31444,6 +31587,7 @@ fn stmt_has_top_my_decl(stmt: &Stmt) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_contains_regex(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Match { .. } | ExprKind::Subst { .. } => true,
@@ -31475,6 +31619,7 @@ fn expr_contains_regex(expr: &Expr) -> bool {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmts_contain_regex_in_scope(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
         StmtKind::Expr(e) => expr_contains_regex(e),
@@ -31585,6 +31730,9 @@ fn shift_alt_branch_backrefs(pat: &str, cum_user_end: &[usize]) -> String {
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn count_regex_capture_groups(pat: &str) -> usize {
     let bytes = pat.as_bytes();
     let mut i = 0;
@@ -31787,9 +31935,7 @@ fn classify_const_optree_body<'a>(body: &'a [Stmt]) -> ConstOptreeKind<'a> {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn collect_const_lexical_status_in_stmts(stmts: &[Stmt]) -> FxHashMap<usize, ConstLexicalStatus> {
     let mut out = FxHashMap::default();
     if !stmts_have_const_anon_candidate(stmts) {
@@ -31800,16 +31946,12 @@ fn collect_const_lexical_status_in_stmts(stmts: &[Stmt]) -> FxHashMap<usize, Con
     out
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmts_have_const_anon_candidate(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_has_const_anon_candidate)
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn stmt_has_const_anon_candidate(s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Expr(e) => expr_has_const_anon_candidate(e),
@@ -31855,9 +31997,7 @@ fn stmt_has_const_anon_candidate(s: &Stmt) -> bool {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_has_const_anon_candidate(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::AnonSub { proto, body } => {
@@ -32432,9 +32572,7 @@ fn first_exec_stmt_line(stmts: &[Stmt]) -> Option<u32> {
     None
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn ast_mentions_caret_p(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
         StmtKind::Expr(e) => expr_mentions_caret_p(e),
@@ -32491,9 +32629,7 @@ fn ast_mentions_caret_p(stmts: &[Stmt]) -> bool {
     })
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn expr_mentions_caret_p(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Scalar, name } => {

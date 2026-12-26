@@ -110,18 +110,22 @@ pub struct Parser {
 }
 
 impl Parser {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn parse_source(source: &str) -> Result<Program, String> {
         Self::parse_source_with_subs(source, &[])
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn parse_source_partial(source: &str) -> Result<Program, (String, Vec<Stmt>)> {
         Self::parse_source_core(source, &[], false, false)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn parse_source_with_subs(source: &str, extra_subs: &[String]) -> Result<Program, String> {
         Self::parse_source_core(source, extra_subs, false, false).map_err(|(e, _)| e)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn parse_source_with_subs_utf8(
         source: &str,
         extra_subs: &[String],
@@ -130,6 +134,7 @@ impl Parser {
         Self::parse_source_core(source, extra_subs, utf8_mode, true).map_err(|(e, _)| e)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_source_core(
         source: &str,
         extra_subs: &[String],
@@ -481,6 +486,7 @@ impl Parser {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn peek(&self) -> &Token {
         self.tokens
             .get(self.pos)
@@ -488,6 +494,7 @@ impl Parser {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn peek_at(&self, off: usize) -> &Token {
         self.tokens
             .get(self.pos + off)
@@ -495,11 +502,13 @@ impl Parser {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn line(&self) -> u32 {
         self.peek().line
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn bump(&mut self) -> Token {
         let tok = self.peek().clone();
         if self.pos < self.tokens.len() {
@@ -509,10 +518,12 @@ impl Parser {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn at(&self, kind: &TokenKind) -> bool {
         std::mem::discriminant(&self.peek().kind) == std::mem::discriminant(kind)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn eat(&mut self, kind: &TokenKind) -> bool {
         if self.at(kind) {
             self.bump();
@@ -522,6 +533,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn expect(&mut self, kind: &TokenKind, msg: &str) -> Result<Token, String> {
         if self.at(kind) {
             Ok(self.bump())
@@ -599,10 +611,12 @@ impl Parser {
         None
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_word(&self, w: &str) -> bool {
         matches!(&self.peek().kind, TokenKind::Ident(s) if s == w)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn eat_word(&mut self, w: &str) -> bool {
         if self.is_word(w) {
             self.bump();
@@ -612,6 +626,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_stmts(&mut self, stop_at_rbrace: bool) -> Result<Vec<Stmt>, String> {
         let mut stmts = Vec::new();
         while !self.at(&TokenKind::Eof) {
@@ -803,6 +818,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
         let line = self.line();
         self.block_depth += 1;
@@ -877,7 +893,7 @@ impl Parser {
         res
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         self.stmt_depth += 1;
@@ -1747,7 +1763,7 @@ impl Parser {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         if let TokenKind::LineFile(fname) = self.peek().kind.clone() {
@@ -1956,9 +1972,7 @@ impl Parser {
         Ok(stmt)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_if(&mut self, is_unless: bool) -> Result<Stmt, String> {
         let line = self.line();
         self.bump(); // if/unless
@@ -2002,9 +2016,7 @@ impl Parser {
         })
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_while(&mut self, negated: bool) -> Result<Stmt, String> {
         let line = self.line();
         self.bump();
@@ -2036,7 +2048,7 @@ impl Parser {
         })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_for(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         self.bump(); // for/foreach
@@ -2245,9 +2257,7 @@ impl Parser {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_c_for_header(&self) -> bool {
         let mut depth = 0i32;
         let mut brace_depth = 0i32;
@@ -2299,7 +2309,7 @@ impl Parser {
         Ok((None, cattrs))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_sub_def(&mut self, lex_kind: Option<DeclKind>) -> Result<Stmt, String> {
         let line = self.line();
         self.bump(); // sub
@@ -2983,7 +2993,7 @@ impl Parser {
         Ok(Some(proto))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_package(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         self.bump(); // package
@@ -3581,7 +3591,7 @@ impl Parser {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn parse_expr(&mut self, min_bp: u8) -> Result<Expr, String> {
         self.expr_depth += 1;
         if self.expr_depth > 128 {
@@ -3593,12 +3603,13 @@ impl Parser {
         res
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_expr_inner(&mut self, min_bp: u8) -> Result<Expr, String> {
         let lhs = self.parse_prefix_expr()?;
         self.parse_expr_rest(lhs, min_bp)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_expr_rest(&mut self, mut lhs: Expr, min_bp: u8) -> Result<Expr, String> {
 
         loop {
@@ -4622,6 +4633,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn peek_infix_op(&self) -> Option<(BinOp, u8, u8)> {
         let tok = &self.peek().kind;
         Some(match tok {
@@ -4966,7 +4978,7 @@ impl Parser {
         })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_arrow_postfix(&mut self, lhs: Expr, line: u32) -> Result<Expr, String> {
         // Autoquote bareword LHS before postfix derefs (e.g. `foo->@*`, `foo->@[0,1]`, `foo->@{foo}`)
         let is_postderef = matches!(
@@ -5127,9 +5139,7 @@ impl Parser {
         self.parse_expr(0)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_hash_key_expr(&mut self) -> Result<Expr, String> {
         // Auto-quote bare identifier inside `{key}` (e.g. `$h{foo}`)
         let line = self.line();
@@ -5178,6 +5188,7 @@ impl Parser {
         Ok(expr)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_paren_args(&mut self) -> Result<Vec<Expr>, String> {
         self.expect(&TokenKind::LParen, "'('")?;
         if self.eat(&TokenKind::RParen) {
@@ -5188,6 +5199,7 @@ impl Parser {
         Ok(flatten_comma_exprs(expr))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_prefix_expr(&mut self) -> Result<Expr, String> {
         let line = self.line();
         match self.peek().kind.clone() {
@@ -5584,7 +5596,7 @@ impl Parser {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let line = self.line();
         if let Some(vcs_err) = self.check_vcs_conflict_marker() {
@@ -7148,6 +7160,7 @@ impl Parser {
         })
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_word_primary(&mut self, mut word: String, line: u32) -> Result<Expr, String> {
         if self.at(&TokenKind::FatArrow)
             && (!word.contains("::") || !self.declared_subs.contains(&word))
@@ -8338,6 +8351,7 @@ impl Parser {
         )
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn starts_term(&self) -> bool {
         match &self.peek().kind {
             TokenKind::Int(_)
@@ -8401,6 +8415,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn is_declared_sub(&self, word: &str) -> bool {
         if !self.lex_subs.is_empty() && !word.contains("::") {
             if let Some(entry) = self.lex_subs.get(word) {
@@ -8417,6 +8432,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn lookup_sub_proto(&self, word: &str) -> Option<&str> {
         if !self.lex_subs.is_empty() && !word.contains("::") {
             if let Some(entry) = self.lex_subs.get(word) {
@@ -8433,6 +8449,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn starts_list_arg(&self) -> bool {
         self.starts_term()
     }
@@ -10200,9 +10217,7 @@ impl Parser {
         Ok(expr)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn convert_raw_interp(&self, raw_parts: Vec<RawInterpPart>, base_line: u32) -> Result<Vec<InterpPart>, String> {
         if self.feature_postderef_qq {
             return self.convert_raw_interp_postderef_qq(raw_parts, base_line);
@@ -11323,6 +11338,7 @@ impl Parser {
         Ok(out)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn register_declared_sub(&mut self, name: &str, proto: Option<&str>) {
         if let Some(pos) = name.rfind("::") {
             let p = name[..pos].trim_end_matches("::");
@@ -11425,6 +11441,7 @@ impl Parser {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn check_vcs_conflict_marker(&self) -> Option<String> {
         match self.peek().kind {
             TokenKind::Shl | TokenKind::EqEq | TokenKind::Shr => self.check_vcs_conflict_marker_cold(),
@@ -13191,9 +13208,7 @@ fn validate_decl_var_names(
     }
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_refalias_lhs(lhs: &Expr) -> bool {
     match &lhs.kind {
         ExprKind::Unary { op: UnOp::Ref, .. } => true,
@@ -13405,12 +13420,14 @@ fn is_parser_signature_not_proto(p: &str) -> bool {
     false
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn flatten_comma(expr: Expr) -> Vec<Expr> {
     let mut out = Vec::new();
     flatten_comma_into(expr, &mut out);
     out
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn flatten_comma_into(expr: Expr, out: &mut Vec<Expr>) {
     match expr.kind {
         ExprKind::Binary {
@@ -13720,6 +13737,7 @@ fn has_var_interp_str(s: &str) -> bool {
     false
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_builtin_list_head(w: &str) -> bool {
     matches!(
         w,
@@ -13727,6 +13745,7 @@ fn is_builtin_list_head(w: &str) -> bool {
     )
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_zero_arg_builtin(w: &str) -> bool {
     matches!(
         w,
@@ -13741,6 +13760,7 @@ fn is_zero_arg_builtin(w: &str) -> bool {
     )
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_bare_zero_arg_builtin(w: &str) -> bool {
     matches!(
         w,
@@ -13763,6 +13783,7 @@ fn is_bare_zero_arg_builtin(w: &str) -> bool {
     )
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_unparen_list_op(w: &str) -> bool {
     matches!(
         w,
@@ -13787,6 +13808,7 @@ fn is_unparen_list_op(w: &str) -> bool {
     )
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_unparen_unary_op(w: &str) -> bool {
     matches!(
         w,
@@ -13806,6 +13828,9 @@ fn is_unparen_unary_op(w: &str) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_line_has_fields(line: &str) -> bool {
     line.bytes().any(|b| b == b'@' || b == b'^')
 }
@@ -13901,6 +13926,7 @@ fn format_cant_declare_expr_err_cold(
     )
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn flatten_comma_exprs(expr: Expr) -> Vec<Expr> {
     match expr.kind {
         ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
@@ -13912,6 +13938,7 @@ fn flatten_comma_exprs(expr: Expr) -> Vec<Expr> {
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn autoquote_fat_arrow_lhs(expr: &mut Expr) {
     match &mut expr.kind {
         ExprKind::Bareword(w) => {
@@ -14294,9 +14321,7 @@ fn find_balanced_delim(s: &str, open: u8, close: u8) -> Option<usize> {
     None
 }
 
-#[cold]
-#[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn is_bare_ident_key(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
@@ -14929,6 +14954,7 @@ fn maybe_translate_sig_lex_error(source: &str, err: String) -> String {
 }
 
 #[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn ident_segment_too_long(name: &str, max_len: usize) -> bool {
     if name.len() <= max_len {
         return false;
@@ -15191,6 +15217,9 @@ fn collect_decl_target_vars(expr: &Expr, out: &mut Vec<(VarSigil, String)>) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_unary_proto_str(proto: &str) -> bool {
     let cleaned: String = proto.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let rest = cleaned.trim_start_matches(';');
