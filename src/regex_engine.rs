@@ -1542,8 +1542,8 @@ pub fn match_signed_int_bytes(
 /// Compile `\G<rest>` into a Tier-1 `\A(?:<rest>)` byte DFA (`unicode(false)`) when `<rest>`
 /// has no context-before-`start_byte` assertions (`^`, `\A`, `\b`, `\B`, `\G`, `\K`, lookarounds,
 /// backrefs) and no top-level unparenthesized `|`.
-#[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn try_compile_anchored_g_bytes(
     pattern: &str,
     flags: RegexFlags,
@@ -5946,6 +5946,9 @@ enum NonMDollar {
 ///   (ignoring `/x` whitespace/comments and `(?#...)`), so linear-time `FastTrailingNl` is exact.
 /// - `NonTerminal`: at least one active non-`/m` `$` is followed by another token (e.g. `a$\n`),
 ///   requiring `MiniProg` or `(?=\n?\z)`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn classify_non_m_dollar(pattern: &str, flags: RegexFlags) -> NonMDollar {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -6163,7 +6166,7 @@ fn classify_non_m_dollar(pattern: &str, flags: RegexFlags) -> NonMDollar {
 /// for `fancy_regex`, which otherwise treats `$` as `\z` when `(?m)` is off.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn rewrite_non_m_dollar_for_fancy(norm: &str, flags: RegexFlags) -> String {
     let bytes = norm.as_bytes();
     let len = bytes.len();
@@ -9765,6 +9768,38 @@ impl CompiledRegex {
             });
         }
 
+        let is_simple_unicode_prop = (!flags.is_ascii_a()
+            && !flags.is_ascii_aa()
+            && !flags.non_destructive
+            && !flags.extended
+            && matches!(pattern, r"(\w+)" | r"(\d+)" | r"(\s+)"))
+            || (pattern.len() <= 32
+                && !pattern.contains('*')
+                && !pattern.contains('|')
+                && !pattern.contains("(?")
+                && !pattern.contains('[')
+                && (pattern.contains(r"\p{Lu}")
+                    || pattern.contains(r"\p{Ll}")
+                    || pattern.contains(r"\p{Nd}")
+                    || pattern.contains(r"\p{Alphabetic}")));
+        if is_simple_unicode_prop {
+            if let Some(mini) = try_compile_mini(
+                pattern,
+                (flags.case_insensitive, flags.multiline, flags.singleline, flags.extended, flags.is_ascii_aa()),
+                true,
+            ) {
+                let num_caps = mini.num_caps;
+                return Ok(Self {
+                    pattern: pattern.to_owned(),
+                    flags,
+                    backend: RegexBackend::Mini(Box::new(mini)),
+                    capture_names: vec![None; num_caps],
+                    literal_needle: None,
+                    capture_locs: std::cell::RefCell::new(None),
+                });
+            }
+        }
+
         let (normalized, perl_capture_names, needs_fancy, mut needs_perl_vm, has_huge_quant) =
             normalize_perl_regex(pattern, flags);
 
@@ -9843,14 +9878,7 @@ impl CompiledRegex {
             && !pattern.contains(r"\b");
         let is_short_lazy = pattern.len() <= 24
             && (pattern.contains("*?") || pattern.contains("+?"));
-        let is_simple_unicode_prop = pattern.len() <= 32
-            && !pattern.contains('*')
-            && !pattern.contains('|')
-            && (pattern.contains(r"\p{Lu}")
-                || pattern.contains(r"\p{Ll}")
-                || pattern.contains(r"\p{Nd}")
-                || pattern.contains(r"\p{Alphabetic}"));
-        let non_m_dollar = if pattern.contains('$') {
+        let non_m_dollar = if pattern.contains('$') && (!flags.multiline || pattern.contains("(?-")) {
             classify_non_m_dollar(pattern, flags)
         } else {
             NonMDollar::None
@@ -9870,7 +9898,6 @@ impl CompiledRegex {
                 && (needs_fancy
                     || is_short_loop_free
                     || is_short_lazy
-                    || is_simple_unicode_prop
                     || (pattern.contains("(?") && !pattern.starts_with("(?^"))
                     || pattern.contains("??")
                     || pattern.contains("}?")))

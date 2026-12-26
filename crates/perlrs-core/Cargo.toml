@@ -9,7 +9,7 @@ license = "MIT"
 perlrs-frontend = { path = "../perlrs-frontend" }
 perlrs-sys = { path = "../perlrs-sys" }
 perlrs-regex-vm = { path = "../perlrs-regex-vm" }
-regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-bool", "unicode-gencat", "unicode-perl", "unicode-script"] }
+regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-perl"] }
 fancy-regex = { version = "0.14", default-features = false, features = ["std"] }
 rustc-hash = "2"
 memchr = "2"

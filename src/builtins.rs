@@ -6480,12 +6480,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if target_owned {
                 vm.heap.release(target_val);
             }
-            return Err(format!(
-                "Unknown open() mode '{}' at {} line {}.\n",
-                mode,
-                vm.current_file(),
-                vm.current_line()
-            ));
+            return Err(vm.err_at_cur_parts("Unknown open() mode '", &mode, "'"));
         }
         let valid_3arg_mode = matches!(
             base_mode,
@@ -6496,12 +6491,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if target_owned {
                 vm.heap.release(target_val);
             }
-            return Err(format!(
-                "Unknown open() mode '{}' at {} line {}.\n",
-                mode,
-                vm.current_file(),
-                vm.current_line()
-            ));
+            return Err(vm.err_at_cur_parts("Unknown open() mode '", &mode, "'"));
         }
     }
     if matches!(base_mode, ">&" | "<&" | ">&=" | "<&=" | "+>&" | "+<&") {
@@ -6578,12 +6568,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             vm.heap.release(target_val);
         }
         if let Some(fh_name) = bad_fh_name {
-            return Err(format!(
-                "Bad filehandle: {} at {} line {}.\n",
-                fh_name,
-                vm.current_file(),
-                vm.current_line()
-            ));
+            return Err(vm.err_at_cur_parts("Bad filehandle: ", &fh_name, ""));
         }
         let Some(mut new_io) = res_io else {
             set_os_errno(vm, err_no);
@@ -7022,11 +7007,7 @@ fn warn_wide_char_in_print(vm: &mut Vm, fh_val: Option<Value>, text: &str) {
             && io_id == vm.get_std_io(SymId::STDERR)
             && (vm.unicode_flags & 4) != 0);
     if !utf8_layer && !is_std_utf8 {
-        let msg = format!(
-            "Wide character in print at {} line {}.\n",
-            vm.current_file(),
-            vm.current_line()
-        );
+        let msg = vm.err_at_cur("Wide character in print");
         let saved_list = std::mem::take(&mut vm.list_buf);
         let saved_lw = vm.list_written;
         let _ = vm.emit_runtime_warning(msg);
@@ -7070,12 +7051,7 @@ fn vivify_unopened_tell_fh(vm: &mut Vm, fh: Value) {
     let warn_on = vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap)
         || (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::IO) != 0;
     if warn_on {
-        let w = format!(
-            "tell() on unopened filehandle {} at {} line {}.\n",
-            disp,
-            vm.current_file(),
-            vm.current_line()
-        );
+        let w = vm.err_at_cur_parts("tell() on unopened filehandle ", &disp, "");
         let saved_list = std::mem::take(&mut vm.list_buf);
         let saved_lw = vm.list_written;
         let _ = vm.emit_runtime_warning(w);
@@ -7347,12 +7323,7 @@ fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         if is_closed {
             set_os_errno(vm, 9);
             let name = arg.to_perl_string(&vm.heap, &vm.interner);
-            let w = format!(
-                "chdir() on closed filehandle {} at {} line {}.\n",
-                name,
-                vm.current_file(),
-                vm.current_line()
-            );
+            let w = vm.err_at_cur_parts("chdir() on closed filehandle ", &name, "");
             let _ = vm.emit_runtime_warning(w);
             return Ok(Value::FALSE);
         }
@@ -7378,24 +7349,14 @@ fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if explicit_fh {
         set_os_errno(vm, 9);
         let name = arg.to_perl_string(&vm.heap, &vm.interner);
-        let w = format!(
-            "chdir() on unopened filehandle {} at {} line {}.\n",
-            name,
-            vm.current_file(),
-            vm.current_line()
-        );
+        let w = vm.err_at_cur_parts("chdir() on unopened filehandle ", &name, "");
         let _ = vm.emit_runtime_warning(w);
         return Ok(Value::FALSE);
     }
     let path = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
     if is_unopened_bareword_fh(&path) && !std::path::Path::new(&path).exists() {
         set_os_errno(vm, 9);
-        let w = format!(
-            "chdir() on unopened filehandle {} at {} line {}.\n",
-            path,
-            vm.current_file(),
-            vm.current_line()
-        );
+        let w = vm.err_at_cur_parts("chdir() on unopened filehandle ", &path, "");
         let _ = vm.emit_runtime_warning(w);
         return Ok(Value::FALSE);
     }
@@ -7659,11 +7620,7 @@ fn eval_file_test_l_on_fh(vm: &mut Vm, operand: Value, fh_name: Option<String>) 
                 vm.current_line()
             )
         } else {
-            format!(
-                "-l on filehandle at {} line {}.\n",
-                vm.current_file(),
-                vm.current_line()
-            )
+            vm.err_at_cur("-l on filehandle")
         };
         let saved_list = std::mem::take(&mut vm.list_buf);
         let saved_lw = vm.list_written;
@@ -8285,12 +8242,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
     let warn_on = vm.caller_warnings_mask(0) != 0;
 
     let overflow_err = |vm: &Vm| -> String {
-        format!(
-            "Integer overflow in format string for {} at {} line {}.\n",
-            op_name,
-            vm.current_file(),
-            vm.current_line()
-        )
+        vm.err_at_cur_parts("Integer overflow in format string for ", op_name, "")
     };
     let max_pos_limit = (u64::MAX >> 2) as i128;
 
@@ -8408,12 +8360,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
                 Some(v) => v,
                 None => {
                     if warn_on {
-                        let msg = format!(
-                            "Missing argument in {} at {} line {}.\n",
-                            op_name,
-                            vm.current_file(),
-                            vm.current_line()
-                        );
+                        let msg = vm.err_at_cur_parts("Missing argument in ", op_name, "");
                         let _ = vm.emit_runtime_warning(msg);
                     }
                     Value::UNDEF
@@ -8479,12 +8426,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
                         width = Some(w128 as u64);
                     }
                 } else if warn_on {
-                    let msg = format!(
-                        "Missing argument in {} at {} line {}.\n",
-                        op_name,
-                        vm.current_file(),
-                        vm.current_line()
-                    );
+                    let msg = vm.err_at_cur_parts("Missing argument in ", op_name, "");
                     let _ = vm.emit_runtime_warning(msg);
                 }
             }
@@ -8540,12 +8482,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
                             prec = Some(p128 as usize);
                         }
                     } else if warn_on {
-                        let msg = format!(
-                            "Missing argument in {} at {} line {}.\n",
-                            op_name,
-                            vm.current_file(),
-                            vm.current_line()
-                        );
+                        let msg = vm.err_at_cur_parts("Missing argument in ", op_name, "");
                         let _ = vm.emit_runtime_warning(msg);
                     }
                 }
@@ -8687,12 +8624,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
 
         if spec == 'n' {
             let Some(val) = val_opt else {
-                return Err(format!(
-                    "Missing argument for %n in {} at {} line {}.\n",
-                    op_name,
-                    vm.current_file(),
-                    vm.current_line()
-                ));
+                return Err(vm.err_at_cur_parts("Missing argument for %n in ", op_name, ""));
             };
             let count = out.chars().count() as i64;
             let cv = Value::from_i64(count, &mut vm.heap);
@@ -8705,12 +8637,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
             Some(v) => v,
             None => {
                 if warn_on {
-                    let msg = format!(
-                        "Missing argument in {} at {} line {}.\n",
-                        op_name,
-                        vm.current_file(),
-                        vm.current_line()
-                    );
+                    let msg = vm.err_at_cur_parts("Missing argument in ", op_name, "");
                     let _ = vm.emit_runtime_warning(msg);
                 }
                 Value::UNDEF
@@ -8838,12 +8765,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
                     } else {
                         "Inf"
                     };
-                    return Err(format!(
-                        "Cannot printf {} with 'c' at {} line {}.\n",
-                        label,
-                        vm.current_file(),
-                        vm.current_line()
-                    ));
+                    return Err(vm.err_at_cur_parts("Cannot printf ", label, " with 'c'"));
                 }
                 let code = val.to_i64(&vm.heap) as u32;
                 char::from_u32(code).map(|c| c.to_string()).unwrap_or_default()
@@ -8944,12 +8866,7 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
     }
 
     if warn_on && !any_invalid && !used_explicit_pos && max_used < args.len() {
-        let msg = format!(
-            "Redundant argument in {} at {} line {}.\n",
-            op_name,
-            vm.current_file(),
-            vm.current_line()
-        );
+        let msg = vm.err_at_cur_parts("Redundant argument in ", op_name, "");
         let _ = vm.emit_runtime_warning(msg);
     }
 
@@ -9377,12 +9294,7 @@ fn pack_arg_i128(vm: &Vm, ch: char, args: &[Value], ai: &mut usize) -> VmResult<
             "Inf"
         };
         if ch == 'w' {
-            return Err(format!(
-                "Cannot compress {} in pack at {} line {}.\n",
-                label,
-                vm.current_file(),
-                vm.current_line()
-            ));
+            return Err(vm.err_at_cur_parts("Cannot compress ", label, " in pack"));
         }
         return Err(format!(
             "Cannot pack {} with '{}' at {} line {}.\n",
@@ -9923,12 +9835,7 @@ fn decode_one_perl_utf8(vm: &mut Vm, bytes: &[u8], pos: &mut usize) -> Option<u6
         return Some(b0 as u64);
     }
     let warn_malformed = |vm: &mut Vm, detail: String| {
-        let msg = format!(
-            "Malformed UTF-8 character: {} at {} line {}.\n",
-            detail,
-            vm.current_file(),
-            vm.current_line()
-        );
+        let msg = vm.err_at_cur_parts("Malformed UTF-8 character: ", &detail, "");
         let _ = vm.emit_runtime_warning(msg);
     };
     if b0 < 0xC0 {
@@ -12068,9 +11975,7 @@ fn arg_to_pathname(vm: &mut Vm, val: Value) -> VmResult<String> {
     }
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn split_regex_vals(
     rx: &crate::regex_engine::CompiledRegex,
     text: &str,

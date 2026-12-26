@@ -150,6 +150,40 @@ fn load_module_inner(
             }
         })
         .unwrap_or(true);
+    if negated
+        && inc_is_default
+        && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
+    {
+        return Ok(());
+    }
+    if !negated && inc_is_default && mod_name == "overload" {
+        if !vm.has_inc("overload.pm") {
+            let pkg = vm.interner.intern("overload");
+            register_native(vm, pkg, "import", overload_import, false);
+            register_native(vm, pkg, "unimport", overload_unimport, false);
+            register_native(vm, pkg, "constant", overload_constant, false);
+            register_native(vm, pkg, "remove_constant", overload_remove_constant, false);
+            register_native(vm, pkg, "Overloaded", overload_overloaded, false);
+            register_native(vm, pkg, "StrVal", overload_strval, false);
+            register_native(vm, pkg, "AddrRef", overload_addrref, false);
+            register_native(vm, pkg, "Method", overload_method, false);
+            let val = vm.heap.alloc_str("<pragma:overload>".to_owned());
+            vm.set_inc("overload.pm", val);
+            vm.heap.release(val);
+        }
+        if do_import {
+            if let Some(import_args) = args {
+                let mut i = 0;
+                while i + 1 < import_args.len() {
+                    let op = import_args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let handler = import_args[i + 1];
+                    vm.set_overload(caller_pkg, op, handler);
+                    i += 2;
+                }
+            }
+        }
+        return Ok(());
+    }
     if !negated
         && inc_is_default
         && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
@@ -311,7 +345,7 @@ fn load_module_slow(
                     vm.heap.release(mod_ret);
                     if !truthy {
                         vm.remove_inc(&inc_key);
-                        return Err(format!("{} did not return a true value at {} line {}.\n", inc_key, vm.current_file(), vm.current_line()));
+                        return Err(vm.err_at_cur_parts("", &inc_key, " did not return a true value"));
                     }
                     loaded = true;
                     break;
@@ -375,12 +409,7 @@ fn load_module_slow(
                     vm.heap.release(rv);
                     if !truthy {
                         vm.remove_inc(&inc_key);
-                        return Err(format!(
-                            "{} did not return a true value at {} line {}.\n",
-                            inc_key,
-                            vm.current_file(),
-                            vm.current_line()
-                        ));
+                        return Err(vm.err_at_cur_parts("", &inc_key, " did not return a true value"));
                     }
                     loaded = true;
                     break;
@@ -2016,7 +2045,7 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn register_native_module(vm: &mut Vm, name: &str) -> bool {
     let pkg = vm.interner.intern(name);
     let matched = match name {
@@ -2078,6 +2107,33 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "VERSION", universal_version, false);
             true
         }
+        "utf8" => {
+            register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
+            register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
+            register_native(vm, pkg, "is_utf8", utf8_true, false);
+            register_native(vm, pkg, "upgrade", utf8_upgrade, false);
+            register_native(vm, pkg, "downgrade", utf8_downgrade, false);
+            register_native(vm, pkg, "encode", utf8_encode, false);
+            register_native(vm, pkg, "decode", utf8_decode, false);
+            register_native(vm, pkg, "valid", utf8_valid, false);
+            true
+        }
+        _ => register_native_module_extra(vm, name, pkg),
+    };
+    if matched {
+        let import_sym = vm.interner.intern("import");
+        if vm.find_sub_in_pkg(pkg, import_sym).is_none() {
+            register_native(vm, pkg, "import", exporter_import, false);
+        }
+    }
+    matched
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
+    match name {
         "B" => {
             register_b_module(vm, pkg);
             true
@@ -2832,17 +2888,6 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             );
             true
         }
-        "utf8" => {
-            register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
-            register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
-            register_native(vm, pkg, "is_utf8", utf8_true, false);
-            register_native(vm, pkg, "upgrade", utf8_upgrade, false);
-            register_native(vm, pkg, "downgrade", utf8_downgrade, false);
-            register_native(vm, pkg, "encode", utf8_encode, false);
-            register_native(vm, pkg, "decode", utf8_decode, false);
-            register_native(vm, pkg, "valid", utf8_valid, false);
-            true
-        }
         "File::Copy" => {
             let _ = vm.run_source_in_file(
                 r#"
@@ -3102,14 +3147,7 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
             true
         }
         _ => false,
-    };
-    if matched {
-        let import_sym = vm.interner.intern("import");
-        if vm.find_sub_in_pkg(pkg, import_sym).is_none() {
-            register_native(vm, pkg, "import", exporter_import, false);
-        }
     }
-    matched
 }
 
 // =========================================================================
@@ -4136,7 +4174,7 @@ fn carp_warn(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     for a in args {
         m.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
     }
-    let msg = format!("{} at {} line {}.\n", m, vm.current_file(), vm.current_line());
+    let msg = vm.err_at_cur(&m);
     vm.write_stderr(msg.as_bytes())?;
     Ok(Value::ONE)
 }
@@ -4147,7 +4185,7 @@ fn carp_die(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     for a in args {
         m.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
     }
-    Err(format!("{} at {} line {}.\n", m, vm.current_file(), vm.current_line()))
+    Err(vm.err_at_cur(&m))
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -7309,11 +7347,7 @@ fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn universal_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.len() > 1 {
-        return Err(format!(
-            "UNIVERSAL does not export anything at {} line {}.\n",
-            vm.current_file(),
-            vm.current_line()
-        ));
+        return Err(vm.err_at_cur("UNIVERSAL does not export anything"));
     }
     Ok(Value::ONE)
 }
@@ -7420,11 +7454,7 @@ pub(crate) fn universal_version(vm: &mut Vm, args: Vec<Value>, _ctx: Context) ->
         match vm.heap.blessed(tid) {
             Some(p) => vm.interner.resolve(p).to_owned(),
             None => {
-                return Err(format!(
-                    "Can't call method \"VERSION\" on unblessed reference at {} line {}.\n",
-                    vm.current_file(),
-                    vm.current_line()
-                ));
+                return Err(vm.err_at_cur("Can't call method \"VERSION\" on unblessed reference"));
             }
         }
     } else {
@@ -7438,9 +7468,7 @@ pub(crate) fn universal_version(vm: &mut Vm, args: Vec<Value>, _ctx: Context) ->
     if let Some(&req_val) = args.get(1) {
         if req_val.is_defined(&vm.heap) {
             let req_str = req_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let req_tup = parse_perl_version_tuple(&req_str).map_err(|e| {
-                format!("{} at {} line {}.\n", e, vm.current_file(), vm.current_line())
-            })?;
+            let req_tup = parse_perl_version_tuple(&req_str).map_err(|e| vm.err_at_cur(&e))?;
             if !cur_ver.is_defined(&vm.heap) {
                 return Err(format!(
                     "{} does not define ${}::VERSION--version check failed at {} line {}.\n",
@@ -8486,28 +8514,16 @@ fn release_lock_key(vm: &mut Vm, key: (usize, u32, u32)) {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn ts_lock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
-        return Err(format!(
-            "lock can only be used on shared values at {} line {}.\n",
-            vm.current_file(),
-            vm.current_line()
-        ));
+        return Err(vm.err_at_cur("lock can only be used on shared values"));
     };
     let Some(tid) = resolve_share_target(vm, v) else {
-        return Err(format!(
-            "lock can only be used on shared values at {} line {}.\n",
-            vm.current_file(),
-            vm.current_line()
-        ));
+        return Err(vm.err_at_cur("lock can only be used on shared values"));
     };
     let threads_pkg = vm.interner.intern("threads");
     let create_sym = vm.interner.intern("create");
     let threads_loaded = vm.find_sub_in_pkg(threads_pkg, create_sym).is_some();
     if threads_loaded && !is_shared_id(vm, tid) {
-        return Err(format!(
-            "lock can only be used on shared values at {} line {}.\n",
-            vm.current_file(),
-            vm.current_line()
-        ));
+        return Err(vm.err_at_cur("lock can only be used on shared values"));
     }
     let vm_addr = vm as *const Vm as usize;
     let gen = vm.heap.slot_gen(tid);

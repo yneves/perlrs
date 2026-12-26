@@ -27,7 +27,7 @@ perlrs-frontend = { path = "crates/perlrs-frontend" }
 perlrs-sys = { path = "crates/perlrs-sys" }
 perlrs-core = { path = "crates/perlrs-core" }
 perlrs-compiler = { path = "crates/perlrs-compiler" }
-regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-bool", "unicode-gencat", "unicode-perl", "unicode-script"] }
+regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-perl"] }
 fancy-regex = { version = "0.14", default-features = false, features = ["std"] }
 rustc-hash = "2"
 memchr = "2"

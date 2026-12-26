@@ -655,14 +655,12 @@ mod imp {
     /// ending in `Op::ForIntStep`.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn try_compile_for_loop(ops: &[Op], body_start: usize, back_edge_ip: usize) -> Option<CompiledLoop> {
         try_compile_for_loop_with_consts(ops, body_start, back_edge_ip, None)
     }
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn try_compile_for_loop_with_consts(
         ops: &[Op],
         body_start: usize,

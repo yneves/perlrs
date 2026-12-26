@@ -1,3 +1,5 @@
+pub mod unidata;
+
 #[path = "../../../src/regex_vm.rs"]
 pub mod regex_vm;
 pub use regex_vm::{

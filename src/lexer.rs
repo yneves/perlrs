@@ -830,36 +830,9 @@ impl Lexer {
         if self.tokens.len() >= 2
             && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::Ident(_))
             && matches!(&self.tokens[self.tokens.len() - 2].kind, TokenKind::Ident(w) if w == "package")
-            && (self.tokens.len() == 2
-                || matches!(
-                    self.tokens[self.tokens.len() - 3].kind,
-                    TokenKind::Semi
-                        | TokenKind::LBrace
-                        | TokenKind::RBrace
-                        | TokenKind::Colon
-                        | TokenKind::LineFile(_)
-                ))
         {
-            if let Some(ch) = self.peek() {
-                if !matches!(ch, ';' | '{' | '}' | ')' | ',' | '#')
-                    && !(ch == '=' && self.peek_at(1) == Some('>'))
-                {
-                    let vline = self.line;
-                    let mut raw = String::new();
-                    while let Some(c) = self.peek() {
-                        if c.is_ascii_whitespace() || matches!(c, ';' | '{' | '}' | ')' | ',' | '#') {
-                            break;
-                        }
-                        raw.push(c);
-                        self.bump();
-                    }
-                    self.expect_term = false;
-                    self.prev_word = None;
-                    return Ok(Token {
-                        kind: TokenKind::PackageVersion(raw),
-                        line: vline,
-                    });
-                }
+            if let Some(tok) = self.try_lex_package_version() {
+                return Ok(tok);
             }
         }
         let Some(ch) = self.peek() else {
@@ -1025,11 +998,7 @@ impl Lexer {
                 if self.peek() == Some(':') {
                     self.bump();
                     if after_require && self.peek().is_some_and(|c| self.is_ident_start(c)) {
-                        let name = self.read_qualified_ident();
-                        return Err(format!(
-                            "Bareword in require must not start with a double-colon: ::{} at - line {}.",
-                            name, line
-                        ));
+                        return Err(self.err_require_double_colon_cold(line));
                     }
                     self.expect_term = true;
                     TokenKind::DoubleColon
@@ -1112,30 +1081,9 @@ impl Lexer {
             }
             '-' => {
                 // Check file test operator like `-e`, `-f`, `-d`, `-r`, `-w`, `-x`, `-s`, `-z`, `-l`, `-M`, `-A`, `-C`
-                if expect {
-                    if let Some(c) = self.peek_at(1) {
-                        if matches!(
-                            c,
-                            'e' | 'f' | 'd' | 'r' | 'w' | 'x' | 'o' | 'R' | 'W' | 'X' | 'O'
-                                | 'z' | 's' | 'l' | 'p' | 'S' | 'b' | 'c' | 't' | 'u' | 'g'
-                                | 'k' | 'T' | 'B' | 'M' | 'A' | 'C'
-                        ) {
-                            let after = self.peek_at(2);
-                            let is_boundary = match after {
-                                None => true,
-                                Some(ac) => !ac.is_ascii_alphanumeric() && ac != '_',
-                            };
-                            if is_boundary {
-                                self.bump();
-                                self.bump();
-                                self.expect_term = true;
-                                self.prev_word = None;
-                                return Ok(Token {
-                                    kind: TokenKind::FileTest(c),
-                                    line,
-                                });
-                            }
-                        }
+                if expect && self.peek_at(1).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    if let Some(ft) = self.try_lex_filetest_cold() {
+                        return Ok(Token { kind: ft, line });
                     }
                 }
                 self.bump();
@@ -1634,40 +1582,9 @@ impl Lexer {
                 }
             }
             '<' => {
-                if expect
-                    && self.peek_at(1) == Some('<')
-                    && self.peek_at(2) == Some('>')
-                    && self.peek_at(3) == Some('>')
-                {
-                    self.bump();
-                    self.bump();
-                    self.bump();
-                    self.bump();
-                    self.prev_word = None;
-                    self.expect_term = false;
-                    return Ok(Token {
-                        kind: TokenKind::Diamond("\x00DOUBLE_DIAMOND".to_owned()),
-                        line,
-                    });
-                }
                 if self.peek_at(1) == Some('<') {
-                    // Check heredoc vs bitshift `<<` (also allow quoted/unquoted heredoc after bareword sub / indirect FH / scalar FH)
-                    let last_kind = self.tokens.last().map(|t| &t.kind);
-                    let allow_unexpect_heredoc = !expect
-                        && ((matches!(last_kind, Some(TokenKind::Ident(_) | TokenKind::VarScalar(_)))
-                            && self.looks_like_quoted_alpha_heredoc())
-                            || ((matches!(last_kind, Some(TokenKind::Ident(_) | TokenKind::RBrace))
-                                || (matches!(last_kind, Some(TokenKind::VarScalar(_)))
-                                    && was_indirect_var))
-                                && self.looks_like_unquoted_heredoc_with_term()));
-                    if (expect && self.looks_like_heredoc()) || allow_unexpect_heredoc {
-                        let placeholder = self.read_heredoc_header()?;
-                        self.expect_term = false;
-                        self.prev_word = None;
-                        return Ok(Token {
-                            kind: TokenKind::Str(placeholder),
-                            line,
-                        });
+                    if let Some(tok) = self.try_lex_double_lt_heredoc_cold(expect, was_indirect_var, line)? {
+                        return Ok(tok);
                     }
                     self.bump();
                     self.bump();
@@ -1759,14 +1676,7 @@ impl Lexer {
                     TokenKind::Str(raw)
                 }
             }
-            '`' => {
-                let raw = self.read_delimited_raw('`', '`', true)?;
-                self.expect_term = false;
-                self.prev_word = None;
-                let mut parts = tokenize_interp_str(&raw);
-                self.extract_heredocs_in_interp_parts(&mut parts);
-                TokenKind::Qx(parts)
-            }
+            '`' => self.lex_backtick_qx()?,
             '0'..='9' => {
                 let num = self.lex_number()?;
                 self.expect_term = false;
@@ -1777,39 +1687,176 @@ impl Lexer {
                 let tok = self.lex_word_or_quotelike(expect)?;
                 tok
             }
-            other => {
-                let code = other as u32;
-                if self.signatures_mode && code >= 0x80 && self.is_in_sub_signature_param_start() {
-                    self.bump();
-                    self.expect_term = false;
-                    self.prev_word = None;
-                    return Ok(Token {
-                        kind: TokenKind::Ident(other.to_string()),
-                        line,
-                    });
-                }
-                if self.utf8_from_hint_h && (0x80..=0xFF).contains(&code) {
-                    return Err(self.format_malformed_utf8_err(code as u8, line));
-                }
-                let mut ls = self.pos;
-                while ls > 0 && self.chars[ls - 1] != '\n' {
-                    ls -= 1;
-                }
-                let before: String = self.chars[ls..self.pos].iter().collect();
-                let col = self.pos - ls + 1;
-                let hex = if (self.utf8_mode && (code == 0 || code >= 0x80)) || code > 0xFF {
-                    format!("\\x{{{:x}}}", code)
-                } else {
-                    format!("\\x{:02X}", code)
-                };
-                return Err(format!(
-                    "Unrecognized character {}; marked by <-- HERE after {}<-- HERE near column {} at - line {}.",
-                    hex, before, col, line
-                ));
-            }
+            other => return self.lex_unrecognized_char(other, line),
         };
 
         Ok(Token { kind, line })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn err_require_double_colon_cold(&mut self, line: u32) -> String {
+        let name = self.read_qualified_ident();
+        format!(
+            "Bareword in require must not start with a double-colon: ::{} at - line {}.",
+            name, line
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_lex_double_lt_heredoc_cold(
+        &mut self,
+        expect: bool,
+        was_indirect_var: bool,
+        line: u32,
+    ) -> Result<Option<Token>, String> {
+        if expect
+            && self.peek_at(2) == Some('>')
+            && self.peek_at(3) == Some('>')
+        {
+            self.bump();
+            self.bump();
+            self.bump();
+            self.bump();
+            self.prev_word = None;
+            self.expect_term = false;
+            return Ok(Some(Token {
+                kind: TokenKind::Diamond("\x00DOUBLE_DIAMOND".to_owned()),
+                line,
+            }));
+        }
+        let last_kind = self.tokens.last().map(|t| &t.kind);
+        let allow_unexpect_heredoc = !expect
+            && ((matches!(last_kind, Some(TokenKind::Ident(_) | TokenKind::VarScalar(_)))
+                && self.looks_like_quoted_alpha_heredoc())
+                || ((matches!(last_kind, Some(TokenKind::Ident(_) | TokenKind::RBrace))
+                    || (matches!(last_kind, Some(TokenKind::VarScalar(_)))
+                        && was_indirect_var))
+                    && self.looks_like_unquoted_heredoc_with_term()));
+        if (expect && self.looks_like_heredoc()) || allow_unexpect_heredoc {
+            let placeholder = self.read_heredoc_header()?;
+            self.expect_term = false;
+            self.prev_word = None;
+            return Ok(Some(Token {
+                kind: TokenKind::Str(placeholder),
+                line,
+            }));
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_lex_filetest_cold(&mut self) -> Option<TokenKind> {
+        let c = self.peek_at(1)?;
+        if matches!(
+            c,
+            'e' | 'f' | 'd' | 'r' | 'w' | 'x' | 'o' | 'R' | 'W' | 'X' | 'O'
+                | 'z' | 's' | 'l' | 'p' | 'S' | 'b' | 'c' | 't' | 'u' | 'g'
+                | 'k' | 'T' | 'B' | 'M' | 'A' | 'C'
+        ) {
+            let is_boundary = match self.peek_at(2) {
+                None => true,
+                Some(ac) => !ac.is_ascii_alphanumeric() && ac != '_',
+            };
+            if is_boundary {
+                self.bump();
+                self.bump();
+                self.expect_term = true;
+                self.prev_word = None;
+                return Some(TokenKind::FileTest(c));
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_lex_package_version(&mut self) -> Option<Token> {
+        if self.tokens.len() > 2
+            && !matches!(
+                self.tokens[self.tokens.len() - 3].kind,
+                TokenKind::Semi
+                    | TokenKind::LBrace
+                    | TokenKind::RBrace
+                    | TokenKind::Colon
+                    | TokenKind::LineFile(_)
+            )
+        {
+            return None;
+        }
+        let ch = self.peek()?;
+        if matches!(ch, ';' | '{' | '}' | ')' | ',' | '#')
+            || (ch == '=' && self.peek_at(1) == Some('>'))
+        {
+            return None;
+        }
+        let vline = self.line;
+        let mut raw = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_whitespace() || matches!(c, ';' | '{' | '}' | ')' | ',' | '#') {
+                break;
+            }
+            raw.push(c);
+            self.bump();
+        }
+        self.expect_term = false;
+        self.prev_word = None;
+        Some(Token {
+            kind: TokenKind::PackageVersion(raw),
+            line: vline,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn lex_backtick_qx(&mut self) -> Result<TokenKind, String> {
+        let raw = self.read_delimited_raw('`', '`', true)?;
+        self.expect_term = false;
+        self.prev_word = None;
+        let mut parts = tokenize_interp_str(&raw);
+        self.extract_heredocs_in_interp_parts(&mut parts);
+        Ok(TokenKind::Qx(parts))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn lex_unrecognized_char(&mut self, other: char, line: u32) -> Result<Token, String> {
+        let code = other as u32;
+        if self.signatures_mode && code >= 0x80 && self.is_in_sub_signature_param_start() {
+            self.bump();
+            self.expect_term = false;
+            self.prev_word = None;
+            return Ok(Token {
+                kind: TokenKind::Ident(other.to_string()),
+                line,
+            });
+        }
+        if self.utf8_from_hint_h && (0x80..=0xFF).contains(&code) {
+            return Err(self.format_malformed_utf8_err(code as u8, line));
+        }
+        let mut ls = self.pos;
+        while ls > 0 && self.chars[ls - 1] != '\n' {
+            ls -= 1;
+        }
+        let before: String = self.chars[ls..self.pos].iter().collect();
+        let col = self.pos - ls + 1;
+        let hex = if (self.utf8_mode && (code == 0 || code >= 0x80)) || code > 0xFF {
+            format!("\\x{{{:x}}}", code)
+        } else {
+            format!("\\x{:02X}", code)
+        };
+        Err(format!(
+            "Unrecognized character {}; marked by <-- HERE after {}<-- HERE near column {} at - line {}.",
+            hex, before, col, line
+        ))
     }
 
     fn lex_number(&mut self) -> Result<TokenKind, String> {
@@ -3570,7 +3617,6 @@ impl Lexer {
     }
 
     #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn read_diamond(&mut self) -> Result<String, String> {
         let dline = self.line;

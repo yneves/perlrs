@@ -3585,6 +3585,17 @@ fn wave2_round5_unicode_props_signatures_and_utf8_warnings() {
             ), "\n";
         "#,
     );
+    // Explicitly assert zero stderr for `no warnings 'utf8'; print "\x{30cd}\n";` (GAP-14)
+    let out = Command::new(PERLRS_BIN)
+        .args(["-e", r#"no warnings 'utf8'; print "\x{30cd}\n";"#])
+        .output()
+        .expect("failed to run perlrs");
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "",
+        "expected zero stderr with `no warnings 'utf8'`"
+    );
 }
 
 #[test]

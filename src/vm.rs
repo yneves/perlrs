@@ -889,7 +889,6 @@ fn exec_bitand_bigint(regs: &mut [Value], dst: Reg, va: Value, vb: Value, heap: 
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
 fn compile_and_cache_jit_loop<'a>(
     jit_loops: &'a mut FxHashMap<(usize, usize), Option<CompiledLoop>>,
     fid: usize,
@@ -2032,7 +2031,15 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn run_source_in_file(&mut self, source: &str, file_name: &str, pkg: SymId) -> VmResult<Value> {
-        let override_name = self.resolve_inc_override_filename(file_name);
+        let override_name = if file_name != "-e"
+            && !file_name.starts_with('<')
+            && !file_name.starts_with("(eval")
+            && self.get_global_hash_opt(SymId::MAIN, SymId::INC).is_some()
+        {
+            self.resolve_inc_override_filename(file_name)
+        } else {
+            None
+        };
         let eff_file = override_name.as_deref().unwrap_or(file_name);
         if !file_name.starts_with('<') && !file_name.starts_with("(eval") && self.has_inc(file_name) {
             let empty = Value::from_small_str("").unwrap();
@@ -3029,12 +3036,7 @@ impl Vm {
         }
         if sig_name.starts_with("__") {
             let escaped = sig_name.replace('\0', "\\0");
-            return Err(format!(
-                "No such hook: {} at {} line {}.\n",
-                escaped,
-                self.current_file(),
-                self.current_line()
-            ));
+            return Err(self.err_at_cur_parts("No such hook: ", &escaped, ""));
         }
         let Some(sig_num) = crate::platform::sig_name_to_num(sig_name) else {
             if val.is_defined(&self.heap) {
@@ -3049,12 +3051,7 @@ impl Vm {
                         .is_truthy(&self.heap);
                 if warn_on {
                     let escaped = sig_name.replace('\0', "\\0");
-                    let msg = format!(
-                        "No such signal: SIG{} at {} line {}.\n",
-                        escaped,
-                        self.current_file(),
-                        self.current_line()
-                    );
+                    let msg = self.err_at_cur_parts("No such signal: SIG", &escaped, "");
                     let _ = self.emit_runtime_warning(msg);
                 }
             }
@@ -3576,7 +3573,6 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn set_perl_sub_at(&mut self, pkg: SymId, name: SymId, func_id: u32, line: u32) {
         if self.stashes.contains_key(&(pkg, name)) {
             self.warn_perl_redefine_if_needed(pkg, name, func_id, line);
@@ -4815,7 +4811,6 @@ impl Vm {
         self.ensure_global_scalar_cell(pkg, short)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn set_sub_val(&mut self, pkg: SymId, name: SymId, code: Value) {
         if name == SymId::DESTROY || name == SymId::AUTOLOAD {
             self.heap.has_any_destroy = true;
@@ -5119,6 +5114,40 @@ impl Vm {
 
     pub fn caller_context(&self) -> Context {
         self.frames.last().map(|f| f.call_ctx).unwrap_or(Context::Void)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub(crate) fn err_strict_ref(&self, s: &str, kind: &str) -> String {
+        format!("Can't use string (\"{}\") as a {} ref while \"strict refs\" in use at {} line {}.\n", s, kind, self.current_file(), self.current_line())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub(crate) fn err_at_cur(&self, msg: &str) -> String {
+        self.err_at(msg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub(crate) fn err_at_cur_parts(&self, prefix: &str, arg: &str, suffix: &str) -> String {
+        format!("{}{}{} at {} line {}.\n", prefix, arg, suffix, self.current_file(), self.current_line())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn err_undef_sub(&self, pkg: SymId, name: SymId) -> String {
+        format!(
+            "Undefined subroutine &{}::{} called at {} line {}.\n",
+            self.interner.resolve(pkg),
+            self.interner.resolve(name),
+            self.current_file(),
+            self.current_line()
+        )
     }
 
     pub fn current_line(&self) -> u32 {
@@ -6026,18 +6055,10 @@ impl Vm {
         }
         self.register_native_sub(int_pkg, sv_ro, |vm, args, _ctx| {
             let Some(&target) = args.first() else {
-                return Err(format!(
-                    "Usage: Internals::SvREADONLY(SCALAR[, ON]) at {} line {}.\n",
-                    vm.current_file(),
-                    vm.current_line()
-                ));
+                return Err(vm.err_at_cur("Usage: Internals::SvREADONLY(SCALAR[, ON])"));
             };
             if args.len() > 2 || target.as_ref_target(&vm.heap).is_none() {
-                return Err(format!(
-                    "Usage: Internals::SvREADONLY(SCALAR[, ON]) at {} line {}.\n",
-                    vm.current_file(),
-                    vm.current_line()
-                ));
+                return Err(vm.err_at_cur("Usage: Internals::SvREADONLY(SCALAR[, ON])"));
             }
             let id = target.as_ref_target(&vm.heap).unwrap();
             let lv_hash_key = match vm.heap.get(id) {
@@ -6076,25 +6097,13 @@ impl Vm {
         let sv_rc = self.interner.intern("SvREFCNT");
         self.register_native_sub(int_pkg, sv_rc, |vm, args, _ctx| {
             let Some(&target) = args.first() else {
-                return Err(format!(
-                    "Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT]) at {} line {}.\n",
-                    vm.current_file(),
-                    vm.current_line()
-                ));
+                return Err(vm.err_at_cur("Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT])"));
             };
             let Some(id) = target.as_blessable_or_target(&vm.heap) else {
-                return Err(format!(
-                    "Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT]) at {} line {}.\n",
-                    vm.current_file(),
-                    vm.current_line()
-                ));
+                return Err(vm.err_at_cur("Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT])"));
             };
             if args.len() > 2 {
-                return Err(format!(
-                    "Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT]) at {} line {}.\n",
-                    vm.current_file(),
-                    vm.current_line()
-                ));
+                return Err(vm.err_at_cur("Usage: Internals::SvREFCNT(SCALAR[, REFCOUNT])"));
             }
             let rc = vm.heap.effective_refcnt(id) as i64;
             Ok(Value::from_i48_unchecked(rc.max(1)))
@@ -6106,11 +6115,7 @@ impl Vm {
                     .as_ref_target(&vm.heap)
                     .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Hash(_))));
             if !is_hash_ref {
-                return Err(format!(
-                    "Usage: Internals::hv_clear_placeholders(hv) at {} line {}.\n",
-                    vm.current_file(),
-                    vm.current_line()
-                ));
+                return Err(vm.err_at_cur("Usage: Internals::hv_clear_placeholders(hv)"));
             }
             Ok(Value::UNDEF)
         });
@@ -6149,13 +6154,7 @@ impl Vm {
             self.heap.release(sv);
             return self.call_value(al, args, ctx);
         }
-        Err(format!(
-            "Undefined subroutine &{}::{} called at {} line {}.\n",
-            self.interner.resolve(pkg),
-            self.interner.resolve(name),
-            self.current_file(),
-            self.current_line()
-        ))
+        Err(self.err_undef_sub(pkg, name))
     }
 
     pub fn call_value(&mut self, callee: Value, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
@@ -6165,13 +6164,7 @@ impl Vm {
                 if let Some(cv) = g.code {
                     return self.call_value(cv, args, ctx);
                 }
-                return Err(format!(
-                    "Undefined subroutine &{}::{} called at {} line {}.\n",
-                    self.interner.resolve(g.package),
-                    self.interner.resolve(g.name),
-                    self.current_file(),
-                    self.current_line()
-                ));
+                return Err(self.err_undef_sub(g.package, g.name));
             }
             _ => {
                 if !callee.is_undef() && callee.as_ref_target(&self.heap).is_none() {
@@ -6181,12 +6174,7 @@ impl Vm {
                         .last()
                         .is_some_and(|f| (f.warnings_mask & warn_flags::STRICT_REFS) != 0);
                     if strict_refs {
-                        return Err(format!(
-                            "Can't use string (\"{}\") as a subroutine ref while \"strict refs\" in use at {} line {}.\n",
-                            raw_name,
-                            self.current_file(),
-                            self.current_line()
-                        ));
+                        return Err(self.err_strict_ref(&raw_name, "subroutine"));
                     }
                     if !raw_name.is_empty() {
                         let normalized = raw_name.replace('\'', "::");
@@ -9041,6 +9029,17 @@ impl Vm {
                                 break Some(cur_op);
                             }
                             let kv = regs[key as usize];
+                            let kv = if let Some(ki) = kv.as_inline_int() {
+                                let mut buf = [0u8; 24];
+                                let len = write_i64_at_ptr(ki, buf.as_mut_ptr());
+                                if len <= 6 {
+                                    unsafe { Value::from_small_bytes_unchecked(&buf[..len]) }
+                                } else {
+                                    kv
+                                }
+                            } else {
+                                kv
+                            };
                             let tv = regs[target as usize];
                             let vv = regs[val as usize];
                             if let Some(id) = tv.as_heap() {
@@ -10322,6 +10321,17 @@ impl Vm {
                                 break Some(cur_op);
                             }
                             let kv = regs[key as usize];
+                            let kv = if let Some(ki) = kv.as_inline_int() {
+                                let mut buf = [0u8; 24];
+                                let len = write_i64_at_ptr(ki, buf.as_mut_ptr());
+                                if len <= 6 {
+                                    unsafe { Value::from_small_bytes_unchecked(&buf[..len]) }
+                                } else {
+                                    kv
+                                }
+                            } else {
+                                kv
+                            };
                             let tv = regs[target as usize];
                             if let Some(id) = tv.as_heap() {
                                 if id == sig_hash_id || heap.resolve_hash_id(id) == Some(sig_hash_id) {
@@ -12300,6 +12310,15 @@ impl Vm {
                             }
                             break Some(cur_op);
                         }
+                        Op::SetPackage { pkg } => {
+                            frames[fidx].package = pkg;
+                            self.current_pkg = pkg;
+                            continue;
+                        }
+                        Op::SetWarnings { mask } => {
+                            frames[fidx].warnings_mask = mask;
+                            continue;
+                        }
                         Op::BlessConst { dst, obj, pkg } => {
                             if !self.readonly_ids.is_empty() {
                                 break Some(cur_op);
@@ -12877,7 +12896,42 @@ impl Vm {
             }
 
             let mut host_return = false;
-            let step_res = self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return);
+            let step_res = if let Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx } = op {
+                if (id == BuiltinId::Print as u16
+                    || id == BuiltinId::Say as u16
+                    || id == BuiltinId::Bless as u16
+                    || id == BuiltinId::Shift as u16)
+                    && self.overloads.is_empty()
+                    && self.tied_scalars.is_empty()
+                    && self.tied_arrays.is_empty()
+                    && self.tied_handles.is_empty()
+                    && self.anonymized_stashes.is_empty()
+                    && self.isa_array_ids.is_empty()
+                    && !self.has_sig_handlers
+                {
+                    let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
+                    if eff_ctx != Context::List {
+                        let bid = BuiltinId::from_u16(id).unwrap();
+                        let mut args = std::mem::take(&mut self.list_buf);
+                        let res = builtins::call_builtin(self, bid, args.clone(), None, eff_ctx);
+                        for a in args.drain(..) {
+                            if a.is_heap() {
+                                self.heap.release(a);
+                            }
+                        }
+                        if self.list_buf.is_empty() && args.capacity() > self.list_buf.capacity() {
+                            self.list_buf = args;
+                        }
+                        res.map(|val| self.set_reg_owned(base, dst, val))
+                    } else {
+                        self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return)
+                    }
+                } else {
+                    self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return)
+                }
+            } else {
+                self.exec_slow_op(op, fidx, fid, ip, base, &mut last_ret, &mut host_return)
+            };
 
             if host_return {
                 return Ok(last_ret);
@@ -17048,24 +17102,18 @@ impl Vm {
             || lookup_pkg == SymId::UNIVERSAL
             || self.stashes.keys().any(|&(p, _)| p == lookup_pkg)
             || self.heap.has_blessed_pkg(lookup_pkg);
-        if exists {
-            format!(
-                "Can't locate object method \"{}\" via package \"{}\" at {} line {}.\n",
-                meth_s,
-                pkg_s,
-                self.current_file(),
-                self.current_line()
-            )
-        } else {
-            format!(
-                "Can't locate object method \"{}\" via package \"{}\" (perhaps you forgot to load \"{}\"?) at {} line {}.\n",
-                meth_s,
-                pkg_s,
-                pkg_s,
-                self.current_file(),
-                self.current_line()
-            )
+        let mut msg = String::with_capacity(meth_s.len() + pkg_s.len() * 2 + 96);
+        msg.push_str("Can't locate object method \"");
+        msg.push_str(meth_s);
+        msg.push_str("\" via package \"");
+        msg.push_str(pkg_s);
+        msg.push('"');
+        if !exists {
+            msg.push_str(" (perhaps you forgot to load \"");
+            msg.push_str(pkg_s);
+            msg.push_str("\"?)");
         }
+        self.err_at(&msg)
     }
 
     #[cold]
@@ -18872,12 +18920,7 @@ impl Vm {
                         return Err(self.err_at("Can't use an undefined value as a symbol reference"));
                     }
                     let ns = v.to_perl_string(&self.heap, &self.interner).into_owned();
-                    return Err(format!(
-                        "Can't use string (\"{}\") as a symbol ref while \"strict refs\" in use at {} line {}.\n",
-                        ns,
-                        self.current_file(),
-                        self.current_line()
-                    ));
+                    return Err(self.err_strict_ref(&ns, "symbol"));
                 }
                 let ns = v.to_perl_string(&self.heap, &self.interner).into_owned();
                 let cur_pkg = self.frame_at(fidx).package;
@@ -18929,12 +18972,7 @@ impl Vm {
             } else if !v.is_undef() {
                 let ns = v.to_perl_string(&self.heap, &self.interner).into_owned();
                 if (self.frame_at(fidx).warnings_mask & warn_flags::STRICT_REFS) != 0 {
-                    return Err(format!(
-                        "Can't use string (\"{}\") as a SCALAR ref while \"strict refs\" in use at {} line {}.\n",
-                        ns,
-                        self.current_file(),
-                        self.current_line()
-                    ));
+                    return Err(self.err_strict_ref(&ns, "SCALAR"));
                 }
                 let cid = self.resolve_symbolic_scalar_cell(&ns);
                 let out = self.heap.cell_get(cid);
@@ -18997,12 +19035,7 @@ impl Vm {
                 && (self.frame_at(fidx).warnings_mask & warn_flags::STRICT_REFS) != 0
             {
                 let kind = if sigil == GlobalSigil::Array { "an ARRAY" } else { "a HASH" };
-                return Err(format!(
-                    "Can't use an undefined value as {} reference at {} line {}.\n",
-                    kind,
-                    self.current_file(),
-                    self.current_line()
-                ));
+                return Err(self.err_at_cur_parts("Can't use an undefined value as ", kind, " reference"));
             }
             let _ = &mut v;
             self.set_reg_owned(base, dst, Value::UNDEF);
@@ -19074,12 +19107,7 @@ impl Vm {
             .last()
             .is_some_and(|f| (f.warnings_mask & warn_flags::STRICT_REFS) != 0);
         if strict_refs {
-            return Err(format!(
-                "Can't use string (\"{}\") as an ARRAY ref while \"strict refs\" in use at {} line {}.\n",
-                ns,
-                self.current_file(),
-                self.current_line()
-            ));
+            return Err(self.err_at_cur_parts("Can't use string (\"", &ns, "\") as an ARRAY ref while \"strict refs\" in use"));
         }
         let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
             let p = &ns[..pos];
@@ -19419,12 +19447,7 @@ impl Vm {
             .last()
             .is_some_and(|f| (f.warnings_mask & warn_flags::STRICT_REFS) != 0);
         if strict_refs {
-            return Err(format!(
-                "Can't use string (\"{}\") as a HASH ref while \"strict refs\" in use at {} line {}.\n",
-                ns,
-                self.current_file(),
-                self.current_line()
-            ));
+            return Err(self.err_strict_ref(&ns, "HASH"));
         }
         let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
             let p = &ns[..pos];
@@ -19822,20 +19845,11 @@ impl Vm {
                             self.subs[cf_fid].loop_table.iter().any(|e| e.label == label)
                         });
                         if exists_outer {
-                            return Err(format!(
-                                "Can't \"goto\" out of a pseudo block at {} line {}.\n",
-                                self.current_file(),
-                                self.current_line()
-                            ));
+                            return Err(self.err_at("Can't \"goto\" out of a pseudo block"));
                         }
                     }
                 }
-                return Err(format!(
-                    "Can't find label {} at {} line {}.\n",
-                    self.interner.resolve(label),
-                    self.current_file(),
-                    self.current_line()
-                ));
+                return Err(self.err_at_cur_parts("Can't find label ", self.interner.resolve(label), ""));
             }
         } else {
             for fi in (min_fi..=fidx).rev() {
@@ -19906,7 +19920,7 @@ impl Vm {
         }
         let kw = match kind { 0 => "last", 1 => "next", _ => "redo" };
         let msg = if label == SymId::EMPTY {
-            format!("Can't \"{}\" outside a loop block at {} line {}.\n", kw, self.current_file(), self.current_line())
+            self.err_at_cur_parts("Can't \"", kw, "\" outside a loop block")
         } else {
             format!("Label not found for \"{} {}\" at {} line {}.\n", kw, self.interner.resolve(label), self.current_file(), self.current_line())
         };
@@ -19958,12 +19972,7 @@ impl Vm {
                 let _ = crate::stdlib::require_module(self, "IO::File");
                 Ok(self.interner.intern("IO::File"))
             }
-            _ => Err(format!(
-                "Can't call method \"{}\" on unblessed reference at {} line {}.\n",
-                method_name_str,
-                self.current_file(),
-                self.current_line()
-            )),
+            _ => Err(self.err_at_cur_parts("Can't call method \"", method_name_str, "\" on unblessed reference")),
         }
     }
 
@@ -20371,12 +20380,7 @@ impl Vm {
                 None if matches!(self.heap.get(tid), Some(HeapObj::Regex(_))) => {
                     self.interner.intern("Regexp")
                 }
-                None => return Err(format!(
-                    "Can't call method \"{}\" on unblessed reference at {} line {}.\n",
-                    mname,
-                    self.current_file(),
-                    self.current_line()
-                )),
+                None => return Err(self.err_at_cur_parts("Can't call method \"", &mname, "\" on unblessed reference")),
             }
         } else {
             let s = inv.to_perl_string(&self.heap, &self.interner).into_owned();
@@ -21303,12 +21307,7 @@ impl Vm {
                         self.heap.release(ov);
                     }
                     let kind = if sigil == GlobalSigil::Array { "an ARRAY" } else { "a HASH" };
-                    return Err(format!(
-                        "Can't use an undefined value as {} reference at {} line {}.\n",
-                        kind,
-                        self.current_file(),
-                        self.current_line()
-                    ));
+                return Err(self.err_at_cur_parts("Can't use an undefined value as ", kind, " reference"));
                 }
                 None
             } else {
@@ -21703,12 +21702,7 @@ impl Vm {
             if tv.is_small_str() || matches!(tv.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))) {
                 let ns = tv.to_perl_string(&self.heap, &self.interner).into_owned();
                 if self.frames.last().is_some_and(|f| (f.warnings_mask & warn_flags::STRICT_REFS) != 0) {
-                    return Err(format!(
-                        "Can't use string (\"{}\") as a SCALAR ref while \"strict refs\" in use at {} line {}.\n",
-                        ns,
-                        self.current_file(),
-                        self.current_line()
-                    ));
+                    return Err(self.err_strict_ref(&ns, "SCALAR"));
                 }
                 let cid = self.resolve_symbolic_scalar_cell(&ns);
                 self.heap.cell_set(cid, vv);
@@ -21968,12 +21962,7 @@ impl Vm {
             let ns = tv.to_perl_string(&self.heap, &self.interner).into_owned();
             if self.frames.last().is_some_and(|f| (f.warnings_mask & warn_flags::STRICT_REFS) != 0) {
                 if let Some(ov) = ov_opt { self.heap.release(ov); }
-                return Err(format!(
-                    "Can't use string (\"{}\") as a SCALAR ref while \"strict refs\" in use at {} line {}.\n",
-                    ns,
-                    self.current_file(),
-                    self.current_line()
-                ));
+                return Err(self.err_strict_ref(&ns, "SCALAR"));
             }
             let cid = self.resolve_symbolic_scalar_cell(&ns);
             self.heap.cell_set(cid, vv);
@@ -23481,7 +23470,15 @@ impl Vm {
             }
         }
         let p_sym = self.interner.intern("^P");
-        let debug_flags = self.get_global_scalar(SymId::MAIN, p_sym).to_i64(&self.heap);
+        let debug_flags = self
+            .stashes
+            .get(&(SymId::MAIN, p_sym))
+            .copied()
+            .and_then(|gid| match self.heap.get(gid) {
+                Some(HeapObj::Glob(g)) => g.scalar.map(|cid| self.heap.cell_get(cid).to_i64(&self.heap)),
+                _ => None,
+            })
+            .unwrap_or(0);
         let retain_eval_lines = (debug_flags & (0x02 | 0x20 | 0x400 | 0x800 | 0x1000)) != 0;
         let eval_num_preview = self.eval_seq + 1;
         let eval_debug_name = if retain_eval_lines {
@@ -23492,16 +23489,23 @@ impl Vm {
             None
         };
         let subs_before = self.subs.len();
-        let saved_live_hints = self.snapshot_live_hints();
+        let saved_live_hints = if !self.hint_snapshots.is_empty() {
+            let s = self.snapshot_live_hints();
+            if let Some(slot) = self.frame_hint_slot(fidx) {
+                self.apply_hint_snapshot_to_live(slot);
+            }
+            Some(s)
+        } else {
+            None
+        };
         let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
-        if let Some(slot) = self.frame_hint_slot(fidx) {
-            self.apply_hint_snapshot_to_live(slot);
-        }
         let prev_eval_upvals = std::mem::replace(&mut self.eval_begin_upvals, env_upvals.clone());
         let compile_res =
             self.compile_eval_str_with_env_utf8_ctx(&code, pkg, &env_names, caller_utf8, eff_ctx);
         self.eval_begin_upvals = prev_eval_upvals;
-        self.restore_and_release_live_hints(saved_live_hints);
+        if let Some(saved) = saved_live_hints {
+            self.restore_and_release_live_hints(saved);
+        }
         match compile_res {
             Ok(eval_fid) => {
                 if let Some(ref ename) = eval_debug_name {
@@ -23846,7 +23850,15 @@ impl Vm {
         pkg: SymId,
         ctx: Context,
     ) -> VmResult<Value> {
-        let override_name = self.resolve_inc_override_filename(file_name);
+        let override_name = if file_name != "-e"
+            && !file_name.starts_with('<')
+            && !file_name.starts_with("(eval")
+            && self.get_global_hash_opt(SymId::MAIN, SymId::INC).is_some()
+        {
+            self.resolve_inc_override_filename(file_name)
+        } else {
+            None
+        };
         let eff_file = override_name.as_deref().unwrap_or(file_name);
         let p_sym = self.interner.intern("^P");
         let debug_flags = self.get_global_scalar(SymId::MAIN, p_sym).to_i64(&self.heap);
@@ -26002,11 +26014,7 @@ fn merge_regex_flags(base: RegexFlags, extra: RegexFlags) -> RegexFlags {
 }
 
 fn undef_sub_stub(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Err(format!(
-        "Undefined subroutine called at {} line {}.\n",
-        vm.current_file(),
-        vm.current_line()
-    ))
+    Err(vm.err_at_cur("Undefined subroutine called"))
 }
 
 #[cold]
@@ -26135,11 +26143,7 @@ fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
 
 fn universal_does(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() {
-        return Err(format!(
-            "Usage: UNIVERSAL::DOES(invocant, role) at {} line {}.\n",
-            vm.current_file(),
-            vm.current_line()
-        ));
+        return Err(vm.err_at_cur("Usage: UNIVERSAL::DOES(invocant, role)"));
     }
     let inv = args[0];
     if let Some(tid) = inv.as_blessable_or_target(&vm.heap) {
@@ -29807,7 +29811,6 @@ fn fast_deref_lvalue_elem(heap: &Heap, mut id: GcId) -> Option<Value> {
     None
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
 fn sub_may_write_arg_lvalue(sub: &CompiledSub) -> bool {
     sub.ops.iter().any(|op| {
         matches!(

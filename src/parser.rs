@@ -545,11 +545,7 @@ impl Parser {
         let res = (|| {
             self.expect(&TokenKind::LBrace, "'{'")?;
             if self.at(&TokenKind::RBracket) {
-                return Err(format!(
-                    "syntax error at {} line {}, near \"{{]\"\n",
-                    self.current_file,
-                    self.line()
-                ));
+                return Err(self.err_at_near("syntax error", self.line(), "{]"));
             }
             let stmts = self.parse_stmts(true)?;
             if self.at(&TokenKind::Eof) {
@@ -694,6 +690,585 @@ impl Parser {
         Ok(None)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_format_or_yada_stmt(&mut self, line: u32) -> Result<Stmt, String> {
+        if let TokenKind::FormatDecl(fb) = self.peek().kind.clone() {
+            let (name, body) = *fb;
+            self.bump();
+            let lines = self.parse_format_body(&body, line)?;
+            return Ok(Stmt {
+                kind: StmtKind::FormatDef { name, lines },
+                line,
+            });
+        }
+        if matches!(
+            self.peek_at(1).kind,
+            TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+        ) {
+            self.bump();
+            self.eat(&TokenKind::Semi);
+            return Ok(Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("die".to_owned()),
+                            line,
+                        }),
+                        args: vec![Expr {
+                            kind: ExprKind::Str("Unimplemented".to_owned()),
+                            line,
+                        }],
+                        filehandle: None,
+                    },
+                    line,
+                }),
+                line,
+            });
+        }
+        Err(format!("syntax error at line {}, near \"...\"", line))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_phase_block_stmt(&mut self, line: u32) -> Result<Stmt, String> {
+        let phase = match self.bump().kind {
+            TokenKind::Ident(s) => s,
+            _ => unreachable!(),
+        };
+        let body = self.parse_block()?;
+        if phase == "BEGIN" {
+            let mut eval_strs: Vec<String> = Vec::new();
+            #[cold]
+            #[inline(never)]
+            fn collect_eval_use_strs(e: &Expr, out: &mut Vec<String>) {
+                match &e.kind {
+                    ExprKind::EvalStr(inner) => {
+                        if let ExprKind::Str(s) = &inner.kind {
+                            out.push(s.clone());
+                        }
+                    }
+                    ExprKind::Unary { operand, .. } => collect_eval_use_strs(operand, out),
+                    ExprKind::Binary { lhs, rhs, .. } => {
+                        collect_eval_use_strs(lhs, out);
+                        collect_eval_use_strs(rhs, out);
+                    }
+                    ExprKind::Call { args, .. } => {
+                        for a in args {
+                            collect_eval_use_strs(a, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for st in &body {
+                let mut req_path = None;
+                if let StmtKind::Expr(e) = &st.kind {
+                    collect_eval_use_strs(e, &mut eval_strs);
+                    if let ExprKind::Require(inner) = &e.kind {
+                        if let ExprKind::Str(p) = &inner.kind {
+                            req_path = Some(p.clone());
+                        }
+                    }
+                } else if let StmtKind::Modifier { stmt, expr, .. } = &st.kind {
+                    collect_eval_use_strs(expr, &mut eval_strs);
+                    if let StmtKind::Expr(e) = &stmt.kind {
+                        collect_eval_use_strs(e, &mut eval_strs);
+                        if let ExprKind::Require(inner) = &e.kind {
+                            if let ExprKind::Str(p) = &inner.kind {
+                                req_path = Some(p.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(path) = req_path {
+                    if path.ends_with(".pl") || path.ends_with(".pm") {
+                        if let Ok(src) = std::fs::read_to_string(&path).or_else(|_| {
+                            std::fs::read_to_string(format!("t/{}", path.trim_start_matches("./")))
+                        }) {
+                            for (name, proto_opt) in extract_file_sub_protos(&src) {
+                                self.declared_subs.insert(name.clone());
+                                let fq = format!("main::{}", name);
+                                self.declared_subs.insert(fq.clone());
+                                if let Some(proto) = proto_opt {
+                                    self.sub_protos.entry(name).or_insert_with(|| proto.clone());
+                                    self.sub_protos.entry(fq).or_insert(proto);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for es in eval_strs {
+                if let Some(pos) = es.find("qw(") {
+                    let rest = &es[pos + 3..];
+                    if let Some(end) = rest.find(')') {
+                        for tok in rest[..end].split_whitespace() {
+                            if !tok.is_empty()
+                                && !tok.starts_with(':')
+                                && !tok.starts_with('-')
+                                && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            {
+                                self.declared_subs.insert(tok.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if phase == "BEGIN" || phase == "UNITCHECK" {
+            self.begin_count += 1;
+        }
+        Ok(Stmt {
+            kind: StmtKind::PhaseBlock { phase, body },
+            line,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_special_sub_stmt(&mut self, line: u32) -> Result<Stmt, String> {
+        let name = match self.bump().kind {
+            TokenKind::Ident(s) => s,
+            _ => unreachable!(),
+        };
+        self.declared_subs.insert(name.clone());
+        let body = self.parse_block()?;
+        Ok(Stmt {
+            kind: StmtKind::SubDef {
+                name,
+                proto: None,
+                body,
+            },
+            line,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_primary_qx(&mut self, raw_parts: Vec<RawInterpPart>, line: u32) -> Result<Expr, String> {
+        self.bump();
+        let parts = self.convert_raw_interp(raw_parts, line)?;
+        let cmd = Expr {
+            kind: ExprKind::InterpStr(parts),
+            line,
+        };
+        Ok(Expr {
+            kind: ExprKind::Qx(Box::new(cmd)),
+            line,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_primary_lt(&mut self, line: u32) -> Result<Expr, String> {
+        self.bump();
+        if self.eat(&TokenKind::Gt) {
+            return Ok(Expr {
+                kind: ExprKind::Readline(None),
+                line,
+            });
+        }
+        if let TokenKind::VarScalar(name) = self.peek().kind.clone() {
+            if self.peek_at(1).kind == TokenKind::Gt {
+                self.bump();
+                self.bump();
+                return Ok(Expr {
+                    kind: ExprKind::Readline(Some(Box::new(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name,
+                        },
+                        line,
+                    }))),
+                    line,
+                });
+            }
+        }
+        if let TokenKind::Ident(fh) = self.peek().kind.clone() {
+            if self.peek_at(1).kind == TokenKind::Gt {
+                self.bump();
+                self.bump();
+                return Ok(Expr {
+                    kind: ExprKind::Readline(Some(Box::new(Expr {
+                        kind: ExprKind::Bareword(fh),
+                        line,
+                    }))),
+                    line,
+                });
+            }
+        }
+        let mut glob_pat = String::new();
+        while !self.at(&TokenKind::Gt) && !self.at(&TokenKind::Eof) {
+            let tok = self.bump();
+            match tok.kind {
+                TokenKind::Ident(s) => glob_pat.push_str(&s),
+                TokenKind::Star => glob_pat.push('*'),
+                TokenKind::Question => glob_pat.push('?'),
+                TokenKind::Dot => glob_pat.push('.'),
+                TokenKind::Slash => glob_pat.push('/'),
+                TokenKind::Minus => glob_pat.push('-'),
+                TokenKind::Tilde => glob_pat.push('~'),
+                TokenKind::VarScalar(v) => {
+                    glob_pat.push('$');
+                    glob_pat.push_str(&v);
+                }
+                TokenKind::Str(s) => glob_pat.push_str(&s),
+                TokenKind::Int(i) => glob_pat.push_str(&i.to_string()),
+                _ => {}
+            }
+        }
+        self.expect(&TokenKind::Gt, "'>'")?;
+        Ok(Expr {
+            kind: ExprKind::GlobLit(glob_pat),
+            line,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_parse_dollar_braced_cold(&mut self, line: u32) -> Result<Option<Expr>, String> {
+        if matches!(self.peek_at(1).kind, TokenKind::BitXor)
+            && matches!(self.peek_at(2).kind, TokenKind::Ident(_))
+        {
+            self.bump(); // {
+            self.bump(); // ^
+            let name = match self.bump().kind {
+                TokenKind::Ident(n) => format!("^{}", n),
+                _ => unreachable!(),
+            };
+            if self.eat(&TokenKind::LBracket) {
+                let idx = self.parse_expr(0)?;
+                self.expect(&TokenKind::RBracket, "']'")?;
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                return Ok(Some(Expr {
+                    kind: ExprKind::Index {
+                        target: Box::new(Expr {
+                            kind: ExprKind::Var { sigil: VarSigil::Array, name },
+                            line,
+                        }),
+                        index: Box::new(idx),
+                        is_hash: false,
+                        is_arrow: false,
+                    },
+                    line,
+                }));
+            }
+            if self.eat(&TokenKind::LBrace) {
+                let key = self.parse_hash_key_expr()?;
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                return Ok(Some(Expr {
+                    kind: ExprKind::Index {
+                        target: Box::new(Expr {
+                            kind: ExprKind::Var { sigil: VarSigil::Hash, name },
+                            line,
+                        }),
+                        index: Box::new(key),
+                        is_hash: true,
+                        is_arrow: false,
+                    },
+                    line,
+                }));
+            }
+            self.expect(&TokenKind::RBrace, "'}'")?;
+            return Ok(Some(Expr {
+                kind: ExprKind::Var {
+                    sigil: VarSigil::Scalar,
+                    name,
+                },
+                line,
+            }));
+        }
+        if matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+            && matches!(
+                self.peek_at(2).kind,
+                TokenKind::LBracket | TokenKind::LBrace | TokenKind::RBrace
+            )
+        {
+            let name = match self.peek_at(1).kind.clone() {
+                TokenKind::Ident(n) => n,
+                _ => unreachable!(),
+            };
+            self.bump(); // {
+            self.bump(); // ident
+            if self.eat(&TokenKind::LBracket) {
+                let idx = self.parse_expr(0)?;
+                self.expect(&TokenKind::RBracket, "']'")?;
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                return Ok(Some(Expr {
+                    kind: ExprKind::Index {
+                        target: Box::new(Expr {
+                            kind: ExprKind::Var { sigil: VarSigil::Array, name },
+                            line,
+                        }),
+                        index: Box::new(idx),
+                        is_hash: false,
+                        is_arrow: false,
+                    },
+                    line,
+                }));
+            }
+            if self.eat(&TokenKind::LBrace) {
+                let key = self.parse_hash_key_expr()?;
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                return Ok(Some(Expr {
+                    kind: ExprKind::Index {
+                        target: Box::new(Expr {
+                            kind: ExprKind::Var { sigil: VarSigil::Hash, name },
+                            line,
+                        }),
+                        index: Box::new(key),
+                        is_hash: true,
+                        is_arrow: false,
+                    },
+                    line,
+                }));
+            }
+            self.expect(&TokenKind::RBrace, "'}'")?;
+            return Ok(Some(Expr {
+                kind: ExprKind::Var {
+                    sigil: VarSigil::Scalar,
+                    name,
+                },
+                line,
+            }));
+        }
+        if matches!(self.peek_at(2).kind, TokenKind::RBrace) {
+            if let Some(punct_name) = braced_punct_var_name(&self.peek_at(1).kind) {
+                self.bump(); // {
+                self.bump(); // punct
+                self.bump(); // }
+                return Ok(Some(Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Scalar,
+                        name: punct_name,
+                    },
+                    line,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_primary_amp_cold(&mut self, line: u32) -> Result<Expr, String> {
+        if let TokenKind::Ident(name) = self.peek_at(1).kind.clone() {
+            self.bump();
+            self.bump();
+            Ok(Expr {
+                kind: ExprKind::Var {
+                    sigil: VarSigil::Code,
+                    name,
+                },
+                line,
+            })
+        } else if let TokenKind::VarScalar(name) = self.peek_at(1).kind.clone() {
+            self.bump();
+            self.bump();
+            Ok(Expr {
+                kind: ExprKind::Deref {
+                    sigil: VarSigil::Code,
+                    operand: Box::new(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name,
+                        },
+                        line,
+                    }),
+                },
+                line,
+            })
+        } else if matches!(
+            self.peek_at(1).kind,
+            TokenKind::LBrace | TokenKind::Dollar
+        ) {
+            self.bump();
+            let operand = self.parse_deref_operand()?;
+            Ok(Expr {
+                kind: ExprKind::Deref {
+                    sigil: VarSigil::Code,
+                    operand: Box::new(operand),
+                },
+                line,
+            })
+        } else {
+            let tok = self.bump();
+            Err(format!("Unexpected token {:?} at line {}", tok.kind, tok.line))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_primary_array_last_idx_cold(&mut self, name: String, line: u32) -> Result<Expr, String> {
+        self.bump();
+        if name == "\x00DEREF" {
+            let inner = self.parse_deref_operand()?;
+            Ok(Expr {
+                kind: ExprKind::RefLastIdx(Box::new(inner)),
+                line,
+            })
+        } else {
+            if ident_segment_too_long(&name, 251) {
+                return Err(self.err_at_line("Identifier too long", line));
+            }
+            Ok(Expr {
+                kind: ExprKind::ArrayLastIdx(name),
+                line,
+            })
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_sigil_braced_ident_cold(&mut self, sigil: VarSigil, line: u32) -> Expr {
+        self.bump(); // {
+        let name = if matches!(self.peek().kind, TokenKind::BitXor) {
+            self.bump();
+            match self.bump().kind {
+                TokenKind::Ident(n) => format!("^{}", n),
+                _ => unreachable!(),
+            }
+        } else {
+            match self.bump().kind {
+                TokenKind::Plus => "+".to_owned(),
+                TokenKind::Minus => "-".to_owned(),
+                TokenKind::Ident(n) => n,
+                _ => unreachable!(),
+            }
+        };
+        self.bump(); // }
+        Expr {
+            kind: ExprKind::Var { sigil, name },
+            line,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_labeled_stmt(&mut self, name: String, line: u32) -> Result<Stmt, String> {
+        self.bump(); // ident
+        self.bump(); // :
+        if matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof | TokenKind::Semi) {
+            let _ = self.eat(&TokenKind::Semi);
+            return Ok(Stmt {
+                kind: StmtKind::Labeled {
+                    label: name,
+                    stmt: Box::new(Stmt {
+                        kind: StmtKind::Empty,
+                        line,
+                    }),
+                },
+                line,
+            });
+        }
+        let inner = self.parse_stmt()?;
+        let inner = match inner.kind {
+            StmtKind::While {
+                cond,
+                body,
+                continue_block,
+                negated,
+                label: _,
+            } => Stmt {
+                kind: StmtKind::While {
+                    cond,
+                    body,
+                    continue_block,
+                    negated,
+                    label: Some(name),
+                },
+                line,
+            },
+            StmtKind::CFor {
+                init,
+                cond,
+                step,
+                body,
+                continue_block,
+                label: _,
+            } => Stmt {
+                kind: StmtKind::CFor {
+                    init,
+                    cond,
+                    step,
+                    body,
+                    continue_block,
+                    label: Some(name),
+                },
+                line,
+            },
+            StmtKind::Foreach {
+                var,
+                decl,
+                list,
+                body,
+                continue_block,
+                label: _,
+            } => Stmt {
+                kind: StmtKind::Foreach {
+                    var,
+                    decl,
+                    list,
+                    body,
+                    continue_block,
+                    label: Some(name),
+                },
+                line,
+            },
+            _ => Stmt {
+                kind: StmtKind::Labeled {
+                    label: name,
+                    stmt: Box::new(inner),
+                },
+                line,
+            },
+        };
+        Ok(inner)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn check_for_refalias_cold(&mut self, decl_ref: bool, refalias: bool, line: u32) -> Result<(), String> {
+        if decl_ref {
+            if !self.feature_declared_refs {
+                return Err(self.err_at_line("The experimental declared_refs feature is not enabled", line));
+            }
+            if !self.no_warn_declared_refs {
+                self.push_experimental_warning("Declaring references is experimental", line);
+            }
+        }
+        if refalias {
+            if !self.feature_refaliasing {
+                if decl_ref && !self.no_warn_declared_refs {
+                    self.pending_begin_stmts.pop();
+                    return Err(format!(
+                        "\x01LEXWARN:{}:Declaring references is experimental\x01Experimental aliasing via reference not enabled at {} line {}.\n",
+                        line, self.current_file, line
+                    ));
+                }
+                return Err(self.err_at_line("Experimental aliasing via reference not enabled", line));
+            }
+            if !self.no_warn_refaliasing {
+                self.push_experimental_warning("Aliasing via reference is experimental", line);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         let line = self.line();
@@ -705,14 +1280,8 @@ impl Parser {
                 line,
             });
         }
-        if let TokenKind::FormatDecl(fb) = self.peek().kind.clone() {
-            let (name, body) = *fb;
-            self.bump();
-            let lines = self.parse_format_body(&body, line)?;
-            return Ok(Stmt {
-                kind: StmtKind::FormatDef { name, lines },
-                line,
-            });
+        if matches!(self.peek().kind, TokenKind::FormatDecl(_) | TokenKind::DotDotDot) {
+            return self.parse_format_or_yada_stmt(line);
         }
         if self.eat(&TokenKind::Semi) {
             return Ok(Stmt {
@@ -720,125 +1289,19 @@ impl Parser {
                 line,
             });
         }
-        // Yada-yada (`...`) is ONLY valid as a standalone complete statement (RT #132150)
-        if self.at(&TokenKind::DotDotDot) {
-            if matches!(
-                self.peek_at(1).kind,
-                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-            ) {
-                self.bump();
-                self.eat(&TokenKind::Semi);
-                return Ok(Stmt {
-                    kind: StmtKind::Expr(Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(Expr {
-                                kind: ExprKind::Bareword("die".to_owned()),
-                                line,
-                            }),
-                            args: vec![Expr {
-                                kind: ExprKind::Str("Unimplemented".to_owned()),
-                                line,
-                            }],
-                            filehandle: None,
-                        },
-                        line,
-                    }),
-                    line,
-                });
-            }
-            return Err(format!("syntax error at line {}, near \"...\"", line));
-        }
 
         // Check label `LABEL: stmt`
-        if let TokenKind::Ident(name) = self.peek().kind.clone() {
-            if matches!(self.peek_at(1).kind, TokenKind::Colon)
-                && name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_')
-                && !matches!(
-                    name.as_str(),
-                    "if" | "unless" | "while" | "until" | "for" | "foreach" | "sub" | "package"
-                        | "use" | "no" | "BEGIN" | "END" | "INIT" | "CHECK" | "UNITCHECK"
-                )
-            {
-                self.bump(); // ident
-                self.bump(); // :
-                if matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof | TokenKind::Semi) {
-                    let _ = self.eat(&TokenKind::Semi);
-                    return Ok(Stmt {
-                        kind: StmtKind::Labeled {
-                            label: name,
-                            stmt: Box::new(Stmt {
-                                kind: StmtKind::Empty,
-                                line,
-                            }),
-                        },
-                        line,
-                    });
+        if matches!(self.peek_at(1).kind, TokenKind::Colon) {
+            if let TokenKind::Ident(name) = self.peek().kind.clone() {
+                if name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && !matches!(
+                        name.as_str(),
+                        "if" | "unless" | "while" | "until" | "for" | "foreach" | "sub" | "package"
+                            | "use" | "no" | "BEGIN" | "END" | "INIT" | "CHECK" | "UNITCHECK"
+                    )
+                {
+                    return self.parse_labeled_stmt(name, line);
                 }
-                let inner = self.parse_stmt()?;
-                let inner = match inner.kind {
-                    StmtKind::While {
-                        cond,
-                        body,
-                        continue_block,
-                        negated,
-                        label: _,
-                    } => Stmt {
-                        kind: StmtKind::While {
-                            cond,
-                            body,
-                            continue_block,
-                            negated,
-                            label: Some(name),
-                        },
-                        line,
-                    },
-                    StmtKind::CFor {
-                        init,
-                        cond,
-                        step,
-                        body,
-                        continue_block,
-                        label: _,
-                    } => Stmt {
-                        kind: StmtKind::CFor {
-                            init,
-                            cond,
-                            step,
-                            body,
-                            continue_block,
-                            label: Some(name),
-                        },
-                        line,
-                    },
-                    StmtKind::Foreach {
-                        var,
-                        decl,
-                        list,
-                        body,
-                        continue_block,
-                        label: _,
-                    } => Stmt {
-                        kind: StmtKind::Foreach {
-                            var,
-                            decl,
-                            list,
-                            body,
-                            continue_block,
-                            label: Some(name),
-                        },
-                        line,
-                    },
-                    _ => Stmt {
-                        kind: StmtKind::Labeled {
-                            label: name,
-                            stmt: Box::new(inner),
-                        },
-                        line,
-                    },
-                };
-                return Ok(inner);
             }
         }
 
@@ -914,115 +1377,12 @@ impl Parser {
             || self.is_word("UNITCHECK"))
             && matches!(self.peek_at(1).kind, TokenKind::LBrace)
         {
-            let phase = match self.bump().kind {
-                TokenKind::Ident(s) => s,
-                _ => unreachable!(),
-            };
-            let body = self.parse_block()?;
-            if phase == "BEGIN" {
-                let mut eval_strs: Vec<String> = Vec::new();
-                #[cold]
-            #[inline(never)]
-            fn collect_eval_use_strs(e: &Expr, out: &mut Vec<String>) {
-                    match &e.kind {
-                        ExprKind::EvalStr(inner) => {
-                            if let ExprKind::Str(s) = &inner.kind {
-                                out.push(s.clone());
-                            }
-                        }
-                        ExprKind::Unary { operand, .. } => collect_eval_use_strs(operand, out),
-                        ExprKind::Binary { lhs, rhs, .. } => {
-                            collect_eval_use_strs(lhs, out);
-                            collect_eval_use_strs(rhs, out);
-                        }
-                        ExprKind::Call { args, .. } => {
-                            for a in args {
-                                collect_eval_use_strs(a, out);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                for st in &body {
-                    let mut req_path = None;
-                    if let StmtKind::Expr(e) = &st.kind {
-                        collect_eval_use_strs(e, &mut eval_strs);
-                        if let ExprKind::Require(inner) = &e.kind {
-                            if let ExprKind::Str(p) = &inner.kind {
-                                req_path = Some(p.clone());
-                            }
-                        }
-                    } else if let StmtKind::Modifier { stmt, expr, .. } = &st.kind {
-                        collect_eval_use_strs(expr, &mut eval_strs);
-                        if let StmtKind::Expr(e) = &stmt.kind {
-                            collect_eval_use_strs(e, &mut eval_strs);
-                            if let ExprKind::Require(inner) = &e.kind {
-                                if let ExprKind::Str(p) = &inner.kind {
-                                    req_path = Some(p.clone());
-                                }
-                            }
-                        }
-                    }
-                    if let Some(path) = req_path {
-                        if path.ends_with(".pl") || path.ends_with(".pm") {
-                            if let Ok(src) = std::fs::read_to_string(&path).or_else(|_| {
-                                std::fs::read_to_string(format!("t/{}", path.trim_start_matches("./")))
-                            }) {
-                                for (name, proto_opt) in extract_file_sub_protos(&src) {
-                                    self.declared_subs.insert(name.clone());
-                                    let fq = format!("main::{}", name);
-                                    self.declared_subs.insert(fq.clone());
-                                    if let Some(proto) = proto_opt {
-                                        self.sub_protos.entry(name).or_insert_with(|| proto.clone());
-                                        self.sub_protos.entry(fq).or_insert(proto);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                for es in eval_strs {
-                    if let Some(pos) = es.find("qw(") {
-                        let rest = &es[pos + 3..];
-                        if let Some(end) = rest.find(')') {
-                            for tok in rest[..end].split_whitespace() {
-                                if !tok.is_empty()
-                                    && !tok.starts_with(':')
-                                    && !tok.starts_with('-')
-                                    && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                                {
-                                    self.declared_subs.insert(tok.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if phase == "BEGIN" || phase == "UNITCHECK" {
-                self.begin_count += 1;
-            }
-            return Ok(Stmt {
-                kind: StmtKind::PhaseBlock { phase, body },
-                line,
-            });
+            return self.parse_phase_block_stmt(line);
         }
         if (self.is_word("DESTROY") || self.is_word("AUTOLOAD"))
             && matches!(self.peek_at(1).kind, TokenKind::LBrace)
         {
-            let name = match self.bump().kind {
-                TokenKind::Ident(s) => s,
-                _ => unreachable!(),
-            };
-            self.declared_subs.insert(name.clone());
-            let body = self.parse_block()?;
-            return Ok(Stmt {
-                kind: StmtKind::SubDef {
-                    name,
-                    proto: None,
-                    body,
-                },
-                line,
-            });
+            return self.parse_special_sub_stmt(line);
         }
         if self.is_word("package") {
             return self.parse_package();
@@ -1205,36 +1565,8 @@ impl Parser {
                 refalias = true;
                 decl_ref = true;
             }
-            if decl_ref {
-                if !self.feature_declared_refs {
-                    return Err(format!(
-                        "The experimental declared_refs feature is not enabled at {} line {}.\n",
-                        self.current_file, line
-                    ));
-                }
-                if !self.no_warn_declared_refs {
-                    self.push_experimental_warning("Declaring references is experimental", line);
-                }
-            }
-            if refalias {
-                if !self.feature_refaliasing {
-                    // Notice: in `for my \$x` with `declared_refs` on and `refaliasing` off,
-                    // emit declared_refs warning first (if any) via \x01LEXWARN: or error!
-                    if decl_ref && !self.no_warn_declared_refs {
-                        self.pending_begin_stmts.pop();
-                        return Err(format!(
-                            "\x01LEXWARN:{}:Declaring references is experimental\x01Experimental aliasing via reference not enabled at {} line {}.\n",
-                            line, self.current_file, line
-                        ));
-                    }
-                    return Err(format!(
-                        "Experimental aliasing via reference not enabled at {} line {}.\n",
-                        self.current_file, line
-                    ));
-                }
-                if !self.no_warn_refaliasing {
-                    self.push_experimental_warning("Aliasing via reference is experimental", line);
-                }
+            if decl_ref || refalias {
+                self.check_for_refalias_cold(decl_ref, refalias, line)?;
             }
             let v = self.parse_primary()?;
             var = Some(if refalias {
@@ -1258,10 +1590,7 @@ impl Parser {
             )
         {
             if !self.feature_refaliasing {
-                return Err(format!(
-                    "Experimental aliasing via reference not enabled at {} line {}.\n",
-                    self.current_file, line
-                ));
+                return Err(self.err_at_line("Experimental aliasing via reference not enabled", line));
             }
             if !self.no_warn_refaliasing {
                 self.push_experimental_warning("Aliasing via reference is experimental", line);
@@ -1320,15 +1649,9 @@ impl Parser {
             }
             if !self.at(&TokenKind::LParen) {
                 if ident_segment_too_long(bad_word, 252) {
-                    return Err(format!(
-                        "Identifier too long at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Identifier too long", line));
                 }
-                return Err(format!(
-                    "Missing $ on loop variable at {} line {}.\n",
-                    self.current_file, line
-                ));
+                return Err(self.err_at_line("Missing $ on loop variable", line));
             }
         }
 
@@ -1417,6 +1740,33 @@ impl Parser {
         false
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_sub_def_sig_header(
+        &mut self,
+        proto: &mut Option<String>,
+        fq_name_for_attrs: &str,
+        line: u32,
+    ) -> Result<Option<Vec<SigParam>>, String> {
+        let (has_const_attr, _cattrs) = if self.at(&TokenKind::Colon) {
+            self.parse_attrs(proto, true, Some(fq_name_for_attrs), true)?
+        } else {
+            (false, Vec::new())
+        };
+        if has_const_attr {
+            return Err(self.err_at_line(":const is not permitted on named subroutines", line));
+        }
+        if self.at(&TokenKind::LParen) {
+            let sig = self.parse_signature()?;
+            if self.at(&TokenKind::Colon) {
+                return Err(self.err_at_line("Subroutine attributes must come before the signature", self.line()));
+            }
+            return Ok(Some(sig));
+        }
+        Ok(None)
+    }
+
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     fn parse_sub_def(&mut self) -> Result<Stmt, String> {
         let line = self.line();
@@ -1449,30 +1799,13 @@ impl Parser {
         let mut proto: Option<String> = None;
         let mut sig_opt: Option<Vec<SigParam>> = None;
         if self.feature_signatures {
-            // Under `use feature 'signatures'`, attributes come BEFORE the signature!
-            let (has_const_attr, _cattrs) = if self.at(&TokenKind::Colon) {
-                self.parse_attrs(&mut proto, true, Some(&fq_name_for_attrs), true)?
-            } else {
-                (false, Vec::new())
-            };
-            if has_const_attr {
-                return Err(format!(
-                    ":const is not permitted on named subroutines at {} line {}.\n",
-                    self.current_file, line
-                ));
-            }
-            if self.at(&TokenKind::LParen) {
-                sig_opt = Some(self.parse_signature()?);
-                if self.at(&TokenKind::Colon) {
-                    return Err(format!(
-                        "Subroutine attributes must come before the signature at {} line {}.\n",
-                        self.current_file,
-                        self.line()
-                    ));
-                }
-            }
+            sig_opt = self.parse_sub_def_sig_header(&mut proto, &fq_name_for_attrs, line)?;
         } else {
-            proto = self.maybe_parse_proto();
+            proto = if self.at(&TokenKind::LParen) {
+                self.maybe_parse_proto()
+            } else {
+                None
+            };
             // Parse optional subroutine attributes like `:lvalue`, `:prototype($)`, `:const`
             let (has_const_attr, _cattrs) = if self.at(&TokenKind::Colon) {
                 self.parse_attrs(&mut proto, true, Some(&fq_name_for_attrs), false)?
@@ -1480,17 +1813,10 @@ impl Parser {
                 (false, Vec::new())
             };
             if has_const_attr {
-                return Err(format!(
-                    ":const is not permitted on named subroutines at {} line {}.\n",
-                    self.current_file, line
-                ));
+                return Err(self.err_at_line(":const is not permitted on named subroutines", line));
             }
             if self.at(&TokenKind::LParen) {
-                return Err(format!(
-                    "syntax error at {} line {}, near \"(\"\n",
-                    self.current_file,
-                    self.line()
-                ));
+                return Err(self.err_at_near("syntax error", self.line(), "("));
             }
         }
         if self.eat(&TokenKind::Semi) || self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
@@ -1501,10 +1827,7 @@ impl Parser {
             });
         }
         if !self.at(&TokenKind::LBrace) {
-            return Err(format!(
-                "Illegal declaration of subroutine {} at {} line {}.\n",
-                fq_name_for_attrs, self.current_file, line
-            ));
+            return Err(self.err_at_line_parts("Illegal declaration of subroutine ", &fq_name_for_attrs, "", line));
         }
         let user_body = self.parse_block()?;
         self.register_declared_sub(&name, proto.as_deref());
@@ -1583,10 +1906,7 @@ impl Parser {
                 TokenKind::Ident(s) => {
                     self.bump();
                     if s.contains("::") || s.contains('\'') {
-                        return Err(format!(
-                            "Invalid separator character ':' in attribute list at {} line {}.\n",
-                            self.current_file, attr_line
-                        ));
+                        return Err(self.err_at_line("Invalid separator character ':' in attribute list", attr_line));
                     }
                     s
                 }
@@ -1621,10 +1941,7 @@ impl Parser {
                         TokenKind::Dollar => '$',
                         TokenKind::At => '@',
                         _ => {
-                            return Err(format!(
-                                "syntax error at {} line {}, near \":\"\n",
-                                self.current_file, attr_line
-                            ));
+                            return Err(self.err_at_near("syntax error", attr_line, ":"));
                         }
                     };
                     return Err(format!(
@@ -1821,10 +2138,7 @@ impl Parser {
             }
         }
         if depth > 0 {
-            return Err(format!(
-                "Unterminated attribute parameter in attribute list at {} line {}.\n",
-                self.current_file, attr_line
-            ));
+            return Err(self.err_at_line("Unterminated attribute parameter in attribute list", attr_line));
         }
         Ok(out)
     }
@@ -2050,10 +2364,7 @@ impl Parser {
             }
             _other => {
                 let kw = if negated { "no" } else { "use" };
-                return Err(format!(
-                    "syntax error at {} line {}, near \"{}\"\n",
-                    self.current_file, line, kw
-                ))
+                return Err(self.err_at_near("syntax error", line, kw))
             }
         };
         let args = if self.at(&TokenKind::Semi) || self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
@@ -2408,19 +2719,47 @@ impl Parser {
     // Pratt Expression Parser respecting classic Perl 5 precedence
     // =========================================================================
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn expr_depth_overflow_err(&self) -> String {
+        if self.has_unclosed_bracket_to_eof() {
+            format!(
+                "Missing right curly or square bracket at {} line {}, at end of line\n",
+                self.current_file,
+                self.line()
+            )
+        } else {
+            "Expression nested too deeply".to_owned()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn validate_assign_lhs_cold(&mut self, lhs: &Expr, line: u32) -> Result<(), String> {
+        if matches!(lhs.kind, ExprKind::List(_) | ExprKind::Ternary { .. }) {
+            if let Some(err) = check_assign_lhs_errors(lhs, &self.current_file, line) {
+                return Err(err);
+            }
+        }
+        if is_refalias_lhs(lhs) {
+            if !self.feature_refaliasing {
+                return Err(self.err_at_line("Experimental aliasing via reference not enabled", line));
+            }
+            if !self.no_warn_refaliasing {
+                self.push_experimental_warning("Aliasing via reference is experimental", line);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn parse_expr(&mut self, min_bp: u8) -> Result<Expr, String> {
         self.expr_depth += 1;
         if self.expr_depth > 128 {
             self.expr_depth -= 1;
-            if self.has_unclosed_bracket_to_eof() {
-                return Err(format!(
-                    "Missing right curly or square bracket at {} line {}, at end of line\n",
-                    self.current_file,
-                    self.line()
-                ));
-            }
-            return Err("Expression nested too deeply".to_owned());
+            return Err(self.expr_depth_overflow_err());
         }
         let res = self.parse_expr_inner(min_bp);
         self.expr_depth -= 1;
@@ -2990,27 +3329,15 @@ impl Parser {
 
             let rhs = self.parse_expr(r_bp)?;
             if op == BinOp::Assign {
-                if let Some(err) = check_assign_lhs_errors(&lhs, &self.current_file, line) {
-                    return Err(err);
-                }
-                if is_refalias_lhs(&lhs) {
-                    if !self.feature_refaliasing {
-                        return Err(format!(
-                            "Experimental aliasing via reference not enabled at {} line {}.\n",
-                            self.current_file, line
-                        ));
-                    }
-                    if !self.no_warn_refaliasing {
-                        self.push_experimental_warning("Aliasing via reference is experimental", line);
-                    }
+                if matches!(lhs.kind, ExprKind::List(_) | ExprKind::Ternary { .. })
+                    || is_refalias_lhs(&lhs)
+                {
+                    self.validate_assign_lhs_cold(&lhs, line)?;
                 }
             }
             if op == BinOp::RepeatAssign {
                 if matches!(lhs.kind, ExprKind::Deref { sigil: VarSigil::Hash, .. } | ExprKind::Var { sigil: VarSigil::Hash, .. }) {
-                    return Err(format!(
-                        "Can't modify hash dereference in repeat (x) at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Can't modify hash dereference in repeat (x)", line));
                 }
             }
             lhs = Expr {
@@ -3381,26 +3708,12 @@ impl Parser {
         })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
-    fn parse_arrow_postfix(&mut self, mut lhs: Expr, line: u32) -> Result<Expr, String> {
-        // Autoquote bareword LHS before postfix derefs (e.g. `foo->@*`, `foo->@[0,1]`, `foo->@{foo}`)
-        let is_postderef = matches!(
-            &self.peek().kind,
-            TokenKind::VarArray(s) | TokenKind::VarHash(s) | TokenKind::VarScalar(s) | TokenKind::VarGlob(s)
-                if s == "*"
-        ) || matches!(
-            &self.peek().kind,
-            TokenKind::At | TokenKind::Percent | TokenKind::Amp | TokenKind::StarStar
-        ) || matches!(
-            &self.peek().kind,
-            TokenKind::ArrayLastIdx(s) if s == "\x00STAR"
-        ) || (self.at(&TokenKind::Star)
-            && matches!(self.peek_at(1).kind, TokenKind::Star | TokenKind::LBrace))
-            || (self.at(&TokenKind::Dollar) && matches!(self.peek_at(1).kind, TokenKind::Star));
-        if is_postderef {
-            if let ExprKind::Bareword(w) = lhs.kind {
-                lhs.kind = ExprKind::Str(w);
-            }
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_arrow_postderef(&mut self, mut lhs: Expr, line: u32) -> Result<Expr, String> {
+        if let ExprKind::Bareword(w) = lhs.kind {
+            lhs.kind = ExprKind::Str(w);
         }
         // Postfix deref: `$r->@*`, `$r->%*`, `$r->$*`
         if matches!(&self.peek().kind, TokenKind::VarArray(s) if s == "*") {
@@ -3642,16 +3955,35 @@ impl Parser {
                 line,
             });
         }
-        if self.at(&TokenKind::Dollar) && matches!(self.peek_at(1).kind, TokenKind::Star) {
-            self.bump();
-            self.bump();
-            return Ok(Expr {
-                kind: ExprKind::Deref {
-                    sigil: VarSigil::Scalar,
-                    operand: Box::new(lhs),
-                },
-                line,
-            });
+        self.bump();
+        self.bump();
+        Ok(Expr {
+            kind: ExprKind::Deref {
+                sigil: VarSigil::Scalar,
+                operand: Box::new(lhs),
+            },
+            line,
+        })
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    fn parse_arrow_postfix(&mut self, lhs: Expr, line: u32) -> Result<Expr, String> {
+        // Autoquote bareword LHS before postfix derefs (e.g. `foo->@*`, `foo->@[0,1]`, `foo->@{foo}`)
+        let is_postderef = matches!(
+            &self.peek().kind,
+            TokenKind::VarArray(s) | TokenKind::VarHash(s) | TokenKind::VarScalar(s) | TokenKind::VarGlob(s)
+                if s == "*"
+        ) || matches!(
+            &self.peek().kind,
+            TokenKind::At | TokenKind::Percent | TokenKind::Amp | TokenKind::StarStar
+        ) || matches!(
+            &self.peek().kind,
+            TokenKind::ArrayLastIdx(s) if s == "\x00STAR"
+        ) || (self.at(&TokenKind::Star)
+            && matches!(self.peek_at(1).kind, TokenKind::Star | TokenKind::LBrace))
+            || (self.at(&TokenKind::Dollar) && matches!(self.peek_at(1).kind, TokenKind::Star));
+        if is_postderef {
+            return self.parse_arrow_postderef(lhs, line);
         }
         // `$obj->${expr}(@args)` / `$obj->$$meth(@args)`
         if self.at(&TokenKind::Dollar)
@@ -3883,10 +4215,7 @@ impl Parser {
                             TokenKind::VarScalar(v) => format!("${}", v),
                             _ => String::new(),
                         };
-                        return Err(format!(
-                            "syntax error at {} line {}, near \"{} {}\"\n",
-                            self.current_file, line, s, next_tok
-                        ));
+                        return Err(self.err_at_near2("syntax error", line, &s, &next_tok));
                     }
                     if !self.declared_subs.contains(&s)
                         && !is_zero_arg_builtin(&s)
@@ -4258,18 +4587,7 @@ impl Parser {
                     line,
                 })
             }
-            TokenKind::Qx(raw_parts) => {
-                self.bump();
-                let parts = self.convert_raw_interp(raw_parts, line)?;
-                let cmd = Expr {
-                    kind: ExprKind::InterpStr(parts),
-                    line,
-                };
-                Ok(Expr {
-                    kind: ExprKind::Qx(Box::new(cmd)),
-                    line,
-                })
-            }
+            TokenKind::Qx(raw_parts) => self.parse_primary_qx(raw_parts, line),
             TokenKind::Regex(rt) => {
                 self.bump();
                 let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line)?;
@@ -4370,76 +4688,11 @@ impl Parser {
                     })
                 }
             }
-            TokenKind::Lt => {
-                self.bump();
-                if self.eat(&TokenKind::Gt) {
-                    return Ok(Expr {
-                        kind: ExprKind::Readline(None),
-                        line,
-                    });
-                }
-                if let TokenKind::VarScalar(name) = self.peek().kind.clone() {
-                    if self.peek_at(1).kind == TokenKind::Gt {
-                        self.bump();
-                        self.bump();
-                        return Ok(Expr {
-                            kind: ExprKind::Readline(Some(Box::new(Expr {
-                                kind: ExprKind::Var {
-                                    sigil: VarSigil::Scalar,
-                                    name,
-                                },
-                                line,
-                            }))),
-                            line,
-                        });
-                    }
-                }
-                if let TokenKind::Ident(fh) = self.peek().kind.clone() {
-                    if self.peek_at(1).kind == TokenKind::Gt {
-                        self.bump();
-                        self.bump();
-                        return Ok(Expr {
-                            kind: ExprKind::Readline(Some(Box::new(Expr {
-                                kind: ExprKind::Bareword(fh),
-                                line,
-                            }))),
-                            line,
-                        });
-                    }
-                }
-                let mut glob_pat = String::new();
-                while !self.at(&TokenKind::Gt) && !self.at(&TokenKind::Eof) {
-                    let tok = self.bump();
-                    match tok.kind {
-                        TokenKind::Ident(s) => glob_pat.push_str(&s),
-                        TokenKind::Star => glob_pat.push('*'),
-                        TokenKind::Question => glob_pat.push('?'),
-                        TokenKind::Dot => glob_pat.push('.'),
-                        TokenKind::Slash => glob_pat.push('/'),
-                        TokenKind::Minus => glob_pat.push('-'),
-                        TokenKind::Tilde => glob_pat.push('~'),
-                        TokenKind::VarScalar(v) => {
-                            glob_pat.push('$');
-                            glob_pat.push_str(&v);
-                        }
-                        TokenKind::Str(s) => glob_pat.push_str(&s),
-                        TokenKind::Int(i) => glob_pat.push_str(&i.to_string()),
-                        _ => {}
-                    }
-                }
-                self.expect(&TokenKind::Gt, "'>'")?;
-                Ok(Expr {
-                    kind: ExprKind::GlobLit(glob_pat),
-                    line,
-                })
-            }
+            TokenKind::Lt => self.parse_primary_lt(line),
             TokenKind::VarScalar(name) => {
                 self.bump();
                 if ident_segment_too_long(&name, 251) {
-                    return Err(format!(
-                        "Identifier too long at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Identifier too long", line));
                 }
                 Ok(Expr {
                     kind: ExprKind::Var {
@@ -4452,10 +4705,7 @@ impl Parser {
             TokenKind::VarArray(name) => {
                 self.bump();
                 if ident_segment_too_long(&name, 251) {
-                    return Err(format!(
-                        "Identifier too long at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Identifier too long", line));
                 }
                 Ok(Expr {
                     kind: ExprKind::Var {
@@ -4468,10 +4718,7 @@ impl Parser {
             TokenKind::VarHash(name) => {
                 self.bump();
                 if ident_segment_too_long(&name, 251) {
-                    return Err(format!(
-                        "Identifier too long at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Identifier too long", line));
                 }
                 Ok(Expr {
                     kind: ExprKind::Var {
@@ -4484,10 +4731,7 @@ impl Parser {
             TokenKind::VarCode(name) => {
                 self.bump();
                 if ident_segment_too_long(&name, 251) {
-                    return Err(format!(
-                        "Identifier too long at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Identifier too long", line));
                 }
                 Ok(Expr {
                     kind: ExprKind::Var {
@@ -4497,58 +4741,11 @@ impl Parser {
                     line,
                 })
             }
-            TokenKind::Amp => {
-                if let TokenKind::Ident(name) = self.peek_at(1).kind.clone() {
-                    self.bump();
-                    self.bump();
-                    Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Code,
-                            name,
-                        },
-                        line,
-                    })
-                } else if let TokenKind::VarScalar(name) = self.peek_at(1).kind.clone() {
-                    self.bump();
-                    self.bump();
-                    Ok(Expr {
-                        kind: ExprKind::Deref {
-                            sigil: VarSigil::Code,
-                            operand: Box::new(Expr {
-                                kind: ExprKind::Var {
-                                    sigil: VarSigil::Scalar,
-                                    name,
-                                },
-                                line,
-                            }),
-                        },
-                        line,
-                    })
-                } else if matches!(
-                    self.peek_at(1).kind,
-                    TokenKind::LBrace | TokenKind::Dollar
-                ) {
-                    self.bump();
-                    let operand = self.parse_deref_operand()?;
-                    Ok(Expr {
-                        kind: ExprKind::Deref {
-                            sigil: VarSigil::Code,
-                            operand: Box::new(operand),
-                        },
-                        line,
-                    })
-                } else {
-                    let tok = self.bump();
-                    Err(format!("Unexpected token {:?} at line {}", tok.kind, tok.line))
-                }
-            }
+            TokenKind::Amp => self.parse_primary_amp_cold(line),
             TokenKind::VarGlob(name) => {
                 self.bump();
                 if ident_segment_too_long(&name, 252) {
-                    return Err(format!(
-                        "Identifier too long at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Identifier too long", line));
                 }
                 Ok(Expr {
                     kind: ExprKind::Var {
@@ -4605,27 +4802,7 @@ impl Parser {
                     Err(format!("Unexpected token {:?} at line {}", tok.kind, tok.line))
                 }
             }
-            TokenKind::ArrayLastIdx(name) => {
-                self.bump();
-                if name == "\x00DEREF" {
-                    let inner = self.parse_deref_operand()?;
-                    Ok(Expr {
-                        kind: ExprKind::RefLastIdx(Box::new(inner)),
-                        line,
-                    })
-                } else {
-                    if ident_segment_too_long(&name, 251) {
-                        return Err(format!(
-                            "Identifier too long at {} line {}.\n",
-                            self.current_file, line
-                        ));
-                    }
-                    Ok(Expr {
-                        kind: ExprKind::ArrayLastIdx(name),
-                        line,
-                    })
-                }
-            }
+            TokenKind::ArrayLastIdx(name) => self.parse_primary_array_last_idx_cold(name, line),
             // Dereference: `$$r`, `${$r}`, `@$r`, `@{$r}`, `%$r`, `%{$r}`
             // Also extended caret variables: `${^TAINT}`, `$ {^XY}`, `@{^TEST}`, `%{^TEST}`
             TokenKind::Dollar => {
@@ -4641,128 +4818,17 @@ impl Parser {
                     });
                 }
                 if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(1).kind, TokenKind::BitXor)
-                    && matches!(self.peek_at(2).kind, TokenKind::Ident(_))
+                    && ((matches!(self.peek_at(1).kind, TokenKind::BitXor)
+                        && matches!(self.peek_at(2).kind, TokenKind::Ident(_)))
+                        || (matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                            && matches!(
+                                self.peek_at(2).kind,
+                                TokenKind::LBracket | TokenKind::LBrace | TokenKind::RBrace
+                            ))
+                        || matches!(self.peek_at(2).kind, TokenKind::RBrace))
                 {
-                    self.bump(); // {
-                    self.bump(); // ^
-                    let name = match self.bump().kind {
-                        TokenKind::Ident(n) => format!("^{}", n),
-                        _ => unreachable!(),
-                    };
-                    if self.eat(&TokenKind::LBracket) {
-                        let idx = self.parse_expr(0)?;
-                        self.expect(&TokenKind::RBracket, "']'")?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
-                        return Ok(Expr {
-                            kind: ExprKind::Index {
-                                target: Box::new(Expr {
-                                    kind: ExprKind::Var { sigil: VarSigil::Array, name },
-                                    line,
-                                }),
-                                index: Box::new(idx),
-                                is_hash: false,
-                                is_arrow: false,
-                            },
-                            line,
-                        });
-                    }
-                    if self.eat(&TokenKind::LBrace) {
-                        let key = self.parse_hash_key_expr()?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
-                        return Ok(Expr {
-                            kind: ExprKind::Index {
-                                target: Box::new(Expr {
-                                    kind: ExprKind::Var { sigil: VarSigil::Hash, name },
-                                    line,
-                                }),
-                                index: Box::new(key),
-                                is_hash: true,
-                                is_arrow: false,
-                            },
-                            line,
-                        });
-                    }
-                    self.expect(&TokenKind::RBrace, "'}'")?;
-                    return Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name,
-                        },
-                        line,
-                    });
-                }
-                if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
-                    && matches!(
-                        self.peek_at(2).kind,
-                        TokenKind::LBracket | TokenKind::LBrace | TokenKind::RBrace
-                    )
-                {
-                    let name = match self.peek_at(1).kind.clone() {
-                        TokenKind::Ident(n) => n,
-                        _ => unreachable!(),
-                    };
-                    self.bump(); // {
-                    self.bump(); // ident
-                    if self.eat(&TokenKind::LBracket) {
-                        let idx = self.parse_expr(0)?;
-                        self.expect(&TokenKind::RBracket, "']'")?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
-                        return Ok(Expr {
-                            kind: ExprKind::Index {
-                                target: Box::new(Expr {
-                                    kind: ExprKind::Var { sigil: VarSigil::Array, name },
-                                    line,
-                                }),
-                                index: Box::new(idx),
-                                is_hash: false,
-                                is_arrow: false,
-                            },
-                            line,
-                        });
-                    }
-                    if self.eat(&TokenKind::LBrace) {
-                        let key = self.parse_hash_key_expr()?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
-                        return Ok(Expr {
-                            kind: ExprKind::Index {
-                                target: Box::new(Expr {
-                                    kind: ExprKind::Var { sigil: VarSigil::Hash, name },
-                                    line,
-                                }),
-                                index: Box::new(key),
-                                is_hash: true,
-                                is_arrow: false,
-                            },
-                            line,
-                        });
-                    }
-                    self.expect(&TokenKind::RBrace, "'}'")?;
-                    return Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name,
-                        },
-                        line,
-                    });
-                }
-                if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(2).kind, TokenKind::RBrace)
-                {
-                    if let Some(punct_name) = braced_punct_var_name(&self.peek_at(1).kind) {
-                        self.bump(); // {
-                        self.bump(); // punct
-                        self.bump(); // }
-                        return Ok(Expr {
-                            kind: ExprKind::Var {
-                                sigil: VarSigil::Scalar,
-                                name: punct_name,
-                            },
-                            line,
-                        });
+                    if let Some(expr) = self.try_parse_dollar_braced_cold(line)? {
+                        return Ok(expr);
                     }
                 }
                 let operand = self.parse_deref_operand()?;
@@ -4803,61 +4869,13 @@ impl Parser {
                     });
                 }
                 if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(1).kind, TokenKind::BitXor)
-                    && matches!(self.peek_at(2).kind, TokenKind::Ident(_))
-                    && matches!(self.peek_at(3).kind, TokenKind::RBrace)
+                    && ((matches!(self.peek_at(1).kind, TokenKind::BitXor)
+                        && matches!(self.peek_at(2).kind, TokenKind::Ident(_))
+                        && matches!(self.peek_at(3).kind, TokenKind::RBrace))
+                        || (matches!(self.peek_at(1).kind, TokenKind::Plus | TokenKind::Minus | TokenKind::Ident(_))
+                            && matches!(self.peek_at(2).kind, TokenKind::RBrace)))
                 {
-                    self.bump(); // {
-                    self.bump(); // ^
-                    let name = match self.bump().kind {
-                        TokenKind::Ident(n) => format!("^{}", n),
-                        _ => unreachable!(),
-                    };
-                    self.bump(); // }
-                    return Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Array,
-                            name,
-                        },
-                        line,
-                    });
-                }
-                if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(1).kind, TokenKind::Plus | TokenKind::Minus)
-                    && matches!(self.peek_at(2).kind, TokenKind::RBrace)
-                {
-                    self.bump(); // {
-                    let name = if matches!(self.bump().kind, TokenKind::Plus) {
-                        "+".to_owned()
-                    } else {
-                        "-".to_owned()
-                    };
-                    self.bump(); // }
-                    return Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Array,
-                            name,
-                        },
-                        line,
-                    });
-                }
-                if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
-                    && matches!(self.peek_at(2).kind, TokenKind::RBrace)
-                {
-                    self.bump(); // {
-                    let name = match self.bump().kind {
-                        TokenKind::Ident(n) => n,
-                        _ => unreachable!(),
-                    };
-                    self.bump(); // }
-                    return Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Array,
-                            name,
-                        },
-                        line,
-                    });
+                    return Ok(self.parse_sigil_braced_ident_cold(VarSigil::Array, line));
                 }
                 let operand = self.parse_deref_operand()?;
                 Ok(Expr {
@@ -4881,61 +4899,13 @@ impl Parser {
                     });
                 }
                 if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(1).kind, TokenKind::BitXor)
-                    && matches!(self.peek_at(2).kind, TokenKind::Ident(_))
-                    && matches!(self.peek_at(3).kind, TokenKind::RBrace)
+                    && ((matches!(self.peek_at(1).kind, TokenKind::BitXor)
+                        && matches!(self.peek_at(2).kind, TokenKind::Ident(_))
+                        && matches!(self.peek_at(3).kind, TokenKind::RBrace))
+                        || (matches!(self.peek_at(1).kind, TokenKind::Plus | TokenKind::Minus | TokenKind::Ident(_))
+                            && matches!(self.peek_at(2).kind, TokenKind::RBrace)))
                 {
-                    self.bump(); // {
-                    self.bump(); // ^
-                    let name = match self.bump().kind {
-                        TokenKind::Ident(n) => format!("^{}", n),
-                        _ => unreachable!(),
-                    };
-                    self.bump(); // }
-                    return Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Hash,
-                            name,
-                        },
-                        line,
-                    });
-                }
-                if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(1).kind, TokenKind::Plus | TokenKind::Minus)
-                    && matches!(self.peek_at(2).kind, TokenKind::RBrace)
-                {
-                    self.bump(); // {
-                    let name = if matches!(self.bump().kind, TokenKind::Plus) {
-                        "+".to_owned()
-                    } else {
-                        "-".to_owned()
-                    };
-                    self.bump(); // }
-                    return Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Hash,
-                            name,
-                        },
-                        line,
-                    });
-                }
-                if self.at(&TokenKind::LBrace)
-                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
-                    && matches!(self.peek_at(2).kind, TokenKind::RBrace)
-                {
-                    self.bump(); // {
-                    let name = match self.bump().kind {
-                        TokenKind::Ident(n) => n,
-                        _ => unreachable!(),
-                    };
-                    self.bump(); // }
-                    return Ok(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Hash,
-                            name,
-                        },
-                        line,
-                    });
+                    return Ok(self.parse_sigil_braced_ident_cold(VarSigil::Hash, line));
                 }
                 let operand = self.parse_deref_operand()?;
                 Ok(Expr {
@@ -5040,10 +5010,7 @@ impl Parser {
             TokenKind::Ident(word) => {
                 self.bump();
                 if ident_segment_too_long(&word, 252) {
-                    return Err(format!(
-                        "Identifier too long at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Identifier too long", line));
                 }
                 if word == "CORE::__SUB__" {
                     return Ok(Expr {
@@ -5423,19 +5390,13 @@ impl Parser {
                 let is_decl_ref = ref_count > 0 || list_has_ref;
                 if is_decl_ref {
                     if !self.feature_declared_refs {
-                        return Err(format!(
-                            "The experimental declared_refs feature is not enabled at {} line {}.\n",
-                            self.current_file, line
-                        ));
+                        return Err(self.err_at_line("The experimental declared_refs feature is not enabled", line));
                     }
                     if !self.no_warn_declared_refs {
                         self.push_experimental_warning("Declaring references is experimental", line);
                     }
                     if ref_count > 0 && self.at(&TokenKind::StarStar) {
-                        return Err(format!(
-                            "Can't declare exponentiation (**) in \"{}\" at {} line {}.\n",
-                            word, self.current_file, line
-                        ));
+                        return Err(self.err_at_line_parts("Can't declare exponentiation (**) in \"", &word, "\"", line));
                     }
                 }
                 if let Some(cls) = typed_decl_cls {
@@ -5602,15 +5563,16 @@ impl Parser {
                     if self.at(&TokenKind::LParen) {
                         sig_opt = Some(self.parse_signature()?);
                         if self.at(&TokenKind::Colon) {
-                            return Err(format!(
-                                "Subroutine attributes must come before the signature at {} line {}.\n",
-                                self.current_file,
-                                self.line()
+                            return Err(self.err_at_line("Subroutine attributes must come before the signature", self.line()
                             ));
                         }
                     }
                 } else {
-                    proto = self.maybe_parse_proto();
+                    proto = if self.at(&TokenKind::LParen) {
+                        self.maybe_parse_proto()
+                    } else {
+                        None
+                    };
                     // Parse optional subroutine attributes like `:lvalue`, `:prototype($)`, `:const`
                     let (hc, _cattrs) = if self.at(&TokenKind::Colon) {
                         self.parse_attrs(&mut proto, true, None, false)?
@@ -5619,11 +5581,7 @@ impl Parser {
                     };
                     has_const_attr = hc;
                     if self.at(&TokenKind::LParen) {
-                        return Err(format!(
-                            "syntax error at {} line {}, near \"(\"\n",
-                            self.current_file,
-                            self.line()
-                        ));
+                        return Err(self.err_at_near("syntax error", self.line(), "("));
                     }
                 }
                 if !self.at(&TokenKind::LBrace) {
@@ -5633,10 +5591,7 @@ impl Parser {
                             self.current_file, line, self.current_file, line, self.current_file
                         ));
                     }
-                    return Err(format!(
-                        "Illegal declaration of anonymous subroutine at {} line {}.\n",
-                        self.current_file, line
-                    ));
+                    return Err(self.err_at_line("Illegal declaration of anonymous subroutine", line));
                 }
                 let user_body = self.parse_block()?;
                 let body = if let Some(sig) = sig_opt {
@@ -6344,8 +6299,10 @@ impl Parser {
                             line,
                         });
                     }
-                    if let Some(err) = check_builtin_call_args(&word, &args, &self.current_file, line) {
-                        return Err(err);
+                    if matches!(word.as_str(), "tie" | "read" | "sysread") {
+                        if let Some(err) = check_builtin_call_args(&word, &args, &self.current_file, line) {
+                            return Err(err);
+                        }
                     }
                     return Ok(Expr {
                         kind: ExprKind::Call {
@@ -6423,8 +6380,10 @@ impl Parser {
                 // Check known builtins or declared user subs called without parens: `push @a, 1`, `_print "ok\n"`
                 if (is_unparen_list_op(&word) || self.is_declared_sub(&word)) && self.starts_list_arg() {
                     let args = flatten_comma(self.parse_expr(11)?);
-                    if let Some(err) = check_builtin_call_args(&word, &args, &self.current_file, line) {
-                        return Err(err);
+                    if matches!(word.as_str(), "tie" | "read" | "sysread") {
+                        if let Some(err) = check_builtin_call_args(&word, &args, &self.current_file, line) {
+                            return Err(err);
+                        }
                     }
                     return Ok(Expr {
                         kind: ExprKind::Call {
@@ -7496,14 +7455,18 @@ impl Parser {
             let is_slurpy = matches!(sigil, VarSigil::Array | VarSigil::Hash);
             if saw_slurpy {
                 if is_slurpy {
-                    errors.push(format!(
-                        "Multiple slurpy parameters not allowed at {} line {}, near \"{}{}\"\n",
-                        self.current_file, param_line, param_label, sep
+                    errors.push(self.err_at_near2_joined(
+                        "Multiple slurpy parameters not allowed",
+                        param_line,
+                        &param_label,
+                        sep,
                     ));
                 } else {
-                    errors.push(format!(
-                        "Slurpy parameter not last at {} line {}, near \"{}{}\"\n",
-                        self.current_file, param_line, near_token, sep
+                    errors.push(self.err_at_near2_joined(
+                        "Slurpy parameter not last",
+                        param_line,
+                        &near_token,
+                        sep,
                     ));
                 }
             } else if is_slurpy {
@@ -7511,9 +7474,11 @@ impl Parser {
             } else if default.is_some() {
                 saw_optional = true;
             } else if saw_optional {
-                errors.push(format!(
-                    "Mandatory parameter follows optional parameter at {} line {}, near \"{}{}\"\n",
-                    self.current_file, param_line, param_label, sep
+                errors.push(self.err_at_near2_joined(
+                    "Mandatory parameter follows optional parameter",
+                    param_line,
+                    &param_label,
+                    sep,
                 ));
             }
 
@@ -9331,6 +9296,41 @@ impl Parser {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn err_at_line(&self, msg: &str, line: u32) -> String {
+        format!("{} at {} line {}.\n", msg, self.current_file, line)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn err_at_line_parts(&self, prefix: &str, arg: &str, suffix: &str, line: u32) -> String {
+        format!("{}{}{} at {} line {}.\n", prefix, arg, suffix, self.current_file, line)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn err_at_near(&self, msg: &str, line: u32, near: &str) -> String {
+        format!("{} at {} line {}, near \"{}\"\n", msg, self.current_file, line, near)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn err_at_near2(&self, msg: &str, line: u32, a: &str, b: &str) -> String {
+        format!("{} at {} line {}, near \"{} {}\"\n", msg, self.current_file, line, a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn err_at_near2_joined(&self, msg: &str, line: u32, a: &str, b: &str) -> String {
+        format!("{} at {} line {}, near \"{}{}\"\n", msg, self.current_file, line, a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn has_unclosed_bracket_to_eof(&self) -> bool {
         let mut depth: isize = 0;
         let mut idx = self.pos;
@@ -9372,10 +9372,7 @@ impl Parser {
             (TokenKind::Shr, TokenKind::Shr, TokenKind::Shr, TokenKind::Gt) => ">>>>>>>",
             _ => return None,
         };
-        Some(format!(
-            "Version control conflict marker at {} line {}, near \"{}\"\n",
-            self.current_file, line, marker
-        ))
+        Some(self.err_at_near("Version control conflict marker", line, marker))
     }
 
     #[cold]
@@ -9488,18 +9485,9 @@ fn validate_decl_var_names(
                 VarSigil::Glob => '*',
             };
             match kind {
-                DeclKind::Our => Err(format!(
-                    "No package name allowed for variable {}{} in \"our\" at {} line {}.\n",
-                    sig_ch, name, file, line
-                )),
-                DeclKind::My => Err(format!(
-                    "\"my\" variable {}{} can't be in a package at {} line {}.\n",
-                    sig_ch, name, file, line
-                )),
-                DeclKind::State => Err(format!(
-                    "\"state\" variable {}{} can't be in a package at {} line {}.\n",
-                    sig_ch, name, file, line
-                )),
+                DeclKind::Our => Err(parser_err_at_line_parts("No package name allowed for variable ", sig_ch, name, " in \"our\"", file, line)),
+                DeclKind::My => Err(parser_err_at_line_parts("\"my\" variable ", sig_ch, name, " can't be in a package", file, line)),
+                DeclKind::State => Err(parser_err_at_line_parts("\"state\" variable ", sig_ch, name, " can't be in a package", file, line)),
                 DeclKind::Local => Ok(()),
             }
         }
@@ -11131,26 +11119,31 @@ fn expr_is_list_assign_target(e: &Expr) -> bool {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parser_err_at_line(msg: &str, file: &str, line: u32) -> String {
+    format!("{} at {} line {}.\n", msg, file, line)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parser_err_at_line_parts(prefix: &str, sig: char, name: &str, suffix: &str, file: &str, line: u32) -> String {
+    format!("{}{}{}{} at {} line {}.\n", prefix, sig, name, suffix, file, line)
+}
+
 fn check_assign_lhs_errors(lhs: &Expr, file: &str, line: u32) -> Option<String> {
     match &lhs.kind {
         ExprKind::List(items) => {
             if items.len() == 1 {
                 if let ExprKind::Ternary { then_expr, else_expr, .. } = &items[0].kind {
                     if expr_is_list_assign_target(then_expr) != expr_is_list_assign_target(else_expr) {
-                        return Some(format!(
-                            "Assignment to both a list and a scalar at {} line {}.\n",
-                            file, line
-                        ));
+                        return Some(parser_err_at_line("Assignment to both a list and a scalar", file, line));
                     }
                 }
             }
             for item in items {
                 if let ExprKind::Bareword(w) = &item.kind {
                     if w != "undef" {
-                        return Some(format!(
-                            "Can't modify constant item in list assignment at {} line {}.\n",
-                            file, line
-                        ));
+                        return Some(parser_err_at_line("Can't modify constant item in list assignment", file, line));
                     }
                 }
             }
@@ -11158,10 +11151,7 @@ fn check_assign_lhs_errors(lhs: &Expr, file: &str, line: u32) -> Option<String> 
         }
         ExprKind::Ternary { then_expr, else_expr, .. } => {
             if expr_is_list_assign_target(then_expr) != expr_is_list_assign_target(else_expr) {
-                return Some(format!(
-                    "Assignment to both a list and a scalar at {} line {}.\n",
-                    file, line
-                ));
+                return Some(parser_err_at_line("Assignment to both a list and a scalar", file, line));
             }
             None
         }
@@ -11205,10 +11195,7 @@ fn check_builtin_call_args(word: &str, args: &[Expr], file: &str, line: u32) -> 
         "tie" => {
             if let Some(first) = args.first() {
                 if matches!(first.kind, ExprKind::Bareword(_)) {
-                    return Some(format!(
-                        "Can't modify constant item in tie at {} line {}.\n",
-                        file, line
-                    ));
+                    return Some(parser_err_at_line("Can't modify constant item in tie", file, line));
                 }
             }
             None

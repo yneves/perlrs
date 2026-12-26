@@ -227,7 +227,7 @@ fn in_u16_ranges(cp: u32, ranges: &[(u16, u16)]) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn match_unicode_script(cp: u32, kind: MiniPropKind) -> bool {
     static LAO_BMP: [(u16, u16); 11] = [
         (0x0E81, 0x0E82), (0x0E84, 0x0E84), (0x0E86, 0x0E8A), (0x0E8C, 0x0EA3),
@@ -522,7 +522,7 @@ fn parse_mini_prop_name(prop: &str) -> Option<MiniPropKind> {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn simple_casefold_non_ascii(ch: char) -> char {
     let cp = ch as u32;
@@ -737,7 +737,7 @@ impl MiniClass {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn full_casefold_char(ch: char, out: &mut Vec<char>) {
     if ch.is_ascii() {
@@ -823,7 +823,7 @@ fn full_casefold_char(ch: char, out: &mut Vec<char>) {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
     if ch.is_ascii() {
@@ -844,7 +844,7 @@ fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn full_casefold_char_locale(ch: char, out: &mut Vec<char>) {
     if is_locale_utf8() {
         full_casefold_char(ch, out);
@@ -870,7 +870,7 @@ fn full_casefold_char_locale(ch: char, out: &mut Vec<char>) {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> Option<usize> {
     let mut sub_folded: Vec<char> = Vec::with_capacity(sub.len());
@@ -904,7 +904,7 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> O
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_peer_for_cp(cp: u32, mode: FoldMode) -> Option<&'static str> {
     if mode == FoldMode::Locale && !is_locale_utf8() && matches!(cp, 0x00DF | 0x1E9E) {
@@ -925,7 +925,7 @@ fn multifold_peer_for_cp(cp: u32, mode: FoldMode) -> Option<&'static str> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn multifold_expansion_for_cp_locale(cp: u32) -> Option<(&'static str, &'static str)> {
     if is_locale_utf8() {
         return multifold_expansion_for_cp(cp);
@@ -942,7 +942,7 @@ fn multifold_expansion_for_cp_locale(cp: u32) -> Option<(&'static str, &'static 
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_expansion_for_cp_aa(cp: u32) -> Option<(&'static str, &'static str)> {
     match cp {
@@ -954,7 +954,7 @@ fn multifold_expansion_for_cp_aa(cp: u32) -> Option<(&'static str, &'static str)
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
     match cp {
@@ -1036,7 +1036,7 @@ fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
     let bytes = pattern.as_bytes();
@@ -1073,7 +1073,7 @@ fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static str> {
     let f = |cp: u32| -> u32 {
         char::from_u32(cp)
@@ -1173,7 +1173,7 @@ fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Option<(&'static str, usize)> {
     let bytes = pattern.as_bytes();
@@ -1250,7 +1250,7 @@ fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Optio
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) -> Option<(String, usize)> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'[') {
@@ -1397,7 +1397,7 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) ->
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn simple_casefold_peers(cp: u32) -> &'static [u32] {
     match cp {
@@ -2158,7 +2158,7 @@ impl<'a> MiniCompiler<'a> {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn build_posix_class(&self, pname: &str, pneg: bool, ci: bool, ascii_only: bool, fold_mode: FoldMode) -> Option<MiniClass> {
         if !is_valid_posix_name(pname) {
             return None;
@@ -2279,7 +2279,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn skip_set_ws(&mut self) {
         loop {
             if self.pos >= self.bytes.len() {
@@ -2332,7 +2332,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_regex_set(&mut self) -> Option<MiniSetExpr> {
         // `self.pos` points right after `(?[`
         let expr = self.parse_set_expr()?;
@@ -2347,7 +2347,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_set_expr(&mut self) -> Option<MiniSetExpr> {
         let mut lhs = self.parse_set_inter()?;
         loop {
@@ -2372,7 +2372,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_set_inter(&mut self) -> Option<MiniSetExpr> {
         let mut lhs = self.parse_set_unary()?;
         loop {
@@ -2390,7 +2390,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_set_unary(&mut self) -> Option<MiniSetExpr> {
         self.skip_set_ws();
         if self.bytes.get(self.pos) == Some(&b'!') {
@@ -2403,7 +2403,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_set_primary(&mut self) -> Option<MiniSetExpr> {
         self.skip_set_ws();
         let b = *self.bytes.get(self.pos)?;
@@ -2534,7 +2534,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_set_escape(&mut self) -> Option<MiniSetExpr> {
         let cur = self.cur_flags();
         let ascii_mode = cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA;
@@ -2756,7 +2756,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_set_bracket_class(&mut self) -> Option<MiniClass> {
         let cur = self.cur_flags();
         let ascii_mode = cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA;
@@ -3407,7 +3407,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_conditional(&mut self) -> Option<Vec<MiniInst>> {
         let cur = self.cur_flags();
         // `self.pos` points right after `(?(`
@@ -4050,7 +4050,7 @@ enum MiniOutcome {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_u32_trans(cp: u32, table: &[u32]) -> u8 {
     let idx = table.partition_point(|&e| (e >> 8) <= cp);
     if idx == 0 {
@@ -4062,7 +4062,7 @@ fn lookup_u32_trans(cp: u32, table: &[u32]) -> u8 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn in_u32_packed_ranges(cp: u32, data: &[u32]) -> bool {
     let mut k = 0usize;
     while k < data.len() {
@@ -4106,7 +4106,7 @@ const GCB_LVT: u8 = 13;
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn gcb_class_u8(ch: char) -> u8 {
     let cp = ch as u32;
     if (0xAC00..=0xD7A3).contains(&cp) {
@@ -4115,19 +4115,19 @@ fn gcb_class_u8(ch: char) -> u8 {
         }
         return GCB_LVT;
     }
-    lookup_u32_trans(cp, GCB_TRANS)
+    lookup_u32_trans(cp, &GCB_TRANS)
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_gcb_extpict(ch: char) -> bool {
-    in_u32_packed_ranges(ch as u32, EXTPICT_PACKED_RANGES)
+    in_u32_packed_ranges(ch as u32, &EXTPICT_PACKED_RANGES)
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_gcb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(prev_ch) = text[..pos].chars().next_back() else {
         return true;
@@ -4223,14 +4223,14 @@ const WB_WSEGSPACE: u8 = 18;
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_wb_vspace(ch: char) -> bool {
     matches!(ch as u32, 0x0A..=0x0D | 0x85 | 0x2028 | 0x2029)
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_wb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(prev_ch) = text[..pos].chars().next_back() else {
         return true;
@@ -4238,8 +4238,8 @@ fn is_wb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(next_ch) = text[pos..].chars().next() else {
         return true;
     };
-    let c_prev = lookup_u32_trans(prev_ch as u32, WB_TRANS);
-    let c_next = lookup_u32_trans(next_ch as u32, WB_TRANS);
+    let c_prev = lookup_u32_trans(prev_ch as u32, &WB_TRANS);
+    let c_next = lookup_u32_trans(next_ch as u32, &WB_TRANS);
 
     // Perl tailoring: adjacent whitespace chars do not break, EXCEPT when rhs is a horizontal
     // whitespace char immediately followed by Extend|Format|ZWJ (in which case rhs binds to FEZ).
@@ -4247,7 +4247,7 @@ fn is_wb_break_unicode(text: &str, pos: usize) -> bool {
         if !is_wb_vspace(next_ch) {
             let after_next = pos + next_ch.len_utf8();
             if let Some(nn) = text[after_next..].chars().next() {
-                if matches!(lookup_u32_trans(nn as u32, WB_TRANS), WB_EXTEND | WB_FORMAT | WB_ZWJ) {
+                if matches!(lookup_u32_trans(nn as u32, &WB_TRANS), WB_EXTEND | WB_FORMAT | WB_ZWJ) {
                     return true;
                 }
             }
@@ -4282,7 +4282,7 @@ fn is_wb_break_unicode(text: &str, pos: usize) -> bool {
         while end > 0 {
             let ch = text[..end].chars().next_back()?;
             let start = end - ch.len_utf8();
-            let c = lookup_u32_trans(ch as u32, WB_TRANS);
+            let c = lookup_u32_trans(ch as u32, &WB_TRANS);
             if !matches!(c, WB_EXTEND | WB_FORMAT | WB_ZWJ) {
                 return Some((start, c));
             }
@@ -4293,7 +4293,7 @@ fn is_wb_break_unicode(text: &str, pos: usize) -> bool {
     let next_non_fez = |mut start: usize| -> Option<u8> {
         while start < text.len() {
             let ch = text[start..].chars().next()?;
-            let c = lookup_u32_trans(ch as u32, WB_TRANS);
+            let c = lookup_u32_trans(ch as u32, &WB_TRANS);
             if !matches!(c, WB_EXTEND | WB_FORMAT | WB_ZWJ) {
                 return Some(c);
             }
@@ -4421,7 +4421,7 @@ const SB_CLOSE: u8 = 14;
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_sb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(prev_ch) = text[..pos].chars().next_back() else {
         return true;
@@ -4429,8 +4429,8 @@ fn is_sb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(next_ch) = text[pos..].chars().next() else {
         return true;
     };
-    let c_prev = lookup_u32_trans(prev_ch as u32, SB_TRANS);
-    let c_next = lookup_u32_trans(next_ch as u32, SB_TRANS);
+    let c_prev = lookup_u32_trans(prev_ch as u32, &SB_TRANS);
+    let c_next = lookup_u32_trans(next_ch as u32, &SB_TRANS);
 
     // SB3: CR × LF
     if c_prev == SB_CR && c_next == SB_LF {
@@ -4449,7 +4449,7 @@ fn is_sb_break_unicode(text: &str, pos: usize) -> bool {
         while end > 0 {
             let ch = text[..end].chars().next_back()?;
             let start = end - ch.len_utf8();
-            let c = lookup_u32_trans(ch as u32, SB_TRANS);
+            let c = lookup_u32_trans(ch as u32, &SB_TRANS);
             if !matches!(c, SB_EXTEND | SB_FORMAT) {
                 return Some((start, c));
             }
@@ -4507,7 +4507,7 @@ fn is_sb_break_unicode(text: &str, pos: usize) -> bool {
     // SB8: ATerm Close* Sp* × ( ¬(OLetter | Upper | Lower | ParaSep | SATerm) )* Lower
     if left_ends_with(true, true) {
         for ch in text[pos..].chars() {
-            let ck = lookup_u32_trans(ch as u32, SB_TRANS);
+            let ck = lookup_u32_trans(ch as u32, &SB_TRANS);
             if matches!(ck, SB_EXTEND | SB_FORMAT) {
                 continue;
             }
@@ -4588,17 +4588,17 @@ const LB_ZWJ: u8 = 42;
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lb1_class_u8(ch: char) -> u8 {
     let cp = ch as u32;
     if (0xAC00..=0xD7A3).contains(&cp) {
         return if (cp - 0xAC00) % 28 == 0 { LB_H2 } else { LB_H3 };
     }
-    let raw = lookup_u32_trans(cp, LB_TRANS);
+    let raw = lookup_u32_trans(cp, &LB_TRANS);
     match raw {
         LB_AI | LB_SG | LB_XX => LB_AL,
         LB_SA => {
-            if in_u32_packed_ranges(cp, LB_SA_MARK_RANGES) {
+            if in_u32_packed_ranges(cp, &LB_SA_MARK_RANGES) {
                 LB_CM
             } else {
                 LB_AL
@@ -4611,7 +4611,7 @@ fn lb1_class_u8(ch: char) -> u8 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_lb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(prev_ch) = text[..pos].chars().next_back() else {
         return false;
@@ -4879,12 +4879,12 @@ fn is_lb_break_unicode(text: &str, pos: usize) -> bool {
     // LB30: (AL | HL | NU) × [OP-[F,W,H]]; [CP-[F,W,H]] × (AL | HL | NU)
     if matches!(l_cls, LB_AL | LB_HL | LB_NU)
         && r_cls == LB_OP
-        && !in_u32_packed_ranges(next_ch as u32, LB_OPCP_FWH_RANGES)
+        && !in_u32_packed_ranges(next_ch as u32, &LB_OPCP_FWH_RANGES)
     {
         return false;
     }
     if l_cls == LB_CP
-        && !in_u32_packed_ranges(l_base_ch as u32, LB_OPCP_FWH_RANGES)
+        && !in_u32_packed_ranges(l_base_ch as u32, &LB_OPCP_FWH_RANGES)
         && matches!(r_cls, LB_AL | LB_HL | LB_NU)
     {
         return false;
@@ -4907,7 +4907,7 @@ fn is_lb_break_unicode(text: &str, pos: usize) -> bool {
     }
     // LB30b: EB × EM; (ExtPict & Cn) × EM
     if r_cls == LB_EM
-        && (l_cls == LB_EB || in_u32_packed_ranges(l_base_ch as u32, LB_EXTPICT_CN_RANGES))
+        && (l_cls == LB_EB || in_u32_packed_ranges(l_base_ch as u32, &LB_EXTPICT_CN_RANGES))
     {
         return false;
     }
@@ -6349,39 +6349,107 @@ impl CharsetMode {
     }
 }
 
-fn expand_posix_unicode(name: &str, neg: bool) -> Option<&'static str> {
-    let s = match (name, neg) {
-        ("alnum", false) => r"\p{Alphabetic}\p{Nd}",
-        ("alnum", true) => r"[^\p{Alphabetic}\p{Nd}]",
-        ("alpha", false) => r"\p{Alphabetic}",
-        ("alpha", true) => r"\P{Alphabetic}",
-        ("ascii", false) => r"\p{ASCII}",
-        ("ascii", true) => r"\P{ASCII}",
-        ("blank", false) => r"\x09\p{Zs}",
-        ("blank", true) => r"[^\x09\p{Zs}]",
-        ("cntrl", false) => r"\p{Cc}",
-        ("cntrl", true) => r"\P{Cc}",
-        ("digit", false) => r"\p{Nd}",
-        ("digit", true) => r"\P{Nd}",
-        ("graph", false) => r"[^\p{C}\p{Z}\s]",
-        ("graph", true) => r"[\p{C}\p{Z}\s]",
-        ("lower", false) => r"\p{Lowercase}",
-        ("lower", true) => r"\P{Lowercase}",
-        ("print", false) => r"[^\p{C}\p{Zl}\p{Zp}]",
-        ("print", true) => r"[\p{C}\p{Zl}\p{Zp}]",
-        ("punct", false) => r"\p{P}\p{S}",
-        ("punct", true) => r"[^\p{P}\p{S}]",
-        ("space", false) => r"\s",
-        ("space", true) => r"\S",
-        ("upper", false) => r"\p{Uppercase}",
-        ("upper", true) => r"\P{Uppercase}",
-        ("word", false) => r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u{200C}\u{200D}",
-        ("word", true) => r"[^\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u{200C}\u{200D}]",
-        ("xdigit", false) => r"0-9A-Fa-f\u{FF10}-\u{FF19}\u{FF21}-\u{FF26}\u{FF41}-\u{FF46}",
-        ("xdigit", true) => r"[^0-9A-Fa-f\u{FF10}-\u{FF19}\u{FF21}-\u{FF26}\u{FF41}-\u{FF46}]",
-        _ => return None,
-    };
-    Some(s)
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_posix_unicode_class(name: &str, neg: bool, out: &mut String) -> bool {
+    let mut body = String::with_capacity(64);
+    let mut invert = neg;
+    match name {
+        "alnum" => {
+            if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
+                append_u32_packed_body(a, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("nd") {
+                append_gc_mask_body(m, &mut body);
+            }
+        }
+        "alpha" => {
+            if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
+                append_u32_packed_body(a, &mut body);
+            }
+        }
+        "ascii" => return false,
+        "blank" => {
+            body.push_str(r"\x09");
+            if let Some(m) = crate::unidata::lookup_gc_mask("zs") {
+                append_gc_mask_body(m, &mut body);
+            }
+        }
+        "cntrl" => {
+            if let Some(m) = crate::unidata::lookup_gc_mask("cc") {
+                append_gc_mask_body(m, &mut body);
+            }
+        }
+        "digit" => {
+            if let Some(m) = crate::unidata::lookup_gc_mask("nd") {
+                append_gc_mask_body(m, &mut body);
+            }
+        }
+        "graph" => {
+            invert = !neg;
+            if let Some(m) = crate::unidata::lookup_gc_mask("c") {
+                append_gc_mask_body(m, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("z") {
+                append_gc_mask_body(m, &mut body);
+            }
+            body.push_str(r"\s");
+        }
+        "lower" => {
+            if let Some(a) = crate::unidata::lookup_bin_prop("lowercase") {
+                append_u32_packed_body(a, &mut body);
+            }
+        }
+        "print" => {
+            invert = !neg;
+            if let Some(m) = crate::unidata::lookup_gc_mask("c") {
+                append_gc_mask_body(m, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("zl") {
+                append_gc_mask_body(m, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("zp") {
+                append_gc_mask_body(m, &mut body);
+            }
+        }
+        "punct" => {
+            if let Some(m) = crate::unidata::lookup_gc_mask("p") {
+                append_gc_mask_body(m, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("s") {
+                append_gc_mask_body(m, &mut body);
+            }
+        }
+        "space" => {
+            out.push_str(if neg { r"\S" } else { r"\s" });
+            return true;
+        }
+        "upper" => {
+            if let Some(a) = crate::unidata::lookup_bin_prop("uppercase") {
+                append_u32_packed_body(a, &mut body);
+            }
+        }
+        "word" => {
+            if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
+                append_u32_packed_body(a, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("m") {
+                append_gc_mask_body(m, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("nd") {
+                append_gc_mask_body(m, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("pc") {
+                append_gc_mask_body(m, &mut body);
+            }
+            body.push_str(r"\x{200C}\x{200D}");
+        }
+        "xdigit" => body.push_str(r"0-9A-Fa-f\x{FF10}-\x{FF19}\x{FF21}-\x{FF26}\x{FF41}-\x{FF46}"),
+        _ => return false,
+    }
+    emit_class_body(&body, invert, true, out);
+    true
 }
 
 #[derive(Copy, Clone)]
@@ -6399,7 +6467,7 @@ struct NormFlagFrame {
 /// returning `(normalized_pattern, perl_capture_names, needs_fancy, needs_perl_vm, has_huge_quant)`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
     if after.starts_with("pla:") {
         Some(("(?=", 4))
@@ -6521,7 +6589,7 @@ fn parse_n_uplus_str(raw: &str) -> Option<char> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn scan_regex_set_end(pattern: &str, start: usize) -> Option<usize> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'(')
@@ -6955,12 +7023,11 @@ pub fn normalize_perl_regex(
                             let end = i + 2 + rel_end + 2;
                             if matches!(cur_charset, CharsetMode::Ascii | CharsetMode::AsciiAA) {
                                 out.push_str(&pattern[i..end]);
-                            } else if let Some(exp) = expand_posix_unicode(name, neg) {
+                            } else if emit_posix_unicode_class(name, neg, &mut out) {
+                            } else {
                                 if name == "ascii" && cur_i {
                                     needs_perl_vm = true;
                                 }
-                                out.push_str(exp);
-                            } else {
                                 out.push_str(&pattern[i..end]);
                             }
                             i = end;
@@ -8462,7 +8529,7 @@ fn scan_braced_prop_end(pattern: &str, open_brace: usize) -> Option<usize> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn unescape_prop_hex(raw: &str) -> std::borrow::Cow<'_, str> {
     if !raw.contains(r"\x{") {
         return std::borrow::Cow::Borrowed(raw);
@@ -8496,7 +8563,7 @@ fn unescape_prop_hex(raw: &str) -> std::borrow::Cow<'_, str> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn canonicalize_prop_token(s: &str, allow_amp: bool) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -8519,7 +8586,7 @@ fn canonicalize_prop_token(s: &str, allow_amp: bool) -> Option<String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
@@ -8531,7 +8598,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_perl_nv(raw: &str) -> Option<(i64, i64)> {
     // Check NaN (allows loose whitespace, `_`, `-`)
     if let Some(c) = canonicalize_prop_token(raw, false) {
@@ -8719,7 +8786,7 @@ fn emit_class_body(body: &str, neg: bool, in_char_class: bool, out: &mut String)
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, out: &mut String) {
     // Surrogate-only blocks (D800..=DFFF) contain no valid Rust UTF-8 scalar values.
     if lo >= 0xD800 && hi <= 0xDFFF {
@@ -8753,7 +8820,7 @@ fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, out: &mut
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_packed_ranges(slice: (usize, usize), neg: bool, in_char_class: bool, out: &mut String) {
     let data = &NV_PACKED_RANGES[slice.0..slice.0 + slice.1];
     let mut body = String::with_capacity(data.len() * 8);
@@ -8775,7 +8842,127 @@ fn emit_packed_ranges(slice: (usize, usize), neg: bool, in_char_class: bool, out
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn append_u32_packed_body(data: &[u32], body: &mut String) {
+    let mut k = 0usize;
+    while k < data.len() {
+        let v = data[k];
+        if (v & 0x8000_0000) != 0 {
+            let lo = v & 0x7FFF_FFFF;
+            let hi = data[k + 1];
+            push_safe_cp_range(lo, hi, body);
+            k += 2;
+        } else {
+            push_safe_cp_range(v, v, body);
+            k += 1;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn append_gc_mask_body(mask: u32, body: &mut String) {
+    let table = &crate::unidata::GC_TRANS[..];
+    let mut run_lo: Option<u32> = None;
+    let mut run_hi: u32 = 0;
+    for idx in 0..table.len() {
+        let cls = (table[idx] & 0xFF) as u32;
+        let lo = table[idx] >> 8;
+        let hi = if idx + 1 < table.len() {
+            (table[idx + 1] >> 8) - 1
+        } else {
+            0x10_FFFF
+        };
+        if (mask & (1u32 << cls)) != 0 {
+            if cls == 27 {
+                // Cs (Surrogate) -> sentinel U+10FFFE
+                if let Some(rl) = run_lo.take() {
+                    push_safe_cp_range(rl, run_hi, body);
+                }
+                body.push_str(r"\x{10FFFE}");
+            } else if let Some(rl) = run_lo {
+                if lo == run_hi + 1 {
+                    run_hi = hi;
+                } else {
+                    push_safe_cp_range(rl, run_hi, body);
+                    run_lo = Some(lo);
+                    run_hi = hi;
+                }
+            } else {
+                run_lo = Some(lo);
+                run_hi = hi;
+            }
+        }
+    }
+    if let Some(rl) = run_lo {
+        push_safe_cp_range(rl, run_hi, body);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_gc_mask(mask: u32, neg: bool, in_char_class: bool, out: &mut String) {
+    let mut body = String::with_capacity(256);
+    append_gc_mask_body(mask, &mut body);
+    if body.is_empty() {
+        if neg {
+            emit_class_body(r"\s\S", false, in_char_class, out);
+        } else {
+            out.push_str(r"[^\s\S]");
+        }
+    } else {
+        emit_class_body(&body, neg, in_char_class, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_script_id(sc_id: u8, is_scx: bool, neg: bool, in_char_class: bool, out: &mut String) {
+    if is_scx {
+        if let Some(sl) = crate::unidata::lookup_scx_override(sc_id) {
+            emit_u32_packed_slice(sl, neg, in_char_class, out);
+            return;
+        }
+    }
+    emit_trans_class(&crate::unidata::SC_TRANS[..], sc_id, 0, neg, in_char_class, out);
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_native_prop(canon_name: &str, neg: bool, in_char_class: bool, out: &mut String) -> bool {
+    match canon_name {
+        "any" | "all" | "unicode" => {
+            emit_class_body(r"\x00-\x{D7FF}\x{E000}-\x{10FFFF}", neg, in_char_class, out);
+            return true;
+        }
+        "ascii" => {
+            emit_class_body(r"\x00-\x7F", neg, in_char_class, out);
+            return true;
+        }
+        _ => {}
+    }
+    if let Some(mask) = crate::unidata::lookup_gc_mask(canon_name) {
+        emit_gc_mask(mask, neg, in_char_class, out);
+        return true;
+    }
+    if let Some(sl) = crate::unidata::lookup_bin_prop(canon_name) {
+        emit_u32_packed_slice(sl, neg, in_char_class, out);
+        return true;
+    }
+    if let Some(sc_id) = crate::unidata::lookup_script_id(canon_name) {
+        emit_script_id(sc_id, false, neg, in_char_class, out);
+        return true;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_prop_name(name: &str, neg: bool, out: &mut String) {
     out.push_str(if neg { r"\P{" } else { r"\p{" });
     out.push_str(name);
@@ -8784,7 +8971,7 @@ fn emit_prop_name(name: &str, neg: bool, out: &mut String) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn push_safe_cp_range(lo: u32, hi: u32, body: &mut String) {
     if lo > hi {
         return;
@@ -8810,7 +8997,7 @@ fn push_safe_cp_range(lo: u32, hi: u32, body: &mut String) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_u32_packed_slice(data: &[u32], neg: bool, in_char_class: bool, out: &mut String) {
     let mut body = String::with_capacity(data.len() * 8);
     let mut k = 0usize;
@@ -8839,7 +9026,7 @@ fn emit_u32_packed_slice(data: &[u32], neg: bool, in_char_class: bool, out: &mut
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_trans_class(
     table: &[u32],
     target_cls: u8,
@@ -8902,7 +9089,7 @@ fn emit_trans_class(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_perl_rejected_contributory_prop(name: &str) -> bool {
     matches!(
         name,
@@ -8927,7 +9114,7 @@ fn is_perl_rejected_contributory_prop(name: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_gcb_prop_val(vc: &str) -> Option<u8> {
     match vc {
         "xx" | "other" => Some(0),
@@ -8953,7 +9140,7 @@ fn lookup_gcb_prop_val(vc: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_wb_prop_val(vc: &str) -> Option<u8> {
     match vc {
         "xx" | "other" => Some(0),
@@ -8984,7 +9171,7 @@ fn lookup_wb_prop_val(vc: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_sb_prop_val(vc: &str) -> Option<u8> {
     match vc {
         "xx" | "other" => Some(0),
@@ -9008,7 +9195,7 @@ fn lookup_sb_prop_val(vc: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_lb_prop_val(vc: &str) -> Option<u8> {
     match vc {
         "xx" | "unknown" => Some(LB_XX),
@@ -9060,7 +9247,7 @@ fn lookup_lb_prop_val(vc: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out: &mut String) -> bool {
     let unescaped = unescape_prop_hex(raw);
     let s = unescaped.as_ref();
@@ -9116,7 +9303,9 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         if is_gc_s_wildcard && matches!(key, "gc" | "generalcategory" | "category") {
-            emit_class_body(r"\p{Z}\p{S}", neg, in_char_class, out);
+            let mask = crate::unidata::lookup_gc_mask("z").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("s").unwrap_or(0);
+            emit_gc_mask(mask, neg, in_char_class, out);
             return true;
         }
         match key {
@@ -9152,34 +9341,29 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                 let Some(vc) = canonicalize_prop_token(val_raw, true) else {
                     return false;
                 };
-                match vc.as_str() {
-                    "l&" | "lc" | "casedletter" => {
-                        emit_class_body(r"\p{Lu}\p{Ll}\p{Lt}", neg, in_char_class, out);
-                        return true;
-                    }
-                    "combiningmark" => {
-                        emit_prop_name("gc=M", neg, out);
-                        return true;
-                    }
-                    "cs" | "surrogate" => {
-                        emit_class_body(r"\x{10FFFE}", neg, in_char_class, out);
-                        return true;
-                    }
-                    _ => {
-                        let mut p = String::with_capacity(3 + vc.len());
-                        p.push_str("gc=");
-                        p.push_str(&vc);
-                        emit_prop_name(&p, neg, out);
-                        return true;
-                    }
+                if let Some(mask) = crate::unidata::lookup_gc_mask(&vc) {
+                    emit_gc_mask(mask, neg, in_char_class, out);
+                    return true;
                 }
+                let mut p = String::with_capacity(3 + vc.len());
+                p.push_str("gc=");
+                p.push_str(&vc);
+                emit_prop_name(&p, neg, out);
+                return true;
             }
             "sc" | "script" => {
                 let Some(vc) = canonicalize_prop_token(val_raw, false) else {
                     return false;
                 };
                 if matches!(vc.as_str(), "unknown" | "zzzz") {
-                    emit_class_body(r"\p{Cn}\p{Co}\x{10FFFE}", neg, in_char_class, out);
+                    let mask = crate::unidata::lookup_gc_mask("cn").unwrap_or(0)
+                        | crate::unidata::lookup_gc_mask("co").unwrap_or(0)
+                        | crate::unidata::lookup_gc_mask("cs").unwrap_or(0);
+                    emit_gc_mask(mask, neg, in_char_class, out);
+                    return true;
+                }
+                if let Some(sc_id) = crate::unidata::lookup_script_id(&vc) {
+                    emit_script_id(sc_id, false, neg, in_char_class, out);
                     return true;
                 }
                 let mut p = String::with_capacity(3 + vc.len());
@@ -9193,7 +9377,14 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                     return false;
                 };
                 if matches!(vc.as_str(), "unknown" | "zzzz") {
-                    emit_class_body(r"\p{Cn}\p{Co}\x{10FFFE}", neg, in_char_class, out);
+                    let mask = crate::unidata::lookup_gc_mask("cn").unwrap_or(0)
+                        | crate::unidata::lookup_gc_mask("co").unwrap_or(0)
+                        | crate::unidata::lookup_gc_mask("cs").unwrap_or(0);
+                    emit_gc_mask(mask, neg, in_char_class, out);
+                    return true;
+                }
+                if let Some(sc_id) = crate::unidata::lookup_script_id(&vc) {
+                    emit_script_id(sc_id, true, neg, in_char_class, out);
                     return true;
                 }
                 let mut p = String::with_capacity(4 + vc.len());
@@ -9216,7 +9407,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                         out.push_str(r"[^\s\S]");
                     }
                 } else {
-                    emit_trans_class(GCB_TRANS, cls, 1, neg, in_char_class, out);
+                    emit_trans_class(&GCB_TRANS, cls, 1, neg, in_char_class, out);
                 }
                 return true;
             }
@@ -9234,7 +9425,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                         out.push_str(r"[^\s\S]");
                     }
                 } else {
-                    emit_trans_class(WB_TRANS, cls, 0, neg, in_char_class, out);
+                    emit_trans_class(&WB_TRANS, cls, 0, neg, in_char_class, out);
                 }
                 return true;
             }
@@ -9245,7 +9436,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                 let Some(cls) = lookup_sb_prop_val(&vc) else {
                     return false;
                 };
-                emit_trans_class(SB_TRANS, cls, 0, neg, in_char_class, out);
+                emit_trans_class(&SB_TRANS, cls, 0, neg, in_char_class, out);
                 return true;
             }
             "lb" | "linebreak" => {
@@ -9258,7 +9449,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                 if cls == LB_SG {
                     emit_class_body(r"\x{10FFFE}", neg, in_char_class, out);
                 } else {
-                    emit_trans_class(LB_TRANS, cls, 2, neg, in_char_class, out);
+                    emit_trans_class(&LB_TRANS, cls, 2, neg, in_char_class, out);
                 }
                 return true;
             }
@@ -9273,7 +9464,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                     "u" | "upright" => 3,
                     _ => return false,
                 };
-                emit_trans_class(VO_TRANS, cls, 0, neg, in_char_class, out);
+                emit_trans_class(&VO_TRANS, cls, 0, neg, in_char_class, out);
                 return true;
             }
             _ => {
@@ -9290,19 +9481,21 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
                 }
                 match key {
                     "ce" | "compositionexclusion" => {
-                        emit_u32_packed_slice(CE_PACKED_RANGES, neg, in_char_class, out);
+                        emit_u32_packed_slice(&CE_PACKED_RANGES, neg, in_char_class, out);
                         return true;
                     }
                     "compex" | "fullcompositionexclusion" => {
-                        emit_u32_packed_slice(COMPEX_PACKED_RANGES, neg, in_char_class, out);
+                        emit_u32_packed_slice(&COMPEX_PACKED_RANGES, neg, in_char_class, out);
                         return true;
                     }
                     "cwkcf" | "changeswhennfkccasefolded" => {
-                        emit_u32_packed_slice(CWKCF_PACKED_RANGES, neg, in_char_class, out);
+                        emit_u32_packed_slice(&CWKCF_PACKED_RANGES, neg, in_char_class, out);
                         return true;
                     }
                     _ => {
-                        emit_prop_name(key, neg, out);
+                        if !emit_native_prop(key, neg, in_char_class, out) {
+                            emit_prop_name(key, neg, out);
+                        }
                         return true;
                     }
                 }
@@ -9369,11 +9562,15 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
     // Special Perl / POSIX / XPosix Unicode properties
     match bare {
         "l&" | "lc" | "casedletter" => {
-            emit_class_body(r"\p{Lu}\p{Ll}\p{Lt}", neg, in_char_class, out);
+            if let Some(m) = crate::unidata::lookup_gc_mask("lc") {
+                emit_gc_mask(m, neg, in_char_class, out);
+            }
             return true;
         }
         "combiningmark" => {
-            emit_prop_name("M", neg, out);
+            if let Some(m) = crate::unidata::lookup_gc_mask("m") {
+                emit_gc_mask(m, neg, in_char_class, out);
+            }
             return true;
         }
         "cs" | "surrogate" => {
@@ -9381,43 +9578,62 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         "unknown" | "zzzz" => {
-            emit_class_body(r"\p{Cn}\p{Co}\x{10FFFE}", neg, in_char_class, out);
+            let mask = crate::unidata::lookup_gc_mask("cn").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("co").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("cs").unwrap_or(0);
+            emit_gc_mask(mask, neg, in_char_class, out);
             return true;
         }
         "ce" | "compositionexclusion" => {
-            emit_u32_packed_slice(CE_PACKED_RANGES, neg, in_char_class, out);
+            emit_u32_packed_slice(&CE_PACKED_RANGES, neg, in_char_class, out);
             return true;
         }
         "compex" | "fullcompositionexclusion" => {
-            emit_u32_packed_slice(COMPEX_PACKED_RANGES, neg, in_char_class, out);
+            emit_u32_packed_slice(&COMPEX_PACKED_RANGES, neg, in_char_class, out);
             return true;
         }
         "cwkcf" | "changeswhennfkccasefolded" => {
-            emit_u32_packed_slice(CWKCF_PACKED_RANGES, neg, in_char_class, out);
+            emit_u32_packed_slice(&CWKCF_PACKED_RANGES, neg, in_char_class, out);
             return true;
         }
         "title" | "titlecase" => {
-            emit_prop_name("Lt", neg, out);
+            if let Some(m) = crate::unidata::lookup_gc_mask("lt") {
+                emit_gc_mask(m, neg, in_char_class, out);
+            }
             return true;
         }
         "all" | "any" | "unicode" => {
-            emit_prop_name("Any", neg, out);
+            emit_class_body(r"\x00-\x{D7FF}\x{E000}-\x{10FFFF}", neg, in_char_class, out);
             return true;
         }
         "assigned" => {
-            emit_prop_name("Assigned", neg, out);
+            if let Some(m) = crate::unidata::lookup_gc_mask("assigned") {
+                emit_gc_mask(m, neg, in_char_class, out);
+            }
             return true;
         }
         "ascii" => {
-            emit_prop_name("ASCII", neg, out);
+            emit_class_body(r"\x00-\x7F", neg, in_char_class, out);
             return true;
         }
         "print" | "xposixprint" => {
-            emit_class_body(r"\p{Cc}\p{Cf}\p{Cn}\p{Zl}\p{Zp}", !neg, in_char_class, out);
+            let mask = crate::unidata::lookup_gc_mask("cc").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("cf").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("cn").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("zl").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("zp").unwrap_or(0);
+            emit_gc_mask(mask, !neg, in_char_class, out);
             return true;
         }
         "graph" | "xposixgraph" => {
-            emit_class_body(r"\p{Cc}\p{Cf}\p{Cn}\p{Z}\s", !neg, in_char_class, out);
+            let mut body = String::with_capacity(128);
+            let mask = crate::unidata::lookup_gc_mask("cc").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("cf").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("cn").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("z").unwrap_or(0);
+            append_gc_mask_body(mask, &mut body);
+            body.push_str(r"\s");
+            emit_class_body(&body, !neg, in_char_class, out);
             return true;
         }
         "xdigit" | "xposixxdigit" => {
@@ -9430,7 +9646,14 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         "alnum" | "xposixalnum" => {
-            emit_class_body(r"\p{Alphabetic}\p{Nd}", neg, in_char_class, out);
+            let mut body = String::with_capacity(256);
+            if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
+                append_u32_packed_body(a, &mut body);
+            }
+            if let Some(m) = crate::unidata::lookup_gc_mask("nd") {
+                append_gc_mask_body(m, &mut body);
+            }
+            emit_class_body(&body, neg, in_char_class, out);
             return true;
         }
         "blank" | "xposixblank" | "horizspace" => {
@@ -9447,45 +9670,49 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
             return true;
         }
         "xposixpunct" => {
-            emit_class_body(
-                r"\p{P}\x24\x2B\x3C-\x3E\x5E\x60\x7C\x7E",
-                neg,
-                in_char_class,
-                out,
-            );
+            let mut body = String::with_capacity(256);
+            if let Some(m) = crate::unidata::lookup_gc_mask("p") {
+                append_gc_mask_body(m, &mut body);
+            }
+            body.push_str(r"\x24\x2B\x3C-\x3E\x5E\x60\x7C\x7E");
+            emit_class_body(&body, neg, in_char_class, out);
             return true;
         }
         "xposixword" | "word" => {
-            emit_class_body(
-                r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\x{200C}\x{200D}",
-                neg,
-                in_char_class,
-                out,
-            );
+            let mut body = String::with_capacity(256);
+            if let Some(a) = crate::unidata::lookup_bin_prop("alphabetic") {
+                append_u32_packed_body(a, &mut body);
+            }
+            let mask = crate::unidata::lookup_gc_mask("m").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("nd").unwrap_or(0)
+                | crate::unidata::lookup_gc_mask("pc").unwrap_or(0);
+            append_gc_mask_body(mask, &mut body);
+            body.push_str(r"\x{200C}\x{200D}");
+            emit_class_body(&body, neg, in_char_class, out);
             return true;
         }
         "xposixalpha" | "alpha" => {
-            emit_prop_name("Alphabetic", neg, out);
+            emit_native_prop("alphabetic", neg, in_char_class, out);
             return true;
         }
         "xposixcntrl" | "cntrl" => {
-            emit_prop_name("Cc", neg, out);
+            emit_native_prop("cc", neg, in_char_class, out);
             return true;
         }
         "xposixdigit" | "digit" => {
-            emit_prop_name("Nd", neg, out);
+            emit_native_prop("nd", neg, in_char_class, out);
             return true;
         }
         "xposixlower" | "lower" => {
-            emit_prop_name("Lowercase", neg, out);
+            emit_native_prop("lowercase", neg, in_char_class, out);
             return true;
         }
         "xposixupper" | "upper" => {
-            emit_prop_name("Uppercase", neg, out);
+            emit_native_prop("uppercase", neg, in_char_class, out);
             return true;
         }
         "xposixspace" | "space" | "spaceperl" | "perlspace" | "xperlspace" => {
-            emit_prop_name("White_Space", neg, out);
+            emit_native_prop("whitespace", neg, in_char_class, out);
             return true;
         }
         "posixalnum" => {
@@ -9544,14 +9771,12 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
     }
 
     // Fast-path common General_Category & binary properties before touching UNICODE_BLOCKS table.
-    if matches!(
-        bare,
-        "l" | "lu" | "ll" | "lt" | "lm" | "lo" | "m" | "mn" | "mc" | "me"
-            | "n" | "nd" | "nl" | "no" | "p" | "pc" | "pd" | "ps" | "pe" | "pi" | "pf" | "po"
-            | "s" | "sm" | "sc" | "sk" | "so" | "z" | "zs" | "zl" | "zp"
-            | "c" | "cc" | "cf" | "cs" | "co" | "cn" | "alphabetic" | "lowercase" | "uppercase"
-    ) {
-        emit_prop_name(bare, neg, out);
+    if let Some(mask) = crate::unidata::lookup_gc_mask(bare) {
+        emit_gc_mask(mask, neg, in_char_class, out);
+        return true;
+    }
+    if let Some(sl) = crate::unidata::lookup_bin_prop(bare) {
+        emit_u32_packed_slice(sl, neg, in_char_class, out);
         return true;
     }
 
@@ -9567,12 +9792,19 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
         }
     }
 
-    // Standard Unicode Script / General_Category / Binary property delegated to regex-syntax
+    // Standard Unicode Script property (native Unicode 13.0)
+    if let Some(sc_id) = crate::unidata::lookup_script_id(bare) {
+        emit_script_id(sc_id, false, neg, in_char_class, out);
+        return true;
+    }
+
+    // Unknown property delegated to regex-syntax so it emits the standard Perl error
     emit_prop_name(bare, neg, out);
     true
 }
 
-const NV_PACKED_RANGES: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static NV_PACKED_RANGES: [u32; 2289] = [
     0x80000870, 0x89F, 0x80002FE0, 0x2FEF, 0x80010200, 0x1027F, 0x800103E0, 0x103FF, 0x80010570, 0x105FF,
     0x80010780, 0x107FF, 0x800108B0, 0x108DF, 0x80010940, 0x1097F, 0x80010AA0, 0x10ABF, 0x80010BB0, 0x10BFF,
     0x80010C50, 0x10C7F, 0x80010D40, 0x10E5F, 0x80010EC0, 0x10EFF, 0x80010F70, 0x10FAF, 0x80011250, 0x1127F,
@@ -9820,7 +10052,7 @@ const NV_FRACTIONS: &[(i64, i64)] = &[
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_nv_slice(num: i64, den: i64) -> Option<(usize, usize)> {
     match (num, den) {
         (0, 1) => Some((445, 83)),
@@ -9971,7 +10203,7 @@ fn lookup_nv_slice(num: i64, den: i64) -> Option<(usize, usize)> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_block_colliding_name(canon: &str) -> bool {
     matches!(
         canon,
@@ -10131,7 +10363,7 @@ fn is_block_colliding_name(canon: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_unicode_block(canon: &str) -> Option<(u32, u32)> {
     match canon {
         "ascii" | "basiclatin" => Some((0x0, 0x7F)),
@@ -10445,7 +10677,8 @@ fn lookup_unicode_block(canon: &str) -> Option<(u32, u32)> {
         _ => None,
     }
 }
-const EXTPICT_PACKED_RANGES: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static EXTPICT_PACKED_RANGES: [u32; 121] = [
     0xA9, 0xAE, 0x203C, 0x2049, 0x2122, 0x2139, 0x80002194, 0x2199, 0x800021A9, 0x21AA,
     0x8000231A, 0x231B, 0x2328, 0x2388, 0x23CF, 0x800023E9, 0x23F3, 0x800023F8, 0x23FA, 0x24C2,
     0x800025AA, 0x25AB, 0x25B6, 0x25C0, 0x800025FB, 0x25FE, 0x80002600, 0x2605, 0x80002607, 0x2612,
@@ -10461,7 +10694,8 @@ const EXTPICT_PACKED_RANGES: &[u32] = &[
     0x1FFFD,
 ];
 
-const GCB_TRANS: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static GCB_TRANS: [u32; 855] = [
     0x3, 0xA02, 0xB03, 0xD01, 0xE03, 0x2000, 0x7F03, 0xA000, 0xAD03, 0xAE00,
     0x30004, 0x37000, 0x48304, 0x48A00, 0x59104, 0x5BE00, 0x5BF04, 0x5C000, 0x5C104, 0x5C300,
     0x5C404, 0x5C600, 0x5C704, 0x5C800, 0x60007, 0x60600, 0x61004, 0x61B00, 0x61C03, 0x61D00,
@@ -10550,7 +10784,8 @@ const GCB_TRANS: &[u32] = &[
     0xE002004, 0xE008003, 0xE010004, 0xE01F003, 0xE100000,
 ];
 
-const WB_TRANS: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static WB_TRANS: [u32; 1737] = [
     0x0, 0xA02, 0xB03, 0xD01, 0xE00, 0x2012, 0x2100, 0x220C, 0x2300, 0x270B,
     0x2800, 0x2C0F, 0x2D00, 0x2E0D, 0x2F00, 0x3010, 0x3A0E, 0x3B0F, 0x3C00, 0x410A,
     0x5B00, 0x5F11, 0x6000, 0x610A, 0x7B00, 0x8503, 0x8600, 0xAA0A, 0xAB00, 0xAD07,
@@ -10727,7 +10962,8 @@ const WB_TRANS: &[u32] = &[
     0x1FBFA00, 0xE000107, 0xE000200, 0xE002004, 0xE008000, 0xE010004, 0xE01F000,
 ];
 
-const SB_TRANS: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static SB_TRANS: [u32; 3146] = [
     0x0, 0x906, 0xA02, 0xB06, 0xD01, 0xE00, 0x2006, 0x210D, 0x220E, 0x2300,
     0x270E, 0x2A00, 0x2C0C, 0x2E0B, 0x2F00, 0x300A, 0x3A0C, 0x3B00, 0x3F0D, 0x4000,
     0x4108, 0x5B0E, 0x5C00, 0x5D0E, 0x5E00, 0x6107, 0x7B0E, 0x7C00, 0x7D0E, 0x7E00,
@@ -11045,7 +11281,8 @@ const SB_TRANS: &[u32] = &[
     0xE000105, 0xE000200, 0xE002003, 0xE008000, 0xE010003, 0xE01F000,
 ];
 
-const LB_TRANS: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static LB_TRANS: [u32; 2569] = [
     0xA, 0x904, 0xA1B, 0xB06, 0xD0C, 0xE0A, 0x2026, 0x210F, 0x2222, 0x2302,
     0x2421, 0x2520, 0x2602, 0x2722, 0x281F, 0x290B, 0x2A02, 0x2B21, 0x2C17, 0x2D14,
     0x2E17, 0x2F27, 0x301E, 0x3A17, 0x3C02, 0x3F0F, 0x4002, 0x5B1F, 0x5C21, 0x5D0B,
@@ -11305,13 +11542,15 @@ const LB_TRANS: &[u32] = &[
     0x2FFFE00, 0x3000015, 0x3FFFE00, 0xE00010A, 0xE000200, 0xE00200A, 0xE008000, 0xE01000A, 0xE01F000,
 ];
 
-const LB_OPCP_FWH_RANGES: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static LB_OPCP_FWH_RANGES: [u32; 29] = [
     0x2329, 0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0x3016, 0x3018, 0x301A,
     0x301D, 0xFE17, 0xFE35, 0xFE37, 0xFE39, 0xFE3B, 0xFE3D, 0xFE3F, 0xFE41, 0xFE43,
     0xFE47, 0xFE59, 0xFE5B, 0xFE5D, 0xFF08, 0xFF3B, 0xFF5B, 0xFF5F, 0xFF62,
 ];
 
-const LB_EXTPICT_CN_RANGES: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static LB_EXTPICT_CN_RANGES: [u32; 68] = [
     0x8001F02C, 0x1F02F, 0x8001F094, 0x1F09F, 0x8001F0AF, 0x1F0B0, 0x1F0C0, 0x1F0D0, 0x8001F0F6, 0x1F0FF,
     0x8001F1AE, 0x1F1E5, 0x8001F203, 0x1F20F, 0x8001F23C, 0x1F23F, 0x8001F249, 0x1F24F, 0x8001F252, 0x1F25F,
     0x8001F266, 0x1F2FF, 0x8001F6D8, 0x1F6DF, 0x8001F6ED, 0x1F6EF, 0x8001F6FD, 0x1F6FF, 0x8001F774, 0x1F77F,
@@ -11321,7 +11560,8 @@ const LB_EXTPICT_CN_RANGES: &[u32] = &[
     0x8001FAB7, 0x1FABF, 0x8001FAC3, 0x1FACF, 0x8001FAD7, 0x1FAFF, 0x8001FC00, 0x1FFFD,
 ];
 
-const LB_SA_MARK_RANGES: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static LB_SA_MARK_RANGES: [u32; 47] = [
     0xE31, 0x80000E34, 0xE3A, 0x80000E47, 0xE4E, 0xEB1, 0x80000EB4, 0xEBC, 0x80000EC8, 0xECD,
     0x8000102B, 0x103E, 0x80001056, 0x1059, 0x8000105E, 0x1060, 0x80001062, 0x1064, 0x80001067, 0x106D,
     0x80001071, 0x1074, 0x80001082, 0x108D, 0x108F, 0x8000109A, 0x109D, 0x800017B4, 0x17D3, 0x17DD,
@@ -11329,7 +11569,8 @@ const LB_SA_MARK_RANGES: &[u32] = &[
     0x8000AAB7, 0xAAB8, 0x8000AABE, 0xAABF, 0xAAC1, 0x8001171D, 0x1172B,
 ];
 
-const VO_TRANS: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static VO_TRANS: [u32; 264] = [
     0x0, 0xA703, 0xA800, 0xA903, 0xAA00, 0xAE03, 0xAF00, 0xB103, 0xB200, 0xBC03,
     0xBF00, 0xD703, 0xD800, 0xF703, 0xF800, 0x2EA03, 0x2EC00, 0x110003, 0x120000, 0x140103,
     0x168000, 0x18B003, 0x190000, 0x201603, 0x201700, 0x202003, 0x202200, 0x203003, 0x203200, 0x203B03,
@@ -11359,7 +11600,8 @@ const VO_TRANS: &[u32] = &[
     0xF000003, 0xFFFFE00, 0x10000003, 0x10FFFE00,
 ];
 
-const CE_PACKED_RANGES: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static CE_PACKED_RANGES: [u32; 44] = [
     0x80000958, 0x95F, 0x800009DC, 0x9DD, 0x9DF, 0xA33, 0xA36, 0x80000A59, 0xA5B, 0xA5E,
     0x80000B5C, 0xB5D, 0xF43, 0xF4D, 0xF52, 0xF57, 0xF5C, 0xF69, 0xF76, 0xF78,
     0xF93, 0xF9D, 0xFA2, 0xFA7, 0xFAC, 0xFB9, 0x2ADC, 0xFB1D, 0xFB1F, 0x8000FB2A,
@@ -11367,7 +11609,8 @@ const CE_PACKED_RANGES: &[u32] = &[
     0x8001D15E, 0x1D164, 0x8001D1BB, 0x1D1C0,
 ];
 
-const COMPEX_PACKED_RANGES: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static COMPEX_PACKED_RANGES: [u32; 97] = [
     0x80000340, 0x341, 0x80000343, 0x344, 0x374, 0x37E, 0x387, 0x80000958, 0x95F, 0x800009DC,
     0x9DD, 0x9DF, 0xA33, 0xA36, 0x80000A59, 0xA5B, 0xA5E, 0x80000B5C, 0xB5D, 0xF43,
     0xF4D, 0xF52, 0xF57, 0xF5C, 0xF69, 0xF73, 0x80000F75, 0xF76, 0xF78, 0xF81,
@@ -11380,7 +11623,8 @@ const COMPEX_PACKED_RANGES: &[u32] = &[
     0xFB4E, 0x8001D15E, 0x1D164, 0x8001D1BB, 0x1D1C0, 0x8002F800, 0x2FA1D,
 ];
 
-const CWKCF_PACKED_RANGES: &[u32] = &[
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+static CWKCF_PACKED_RANGES: [u32; 1041] = [
     0x80000041, 0x5A, 0xA0, 0xA8, 0xAA, 0xAD, 0xAF, 0x800000B2, 0xB5, 0x800000B8,
     0xBA, 0x800000BC, 0xBE, 0x800000C0, 0xD6, 0x800000D8, 0xDF, 0x100, 0x102, 0x104,
     0x106, 0x108, 0x10A, 0x10C, 0x10E, 0x110, 0x112, 0x114, 0x116, 0x118,
