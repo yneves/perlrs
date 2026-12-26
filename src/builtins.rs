@@ -1567,6 +1567,32 @@ fn call_builtin_rest(
             let io_id = if let Some(&fh) = args.first() {
                 let Some(id) = resolve_io_id_ext(vm, fh) else {
                     set_os_errno(vm, 9);
+                    let warn_on = vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap)
+                        || (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::IO) != 0;
+                    if warn_on {
+                        let fh_eff = read_lvalue_slot(vm, fh).deref_cell(&vm.heap);
+                        let disp = if let Some(gid) = extract_glob_gc_id(vm, fh_eff) {
+                            if let Some(HeapObj::Glob(g)) = vm.heap.get(gid) {
+                                if g.name != SymId::EMPTY {
+                                    vm.interner.resolve(g.name).to_owned()
+                                } else {
+                                    infer_fh_conflict_name(vm, fh_eff)
+                                }
+                            } else {
+                                infer_fh_conflict_name(vm, fh_eff)
+                            }
+                        } else {
+                            infer_fh_conflict_name(vm, fh_eff)
+                        };
+                        if !disp.is_empty() {
+                            let w = vm.err_at_cur_parts("close() on unopened filehandle ", &disp, "");
+                            let saved_list = std::mem::take(&mut vm.list_buf);
+                            let saved_lw = vm.list_written;
+                            let _ = vm.emit_runtime_warning(w);
+                            vm.list_buf = saved_list;
+                            vm.list_written = saved_lw;
+                        }
+                    }
                     return Ok(Value::FALSE);
                 };
                 id
@@ -1868,6 +1894,33 @@ fn call_builtin_rest(
                         if !matches!(io.inner, IoInner::Closed) {
                             let ln = io.lineno;
                             vm.last_read_io = Some(id);
+                            if let Some((b, l)) = fh.as_small_str() {
+                                let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                                let sym = vm.interner.intern(name);
+                                let pkg = vm.current_package();
+                                if let Some(&gid) = vm.stashes.get(&(pkg, sym)).or_else(|| vm.stashes.get(&(SymId::MAIN, sym))) {
+                                    vm.last_read_fh_weak = Some((gid, vm.heap.slot_gen(gid)));
+                                }
+                            } else if let Some(fid) = fh.as_heap() {
+                                match vm.heap.get(fid) {
+                                    Some(HeapObj::ScalarCell(_) | HeapObj::Glob(_)) => {
+                                        vm.last_read_fh_weak = Some((fid, vm.heap.slot_gen(fid)));
+                                    }
+                                    Some(HeapObj::Ref(tid)) if matches!(vm.heap.get(*tid), Some(HeapObj::Glob(_))) => {
+                                        let tid = *tid;
+                                        vm.last_read_fh_weak = Some((tid, vm.heap.slot_gen(tid)));
+                                    }
+                                    Some(HeapObj::Str(s)) => {
+                                        let name = s.clone();
+                                        let sym = vm.interner.intern(&name);
+                                        let pkg = vm.current_package();
+                                        if let Some(&gid) = vm.stashes.get(&(pkg, sym)).or_else(|| vm.stashes.get(&(SymId::MAIN, sym))) {
+                                            vm.last_read_fh_weak = Some((gid, vm.heap.slot_gen(gid)));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             let lno = Value::from_i64(ln as i64, &mut vm.heap);
                             vm.set_global_scalar(SymId::MAIN, SymId::INPUT_LINE_NO, lno);
                             vm.heap.release(lno);
@@ -5521,7 +5574,11 @@ fn resolve_tie_target(vm: &mut Vm, v: Value, create_handle_io: bool) -> Option<T
             } else if create_handle_io {
                 let (pkg, sym) = (g.package, g.name);
                 let io_id = vm.heap.alloc_io(IoObj::from_in_memory_read(Vec::new()));
-                vm.set_glob_io(pkg, sym, io_id);
+                if vm.stashes.get(&(pkg, sym)) == Some(&id) {
+                    vm.set_glob_io(pkg, sym, io_id);
+                } else {
+                    set_glob_obj_io(vm, id, io_id);
+                }
                 vm.heap.release_id(io_id);
                 Some(TieTarget::Handle(io_id))
             } else {
@@ -5688,7 +5745,26 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.heap.release(obj);
         return Err(vm.err_at("Self-ties of arrays and hashes are not supported"));
     }
-    let stored = if obj
+    let self_tie_tid = match target {
+        TieTarget::Scalar(cid) => {
+            if obj.as_blessable_or_target(&vm.heap) == Some(cid) {
+                Some(cid)
+            } else {
+                None
+            }
+        }
+        TieTarget::Handle(io_id) => obj.as_blessable_or_target(&vm.heap).filter(|&tid| {
+            tid == io_id
+                || matches!(vm.heap.get(tid), Some(HeapObj::Glob(g)) if g.io == Some(io_id))
+        }),
+        _ => None,
+    };
+    let stored = if let Some(stid) = self_tie_tid {
+        let weak_v = vm.heap.alloc_weak_ref(stid);
+        let cid = vm.heap.alloc_cell(weak_v);
+        vm.heap.release(weak_v);
+        Value::from_heap(cid)
+    } else if obj
         .as_heap()
         .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))))
     {
@@ -5719,7 +5795,15 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
         }
     }
-    if is_builtin_ref_context(vm) {
+    if self_tie_tid.is_some() {
+        if is_builtin_ref_context(vm) {
+            vm.heap.release(obj);
+            Ok(stored)
+        } else {
+            vm.heap.release(stored);
+            Ok(obj)
+        }
+    } else if is_builtin_ref_context(vm) {
         Ok(stored)
     } else {
         let ret = stored.deref_cell(&vm.heap);
@@ -9934,8 +10018,6 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         return Err(vm.err_at("Modification of a read-only value attempted"));
     }
     let mut s = if let Some(cid) = tied_cid {
-        let fv0 = vm.read_cell_maybe_tied(cid)?;
-        vm.heap.release(fv0);
         let fv = vm.read_cell_maybe_tied(cid)?;
         let st = fv.to_perl_string(&vm.heap, &vm.interner).into_owned();
         vm.heap.release(fv);
@@ -11311,9 +11393,19 @@ fn perl_sprintf_op(vm: &mut Vm, op_name: &str, fmt: &str, args: &[Value]) -> VmR
                     || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
                 if num_warn {
                     let gs = val.to_perl_string(&vm.heap, &vm.interner);
+                    let mut pretty = String::with_capacity(gs.len());
+                    for ch in gs.chars() {
+                        let cp = ch as u32;
+                        if cp >= 0x80 || cp < 0x20 || cp == 0x7F {
+                            use std::fmt::Write;
+                            let _ = write!(pretty, "\\x{{{:x}}}", cp);
+                        } else {
+                            pretty.push(ch);
+                        }
+                    }
                     let msg = format!(
                         "Argument \"{}\" isn't numeric in {} at {} line {}.\n",
-                        gs,
+                        pretty,
                         op_name,
                         vm.current_file(),
                         vm.current_line()
@@ -14458,8 +14550,15 @@ fn perl_unpack_slice(
                         let s_opt = PACK_PTR_TABLE.with(|t| {
                             let tbl = t.borrow();
                             tbl.get(handle - 1).map(|buf| {
-                                let take = count.min(buf.len());
-                                raw_bytes_to_perl_str(&buf[..take])
+                                if count <= buf.len() {
+                                    raw_bytes_to_perl_str(&buf[..count])
+                                } else {
+                                    let mut ext = Vec::with_capacity(buf.len() + 1);
+                                    ext.extend_from_slice(buf);
+                                    ext.push(0);
+                                    let take = count.min(ext.len());
+                                    raw_bytes_to_perl_str(&ext[..take])
+                                }
                             })
                         });
                         match s_opt {
@@ -15693,6 +15792,8 @@ struct FhFormatState {
 
 thread_local! {
     static PER_FH_WRITE_STATE: RefCell<FxHashMap<(usize, u32), FhFormatState>> = RefCell::new(FxHashMap::default());
+    static LAST_AUTO_WRITE_FMT: RefCell<Option<((usize, u32), String)>> = const { RefCell::new(None) };
+    static LAST_AUTO_WRITE_TOP: RefCell<Option<((usize, u32), String)>> = const { RefCell::new(None) };
 }
 
 #[cold]
@@ -15966,15 +16067,31 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
             fh_short_name.clone()
         } else {
             let fn_s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            if fn_s == "STDOUT" && fh_short_name != "STDOUT" {
+            let stale_auto = LAST_AUTO_WRITE_FMT.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .is_some_and(|(k, name)| *k != selected_key && name == &fn_s)
+            });
+            if (fn_s == "STDOUT" || stale_auto) && fh_short_name != fn_s {
                 let (sp, ss) = split_pkg_sym(vm, &fn_s);
                 let (fp, fs) = split_pkg_sym(vm, &fh_short_name);
-                if lookup_format_closure(vm, sp, ss, vm.current_package()).is_none()
+                if (stale_auto || lookup_format_closure(vm, sp, ss, vm.current_package()).is_none())
                     && lookup_format_closure(vm, fp, fs, vm.current_package()).is_some()
                 {
                     let nv = vm.heap.alloc_str(fh_short_name.clone());
                     vm.set_global_scalar(SymId::MAIN, tilde, nv);
                     vm.heap.release(nv);
+                    LAST_AUTO_WRITE_FMT.with(|c| {
+                        *c.borrow_mut() = Some((selected_key, fh_short_name.clone()));
+                    });
+                    fh_short_name.clone()
+                } else if stale_auto {
+                    let nv = vm.heap.alloc_str(fh_short_name.clone());
+                    vm.set_global_scalar(SymId::MAIN, tilde, nv);
+                    vm.heap.release(nv);
+                    LAST_AUTO_WRITE_FMT.with(|c| {
+                        *c.borrow_mut() = Some((selected_key, fh_short_name.clone()));
+                    });
                     fh_short_name.clone()
                 } else {
                     fn_s
@@ -16007,18 +16124,29 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
             let nv = vm.heap.alloc_str(default_top_name.clone());
             vm.set_global_scalar(SymId::MAIN, caret, nv);
             vm.heap.release(nv);
+            LAST_AUTO_WRITE_TOP.with(|c| {
+                *c.borrow_mut() = Some((selected_key, default_top_name.clone()));
+            });
             (default_top_name.clone(), true)
         } else {
             let tn = top_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
             if tn.is_empty() {
                 return Err("Undefined top format \"\"".to_owned());
             }
-            if tn.ends_with("_TOP") && tn != default_top_name {
+            let stale_top = LAST_AUTO_WRITE_TOP.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .is_some_and(|(k, name)| *k != selected_key && name == &tn)
+            });
+            if (tn.ends_with("_TOP") || stale_top) && tn != default_top_name {
                 let (tp, ts) = split_pkg_sym(vm, &tn);
-                if lookup_format_closure(vm, tp, ts, cur_pkg).is_none() {
+                if stale_top || lookup_format_closure(vm, tp, ts, cur_pkg).is_none() {
                     let nv = vm.heap.alloc_str(default_top_name.clone());
                     vm.set_global_scalar(SymId::MAIN, caret, nv);
                     vm.heap.release(nv);
+                    LAST_AUTO_WRITE_TOP.with(|c| {
+                        *c.borrow_mut() = Some((selected_key, default_top_name.clone()));
+                    });
                     (default_top_name.clone(), true)
                 } else {
                     (tn, false)
@@ -17237,7 +17365,85 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
         Ok(utf8_s) => utf8_s,
         Err(_) => raw_bytes_to_perl_str(&raw_bytes),
     };
-    let val = vm.eval_str_standalone(&code, ctx);
+    let caller_hint_snap: Option<(i64, Vec<(String, Value)>)> = vm.frames.last().and_then(|frame| {
+        let caller_sub = vm.subs.get(frame.func_id as usize)?;
+        let caller_ip = frame.ip.saturating_sub(1);
+        let hslot = caller_sub
+            .hint_ranges
+            .iter()
+            .rev()
+            .find(|&&(pc, _)| (pc as usize) <= caller_ip)
+            .map(|&(_, sl)| sl)?;
+        vm.hint_snapshots.get(hslot as usize).cloned()
+    });
+    let caller_strict_refs = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::STRICT_REFS) != 0;
+    let mut prefix = String::new();
+    let mut saved_hints: Option<(Value, crate::gc::PerlHash)> = None;
+    let snap_bits = caller_hint_snap.as_ref().map(|(b, _)| *b).unwrap_or(0);
+    {
+        let mut strict_parts: Vec<&'static str> = Vec::new();
+        if (snap_bits & 0x0002) != 0 || caller_strict_refs {
+            strict_parts.push("'refs'");
+        }
+        if (snap_bits & 0x0200) != 0 {
+            strict_parts.push("'subs'");
+        }
+        if (snap_bits & 0x0400) != 0 {
+            strict_parts.push("'vars'");
+        }
+        if !strict_parts.is_empty() {
+            let next_seq = vm.eval_seq + 1;
+            prefix.push_str(&format!(
+                "use strict ({});\n#line 1 \"(eval {})\"\n",
+                strict_parts.join(", "),
+                next_seq
+            ));
+        }
+    }
+    if let Some((bits, h_entries)) = caller_hint_snap {
+        let h_sym = vm.interner.intern("^H");
+        let old_h_scalar = vm.get_global_scalar(SymId::MAIN, h_sym);
+        vm.heap.retain(old_h_scalar);
+        let hh_id = vm.get_global_hash(SymId::MAIN, h_sym);
+        let old_hh_map = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hh_id) {
+            std::mem::take(m)
+        } else {
+            crate::gc::PerlHash::new()
+        };
+        for &(_, v) in &h_entries {
+            vm.heap.retain(v);
+        }
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hh_id) {
+            for (k, v) in h_entries {
+                m.insert(k, v);
+            }
+        }
+        let bits_v = Value::from_i64(bits, &mut vm.heap);
+        vm.set_global_scalar(SymId::MAIN, h_sym, bits_v);
+        vm.heap.release(bits_v);
+        saved_hints = Some((old_h_scalar, old_hh_map));
+    }
+    let eff_code = if prefix.is_empty() {
+        code
+    } else {
+        format!("{}{}", prefix, code)
+    };
+    let val = vm.eval_str_standalone(&eff_code, ctx);
+    if let Some((old_h_scalar, old_hh_map)) = saved_hints {
+        let h_sym = vm.interner.intern("^H");
+        vm.set_global_scalar(SymId::MAIN, h_sym, old_h_scalar);
+        vm.heap.release(old_h_scalar);
+        let hh_id = vm.get_global_hash(SymId::MAIN, h_sym);
+        let cur_vals: Vec<Value> = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hh_id) {
+            let cur_map = std::mem::replace(m, old_hh_map);
+            cur_map.into_values_vec()
+        } else {
+            old_hh_map.into_values_vec()
+        };
+        for v in cur_vals {
+            vm.heap.release(v);
+        }
+    }
     Ok(val)
 }
 
