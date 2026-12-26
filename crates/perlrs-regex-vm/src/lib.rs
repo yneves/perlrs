@@ -8,7 +8,8 @@ pub mod regex_engine;
 pub use regex_vm::{
     expand_ascii_shorthands, is_locale_utf8, is_perl_space_char, is_perl_word_char, is_unicode_ll,
     is_unicode_lu, is_unicode_nd, is_valid_posix_name, match_shorthand_char, normalize_perl_regex,
-    set_locale_is_utf8, try_compile_mini, MiniMatch, MiniProg, RegexFlags,
+    set_default_match_is_utf8, set_locale_is_utf8, try_compile_mini, MiniMatch, MiniProg,
+    RegexFlags,
 };
 
 /// Unicode full casefolding (`fc` / `\F` per Perl 5 / Unicode CaseFolding.txt C+F).
