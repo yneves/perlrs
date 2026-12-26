@@ -9,6 +9,6 @@ pub mod gc;
 pub mod intern;
 #[path = "../../../src/jit.rs"]
 pub mod jit;
-pub use perlrs_regex_vm::regex_engine;
+pub use perlrs_regex_vm::{regex_engine, regex_vm};
 #[path = "../../../src/value.rs"]
 pub mod value;

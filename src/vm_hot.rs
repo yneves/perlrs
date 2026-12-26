@@ -1937,7 +1937,7 @@ impl VmHotExt for Vm {
                                         && !rx.flags.global
                                         && !rx.capture_names.iter().any(|n| n.is_some())
                                         && !rx.flags.preserve_match);
-                                if scope_safe && !rx.flags.match_once && !rx.pattern.is_empty() {
+                                if scope_safe && !rx.flags.match_once && !rx.pattern.is_empty() && !rx.has_code_eval() {
                                     if !rx.flags.global && !rx.flags.keep_pos && !rx.flags.match_once && !rx.flags.preserve_match {
                                         if let RegexBackend::Literal(finder) = &rx.backend {
                                             let tv = regs[target as usize];
