@@ -67,6 +67,7 @@ struct FuncCompiler {
     state_vars: Vec<(VarSigil, String, SymId, SymId, u32, u32)>, // (sigil, name, val_sym, init_sym, depth, seq)
     closure_state_vars: Vec<(VarSigil, String, String, String, u32, u32)>, // (sigil, name, val_alias, init_alias, depth, seq)
     closure_state_binds: FxHashMap<usize, (String, String)>, // decl_target_ptr -> (val_alias, init_alias)
+    closure_lexsub_binds: FxHashMap<(SymId, SymId), String>, // (lexsub_pkg, lexsub_short) -> hidden cell var name
     captured_names: FxHashSet<(VarSigil, String)>,
     const_lexical_status: FxHashMap<usize, ConstLexicalStatus>,
     block_phase_my_refs: FxHashSet<(VarSigil, String)>,
@@ -117,6 +118,7 @@ impl FuncCompiler {
             state_vars: Vec::new(),
             closure_state_vars: Vec::new(),
             closure_state_binds: FxHashMap::default(),
+            closure_lexsub_binds: FxHashMap::default(),
             captured_names: FxHashSet::default(),
             const_lexical_status: FxHashMap::default(),
             block_phase_my_refs: FxHashSet::default(),
@@ -596,6 +598,7 @@ pub struct Compiler<'a> {
     utf8_const_seen: FxHashSet<(u32, u32)>,
     known_bareword_subs: FxHashMap<SymId, FxHashSet<String>>,
     pending_closure_state_binds: Option<FxHashMap<usize, (String, String)>>,
+    pending_closure_lexsub_binds: Option<FxHashMap<(SymId, SymId), String>>,
     nested_format_impl_vars: FxHashMap<usize, String>,
     hoisted_lexsub_defs: FxHashSet<usize>,
     lexsub_decl_site: FxHashMap<(SymId, SymId), (usize, bool)>,
@@ -664,6 +667,7 @@ impl<'a> Compiler<'a> {
             utf8_const_seen: FxHashSet::default(),
             known_bareword_subs: FxHashMap::default(),
             pending_closure_state_binds: None,
+            pending_closure_lexsub_binds: None,
             nested_format_impl_vars: FxHashMap::default(),
             hoisted_lexsub_defs: FxHashSet::default(),
             lexsub_decl_site: FxHashMap::default(),
@@ -2854,7 +2858,12 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.named_subs.push((pkg, short, fid, self.begin_ids.len(), line));
                 }
-                if !self.subs[fid as usize].upvalues.is_empty() {
+                let closure_lexsub_alias = if is_lexsub_def {
+                    self.find_closure_lexsub_alias(pkg, short)
+                } else {
+                    None
+                };
+                if !self.subs[fid as usize].upvalues.is_empty() || closure_lexsub_alias.is_some() {
                     if is_lexsub_def {
                         if let Some((decl_depth, _)) = prev_lexsub_decl_site {
                             if decl_depth < self.stack.len()
@@ -2871,13 +2880,45 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
-                    if self.stack.len() >= 2 {
+                    if self.stack.len() >= 2 && !self.subs[fid as usize].upvalues.is_empty() {
                         self.emit_named_closure_default_pad_begin_cold(fid, pkg, short, line);
                     }
+                    let skip_already_init_j = if let Some(ref lex_alias) = closure_lexsub_alias {
+                        let has_real_local_upval = self.subs[fid as usize].upvalues.iter().any(|u| {
+                            u.is_local
+                                && self
+                                    .cur_ref()
+                                    .locals
+                                    .iter()
+                                    .rev()
+                                    .find(|l| l.reg == u.index)
+                                    .is_some_and(|l| {
+                                        !l.name.starts_with("__perlrs_clexsub_")
+                                            && !l.name.starts_with("__perlrs_cstate_")
+                                    })
+                        });
+                        if !has_real_local_upval {
+                            let existing = self.cur().alloc_reg();
+                            self.emit_load_scalar_var(lex_alias, existing, line);
+                            let def_r = self.cur().alloc_reg();
+                            self.cur().sub.emit(Op::IsDefined { dst: def_r, src: existing }, line);
+                            let j = self.cur().sub.emit(Op::JumpIfTrue { cond: def_r, target: 0 }, line);
+                            self.cur().free_to(existing);
+                            Some(j)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let pidx = self.cur().sub.sub_protos.len() as u16;
                     self.cur().sub.sub_protos.push(fid);
                     let cr = self.cur().alloc_reg();
                     self.cur().sub.emit(Op::MakeClosure { dst: cr, proto_idx: pidx }, line);
+                    if let Some(ref lex_alias) = closure_lexsub_alias {
+                        let res = self.resolve_var_target(VarSigil::Scalar, lex_alias);
+                        self.emit_store_var(res, cr, line);
+                    }
                     let cur_eff = if self.cur().uses_warnings {
                         self.cur().warnings_mask
                     } else {
@@ -2899,6 +2940,10 @@ impl<'a> Compiler<'a> {
                         self.cur().sub.emit(Op::SetWarnings { mask: cur_eff }, line);
                     }
                     self.cur().free_to(cr);
+                    if let Some(j) = skip_already_init_j {
+                        let pc_done = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j, pc_done);
+                    }
                 }
                 if !self.pending_parent_lexsub_binds.is_empty() {
                     self.emit_pending_parent_lexsub_binds_cold(fid, line);
@@ -4063,6 +4108,7 @@ impl<'a> Compiler<'a> {
             self.cur().sub.emit(Op::PushLocalMark, l0);
         }
         self.cur().closure_state_binds = self.pending_closure_state_binds.take().unwrap_or_default();
+        self.cur().closure_lexsub_binds = self.pending_closure_lexsub_binds.take().unwrap_or_default();
         self.cur().captured_names = collect_captured_in_stmts(body);
         self.cur().const_lexical_status = collect_const_lexical_status_in_stmts(body);
         let dst = self.cur().alloc_reg();
@@ -8765,7 +8811,8 @@ impl<'a> Compiler<'a> {
             }
         }
         let own_states = collect_own_state_decls(body);
-        let const_status = if clean_proto.as_deref() == Some("") && !is_lvalue_sub && !is_const_attr && own_states.is_empty() {
+        let own_lexsubs = collect_own_lexsub_decls(body);
+        let const_status = if clean_proto.as_deref() == Some("") && !is_lvalue_sub && !is_const_attr && own_states.is_empty() && own_lexsubs.is_empty() {
             match classify_const_optree_body(body) {
                 ConstOptreeKind::Literal(_) => Some(ConstLexicalStatus::Inlinable),
                 ConstOptreeKind::SimpleLexical(vname) | ConstOptreeKind::ComplexLexical(vname) => {
@@ -8810,7 +8857,7 @@ impl<'a> Compiler<'a> {
             self.cur().sub.emit(Op::LoadUndef { dst }, line);
             return Ok(());
         }
-        if own_states.is_empty() {
+        if own_states.is_empty() && own_lexsubs.is_empty() {
             let fid = self.compile_sub_body_in_pkg_lvalue(SymId::EMPTY, pkg, pkg, body, true, is_lvalue_sub)?;
             self.subs[fid as usize].proto = clean_proto;
             if const_status == Some(ConstLexicalStatus::Inlinable) {
@@ -8836,7 +8883,8 @@ impl<'a> Compiler<'a> {
             self.push_scope();
             let depth = self.cur().scope_depth;
             let mut binds: FxHashMap<usize, (String, String)> = FxHashMap::default();
-            let mut temp_regs: Vec<Reg> = Vec::with_capacity(own_states.len() * 2);
+            let mut lexsub_binds: FxHashMap<(SymId, SymId), String> = FxHashMap::default();
+            let mut temp_regs: Vec<Reg> = Vec::with_capacity(own_states.len() * 2 + own_lexsubs.len());
             for (ptr, sigil, name) in own_states {
                 let uid = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
                 let val_alias = format!("__perlrs_cstate_v_{}_{}", uid, name);
@@ -8883,7 +8931,37 @@ impl<'a> Compiler<'a> {
                 temp_regs.push(ir);
                 binds.insert(ptr, (val_alias, init_alias));
             }
-            self.pending_closure_state_binds = Some(binds);
+            for fq_name in own_lexsubs {
+                let (lpkg, lshort) = self.split_qualified(&fq_name);
+                if lexsub_binds.contains_key(&(lpkg, lshort)) {
+                    continue;
+                }
+                let uid = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
+                let short_s = self.interner.resolve(lshort).to_owned();
+                let alias = format!("__perlrs_clexsub_{}_{}", uid, short_s);
+                let vr = self.cur().alloc_reg();
+                let tmp = self.cur().alloc_reg();
+                self.cur().sub.emit(Op::LoadUndef { dst: tmp }, line);
+                self.cur().sub.emit(Op::NewCell { dst: vr, init: tmp }, line);
+                self.cur().free_to(tmp);
+                let vseq = self.cur().next_seq();
+                self.cur().locals.push(LocalVar {
+                    sigil: VarSigil::Scalar,
+                    name: alias.clone(),
+                    reg: vr,
+                    depth,
+                    is_cell: true,
+                    seq: vseq,
+                });
+                temp_regs.push(vr);
+                lexsub_binds.insert((lpkg, lshort), alias);
+            }
+            if !binds.is_empty() {
+                self.pending_closure_state_binds = Some(binds);
+            }
+            if !lexsub_binds.is_empty() {
+                self.pending_closure_lexsub_binds = Some(lexsub_binds);
+            }
             let fid = self.compile_sub_body_in_pkg_lvalue(SymId::EMPTY, pkg, pkg, body, true, is_lvalue_sub)?;
             self.subs[fid as usize].proto = clean_proto;
             let pidx = self.cur().sub.sub_protos.len() as u16;
@@ -10545,6 +10623,40 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
+                if !*is_arrow
+                    && *is_hash
+                    && self.stack.len() > 1
+                    && matches!(
+                        &target.kind,
+                        ExprKind::Var { sigil: VarSigil::Glob, name }
+                            if matches!(name.as_str(), "_" | "main::_" | "::_")
+                    )
+                    && matches!(
+                        &index.kind,
+                        ExprKind::Str(s) | ExprKind::Bareword(s) if s == "ARRAY"
+                    )
+                {
+                    let ar = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::LoadArgsArray { dst: ar }, line);
+                    let lr = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::ArrayLen { dst: lr, arr: ar }, line);
+                    let j_empty = self.cur().sub.emit(Op::JumpIfFalse { cond: lr, target: 0 }, line);
+                    self.cur().sub.emit(Op::MakeRef { dst, src: ar }, line);
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    let pc_empty = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_empty, pc_empty);
+                    self.compile_expr(target, Context::Scalar, ar)?;
+                    let sidx = self.cur().sub.add_const_str("ARRAY".to_owned());
+                    self.cur().sub.emit(Op::LoadStr { dst: lr, idx: sidx }, line);
+                    self.cur().sub.emit(
+                        Op::IndexGet { dst, target: ar, key: lr, is_hash: true },
+                        line,
+                    );
+                    let pc_done = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, pc_done);
+                    self.cur().free_to(ar);
+                    return Ok(());
+                }
                 let mark = self.cur().next_reg;
                 let target_r = if *is_arrow {
                     if is_rvalue_list_index(target) {
@@ -12141,15 +12253,34 @@ impl<'a> Compiler<'a> {
                         } else {
                             (self.cur().package, self.interner.intern(name))
                         };
-                        self.cur().sub.emit(
-                            Op::GetGlobalContainer {
-                                dst,
-                                sigil: GlobalSigil::Code,
-                                pkg,
-                                name: sym,
-                            },
-                            line,
-                        );
+                        if let Some(lex_alias) = self.find_closure_lexsub_alias(pkg, sym) {
+                            self.emit_load_scalar_var(&lex_alias, dst, line);
+                            let def_r = self.cur().alloc_reg();
+                            self.cur().sub.emit(Op::IsDefined { dst: def_r, src: dst }, line);
+                            let j_ok = self.cur().sub.emit(Op::JumpIfTrue { cond: def_r, target: 0 }, line);
+                            self.cur().sub.emit(
+                                Op::GetGlobalContainer {
+                                    dst,
+                                    sigil: GlobalSigil::Code,
+                                    pkg,
+                                    name: sym,
+                                },
+                                line,
+                            );
+                            let pc_ok = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_ok, pc_ok);
+                            self.cur().free_to(def_r);
+                        } else {
+                            self.cur().sub.emit(
+                                Op::GetGlobalContainer {
+                                    dst,
+                                    sigil: GlobalSigil::Code,
+                                    pkg,
+                                    name: sym,
+                                },
+                                line,
+                            );
+                        }
                     }
                     ExprKind::Var {
                         sigil: VarSigil::Scalar,
@@ -13036,20 +13167,8 @@ impl<'a> Compiler<'a> {
             )
         {
             let lv = std::mem::take(&mut self.next_call_is_lvalue);
-            self.emit_lexsub_defined_guard_cold(qpkg, qsym, line);
             self.cur().sub.emit(Op::ClearList, line);
-            if lv {
-                self.cur().sub.emit(Op::SetNextCallLvalue, line);
-            }
-            self.cur().sub.emit(
-                Op::CallNamed {
-                    dst,
-                    name: qsym,
-                    pkg: qpkg,
-                    ctx,
-                },
-                line,
-            );
+            self.emit_call_named_or_closure_lexsub(qpkg, qsym, lv, ctx, dst, line);
             return true;
         }
         false
@@ -13264,21 +13383,12 @@ impl<'a> Compiler<'a> {
         } else {
             (self.cur().package, self.interner.intern(name))
         };
-        self.emit_lexsub_defined_guard_cold(pkg, sym, line);
         let ar = self.cur().alloc_reg();
         self.cur().sub.emit(Op::ClearList, line);
         self.cur().sub.emit(Op::LoadArgsArray { dst: ar }, line);
         self.cur().sub.emit(Op::ArrayToList { arr: ar }, line);
         self.cur().free_to(ar);
-        self.cur().sub.emit(
-            Op::CallNamed {
-                dst,
-                name: sym,
-                pkg,
-                ctx,
-            },
-            line,
-        );
+        self.emit_call_named_or_closure_lexsub(pkg, sym, false, ctx, dst, line);
     }
 
     #[cold]
@@ -13323,6 +13433,18 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.emit(Op::ArrayLen { dst, arr: reg }, line);
                 }
             }
+        } else if is_hash && ctx != Context::Void {
+            self.cur().sub.emit(Op::ClearList, line);
+            self.cur().sub.emit(Op::PushList { src: reg }, line);
+            self.cur().sub.emit(
+                Op::CallBuiltin {
+                    dst,
+                    id: BuiltinId::Scalar as u16,
+                    fh_reg: u16::MAX,
+                    ctx: Context::Scalar,
+                },
+                line,
+            );
         } else {
             self.cur().sub.emit(Op::ArrayLen { dst, arr: reg }, line);
         }
@@ -24005,19 +24127,7 @@ impl<'a> Compiler<'a> {
             } else {
                 self.compile_user_sub_args(args, line)?;
             }
-            if lv_call {
-                self.cur().sub.emit(Op::SetNextCallLvalue, line);
-            }
-            self.emit_lexsub_defined_guard_cold(pkg, sym, line);
-            self.cur().sub.emit(
-                Op::CallNamed {
-                    dst,
-                    name: sym,
-                    pkg,
-                    ctx,
-                },
-                line,
-            );
+            self.emit_call_named_or_closure_lexsub(pkg, sym, lv_call, ctx, dst, line);
             if ctx == Context::Void {
                 self.cur().sub.emit(Op::ClearReg { reg: dst }, line);
                 self.cur().sub.emit(Op::DrainDestroys, line);
@@ -24060,19 +24170,7 @@ impl<'a> Compiler<'a> {
                 (self.cur().package, self.interner.intern(name))
             };
             self.compile_user_sub_args(args, line)?;
-            if lv_call {
-                self.cur().sub.emit(Op::SetNextCallLvalue, line);
-            }
-            self.emit_lexsub_defined_guard_cold(pkg, sym, line);
-            self.cur().sub.emit(
-                Op::CallNamed {
-                    dst,
-                    name: sym,
-                    pkg,
-                    ctx,
-                },
-                line,
-            );
+            self.emit_call_named_or_closure_lexsub(pkg, sym, lv_call, ctx, dst, line);
             if ctx == Context::Void {
                 self.cur().sub.emit(Op::ClearReg { reg: dst }, line);
                 self.cur().sub.emit(Op::DrainDestroys, line);
@@ -25408,16 +25506,16 @@ impl<'a> Compiler<'a> {
             | ExprKind::Qw(_)
             | ExprKind::ArrayLastIdx(_)
             | ExprKind::SpecialConst(_) => false,
-            ExprKind::Var { sigil, .. } => *sigil == VarSigil::Code,
+            ExprKind::Var { sigil, .. } => matches!(sigil, VarSigil::Code | VarSigil::Hash),
             ExprKind::Bareword(w) => {
                 BuiltinId::from_name(w).is_some()
                     || self.is_bareword_sub(w)
                     || (self.stack.last().map_or(false, |f| f.bytes_mode)
                         && matches!(w.as_str(), "length" | "ord" | "chr"))
             }
+            ExprKind::Deref { sigil, operand: e } => *sigil == VarSigil::Hash || self.expr_may_clobber_list(e),
             ExprKind::UndefTarget(e)
             | ExprKind::RefLastIdx(e)
-            | ExprKind::Deref { operand: e, .. }
             | ExprKind::Unary { operand: e, .. }
             | ExprKind::Decl { target: e, .. } => self.expr_may_clobber_list(e),
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -28865,6 +28963,120 @@ fn local_slice_parts(e: &Expr) -> Option<(&Expr, &Expr, bool)> {
     }
 }
 
+fn collect_own_lexsub_decls(stmts: &[Stmt]) -> Vec<String> {
+    fn walk_expr(e: &Expr, out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => walk_stmts(bs, out),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                walk_expr(lhs, out);
+                walk_expr(rhs, out);
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand, .. }
+            | ExprKind::Return(Some(operand)) => walk_expr(operand, out),
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                walk_expr(cond, out);
+                walk_expr(then_expr, out);
+                walk_expr(else_expr, out);
+            }
+            ExprKind::Call { callee, args, .. } => {
+                walk_expr(callee, out);
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+                for x in xs {
+                    walk_expr(x, out);
+                }
+            }
+            ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+                for x in list {
+                    walk_expr(x, out);
+                }
+                match block_or_expr {
+                    BlockOrExpr::Block(bs) => walk_stmts(bs, out),
+                    BlockOrExpr::Expr(ex) => walk_expr(ex, out),
+                }
+            }
+            ExprKind::Sort { cmp, list } => {
+                for x in list {
+                    walk_expr(x, out);
+                }
+                if let Some(SortCmp::Block(bs)) = cmp {
+                    walk_stmts(bs, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmt(s: &Stmt, out: &mut Vec<String>) {
+        match &s.kind {
+            StmtKind::SubDecl { name, .. } | StmtKind::SubDef { name, .. } => {
+                if name.starts_with("__perlrs_lexsub_") && !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+            }
+            StmtKind::Expr(e) => walk_expr(e, out),
+            StmtKind::Block(bs) | StmtKind::Package { block: Some(bs), .. } => walk_stmts(bs, out),
+            StmtKind::BlockContinue { body, continue_block } => {
+                walk_stmts(body, out);
+                walk_stmts(continue_block, out);
+            }
+            StmtKind::Labeled { stmt, .. } => walk_stmt(stmt, out),
+            StmtKind::If { cond, then_block, elsifs, else_block }
+            | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                walk_expr(cond, out);
+                walk_stmts(then_block, out);
+                for (c, b) in elsifs {
+                    walk_expr(c, out);
+                    walk_stmts(b, out);
+                }
+                if let Some(b) = else_block {
+                    walk_stmts(b, out);
+                }
+            }
+            StmtKind::While { cond, body, continue_block, .. } => {
+                walk_expr(cond, out);
+                walk_stmts(body, out);
+                if let Some(b) = continue_block {
+                    walk_stmts(b, out);
+                }
+            }
+            StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+                if let Some(e) = init { walk_expr(e, out); }
+                if let Some(e) = cond { walk_expr(e, out); }
+                if let Some(e) = step { walk_expr(e, out); }
+                walk_stmts(body, out);
+                if let Some(b) = continue_block {
+                    walk_stmts(b, out);
+                }
+            }
+            StmtKind::Foreach { var, list, body, continue_block, .. } => {
+                if let Some(v) = var { walk_expr(v, out); }
+                walk_expr(list, out);
+                walk_stmts(body, out);
+                if let Some(b) = continue_block {
+                    walk_stmts(b, out);
+                }
+            }
+            StmtKind::Modifier { stmt, expr, .. } => {
+                walk_stmt(stmt, out);
+                walk_expr(expr, out);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
+        for s in stmts {
+            walk_stmt(s, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk_stmts(stmts, &mut out);
+    out
+}
+
 fn collect_own_state_decls(stmts: &[Stmt]) -> Vec<(usize, VarSigil, String)> {
     fn walk_expr(e: &Expr, out: &mut Vec<(usize, VarSigil, String)>) {
         match &e.kind {
@@ -29637,6 +29849,95 @@ impl Compiler<'_> {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn find_closure_lexsub_alias(&self, pkg: SymId, short: SymId) -> Option<String> {
+        for fc in self.stack.iter().rev() {
+            if let Some(alias) = fc.closure_lexsub_binds.get(&(pkg, short)) {
+                return Some(alias.clone());
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn emit_call_named_or_closure_lexsub(
+        &mut self,
+        pkg: SymId,
+        sym: SymId,
+        lv_call: bool,
+        ctx: Context,
+        dst: Reg,
+        line: u32,
+    ) {
+        if let Some(lex_alias) = self.find_closure_lexsub_alias(pkg, sym) {
+            let cr = self.cur().alloc_reg();
+            self.emit_load_scalar_var(&lex_alias, cr, line);
+            let def_r = self.cur().alloc_reg();
+            self.cur().sub.emit(Op::IsDefined { dst: def_r, src: cr }, line);
+            let j_have = self.cur().sub.emit(Op::JumpIfTrue { cond: def_r, target: 0 }, line);
+            self.cur().sub.emit(
+                Op::LoadGlobal {
+                    dst: cr,
+                    sigil: GlobalSigil::Code,
+                    pkg,
+                    name: sym,
+                },
+                line,
+            );
+            self.cur().sub.emit(Op::IsDefined { dst: def_r, src: cr }, line);
+            let j_ok = self.cur().sub.emit(Op::JumpIfTrue { cond: def_r, target: 0 }, line);
+            let short_name = self.interner.resolve(sym).to_owned();
+            let midx = self
+                .cur()
+                .sub
+                .add_const_str(format!("Undefined subroutine &{} called", short_name));
+            self.cur().sub.emit(Op::LoadStr { dst: def_r, idx: midx }, line);
+            self.cur().sub.emit(Op::ClearList, line);
+            self.cur().sub.emit(Op::PushList { src: def_r }, line);
+            self.cur().sub.emit(
+                Op::CallBuiltin {
+                    dst: def_r,
+                    id: BuiltinId::Die as u16,
+                    fh_reg: u16::MAX,
+                    ctx: Context::Void,
+                },
+                line,
+            );
+            let pc_have = self.cur().sub.ops.len() as u32;
+            self.cur().sub.patch_jump(j_have, pc_have);
+            self.cur().sub.patch_jump(j_ok, pc_have);
+            self.cur().free_to(def_r);
+            if lv_call {
+                self.cur().sub.emit(Op::SetNextCallLvalue, line);
+            }
+            self.cur().sub.emit(
+                Op::CallValue {
+                    dst,
+                    callee: cr,
+                    ctx,
+                },
+                line,
+            );
+            self.cur().free_to(cr);
+            return;
+        }
+        self.emit_lexsub_defined_guard_cold(pkg, sym, line);
+        if lv_call {
+            self.cur().sub.emit(Op::SetNextCallLvalue, line);
+        }
+        self.cur().sub.emit(
+            Op::CallNamed {
+                dst,
+                name: sym,
+                pkg,
+                ctx,
+            },
+            line,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn emit_lexsub_defined_guard_cold(&mut self, pkg: SymId, sym: SymId, line: u32) {
         if !self.interner.resolve(pkg).starts_with("__perlrs_lexsub_") {
             return;
@@ -29855,6 +30156,9 @@ impl Compiler<'_> {
                 continue;
             }
             if let Some(loc) = self.cur().locals.iter().rev().find(|l| l.reg == u.index) {
+                if loc.name.starts_with("__perlrs_clexsub_") || loc.name.starts_with("__perlrs_cstate_") {
+                    continue;
+                }
                 let sig_ch = match loc.sigil {
                     VarSigil::Scalar => "$",
                     VarSigil::Array => "@",
