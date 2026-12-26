@@ -1960,6 +1960,8 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native(vm, perlio_pkg, "get_layers", perlio_get_layers, false);
         }
         "Errno" => {
+            let saved_err = vm.get_global_scalar(SymId::MAIN, SymId::OS_ERR);
+            vm.heap.retain(saved_err);
             let _ = vm.run_source_in_file(
                 r#"
                 package Errno;
@@ -1994,11 +1996,31 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 sub ENOTEMPTY () { $^O eq 'darwin' ? 66 : 39 }
                 sub ENOSYS () { $^O eq 'darwin' ? 78 : 38 }
                 sub EOPNOTSUPP () { $^O eq 'darwin' ? 102 : 95 }
+                my %_MAP = map { $_ => Errno->can($_)->() } @EXPORT_OK;
+                sub TIEHASH { bless {} }
+                sub FETCH {
+                    my ($self, $errname) = @_;
+                    return 0 unless exists $_MAP{$errname};
+                    return ($! == $_MAP{$errname}) ? ($! + 0) : 0;
+                }
+                sub EXISTS {
+                    my ($self, $errname) = @_;
+                    return exists $_MAP{$errname} ? 1 : 0;
+                }
+                sub FIRSTKEY { my $a = scalar keys %_MAP; each %_MAP }
+                sub NEXTKEY { each %_MAP }
+                sub SCALAR { scalar %_MAP }
+                sub STORE { require Carp; Carp::confess("ERRNO hash is read only!") }
+                sub DELETE { require Carp; Carp::confess("ERRNO hash is read only!") }
+                sub CLEAR { require Carp; Carp::confess("ERRNO hash is read only!") }
+                tie %!, 'Errno' unless tied %!;
                 1;
                 "#,
                 "<Errno.pm>",
                 SymId::MAIN,
             );
+            vm.set_global_scalar(SymId::MAIN, SymId::OS_ERR, saved_err);
+            vm.heap.release(saved_err);
             let errno_pkg = vm.interner.intern("Errno");
             register_native(vm, errno_pkg, "import", exporter_import, false);
         }
