@@ -3553,8 +3553,8 @@ impl Lexer {
                     let kind = if open == '\'' { "q" } else { "qq" };
                     self.record_overload_const_err_cold(kind, "within pattern", m_line);
                 }
-                check_regex_pattern_syntax_cold(&pattern, m_line, open)?;
                 let mut flags = self.read_regex_flags();
+                check_regex_pattern_syntax_cold(&pattern, &flags, m_line, open)?;
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'g' | b'c' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
                 }
@@ -3576,8 +3576,8 @@ impl Lexer {
                     let kind = if open == '\'' { "q" } else { "qq" };
                     self.record_overload_const_err_cold(kind, "within pattern", qr_line);
                 }
-                check_regex_pattern_syntax_cold(&pattern, qr_line, open)?;
                 let flags = self.read_regex_flags();
+                check_regex_pattern_syntax_cold(&pattern, &flags, qr_line, open)?;
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
                 }
@@ -4742,8 +4742,8 @@ impl Lexer {
         {
             self.record_overload_const_err_cold("qq", "within pattern", rx_line);
         }
-        check_regex_pattern_syntax_cold(&pattern, rx_line, '/')?;
         let flags = self.read_regex_flags();
+        check_regex_pattern_syntax_cold(&pattern, &flags, rx_line, '/')?;
         Ok((pattern, flags))
     }
 
@@ -7099,9 +7099,62 @@ fn is_unicode_xid_cont(c: char) -> bool {
     in_u32_ranges(c as u32, &PERL_ID_CONT_RANGES)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_valid_unicode_u_plus_spec(spec: &str) -> bool {
+    let trimmed = spec.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return false;
+    }
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || seg.starts_with('_') || seg.ends_with('_') {
+            return false;
+        }
+        let mut prev_underscore = false;
+        for c in seg.chars() {
+            if c == '_' {
+                if prev_underscore {
+                    return false;
+                }
+                prev_underscore = true;
+            } else if c.is_ascii_hexdigit() {
+                prev_underscore = false;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_regex_quantifier_brace(body: &str) -> bool {
+    let s = body.trim_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() {
+        return false;
+    }
+    if let Some((min, max)) = s.split_once(',') {
+        let min = min.trim_end_matches(|c: char| c.is_ascii_whitespace());
+        let max = max.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        !min.is_empty()
+            && min.bytes().all(|b| b.is_ascii_digit())
+            && max.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        s.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
-fn check_regex_pattern_syntax_cold(pattern: &str, rx_line: u32, delim: char) -> Result<(), String> {
+fn check_regex_pattern_syntax_cold(
+    pattern: &str,
+    flags: &str,
+    rx_line: u32,
+    delim: char,
+) -> Result<(), String> {
     let scrubbed;
     let check_pat = if pattern.contains("(?{") || pattern.contains("(??{") {
         scrubbed = scrub_re_code_blocks_for_syntax(pattern);
@@ -7117,18 +7170,140 @@ fn check_regex_pattern_syntax_cold(pattern: &str, rx_line: u32, delim: char) -> 
     }
     let chars: Vec<char> = check_pat.chars().collect();
     let mut i = 0usize;
+    let mut in_class = false;
+    let mut x_mode = flags.contains('x');
+    let mut paren_x_stack: Vec<bool> = Vec::new();
     while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            if chars[i + 1] == 'N' && chars.get(i + 2) == Some(&'{') {
-                let mut end = i + 3;
-                while end < chars.len() && chars[end] != '}' {
-                    end += 1;
+        if !in_class && chars[i] == '(' {
+            if chars.get(i + 1) == Some(&'?') {
+                if chars.get(i + 2) == Some(&'#') {
+                    let mut j = i + 3;
+                    while j < chars.len() && chars[j] != ')' {
+                        j += 1;
+                    }
+                    i = if j < chars.len() { j + 1 } else { chars.len() };
+                    continue;
                 }
-                if end >= chars.len() {
-                    return Err(format!(
-                        "Missing right brace on \\N{{}} or unescaped left brace after \\N at - line {}, within pattern\nExecution of - aborted due to compilation errors.",
-                        rx_line
-                    ));
+                let mut j = i + 2;
+                let mut neg = false;
+                let mut set_x: Option<bool> = None;
+                let mut is_mod = false;
+                while j < chars.len() {
+                    match chars[j] {
+                        '-' if !neg => {
+                            neg = true;
+                            is_mod = true;
+                        }
+                        '^' if j == i + 2 => {
+                            is_mod = true;
+                            set_x = Some(false);
+                        }
+                        'x' => {
+                            is_mod = true;
+                            set_x = Some(!neg);
+                        }
+                        'a' | 'd' | 'l' | 'u' | 'i' | 'm' | 's' | 'n' | 'p' => {
+                            is_mod = true;
+                        }
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if is_mod && chars.get(j) == Some(&')') {
+                    if let Some(nx) = set_x {
+                        x_mode = nx;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                if is_mod && chars.get(j) == Some(&':') {
+                    paren_x_stack.push(x_mode);
+                    if let Some(nx) = set_x {
+                        x_mode = nx;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            paren_x_stack.push(x_mode);
+            i += 1;
+            continue;
+        }
+        if !in_class && chars[i] == ')' {
+            if let Some(prev_x) = paren_x_stack.pop() {
+                x_mode = prev_x;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_class && chars[i] == '[' {
+            in_class = true;
+            i += 1;
+            if chars.get(i) == Some(&'^') {
+                i += 1;
+            }
+            if chars.get(i) == Some(&']') {
+                i += 1;
+            }
+            continue;
+        }
+        if in_class && chars[i] == ']' {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            if chars[i + 1] == 'N' {
+                if chars.get(i + 2) == Some(&'{') {
+                    let mut end = i + 3;
+                    while end < chars.len() && chars[end] != '}' {
+                        end += 1;
+                    }
+                    if end >= chars.len() {
+                        return Err(format!(
+                            "Missing right brace on \\N{{}} or unescaped left brace after \\N at - line {}, within pattern\nExecution of - aborted due to compilation errors.",
+                            rx_line
+                        ));
+                    }
+                    let inner: String = chars[i + 3..end].iter().collect();
+                    if let Some(spec) = inner.strip_prefix("U+").or_else(|| inner.strip_prefix("u+"))
+                    {
+                        if !is_valid_unicode_u_plus_spec(spec) {
+                            return Err(format!(
+                                "Invalid hexadecimal number in \\N{{U+...}} at - line {}, within pattern\nExecution of - aborted due to compilation errors.",
+                                rx_line
+                            ));
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+                if !in_class && x_mode && chars.get(i + 2).is_some_and(|c| c.is_ascii_whitespace())
+                {
+                    let mut ws_end = i + 2;
+                    while ws_end < chars.len() && chars[ws_end].is_ascii_whitespace() {
+                        ws_end += 1;
+                    }
+                    if chars.get(ws_end) == Some(&'{') {
+                        let mut end = ws_end + 1;
+                        while end < chars.len() && chars[end] != '}' {
+                            end += 1;
+                        }
+                        let ok_quant = end < chars.len()
+                            && is_regex_quantifier_brace(
+                                &chars[ws_end + 1..end].iter().collect::<String>(),
+                            );
+                        if !ok_quant {
+                            let before: String = chars[..i + 2].iter().collect();
+                            let after: String = chars[i + 2..].iter().collect();
+                            return Err(format!(
+                                "Missing braces on \\N{{}} in regex; marked by <-- HERE in m/{} <-- HERE {}/ at - line {}.\nExecution of - aborted due to compilation errors.",
+                                before, after, rx_line
+                            ));
+                        }
+                        i = end + 1;
+                        continue;
+                    }
                 }
             }
             i += 2;

@@ -79,6 +79,7 @@ pub struct Parser {
     feature_refaliasing: bool,
     feature_postderef_qq: bool,
     feature_bitwise: bool,
+    feature_unicode_strings: bool,
     no_warn_declared_refs: bool,
     no_warn_refaliasing: bool,
     no_warn_illegalproto: bool,
@@ -253,6 +254,7 @@ impl Parser {
             feature_refaliasing: false,
             feature_postderef_qq: false,
             feature_bitwise: false,
+            feature_unicode_strings: false,
             no_warn_declared_refs: false,
             no_warn_refaliasing: false,
             no_warn_illegalproto: false,
@@ -443,6 +445,7 @@ impl Parser {
             feature_refaliasing: false,
             feature_postderef_qq: false,
             feature_bitwise: false,
+            feature_unicode_strings: false,
             no_warn_declared_refs: false,
             no_warn_refaliasing: false,
             no_warn_illegalproto: false,
@@ -841,6 +844,7 @@ impl Parser {
         let saved_refaliasing = self.feature_refaliasing;
         let saved_postderef_qq = self.feature_postderef_qq;
         let saved_bitwise = self.feature_bitwise;
+        let saved_unicode_strings = self.feature_unicode_strings;
         let saved_no_warn_declared_refs = self.no_warn_declared_refs;
         let saved_no_warn_refaliasing = self.no_warn_refaliasing;
         let saved_no_warn_illegalproto = self.no_warn_illegalproto;
@@ -882,6 +886,7 @@ impl Parser {
         self.feature_refaliasing = saved_refaliasing;
         self.feature_postderef_qq = saved_postderef_qq;
         self.feature_bitwise = saved_bitwise;
+        self.feature_unicode_strings = saved_unicode_strings;
         self.no_warn_declared_refs = saved_no_warn_declared_refs;
         self.no_warn_refaliasing = saved_no_warn_refaliasing;
         self.no_warn_illegalproto = saved_no_warn_illegalproto;
@@ -3281,6 +3286,7 @@ impl Parser {
                 let mut touched_refalias = false;
                 let mut touched_postderef_qq = false;
                 let mut touched_bitwise = false;
+                let mut touched_unicode_strings = false;
                 for it in items {
                     let check_name = |n: &str,
                                       touched: &mut bool,
@@ -3290,7 +3296,8 @@ impl Parser {
                                       touched_decl_refs: &mut bool,
                                       touched_refalias: &mut bool,
                                       touched_postderef_qq: &mut bool,
-                                      touched_bitwise: &mut bool| {
+                                      touched_bitwise: &mut bool,
+                                      touched_unicode_strings: &mut bool| {
                         if matches!(
                             n,
                             "evalbytes" | ":5.16" | ":5.18" | ":5.20" | ":5.22" | ":5.24"
@@ -3333,6 +3340,14 @@ impl Parser {
                         ) {
                             *touched_bitwise = true;
                         }
+                        if matches!(
+                            n,
+                            "unicode_strings" | ":5.12" | ":5.14" | ":5.16" | ":5.18"
+                                | ":5.20" | ":5.22" | ":5.24" | ":5.26" | ":5.28" | ":5.30"
+                                | ":5.32" | ":5.34" | ":5.36" | ":5.38" | ":5.40" | ":all"
+                        ) {
+                            *touched_unicode_strings = true;
+                        }
                     };
                     match it.kind {
                         ExprKind::Str(n) | ExprKind::Bareword(n) => {
@@ -3346,6 +3361,7 @@ impl Parser {
                                 &mut touched_refalias,
                                 &mut touched_postderef_qq,
                                 &mut touched_bitwise,
+                                &mut touched_unicode_strings,
                             );
                         }
                         ExprKind::Qw(names) => {
@@ -3360,6 +3376,7 @@ impl Parser {
                                     &mut touched_refalias,
                                     &mut touched_postderef_qq,
                                     &mut touched_bitwise,
+                                    &mut touched_unicode_strings,
                                 );
                             }
                         }
@@ -3390,6 +3407,9 @@ impl Parser {
                 if touched_bitwise {
                     self.feature_bitwise = !negated;
                 }
+                if touched_unicode_strings {
+                    self.feature_unicode_strings = !negated;
+                }
             } else if negated {
                 self.feature_evalbytes = false;
                 self.feature_fc = false;
@@ -3399,6 +3419,7 @@ impl Parser {
                 self.feature_refaliasing = false;
                 self.feature_postderef_qq = false;
                 self.feature_bitwise = false;
+                self.feature_unicode_strings = false;
             }
         } else if module == "experimental" {
             if let Some(ref expr) = args {
@@ -3444,16 +3465,21 @@ impl Parser {
         if let Some(ref ver) = version {
             let vtrim = ver.trim_start_matches('v');
             let parts: Vec<u32> = vtrim.split('.').filter_map(|p| p.parse().ok()).collect();
-            let (enables_516, enables_524, enables_536) = if parts.len() >= 2 && parts[0] >= 5 {
-                let minor = if parts[1] >= 100 { parts[1] / 1000 } else { parts[1] };
-                (
-                    parts[0] > 5 || minor >= 15,
-                    parts[0] > 5 || minor >= 24,
-                    parts[0] > 5 || minor >= 36,
-                )
-            } else {
-                (false, false, false)
-            };
+            let (enables_512, enables_516, enables_524, enables_536) =
+                if parts.len() >= 2 && parts[0] >= 5 {
+                    let minor = if parts[1] >= 100 { parts[1] / 1000 } else { parts[1] };
+                    (
+                        parts[0] > 5 || minor >= 11,
+                        parts[0] > 5 || minor >= 15,
+                        parts[0] > 5 || minor >= 24,
+                        parts[0] > 5 || minor >= 36,
+                    )
+                } else {
+                    (false, false, false, false)
+                };
+            if enables_512 {
+                self.feature_unicode_strings = !negated;
+            }
             if enables_516 {
                 self.feature_evalbytes = !negated;
                 self.feature_fc = !negated;
@@ -10241,6 +10267,7 @@ impl Parser {
             feature_refaliasing: self.feature_refaliasing,
             feature_postderef_qq: self.feature_postderef_qq,
             feature_bitwise: self.feature_bitwise,
+            feature_unicode_strings: self.feature_unicode_strings,
             no_warn_declared_refs: self.no_warn_declared_refs,
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_illegalproto: self.no_warn_illegalproto,
@@ -10324,6 +10351,7 @@ impl Parser {
             feature_refaliasing: self.feature_refaliasing,
             feature_postderef_qq: self.feature_postderef_qq,
             feature_bitwise: self.feature_bitwise,
+            feature_unicode_strings: self.feature_unicode_strings,
             no_warn_declared_refs: self.no_warn_declared_refs,
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_illegalproto: self.no_warn_illegalproto,
@@ -10785,8 +10813,12 @@ impl Parser {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn apply_locale_regex_flag(&self, mut flags: String) -> String {
-        if self.in_locale && !flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l')) {
-            flags.push('l');
+        if !flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l')) {
+            if self.in_locale {
+                flags.push('l');
+            } else if self.feature_unicode_strings {
+                flags.push('u');
+            }
         }
         flags
     }
