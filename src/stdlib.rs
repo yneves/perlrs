@@ -16253,13 +16253,38 @@ fn overload_resolve_qr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
             }
             return Ok(rv);
         }
-        if let Some(res) = vm.call_unary_overload(v, "\"\"") {
-            let rv = res?;
-            if owned {
-                vm.heap.release(v);
-            }
-            return Ok(rv);
+        if vm.find_overload(v, ".").is_some() {
+            return Ok(v);
         }
+        let mut cur = v;
+        let mut cur_owned = owned;
+        for _ in 0..16 {
+            let is_rx = cur
+                .as_blessable_or_target(&vm.heap)
+                .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Regex(_))));
+            if is_rx || !vm.is_overloaded(cur) || vm.find_overload(cur, ".").is_some() {
+                break;
+            }
+            if let Some(res) = vm.call_unary_overload(cur, "\"\"") {
+                let rv = match res {
+                    Ok(x) => x,
+                    Err(e) => {
+                        if cur_owned {
+                            vm.heap.release(cur);
+                        }
+                        return Err(e);
+                    }
+                };
+                if cur_owned {
+                    vm.heap.release(cur);
+                }
+                cur = rv;
+                cur_owned = true;
+            } else {
+                break;
+            }
+        }
+        return Ok(cur);
     }
     Ok(v)
 }

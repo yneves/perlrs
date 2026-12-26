@@ -4606,7 +4606,7 @@ impl Vm {
 
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
-    fn find_overload(&mut self, v: Value, op: &str) -> Option<Value> {
+    pub fn find_overload(&mut self, v: Value, op: &str) -> Option<Value> {
         if self.overloads.is_empty() {
             return None;
         }
@@ -15056,6 +15056,7 @@ impl Vm {
                     }
                     if matched {
                         self.last_successful_regex = Some(Rc::clone(&rx));
+                        self.maybe_set_unnamed_verb_regmark(&rx);
                     } else {
                         self.update_failed_match_regerror();
                     }
@@ -17193,6 +17194,40 @@ impl Vm {
 
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    fn set_reg_verb_pair(&mut self, set_name: &str, clear_name: &str, val: &str) {
+        let pkg = self.current_package();
+        let set_sym = self.interner.intern(set_name);
+        let clear_sym = self.interner.intern(clear_name);
+        let sv = if val.is_empty() {
+            Value::ONE
+        } else {
+            self.heap.alloc_str_val(val)
+        };
+        self.set_global_scalar(pkg, set_sym, sv);
+        if sv.is_heap() {
+            self.heap.release(sv);
+        }
+        let empty = self.heap.alloc_str_val("");
+        self.set_global_scalar(pkg, clear_sym, empty);
+        if empty.is_heap() {
+            self.heap.release(empty);
+        }
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    fn maybe_set_unnamed_verb_regmark(&mut self, rx: &CompiledRegex) {
+        if rx.pattern.contains("(*PRUNE)")
+            || rx.pattern.contains("(*SKIP)")
+            || rx.pattern.contains("(*COMMIT)")
+        {
+            // Workaround until regex_vm records regmark=Some("") for unnamed verbs.
+            self.set_reg_verb_pair("REGMARK", "REGERROR", "");
+        }
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn update_match_caret_n_and_regmark(&mut self) {
         let caret_n_sym = self.interner.intern("^N");
         let n_val = if let Some(slot) = crate::regex_engine::last_closed_capture_slot() {
@@ -17205,47 +17240,17 @@ impl Vm {
             self.heap.release(n_val);
         }
         if let Some(mk) = crate::regex_engine::last_match_regmark() {
-            let rm_sym = self.interner.intern("REGMARK");
-            let mv = if mk.is_empty() {
-                Value::ONE
-            } else {
-                self.heap.alloc_str(mk)
-            };
-            self.set_global_scalar(SymId::MAIN, rm_sym, mv);
-            if mv.is_heap() {
-                self.heap.release(mv);
-            }
-        }
-        let re_sym = self.interner.intern("REGERROR");
-        if self.get_global_scalar(SymId::MAIN, re_sym).is_truthy(&self.heap) {
-            let ev = self.heap.alloc_str_val("");
-            self.set_global_scalar(SymId::MAIN, re_sym, ev);
-            if ev.is_heap() {
-                self.heap.release(ev);
-            }
+            self.set_reg_verb_pair("REGMARK", "REGERROR", &mk);
+        } else if let Some(rx) = self.last_successful_regex.clone() {
+            self.maybe_set_unnamed_verb_regmark(&rx);
         }
     }
 
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn update_failed_match_regerror(&mut self) {
-        let re_sym = self.interner.intern("REGERROR");
         if let Some(err) = crate::regex_engine::last_failed_regerror() {
-            let ev = if err.is_empty() {
-                Value::ONE
-            } else {
-                self.heap.alloc_str(err)
-            };
-            self.set_global_scalar(SymId::MAIN, re_sym, ev);
-            if ev.is_heap() {
-                self.heap.release(ev);
-            }
-        } else if self.get_global_scalar(SymId::MAIN, re_sym).is_truthy(&self.heap) {
-            let ev = self.heap.alloc_str_val("");
-            self.set_global_scalar(SymId::MAIN, re_sym, ev);
-            if ev.is_heap() {
-                self.heap.release(ev);
-            }
+            self.set_reg_verb_pair("REGERROR", "REGMARK", &err);
         }
     }
 
@@ -17548,13 +17553,20 @@ impl Vm {
             count += 1;
 
             if m.full_span.1 == m.full_span.0 {
-                if m.full_span.1 >= text.len() {
+                let end = m.full_span.1;
+                if end >= text.len() {
                     pos = text.len();
                     break;
                 }
-                let ch = text[m.full_span.1..].chars().next().unwrap();
-                out.push(ch);
-                pos = m.full_span.1 + ch.len_utf8();
+                if rx.pattern.contains("\\K")
+                    && rx.find_from(text, end).is_some_and(|mk| mk.full_span.1 > end)
+                {
+                    pos = end;
+                } else {
+                    let ch = text[end..].chars().next().unwrap();
+                    out.push(ch);
+                    pos = end + ch.len_utf8();
+                }
             } else {
                 pos = m.full_span.1;
             }
@@ -19492,6 +19504,46 @@ impl Vm {
             if let Some(res) = self.call_unary_overload(pv, "qr") {
                 pv = res?;
                 pv_owned = true;
+            } else {
+                for _ in 0..16 {
+                    let is_rx = pv
+                        .as_blessable_or_target(&self.heap)
+                        .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
+                    if is_rx || !self.is_overloaded(pv) {
+                        break;
+                    }
+                    if let Some(res) = self.call_unary_overload(pv, "\"\"") {
+                        let next = match res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if pv_owned {
+                                    self.heap.release(pv);
+                                }
+                                return Err(e);
+                            }
+                        };
+                        if pv_owned {
+                            self.heap.release(pv);
+                        }
+                        pv = next;
+                        pv_owned = true;
+                    } else if self.overload_fallback(pv) == Some(true) {
+                        break;
+                    } else {
+                        let pkg = pv
+                            .as_blessable_or_target(&self.heap)
+                            .and_then(|id| self.heap.blessed(id))
+                            .map(|sym| self.interner.resolve(sym).to_owned())
+                            .unwrap_or_default();
+                        if pv_owned {
+                            self.heap.release(pv);
+                        }
+                        return Err(self.err_at(&format!(
+                            "Operation \"\"\"\": no method found, argument in overloaded package {}",
+                            pkg
+                        )));
+                    }
+                }
             }
         }
         let result: VmResult<Rc<CompiledRegex>> = (|| {
@@ -23543,6 +23595,7 @@ impl Vm {
             }
             if matched {
                 self.last_successful_regex = Some(Rc::clone(&rx));
+                self.maybe_set_unnamed_verb_regmark(&rx);
             } else {
                 self.update_failed_match_regerror();
             }
@@ -35293,6 +35346,10 @@ fn exec_subst_pure_from(
                 count += 1;
                 pos = m2.full_span.1;
                 last_m = Some(m2);
+            } else if rx.pattern.contains("\\K")
+                && rx.find_from(text, end).is_some_and(|mk| mk.full_span.1 > end)
+            {
+                pos = end;
             } else {
                 let ch = text[end..].chars().next().unwrap();
                 buf.push(ch);
@@ -35748,6 +35805,10 @@ pub fn exec_subst_pure(
                 count += 1;
                 pos = m2.full_span.1;
                 last_m = Some(m2);
+            } else if rx.pattern.contains("\\K")
+                && rx.find_from(text, end).is_some_and(|mk| mk.full_span.1 > end)
+            {
+                pos = end;
             } else {
                 let ch = text[end..].chars().next().unwrap();
                 buf.push(ch);
@@ -36968,9 +37029,41 @@ impl Vm {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     #[inline(never)]
     fn concat_overload_or_qr_for_regex_cold(&mut self, vals: &[Value]) -> Option<VmResult<Value>> {
-        if vals.len() == 2 && !self.overloads.is_empty() {
-            if let Some(res) = self.call_binop_overload(vals[0], vals[1], ".") {
-                return Some(res);
+        if vals.len() >= 2
+            && !self.overloads.is_empty()
+            && vals
+                .iter()
+                .any(|&v| self.is_overloaded(v) && self.find_overload(v, ".").is_some())
+        {
+            if vals.len() == 2 {
+                if let Some(res) = self.call_binop_overload(vals[0], vals[1], ".") {
+                    return Some(res);
+                }
+            } else {
+                let mut acc = vals[0];
+                self.heap.retain(acc);
+                for &rhs in &vals[1..] {
+                    let next = if let Some(res) = self.call_binop_overload(acc, rhs, ".") {
+                        match res {
+                            Ok(nv) => nv,
+                            Err(e) => {
+                                self.heap.release(acc);
+                                return Some(Err(e));
+                            }
+                        }
+                    } else {
+                        match self.concat_with_qr_closures_cold(&[acc, rhs]) {
+                            Ok(nv) => nv,
+                            Err(e) => {
+                                self.heap.release(acc);
+                                return Some(Err(e));
+                            }
+                        }
+                    };
+                    self.heap.release(acc);
+                    acc = next;
+                }
+                return Some(Ok(acc));
             }
         }
         let mut resolved: Vec<Value> = Vec::with_capacity(vals.len());
@@ -37776,12 +37869,7 @@ impl Vm {
                 }
                 let (m_opt, fail_mark) = rx.exec_mini_with_eval(text, start, &mut hook)?;
                 if let Some(mk) = fail_mark {
-                    let re_sym = hook.vm.interner.intern("REGERROR");
-                    let v = hook.vm.heap.alloc_str_val(&mk);
-                    hook.vm.set_global_scalar(SymId::MAIN, re_sym, v);
-                    if v.is_heap() {
-                        hook.vm.heap.release(v);
-                    }
+                    hook.vm.set_reg_verb_pair("REGERROR", "REGMARK", &mk);
                 }
                 let Some(mm) = m_opt else {
                     break;
@@ -37790,16 +37878,7 @@ impl Vm {
                 last_reg_val_id = mm.last_reg_val;
                 last_end = mm.full_span.1;
                 if let Some(ref mk) = mm.regmark {
-                    let rm_sym = hook.vm.interner.intern("REGMARK");
-                    let v = if mk.is_empty() {
-                        Value::ONE
-                    } else {
-                        hook.vm.heap.alloc_str_val(mk)
-                    };
-                    hook.vm.set_global_scalar(SymId::MAIN, rm_sym, v);
-                    if v.is_heap() {
-                        hook.vm.heap.release(v);
-                    }
+                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
                 }
                 if is_global_list {
                     if !mm.captures.is_empty() {
@@ -37947,7 +38026,6 @@ impl Vm {
                 }
                 self.last_match_pos = 0;
             }
-            self.update_failed_match_regerror();
             if ctx == Context::List {
                 for old in self.list_buf.drain(..) {
                     self.heap.release(old);
@@ -38388,16 +38466,7 @@ impl Vm {
                     break;
                 };
                 if let Some(ref mk) = mm.regmark {
-                    let rm_sym = hook.vm.interner.intern("REGMARK");
-                    let v = if mk.is_empty() {
-                        Value::ONE
-                    } else {
-                        hook.vm.heap.alloc_str_val(mk)
-                    };
-                    hook.vm.set_global_scalar(SymId::MAIN, rm_sym, v);
-                    if v.is_heap() {
-                        hook.vm.heap.release(v);
-                    }
+                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
                 }
                 let (s, e) = mm.full_span;
                 let copy_from = if count == 0 { 0 } else { pos };
@@ -38502,16 +38571,7 @@ impl Vm {
                     break;
                 };
                 if let Some(ref mk) = mm.regmark {
-                    let rm_sym = hook.vm.interner.intern("REGMARK");
-                    let v = if mk.is_empty() {
-                        Value::ONE
-                    } else {
-                        hook.vm.heap.alloc_str_val(mk)
-                    };
-                    hook.vm.set_global_scalar(SymId::MAIN, rm_sym, v);
-                    if v.is_heap() {
-                        hook.vm.heap.release(v);
-                    }
+                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
                 }
                 let (s, e) = mm.full_span;
                 let copy_from = if count == 0 { 0 } else { pos };
@@ -39525,16 +39585,7 @@ impl<'a> VmReEvalHook<'a> {
             self.vm.set_global_scalar(SymId::MAIN, caret_n_sym, Value::UNDEF);
         }
         if let Some(mk) = regmark {
-            let rm_sym = self.vm.interner.intern("REGMARK");
-            let mv = if mk.is_empty() {
-                Value::ONE
-            } else {
-                self.vm.heap.alloc_str_val(mk)
-            };
-            self.vm.set_global_scalar(SymId::MAIN, rm_sym, mv);
-            if mv.is_heap() {
-                self.vm.heap.release(mv);
-            }
+            self.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
         }
         if !self.named_groups.is_empty() {
             let named: Vec<(String, Option<String>)> = self
