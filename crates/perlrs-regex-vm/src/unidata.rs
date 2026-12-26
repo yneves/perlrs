@@ -376,6 +376,23 @@ pub fn lookup_gc_mask(canon_name: &str) -> Option<u32> {
     }
 }
 
+/// Exact Unicode 13.0 General_Category class index (`0..=29`) for any Perl code point `cp`
+/// (including surrogates `0xD800..=0xDFFF` -> `27` (`Cs`), and above-Unicode `> 0x10FFFF` -> `29` (`Cn`)).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn gc_class_of_cp(cp: u64) -> u8 {
+    if cp > 0x10_FFFF {
+        return 29; // Cn (Unassigned)
+    }
+    let key = (cp as u32) << 8;
+    let idx = match GC_TRANS.binary_search_by(|&entry| (entry & !0xFFu32).cmp(&key)) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    (GC_TRANS[idx] & 0xFF) as u8
+}
+
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 pub static SC_TRANS: [u32; 1587] = [
     0x0, 0x4101, 0x5B00, 0x6101, 0x7B00, 0xAA01, 0xAB00, 0xBA01, 0xBB00, 0xC001, 0xD700, 0xD801,
