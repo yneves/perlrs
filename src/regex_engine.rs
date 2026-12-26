@@ -4230,7 +4230,20 @@ fn needs_preprocess_perl_pattern(pattern: &str, flags: RegexFlags) -> bool {
                 || pattern.contains(r"\D-")
                 || pattern.contains(r"\s-")
                 || pattern.contains(r"\S-")
-                || pattern.contains("-[:")))
+                || pattern.contains(r"-\w")
+                || pattern.contains(r"-\W")
+                || pattern.contains(r"-\d")
+                || pattern.contains(r"-\D")
+                || pattern.contains(r"-\s")
+                || pattern.contains(r"-\S")
+                || pattern.contains(r"-\p")
+                || pattern.contains(r"-\P")
+                || pattern.contains(r"-\h")
+                || pattern.contains(r"-\H")
+                || pattern.contains(r"-\v")
+                || pattern.contains(r"-\V")
+                || pattern.contains("-[:")
+                || pattern.contains(":]-")))
         || pattern.contains(r"\N{")
         || pattern.contains(r"\o{")
         || pattern.contains(r"\p")
@@ -4274,7 +4287,20 @@ fn preprocess_perl_pattern(
             || pattern.contains(r"\D-")
             || pattern.contains(r"\s-")
             || pattern.contains(r"\S-")
-            || pattern.contains("-[:"));
+            || pattern.contains(r"-\w")
+            || pattern.contains(r"-\W")
+            || pattern.contains(r"-\d")
+            || pattern.contains(r"-\D")
+            || pattern.contains(r"-\s")
+            || pattern.contains(r"-\S")
+            || pattern.contains(r"-\p")
+            || pattern.contains(r"-\P")
+            || pattern.contains(r"-\h")
+            || pattern.contains(r"-\H")
+            || pattern.contains(r"-\v")
+            || pattern.contains(r"-\V")
+            || pattern.contains("-[:")
+            || pattern.contains(":]-"));
     let may_need = flags.is_ascii_aa()
         || has_regex_set
         || has_loose_x
@@ -4587,19 +4613,44 @@ fn preprocess_perl_pattern(
                         class_start = false;
                         continue;
                     }
-                    // Single-letter \pX / \PX inside [...]
-                    if (next == b'p' || next == b'P') && i + 2 < len && bytes[i + 2] != b'{' {
-                        let c = bytes[i + 2];
-                        if matches!(c, b'L' | b'M' | b'N' | b'P' | b'S' | b'Z' | b'C' | b'p') {
-                            out.push('\\');
-                            out.push(next as char);
-                            out.push('{');
-                            out.push((c as char).to_ascii_uppercase());
-                            out.push('}');
-                            changed = true;
-                            i += 3;
-                            class_start = false;
-                            continue;
+                    // Single-letter \pX / \PX inside [...] (and optional false-range `-` after it)
+                    if (next == b'p' || next == b'P') && i + 2 < len {
+                        if bytes[i + 2] == b'{' {
+                            if let Some(rel) = pattern[i + 3..].find('}') {
+                                let end = i + 3 + rel + 1;
+                                if !flags.is_strict()
+                                    && bytes.get(end) == Some(&b'-')
+                                    && bytes.get(end + 1).is_some_and(|&c| c != b']')
+                                {
+                                    out.push_str(&pattern[i..end]);
+                                    out.push_str(r"\-");
+                                    changed = true;
+                                    i = end + 1;
+                                    class_start = false;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let c = bytes[i + 2];
+                            if matches!(c, b'L' | b'M' | b'N' | b'P' | b'S' | b'Z' | b'C' | b'p') {
+                                out.push('\\');
+                                out.push(next as char);
+                                out.push('{');
+                                out.push((c as char).to_ascii_uppercase());
+                                out.push('}');
+                                changed = true;
+                                if !flags.is_strict()
+                                    && bytes.get(i + 3) == Some(&b'-')
+                                    && bytes.get(i + 4).is_some_and(|&ch| ch != b']')
+                                {
+                                    out.push_str(r"\-");
+                                    i += 4;
+                                } else {
+                                    i += 3;
+                                }
+                                class_start = false;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -4612,19 +4663,37 @@ fn preprocess_perl_pattern(
             }
             if b == b'[' && bytes.get(i + 1) == Some(&b':') {
                 if let Some(rel) = pattern[i + 2..].find(":]") {
-                    out.push_str(&pattern[i..i + 2 + rel + 2]);
-                    i += 2 + rel + 2;
+                    let end = i + 2 + rel + 2;
+                    out.push_str(&pattern[i..end]);
+                    if !flags.is_strict()
+                        && regex_set_depth == 0
+                        && bytes.get(end) == Some(&b'-')
+                        && bytes.get(end + 1).is_some_and(|&c| c != b']')
+                    {
+                        out.push_str(r"\-");
+                        changed = true;
+                        i = end + 1;
+                    } else {
+                        i = end;
+                    }
                     class_start = false;
                     continue;
                 }
             }
-            // Non-strict false range before POSIX class, e.g. `[a-[:digit:]]`
+            // Non-strict false range before POSIX class or shorthand/property, e.g. `[a-[:digit:]]`, `[ネ-\pM]`
             if !flags.is_strict()
                 && regex_set_depth == 0
                 && b == b'-'
                 && !class_start
-                && bytes.get(i + 1) == Some(&b'[')
-                && bytes.get(i + 2) == Some(&b':')
+                && ((bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2) == Some(&b':'))
+                    || (bytes.get(i + 1) == Some(&b'\\')
+                        && matches!(
+                            bytes.get(i + 2),
+                            Some(
+                                b'p' | b'P' | b'w' | b'W' | b'd' | b'D' | b's' | b'S' | b'h'
+                                    | b'H' | b'v' | b'V'
+                            )
+                        )))
             {
                 out.push_str(r"\-");
                 changed = true;
@@ -6949,10 +7018,10 @@ pub fn collect_deprecated_uniprop_warnings(pattern: &str) -> Vec<String> {
                     continue;
                 }
             }
-            i += 2;
+            i = next_char_idx(pattern, i + 1);
             continue;
         }
-        i += 1;
+        i = next_char_idx(pattern, i);
     }
     out
 }
@@ -6981,7 +7050,7 @@ pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
                 i += 2;
                 continue;
             }
-            i += 1;
+            i = next_char_idx(pattern, i);
             continue;
         }
         if in_class {
@@ -6989,7 +7058,7 @@ pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
                 if bytes[i + 1] == b'Q' {
                     in_quote = true;
                 }
-                i += 2;
+                i = next_char_idx(pattern, i + 1);
                 class_first = false;
                 continue;
             }
@@ -6998,14 +7067,14 @@ pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
             } else if !(b == b'^' && class_first) {
                 class_first = false;
             }
-            i += 1;
+            i = next_char_idx(pattern, i);
             continue;
         }
         if b == b'\\' && i + 1 < len {
             if bytes[i + 1] == b'Q' {
                 in_quote = true;
             }
-            i += 2;
+            i = next_char_idx(pattern, i + 1);
             continue;
         }
         if b == b'[' {
@@ -7019,12 +7088,12 @@ pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
                 let mut j = i + 3;
                 while j < len {
                     if bytes[j] == b'\\' && j + 1 < len {
-                        j += 2;
+                        j = next_char_idx(pattern, j + 1);
                     } else if bytes[j] == b')' {
                         j += 1;
                         break;
                     } else {
-                        j += 1;
+                        j = next_char_idx(pattern, j);
                     }
                 }
                 i = j;
@@ -7102,22 +7171,480 @@ pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
                 continue;
             }
         }
-        i += 1;
+        i = next_char_idx(pattern, i);
     }
     out
+}
+
+#[inline]
+fn next_char_idx(pattern: &str, idx: usize) -> usize {
+    if idx >= pattern.len() {
+        return pattern.len();
+    }
+    let mut p = idx + 1;
+    while p < pattern.len() && !pattern.is_char_boundary(p) {
+        p += 1;
+    }
+    p
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_warn_snippet(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(r"\N{") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'\\'
+            && bytes.get(i + 1) == Some(&b'N')
+            && bytes.get(i + 2) == Some(&b'{')
+        {
+            if let Some(rel) = s[i + 3..].find('}') {
+                let inner = &s[i + 3..i + 3 + rel];
+                let repl = if inner == "SOH" {
+                    Some("U+01")
+                } else if inner == "DEL" {
+                    Some("U+7F")
+                } else {
+                    lookup_multi_char_named_sequence(inner)
+                };
+                if let Some(code) = repl {
+                    out.push_str(r"\N{");
+                    out.push_str(code);
+                    out.push('}');
+                    i += 3 + rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn warn_here(pattern: &str, pos: usize, msg: &str) -> String {
-    let p = pos.min(pattern.len());
+    let mut p = pos.min(pattern.len());
+    while p > 0 && !pattern.is_char_boundary(p) {
+        p -= 1;
+    }
+    let before = format_warn_snippet(&pattern[..p]);
+    let after = format_warn_snippet(&pattern[p..]);
     format!(
         "{} in regex; marked by <-- HERE in m/{} <-- HERE {}/",
-        msg,
-        &pattern[..p],
-        &pattern[p..]
+        msg, before, after
     )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn posix_edit_dist_le1(a: &[u8], b: &[u8]) -> bool {
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut diffs = 0u8;
+    while i < la && j < lb {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else {
+            diffs += 1;
+            if diffs > 1 {
+                return false;
+            }
+            if la > lb {
+                i += 1;
+            } else if lb > la {
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if i < la || j < lb {
+        diffs += 1;
+    }
+    diffs <= 1
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_posix_name_or_typo(lower_compact: &str) -> bool {
+    const NAMES: [&str; 14] = [
+        "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
+        "space", "upper", "word", "xdigit",
+    ];
+    if lower_compact.len() < 3 {
+        return false;
+    }
+    let b = lower_compact.as_bytes();
+    NAMES.iter().any(|&n| posix_edit_dist_le1(b, n.as_bytes()))
+}
+
+enum PosixScanResult {
+    NotPosix,
+    Valid(usize),
+    /// Malformed POSIX inside `[...]`; `(next_i, closed_outer_class, suppress_next_rbrack)`.
+    Malformed(usize, bool, bool),
+}
+
+/// Inspect a candidate POSIX class starting at `pos` inside `[...]`.
+/// `starts_with_lbrack` is `true` when `pattern.as_bytes()[pos] == b'['`,
+/// or `false` when `pattern.as_bytes()[pos]` is `b':'` or `b';'` (missing leading `[`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn scan_posix_in_class(
+    pattern: &str,
+    pos: usize,
+    starts_with_lbrack: bool,
+    out: &mut Vec<(&'static str, String)>,
+) -> PosixScanResult {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+
+    if !starts_with_lbrack {
+        // `[foo:lower:]]` or `[foo;punct;]]`
+        let delim = bytes[pos];
+        if delim != b':' && delim != b';' {
+            return PosixScanResult::NotPosix;
+        }
+        let mut p = pos + 1;
+        if bytes.get(p) == Some(&b'^') {
+            p += 1;
+        }
+        let name_start = p;
+        while p < len && bytes[p].is_ascii_alphabetic() {
+            p += 1;
+        }
+        let name = &pattern[name_start..p];
+        if name.is_empty() || !crate::is_valid_posix_name(name) {
+            return PosixScanResult::NotPosix;
+        }
+        if bytes.get(p) != Some(&delim) || bytes.get(p + 1) != Some(&b']') {
+            return PosixScanResult::NotPosix;
+        }
+        let rbrack_pos = p + 1;
+        out.push((
+            "regexp",
+            warn_here(
+                pattern,
+                pos,
+                "Assuming NOT a POSIX class since it doesn't start with a '['",
+            ),
+        ));
+        if delim == b';' {
+            out.push((
+                "regexp",
+                warn_here(
+                    pattern,
+                    pos + 1,
+                    "Assuming NOT a POSIX class since a semi-colon was found instead of a colon",
+                ),
+            ));
+            out.push((
+                "regexp",
+                warn_here(
+                    pattern,
+                    rbrack_pos + 1,
+                    "Assuming NOT a POSIX class since a semi-colon was found instead of a colon",
+                ),
+            ));
+        }
+        let suppress_next = bytes.get(rbrack_pos + 1) == Some(&b']');
+        return PosixScanResult::Malformed(rbrack_pos + 1, true, suppress_next);
+    }
+
+    // Starts with `[` at `pos`
+    let mut p = pos + 1;
+    let b0_start = p;
+    while p < len && matches!(bytes[p], b' ' | b'\t') {
+        p += 1;
+    }
+    let blanks_before_caret = if p > b0_start { Some(p) } else { None };
+
+    let mut caret_before_delim: Option<usize> = None;
+    let mut blanks_after_caret: Option<usize> = None;
+    if bytes.get(p) == Some(&b'^') {
+        p += 1;
+        caret_before_delim = Some(p);
+        let b1_start = p;
+        while p < len && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p > b1_start {
+            blanks_after_caret = Some(p);
+        }
+    }
+
+    let (open_delim, open_delim_end) = match bytes.get(p) {
+        Some(&b':') => {
+            p += 1;
+            (Some(b':'), p)
+        }
+        Some(&b';') => {
+            p += 1;
+            (Some(b';'), p)
+        }
+        _ => (None, p),
+    };
+
+    let mut blanks_after_delim: Option<usize> = None;
+    if open_delim.is_some() {
+        let b2_start = p;
+        while p < len && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p > b2_start {
+            blanks_after_delim = Some(p);
+        }
+        if bytes.get(p) == Some(&b'^') {
+            p += 1;
+            while p < len && matches!(bytes[p], b' ' | b'\t') {
+                p += 1;
+            }
+        }
+    }
+
+    let name_start = p;
+    let mut compact_lower = String::new();
+    let mut has_upper = false;
+    let mut has_name_blanks = false;
+    while p < len {
+        let ch = bytes[p];
+        if ch == b':' || ch == b';' || ch == b']' {
+            break;
+        }
+        if matches!(ch, b' ' | b'\t') {
+            has_name_blanks = true;
+            p += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == b'#' {
+            if ch.is_ascii_uppercase() {
+                has_upper = true;
+            }
+            compact_lower.push((ch as char).to_ascii_lowercase());
+            p += 1;
+            continue;
+        }
+        return PosixScanResult::NotPosix;
+    }
+    let name_end = p;
+    if compact_lower.is_empty() {
+        return PosixScanResult::NotPosix;
+    }
+
+    let close_delim = match bytes.get(p) {
+        Some(&b':') => {
+            p += 1;
+            Some((b':', p))
+        }
+        Some(&b';') => {
+            p += 1;
+            Some((b';', p))
+        }
+        _ => None,
+    };
+
+    // Fast path: 100% valid POSIX class `[:name:]`
+    if open_delim == Some(b':')
+        && close_delim.map(|(d, _)| d) == Some(b':')
+        && caret_before_delim.is_none()
+        && blanks_before_caret.is_none()
+        && blanks_after_caret.is_none()
+        && blanks_after_delim.is_none()
+        && !has_name_blanks
+        && !has_upper
+        && bytes.get(p) == Some(&b']')
+        && crate::is_valid_posix_name(&compact_lower)
+    {
+        return PosixScanResult::Valid(p + 1);
+    }
+
+    // Must match a real POSIX name (exact if no delimiters at all, or edit dist <= 1 otherwise)
+    let name_ok = if open_delim.is_none() && close_delim.is_none() {
+        crate::is_valid_posix_name(&compact_lower)
+    } else {
+        is_posix_name_or_typo(&compact_lower)
+    };
+    if !name_ok {
+        return PosixScanResult::NotPosix;
+    }
+
+    // Check what follows `close_delim` (optional spaces then `]`, or non-`]`)
+    let mut after_close_blanks = false;
+    let mut rbrack_pos: Option<usize> = None;
+    if close_delim.is_some() {
+        let mut q = p;
+        while q < len && matches!(bytes[q], b' ' | b'\t') {
+            after_close_blanks = true;
+            q += 1;
+        }
+        if bytes.get(q) == Some(&b']') {
+            rbrack_pos = Some(q);
+        }
+    } else if bytes.get(p) == Some(&b']') {
+        rbrack_pos = Some(p);
+    } else {
+        return PosixScanResult::NotPosix;
+    }
+
+    // Emit warnings in exact Perl 5.34.1 `regcomp.c` order
+    if let Some(bp) = blanks_before_caret {
+        out.push((
+            "regexp",
+            warn_here(
+                pattern,
+                bp,
+                "Assuming NOT a POSIX class since no blanks are allowed in one",
+            ),
+        ));
+    }
+    if let Some(cp) = caret_before_delim {
+        out.push((
+            "regexp",
+            warn_here(
+                pattern,
+                cp,
+                "Assuming NOT a POSIX class since the '^' must come after the colon",
+            ),
+        ));
+    }
+    if let Some(bp) = blanks_after_caret {
+        out.push((
+            "regexp",
+            warn_here(
+                pattern,
+                bp,
+                "Assuming NOT a POSIX class since no blanks are allowed in one",
+            ),
+        ));
+    }
+    match open_delim {
+        None => {
+            out.push((
+                "regexp",
+                warn_here(
+                    pattern,
+                    name_start,
+                    "Assuming NOT a POSIX class since there must be a starting ':'",
+                ),
+            ));
+        }
+        Some(b';') => {
+            out.push((
+                "regexp",
+                warn_here(
+                    pattern,
+                    open_delim_end,
+                    "Assuming NOT a POSIX class since a semi-colon was found instead of a colon",
+                ),
+            ));
+        }
+        _ => {}
+    }
+    if let Some(bp) = blanks_after_delim {
+        out.push((
+            "regexp",
+            warn_here(
+                pattern,
+                bp,
+                "Assuming NOT a POSIX class since no blanks are allowed in one",
+            ),
+        ));
+    }
+    if has_upper {
+        out.push((
+            "regexp",
+            warn_here(
+                pattern,
+                name_end,
+                "Assuming NOT a POSIX class since the name must be all lowercase letters",
+            ),
+        ));
+    }
+
+    match close_delim {
+        None => {
+            let rb = rbrack_pos.unwrap();
+            out.push((
+                "regexp",
+                warn_here(
+                    pattern,
+                    rb,
+                    "Assuming NOT a POSIX class since there is no terminating ':'",
+                ),
+            ));
+            let suppress_next = bytes.get(rb + 1) == Some(&b']');
+            PosixScanResult::Malformed(rb + 1, true, suppress_next)
+        }
+        Some((b';', cd_end)) => {
+            if let Some(rb) = rbrack_pos {
+                out.push((
+                    "regexp",
+                    warn_here(
+                        pattern,
+                        rb + 1,
+                        "Assuming NOT a POSIX class since a semi-colon was found instead of a colon",
+                    ),
+                ));
+                let suppress_next = bytes.get(rb + 1) == Some(&b']');
+                PosixScanResult::Malformed(rb + 1, true, suppress_next)
+            } else {
+                out.push((
+                    "regexp",
+                    warn_here(
+                        pattern,
+                        cd_end,
+                        "Assuming NOT a POSIX class since there is no terminating ']'",
+                    ),
+                ));
+                PosixScanResult::Malformed(cd_end, false, false)
+            }
+        }
+        Some((_, cd_end)) => {
+            if let Some(rb) = rbrack_pos {
+                if has_name_blanks || after_close_blanks {
+                    out.push((
+                        "regexp",
+                        warn_here(
+                            pattern,
+                            rb + 1,
+                            "Assuming NOT a POSIX class since no blanks are allowed in one",
+                        ),
+                    ));
+                }
+                let suppress_next = bytes.get(rb + 1) == Some(&b']');
+                PosixScanResult::Malformed(rb + 1, true, suppress_next)
+            } else {
+                out.push((
+                    "regexp",
+                    warn_here(
+                        pattern,
+                        cd_end,
+                        "Assuming NOT a POSIX class since there is no terminating ']'",
+                    ),
+                ));
+                PosixScanResult::Malformed(cd_end, false, false)
+            }
+        }
+    }
 }
 
 #[cold]
@@ -7204,7 +7731,8 @@ fn parse_warn_class_atom(
                         return Some((None, ClassAtomKind::Shorthand, end, &pattern[pos..end]));
                     }
                 } else if pos + 2 < len {
-                    return Some((None, ClassAtomKind::Shorthand, pos + 3, &pattern[pos..pos + 3]));
+                    let end = next_char_idx(pattern, pos + 2);
+                    return Some((None, ClassAtomKind::Shorthand, end, &pattern[pos..end]));
                 }
             }
             b'N' if bytes.get(pos + 2) == Some(&b'{') => {
@@ -7308,6 +7836,17 @@ fn check_strict_range_warnings(
     let hi_is_n = hi.1 == ClassAtomKind::UnicodeN;
     let lo_is_num = lo.1 == ClassAtomKind::HexOrOctal;
     let hi_is_num = hi.1 == ClassAtomKind::HexOrOctal;
+    let is_multi_n = |tok: &str| {
+        tok.strip_prefix(r"\N{")
+            .and_then(|s| s.strip_suffix('}'))
+            .is_some_and(|inner| {
+                lookup_multi_char_named_sequence(inner).is_some()
+                    || (inner.starts_with("U+") && inner.contains('.'))
+            })
+    };
+    if is_multi_n(lo.2) || is_multi_n(hi.2) {
+        return;
+    }
     // Mixed \N{} and non-Unicode hex/octal (< 0x100)
     if (lo_is_n && hi_is_num && c2 < 0x100) || (hi_is_n && lo_is_num && c1 < 0x100) {
         out.push((
@@ -7397,6 +7936,9 @@ fn check_strict_range_warnings(
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(&'static str, String)> {
+    if validate_perl_regex_syntax(pattern, flags).is_err() {
+        return Vec::new();
+    }
     let mut out: Vec<(&'static str, String)> = Vec::new();
     for msg in collect_deprecated_uniprop_warnings(pattern) {
         out.push(("deprecated", msg));
@@ -7412,6 +7954,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
     let mut in_quote = false;
     let mut in_class = false;
     let mut class_first = false;
+    let mut suppress_next_rbrack = false;
     let mut regex_set_depth = 0usize;
     let mut last_was_atom_for_lbrace = false;
     let mut prev_class_atom: Option<(Option<u32>, ClassAtomKind, usize, &str)> = None;
@@ -7424,7 +7967,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                 i += 2;
                 continue;
             }
-            i += 1;
+            i = next_char_idx(pattern, i);
             continue;
         }
 
@@ -7433,6 +7976,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                 in_class = false;
                 prev_class_atom = None;
                 last_was_atom_for_lbrace = true;
+                suppress_next_rbrack = regex_set_depth == 0;
                 i += 1;
                 continue;
             }
@@ -7441,28 +7985,30 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                 i += 1;
                 continue;
             }
-            // Malformed POSIX class `[[:ascii]]` (no terminating `:`)
-            if b == b'[' && bytes.get(i + 1) == Some(&b':') {
-                if let Some(rel_end) = pattern[i + 2..].find(']') {
-                    let inner = &pattern[i + 2..i + 2 + rel_end];
-                    if !inner.ends_with(':') {
-                        let name_s = inner.strip_prefix('^').unwrap_or(inner);
-                        if !name_s.is_empty() && name_s.bytes().all(|c| c.is_ascii_alphabetic()) {
-                            let mark = i + 2 + rel_end;
-                            out.push((
-                                "regexp",
-                                warn_here(
-                                    pattern,
-                                    mark,
-                                    "Assuming NOT a POSIX class since there is no terminating ':'",
-                                ),
-                            ));
-                        }
-                        i += 2 + rel_end + 1;
+            // Malformed or valid POSIX class inside `[...]` (e.g. `[[:digit]]`, `[[:digit:foo]`,
+            // `[[:DIGIT]]`, `[[digit]`, `[[^word]`, `[[;upper;]]`, `[foo:lower:]]`, `[foo;punct;]]`)
+            if regex_set_depth == 0 && (b == b'[' || (!class_first && (b == b':' || b == b';'))) {
+                match scan_posix_in_class(pattern, i, b == b'[', &mut out) {
+                    PosixScanResult::Valid(end) => {
+                        prev_class_atom = Some((None, ClassAtomKind::Posix, i, &pattern[i..end]));
+                        i = end;
                         class_first = false;
-                        prev_class_atom = None;
                         continue;
                     }
+                    PosixScanResult::Malformed(next_i, closed_outer, suppress_rb) => {
+                        if closed_outer {
+                            in_class = false;
+                            prev_class_atom = None;
+                            last_was_atom_for_lbrace = true;
+                            suppress_next_rbrack = suppress_rb;
+                        } else {
+                            prev_class_atom = None;
+                        }
+                        i = next_i;
+                        class_first = false;
+                        continue;
+                    }
+                    PosixScanResult::NotPosix => {}
                 }
             }
 
@@ -7570,7 +8116,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                             ),
                         ));
                     }
-                    i += 3;
+                    i = next_char_idx(pattern, i + 2);
                     class_first = false;
                     prev_class_atom = None;
                     continue;
@@ -7704,7 +8250,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                 i = end;
             } else {
                 prev_class_atom = None;
-                i += 1;
+                i = next_char_idx(pattern, i);
             }
             class_first = false;
             continue;
@@ -7742,7 +8288,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                     ));
                 }
                 last_was_atom_for_lbrace = true;
-                i += 3;
+                i = next_char_idx(pattern, i + 2);
                 continue;
             }
             // `\b{g}` / `\B{gcb}` under `/a` or `/aa`
@@ -7789,9 +8335,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                     let end = i + 3 + rel + 1;
                     if let Some(sep) = inner.find(|c| c == '=' || c == ':') {
                         let val = inner[sep + 1..].trim();
-                        if (val.starts_with('/') && val.ends_with('/') && val.len() >= 2)
-                            || (val.starts_with(':') && val.ends_with(':') && val.len() >= 2)
-                        {
+                        if val.starts_with('/') && val.ends_with('/') && val.len() >= 2 {
                             out.push((
                                 "experimental::uniprop_wildcards",
                                 "The Unicode property wildcards feature is experimental".to_owned(),
@@ -7926,7 +8470,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                 ));
             }
             last_was_atom_for_lbrace = true;
-            i += 2;
+            i = next_char_idx(pattern, i + 1);
             continue;
         }
 
@@ -7956,12 +8500,12 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                 let mut j = i + 3;
                 while j < len {
                     if bytes[j] == b'\\' && j + 1 < len {
-                        j += 2;
+                        j = next_char_idx(pattern, j + 1);
                     } else if bytes[j] == b')' {
                         j += 1;
                         break;
                     } else {
-                        j += 1;
+                        j = next_char_idx(pattern, j);
                     }
                 }
                 i = j;
@@ -7976,7 +8520,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                 let mut j = i + 2;
                 while j < len && depth > 0 {
                     if bytes[j] == b'\\' && j + 1 < len {
-                        j += 2;
+                        j = next_char_idx(pattern, j + 1);
                         continue;
                     }
                     if bytes[j] == b'(' {
@@ -7984,7 +8528,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                     } else if bytes[j] == b')' {
                         depth -= 1;
                     }
-                    j += 1;
+                    j = next_char_idx(pattern, j);
                 }
                 if depth == 0 {
                     let group_txt = &pattern[i..j];
@@ -8018,39 +8562,62 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
             continue;
         }
 
-        // POSIX syntax outside `[...]` (`[:alpha:]`, `[:^ascii:]`, `[:zog:]`, `[.zog.]`, `[=zog=]`)
+        // POSIX syntax outside `[...]` (`[:alpha:]`, `[:^ascii:]`, `[:zog:]`, `[.zog.]`, `[=zog=]`, `[:blank]`)
         if b == b'[' && regex_set_depth == 0 {
             if let Some(&delim @ (b':' | b'.' | b'=')) = bytes.get(i + 1) {
                 let close_pat = [delim, b']'];
                 if let Ok(close_str) = std::str::from_utf8(&close_pat) {
                     if let Some(rel) = pattern[i + 2..].find(close_str) {
                         let inner = &pattern[i + 2..i + 2 + rel];
-                        let end = i + 2 + rel + 2;
-                        if delim == b':' {
-                            let name = inner.strip_prefix('^').unwrap_or(inner);
-                            let msg = if crate::is_valid_posix_name(name) {
-                                "POSIX syntax [: :] belongs inside character classes"
+                        if !inner.is_empty() && !inner.contains(']') && !inner.contains('[') {
+                            let end = i + 2 + rel + 2;
+                            if delim == b':' {
+                                let name = inner.strip_prefix('^').unwrap_or(inner);
+                                let msg = if crate::is_valid_posix_name(name) {
+                                    "POSIX syntax [: :] belongs inside character classes"
+                                } else {
+                                    "POSIX syntax [: :] belongs inside character classes (but this one isn't fully valid)"
+                                };
+                                out.push(("regexp", warn_here(pattern, end, msg)));
                             } else {
-                                "POSIX syntax [: :] belongs inside character classes (but this one isn't fully valid)"
-                            };
-                            out.push(("regexp", warn_here(pattern, end, msg)));
-                        } else {
-                            let dch = delim as char;
+                                let dch = delim as char;
+                                out.push((
+                                    "regexp",
+                                    warn_here(
+                                        pattern,
+                                        end,
+                                        &format!(
+                                            "POSIX syntax [{0} {0}] belongs inside character classes (but this one isn't implemented)",
+                                            dch
+                                        ),
+                                    ),
+                                ));
+                            }
+                            last_was_atom_for_lbrace = true;
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+                // Missing terminating `:` outside `[...]`, e.g. `/[:blank]\x{100}/`
+                if delim == b':' {
+                    if let Some(rel) = pattern[i + 2..].find(']') {
+                        let inner = &pattern[i + 2..i + 2 + rel];
+                        let name = inner.strip_prefix('^').unwrap_or(inner);
+                        if !inner.contains('[') && crate::is_valid_posix_name(name) {
+                            let mark = i + 2 + rel;
                             out.push((
                                 "regexp",
                                 warn_here(
                                     pattern,
-                                    end,
-                                    &format!(
-                                        "POSIX syntax [{0} {0}] belongs inside character classes (but this one isn't implemented)",
-                                        dch
-                                    ),
+                                    mark,
+                                    "POSIX syntax [: :] belongs inside character classes (but this one isn't fully valid)",
                                 ),
                             ));
+                            last_was_atom_for_lbrace = true;
+                            i = mark + 1;
+                            continue;
                         }
-                        last_was_atom_for_lbrace = true;
-                        i = end;
-                        continue;
                     }
                 }
             }
@@ -8063,6 +8630,29 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
         }
 
         if b == b'[' && regex_set_depth > 0 {
+            if bytes.get(i + 1) == Some(&b':') {
+                if let Some(rel) = pattern[i + 2..].find(']') {
+                    let inner = &pattern[i + 2..i + 2 + rel];
+                    if !inner.ends_with(':') {
+                        let name = inner.strip_prefix('^').unwrap_or(inner);
+                        if !inner.contains('[') && is_posix_name_or_typo(&name.to_ascii_lowercase()) {
+                            out.push((
+                                "regexp",
+                                warn_here(
+                                    pattern,
+                                    i + 2 + rel,
+                                    "Assuming NOT a POSIX class since there is no terminating ':'",
+                                ),
+                            ));
+                            i += 2 + rel + 1;
+                            continue;
+                        }
+                    } else {
+                        i += 2 + rel + 1;
+                        continue;
+                    }
+                }
+            }
             in_class = true;
             class_first = true;
             prev_class_atom = None;
@@ -8071,11 +8661,16 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
         }
 
         if b == b']' && strict && regex_set_depth == 0 {
-            out.push(("regexp", warn_here(pattern, i + 1, "Unescaped literal ']'")));
+            if suppress_next_rbrack {
+                suppress_next_rbrack = false;
+            } else {
+                out.push(("regexp", warn_here(pattern, i + 1, "Unescaped literal ']'")));
+            }
             last_was_atom_for_lbrace = true;
             i += 1;
             continue;
         }
+        suppress_next_rbrack = false;
 
         if b == b'}' && strict && regex_set_depth == 0 {
             out.push(("regexp", warn_here(pattern, i + 1, "Unescaped literal '}'")));
@@ -8159,7 +8754,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
         }
 
         last_was_atom_for_lbrace = !matches!(b, b'^' | b'|' | b'(' | b'*' | b'+' | b'?');
-        i += pattern[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i = next_char_idx(pattern, i);
     }
 
     out
@@ -8194,10 +8789,10 @@ fn collect_deferred_user_props(pattern: &str) -> Option<Box<[String]>> {
                     continue;
                 }
             }
-            i += 2;
+            i = next_char_idx(pattern, i + 1);
             continue;
         }
-        i += 1;
+        i = next_char_idx(pattern, i);
     }
     if out.is_empty() {
         None
@@ -17773,5 +18368,27 @@ mod tests {
         assert!(w_strict_empty.iter().any(|(cat, m)| *cat == "regexp" && m.contains("Empty (?) without any modifiers")));
         let w_strict_ascii = collect_regex_compile_warnings(r"[A-a]", strict_flags);
         assert!(w_strict_ascii.iter().any(|(cat, m)| *cat == "regexp" && m.contains("Ranges of ASCII printables")));
+
+        // 6. R11 Lane 7: UTF-8 char-boundary safety, false range `[ネ-\pM]`, malformed POSIX, & uniprop wildcards
+        // Must never panic on escaped multibyte UTF-8 characters (`\·`, `\…`, `\€`)
+        let _ = collect_regex_compile_warnings(r"No\/\·Such\/Module1", RegexFlags::default());
+        let _ = collect_regex_compile_warnings(r"(?[ \t + \… ])", RegexFlags::default());
+        let _ = collect_regex_compile_warnings(r"(?[(?^:(?[\ ]))\] |2[^^]€€€])", RegexFlags::default());
+        // Non-strict false range with UTF-8 + `\pM` compiles cleanly
+        assert!(CompiledRegex::compile(r"ネ[ネ-\pM]ネ", RegexFlags::default()).is_ok());
+        // `=:` uniprop wildcards do not spam false warnings on TestProp.pl; `=/` in (?[...]) warns
+        assert!(collect_regex_compile_warnings(r"\p{Age=:\AV1_1\z:}", RegexFlags::default()).is_empty());
+        let w_wc = collect_regex_compile_warnings(r"(?[\p{name=/KATAKANA/}])$", RegexFlags::default());
+        assert!(w_wc.iter().any(|(cat, _)| *cat == "experimental::uniprop_wildcards"));
+        // Malformed POSIX classes & `[. ... .]` non-false-positive
+        assert!(collect_regex_compile_warnings(r"([.].*)[.]", RegexFlags::default()).is_empty());
+        assert!(collect_regex_compile_warnings(r"[[:dgt]]\x{100}", strict_flags).is_empty());
+        let w_up = collect_regex_compile_warnings(r"[[:DIGIT]]\x{100}", RegexFlags::default());
+        assert_eq!(w_up.len(), 2);
+        assert!(w_up[0].1.contains("name must be all lowercase letters"));
+        assert!(w_up[1].1.contains("no terminating ':'"));
+        let w_semi = collect_regex_compile_warnings(r"[foo;punct;]]\x{100}", strict_flags);
+        assert_eq!(w_semi.len(), 3);
+        assert!(w_semi[0].1.contains("doesn't start with a '['"));
     }
 }
