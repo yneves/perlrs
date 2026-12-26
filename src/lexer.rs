@@ -4108,6 +4108,48 @@ impl Lexer {
     }
 
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn scan_bare_regex_from_chars(&self, start_pos: usize) -> Option<usize> {
+        let mut i = start_pos;
+        let mut in_class = false;
+        let mut class_start = false;
+        let mut class_neg = false;
+        while i < self.chars.len() {
+            let c = self.chars[i];
+            if c == '\\' {
+                i = (i + 2).min(self.chars.len());
+                if in_class {
+                    class_start = false;
+                    class_neg = false;
+                }
+                continue;
+            }
+            if in_class {
+                if c == '^' && class_start {
+                    class_start = false;
+                    class_neg = true;
+                } else if c == ']' && !(class_start || class_neg) {
+                    in_class = false;
+                } else {
+                    class_start = false;
+                    class_neg = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '[' {
+                in_class = true;
+                class_start = true;
+                class_neg = false;
+            } else if c == '/' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn read_re_code_block_into(
         &mut self,
@@ -4116,6 +4158,7 @@ impl Lexer {
         outer_paired: bool,
         is_postponed: bool,
         start_line: u32,
+        code_brace_start: usize,
         rx_heredocs: &mut Vec<(u32, PendingHeredoc)>,
     ) -> Result<bool, String> {
         let mut code_brace_depth = 1usize;
@@ -4137,6 +4180,19 @@ impl Lexer {
                 continue;
             }
             if !outer_paired && ch == outer_close {
+                if ch == '/'
+                    && re_code_is_bare_regex_start(out.as_bytes(), out.len(), code_brace_start)
+                {
+                    if let Some(end_pos) = self.scan_bare_regex_from_chars(self.pos) {
+                        out.push('/');
+                        while self.pos < end_pos {
+                            if let Some(c) = self.bump() {
+                                out.push(c);
+                            }
+                        }
+                        continue;
+                    }
+                }
                 return Ok(true);
             }
             if ch == '#' && !out.ends_with('$') {
@@ -4649,12 +4705,14 @@ impl Lexer {
             {
                 let is_postponed = out.ends_with("(??");
                 out.push('{');
+                let code_brace_start = out.len() - 1;
                 let hit_close = self.read_re_code_block_into(
                     &mut out,
                     close,
                     paired,
                     is_postponed,
                     start_line,
+                    code_brace_start,
                     &mut rx_heredocs,
                 )?;
                 if hit_close {
@@ -5710,29 +5768,44 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 }
                 continue;
             }
-            // $#arr, $#-, $#+ interpolation
+            // $#arr, $#-, $#+, $#{^CAPTURE}, $#{arr}, $#{$ref} interpolation
             if next == '#'
                 && i + 2 < chars.len()
                 && (chars[i + 2].is_ascii_alphabetic()
                     || chars[i + 2] == '_'
+                    || chars[i + 2] == '{'
                     || matches!(chars[i + 2], '-' | '+'))
             {
-                if !lit.is_empty() {
-                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                }
-                i += 2;
-                let mut name = String::new();
-                if matches!(chars[i], '-' | '+') {
-                    name.push(chars[i]);
-                    i += 1;
+                if chars[i + 2] == '{' {
+                    if let Some(end) = scan_interp_brace_end_char(raw, &chars, i + 2) {
+                        if !lit.is_empty() {
+                            parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
+                        }
+                        let expr_str: String = chars[i..end].iter().collect();
+                        i = end;
+                        parts.push(RawInterpPart::ExprCode(expr_str));
+                        continue;
+                    }
                 } else {
-                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    if !lit.is_empty() {
+                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
+                    }
+                    i += 2;
+                    let mut name = String::new();
+                    if matches!(chars[i], '-' | '+') {
                         name.push(chars[i]);
                         i += 1;
+                    } else {
+                        while i < chars.len()
+                            && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
+                        {
+                            name.push(chars[i]);
+                            i += 1;
+                        }
                     }
+                    parts.push(RawInterpPart::ExprCode(format!("$#{}", name)));
+                    continue;
                 }
-                parts.push(RawInterpPart::ExprCode(format!("$#{}", name)));
-                continue;
             }
             // $name, $::name, $a[0], $h{k}, $r->[0], $1, $_, etc.
             let is_leading_colons = next == ':' && chars.get(i + 2) == Some(&':');
@@ -7401,6 +7474,20 @@ fn has_empty_var_brace_subscript(pattern: &str) -> bool {
 
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn has_malformed_utf8_multibyte_cold(raw_bytes: &[u8]) -> bool {
+    if std::str::from_utf8(raw_bytes).is_ok() {
+        return false;
+    }
+    raw_bytes.windows(2).any(|w| {
+        matches!(w[0], 0xC0 | 0xC1 | 0xF5..=0xFF)
+            || ((0xC2..=0xF4).contains(&w[0]) && (0x80..=0xBF).contains(&w[1]))
+    }) || raw_bytes
+        .last()
+        .is_some_and(|&b| matches!(b, 0xC0 | 0xC1 | 0xF5..=0xFF))
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn validate_interp_charname_cold(inner: &str, line: u32) -> Result<(), String> {
     let trimmed = inner.trim();
     if trimmed.is_empty() || trimmed.starts_with("U+") || trimmed.starts_with("u+") {
@@ -7505,7 +7592,7 @@ fn check_interp_str_syntax(
                                 {
                                     let raw_bytes: Vec<u8> =
                                         chars[i + 3..end].iter().map(|&c| c as u8).collect();
-                                    if std::str::from_utf8(&raw_bytes).is_err() {
+                                    if has_malformed_utf8_multibyte_cold(&raw_bytes) {
                                         return Err(format!(
                                             "Malformed UTF-8 character (fatal) at - line {}.",
                                             line
@@ -10044,8 +10131,34 @@ mod re_code_block_tests {
         let e2 = check_interp_str_syntax("\\N{NBSP\u{00A0}SEPARATED\u{00A0}SPACE}", 1, false, false)
             .unwrap_err();
         assert!(e2.contains(r"Invalid character in \N{...}"), "got: {e2}");
+        let e3 = check_interp_str_syntax("\\N{NBSP\u{00A0}SEPARATED\u{00A0}SPACE}", 1, true, false)
+            .unwrap_err();
+        assert!(e3.contains(r"Invalid character in \N{...}"), "got: {e3}");
+        let e4 = check_interp_str_syntax("\\N{abc\u{00C0}\u{00A0}}", 1, true, false).unwrap_err();
+        assert!(e4.contains("Malformed UTF-8 character (fatal)"), "got: {e4}");
+        assert!(check_interp_str_syntax("\\N{GAR\u{00C7}ON}", 1, true, false).is_ok());
         assert!(check_interp_str_syntax(r"\N{LATIN SMALL LETTER A}", 1, false, false).is_ok());
         assert!(check_interp_str_syntax(r"\N{U+0041}", 1, false, false).is_ok());
         assert!(check_interp_str_syntax(r"\N{}", 1, false, false).is_ok());
+    }
+
+    #[test]
+    fn interp_array_last_idx_braced_and_nested_re_begin_regex() {
+        assert_eq!(
+            tokenize_interp_str("$#{^CAPTURE}"),
+            vec![RawInterpPart::ExprCode("$#{^CAPTURE}".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("$#{arr}"),
+            vec![RawInterpPart::ExprCode("$#{arr}".to_owned())]
+        );
+        assert_eq!(
+            tokenize_interp_str("$#{$ref}"),
+            vec![RawInterpPart::ExprCode("$#{$ref}".to_owned())]
+        );
+        let (toks, _) = Lexer::new(r#""ABBCA" =~ /^(.)(B)(??{ BEGIN { "X" =~ /X/ } $1 })(C)\1$/"#)
+            .tokenize_all()
+            .expect("nested regex in BEGIN inside (??{...}) must lex cleanly");
+        assert!(toks.iter().any(|t| matches!(&t.kind, TokenKind::Regex(rx) if rx.pattern.contains(r#"BEGIN { "X" =~ /X/ }"#))));
     }
 }
