@@ -4249,3 +4249,78 @@ $wval
         "#,
     );
 }
+
+#[test]
+fn r15_parity_milestone_regression_tests() {
+    assert_matches_perl(
+        "r15_parity_milestone_regression_tests",
+        r#"
+            use strict;
+            use warnings;
+
+            # 1. op/coreamp.t 776/776 (100%): &CORE::lock(\*foo) identity
+            our $r15_g = 1;
+            BEGIN { *r15_mylock = \&CORE::lock; }
+            my $lock_ok = (&r15_mylock(\*r15_g) == \*r15_g) ? 1 : 0;
+
+            # 2. op/method.t 162/162 (100%): readonly constant class name invocant
+            {
+                package R15MethodTarget;
+                sub ping { "pong:$_[1]" }
+            }
+            use constant R15_CLS => "R15MethodTarget";
+            my $meth_ok = (R15_CLS->ping("ok") eq "pong:ok") ? 1 : 0;
+
+            # 3. op/gv.t PCS + array-ref stash const list + *_{ARRAY}
+            {
+                no strict 'refs';
+                $::{r15_pcs} = \"hello_pcs";
+                $::{r15_arr} = [4, 5, 6];
+                sub r15_get_args_ref { *_{ARRAY} }
+                my $ar = r15_get_args_ref(10, 20);
+                my $pcs_ok = (
+                    ref($::{r15_pcs}) eq "SCALAR"
+                    && eval("r15_pcs") eq "hello_pcs"
+                    && ref($::{r15_arr}) eq "ARRAY"
+                    && join("-", eval("r15_arr()")) eq "4-5-6"
+                    && scalar(eval("r15_arr")) == 3
+                    && join(",", @$ar) eq "10,20"
+                ) ? 1 : 0;
+
+                # 4. op/sort.t: sort(routine(1)), undef active sub, goto from sort sub
+                sub r15_routine { ("one", "two") }
+                my @s1 = sort(r15_routine(1));
+                sub r15_self_immolate { undef &r15_self_immolate; $a <=> $b }
+                eval { my @s2 = sort r15_self_immolate 1, 2, 3 };
+                my $undef_err = ($@ =~ /Can't undef active subroutine/) ? 1 : 0;
+                sub r15_goto_sub { goto sub {} }
+                eval { my @s3 = sort r15_goto_sub 1, 2 };
+                my $goto_err = ($@ =~ /Can't goto subroutine from a sort sub/) ? 1 : 0;
+                my $sort_ok = (join(" ", @s1) eq "one two" && $undef_err && $goto_err) ? 1 : 0;
+
+                # 5. op/tie.t #31/#32: tied hash boolean/scalar context invokes SCALAR
+                my $sc_calls = 0;
+                {
+                    package R15TieScalarHash;
+                    sub TIEHASH { bless {}, shift }
+                    sub STORE { $_[0]{$_[1]} = $_[2] }
+                    sub FETCH { $_[0]{$_[1]} }
+                    sub SCALAR { ++$sc_calls; scalar keys %{$_[0]} }
+                }
+                tie my %r15h, "R15TieScalarHash";
+                my $b0 = (%r15h ? 1 : 0);
+                $r15h{k} = 1;
+                my $b1 = (%r15h ? 1 : 0);
+                my $tie_ok = ($b0 == 0 && $b1 == 1 && $sc_calls == 2) ? 1 : 0;
+
+                print join(" || ",
+                    "LOCK=$lock_ok",
+                    "METH=$meth_ok",
+                    "PCS=$pcs_ok",
+                    "SORT=$sort_ok",
+                    "TIE=$tie_ok",
+                ), "\n";
+            }
+        "#,
+    );
+}
