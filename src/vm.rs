@@ -31,8 +31,7 @@ pub fn perl_mod_i64(a: i64, b: i64) -> i64 {
     }
 }
 
-#[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[inline(never)]
 fn perl_raw_bytes(s: &str) -> Vec<u8> {
     if s.chars().all(|c| (c as u32) <= 0xFF) {
@@ -568,8 +567,7 @@ pub fn fmt_usize_into_vec(n: usize, out: &mut Vec<u8>) {
     }
 }
 
-#[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[inline(never)]
 unsafe fn write_usize_large_at_ptr(n: usize, dst: *mut u8) -> usize {
     let mut tmp = [0u8; 20];
@@ -636,8 +634,7 @@ pub fn write_i64_at_ptr(n: i64, dst: *mut u8) -> usize {
     }
 }
 
-#[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[inline(never)]
 pub fn exec_mul_bigint_inplace(regs: &mut [Value], dst: Reg, p: i64, heap: &mut Heap) {
     let old = regs[dst as usize];
@@ -656,8 +653,7 @@ pub fn exec_mul_bigint_inplace(regs: &mut [Value], dst: Reg, p: i64, heap: &mut 
     }
 }
 
-#[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[inline(never)]
 pub fn exec_add_imm_bigint_inplace(regs: &mut [Value], dst: Reg, va: Value, imm: i16, heap: &mut Heap) -> bool {
     if let Some(aid) = va.as_heap() {
@@ -695,8 +691,7 @@ pub fn exec_add_imm_bigint_inplace(regs: &mut [Value], dst: Reg, va: Value, imm:
     false
 }
 
-#[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[inline(never)]
 pub fn exec_bitand_bigint(regs: &mut [Value], dst: Reg, va: Value, vb: Value, heap: &mut Heap) -> bool {
     let ia = va.as_inline_int().or_else(|| match va.as_heap().and_then(|id| heap.get(id)) {
@@ -793,9 +788,8 @@ pub fn compile_and_cache_jit_loop<'a>(
         .as_ref()
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 pub fn compile_and_cache_float_jit_loop<'a>(
     jit_loops: &'a mut FxHashMap<(usize, usize), Option<CompiledLoop>>,
     fid: usize,
@@ -864,8 +858,8 @@ impl TiedMap {
         self.map.is_empty()
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn get_live(&self, id: GcId, heap: &Heap) -> Option<Value> {
         let &(g, v) = self.map.get(&id)?;
         if heap.is_alive_gen(id, g) {
@@ -875,20 +869,20 @@ impl TiedMap {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn contains_live(&self, id: GcId, heap: &Heap) -> bool {
         self.get_live(id, heap).is_some()
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn insert_live(&mut self, id: GcId, obj: Value, heap: &Heap) -> Option<Value> {
         self.map.insert(id, (heap.gen_of(id), obj)).map(|(_, old)| old)
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove_live(&mut self, id: GcId) -> Option<Value> {
         self.map.remove(&id).map(|(_, old)| old)
     }
@@ -1333,8 +1327,8 @@ impl Vm {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn ensure_universal_loaded(&mut self) {
         if !self.universal_loaded {
             self.universal_loaded = true;
@@ -2049,9 +2043,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn is_inc_failed(&self, key: &str) -> bool {
         if let Some(hid) = self.get_global_hash_opt(SymId::MAIN, SymId::INC) {
             if let Some(HeapObj::Hash(m)) = self.heap.get(hid) {
@@ -2201,8 +2194,7 @@ impl Vm {
         self.compile_eval_str_with_env_utf8_ctx(code, pkg, eval_env, utf8_mode, Context::List)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn compile_eval_str_with_env_utf8_ctx(
         &mut self,
@@ -2305,9 +2297,8 @@ impl Vm {
         Ok(main_id)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn collect_eval_core_sub_protos(
         &self,
         code: &str,
@@ -2942,7 +2933,8 @@ impl Vm {
         cid
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn bump_isa_epoch(&mut self) {
         self.isa_epoch += 1;
         for v in self.pkg_gens.values_mut() {
@@ -3017,16 +3009,16 @@ impl Vm {
         Value::UNDEF
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn get_global_scalar_str(&self, pkg: SymId, name: SymId) -> String {
         self.get_global_scalar(pkg, name)
             .to_perl_string(&self.heap, &self.interner)
             .into_owned()
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn validate_irs(&self, v: Value) -> VmResult<()> {
         if let Some(id) = v.as_heap() {
             match self.heap.get(id) {
@@ -3065,9 +3057,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn get_system_fd_max(&mut self) -> i32 {
         let sym = self.interner.intern("^F");
         if let Some(&gid) = self.stashes.get(&(SymId::MAIN, sym)) {
@@ -3176,7 +3167,8 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn get_global_hash(&mut self, pkg: SymId, name: SymId) -> GcId {
         let gid = self.get_or_create_glob(pkg, name);
         let hid = match self.heap.get(gid).and_then(|o| match o {
@@ -3244,8 +3236,7 @@ impl Vm {
         hid
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn ensure_errno_hash_populated(&mut self, hid: GcId) {
         self.os_err_hash_id = hid;
@@ -3266,15 +3257,16 @@ impl Vm {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn refresh_errno_hash_if_needed(&mut self, hid: GcId) {
         if hid == self.os_err_hash_id {
             self.ensure_errno_hash_populated(hid);
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn errno_table() -> &'static [(&'static str, i64)] {
         #[cfg(target_os = "macos")]
         {
@@ -3324,8 +3316,7 @@ impl Vm {
         Value::from_small_str("").unwrap()
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn die_exit_code(&self) -> i32 {
         let bang = (self.get_global_scalar(SymId::MAIN, SymId::OS_ERR).to_i64(&self.heap) & 0xff) as i32;
@@ -3339,9 +3330,8 @@ impl Vm {
         255
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn sync_stash_hash(&mut self, pkg: SymId, hid: GcId) {
         let mut entries: Vec<(String, Value)> = Vec::new();
         let pkg_str = self.interner.resolve(pkg).to_owned();
@@ -3504,9 +3494,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn sync_sig_entry(&mut self, sig_name: &str, val: Value) -> VmResult<bool> {
         if matches!(sig_name, "__WARN__" | "__DIE__") {
             if val.is_defined(&self.heap) {
@@ -3589,9 +3578,8 @@ impl Vm {
         Ok(qualified.is_some())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn dispatch_pending_signals(&mut self) -> VmResult<()> {
         let mask = crate::platform::take_pending_signals();
         if mask == 0 {
@@ -3653,7 +3641,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn get_global_hash_opt(&self, pkg: SymId, name: SymId) -> Option<GcId> {
         let &gid = self.stashes.get(&(pkg, name))?;
         match self.heap.get(gid)? {
@@ -3700,8 +3689,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn exec_select1(&mut self, arg: Option<Value>) -> Value {
         let prev_ret = self.selected_fh_ret;
@@ -3887,15 +3875,16 @@ impl Vm {
         self.heap.release_id(cid);
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn stash_hash_pkg(&self, id: GcId) -> Option<SymId> {
         self.stash_hashes
             .get(&id)
             .and_then(|&(pkg, gen)| if self.heap.is_alive_gen(id, gen) { Some(pkg) } else { None })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn stash_equiv_names(&self, name: &str) -> Vec<String> {
         let norm = normalize_pkg_name(name);
         let mut out = vec![norm.to_owned()];
@@ -4216,8 +4205,7 @@ impl Vm {
         self.heap.release_id(cid);
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn warn_native_redefine_if_needed(&mut self, pkg: SymId, name: SymId) {
         let had_sub = self
@@ -4245,7 +4233,8 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn register_native_sub(&mut self, pkg: SymId, name: SymId, f: NativeFn) {
         if !self.frames.is_empty() {
             self.warn_native_redefine_if_needed(pkg, name);
@@ -4266,9 +4255,8 @@ impl Vm {
         self.heap.release_id(cid);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn register_constant_sub(&mut self, pkg: SymId, name: SymId, v: Value) {
         self.const_subs.insert((pkg, name));
         self.sub_proto_cache.insert((pkg, name), String::new());
@@ -4285,9 +4273,8 @@ impl Vm {
         self.heap.release_id(cid);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn register_constant_list_sub(&mut self, pkg: SymId, name: SymId, vals: Vec<Value>) {
         for &v in &vals {
             self.heap.retain(v);
@@ -4304,9 +4291,8 @@ impl Vm {
         self.heap.release_id(cid);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn set_overload(&mut self, pkg: SymId, op: String, handler: Value) {
         self.heap.retain(handler);
         if let Some(old) = self.overloads.insert((pkg, op), handler) {
@@ -4314,9 +4300,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn set_tied_scalar(&mut self, cell_id: GcId, obj: Value) {
         self.heap.retain(obj);
         if let Some(old) = self.tied_scalars.insert_live(cell_id, obj, &self.heap) {
@@ -4324,25 +4309,22 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove_tied_scalar(&mut self, cell_id: GcId) {
         if let Some(old) = self.tied_scalars.remove_live(cell_id) {
             self.heap.release(old);
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn get_tied_scalar(&self, cell_id: GcId) -> Option<Value> {
         self.tied_scalars.get_live(cell_id, &self.heap)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn find_overload(&mut self, v: Value, op: &str) -> Option<Value> {
         if self.overloads.is_empty() {
             return None;
@@ -4358,9 +4340,8 @@ impl Vm {
         None
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn is_overloaded(&mut self, v: Value) -> bool {
         if self.overloads.is_empty() {
             return false;
@@ -4375,9 +4356,8 @@ impl Vm {
         mro.iter().any(|&cls| self.overloads.keys().any(|(p, _)| *p == cls))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn overload_fallback(&mut self, v: Value) -> Option<bool> {
         let fb = self.find_overload(v, "fallback")?;
         if !fb.is_defined(&self.heap) {
@@ -4387,9 +4367,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn call_overload_handler(&mut self, obj: Value, handler: Value, args: Vec<Value>) -> VmResult<Value> {
         let saved_list = std::mem::take(&mut self.list_buf);
         let saved_lw = self.list_written;
@@ -4403,9 +4382,8 @@ impl Vm {
         out
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn call_overload_handler_inner(&mut self, obj: Value, handler: Value, args: Vec<Value>) -> VmResult<Value> {
         let is_clos = handler
             .as_heap()
@@ -4463,9 +4441,8 @@ impl Vm {
         Err(format!("Can't locate overload method \"{}\"", mname))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn call_unary_overload(&mut self, v: Value, op: &str) -> Option<VmResult<Value>> {
         if self.overloads.is_empty() || !self.is_overloaded(v) {
             return None;
@@ -4510,9 +4487,8 @@ impl Vm {
         None
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn overload_to_perl_string_tainted_cold(&mut self, v: Value) -> VmResult<(String, bool)> {
         let mut tainted = self.taint_mode != 0 && self.is_value_tainted(v);
         if let Some(res) = self.call_unary_overload(v, "\"\"") {
@@ -4527,9 +4503,8 @@ impl Vm {
         Ok((v.to_perl_string(&self.heap, &self.interner).into_owned(), tainted))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn overload_to_perl_string(&mut self, v: Value) -> VmResult<String> {
         if let Some(res) = self.call_unary_overload(v, "\"\"") {
             let rv = res?;
@@ -4540,9 +4515,8 @@ impl Vm {
         Ok(v.to_perl_string(&self.heap, &self.interner).into_owned())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn overload_to_f64(&mut self, v: Value) -> VmResult<f64> {
         if let Some(res) = self.call_unary_overload(v, "0+") {
             let rv = res?;
@@ -4553,9 +4527,8 @@ impl Vm {
         Ok(v.to_f64(&self.heap))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn overload_is_truthy(&mut self, v: Value) -> VmResult<bool> {
         if let Some(res) = self.call_unary_overload(v, "bool") {
             let rv = res?;
@@ -4566,8 +4539,7 @@ impl Vm {
         Ok(v.is_truthy(&self.heap))
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn call_binop_overload(&mut self, va: Value, vb: Value, op: &str) -> Option<VmResult<Value>> {
         if self.overloads.is_empty() {
@@ -4699,9 +4671,8 @@ impl Vm {
         None
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn try_concat_overload(&mut self, va: Value, vb: Value) -> Option<VmResult<Value>> {
         if self.overloads.is_empty() {
             return None;
@@ -4729,9 +4700,8 @@ impl Vm {
         None
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn resolve_overload_container(&mut self, tv: Value, is_hash: bool) -> VmResult<Option<Value>> {
         if self.overloads.is_empty() {
             return Ok(None);
@@ -4745,9 +4715,8 @@ impl Vm {
         Ok(None)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn call_tied_container_method(
         &mut self,
         tie_obj: Value,
@@ -4786,8 +4755,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn read_cell_maybe_tied(&mut self, cid: GcId) -> VmResult<Value> {
         if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(cid) {
@@ -4840,8 +4808,8 @@ impl Vm {
         Ok(v)
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn cur_unicode_strings(&self) -> bool {
         self.frames
             .last()
@@ -4849,8 +4817,8 @@ impl Vm {
             .unwrap_or(false)
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn cur_use_locale(&self) -> bool {
         self.frames
             .last()
@@ -4858,14 +4826,14 @@ impl Vm {
             .unwrap_or(false)
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn is_named_capture_hash(&self, id: GcId) -> bool {
         id == self.plus_hash_id || id == self.minus_hash_id
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn is_readonly(&self, id: GcId) -> bool {
         Some(id) == self.sv_undef_cell
             || Some(id) == self.sv_yes_cell
@@ -4874,8 +4842,8 @@ impl Vm {
                 && self.readonly_ids.get(&id).copied() == Some(self.heap.gen_of(id)))
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn set_readonly(&mut self, id: GcId, ro: bool) {
         if ro {
             let g = self.heap.gen_of(id);
@@ -4885,8 +4853,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn write_cell_maybe_tied(&mut self, cid: GcId, val: Value) -> VmResult<()> {
         if matches!(self.heap.get(cid), Some(HeapObj::LvalueSubstr { .. } | HeapObj::LvalueElem { .. })) {
@@ -4935,8 +4902,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn bump_if_isa_array(&mut self, arr_id: GcId) {
         if !self.isa_array_ids.is_empty() && self.isa_array_ids.contains(&arr_id) {
@@ -4956,8 +4922,8 @@ impl Vm {
         v.to_u64(&self.heap) as i64
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn as_exact_bigint_i128(&self, v: Value) -> Option<i128> {
         if let Some(i) = v.as_inline_int() {
             return Some(i as i128);
@@ -4977,8 +4943,8 @@ impl Vm {
         None
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn parse_exact_i128_str(s: &str) -> Option<i128> {
         let t = s.trim();
         if t.is_empty() || t.len() > 21 {
@@ -4997,9 +4963,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn get_sv_const_cell(&mut self, kind: u8) -> GcId {
         match kind {
             1 => {
@@ -5093,8 +5058,7 @@ impl Vm {
         Ok(self.heap.alloc_str(slice))
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn write_lvalue_target(&mut self, target_val: Value, new_val: Value) -> VmResult<()> {
         let Some(tid) = target_val.as_heap() else {
@@ -5423,9 +5387,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn deref_lvalue_elem(&self, v: Value) -> Value {
         if let Some(id) = v.as_heap() {
             if let Some(HeapObj::LvalueElem { container, key, is_hash }) = self.heap.get(id) {
@@ -5495,8 +5458,8 @@ impl Vm {
         v
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn deref_lvalue_owned(&mut self, v: Value) -> VmResult<Value> {
         if let Some(id) = v.as_heap() {
             if matches!(
@@ -5573,8 +5536,7 @@ impl Vm {
         Ok(dv)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn deref_lvalue_owned_slow(&mut self, v: Value, id: GcId) -> VmResult<Value> {
         match self.heap.get(id) {
@@ -5591,8 +5553,8 @@ impl Vm {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn deref_lvalue_consume(&mut self, v: Value) -> VmResult<Value> {
         if let Some(id) = v.as_heap() {
             if matches!(
@@ -5625,8 +5587,8 @@ impl Vm {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn invoke_native_sub(&mut self, f: NativeFn, args: &[Value], ctx: Context) -> VmResult<Value> {
         if crate::stdlib::native_wants_lvalue(f) {
             let arg0_tainted = self.taint_mode != 0
@@ -5702,8 +5664,7 @@ impl Vm {
         res
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_symbolic_scalar_cell(&mut self, name_str: &str) -> GcId {
         let legacy_owned;
@@ -5819,12 +5780,14 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn current_callsite_key(&self) -> (u32, usize) {
         self.frames.last().map(|f| (f.func_id, f.ip)).unwrap_or((0, 0))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn has_inc(&self, key: &str) -> bool {
         if let Some(hid) = self.get_global_hash_opt(SymId::MAIN, SymId::INC) {
             if let Some(HeapObj::Hash(m)) = self.heap.get(hid) {
@@ -5834,9 +5797,8 @@ impl Vm {
         self.inc_loaded.contains_key(key)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn set_inc(&mut self, key: &str, val: Value) {
         self.heap.retain(val);
         self.inc_loaded.insert(key.to_owned(), val);
@@ -5866,9 +5828,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn get_sub_proto(&self, val: Value) -> Option<String> {
         if let Some((b, l)) = val.as_small_str() {
             let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -5935,7 +5896,8 @@ impl Vm {
         self.get_sub_proto(cv)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn resolve_io_id(&self, v: Value) -> Option<GcId> {
         if let Some((b, l)) = v.as_small_str() {
             let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -6007,7 +5969,8 @@ impl Vm {
         None
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn resolve_array_id(&self, v: Value) -> Option<GcId> {
         let id = v.as_ref_target(&self.heap).or_else(|| v.as_heap())?;
         if matches!(self.heap.get(id), Some(HeapObj::Array(_))) {
@@ -6041,8 +6004,8 @@ impl Vm {
         aid
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn bless_fast_eligible(&self) -> bool {
         self.readonly_ids.is_empty()
             && self.overloads.is_empty()
@@ -6055,8 +6018,8 @@ impl Vm {
         self.anonymized_stashes.contains(&pkg)
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn un_anonymize_stash(&mut self, pkg: SymId) {
         self.anonymized_stashes.remove(&pkg);
     }
@@ -6083,12 +6046,14 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn current_package(&self) -> SymId {
         self.frames.last().map(|f| f.package).unwrap_or(self.current_pkg)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn caller_package(&self) -> SymId {
         if self.frames.len() >= 2 {
             self.frame_at(self.frames.len() - 2).package
@@ -6097,14 +6062,14 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn caller_context(&self) -> Context {
         self.frames.last().map(|f| f.call_ctx).unwrap_or(Context::Void)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn err_at_io_suffix(&self) -> String {
         if let Some(io_id) = self.last_read_io {
             if let Some(HeapObj::Io(io)) = self.heap.get(io_id) {
@@ -6182,21 +6147,22 @@ impl Vm {
         )
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn current_line(&self) -> u32 {
         let Some(f) = self.frames.last() else { return 0; };
         let ip = f.ip.saturating_sub(1);
         self.subs[f.func_id as usize].lines.get(ip).copied().unwrap_or(0)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn err_at(&self, msg: &str) -> String {
         format!("{} at {} line {}{}.\n", msg, self.current_file(), self.current_line(), self.err_at_io_suffix())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn current_file(&self) -> String {
         let Some(f) = self.frames.last() else { return "-e".to_owned(); };
         let sub = &self.subs[f.func_id as usize];
@@ -6234,7 +6200,8 @@ impl Vm {
         Some((self.interner.resolve(f.package).to_owned(), file, line))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn caller_warnings_mask(&self, depth: usize) -> u32 {
         let Some(idx) = self.frames.len().checked_sub(1 + depth) else {
             return 0;
@@ -6247,9 +6214,8 @@ impl Vm {
         mask
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn snapshot_live_hints(&mut self) -> (i64, Vec<(String, Value)>) {
         let h_sym = self.interner.intern("^H");
         let bits = self.get_global_scalar(SymId::MAIN, h_sym).to_i64(&self.heap);
@@ -6267,9 +6233,8 @@ impl Vm {
         (bits, entries)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn clear_live_hints_only(&mut self) {
         let h_sym = self.interner.intern("^H");
         self.set_global_scalar(SymId::MAIN, h_sym, Value::ZERO);
@@ -6300,9 +6265,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn restore_live_hints_inner(&mut self, saved: (i64, Vec<(String, Value)>)) {
         let (bits, entries) = saved;
         let h_sym = self.interner.intern("^H");
@@ -6346,9 +6310,8 @@ impl Vm {
         (saved.0 | REQUIRE_HINT_SENTINEL, saved.1)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn restore_and_release_live_hints(&mut self, saved: (i64, Vec<(String, Value)>)) {
         const REQUIRE_HINT_SENTINEL: i64 = 1i64 << 62;
         if (saved.0 & REQUIRE_HINT_SENTINEL) != 0 {
@@ -6383,18 +6346,16 @@ impl Vm {
         self.restore_live_hints_inner(saved);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn release_hint_snapshot(&mut self, snap: (i64, Vec<(String, Value)>)) {
         for (_, v) in snap.1 {
             self.heap.release(v);
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn set_hint_snapshot(&mut self, idx: usize, snap: (i64, Vec<(String, Value)>)) {
         if idx >= self.hint_snapshots.len() {
             self.hint_snapshots.resize_with(idx + 1, || (0, Vec::new()));
@@ -6403,7 +6364,8 @@ impl Vm {
         self.release_hint_snapshot(old);
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn frame_hint_slot(&self, frame_idx: usize) -> Option<u32> {
         let f = self.frames.get(frame_idx)?;
         let sub = self.subs.get(f.func_id as usize)?;
@@ -6415,9 +6377,8 @@ impl Vm {
             .map(|&(_, slot)| slot)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn apply_hint_snapshot_to_live(&mut self, slot: u32) {
         let Some((bits, entries)) = self.hint_snapshots.get(slot as usize) else {
             return;
@@ -6514,8 +6475,7 @@ impl Vm {
         Err(formatted)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn set_live_hint_str(&mut self, key: &str, val: Option<&str>) {
         let h_sym = self.interner.intern("^H");
@@ -6538,8 +6498,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn get_live_hint_str(&mut self, key: &str) -> Option<String> {
         let h_sym = self.interner.intern("^H");
@@ -6553,8 +6512,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn current_frame_hint_str(&self, key: &str) -> Option<String> {
         let fidx = self.frames.len().checked_sub(1)?;
@@ -6567,8 +6525,7 @@ impl Vm {
             .map(|(_, v)| v.to_perl_string(&self.heap, &self.interner).into_owned())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn caller_hints_at(&mut self, depth: usize) -> (i64, Value) {
         let Some(caller_idx) = self.frames.len().checked_sub(2 + depth) else {
@@ -6665,8 +6622,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn apply_perl_env(&self, cmd: &mut Command) {
         if let Some(env_id) = self.get_global_hash_opt(SymId::MAIN, SymId::ENV) {
@@ -6716,9 +6672,8 @@ impl Vm {
         self.clear_glob_io(SymId::MAIN, SymId::ARGV);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn write_stderr(&mut self, data: &[u8]) -> VmResult<()> {
         if let Some(ref mut buf) = self.capture_stderr {
             if let Some(limit) = self.max_output_bytes {
@@ -6866,8 +6821,8 @@ impl Vm {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn num_to_value(&mut self, n: f64) -> Value {
         if n.is_finite() && n.fract() == 0.0 && n >= INT48_MIN as f64 && n <= INT48_MAX as f64 {
             Value::from_i48_unchecked(n as i64)
@@ -6894,9 +6849,8 @@ impl Vm {
     // Method Resolution + Inline Cache
     // =========================================================================
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn linear_isa_checked(&mut self, pkg: SymId, force_c3: Option<bool>) -> VmResult<Vec<SymId>> {
         let use_c3 = force_c3.unwrap_or_else(|| self.mro_c3_pkgs.contains(&pkg));
         if use_c3 {
@@ -6935,9 +6889,8 @@ impl Vm {
         pkgs.into_iter().collect()
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn linear_isa_c3(&mut self, pkg: SymId) -> Vec<SymId> {
         let mut visiting = FxHashSet::default();
         if let Some(mut order) = self.c3_mro_no_univ(pkg, &mut visiting) {
@@ -6971,9 +6924,8 @@ impl Vm {
         self.linear_isa_cold(pkg)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn linear_isa_cold(&mut self, pkg: SymId) -> Vec<SymId> {
         if self.mro_c3_pkgs.contains(&pkg) {
             let mut visiting = FxHashSet::default();
@@ -6991,7 +6943,8 @@ impl Vm {
         order
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn direct_isa_parents(&mut self, pkg: SymId) -> Vec<SymId> {
         let mut isa_id_opt = self.get_global_array_opt(pkg, SymId::ISA);
         if isa_id_opt.is_none() && !self.stash_alias_groups.is_empty() {
@@ -7031,9 +6984,8 @@ impl Vm {
             .collect()
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn c3_mro_no_univ(&mut self, pkg: SymId, visiting: &mut FxHashSet<SymId>) -> Option<Vec<SymId>> {
         if !visiting.insert(pkg) {
             return None;
@@ -7076,9 +7028,8 @@ impl Vm {
         Some(result)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn check_isa_recursion_dfs(
         &mut self,
         pkg: SymId,
@@ -7101,9 +7052,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn on_isa_mutated(&mut self, aid: GcId) -> VmResult<()> {
         if !self.isa_array_ids.is_empty() && self.isa_array_ids.contains(&aid) {
             self.isa_epoch += 1;
@@ -7117,16 +7067,16 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn check_isa_recursion(&mut self, pkg: SymId) -> VmResult<()> {
         let mut in_stack = FxHashSet::default();
         let mut visited = FxHashSet::default();
         self.check_isa_recursion_dfs(pkg, &mut in_stack, &mut visited)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn dfs_mro(&mut self, pkg: SymId, order: &mut Vec<SymId>, visited: &mut FxHashSet<SymId>) {
         if !visited.insert(pkg) {
             return;
@@ -7138,7 +7088,8 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn lookup_method(&mut self, pkg: SymId, method: SymId, skip_self: bool) -> Option<(SubEntry, bool, SymId)> {
         if !self.universal_loaded
             && (pkg == SymId::UNIVERSAL
@@ -7284,7 +7235,8 @@ impl Vm {
         None
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn sub_entry_from_value(&self, val: Value) -> Option<SubEntry> {
         let id = val.as_heap()?;
         if let Some(HeapObj::Closure { func_id, upvalues, .. }) = self.heap.get(id) {
@@ -7307,8 +7259,8 @@ impl Vm {
     // Calling & Deterministic DESTROY Draining
     // =========================================================================
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn ensure_builtin_pkg_loaded(&mut self, pkg: SymId) {
         if pkg == self.utf8_sym && !self.utf8_loaded {
             self.utf8_loaded = true;
@@ -7427,9 +7379,8 @@ impl Vm {
         self.register_native_sub(dl_pkg, boot_sym, |_vm, _args, _ctx| Ok(Value::ONE));
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn maybe_autovivify_core_sub(&mut self, pkg: SymId, name: SymId) -> Option<Value> {
         if pkg != SymId::CORE {
             return None;
@@ -7470,7 +7421,8 @@ impl Vm {
         res
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn call_named_sub(&mut self, pkg: SymId, name: SymId, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
         self.ensure_builtin_pkg_loaded(pkg);
         if let Some(code_val) = self
@@ -7514,9 +7466,8 @@ impl Vm {
         Err(self.err_undef_sub(pkg, name))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn try_stub_autoload(&mut self, code_val: Value, found_pkg: SymId, method: SymId) -> Option<(SubEntry, SymId)> {
         let cid = code_val.as_heap()?;
         let stub_pkg = match self.heap.get(cid) {
@@ -7600,7 +7551,8 @@ impl Vm {
         Some((al_val, eff_pkg, sname))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn call_value(&mut self, callee: Value, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
         let callee = callee.deref_cell(&self.heap);
         let (func_id, upvalues, stub_pkg) = match callee.as_heap().and_then(|cid| self.heap.get(cid)) {
@@ -7790,8 +7742,7 @@ impl Vm {
         self.drain_destroys_cold();
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn drain_destroys_cold(&mut self) {
         if self.destroy_depth >= 64 {
@@ -8070,8 +8021,8 @@ impl Vm {
         Ok(())
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn push_frame_from_list_buf(
         &mut self,
         func_id: u32,
@@ -8166,8 +8117,8 @@ impl Vm {
         self.emit_runtime_warning(msg)
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn record_scalar_ic4(&mut self, pkg: SymId, name: SymId, cid: GcId) {
         for e in &mut self.scalar_ic4 {
             if e.0 == pkg && e.1 == name {
@@ -8180,8 +8131,8 @@ impl Vm {
         self.scalar_ic4_next = (slot + 1) & 3;
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn record_container_ic4(&mut self, sigil: GlobalSigil, pkg: SymId, name: SymId, cid: GcId) {
         for e in &mut self.container_ic4 {
             if e.0 == sigil && e.1 == pkg && e.2 == name {
@@ -8194,8 +8145,8 @@ impl Vm {
         self.container_ic4_next = (slot + 1) & 3;
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn record_method_ic16(&mut self, pkg: SymId, method: SymId, fid: u32, owner_pkg: SymId, code_cid: GcId) {
         if method == self.next_method_sym || method == self.maybe_next_method_sym {
             return;
@@ -8208,8 +8159,8 @@ impl Vm {
         self.method_ic16[slot] = (pkg, method, fid, owner_pkg, code_cid);
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn take_upval_vec(&mut self, src: &[GcId]) -> Vec<GcId> {
         if src.is_empty() {
             return Vec::new();
@@ -8224,8 +8175,8 @@ impl Vm {
         v
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn recycle_upval_vec(&mut self, mut v: Vec<GcId>) {
         if v.capacity() > 0 && v.capacity() <= 8 && self.upval_vec_pool.len() < 64 {
             v.clear();
@@ -8241,8 +8192,7 @@ impl Vm {
     }
 
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn restore_locals_to(&mut self, mark: usize) {
         while self.local_undo.len() > mark {
@@ -8654,15 +8604,15 @@ impl Vm {
 
     /// Detect if a call/eval at `ip` (right after the op) is in tail return position of `fidx`
     /// so runtime `wantarray` propagates the enclosing sub's `call_ctx`.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     pub fn effective_call_ctx(&self, fidx: usize, ip: usize, dst: Reg, ctx: Context) -> Context {
         let fid = self.frame_at(fidx).func_id as usize;
         resolve_effective_call_ctx(&self.subs[fid].ops, ip, dst, ctx, self.frames[fidx].call_ctx)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn eval_block_ctx(&self, fidx: usize, ip: usize, dst: Reg) -> Context {
         let caller_ctx = self.frames[fidx].call_ctx;
         let fid = self.frame_at(fidx).func_id as usize;
@@ -8698,9 +8648,8 @@ impl Vm {
         Context::Scalar
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn unwind_eval_regs(&mut self, tf: &TryFrame) {
         if tf.frame_depth == 0 || tf.frame_depth > self.frames.len() {
             return;
@@ -8760,9 +8709,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn caller_tuple(&self, depth: usize) -> Option<(String, String, u32, String, bool, Context, Option<String>, Option<String>)> {
         let mut entries: Vec<(String, String, u32, String, bool, Context, Option<String>, Option<String>)> = Vec::new();
         if let Some(f0) = self.frames.first() {
@@ -8911,8 +8859,8 @@ impl Vm {
         &self.frames[idx]
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn set_reg(&mut self, base: usize, r: Reg, val: Value) {
         let idx = base + r as usize;
         let old = self.regs[idx];
@@ -8924,8 +8872,8 @@ impl Vm {
     }
 
     /// Set register taking ownership of a freshly-allocated `Value` (avoids redundant retain+release).
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn set_reg_owned(&mut self, base: usize, r: Reg, val: Value) {
         let idx = base + r as usize;
         let old = self.regs[idx];
@@ -8935,8 +8883,8 @@ impl Vm {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn val_pos_sig(&self, v: Value) -> u64 {
         if let Some(id) = v.as_heap() {
             let slen = match self.heap.get(id) {
@@ -8959,7 +8907,8 @@ impl Vm {
         h.finish() | (1u64 << 63)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn op_writes_reg(op: &Op, reg: Reg) -> bool {
         match *op {
             Op::LoadConst { dst, .. }
@@ -9086,8 +9035,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_reg_live_at(&self, fidx: usize, op_idx: usize, end_ip: usize, mut reg: Reg) -> Option<Value> {
         let fid = self.frame_at(fidx).func_id as usize;
@@ -9126,8 +9074,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_pos_key(&mut self, fidx: usize, cur_ip: usize, reg: Reg, val: Value) -> PosKey {
         if let Some(vid) = val.as_heap() {
@@ -9310,8 +9257,8 @@ impl Vm {
         PosKey::Local(base + cur_reg as usize)
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn invalidate_pos_elem(&mut self, tid: GcId, key_id: u64) {
         if !self.pos_map.is_empty() {
             let g = self.heap.slot_gen(tid);
@@ -9319,8 +9266,8 @@ impl Vm {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn invalidate_pos_cell(&mut self, cid: GcId) {
         if !self.pos_map.is_empty() {
             let g = self.heap.slot_gen(cid);
@@ -9328,7 +9275,8 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn read_glob_slot(&mut self, gid: GcId, slot_name: &str) -> Value {
         let g = match self.heap.get(gid) {
             Some(HeapObj::Glob(g)) => (g.package, g.name, g.scalar, g.array, g.hash, g.code, g.io, g.format),
@@ -9540,8 +9488,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn assign_glob_to_id(&mut self, dst_gid: GcId, v: Value) {
         if v.is_undef() {
@@ -9726,9 +9673,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn promote_local_glob_to_slot_save(&mut self, pkg: SymId, name: SymId) {
         let cur_gid = self.stashes.get(&(pkg, name)).copied();
         let Some(cur_gid) = cur_gid else { return };
@@ -9796,8 +9742,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn assign_glob_value(&mut self, pkg: SymId, name: SymId, v: Value) {
         if v.is_undef() {
@@ -10421,7 +10366,8 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn exec_method_func(
         &mut self,
         func_id: u32,
@@ -10505,7 +10451,7 @@ impl Vm {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn exec_slow_op(
         &mut self,
         op: Op,
@@ -15011,9 +14957,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn apply_warnings_pragma_hints(&mut self, negated: bool, args: Option<&[Value]>) {
         const BIT_REGEX_SETS: u32 = 1 << 0;
         const BIT_UNIPROP_WILDCARDS: u32 = 1 << 1;
@@ -15115,9 +15060,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn is_standalone_qr_string(pat: &str) -> bool {
         let bytes = pat.as_bytes();
         if !bytes.starts_with(b"(?^") || !bytes.ends_with(b")") {
@@ -15159,9 +15103,8 @@ impl Vm {
         false
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn maybe_emit_regex_compile_warnings(&mut self, pat: &str, flags: RegexFlags) -> VmResult<()> {
         if !pat.contains('\\') && !pat.contains('(') && !pat.contains('[') && !pat.contains('{') && !pat.contains('?') && !pat.contains('*') && !pat.contains('}') && !pat.contains(']') {
             return Ok(());
@@ -15258,9 +15201,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn apply_frame_re_flags_hint(&self, flags: &mut RegexFlags) {
         if let Some(re_flags) = self.current_frame_hint_str("re/flags") {
             let hf = RegexFlags::from_str(&re_flags);
@@ -15284,9 +15226,8 @@ impl Vm {
         crate::regex_engine::set_default_match_is_utf8(is_utf8);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn exec_bitwise_bin_op(
         &mut self,
         fidx: usize,
@@ -15395,9 +15336,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn exec_bitwise_not_op(&mut self, base: usize, dst: Reg, src: Reg, is_str_op: bool) -> VmResult<()> {
         let vs = self.reg_at(base + src as usize);
         let op_str = if is_str_op { "~." } else { "~" };
@@ -15462,9 +15402,8 @@ impl Vm {
             .unwrap_or_else(|_| Rc::clone(prev))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn regex_pat_has_wide_escape(pat: &str) -> bool {
         let bytes = pat.as_bytes();
         let len = bytes.len();
@@ -15932,8 +15871,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn emit_runtime_warning(&mut self, msg: String) -> VmResult<()> {
         if self.has_sig_handlers && !self.in_warn_handler {
@@ -15954,8 +15892,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn emit_uninit_concat_warning_ctx(
         &mut self,
@@ -16020,8 +15957,7 @@ impl Vm {
         self.emit_runtime_warning(msg)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn emit_uninit_add_warning(&mut self, fidx: usize) -> VmResult<()> {
         let warn_on = (self.frame_at(fidx).warnings_mask & warn_flags::UNINITIALIZED) != 0
@@ -16033,8 +15969,7 @@ impl Vm {
         self.emit_runtime_warning(msg)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn emit_non_numeric_warning(&mut self, fidx: usize, val: Value, op_desc: &str) -> VmResult<()> {
         let warn_on = (self.frame_at(fidx).warnings_mask & warn_flags::NUMERIC) != 0
@@ -16122,8 +16057,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn apply_named_captures(&mut self, named: &[(String, Option<String>)]) {
         if named.is_empty() {
@@ -16224,8 +16158,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn flush_pending_match_vars(&mut self) {
         let Some(pm) = self.pending_match_vars.take() else {
@@ -16258,8 +16191,7 @@ impl Vm {
         self.set_match_offset_arrays(&starts, &ends);
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn set_caret_match_vars(&mut self, preserve: bool, pre: &str, m: &str, post: &str) {
         if !preserve && !self.last_preserve_match {
@@ -16286,8 +16218,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn save_match_state_for_scope(&mut self) {
         if self.frames.len() <= 1 && self.local_marks.is_empty() {
@@ -16474,9 +16405,8 @@ impl Vm {
         self.update_match_caret_n_and_regmark();
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn update_match_caret_n_and_regmark(&mut self) {
         let caret_n_sym = self.interner.intern("^N");
         let n_val = if let Some(slot) = crate::regex_engine::last_closed_capture_slot() {
@@ -16502,9 +16432,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn update_failed_match_regerror(&mut self) {
         if let Some(err) = crate::regex_engine::last_failed_regerror() {
             let re_sym = self.interner.intern("REGERROR");
@@ -16735,8 +16664,7 @@ impl Vm {
         (out, count)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_subst_eval(
         &mut self,
@@ -16809,8 +16737,7 @@ impl Vm {
         Ok((out, count, any_repl_tainted))
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_kv_slice_to_list_op(&mut self, base: usize, target: Reg, is_hash: bool) -> VmResult<()> {
         let tv = self.reg_at(base + target as usize);
@@ -16899,8 +16826,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_slice_assign_op(
         &mut self,
@@ -17107,8 +17033,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_slice_delete_op(
         &mut self,
@@ -17390,8 +17315,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_save_local_elem_op(&mut self, base: usize, target: Reg, key: Reg, is_hash: bool) -> VmResult<()> {
         let tv = self.reg_at(base + target as usize);
@@ -17989,8 +17913,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_use_module_op(&mut self, fidx: usize, negated: bool, mod_sym: SymId, has_args: bool) -> VmResult<()> {
         let mod_name = self.interner.resolve(mod_sym).to_owned();
@@ -18226,8 +18149,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_deref_op(&mut self, fidx: usize, base: usize, dst: Reg, src: Reg, sigil: GlobalSigil) -> VmResult<()> {
         let mut v = self.reg_at(base + src as usize);
@@ -18657,8 +18579,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_dyn_regex(&mut self, fid: usize, ip: usize, base: usize, pat_reg: Reg, flags_str: u32) -> VmResult<Rc<CompiledRegex>> {
         let fs = self.sub_at(fid).const_strs[flags_str as usize].clone();
@@ -18813,8 +18734,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_sym_array_target(&mut self, tgt: Value, raw_tid: Option<GcId>) -> VmResult<Option<GcId>> {
         if let Some(id) = raw_tid {
@@ -18849,8 +18769,7 @@ impl Vm {
         Ok(Some(self.get_global_array(gpkg, gsym)))
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_die_builtin(&mut self, args: &mut Vec<Value>) -> VmResult<()> {
         let file = self.current_file();
@@ -19162,8 +19081,7 @@ impl Vm {
         self.get_global_scalar(pkg, sym).is_truthy(&self.heap)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_sym_hash_target(&mut self, tgt: Value, raw_tid: Option<GcId>) -> VmResult<Option<GcId>> {
         if let Some(id) = raw_tid {
@@ -19206,8 +19124,7 @@ impl Vm {
         Ok(Some(self.get_global_hash(gpkg, gsym)))
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_index_delete_op(&mut self, base: usize, dst: Reg, target: Reg, key: Reg, is_hash: bool) -> VmResult<()> {
         let tv = self.reg_at(base + target as usize);
@@ -19451,8 +19368,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_slice_to_list_op(&mut self, fid: usize, ip: usize, base: usize, target: Reg, is_hash: bool) -> VmResult<()> {
         let pass_lvalues = self.has_arg_lvalue_writer
@@ -19565,9 +19481,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn exec_loop_ctl_non_local_op(
         &mut self,
         fidx: usize,
@@ -19718,7 +19633,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn exec_fast_bless_op(&mut self, base: usize, dst: Reg, eff_ctx: Context) -> VmResult<()> {
         let r = self.list_buf[0];
         let p_opt = self.list_buf.get(1).copied();
@@ -19755,9 +19670,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn reap_bless_temp_ref_cold(&mut self, base: usize, dst: Reg, target: GcId) {
         let Some(top) = self.frames.last() else { return };
         let fid = top.func_id as usize;
@@ -19788,9 +19702,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn read_glob_slot_at_cold(&mut self, fidx: usize, ip: usize, target: Reg, gid: GcId, slot_name: &str) -> Value {
         let cur_ip = ip.saturating_sub(1);
         let fid = self.frame_at(fidx).func_id as usize;
@@ -19856,16 +19769,14 @@ impl Vm {
         rv
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn vm_key(&self) -> usize {
         self as *const Vm as usize
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn clear_cold_extra_cold(&mut self) {
         let k = self.vm_key();
         let removed = VM_COLD_EXTRA.with(|cell| cell.borrow_mut().remove(&k));
@@ -19977,9 +19888,8 @@ impl Vm {
         });
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn is_deleted_sub_anonymized_cold(&self, func_id: u32) -> bool {
         let k = self.vm_key();
         VM_COLD_EXTRA.with(|cell| {
@@ -20129,9 +20039,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn get_caret_p_bits(&self) -> i64 {
         let Some(p_sym) = self.interner.get("^P") else { return 0; };
         let Some(&gid) = self.stashes.get(&(SymId::MAIN, p_sym)) else { return 0; };
@@ -20204,9 +20113,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn format_eval_filename_cold(&self, seq: u64) -> String {
         if (self.get_caret_p_bits() & 0x100) != 0 {
             format!("(eval {})[{}:{}]", seq, self.current_file(), self.current_line())
@@ -20594,9 +20502,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn maybe_invoke_db_goto_cold(
         &mut self,
         fidx: usize,
@@ -20676,9 +20583,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn upgrade_eval_const_gvs_cold(&mut self, eval_fid: u32) -> Vec<(SymId, SymId)> {
         if self.const_subs.is_empty() {
             return Vec::new();
@@ -20800,9 +20706,8 @@ impl Vm {
         });
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn get_stash_bad_ref_cold(&self, pkg: SymId, sym: SymId) -> Option<&'static str> {
         let k = self.vm_key();
         VM_COLD_EXTRA.with(|cell| cell.borrow().get(&k)?.stash_bad_ref.get(&(pkg, sym)).copied())
@@ -20824,9 +20729,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn get_const_list_sub_cold(&self, pkg: SymId, sym: SymId) -> Option<GcId> {
         let k = self.vm_key();
         let (aid, gen) = VM_COLD_EXTRA.with(|cell| cell.borrow().get(&k)?.const_list_subs.get(&(pkg, sym)).copied())?;
@@ -20853,9 +20757,8 @@ impl Vm {
         VM_COLD_EXTRA.with(|cell| cell.borrow().get(&k)?.pcs_origin.get(&(cid, gen)).copied())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn bump_sort_cmp_depth_cold(&self, delta: i32) {
         let k = self.vm_key();
         VM_COLD_EXTRA.with(|cell| {
@@ -20877,9 +20780,8 @@ impl Vm {
         VM_COLD_EXTRA.with(|cell| cell.borrow().get(&k).is_some_and(|ce| ce.sort_cmp_depth > 0))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn reap_dead_temps_after_clear_regs_cold(&mut self, fidx: usize, base: usize, start: Reg, count: u16) {
         let fid = self.frame_at(fidx).func_id as usize;
         let num_regs = self.subs[fid].num_regs as usize;
@@ -21003,9 +20905,8 @@ impl Vm {
         Some(self.heap.cell_get(cid))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn exec_glob_index_set_cold(&mut self, base: usize, id: GcId, key: Reg, val: Reg, vv: Value) -> VmResult<()> {
         if vv.is_undef() && key != val {
             let wmask = self.caller_warnings_mask(0);
@@ -21177,9 +21078,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn resolve_string_fh_glob_cold(&mut self, s: &str) -> Option<(GcId, SymId)> {
         if matches!(s, "STDIN" | "STDOUT" | "STDERR") {
             let sym = self.interner.intern(s);
@@ -21272,9 +21172,8 @@ impl Vm {
         None
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn resolve_bare_glob_method_inv_cold(&mut self, fidx: usize, ip: usize, invocant: Reg, inv: Value) -> Option<Value> {
         let is_const_str = inv.is_small_str()
             || inv.as_heap().is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Str(_))));
@@ -21358,9 +21257,8 @@ impl Vm {
         Some(self.heap.alloc_ref(gid))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn set_method_autoload_var_cold(
         &mut self,
         entry: &SubEntry,
@@ -21474,8 +21372,7 @@ impl Vm {
         (qp, qm, false)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_next_method_op(
         &mut self,
@@ -21893,8 +21790,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_call_method_dyn_op(
         &mut self,
@@ -22093,8 +21989,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_goto_sub_op(&mut self, fidx: usize, fid: usize, ip: usize, base: usize, target_reg: Reg) -> VmResult<Option<Value>> {
         if self.frame_at(fidx).return_to_host && self.in_sort_cmp_cold() {
@@ -22504,8 +22399,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_match_regex_dyn_op(
         &mut self,
@@ -23019,8 +22913,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_subst_eval_op(
         &mut self,
@@ -23252,8 +23145,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_push_list_flatten_op(&mut self, base: usize, src: Reg, sigil: GlobalSigil) -> VmResult<()> {
         let v = self.reg_at(base + src as usize);
@@ -23649,7 +23541,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[inline(never)]
     fn exec_index_set_op(&mut self, base: usize, target: Reg, key: Reg, val: Reg, is_hash: bool) -> VmResult<()> {
         let mut tv = self.reg_at(base + target as usize);
         let vv = self.reg_at(base + val as usize);
@@ -24231,8 +24124,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn exec_subst_regex_op(
@@ -24381,8 +24273,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_translit_op(
         &mut self,
@@ -24460,7 +24351,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn exec_call_builtin_op(
         &mut self,
         bid: BuiltinId,
@@ -25044,8 +24935,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn coerce_sprintf_overload_args(&mut self, args: &mut [Value]) -> VmResult<()> {
         if args.len() < 2 {
@@ -25140,7 +25030,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn try_fast_substr(&mut self, fid: usize, base: usize, dst: Reg, eff_ctx: Context) -> VmResult<bool> {
         let a0 = self.list_buf[0];
         let off_v = self.list_buf[1];
@@ -25332,9 +25222,8 @@ impl Vm {
         Ok(true)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn exec_sort_list(&mut self, base: usize, cmp_reg: Reg, dst: Reg, ctx: Context) -> VmResult<()> {
         if let Some((arr_id, _assign_ip)) = self.detect_inplace_sort_array_cold(base) {
             if self.is_readonly(arr_id) {
@@ -25831,8 +25720,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_qx_op(&mut self, base: usize, dst: Reg, cmd_reg: Reg, ctx: Context) -> VmResult<()> {
         self.heap.flush_all_io();
@@ -25904,8 +25792,7 @@ impl Vm {
             use std::process::Stdio;
             // Fast path: bypass /bin/sh for simple direct-executable commands (e.g. fresh_perl / runperl)
             // with optional trailing `2>&1` and no shell metacharacters.
-            #[cold]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
             #[inline(never)]
             fn parse_simple_cmd(raw: &str) -> Option<(String, Vec<String>, bool)> {
                 let mut s = raw.trim_matches(|c| c == ' ' || c == '\t');
@@ -26675,8 +26562,7 @@ impl Vm {
         Ok(ts == ps)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn exec_eval_string_op(
@@ -27156,9 +27042,8 @@ impl Vm {
         false
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn infer_open_fh_label(&self, base: usize, arg0: Value) -> Option<String> {
         let fidx = self.frames.len().checked_sub(1)?;
         let fid = self.frames[fidx].func_id as usize;
@@ -27255,9 +27140,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn record_last_fh_from_arg(&mut self, arg0: Value) {
         let is_open_io = |heap: &crate::gc::Heap, io_id: GcId| -> bool {
             matches!(heap.get(io_id), Some(HeapObj::Io(io)) if !matches!(io.inner, crate::gc::IoInner::Closed))
@@ -27344,9 +27228,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn check_translit_foreach_ro(&mut self, fid: usize, ip: usize, base: usize, target_out: Reg) -> VmResult<()> {
         let (tpkg, tname) = match self.subs[fid].ops.get(ip) {
             Some(Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src }) if *src == target_out => (*pkg, *name),
@@ -27478,9 +27361,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn snapshot_list_buf_tail_cells(&mut self, from: usize) -> VmResult<()> {
         let mut any = false;
         for &v in &self.list_buf[from..] {
@@ -27570,9 +27452,8 @@ impl Vm {
         true
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn is_bitwise_compound_assign(&self, fidx: usize, dst: Reg, a: Reg) -> bool {
         let Some(f) = self.frames.get(fidx) else { return false };
         let ops = &self.subs[f.func_id as usize].ops;
@@ -27665,9 +27546,8 @@ impl Vm {
         self.emit_runtime_warning(msg)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn try_computed_goto_from_die(&mut self, args: &mut Vec<Value>) -> Option<VmResult<()>> {
         if args.len() != 1 {
             return None;
@@ -27977,9 +27857,8 @@ impl Vm {
         Some(self.run_source_in_file_ctx(&filtered, eff_file, pkg, ctx))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn adjust_array_indices_after_shift(&mut self, aid: GcId, delta: isize) {
         if delta == 0 {
             return;
@@ -28058,9 +27937,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn maybe_bind_foreach_ro_global(
         &mut self,
         fidx: usize,
@@ -28233,9 +28111,8 @@ impl Vm {
         Ok(store_val)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn resolve_readline_fh_label(&self, fh: Value, io_id: GcId) -> String {
         if let Some((b, l)) = fh.as_small_str() {
             let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -28435,9 +28312,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn run_check_init_phases_cold(
         &mut self,
         check_ids: Vec<u32>,
@@ -28500,9 +28376,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn capture_goto_underscore_args_cold(&mut self, local_undo_mark: usize) -> (Option<GcId>, bool) {
         let localized_u = self.local_undo[local_undo_mark..].iter().any(|u| {
             matches!(
@@ -28549,9 +28424,8 @@ impl Vm {
         });
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn detect_forwarded_args_array_cold(&self, fid: usize, ip: usize, base: usize) -> Option<GcId> {
         let cur_ip = ip.saturating_sub(1);
         if cur_ip == 0 {
@@ -28715,9 +28589,8 @@ impl Vm {
         Some(Value::from_heap(lv_id))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn is_foreach_underscore_save_load_cold(&self, fid: usize, ip: usize) -> bool {
         let ops = &self.subs[fid].ops;
         matches!(
@@ -28775,9 +28648,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn detect_inplace_sort_array_cold(&self, base: usize) -> Option<(GcId, usize)> {
         let top = self.frames.last()?;
         let fid = top.func_id as usize;
@@ -29201,9 +29073,8 @@ impl Vm {
         Ok(true)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn try_deref_overload_cold(
         &mut self,
         base: usize,
@@ -29323,9 +29194,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn maybe_drain_unused_list_buf_cold(&mut self, fid: usize, ip: usize) {
         let Some(sub) = self.subs.get(fid) else { return };
         let mut prev_is_sort = false;
@@ -29400,9 +29270,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn mark_array_freed_cold(&self, arr_id: GcId, freed: bool) {
         let key = (arr_id, self.heap.gen_of(arr_id));
         let vm_key = self as *const Self as usize;
@@ -29445,9 +29314,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn release_eval_only_closure_upvals_cold(&mut self) {
         #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn collect_used_upvals(
@@ -29619,9 +29487,8 @@ impl Vm {
         bind_one(self, b_gid, orig_b_cell, SymId::B, b);
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn try_unary_builtin_overload_cold(&mut self, bid: BuiltinId, args: &[Value]) -> VmResult<Option<Value>> {
         let Some(&v) = args.first() else {
             return Ok(None);
@@ -29640,9 +29507,8 @@ impl Vm {
         Ok(None)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn read_reg_alias_cell_cold(&mut self, cid: GcId) -> Option<Value> {
         let key = (cid, self.heap.gen_of(cid));
         let vm_key = self as *const Self as usize;
@@ -29661,9 +29527,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn write_reg_alias_cell_cold(&mut self, cid: GcId, val: Value) -> bool {
         let key = (cid, self.heap.gen_of(cid));
         let vm_key = self as *const Self as usize;
@@ -29686,9 +29551,8 @@ impl Vm {
         true
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn preserve_tie_extra_arg_cells_cold(&mut self, base: usize, args: &mut [Value]) {
         let fidx = match self.frames.len().checked_sub(1) {
             Some(i) => i,
@@ -29831,9 +29695,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn next_op_takes_ref_cold(&self, dst: Reg) -> bool {
         let Some(top) = self.frames.last() else { return false };
         let fid = top.func_id as usize;
@@ -29869,9 +29732,8 @@ impl Vm {
         Ok(popped.unwrap_or(Value::UNDEF))
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn is_forwarding_tied_args_to_call_cold(&self, fid: usize, ip: usize, arr: Reg) -> bool {
         let Some(sub) = self.subs.get(fid) else { return false };
         let next_is_call = matches!(
@@ -29941,9 +29803,8 @@ impl Vm {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn qualify_sig_handler_in_hash(&mut self, sig_name: &str, val: Value) -> Option<Value> {
         if val.as_heap().is_some_and(|id| {
             matches!(
@@ -29979,9 +29840,8 @@ impl Vm {
         Some(qv)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn resolve_sig_handler_by_name(&mut self, key: &str) -> Option<Value> {
         let cb = if let Some(HeapObj::Hash(m)) = self.heap.get(self.sig_hash_id) {
             m.get_str(key).unwrap_or(Value::UNDEF)
@@ -30046,9 +29906,8 @@ impl Vm {
         Ok(false)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn clear_stale_tied_temp_regs(&mut self, start_idx: usize, cid: GcId) {
         let needle = Value::from_heap(cid);
         let end = self.regs.len();
@@ -30089,9 +29948,8 @@ impl Vm {
         false
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn check_re_compile_recursion_limit(&mut self, pat: &str, flags: RegexFlags) -> VmResult<()> {
         if !pat.contains('(') {
             return Ok(());
@@ -30858,8 +30716,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_require_module_op(
         &mut self,
@@ -31683,7 +31540,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn exec_split_space_builtin_op(&mut self, dst: Reg, base: usize) -> bool {
         let pat_v = self.list_buf[0];
         let is_space = pat_v
@@ -31752,9 +31609,8 @@ impl Vm {
         self.emit_runtime_warning(msg)
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn warn_inc_nul_entries(&mut self) -> VmResult<()> {
         let Some(inc_id) = self.get_global_array_opt(SymId::MAIN, SymId::INC) else {
             return Ok(());
@@ -31785,9 +31641,8 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn pos_key_from_raw_arg(&self, rv: Value) -> Option<PosKey> {
         let rid = rv.as_heap()?;
         match self.heap.get(rid) {
@@ -31937,8 +31792,7 @@ impl Vm {
         decode_perl_source_bytes(bytes)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn value_to_range_i64(&self, v: Value, is_foreach: bool) -> Result<i64, String> {
         if let Some(i) = v.as_inline_int() {
@@ -31983,8 +31837,7 @@ impl Vm {
         Ok(f.trunc() as i64)
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_build_range_list_op(&mut self, fid: usize, ip: usize, base: usize, lhs: Reg, rhs: Reg) -> VmResult<()> {
         let is_foreach = matches!(
@@ -32084,8 +31937,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_repeat_list_op(&mut self, base: usize, dst: Reg, count_reg: Reg, ctx: Context) -> VmResult<()> {
         let items = std::mem::take(&mut self.list_buf);
@@ -32191,8 +32043,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_file_test_op(&mut self, base: usize, dst: Reg, flag: char, operand: Reg) {
         let op_v = self.reg_at(base + operand as usize);
@@ -32220,8 +32071,7 @@ impl Vm {
         self.set_reg_owned(base, dst, r);
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_push_try_op(&mut self, fidx: usize, fid: usize, ip: usize, catch_target: u32, dst: Reg) {
         let empty = Value::from_small_str("").unwrap();
@@ -32683,8 +32533,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn exec_hash_inc_op(
@@ -32832,8 +32681,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     fn exec_index_exists_op(&mut self, base: usize, dst: Reg, target: Reg, key: Reg, is_hash: bool) -> VmResult<()> {
         let tv = self.reg_at(base + target as usize);
@@ -33071,9 +32919,8 @@ fn normalize_pkg_name(name: &str) -> &str {
     }
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn universal_isa(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(vm.heap.alloc_str_val(""));
@@ -33113,9 +32960,8 @@ fn universal_isa(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     Ok(if hit { Value::ONE } else { vm.heap.alloc_str_val("") })
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
@@ -33175,9 +33021,8 @@ fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     Ok(Value::UNDEF)
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn universal_does(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() {
         return Err(vm.err_at_cur("Usage: UNIVERSAL::DOES(invocant, role)"));
@@ -33195,7 +33040,8 @@ fn universal_does(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     universal_isa(vm, args, _ctx)
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[inline(never)]
 fn is_list_builtin(bid: BuiltinId) -> bool {
     matches!(
         bid,
@@ -34547,8 +34393,8 @@ pub fn fast_val_as_i48(v: Value, heap: &Heap) -> Option<i64> {
     Some(if neg { -acc } else { acc })
 }
 
-#[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 pub fn write_val_fast(v: Value, heap: &Heap, out: &mut [u8]) -> Option<usize> {
     if let Some((b, l)) = v.as_small_str() {
         if l <= out.len() {
@@ -34665,7 +34511,7 @@ pub fn resolve_effective_call_ctx(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 pub fn resolve_effective_call_ctx_slow(
     ops: &[Op],
     ip: usize,
@@ -34718,9 +34564,8 @@ fn parse_hash_line_directive(line: &str) -> Option<(String, usize)> {
     Some((fname.to_owned(), num))
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 pub(crate) fn next_is_tail_return(ops: &[Op], mut pc: usize) -> bool {
     if let Some(Op::Jump { target }) = ops.get(pc) {
         pc = *target as usize;
@@ -34863,9 +34708,8 @@ fn write_all_fd_unix(fd: i32, data: &[u8]) {
     }
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 fn flush_rust_stdout_cold() {
     let _ = std::io::stdout().flush();
 }
@@ -34982,8 +34826,7 @@ fn os_error_message(e: &std::io::Error) -> String {
     s.split(" (os error").next().unwrap_or(&s).to_owned()
 }
 
-#[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
 #[inline(never)]
 fn unescape_tr_octal(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('\\') {
