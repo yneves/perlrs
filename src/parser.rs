@@ -1693,7 +1693,7 @@ impl Parser {
                 } else {
                     custom_attrs.push(attr_name);
                 }
-            } else if !is_sub && !matches!(attr_name.as_str(), "shared" | "unique" | "locked") {
+            } else if !is_sub && !matches!(attr_name.as_str(), "unique" | "locked") {
                 if let Some(pv) = param_opt {
                     custom_attrs.push(format!("{}({})", attr_name, pv));
                 } else {
@@ -8874,8 +8874,38 @@ impl Parser {
         }
         // Perl 5.34.1 runtime version target
         if (maj, min, pat) <= (5, 34, 1) {
+            let v_expr = if matches!(self.tokens.get(saved_pos + usize::from(has_paren)).map(|t| &t.kind), Some(TokenKind::Ident(s)) if s.starts_with('v')) {
+                let mut e = Expr {
+                    kind: ExprKind::Bareword(format!("v{}", maj)),
+                    line,
+                };
+                e = Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Concat,
+                        lhs: Box::new(e),
+                        rhs: Box::new(Expr { kind: ExprKind::Int(min as i64), line }),
+                    },
+                    line,
+                };
+                if pat > 0 {
+                    e = Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Concat,
+                            lhs: Box::new(e),
+                            rhs: Box::new(Expr { kind: ExprKind::Int(pat as i64), line }),
+                        },
+                        line,
+                    };
+                }
+                e
+            } else if min == 0 && pat == 0 {
+                Expr { kind: ExprKind::Int(maj as i64), line }
+            } else {
+                let num = maj as f64 + (min as f64) / 1000.0 + (pat as f64) / 1_000_000.0;
+                Expr { kind: ExprKind::Float(num), line }
+            };
             Ok(Some(Expr {
-                kind: ExprKind::Int(1),
+                kind: ExprKind::Require(Box::new(v_expr)),
                 line,
             }))
         } else {
