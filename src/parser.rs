@@ -2363,7 +2363,8 @@ impl Parser {
                 static NEXT_LEXSUB_ID: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(1);
                 let id = NEXT_LEXSUB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let fq = format!("__perlrs_lexsub_{}::{}", id, name);
+                let tag = if lk == DeclKind::State { 's' } else { 'm' };
+                let fq = format!("__perlrs_lexsub_{}{}::{}", tag, id, name);
                 let binding = Some((
                     name.clone(),
                     LexSubEntry {

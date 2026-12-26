@@ -2746,6 +2746,7 @@ impl<'a> Compiler<'a> {
                     (self.cur().package, self.interner.intern(name))
                 };
                 let is_lexsub_def = name.starts_with("__perlrs_lexsub_");
+                let is_state_lexsub = name.starts_with("__perlrs_lexsub_s");
                 let cur_sub_name = self.cur().sub.name;
                 let enclosing_is_anon = self.stack.len() >= 2
                     && (cur_sub_name == SymId::EMPTY || self.interner.resolve(cur_sub_name) == "__anon__");
@@ -2863,6 +2864,15 @@ impl<'a> Compiler<'a> {
                 } else {
                     None
                 };
+                if is_state_lexsub
+                    && self.stack.len() >= 2
+                    && !enclosing_is_anon
+                    && !self.subs[fid as usize].upvalues.is_empty()
+                    && self.cur().uses_warnings
+                    && (self.cur().warnings_mask & WARN_CLOSURE) != 0
+                {
+                    self.emit_state_lexsub_not_shared_warns_cold(fid, body, line);
+                }
                 if !self.subs[fid as usize].upvalues.is_empty() || closure_lexsub_alias.is_some() {
                     if is_lexsub_def {
                         if let Some((decl_depth, _)) = prev_lexsub_decl_site {
@@ -2884,30 +2894,64 @@ impl<'a> Compiler<'a> {
                         self.emit_named_closure_default_pad_begin_cold(fid, pkg, short, line);
                     }
                     let skip_already_init_j = if let Some(ref lex_alias) = closure_lexsub_alias {
-                        let has_real_local_upval = self.subs[fid as usize].upvalues.iter().any(|u| {
-                            u.is_local
-                                && self
-                                    .cur_ref()
-                                    .locals
-                                    .iter()
-                                    .rev()
-                                    .find(|l| l.reg == u.index)
-                                    .is_some_and(|l| {
-                                        !l.name.starts_with("__perlrs_clexsub_")
-                                            && !l.name.starts_with("__perlrs_cstate_")
-                                    })
-                        });
-                        if !has_real_local_upval {
-                            let existing = self.cur().alloc_reg();
-                            self.emit_load_scalar_var(lex_alias, existing, line);
-                            let def_r = self.cur().alloc_reg();
-                            self.cur().sub.emit(Op::IsDefined { dst: def_r, src: existing }, line);
-                            let j = self.cur().sub.emit(Op::JumpIfTrue { cond: def_r, target: 0 }, line);
-                            self.cur().free_to(existing);
-                            Some(j)
+                        if is_state_lexsub {
+                            let has_real_local_upval = self.subs[fid as usize].upvalues.iter().any(|u| {
+                                u.is_local
+                                    && self
+                                        .cur_ref()
+                                        .locals
+                                        .iter()
+                                        .rev()
+                                        .find(|l| l.reg == u.index)
+                                        .is_some_and(|l| {
+                                            !l.name.starts_with("__perlrs_clexsub_")
+                                                && !l.name.starts_with("__perlrs_cstate_")
+                                        })
+                            });
+                            if !has_real_local_upval {
+                                let existing = self.cur().alloc_reg();
+                                self.emit_load_scalar_var(lex_alias, existing, line);
+                                let def_r = self.cur().alloc_reg();
+                                self.cur().sub.emit(Op::IsDefined { dst: def_r, src: existing }, line);
+                                let j = self.cur().sub.emit(Op::JumpIfTrue { cond: def_r, target: 0 }, line);
+                                self.cur().free_to(existing);
+                                Some(j)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
+                    } else if is_state_lexsub
+                        && self.stack.len() >= 2
+                        && !self.subs[fid as usize].upvalues.is_empty()
+                    {
+                        let uid = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
+                        let init_sym = self.interner.intern(&format!("__perlrs_statesub_init_{}", uid));
+                        let flag_r = self.cur().alloc_reg();
+                        self.cur().sub.emit(
+                            Op::LoadGlobal {
+                                dst: flag_r,
+                                sigil: GlobalSigil::Scalar,
+                                pkg,
+                                name: init_sym,
+                            },
+                            line,
+                        );
+                        let j = self.cur().sub.emit(Op::JumpIfTrue { cond: flag_r, target: 0 }, line);
+                        let one_idx = self.cur().sub.add_const_val(Value::ONE);
+                        self.cur().sub.emit(Op::LoadConst { dst: flag_r, idx: one_idx }, line);
+                        self.cur().sub.emit(
+                            Op::StoreGlobal {
+                                sigil: GlobalSigil::Scalar,
+                                pkg,
+                                name: init_sym,
+                                src: flag_r,
+                            },
+                            line,
+                        );
+                        self.cur().free_to(flag_r);
+                        Some(j)
                     } else {
                         None
                     };
@@ -15346,16 +15390,25 @@ impl<'a> Compiler<'a> {
                 }
                 let a = self.cur().alloc_reg();
                 let b = self.cur().alloc_reg();
-                let rhs_first_multiconcat = op == BinOp::ConcatAssign
+                let rhs_first_multiconcat = (op == BinOp::ConcatAssign
                     && self.has_tie
                     && matches!(
                         &rhs.kind,
                         ExprKind::InterpStr(parts) if parts.len() >= 3
-                    )
+                    ))
                     || (op == BinOp::ConcatAssign
                         && self.has_tie
                         && matches!(&rhs.kind, ExprKind::Binary { op: BinOp::Concat, .. }));
-                if rhs_first_multiconcat {
+                let rhs_first_scalar_lhs = matches!(
+                    &lhs.kind,
+                    ExprKind::Var { sigil: VarSigil::Scalar, name: lhs_name }
+                        if !matches!(
+                            &rhs.kind,
+                            ExprKind::Var { sigil: VarSigil::Scalar, name: rhs_name }
+                                if rhs_name == lhs_name
+                        )
+                );
+                if rhs_first_multiconcat || rhs_first_scalar_lhs {
                     self.compile_expr(rhs, Context::Scalar, b)?;
                     self.compile_expr(lhs, Context::Scalar, a)?;
                 } else {
@@ -18743,6 +18796,74 @@ impl<'a> Compiler<'a> {
                     flatten_comma_expr(rhs, out);
                 }
                 _ => out.push(e),
+            }
+        }
+
+        if let ExprKind::Binary { op: BinOp::Assign, lhs, rhs } = &v.kind {
+            if let ExprKind::Deref { sigil: VarSigil::Scalar, operand: inner } = &lhs.kind {
+                let mark = self.cur().next_reg;
+                let val_r = self.cur().alloc_reg();
+                self.compile_expr(rhs, Context::Scalar, val_r)?;
+                let ref_r = self.cur().alloc_reg();
+                self.compile_expr(inner, Context::Scalar, ref_r)?;
+                let kr = self.cur().alloc_reg();
+                self.cur().sub.emit(Op::LoadUndef { dst: kr }, line);
+                self.cur().sub.emit(
+                    Op::IndexSet {
+                        target: ref_r,
+                        key: kr,
+                        val: val_r,
+                        is_hash: false,
+                    },
+                    line,
+                );
+                self.cur().free_to(kr);
+                let lvr = self.cur().alloc_reg();
+                self.cur().sub.emit(Op::LoadLvalueCtx { dst: lvr }, line);
+                let j_rval = self.cur().sub.emit(Op::JumpIfFalse { cond: lvr, target: 0 }, line);
+                self.cur().free_to(lvr);
+                let rt = self.cur().alloc_reg();
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(Op::PushList { src: ref_r }, line);
+                self.cur().sub.emit(
+                    Op::CallBuiltin {
+                        dst: rt,
+                        id: BuiltinId::Ref as u16,
+                        fh_reg: u16::MAX,
+                        ctx: Context::Scalar,
+                    },
+                    line,
+                );
+                let j_sym = self.cur().sub.emit(Op::JumpIfFalse { cond: rt, target: 0 }, line);
+                self.cur().sub.emit(Op::Move { dst, src: ref_r }, line);
+                let j_lv_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let sym_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_sym, sym_pc);
+                self.cur().sub.emit(
+                    Op::Deref {
+                        dst: rt,
+                        src: ref_r,
+                        sigil: GlobalSigil::Scalar,
+                    },
+                    line,
+                );
+                self.cur().sub.emit(Op::MakeScalarRef { dst, src: rt }, line);
+                let lv_done_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_lv_done, lv_done_pc);
+                self.cur().free_to(rt);
+                if drain {
+                    self.cur().sub.emit(Op::DrainDestroys, line);
+                }
+                self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: false }, line);
+                let rval_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_rval, rval_pc);
+                self.cur().sub.emit(Op::Move { dst, src: val_r }, line);
+                self.cur().free_to(mark);
+                if drain {
+                    self.cur().sub.emit(Op::DrainDestroys, line);
+                }
+                self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: false }, line);
+                return Ok(());
             }
         }
 
@@ -30064,13 +30185,16 @@ impl Compiler<'_> {
         if is_decl_stmt {
             return Ok(());
         }
-        if let StmtKind::Foreach { body, .. } = &cur.kind {
+        if let StmtKind::Foreach { var, body, .. } = &cur.kind {
+            let var_is_decl = matches!(var.as_ref().map(|v| &v.kind), Some(ExprKind::Decl { .. }));
             for bs in body {
                 if let StmtKind::SubDef { name, .. } = &bs.kind {
                     if name.starts_with("__perlrs_lexsub_") {
                         let (lpkg, lsym) = self.split_qualified(name);
                         let bs_ptr = bs as *const Stmt as usize;
-                        if self.sub_decl_protos.contains_key(&(lpkg, lsym))
+                        let hoist_state_in_for =
+                            name.starts_with("__perlrs_lexsub_s") && !var_is_decl;
+                        if (self.sub_decl_protos.contains_key(&(lpkg, lsym)) || hoist_state_in_for)
                             && !self.hoisted_lexsub_defs.contains(&bs_ptr)
                         {
                             self.compile_stmt(bs, Context::Void, dst)?;
@@ -30141,6 +30265,62 @@ impl Compiler<'_> {
                     };
                     self.compile_warnings.push(msg);
                 }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn emit_state_lexsub_not_shared_warns_cold(&mut self, fid: u32, body: &[Stmt], def_line: u32) {
+        let upvals = self.subs[fid as usize].upvalues.clone();
+        let mut warned: Vec<String> = Vec::new();
+        for mut u in upvals {
+            let mut depth = self.stack.len() - 1;
+            let resolved = loop {
+                if u.is_local {
+                    if depth == 0 {
+                        break None;
+                    }
+                    let found = self.stack[depth]
+                        .locals
+                        .iter()
+                        .rev()
+                        .find(|l| l.reg == u.index)
+                        .map(|l| (l.sigil, l.name.clone()));
+                    break found;
+                }
+                if depth == 0 {
+                    break None;
+                }
+                let parent_uvs = &self.stack[depth].sub.upvalues;
+                if let Some(&next_u) = parent_uvs.get(u.index as usize) {
+                    u = next_u;
+                    depth -= 1;
+                } else {
+                    break None;
+                }
+            };
+            let Some((sigil, vname)) = resolved else {
+                continue;
+            };
+            if vname.starts_with("__perlrs_clexsub_") || vname.starts_with("__perlrs_cstate_") {
+                continue;
+            }
+            let sig_ch = match sigil {
+                VarSigil::Scalar => "$",
+                VarSigil::Array => "@",
+                VarSigil::Hash => "%",
+                _ => "$",
+            };
+            let label = format!("{}{}", sig_ch, vname);
+            if !warned.contains(&label) {
+                warned.push(label.clone());
+                let wline = find_first_var_ref_line_in_stmts(body, sigil, &vname).unwrap_or(def_line);
+                self.compile_warnings.push(format!(
+                    "Variable \"{}\" will not stay shared at {} line {}.\n",
+                    label, self.current_file, wline
+                ));
             }
         }
     }
@@ -30264,6 +30444,83 @@ impl Compiler<'_> {
             self.cur().free_to(cr);
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn find_first_var_ref_line_in_stmts(stmts: &[Stmt], sigil: VarSigil, name: &str) -> Option<u32> {
+    fn walk_e(e: &Expr, sigil: VarSigil, name: &str) -> Option<u32> {
+        match &e.kind {
+            ExprKind::Var { sigil: s, name: n } if *s == sigil && n == name => Some(e.line),
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand, .. }
+            | ExprKind::Return(Some(operand))
+            | ExprKind::UndefTarget(operand) => walk_e(operand, sigil, name),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                walk_e(lhs, sigil, name).or_else(|| walk_e(rhs, sigil, name))
+            }
+            ExprKind::Ternary { cond, then_expr, else_expr } => walk_e(cond, sigil, name)
+                .or_else(|| walk_e(then_expr, sigil, name))
+                .or_else(|| walk_e(else_expr, sigil, name)),
+            ExprKind::Call { callee, args, .. } => walk_e(callee, sigil, name)
+                .or_else(|| args.iter().find_map(|a| walk_e(a, sigil, name))),
+            ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+                xs.iter().find_map(|x| walk_e(x, sigil, name))
+            }
+            ExprKind::InterpStr(parts) => parts.iter().find_map(|p| match p {
+                InterpPart::Expr(ex) => walk_e(ex, sigil, name),
+                _ => None,
+            }),
+            ExprKind::Index { target, index, .. } => {
+                walk_e(target, sigil, name).or_else(|| walk_e(index, sigil, name))
+            }
+            ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) | ExprKind::AnonSub { body: bs, .. } => {
+                find_first_var_ref_line_in_stmts(bs, sigil, name)
+            }
+            _ => None,
+        }
+    }
+    for s in stmts {
+        let found = match &s.kind {
+            StmtKind::Expr(e) => walk_e(e, sigil, name),
+            StmtKind::Block(bs) | StmtKind::Package { block: Some(bs), .. } => {
+                find_first_var_ref_line_in_stmts(bs, sigil, name)
+            }
+            StmtKind::If { cond, then_block, elsifs, else_block }
+            | StmtKind::Unless { cond, then_block, elsifs, else_block } => walk_e(cond, sigil, name)
+                .or_else(|| find_first_var_ref_line_in_stmts(then_block, sigil, name))
+                .or_else(|| {
+                    elsifs.iter().find_map(|(c, b)| {
+                        walk_e(c, sigil, name)
+                            .or_else(|| find_first_var_ref_line_in_stmts(b, sigil, name))
+                    })
+                })
+                .or_else(|| {
+                    else_block
+                        .as_deref()
+                        .and_then(|b| find_first_var_ref_line_in_stmts(b, sigil, name))
+                }),
+            StmtKind::While { cond, body, .. } => {
+                walk_e(cond, sigil, name).or_else(|| find_first_var_ref_line_in_stmts(body, sigil, name))
+            }
+            StmtKind::Foreach { list, body, .. } => {
+                walk_e(list, sigil, name).or_else(|| find_first_var_ref_line_in_stmts(body, sigil, name))
+            }
+            StmtKind::Modifier { stmt, expr, .. } => {
+                find_first_var_ref_line_in_stmts(std::slice::from_ref(stmt.as_ref()), sigil, name)
+                    .or_else(|| walk_e(expr, sigil, name))
+            }
+            StmtKind::Labeled { stmt, .. } => {
+                find_first_var_ref_line_in_stmts(std::slice::from_ref(stmt.as_ref()), sigil, name)
+            }
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }
 
 #[cold]
