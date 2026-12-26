@@ -164,6 +164,7 @@ impl VmHotExt for Vm {
                 let disable_jit = self.disable_jit;
                 let isa_epoch = self.isa_epoch;
                 let has_overloads = !self.overloads.is_empty() || self.taint_mode != 0;
+                let has_malformed_utf8 = Self::has_malformed_utf8_strs();
                 let has_tied_scalars = !self.tied_scalars.is_empty();
                 let readonly_ids = &self.readonly_ids;
                 let has_lvalue_substr = self.has_lvalue_substr;
@@ -1931,6 +1932,7 @@ impl VmHotExt for Vm {
                             if ctx != Context::List
                                 && !vm_uses_match_vars
                                 && !has_overloads
+                                && !has_malformed_utf8
                                 && (local_marks.len() <= match_saved_depth || last_captures.len == 0) =>
                         {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
@@ -2024,6 +2026,7 @@ impl VmHotExt for Vm {
                             if ctx != Context::List
                                 && !vm_uses_match_vars
                                 && !has_overloads
+                                && !has_malformed_utf8
                                 && (local_marks.len() <= match_saved_depth || last_captures.len == 0) =>
                         {
                             let scope_saved = local_marks.len() <= match_saved_depth;
@@ -2080,11 +2083,11 @@ impl VmHotExt for Vm {
                             }
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
-                            // Zero-copy in-place append: `$s .= $short` when `dst == a` and `rc == 1`!
-                            if dst == a {
+                            // Zero-copy in-place append: `$s .= $rhs` / `$s = $s . $rhs` when `dst == a` and `rc == 1`!
+                            if dst == a && a != b && va.is_heap() {
                                 if let Some((bb, bl)) = vb.as_small_str() {
                                     if let Some(aid) = va.as_heap() {
-                                        if heap.rc_of(aid) == 1 {
+                                        if heap.rc_of(aid) == 1 && bb[..bl].is_ascii() {
                                             if let Some(HeapObj::Str(ref mut s)) = heap.get_mut(aid) {
                                                 *ascii_str_cache = None;
                                                 let old_cap = s.capacity();
@@ -2097,6 +2100,13 @@ impl VmHotExt for Vm {
                                             }
                                         }
                                     }
+                                } else if fast_concat_inplace_same_dst_heap(
+                                    heap,
+                                    ascii_str_cache,
+                                    va,
+                                    vb,
+                                ) {
+                                    continue;
                                 }
                             }
                             // Ultra-fast path: (0..=5-byte TAG_SSTR) . (non-negative inline int) -> packed <= 6-byte TAG_SSTR using D2!
@@ -2119,6 +2129,24 @@ impl VmHotExt for Vm {
                                 && ((frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on)
                             {
                                 break Some(cur_op);
+                            }
+                            if dst != a && a != b && va.is_heap() {
+                                if fast_concat_inplace_move(
+                                    heap,
+                                    regs,
+                                    ops,
+                                    &mut ip,
+                                    frames[fidx].base_reg,
+                                    pos_map,
+                                    ascii_str_cache,
+                                    dst,
+                                    a,
+                                    va,
+                                    vb,
+                                    None,
+                                ) {
+                                    continue;
+                                }
                             }
                             if fast_concat_stack_buf(heap, regs, ascii_str_cache, dst, a, b, va, vb) {
                                 continue;
@@ -2160,6 +2188,24 @@ impl VmHotExt for Vm {
                                 && ((frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on)
                             {
                                 break Some(cur_op);
+                            }
+                            if is_suffix && dst != src && vb.is_heap() {
+                                if fast_concat_inplace_move(
+                                    heap,
+                                    regs,
+                                    ops,
+                                    &mut ip,
+                                    frames[fidx].base_reg,
+                                    pos_map,
+                                    ascii_str_cache,
+                                    dst,
+                                    src,
+                                    vb,
+                                    Value::UNDEF,
+                                    Some(sub.const_strs[str_idx as usize].as_bytes()),
+                                ) {
+                                    continue;
+                                }
                             }
                             if let Some(nv) = fast_concat_const_str(
                                 heap,
@@ -4968,6 +5014,167 @@ fn hash_exists_non_small_key(heap: &Heap, tid: GcId, kv: Value) -> Option<bool> 
 }
 
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+fn fast_concat_inplace_same_dst_heap(
+    heap: &mut Heap,
+    ascii_str_cache: &mut Option<(GcId, u32, usize)>,
+    va: Value,
+    vb: Value,
+) -> bool {
+    let Some(aid) = va.as_heap() else {
+        return false;
+    };
+    let Some(bid) = vb.as_heap() else {
+        return false;
+    };
+    if aid == bid || heap.rc_of(aid) != 1 {
+        return false;
+    }
+    let Some(HeapObj::Str(ref s)) = heap.get(bid) else {
+        return false;
+    };
+    if !s.is_ascii() {
+        return false;
+    }
+    let tail = s.as_str();
+    // SAFETY: `bid != aid` and `heap.append_str_in_place` only mutates slot `aid`.
+    let tail_detached = unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(tail.as_ptr(), tail.len()))
+    };
+    let Some((is_ascii, new_len)) = heap.append_str_in_place(aid, tail_detached) else {
+        return false;
+    };
+    if is_ascii {
+        *ascii_str_cache = Some((aid, heap.slot_gen(aid), new_len));
+    } else if ascii_str_cache.is_some_and(|(cid, _, _)| cid == aid) {
+        *ascii_str_cache = None;
+    }
+    true
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[allow(clippy::too_many_arguments)]
+fn fast_concat_inplace_move(
+    heap: &mut Heap,
+    regs: &mut [Value],
+    ops: &[Op],
+    ip: &mut usize,
+    base: usize,
+    pos_map: &mut PosTable,
+    ascii_str_cache: &mut Option<(GcId, u32, usize)>,
+    dst: Reg,
+    lhs_reg: Reg,
+    va: Value,
+    vb: Value,
+    const_rhs: Option<&[u8]>,
+) -> bool {
+    let Some(aid) = va.as_heap() else {
+        return false;
+    };
+    if heap.rc_of(aid) != 1 || !matches!(heap.get(aid), Some(HeapObj::Str(_))) {
+        return false;
+    }
+    let next_ip = *ip;
+    if !matches!(
+        ops.get(next_ip),
+        Some(Op::Move { dst: mv_dst, src: mv_src }) if *mv_dst == lhs_reg && *mv_src == dst
+    ) {
+        return false;
+    }
+    let mut sbuf = [0u8; 8];
+    let rhs_str: &str = if let Some(cb) = const_rhs {
+        if !cb.is_ascii() {
+            return false;
+        }
+        unsafe { std::str::from_utf8_unchecked(cb) }
+    } else if let Some((bb, bl)) = vb.as_small_str() {
+        if !bb[..bl].is_ascii() {
+            return false;
+        }
+        sbuf[..bl].copy_from_slice(&bb[..bl]);
+        unsafe { std::str::from_utf8_unchecked(&sbuf[..bl]) }
+    } else if let Some(bid) = vb.as_heap() {
+        if bid == aid {
+            return false;
+        }
+        let Some(HeapObj::Str(ref s)) = heap.get(bid) else {
+            return false;
+        };
+        if !s.is_ascii() {
+            return false;
+        }
+        let tail = s.as_str();
+        // SAFETY: `bid != aid` and `heap.append_str_in_place` only mutates slot `aid`.
+        let tail_ptr = tail.as_ptr();
+        let tail_len = tail.len();
+        let tail_detached = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(tail_ptr, tail_len)) };
+        let Some((is_ascii, new_len)) = heap.append_str_in_place(aid, tail_detached) else {
+            return false;
+        };
+        if !pos_map.is_empty() {
+            pos_map.remove(&PosKey::Local(base + lhs_reg as usize));
+        }
+        if is_ascii {
+            *ascii_str_cache = Some((aid, heap.slot_gen(aid), new_len));
+        } else if ascii_str_cache.is_some_and(|(cid, _, _)| cid == aid) {
+            *ascii_str_cache = None;
+        }
+        if matches!(ops.get(next_ip + 1), Some(Op::ClearReg { reg }) if *reg == dst) {
+            let slot = &mut regs[dst as usize];
+            let old = *slot;
+            if old.is_heap() {
+                *slot = Value::UNDEF;
+                heap.release(old);
+            }
+            *ip = next_ip + 2;
+        } else {
+            heap.retain(va);
+            let slot = &mut regs[dst as usize];
+            let old = *slot;
+            *slot = va;
+            if old.is_heap() {
+                heap.release(old);
+            }
+            *ip = next_ip + 1;
+        }
+        return true;
+    } else {
+        return false;
+    };
+    let Some((is_ascii, new_len)) = heap.append_str_in_place(aid, rhs_str) else {
+        return false;
+    };
+    if !pos_map.is_empty() {
+        pos_map.remove(&PosKey::Local(base + lhs_reg as usize));
+    }
+    if is_ascii {
+        *ascii_str_cache = Some((aid, heap.slot_gen(aid), new_len));
+    } else if ascii_str_cache.is_some_and(|(cid, _, _)| cid == aid) {
+        *ascii_str_cache = None;
+    }
+    if matches!(ops.get(next_ip + 1), Some(Op::ClearReg { reg }) if *reg == dst) {
+        let slot = &mut regs[dst as usize];
+        let old = *slot;
+        if old.is_heap() {
+            *slot = Value::UNDEF;
+            heap.release(old);
+        }
+        *ip = next_ip + 2;
+    } else {
+        heap.retain(va);
+        let slot = &mut regs[dst as usize];
+        let old = *slot;
+        *slot = va;
+        if old.is_heap() {
+            heap.release(old);
+        }
+        *ip = next_ip + 1;
+    }
+    true
+}
+
+#[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 #[allow(clippy::too_many_arguments)]
 fn fast_concat_stack_buf(
@@ -4984,6 +5191,9 @@ fn fast_concat_stack_buf(
     if let Some(len_a) = write_val_fast(va, heap, &mut stack) {
         if let Some(len_b) = write_val_fast(vb, heap, &mut stack[len_a..]) {
             let total = len_a + len_b;
+            if !stack[..total].is_ascii() {
+                return false;
+            }
             let s = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
             if total > 6 && dst != b {
                 if let Some(did) = regs[dst as usize].as_heap() {
@@ -7556,14 +7766,25 @@ fn fast_substr_2_or_3(heap: &mut Heap, list_buf: &mut Vec<Value>) -> Option<Valu
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn fast_concat_const_str(heap: &mut Heap, affix: &[u8], vb: Value, is_suffix: bool) -> Option<Value> {
     let mut sbuf = [0u8; 8];
+    if !affix.is_ascii() {
+        return None;
+    }
     let slen = if vb.is_undef() {
         0
     } else if let Some((b, l)) = vb.as_small_str() {
+        if !b[..l].is_ascii() {
+            return None;
+        }
         sbuf[..l].copy_from_slice(&b[..l]);
         l
     } else if let Some(sid) = vb.as_heap() {
         match heap.get(sid) {
-            Some(HeapObj::Str(s)) => s.len(),
+            Some(HeapObj::Str(s)) => {
+                if !s.is_ascii() {
+                    return None;
+                }
+                s.len()
+            }
             _ => return None,
         }
     } else {
