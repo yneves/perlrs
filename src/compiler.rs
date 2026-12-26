@@ -10,7 +10,7 @@ use crate::value::{Value, INT48_MAX, INT48_MIN};
 
 static NEXT_COMPILER_AUX_ID: AtomicU64 = AtomicU64::new(1);
 
-const WARN_AMBIGUOUS: u32 = 1 << 24;
+const WARN_AMBIGUOUS: u32 = warn_flags::AMBIGUOUS;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ConstLexicalStatus {
@@ -13889,8 +13889,7 @@ impl<'a> Compiler<'a> {
                 }
                 match &target.kind {
                     ExprKind::Var { sigil: VarSigil::Array, name } => {
-                        // NOTE: Keep `@INC` on legacy order until `stdlib.rs:173` stops gating built-in pragmas on `a.len() <= 1`.
-                        if matches!(kind, DeclKind::Local) && name != "INC" {
+                        if matches!(kind, DeclKind::Local) {
                             return self.compile_assign_local_array_cold(*kind, target, name, rhs, ctx, dst, line);
                         }
                         let is_my_local = matches!(kind, DeclKind::My)
