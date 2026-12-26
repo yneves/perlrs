@@ -14019,6 +14019,12 @@ fn perl_pack_slice(
         }
         if !tmp_bytes.is_empty() {
             if *u0_mode {
+                if std::str::from_utf8(&tmp_bytes).is_err() {
+                    let mut p = 0usize;
+                    while p < tmp_bytes.len() {
+                        let _ = decode_one_perl_utf8(vm, &tmp_bytes, &mut p);
+                    }
+                }
                 promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
                 push_u0_raw_bytes_to_chars(&tmp_bytes, out_chars);
             } else if *is_utf8 {

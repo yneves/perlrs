@@ -2458,14 +2458,14 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "_bucket_info", hash_util_bucket_info, false);
             register_native(vm, pkg, "lock_keys", hash_util_noop, false);
             register_native(vm, pkg, "unlock_keys", hash_util_noop, false);
-            register_native(vm, pkg, "lock_hash", hash_util_noop, false);
-            register_native(vm, pkg, "unlock_hash", hash_util_noop, false);
+            register_native(vm, pkg, "lock_hash", hash_util_lock_hash, false);
+            register_native(vm, pkg, "unlock_hash", hash_util_unlock_hash, false);
             register_native(vm, pkg, "lock_ref_keys", hash_util_noop, false);
             register_native(vm, pkg, "unlock_ref_keys", hash_util_noop, false);
-            register_native(vm, pkg, "lock_hashref", hash_util_noop, false);
-            register_native(vm, pkg, "unlock_hashref", hash_util_noop, false);
-            register_native(vm, pkg, "lock_value", hash_util_noop, false);
-            register_native(vm, pkg, "unlock_value", hash_util_noop, false);
+            register_native(vm, pkg, "lock_hashref", hash_util_lock_hash, false);
+            register_native(vm, pkg, "unlock_hashref", hash_util_unlock_hash, false);
+            register_native(vm, pkg, "lock_value", hash_util_lock_value, false);
+            register_native(vm, pkg, "unlock_value", hash_util_unlock_value, false);
             register_native(vm, pkg, "lock_ref_value", hash_util_noop, false);
             register_native(vm, pkg, "unlock_ref_value", hash_util_noop, false);
             register_native(vm, pkg, "_hash_seed", hash_util_hash_seed, false);
@@ -7590,6 +7590,78 @@ fn hash_util_noop(_vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn hash_util_lock_hash_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
+        let keys: Vec<String> = match vm.heap.get(hid) {
+            Some(HeapObj::Hash(hm)) => hm.keys_vec(),
+            _ => Vec::new(),
+        };
+        let gen = vm.heap.gen_of(hid);
+        if lock {
+            for k in keys {
+                vm.readonly_hash_keys.insert((hid, gen, k));
+            }
+        } else {
+            for k in keys {
+                vm.readonly_hash_keys.remove(&(hid, gen, k));
+            }
+        }
+    }
+    Ok(v)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn hash_util_lock_hash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    hash_util_lock_hash_impl(vm, args, true)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn hash_util_unlock_hash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    hash_util_lock_hash_impl(vm, args, false)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn hash_util_lock_value_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let kv = args.get(1).copied().unwrap_or(Value::UNDEF);
+    if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
+        if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
+            let k = kv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let gen = vm.heap.gen_of(hid);
+            if lock {
+                vm.readonly_hash_keys.insert((hid, gen, k));
+            } else {
+                vm.readonly_hash_keys.remove(&(hid, gen, k));
+            }
+        }
+    }
+    Ok(v)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn hash_util_lock_value(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    hash_util_lock_value_impl(vm, args, true)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn hash_util_unlock_value(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    hash_util_lock_value_impl(vm, args, false)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     if !v.is_defined(&vm.heap) {
@@ -7601,11 +7673,19 @@ fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     }
     let was_utf8 = is_utf8_flagged(vm, cur);
     let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let mut malformed_reason: Option<&'static str> = None;
     let on_str = if !was_utf8 && !s.is_ascii() {
         let raw = perl_str_to_raw_bytes(&s, false);
         match String::from_utf8(raw) {
             Ok(decoded) => decoded,
-            Err(_) => s,
+            Err(e) => {
+                malformed_reason = Some(if e.utf8_error().error_len().is_none() {
+                    "unexpected end of string"
+                } else {
+                    "unexpected continuation byte"
+                });
+                s
+            }
         }
     } else {
         s
@@ -7613,6 +7693,9 @@ fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     let sid = vm.heap.alloc(HeapObj::Str(on_str));
     if let Some(slot) = vm.heap.slot_mut(sid) {
         slot.header.ascii_state = 2;
+    }
+    if let Some(reason) = malformed_reason {
+        vm.record_malformed_utf8_str_cold(sid, reason);
     }
     let nv = Value::from_heap(sid);
     mark_utf8_str_val(vm, nv);
@@ -7625,6 +7708,9 @@ fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     } else {
         vm.heap.release(nv);
         mark_utf8_str_val(vm, cur);
+        if let (Some(reason), Some(cur_id)) = (malformed_reason, cur.as_heap()) {
+            vm.record_malformed_utf8_str_cold(cur_id, reason);
+        }
     }
     Ok(if was_utf8 { Value::ONE } else { Value::FALSE })
 }
