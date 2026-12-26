@@ -537,6 +537,9 @@ impl Lexer {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn skip_pod_if_at_bol(&mut self) -> bool {
         if self.peek() == Some('=') {
             if let Some(next) = self.peek_at(1) {
@@ -2171,6 +2174,47 @@ impl Lexer {
 
     fn lex_number(&mut self, expect: bool) -> Result<TokenKind, String> {
         let start = self.pos;
+        if self.begin_overload_const.is_none()
+            && self.prev_word.as_deref() != Some("require")
+            && matches!(self.peek(), Some('0'..='9'))
+        {
+            let first = self.peek().unwrap();
+            let mut val: u64 = (first as u8 - b'0') as u64;
+            let mut digits = 1usize;
+            self.bump();
+            let mut ok_fast = true;
+            if first == '0' {
+                if matches!(self.peek(), Some('0'..='9' | 'x' | 'X' | 'b' | 'B' | 'o' | 'O' | '_')) {
+                    ok_fast = false;
+                }
+            } else {
+                while let Some(c @ '0'..='9') = self.peek() {
+                    if digits >= 18 {
+                        ok_fast = false;
+                        break;
+                    }
+                    val = val * 10 + (c as u8 - b'0') as u64;
+                    digits += 1;
+                    self.bump();
+                }
+            }
+            if ok_fast {
+                match self.peek() {
+                    Some('.' | 'e' | 'E' | 'p' | 'P' | '_') => {}
+                    Some(c) if c.is_ascii_alphabetic() => {}
+                    _ => return Ok(TokenKind::Int(val as i64)),
+                }
+            }
+            self.pos = start;
+        }
+        self.lex_number_slow_cold(expect)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn lex_number_slow_cold(&mut self, expect: bool) -> Result<TokenKind, String> {
+        let start = self.pos;
         if self.peek() == Some('0') {
             match self.peek_at(1) {
                 Some('x') | Some('X') => {
@@ -3306,6 +3350,9 @@ impl Lexer {
         Ok(TokenKind::Ident(word))
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn skip_ws_and_comments_no_heredoc(&mut self) {
         loop {
             while let Some(c) = self.peek() {
@@ -3588,6 +3635,9 @@ impl Lexer {
         ))
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_delimited_raw(
         &mut self,
         open: char,
@@ -4120,6 +4170,9 @@ impl Lexer {
         Err(format!("Search pattern not terminated at line {}", start_line))
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_until_delim(&mut self, close: char, keep_escapes: bool) -> Result<String, String> {
         let start_line = self.line;
         let mut out = String::new();
@@ -4153,6 +4206,9 @@ impl Lexer {
         Err(format!("Unterminated delimiter starting at line {}", start_line))
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_regex_literal(&mut self) -> Result<(String, String), String> {
         let rx_line = self.line;
         let pattern = self.read_delimited_regex_body('/', '/', false)?;
@@ -4177,6 +4233,9 @@ impl Lexer {
         flags
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn looks_like_heredoc(&self) -> bool {
         let mut i = self.pos + 2;
         if self.chars.get(i) == Some(&'~') {
@@ -4574,6 +4633,9 @@ pub fn tokenize_interp_regex(raw: &str) -> Vec<RawInterpPart> {
     tokenize_interp_impl(raw, true)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn looks_like_regex_char_class(inner: &[char]) -> bool {
     if inner.is_empty() {
         return true;
@@ -4592,6 +4654,9 @@ fn looks_like_regex_char_class(inner: &[char]) -> bool {
     false
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
     let chars: Vec<char> = raw.chars().collect();
     let mut parts = Vec::new();

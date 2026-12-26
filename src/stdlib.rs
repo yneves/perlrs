@@ -108,6 +108,9 @@ pub fn mark_utf8_str_val(vm: &Vm, v: Value) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn is_utf8_flagged(vm: &Vm, v: Value) -> bool {
     let inner = if let Some(id) = v.as_heap() {
         if let Some(HeapObj::ScalarCell(x)) = vm.heap.get(id) {
@@ -246,12 +249,14 @@ fn io_file_autoload(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Val
 /// Load a module via `use` / `no` / `require`.
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 pub fn require_module(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
     load_module_inner(vm, mod_name, false, None, SymId::MAIN, false)
 }
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 pub fn load_module(
     vm: &mut Vm,
     mod_name: &str,
@@ -262,6 +267,9 @@ pub fn load_module(
     load_module_inner(vm, mod_name, negated, args, caller_pkg, true)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn load_module_inner(
     vm: &mut Vm,
     mod_name: &str,
@@ -801,6 +809,9 @@ pub(crate) fn find_file_in_inc(vm: &Vm, rel: &str) -> Option<String> {
     find_in_inc(vm, rel)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn find_in_inc(vm: &Vm, rel: &str) -> Option<String> {
     let inc_id = vm.get_global_array_opt(SymId::MAIN, SymId::INC)?;
     let dirs: Vec<String> = match vm.heap.get(inc_id) {
@@ -841,6 +852,7 @@ fn find_in_inc(vm: &Vm, rel: &str) -> Option<String> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Value]) {
     let names: Vec<String> = if requested.is_empty() {
         if let Some(exp_id) = vm.get_global_array_opt(from_pkg, SymId::EXPORT) {
@@ -959,6 +971,9 @@ fn register_const(vm: &mut Vm, pkg: SymId, name: &str, val: Value, default_expor
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn register_export_tag(vm: &mut Vm, pkg: SymId, tag: &str, names: &[&str]) {
     let mut vals = Vec::with_capacity(names.len());
     for &n in names {
@@ -3452,6 +3467,9 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
 // Exporter
 // =========================================================================
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
 fn exporter_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() {
         return Ok(Value::ONE);
@@ -13492,7 +13510,9 @@ fn snapshot_vm_for_thread(
     let attr_registry: Vec<((u32, u32), Vec<String>)> = ATTR_REGISTRY.with(|map| {
         map.borrow()
             .iter()
-            .filter(|(&(va, gid, g), _)| va == vm_addr && vm.heap.is_alive_gen(GcId(gid), g))
+            .filter(|(&(va, gid, g), _)| {
+                va == vm_addr && (gid == u32::MAX || vm.heap.is_alive_gen(GcId(gid), g))
+            })
             .map(|(&(_, gid, g), attrs)| ((gid, g), attrs.clone()))
             .collect()
     });
@@ -14658,6 +14678,7 @@ fn threads_os_list_tids_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> V
 #[cfg(target_arch = "wasm32")]
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn threads_call_impl_wasm(
     vm: &mut Vm,
     impl_name: &str,
@@ -16459,9 +16480,23 @@ fn attributes_get(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value
     });
     let mut attrs: Vec<String> = reg_attrs
         .iter()
-        .filter(|a| a.as_str() != "!lvalue")
+        .filter(|a| a.as_str() != "!lvalue" && a.as_str() != "!method")
         .cloned()
         .collect();
+    if !reg_attrs.iter().any(|a| a == "!method") && !attrs.iter().any(|a| a == "method") {
+        if let Some(HeapObj::Closure { func_id, .. }) = vm.heap.get(tid) {
+            if *func_id != u32::MAX && (*func_id & 0x8000_0000) == 0 {
+                let has_func_method = ATTR_REGISTRY.with(|reg| {
+                    reg.borrow()
+                        .get(&(vm_addr, u32::MAX, *func_id))
+                        .is_some_and(|v| v.iter().any(|a| a == "method"))
+                });
+                if has_func_method {
+                    attrs.push("method".to_owned());
+                }
+            }
+        }
+    }
     if attributes_sub_has_lvalue(vm, tid, &reg_attrs) && !attrs.iter().any(|a| a == "lvalue") {
         attrs.push("lvalue".to_owned());
     }
@@ -16624,15 +16659,39 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                             continue;
                         }
                         ("method", None) => {
+                            let named_func_id = match vm.heap.get(tid) {
+                                Some(HeapObj::Closure { func_id, .. })
+                                    if *func_id != u32::MAX && (*func_id & 0x8000_0000) == 0 =>
+                                {
+                                    vm.subs
+                                        .get(*func_id as usize)
+                                        .filter(|s| {
+                                            s.name != SymId::EMPTY
+                                                && vm.interner.resolve(s.name) != "__anon__"
+                                        })
+                                        .map(|_| *func_id)
+                                }
+                                _ => None,
+                            };
                             ATTR_REGISTRY.with(|reg| {
                                 let mut map = reg.borrow_mut();
                                 let entry = map.entry((vm_addr, tid.0, gen)).or_default();
                                 if !negated {
+                                    entry.retain(|x| x != "!method");
                                     if !entry.iter().any(|x| x == "method") {
                                         entry.push("method".to_owned());
                                     }
+                                    if let Some(fid) = named_func_id {
+                                        let fentry = map.entry((vm_addr, u32::MAX, fid)).or_default();
+                                        if !fentry.iter().any(|x| x == "method") {
+                                            fentry.push("method".to_owned());
+                                        }
+                                    }
                                 } else {
                                     entry.retain(|x| x != "method");
+                                    if !entry.iter().any(|x| x == "!method") {
+                                        entry.push("!method".to_owned());
+                                    }
                                 }
                             });
                             continue;
