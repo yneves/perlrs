@@ -3453,3 +3453,34 @@ fn wave2_round2_verifier_gaps_and_parity() {
         "#,
     );
 }
+
+#[test]
+fn wave2_round3_tz_nul_and_coderef_lvalue() {
+    assert_matches_perl(
+        "wave2_round3_tz_nul_and_coderef_lvalue",
+        r#"
+            use strict;
+            use warnings;
+
+            # GAP-08: $ENV{TZ} with embedded NUL matches perl v5.34.1 without aborting
+            my $tz_nul = do { local $ENV{TZ} = "EST\0foo"; scalar localtime(0) };
+            my $tz_utc = do { local $ENV{TZ} = "UTC\0bar"; scalar localtime(0) };
+
+            # GAP-06: coderef :lvalue subs returning substr/vec via &$code() and $code->()
+            my $val = "hello";
+            my $pie = sub :lvalue { substr($val, 1, 3) };
+            &$pie() = "A";
+            my $after_amp = $val;
+            $val = "world";
+            $pie->() = "B";
+            my $after_arrow = $val;
+
+            my $vbuf = "";
+            my $vsub = sub :lvalue { vec($vbuf, 0, 8) };
+            $vsub->() = 66;
+            my $after_vec = $vbuf;
+
+            print join("|", $tz_nul, $tz_utc, $after_amp, $after_arrow, $after_vec), "\n";
+        "#,
+    );
+}

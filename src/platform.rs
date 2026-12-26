@@ -39,7 +39,11 @@ mod time_imp {
     #[inline]
     pub fn sleep_secs(secs: f64) {
         if secs > 0.0 {
-            std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            if let Ok(dur) = std::time::Duration::try_from_secs_f64(secs) {
+                std::thread::sleep(dur);
+            } else if secs.is_sign_positive() {
+                std::thread::sleep(std::time::Duration::MAX);
+            }
         }
     }
 
@@ -190,7 +194,7 @@ mod posix_imp {
         impl TimeVal {
             pub fn from_micros(us: u64) -> Self {
                 Self {
-                    tv_sec: (us / 1_000_000) as i64,
+                    tv_sec: (us / 1_000_000).min(i64::MAX as u64) as i64,
                     tv_usec: (us % 1_000_000) as i32,
                 }
             }
@@ -316,7 +320,7 @@ mod posix_imp {
         impl TimeVal {
             pub fn from_micros(us: u64) -> Self {
                 Self {
-                    tv_sec: (us / 1_000_000) as isize,
+                    tv_sec: (us / 1_000_000).min(isize::MAX as u64) as isize,
                     tv_usec: (us % 1_000_000) as isize,
                 }
             }
@@ -974,7 +978,7 @@ mod posix_imp {
                 }
 
                 let ts = timeout_us.map(|us| Timespec {
-                    tv_sec: (us / 1_000_000) as i64,
+                    tv_sec: (us / 1_000_000).min(i64::MAX as u64) as i64,
                     tv_nsec: ((us % 1_000_000) * 1_000) as i64,
                 });
                 let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const Timespec);
@@ -1273,7 +1277,7 @@ mod posix_imp {
         if !(secs.is_finite() && secs > 0.0) {
             return 0.0;
         }
-        let target = Duration::from_secs_f64(secs);
+        let target = Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX);
         let chunk = Duration::from_millis(25);
         let start = Instant::now();
         loop {
@@ -1317,6 +1321,25 @@ mod posix_imp {
 
     static TZ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    struct TzGuard {
+        prev: Option<std::ffi::OsString>,
+        changed: bool,
+    }
+
+    impl Drop for TzGuard {
+        fn drop(&mut self) {
+            if self.changed {
+                match self.prev.take() {
+                    Some(old) => std::env::set_var("TZ", old),
+                    None => std::env::remove_var("TZ"),
+                }
+                unsafe {
+                    tzset();
+                }
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub fn os_localtime_r_with_tz(
@@ -1324,16 +1347,21 @@ mod posix_imp {
         tz_opt: Option<&str>,
     ) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
         let t = CTime::try_from(secs).ok()?;
+        let tz_sanitized = tz_opt.map(|tz| tz.split('\0').next().unwrap_or(""));
         let _guard = TZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_tz = std::env::var_os("TZ");
-        let changed = prev_tz.as_deref().and_then(|s| s.to_str()) != tz_opt;
+        let changed = prev_tz.as_deref() != tz_sanitized.map(std::ffi::OsStr::new);
+        let _tz_guard = TzGuard {
+            prev: prev_tz,
+            changed,
+        };
         if changed {
-            match tz_opt {
+            match tz_sanitized {
                 Some(tz) => std::env::set_var("TZ", tz),
                 None => std::env::remove_var("TZ"),
             }
         }
-        let res = unsafe {
+        unsafe {
             tzset();
             let mut out = std::mem::zeroed::<CTm>();
             let p = localtime_r(&t as *const CTime, &mut out as *mut CTm);
@@ -1352,17 +1380,7 @@ mod posix_imp {
                     out.tm_isdst as i64,
                 ))
             }
-        };
-        if changed {
-            match prev_tz {
-                Some(old) => std::env::set_var("TZ", old),
-                None => std::env::remove_var("TZ"),
-            }
-            unsafe {
-                tzset();
-            }
         }
-        res
     }
 }
 
@@ -1559,6 +1577,8 @@ mod posix_imp {
 
     pub fn os_getuid() -> u32 { 0 }
     pub fn os_geteuid() -> u32 { 0 }
+    #[cold]
+    #[inline(never)]
     pub fn os_localtime_r_with_tz(
         _secs: i64,
         _tz_opt: Option<&str>,

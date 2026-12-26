@@ -1,4 +1,4 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub struct MiniMatch {
     pub full_span: (usize, usize),
@@ -136,12 +136,15 @@ enum MiniPropKind {
     Lu,
     Ll,
     L,
+    LC,
     M,
     Nd,
+    N,
     Pc,
     P,
     S,
     Cc,
+    C,
     Z,
     Zs,
     Zl,
@@ -150,6 +153,14 @@ enum MiniPropKind {
     Lowercase,
     Uppercase,
     Ascii,
+    Any,
+    Assigned,
+    Word,
+    Space,
+    Thai,
+    Lao,
+    Arabic,
+    LbCr,
 }
 
 #[inline]
@@ -180,16 +191,79 @@ fn is_unicode_mark(ch: char) -> bool {
 }
 
 #[inline]
+fn is_unicode_lt(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x01C5 | 0x01C8 | 0x01CB | 0x01F2 | 0x1F88..=0x1F8F | 0x1F98..=0x1F9F | 0x1FA8..=0x1FAF | 0x1FBC | 0x1FCC | 0x1FFC
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn match_unicode_script(cp: u32, kind: MiniPropKind) -> bool {
+    match kind {
+        MiniPropKind::Thai => matches!(cp, 0x0E01..=0x0E3A | 0x0E40..=0x0E5B),
+        MiniPropKind::Lao => matches!(
+            cp,
+            0x0E81..=0x0E82
+                | 0x0E84
+                | 0x0E86..=0x0E8A
+                | 0x0E8C..=0x0EA3
+                | 0x0EA5
+                | 0x0EA7..=0x0EBD
+                | 0x0EC0..=0x0EC4
+                | 0x0EC6
+                | 0x0EC8..=0x0ECE
+                | 0x0ED0..=0x0ED9
+                | 0x0EDC..=0x0EDF
+        ),
+        MiniPropKind::Arabic => matches!(
+            cp,
+            0x0600..=0x0604
+                | 0x0606..=0x060B
+                | 0x060D..=0x061A
+                | 0x061C..=0x061E
+                | 0x0620..=0x063F
+                | 0x0641..=0x064A
+                | 0x0656..=0x066F
+                | 0x0671..=0x06DC
+                | 0x06DE..=0x06FF
+                | 0x0750..=0x077F
+                | 0x0870..=0x088E
+                | 0x0890..=0x0891
+                | 0x0898..=0x08E1
+                | 0x08E3..=0x08FF
+                | 0xFB50..=0xFBC2
+                | 0xFBD3..=0xFD3D
+                | 0xFD40..=0xFD8F
+                | 0xFD92..=0xFDC7
+                | 0xFDCF
+                | 0xFDF0..=0xFDFF
+                | 0xFE70..=0xFE74
+                | 0xFE76..=0xFEFC
+                | 0x10E60..=0x10E7E
+                | 0x10EC2..=0x10EC4
+                | 0x10EFC..=0x10EFF
+                | 0x1EE00..=0x1EEBB
+        ),
+        _ => false,
+    }
+}
+
+#[inline]
 fn match_mini_prop_raw(ch: char, kind: MiniPropKind) -> bool {
     let cp = ch as u32;
     match kind {
         MiniPropKind::Lu => is_unicode_lu(ch),
         MiniPropKind::Ll => is_unicode_ll(ch),
         MiniPropKind::L | MiniPropKind::Alphabetic => ch.is_alphabetic(),
+        MiniPropKind::LC => is_unicode_lu(ch) || is_unicode_ll(ch) || is_unicode_lt(ch),
         MiniPropKind::Lowercase => ch.is_lowercase(),
         MiniPropKind::Uppercase => ch.is_uppercase(),
         MiniPropKind::M => is_unicode_mark(ch),
         MiniPropKind::Nd => is_unicode_nd(ch),
+        MiniPropKind::N => ch.is_numeric(),
         MiniPropKind::Pc => {
             ch == '_'
                 || matches!(
@@ -198,6 +272,26 @@ fn match_mini_prop_raw(ch: char, kind: MiniPropKind) -> bool {
                 )
         }
         MiniPropKind::Cc => ch.is_control(),
+        MiniPropKind::C => {
+            ch.is_control()
+                || matches!(
+                    cp,
+                    0x00AD
+                        | 0x0378..=0x0379
+                        | 0x0380..=0x0383
+                        | 0x038B
+                        | 0x038D
+                        | 0x03A2
+                        | 0x061C
+                        | 0x200B..=0x200F
+                        | 0x202A..=0x202E
+                        | 0x2060..=0x206F
+                        | 0xFDD0..=0xFDEF
+                        | 0xFEFF
+                        | 0xE000..=0xF8FF
+                )
+                || (cp & 0xFFFF) >= 0xFFFE
+        }
         MiniPropKind::Zs => {
             ch == ' '
                 || ch == '\u{00A0}'
@@ -219,6 +313,12 @@ fn match_mini_prop_raw(ch: char, kind: MiniPropKind) -> bool {
                 || (!ch.is_alphanumeric() && !ch.is_whitespace() && !ch.is_control() && !is_unicode_mark(ch))
         }
         MiniPropKind::Ascii => ch.is_ascii(),
+        MiniPropKind::Any => true,
+        MiniPropKind::Assigned => !matches!(cp, 0xFDD0..=0xFDEF) && (cp & 0xFFFF) < 0xFFFE,
+        MiniPropKind::Word => is_perl_word_char(ch) || is_unicode_mark(ch),
+        MiniPropKind::Space => is_perl_space_char(ch),
+        MiniPropKind::Thai | MiniPropKind::Lao | MiniPropKind::Arabic => match_unicode_script(cp, kind),
+        MiniPropKind::LbCr => ch == '\r',
     }
 }
 
@@ -227,7 +327,18 @@ fn match_mini_prop(ch: char, kind: MiniPropKind, ci: bool) -> bool {
     if match_mini_prop_raw(ch, kind) {
         return true;
     }
-    if ci && !matches!(kind, MiniPropKind::Ascii | MiniPropKind::Cc | MiniPropKind::Z | MiniPropKind::Zs | MiniPropKind::Zl | MiniPropKind::Zp | MiniPropKind::Nd) {
+    if ci
+        && matches!(
+            kind,
+            MiniPropKind::Lu
+                | MiniPropKind::Ll
+                | MiniPropKind::L
+                | MiniPropKind::LC
+                | MiniPropKind::Alphabetic
+                | MiniPropKind::Lowercase
+                | MiniPropKind::Uppercase
+        )
+    {
         if let Some(lc) = ch.to_lowercase().next() {
             if lc != ch && match_mini_prop_raw(lc, kind) {
                 return true;
@@ -243,24 +354,39 @@ fn match_mini_prop(ch: char, kind: MiniPropKind, ci: bool) -> bool {
 }
 
 fn parse_mini_prop_name(prop: &str) -> Option<MiniPropKind> {
-    match prop {
-        "Lu" => Some(MiniPropKind::Lu),
-        "Ll" => Some(MiniPropKind::Ll),
-        "L" => Some(MiniPropKind::L),
-        "M" => Some(MiniPropKind::M),
-        "Nd" => Some(MiniPropKind::Nd),
-        "Pc" => Some(MiniPropKind::Pc),
-        "P" => Some(MiniPropKind::P),
-        "S" => Some(MiniPropKind::S),
-        "Cc" => Some(MiniPropKind::Cc),
-        "Z" => Some(MiniPropKind::Z),
-        "Zs" => Some(MiniPropKind::Zs),
-        "Zl" => Some(MiniPropKind::Zl),
-        "Zp" => Some(MiniPropKind::Zp),
-        "Alphabetic" => Some(MiniPropKind::Alphabetic),
-        "Lowercase" | "Lower" => Some(MiniPropKind::Lowercase),
-        "Uppercase" | "Upper" => Some(MiniPropKind::Uppercase),
-        "ASCII" | "Ascii" => Some(MiniPropKind::Ascii),
+    let trimmed = prop.trim();
+    match trimmed {
+        "Lu" | "Uppercase_Letter" => Some(MiniPropKind::Lu),
+        "Ll" | "Lowercase_Letter" => Some(MiniPropKind::Ll),
+        "L" | "Letter" => Some(MiniPropKind::L),
+        "LC" | "L&" | "L_" | "Cased_Letter" => Some(MiniPropKind::LC),
+        "M" | "Mark" => Some(MiniPropKind::M),
+        "Nd" | "Decimal_Number" | "Digit" | "XPosixDigit" => Some(MiniPropKind::Nd),
+        "N" | "Number" => Some(MiniPropKind::N),
+        "Pc" | "Connector_Punctuation" => Some(MiniPropKind::Pc),
+        "P" | "Punct" | "Punctuation" | "XPosixPunct" => Some(MiniPropKind::P),
+        "S" | "Symbol" => Some(MiniPropKind::S),
+        "Cc" | "Control" | "Cntrl" | "XPosixCntrl" => Some(MiniPropKind::Cc),
+        "Z" | "Separator" => Some(MiniPropKind::Z),
+        "Zs" | "Space_Separator" => Some(MiniPropKind::Zs),
+        "Zl" | "Line_Separator" => Some(MiniPropKind::Zl),
+        "Zp" | "Paragraph_Separator" => Some(MiniPropKind::Zp),
+        "Alphabetic" | "Alpha" | "XPosixAlpha" => Some(MiniPropKind::Alphabetic),
+        "Lowercase" | "Lower" | "XPosixLower" => Some(MiniPropKind::Lowercase),
+        "Uppercase" | "Upper" | "XPosixUpper" => Some(MiniPropKind::Uppercase),
+        "ASCII" | "Ascii" | "Blk=ASCII" | "Block=ASCII" | "InBasicLatin" | "Block=Basic_Latin" => {
+            Some(MiniPropKind::Ascii)
+        }
+        "Any" | "All" => Some(MiniPropKind::Any),
+        "Assigned" => Some(MiniPropKind::Assigned),
+        "Word" | "XPosixWord" => Some(MiniPropKind::Word),
+        "Space" | "XPosixSpace" | "White_Space" | "WSpace" => Some(MiniPropKind::Space),
+        "Thai" | "Script=Thai" | "sc=Thai" | "IsThai" => Some(MiniPropKind::Thai),
+        "Lao" | "Script=Lao" | "sc=Lao" | "IsLao" => Some(MiniPropKind::Lao),
+        "Arabic" | "Script=Arabic" | "sc=Arabic" | "IsArabic" => Some(MiniPropKind::Arabic),
+        "lb=cr" | "lb=CR" | "Line_Break=CR" | "Line_Break=Carriage_Return" => {
+            Some(MiniPropKind::LbCr)
+        }
         _ => None,
     }
 }
@@ -281,6 +407,7 @@ fn simple_casefold_non_ascii(ch: char) -> char {
         0x03F0 => '\u{03BA}',
         0x03F1 => '\u{03C1}',
         0x03F5 => '\u{03B5}',
+        0x13A0..=0x13F5 => ch,
         0x13F8..=0x13FD => char::from_u32(cp - 8).unwrap_or(ch),
         0x1C80 => '\u{0432}',
         0x1C81 => '\u{0434}',
@@ -314,15 +441,21 @@ fn simple_casefold_non_ascii(ch: char) -> char {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FoldMode {
+    Default,
+    AsciiAA,
+}
+
 #[inline]
-fn chars_eq_ci(a: char, b: char, ascii_aa: bool) -> bool {
+fn chars_eq_ci(a: char, b: char, mode: FoldMode) -> bool {
     if a == b {
         return true;
     }
     if a.is_ascii() && b.is_ascii() {
         return (a as u8).eq_ignore_ascii_case(&(b as u8));
     }
-    if ascii_aa && (a.is_ascii() != b.is_ascii()) {
+    if mode == FoldMode::AsciiAA && a.is_ascii() != b.is_ascii() {
         return false;
     }
     let fa = if a.is_ascii() {
@@ -372,7 +505,7 @@ struct MiniClass {
     atoms: Vec<MiniClassAtom>,
     neg: bool,
     ci: bool,
-    ascii_aa: bool,
+    fold_mode: FoldMode,
 }
 
 impl MiniClass {
@@ -383,7 +516,7 @@ impl MiniClass {
             if self.table[b as usize] {
                 true
             } else if self.ci
-                && !self.ascii_aa
+                && self.fold_mode == FoldMode::Default
                 && !self.ranges.is_empty()
                 && matches!(b, b'k' | b'K' | b's' | b'S')
             {
@@ -397,7 +530,7 @@ impl MiniClass {
             let cp = ch as u32;
             let in_range = self.ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi);
             let in_ci = if !in_range && self.ci {
-                let ascii_fold = !self.ascii_aa
+                let ascii_fold = self.fold_mode == FoldMode::Default
                     && ((ch == '\u{017F}'
                         && (self.table[b's' as usize] || self.table[b'S' as usize]))
                         || (ch == '\u{212A}'
@@ -533,13 +666,12 @@ fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
 
 #[cold]
 #[inline(never)]
-fn match_backref_ci_full(text: &str, pos: usize, sub: &str, ascii_aa: bool) -> Option<usize> {
+fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> Option<usize> {
     let mut sub_folded: Vec<char> = Vec::with_capacity(sub.len());
     for sc in sub.chars() {
-        if ascii_aa {
-            full_casefold_char_aa(sc, &mut sub_folded);
-        } else {
-            full_casefold_char(sc, &mut sub_folded);
+        match mode {
+            FoldMode::AsciiAA => full_casefold_char_aa(sc, &mut sub_folded),
+            FoldMode::Default => full_casefold_char(sc, &mut sub_folded),
         }
     }
     let mut cur = pos;
@@ -548,10 +680,9 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, ascii_aa: bool) -> O
     while idx < sub_folded.len() {
         let tc = text[cur..].chars().next()?;
         tc_buf.clear();
-        if ascii_aa {
-            full_casefold_char_aa(tc, &mut tc_buf);
-        } else {
-            full_casefold_char(tc, &mut tc_buf);
+        match mode {
+            FoldMode::AsciiAA => full_casefold_char_aa(tc, &mut tc_buf),
+            FoldMode::Default => full_casefold_char(tc, &mut tc_buf),
         }
         if idx + tc_buf.len() > sub_folded.len()
             || sub_folded[idx..idx + tc_buf.len()] != tc_buf[..]
@@ -809,10 +940,10 @@ fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static
 
 #[cold]
 #[inline(never)]
-fn try_expand_ci_multifold_seq(pattern: &str, i: usize, ascii_aa: bool) -> Option<(&'static str, usize)> {
+fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Option<(&'static str, usize)> {
     let bytes = pattern.as_bytes();
     let (c1, e1) = parse_pat_atom_cp(pattern, i)?;
-    if ascii_aa {
+    if mode == FoldMode::AsciiAA {
         if let Some((c2, e2)) = parse_pat_atom_cp(pattern, e1) {
             if c1 == 0x017F && c2 == 0x017F && !is_quantifier_byte(bytes.get(e2).copied()) {
                 return Some(("(?:\u{017F}\u{017F}|\u{00DF}|\u{1E9E})", e2));
@@ -859,7 +990,7 @@ fn try_expand_ci_multifold_seq(pattern: &str, i: usize, ascii_aa: bool) -> Optio
 
 #[cold]
 #[inline(never)]
-fn try_expand_ci_multifold_class(pattern: &str, start: usize, ascii_aa: bool) -> Option<(String, usize)> {
+fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) -> Option<(String, usize)> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'[') {
         return None;
@@ -888,10 +1019,9 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, ascii_aa: bool) ->
             }
             if item_count == 1 {
                 if let Some(cp) = single_cp {
-                    let exp = if ascii_aa {
-                        multifold_expansion_for_cp_aa(cp)
-                    } else {
-                        multifold_expansion_for_cp(cp)
+                    let exp = match mode {
+                        FoldMode::AsciiAA => multifold_expansion_for_cp_aa(cp),
+                        FoldMode::Default => multifold_expansion_for_cp(cp),
                     };
                     if let Some((_, full)) = exp {
                         return Some((full.to_owned(), end));
@@ -984,10 +1114,9 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, ascii_aa: bool) ->
                     added_peer = true;
                 }
                 if !negated {
-                    let exp = if ascii_aa {
-                        multifold_expansion_for_cp_aa(cp)
-                    } else {
-                        multifold_expansion_for_cp(cp)
+                    let exp = match mode {
+                        FoldMode::AsciiAA => multifold_expansion_for_cp_aa(cp),
+                        FoldMode::Default => multifold_expansion_for_cp(cp),
                     };
                     if let Some((alt, _)) = exp {
                         if !alt.is_empty() && !extra_alts.contains(&alt) {
@@ -1039,13 +1168,64 @@ fn simple_casefold_peers(cp: u32) -> &'static [u32] {
 }
 
 #[derive(Clone)]
+enum MiniSetExpr {
+    Class(Box<MiniClass>),
+    Not(Box<MiniSetExpr>),
+    Union(Box<MiniSetExpr>, Box<MiniSetExpr>),
+    Intersect(Box<MiniSetExpr>, Box<MiniSetExpr>),
+    Sub(Box<MiniSetExpr>, Box<MiniSetExpr>),
+    SymDiff(Box<MiniSetExpr>, Box<MiniSetExpr>),
+}
+
+impl MiniSetExpr {
+    #[inline]
+    fn matches_char(&self, ch: char) -> bool {
+        match self {
+            MiniSetExpr::Class(c) => c.matches_char(ch),
+            MiniSetExpr::Not(e) => !e.matches_char(ch),
+            MiniSetExpr::Union(a, b) => a.matches_char(ch) || b.matches_char(ch),
+            MiniSetExpr::Intersect(a, b) => a.matches_char(ch) && b.matches_char(ch),
+            MiniSetExpr::Sub(a, b) => a.matches_char(ch) && !b.matches_char(ch),
+            MiniSetExpr::SymDiff(a, b) => a.matches_char(ch) ^ b.matches_char(ch),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LoopStepInst {
+    slot: usize,
+    min: usize,
+    max: Option<usize>,
+    body_pc: usize,
+    exit_pc: usize,
+    lazy: bool,
+    clear_caps: Option<(usize, usize)>,
+}
+
+struct LookbehindInst {
+    neg: bool,
+    min_len: usize,
+    max_len: Option<usize>,
+    end_pc: usize,
+}
+
+struct CondAssertInst {
+    cond_end_pc: usize,
+    neg: bool,
+    is_lookbehind: bool,
+    lb_min: usize,
+    lb_max: Option<usize>,
+    no_pc: usize,
+}
+
 enum MiniInst {
     Byte(u8),
-    ByteCI { b: u8, ascii_aa: bool },
+    ByteCI { b: u8, fold_mode: FoldMode },
     Char(char),
-    CharCI { ch: char, ascii_aa: bool },
+    CharCI { ch: char, fold_mode: FoldMode },
     Any { dotall: bool },
     Class(Box<MiniClass>),
+    SetExpr(Box<MiniSetExpr>),
     Shorthand(u8),
     UnicodeProp(MiniPropKind, bool, bool), // (kind, neg, ci)
     AnchorStart { multiline: bool },
@@ -1064,36 +1244,16 @@ enum MiniInst {
     GroupEntry(usize),
     SubEnd(usize),
     SubCall { group: usize, target_pc: usize },
-    SubCallNamed { name: String, target_pc: usize },
-    Backref { group: usize, ci: bool, ascii_aa: bool },
+    SubCallNamed(Box<(String, usize)>),
+    Backref { group: usize, ci: bool, fold_mode: FoldMode },
     LoopInit(usize),
-    LoopStep {
-        slot: usize,
-        min: usize,
-        max: Option<usize>,
-        body_pc: usize,
-        exit_pc: usize,
-        lazy: bool,
-        clear_caps: Option<(usize, usize)>,
-    },
+    LoopStep(Box<LoopStepInst>),
     Lookahead { neg: bool, end_pc: usize },
-    Lookbehind {
-        neg: bool,
-        min_len: usize,
-        max_len: Option<usize>,
-        end_pc: usize,
-    },
+    Lookbehind(Box<LookbehindInst>),
     Atomic { end_pc: usize },
     CondCap { group: usize, no_pc: usize },
     CondRec { target_group: Option<usize>, no_pc: usize },
-    CondAssert {
-        cond_end_pc: usize,
-        neg: bool,
-        is_lookbehind: bool,
-        lb_min: usize,
-        lb_max: Option<usize>,
-        no_pc: usize,
-    },
+    CondAssert(Box<CondAssertInst>),
     VerbFail,
     VerbAccept,
     VerbPrune,
@@ -1109,6 +1269,9 @@ pub struct MiniProg {
     pub is_linear: bool,
     anchored_g: bool,
     anchored_start: bool,
+    has_branch_reset: bool,
+    can_memo_fail: bool,
+    named_groups: Vec<(String, usize)>,
 }
 
 fn shift_mini_pcs(insts: &mut [MiniInst], delta: usize) {
@@ -1124,25 +1287,22 @@ fn shift_mini_pcs(insts: &mut [MiniInst], delta: usize) {
             MiniInst::Jump(a) => {
                 *a += delta;
             }
-            MiniInst::LoopStep {
-                body_pc, exit_pc, ..
-            } => {
-                *body_pc += delta;
-                *exit_pc += delta;
+            MiniInst::LoopStep(ls) => {
+                ls.body_pc += delta;
+                ls.exit_pc += delta;
             }
-            MiniInst::Lookahead { end_pc, .. }
-            | MiniInst::Lookbehind { end_pc, .. }
-            | MiniInst::Atomic { end_pc } => {
+            MiniInst::Lookahead { end_pc, .. } | MiniInst::Atomic { end_pc } => {
                 *end_pc += delta;
+            }
+            MiniInst::Lookbehind(lb) => {
+                lb.end_pc += delta;
             }
             MiniInst::CondCap { no_pc, .. } | MiniInst::CondRec { no_pc, .. } => {
                 *no_pc += delta;
             }
-            MiniInst::CondAssert {
-                cond_end_pc, no_pc, ..
-            } => {
-                *cond_end_pc += delta;
-                *no_pc += delta;
+            MiniInst::CondAssert(ca) => {
+                ca.cond_end_pc += delta;
+                ca.no_pc += delta;
             }
             _ => {}
         }
@@ -1161,9 +1321,9 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
                 max_l = max_l.map(|m| m.saturating_add(1));
                 pc += 1;
             }
-            MiniInst::ByteCI { ascii_aa, .. } => {
+            MiniInst::ByteCI { fold_mode, .. } => {
                 min_l += 1;
-                let mx = if *ascii_aa { 1 } else { 3 };
+                let mx = if *fold_mode != FoldMode::Default { 1 } else { 3 };
                 max_l = max_l.map(|m| m.saturating_add(mx));
                 pc += 1;
             }
@@ -1176,6 +1336,7 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
             MiniInst::CharCI { .. }
             | MiniInst::Any { .. }
             | MiniInst::Class(_)
+            | MiniInst::SetExpr(_)
             | MiniInst::Shorthand(_)
             | MiniInst::UnicodeProp(_, _, _) => {
                 min_l += 1;
@@ -1203,8 +1364,11 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
             | MiniInst::Match => {
                 pc += 1;
             }
-            MiniInst::Lookahead { end_pc, .. } | MiniInst::Lookbehind { end_pc, .. } => {
+            MiniInst::Lookahead { end_pc, .. } => {
                 pc = (*end_pc + 1).min(end);
+            }
+            MiniInst::Lookbehind(lb) => {
+                pc = (lb.end_pc + 1).min(end);
             }
             MiniInst::Atomic { end_pc } => {
                 let (bmin, bmax) = measure_mini_len(insts, pc + 1, (*end_pc).min(end));
@@ -1212,13 +1376,11 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
                 max_l = max_l.and_then(|m| bmax.map(|bm| m.saturating_add(bm)));
                 pc = (*end_pc + 1).min(end);
             }
-            MiniInst::LoopStep {
-                min,
-                max,
-                body_pc,
-                exit_pc,
-                ..
-            } => {
+            MiniInst::LoopStep(ls) => {
+                let min = &ls.min;
+                let max = &ls.max;
+                let body_pc = &ls.body_pc;
+                let exit_pc = &ls.exit_pc;
                 let body_end = exit_pc.saturating_sub(1).min(end);
                 let (bmin, bmax) = if *body_pc < body_end {
                     measure_mini_len(insts, *body_pc, body_end)
@@ -1294,28 +1456,155 @@ fn find_direct_cap_range(atom: &[MiniInst]) -> Option<(usize, usize)> {
     Some((first, max_g))
 }
 
+fn measure_mini_max_chars(insts: &[MiniInst], start: usize, end: usize) -> Option<(usize, bool)> {
+    // Returns Some((max_chars, has_subcall)) or None if unbounded loop.
+    let mut pc = start;
+    let mut max_c = 0usize;
+    let mut has_sub = false;
+    while pc < end {
+        match &insts[pc] {
+            MiniInst::Byte(_)
+            | MiniInst::ByteCI { .. }
+            | MiniInst::Char(_)
+            | MiniInst::CharCI { .. }
+            | MiniInst::Any { .. }
+            | MiniInst::Class(_)
+            | MiniInst::SetExpr(_)
+            | MiniInst::Shorthand(_)
+            | MiniInst::UnicodeProp(_, _, _) => {
+                max_c = max_c.saturating_add(1);
+                pc += 1;
+            }
+            MiniInst::SubCall { .. } | MiniInst::SubCallNamed(_) => {
+                has_sub = true;
+                pc += 1;
+            }
+            MiniInst::AnchorStart { .. }
+            | MiniInst::AnchorEnd { .. }
+            | MiniInst::AnchorAbsStart
+            | MiniInst::AnchorG
+            | MiniInst::AnchorAbsEnd
+            | MiniInst::SetMatchStart
+            | MiniInst::Boundary { .. }
+            | MiniInst::SaveStart(_)
+            | MiniInst::SaveEnd(_)
+            | MiniInst::ClearCaps(_, _)
+            | MiniInst::GroupEntry(_)
+            | MiniInst::SubEnd(_)
+            | MiniInst::LoopInit(_)
+            | MiniInst::VerbFail
+            | MiniInst::VerbAccept
+            | MiniInst::VerbPrune
+            | MiniInst::VerbThen
+            | MiniInst::VerbSkip
+            | MiniInst::Match => {
+                pc += 1;
+            }
+            MiniInst::Lookahead { end_pc, .. } => {
+                pc = (*end_pc + 1).min(end);
+            }
+            MiniInst::Lookbehind(lb) => {
+                pc = (lb.end_pc + 1).min(end);
+            }
+            MiniInst::Atomic { end_pc } => {
+                let (bc, bs) = measure_mini_max_chars(insts, pc + 1, (*end_pc).min(end))?;
+                max_c = max_c.saturating_add(bc);
+                has_sub |= bs;
+                pc = (*end_pc + 1).min(end);
+            }
+            MiniInst::LoopStep(ls) => {
+                let max = &ls.max;
+                let body_pc = &ls.body_pc;
+                let exit_pc = &ls.exit_pc;
+                let mx = (*max)?;
+                let body_end = exit_pc.saturating_sub(1).min(end);
+                let (bc, bs) = if *body_pc < body_end {
+                    measure_mini_max_chars(insts, *body_pc, body_end)?
+                } else {
+                    (0, false)
+                };
+                max_c = max_c.saturating_add(mx.saturating_mul(bc));
+                has_sub |= bs;
+                pc = (*exit_pc).min(end);
+            }
+            MiniInst::Split(a, b) | MiniInst::AltSplit(a, b) => {
+                if *a == pc + 1 && *b > *a && *b <= end {
+                    if let Some(MiniInst::Jump(after)) = insts.get(*b - 1) {
+                        if *after >= *b && *after <= end {
+                            let (m1, s1) = measure_mini_max_chars(insts, *a, *b - 1)?;
+                            let (m2, s2) = measure_mini_max_chars(insts, *b, *after)?;
+                            max_c = max_c.saturating_add(m1.max(m2));
+                            has_sub |= s1 || s2;
+                            pc = *after;
+                            continue;
+                        }
+                    }
+                    let (m1, s1) = measure_mini_max_chars(insts, *a, *b)?;
+                    max_c = max_c.saturating_add(m1);
+                    has_sub |= s1;
+                    pc = *b;
+                    continue;
+                }
+                if *b == pc + 1 && *a > *b && *a <= end {
+                    let (m1, s1) = measure_mini_max_chars(insts, *b, *a)?;
+                    max_c = max_c.saturating_add(m1);
+                    has_sub |= s1;
+                    pc = *a;
+                    continue;
+                }
+                return Some((max_c, true));
+            }
+            MiniInst::Jump(target) => {
+                if *target > pc && *target <= end {
+                    pc = *target;
+                } else {
+                    return Some((max_c, true));
+                }
+            }
+            _ => return Some((max_c, true)),
+        }
+    }
+    Some((max_c, has_sub))
+}
+
+#[derive(Copy, Clone)]
+struct MiniFlagFrame {
+    ci: bool,
+    m: bool,
+    s: bool,
+    x: bool,
+    ascii_a: bool,
+    fold_mode: FoldMode,
+}
+
 struct MiniCompiler<'a> {
     pat: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    flag_stack: Vec<(bool, bool, bool, bool, bool)>,
+    flag_stack: Vec<MiniFlagFrame>,
     num_caps: usize,
     num_loops: usize,
     name_to_group: FxHashMap<String, usize>,
+    named_groups: Vec<(String, usize)>,
+    has_branch_reset: bool,
 }
 
 impl<'a> MiniCompiler<'a> {
-    fn cur_flags(&self) -> (bool, bool, bool, bool, bool) {
-        *self
-            .flag_stack
-            .last()
-            .unwrap_or(&(false, false, false, false, false))
+    fn cur_flags(&self) -> MiniFlagFrame {
+        *self.flag_stack.last().unwrap_or(&MiniFlagFrame {
+            ci: false,
+            m: false,
+            s: false,
+            x: false,
+            ascii_a: false,
+            fold_mode: FoldMode::Default,
+        })
     }
 
     fn skip_x_ws(&mut self) {
         loop {
-            let (_, _, _, cur_x, _) = self.cur_flags();
-            if !cur_x || self.pos >= self.bytes.len() {
+            let cur = self.cur_flags();
+            if !cur.x || self.pos >= self.bytes.len() {
                 break;
             }
             let b = self.bytes[self.pos];
@@ -1450,7 +1739,7 @@ impl<'a> MiniCompiler<'a> {
             shift_mini_pcs(&mut body, 2);
             let mut out = Vec::with_capacity(n + 3);
             out.push(MiniInst::LoopInit(slot));
-            out.push(MiniInst::LoopStep {
+            out.push(MiniInst::LoopStep(Box::new(LoopStepInst {
                 slot,
                 min: min_rep,
                 max: max_opt,
@@ -1458,7 +1747,7 @@ impl<'a> MiniCompiler<'a> {
                 exit_pc: 2 + n + 1,
                 lazy,
                 clear_caps,
-            });
+            })));
             out.extend(body);
             out.push(MiniInst::Jump(1));
             out
@@ -1485,6 +1774,9 @@ impl<'a> MiniCompiler<'a> {
         }
         let b = self.bytes[self.pos];
         if b == b'*' || b == b'+' || b == b'?' {
+            if matches!(atom.as_slice(), [MiniInst::SetMatchStart]) && matches!(b, b'*' | b'+') {
+                return None;
+            }
             self.pos += 1;
             let mut lazy = false;
             let mut possessive = false;
@@ -1537,6 +1829,11 @@ impl<'a> MiniCompiler<'a> {
                         self.pos += 1;
                         possessive = true;
                     }
+                    if matches!(atom.as_slice(), [MiniInst::SetMatchStart])
+                        && (max_opt.is_none() || max_opt.unwrap_or(0) > 1)
+                    {
+                        return None;
+                    }
                     return self.wrap_quant(atom, min_rep, max_opt, lazy, possessive);
                 }
             }
@@ -1550,7 +1847,8 @@ impl<'a> MiniCompiler<'a> {
         if self.pos >= self.bytes.len() {
             return None;
         }
-        let (cur_i, cur_m, cur_s, _, cur_aa) = self.cur_flags();
+        let cur = self.cur_flags();
+        let (cur_i, cur_m, cur_s, cur_fm) = (cur.ci, cur.m, cur.s, cur.fold_mode);
         let b = self.bytes[self.pos];
         match b {
             b'^' => {
@@ -1576,7 +1874,7 @@ impl<'a> MiniCompiler<'a> {
                     if cur_i {
                         Some(vec![MiniInst::ByteCI {
                             b: ch as u8,
-                            ascii_aa: cur_aa,
+                            fold_mode: cur_fm,
                         }])
                     } else {
                         Some(vec![MiniInst::Byte(ch as u8)])
@@ -1584,7 +1882,7 @@ impl<'a> MiniCompiler<'a> {
                 } else if cur_i {
                     Some(vec![MiniInst::CharCI {
                         ch,
-                        ascii_aa: cur_aa,
+                        fold_mode: cur_fm,
                     }])
                 } else {
                     Some(vec![MiniInst::Char(ch)])
@@ -1593,8 +1891,918 @@ impl<'a> MiniCompiler<'a> {
         }
     }
 
+    fn build_posix_class(&self, pname: &str, pneg: bool, ci: bool, ascii_only: bool, fold_mode: FoldMode) -> Option<MiniClass> {
+        if !is_valid_posix_name(pname) {
+            return None;
+        }
+        let mut sub_tbl = Box::new([false; 256]);
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut atoms: Vec<MiniClassAtom> = Vec::new();
+        if ascii_only || pname == "ascii" {
+            for c in 0u8..=127u8 {
+                let ch = c as char;
+                let m = match pname {
+                    "alnum" => ch.is_ascii_alphanumeric(),
+                    "alpha" => ch.is_ascii_alphabetic(),
+                    "ascii" => true,
+                    "blank" => c == b' ' || c == b'\t',
+                    "cntrl" => ch.is_ascii_control(),
+                    "digit" => ch.is_ascii_digit(),
+                    "graph" => ch.is_ascii_graphic(),
+                    "lower" => ch.is_ascii_lowercase(),
+                    "print" => (0x20..=0x7E).contains(&c),
+                    "punct" => ch.is_ascii_punctuation(),
+                    "space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'),
+                    "upper" => ch.is_ascii_uppercase(),
+                    "word" => ch.is_ascii_alphanumeric() || c == b'_',
+                    "xdigit" => ch.is_ascii_hexdigit(),
+                    _ => false,
+                };
+                sub_tbl[c as usize] = m;
+            }
+            if ci && pname != "ascii" {
+                for c in b'a'..=b'z' {
+                    let u = c.to_ascii_uppercase();
+                    if sub_tbl[c as usize] || sub_tbl[u as usize] {
+                        sub_tbl[c as usize] = true;
+                        sub_tbl[u as usize] = true;
+                    }
+                }
+            }
+        } else {
+            match pname {
+                "alnum" => {
+                    atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Alphabetic, false));
+                    atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Nd, false));
+                }
+                "alpha" => atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Alphabetic, false)),
+                "blank" => {
+                    sub_tbl[b'\t' as usize] = true;
+                    atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Zs, false));
+                }
+                "cntrl" => atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Cc, false)),
+                "digit" => atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Nd, false)),
+                "graph" => {
+                    let mut excl_tbl = Box::new([false; 256]);
+                    for &c in b" \t\n\r\x0b\x0c" {
+                        excl_tbl[c as usize] = true;
+                    }
+                    atoms.push(MiniClassAtom::Nested(Box::new(MiniClass {
+                        table: excl_tbl,
+                        ranges: Vec::new(),
+                        atoms: vec![
+                            MiniClassAtom::UnicodeProp(MiniPropKind::C, false),
+                            MiniClassAtom::UnicodeProp(MiniPropKind::Z, false),
+                            MiniClassAtom::Shorthand(b's'),
+                        ],
+                        neg: true,
+                        ci: false,
+                        fold_mode: FoldMode::Default,
+                    })));
+                }
+                "lower" => atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Lowercase, false)),
+                "print" => {
+                    atoms.push(MiniClassAtom::Nested(Box::new(MiniClass {
+                        table: Box::new([false; 256]),
+                        ranges: Vec::new(),
+                        atoms: vec![
+                            MiniClassAtom::UnicodeProp(MiniPropKind::C, false),
+                            MiniClassAtom::UnicodeProp(MiniPropKind::Zl, false),
+                            MiniClassAtom::UnicodeProp(MiniPropKind::Zp, false),
+                        ],
+                        neg: true,
+                        ci: false,
+                        fold_mode: FoldMode::Default,
+                    })));
+                }
+                "punct" => {
+                    atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::P, false));
+                    atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::S, false));
+                }
+                "space" => atoms.push(MiniClassAtom::Shorthand(b's')),
+                "upper" => atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Uppercase, false)),
+                "word" => atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Word, false)),
+                "xdigit" => {
+                    for c in b'0'..=b'9' {
+                        sub_tbl[c as usize] = true;
+                    }
+                    for c in b'A'..=b'F' {
+                        sub_tbl[c as usize] = true;
+                    }
+                    for c in b'a'..=b'f' {
+                        sub_tbl[c as usize] = true;
+                    }
+                    ranges.push((0xFF10, 0xFF19));
+                    ranges.push((0xFF21, 0xFF26));
+                    ranges.push((0xFF41, 0xFF46));
+                }
+                _ => return None,
+            }
+        }
+        Some(MiniClass {
+            table: sub_tbl,
+            ranges,
+            atoms,
+            neg: pneg,
+            ci: ci && pname != "ascii",
+            fold_mode: if pname == "ascii" { FoldMode::AsciiAA } else { fold_mode },
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn skip_set_ws(&mut self) {
+        loop {
+            if self.pos >= self.bytes.len() {
+                break;
+            }
+            let b = self.bytes[self.pos];
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if b == b'#' {
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
+                    self.pos += 1;
+                }
+            } else if b == b'('
+                && self.bytes.get(self.pos + 1) == Some(&b'?')
+                && self.bytes.get(self.pos + 2) == Some(&b'#')
+            {
+                let mut j = self.pos + 3;
+                let mut closed = false;
+                while j < self.bytes.len() {
+                    if self.bytes[j] == b'\\' && j + 1 < self.bytes.len() {
+                        j += 2;
+                    } else if self.bytes[j] == b')' {
+                        j += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if !closed {
+                    break;
+                }
+                self.pos = j;
+            } else if b >= 0x80 {
+                if let Some(ch) = self.pat[self.pos..].chars().next() {
+                    if ch == '\u{0085}' || ch.is_whitespace() {
+                        self.pos += ch.len_utf8();
+                        continue;
+                    }
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_regex_set(&mut self) -> Option<MiniSetExpr> {
+        // `self.pos` points right after `(?[`
+        let expr = self.parse_set_expr()?;
+        self.skip_set_ws();
+        if self.bytes.get(self.pos) == Some(&b']') && self.bytes.get(self.pos + 1) == Some(&b')') {
+            self.pos += 2;
+            Some(expr)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_set_expr(&mut self) -> Option<MiniSetExpr> {
+        let mut lhs = self.parse_set_inter()?;
+        loop {
+            self.skip_set_ws();
+            let op = match self.bytes.get(self.pos).copied() {
+                Some(b'+') | Some(b'|') => b'+',
+                Some(b'-') => b'-',
+                Some(b'^') => b'^',
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_set_inter()?;
+            lhs = match op {
+                b'+' => MiniSetExpr::Union(Box::new(lhs), Box::new(rhs)),
+                b'-' => MiniSetExpr::Sub(Box::new(lhs), Box::new(rhs)),
+                b'^' => MiniSetExpr::SymDiff(Box::new(lhs), Box::new(rhs)),
+                _ => unreachable!(),
+            };
+        }
+        Some(lhs)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_set_inter(&mut self) -> Option<MiniSetExpr> {
+        let mut lhs = self.parse_set_unary()?;
+        loop {
+            self.skip_set_ws();
+            if self.bytes.get(self.pos) == Some(&b'&') {
+                self.pos += 1;
+                let rhs = self.parse_set_unary()?;
+                lhs = MiniSetExpr::Intersect(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_set_unary(&mut self) -> Option<MiniSetExpr> {
+        self.skip_set_ws();
+        if self.bytes.get(self.pos) == Some(&b'!') {
+            self.pos += 1;
+            let inner = self.parse_set_unary()?;
+            return Some(MiniSetExpr::Not(Box::new(inner)));
+        }
+        self.parse_set_primary()
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_set_primary(&mut self) -> Option<MiniSetExpr> {
+        self.skip_set_ws();
+        let b = *self.bytes.get(self.pos)?;
+        match b {
+            b'(' => {
+                self.pos += 1;
+                if self.bytes.get(self.pos) == Some(&b'?') {
+                    self.pos += 1;
+                    if self.bytes.get(self.pos) == Some(&b'[') {
+                        self.pos += 1;
+                        return self.parse_regex_set();
+                    }
+                    // Interpolated compiled regex set: `(?^u:(?[...]))`, `(?^i:(?[...]))`, `(?^a:(?[...]))`, `(?x:(?[...]))`, etc.
+                    let cur = self.cur_flags();
+                    let mut new_f = cur;
+                    let mut in_off = false;
+                    let mut a_cnt = 0u8;
+                    if self.bytes.get(self.pos) == Some(&b'^') {
+                        self.pos += 1;
+                        new_f = MiniFlagFrame {
+                            ci: false,
+                            m: false,
+                            s: false,
+                            x: false,
+                            ascii_a: false,
+                            fold_mode: FoldMode::Default,
+                        };
+                    }
+                    while self.pos < self.bytes.len() {
+                        let c = self.bytes[self.pos];
+                        if c == b'-' && !in_off {
+                            in_off = true;
+                            self.pos += 1;
+                        } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'a' | b'u' | b'd' | b'l' | b'p' | b'n') {
+                            let val = !in_off;
+                            match c {
+                                b'i' => new_f.ci = val,
+                                b'm' => new_f.m = val,
+                                b's' => new_f.s = val,
+                                b'x' => new_f.x = val,
+                                b'a' if !in_off => {
+                                    a_cnt = a_cnt.saturating_add(1);
+                                    new_f.ascii_a = true;
+                                    if a_cnt >= 2 {
+                                        new_f.fold_mode = FoldMode::AsciiAA;
+                                    }
+                                }
+                                b'u' | b'd' | b'l' if !in_off => {
+                                    new_f.ascii_a = false;
+                                    new_f.fold_mode = FoldMode::Default;
+                                }
+                                _ => {}
+                            }
+                            self.pos += 1;
+                        } else if c == b':' {
+                            self.pos += 1;
+                            self.flag_stack.push(new_f);
+                            self.skip_set_ws();
+                            let inner = if self.bytes.get(self.pos) == Some(&b'(')
+                                && self.bytes.get(self.pos + 1) == Some(&b'?')
+                                && self.bytes.get(self.pos + 2) == Some(&b'[')
+                            {
+                                self.pos += 3;
+                                self.parse_regex_set()?
+                            } else {
+                                self.parse_set_expr()?
+                            };
+                            self.skip_set_ws();
+                            self.flag_stack.pop();
+                            if self.bytes.get(self.pos) != Some(&b')') {
+                                return None;
+                            }
+                            self.pos += 1;
+                            return Some(inner);
+                        } else {
+                            return None;
+                        }
+                    }
+                    return None;
+                }
+                let inner = self.parse_set_expr()?;
+                self.skip_set_ws();
+                if self.bytes.get(self.pos) != Some(&b')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(inner)
+            }
+            b'[' => {
+                // Standalone POSIX class `[:word:]` / `[:^digit:]` directly inside `(?[...])`
+                if self.bytes.get(self.pos + 1) == Some(&b':') {
+                    if let Some(rel) = self.pat[self.pos + 2..].find(":]") {
+                        let inner = &self.pat[self.pos + 2..self.pos + 2 + rel];
+                        let (pneg, pname) = if let Some(r) = inner.strip_prefix('^') {
+                            (true, r)
+                        } else {
+                            (false, inner)
+                        };
+                        if !pname.is_empty() && pname.bytes().all(|c| c.is_ascii_alphabetic()) {
+                            let cur = self.cur_flags();
+                            let cls = self.build_posix_class(
+                                pname,
+                                pneg,
+                                cur.ci,
+                                cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA,
+                                cur.fold_mode,
+                            )?;
+                            self.pos += 2 + rel + 2;
+                            return Some(MiniSetExpr::Class(Box::new(cls)));
+                        }
+                    }
+                }
+                let cls = self.parse_set_bracket_class()?;
+                Some(MiniSetExpr::Class(Box::new(cls)))
+            }
+            b'\\' => self.parse_set_escape(),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_set_escape(&mut self) -> Option<MiniSetExpr> {
+        let cur = self.cur_flags();
+        let ascii_mode = cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA;
+        self.pos += 1; // skip `\`
+        let next = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+
+        let make_single = |ch: char| -> MiniSetExpr {
+            let mut table = Box::new([false; 256]);
+            let mut ranges = Vec::new();
+            let cp = ch as u32;
+            if cp < 128 {
+                table[cp as usize] = true;
+                if cur.ci {
+                    let lo = (cp as u8).to_ascii_lowercase();
+                    let hi = (cp as u8).to_ascii_uppercase();
+                    table[lo as usize] = true;
+                    table[hi as usize] = true;
+                }
+            } else {
+                ranges.push((cp, cp));
+            }
+            MiniSetExpr::Class(Box::new(MiniClass {
+                table,
+                ranges,
+                atoms: Vec::new(),
+                neg: false,
+                ci: cur.ci,
+                fold_mode: cur.fold_mode,
+            }))
+        };
+
+        let make_shorthand = |sh: u8| -> MiniSetExpr {
+            if ascii_mode {
+                let mut tbl = Box::new([false; 256]);
+                let neg = matches!(sh, b'D' | b'W' | b'S');
+                let base = sh.to_ascii_lowercase();
+                for c in 0u8..=127u8 {
+                    let m = match base {
+                        b'd' => c.is_ascii_digit(),
+                        b'w' => c.is_ascii_alphanumeric() || c == b'_',
+                        b's' => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'),
+                        _ => false,
+                    };
+                    tbl[c as usize] = m;
+                }
+                MiniSetExpr::Class(Box::new(MiniClass {
+                    table: tbl,
+                    ranges: Vec::new(),
+                    atoms: Vec::new(),
+                    neg,
+                    ci: false,
+                    fold_mode: cur.fold_mode,
+                }))
+            } else {
+                MiniSetExpr::Class(Box::new(MiniClass {
+                    table: Box::new([false; 256]),
+                    ranges: Vec::new(),
+                    atoms: vec![MiniClassAtom::Shorthand(sh)],
+                    neg: false,
+                    ci: false,
+                    fold_mode: cur.fold_mode,
+                }))
+            }
+        };
+
+        match next {
+            b'd' | b'D' | b'w' | b'W' | b's' | b'S' => Some(make_shorthand(next)),
+            b'h' | b'H' => {
+                let mut tbl = Box::new([false; 256]);
+                tbl[0x09] = true;
+                tbl[0x20] = true;
+                Some(MiniSetExpr::Class(Box::new(MiniClass {
+                    table: tbl,
+                    ranges: vec![
+                        (0xA0, 0xA0),
+                        (0x1680, 0x1680),
+                        (0x2000, 0x200A),
+                        (0x202F, 0x202F),
+                        (0x205F, 0x205F),
+                        (0x3000, 0x3000),
+                    ],
+                    atoms: Vec::new(),
+                    neg: next == b'H',
+                    ci: false,
+                    fold_mode: FoldMode::Default,
+                })))
+            }
+            b'v' | b'V' => {
+                let mut tbl = Box::new([false; 256]);
+                for &c in &[0x0Au8, 0x0B, 0x0C, 0x0D] {
+                    tbl[c as usize] = true;
+                }
+                Some(MiniSetExpr::Class(Box::new(MiniClass {
+                    table: tbl,
+                    ranges: vec![(0x85, 0x85), (0x2028, 0x2029)],
+                    atoms: Vec::new(),
+                    neg: next == b'V',
+                    ci: false,
+                    fold_mode: FoldMode::Default,
+                })))
+            }
+            b'p' | b'P' => {
+                let prop = if self.bytes.get(self.pos) == Some(&b'{') {
+                    let rel = self.pat[self.pos + 1..].find('}')?;
+                    let s = &self.pat[self.pos + 1..self.pos + 1 + rel];
+                    self.pos += 1 + rel + 1;
+                    s
+                } else if self
+                    .bytes
+                    .get(self.pos)
+                    .map(|c| c.is_ascii_alphabetic())
+                    .unwrap_or(false)
+                {
+                    let s = &self.pat[self.pos..self.pos + 1];
+                    self.pos += 1;
+                    s
+                } else {
+                    return None;
+                };
+                let kind = parse_mini_prop_name(prop)?;
+                Some(MiniSetExpr::Class(Box::new(MiniClass {
+                    table: Box::new([false; 256]),
+                    ranges: Vec::new(),
+                    atoms: vec![MiniClassAtom::UnicodeProp(kind, next == b'P')],
+                    neg: false,
+                    ci: cur.ci,
+                    fold_mode: cur.fold_mode,
+                })))
+            }
+            b'c' => {
+                let cb = *self.bytes.get(self.pos)?;
+                if cb.is_ascii() {
+                    self.pos += 1;
+                    let ctrl = cb.to_ascii_uppercase() ^ 0x40;
+                    Some(make_single(ctrl as char))
+                } else {
+                    let ch = self.pat[self.pos..].chars().next()?;
+                    self.pos += ch.len_utf8();
+                    Some(make_single(ch))
+                }
+            }
+            b'0'..=b'7' => {
+                let mut val = (next - b'0') as u32;
+                let mut digits = 1usize;
+                while digits < 3
+                    && self.pos < self.bytes.len()
+                    && (b'0'..=b'7').contains(&self.bytes[self.pos])
+                {
+                    val = val * 8 + (self.bytes[self.pos] - b'0') as u32;
+                    self.pos += 1;
+                    digits += 1;
+                }
+                let ch = char::from_u32(val)?;
+                Some(make_single(ch))
+            }
+            b'o' if self.bytes.get(self.pos) == Some(&b'{') => {
+                let rel = self.pat[self.pos + 1..].find('}')?;
+                let raw = &self.pat[self.pos + 1..self.pos + 1 + rel];
+                self.pos += 1 + rel + 1;
+                let ch = parse_octal_str(raw)?;
+                Some(make_single(ch))
+            }
+            b'N' if self.bytes.get(self.pos) == Some(&b'{') => {
+                let rel = self.pat[self.pos + 1..].find('}')?;
+                let raw = &self.pat[self.pos + 1..self.pos + 1 + rel];
+                self.pos += 1 + rel + 1;
+                let ch = parse_n_uplus_str(raw)?;
+                Some(make_single(ch))
+            }
+            b'x' | b'u' => {
+                let cp = if self.bytes.get(self.pos) == Some(&b'{') {
+                    let rel = self.pat[self.pos + 1..].find('}')?;
+                    let cleaned: String = self.pat[self.pos + 1..self.pos + 1 + rel]
+                        .chars()
+                        .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                        .collect();
+                    self.pos += 1 + rel + 1;
+                    u32::from_str_radix(&cleaned, 16).ok()?
+                } else if next == b'x' {
+                    let mut j = self.pos;
+                    while j < self.pos + 2
+                        && j < self.bytes.len()
+                        && self.bytes[j].is_ascii_hexdigit()
+                    {
+                        j += 1;
+                    }
+                    let val = if j > self.pos {
+                        u32::from_str_radix(&self.pat[self.pos..j], 16).ok()?
+                    } else {
+                        0
+                    };
+                    self.pos = j;
+                    val
+                } else {
+                    return None;
+                };
+                let ch = char::from_u32(cp)?;
+                Some(make_single(ch))
+            }
+            b'n' => Some(make_single('\n')),
+            b'r' => Some(make_single('\r')),
+            b't' => Some(make_single('\t')),
+            b'f' => Some(make_single('\x0c')),
+            b'a' => Some(make_single('\x07')),
+            b'e' => Some(make_single('\x1b')),
+            other => {
+                if other < 0x80 {
+                    Some(make_single(other as char))
+                } else {
+                    self.pos -= 1;
+                    let ch = self.pat[self.pos..].chars().next()?;
+                    self.pos += ch.len_utf8();
+                    Some(make_single(ch))
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_set_bracket_class(&mut self) -> Option<MiniClass> {
+        let cur = self.cur_flags();
+        let ascii_mode = cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA;
+        self.pos += 1; // skip `[`
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t') {
+            self.pos += 1;
+        }
+        let mut neg = false;
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'^' {
+            neg = true;
+            self.pos += 1;
+            while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t') {
+                self.pos += 1;
+            }
+        }
+        let mut table = Box::new([false; 256]);
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut atoms: Vec<MiniClassAtom> = Vec::new();
+        let mut first = true;
+        // Token kinds: Char(escaped, ch) or ClassAtom (cannot be range endpoint!)
+        #[derive(Copy, Clone)]
+        enum SetClsTok {
+            Char(bool, char),
+            Atom,
+        }
+        let mut tokens: Vec<SetClsTok> = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if matches!(b, b' ' | b'\t') {
+                self.pos += 1;
+                continue;
+            }
+            if b == b']' && !first {
+                self.pos += 1;
+                let mut ti = 0usize;
+                while ti < tokens.len() {
+                    if ti + 2 < tokens.len()
+                        && matches!(tokens[ti + 1], SetClsTok::Char(false, '-'))
+                    {
+                        match (tokens[ti], tokens[ti + 2]) {
+                            (SetClsTok::Char(_, lo_c), SetClsTok::Char(_, hi_c)) => {
+                                let lo = lo_c as u32;
+                                let hi = hi_c as u32;
+                                if lo > hi {
+                                    return None;
+                                }
+                                if hi < 128 {
+                                    for c in lo..=hi {
+                                        table[c as usize] = true;
+                                    }
+                                } else if lo < 128 {
+                                    for c in lo..128 {
+                                        table[c as usize] = true;
+                                    }
+                                    ranges.push((128, hi));
+                                } else {
+                                    ranges.push((lo, hi));
+                                }
+                                ti += 3;
+                                continue;
+                            }
+                            _ => {
+                                // False [] range inside `(?[...])`, e.g. `[a-[:digit:]]`
+                                return None;
+                            }
+                        }
+                    }
+                    if let SetClsTok::Char(_, ch) = tokens[ti] {
+                        let cp = ch as u32;
+                        if cp < 128 {
+                            table[cp as usize] = true;
+                        } else {
+                            ranges.push((cp, cp));
+                        }
+                    }
+                    ti += 1;
+                }
+                if cur.ci {
+                    for c in b'a'..=b'z' {
+                        let u = c.to_ascii_uppercase();
+                        if table[c as usize] || table[u as usize] {
+                            table[c as usize] = true;
+                            table[u as usize] = true;
+                        }
+                    }
+                }
+                return Some(MiniClass {
+                    table,
+                    ranges,
+                    atoms,
+                    neg,
+                    ci: cur.ci,
+                    fold_mode: cur.fold_mode,
+                });
+            }
+            if b == b']' && first {
+                first = false;
+                self.pos += 1;
+                tokens.push(SetClsTok::Char(true, ']'));
+                continue;
+            }
+            first = false;
+            if b == b'[' {
+                if self.bytes.get(self.pos + 1) == Some(&b':') {
+                    if let Some(rel) = self.pat[self.pos + 2..].find(":]") {
+                        let inner = &self.pat[self.pos + 2..self.pos + 2 + rel];
+                        let (pneg, pname) = if let Some(r) = inner.strip_prefix('^') {
+                            (true, r)
+                        } else {
+                            (false, inner)
+                        };
+                        if !pname.is_empty() && pname.bytes().all(|c| c.is_ascii_alphabetic()) {
+                            let cls = self.build_posix_class(
+                                pname,
+                                pneg,
+                                cur.ci,
+                                ascii_mode,
+                                cur.fold_mode,
+                            )?;
+                            atoms.push(MiniClassAtom::Nested(Box::new(cls)));
+                            tokens.push(SetClsTok::Atom);
+                            self.pos += 2 + rel + 2;
+                            continue;
+                        }
+                    }
+                }
+                self.pos += 1;
+                tokens.push(SetClsTok::Char(false, '['));
+                continue;
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return None;
+                }
+                let next = self.bytes[self.pos];
+                self.pos += 1;
+                match next {
+                    b'd' | b'D' | b'w' | b'W' | b's' | b'S' => {
+                        if ascii_mode {
+                            let mut tbl = Box::new([false; 256]);
+                            let sneg = matches!(next, b'D' | b'W' | b'S');
+                            let base = next.to_ascii_lowercase();
+                            for c in 0u8..=127u8 {
+                                let m = match base {
+                                    b'd' => c.is_ascii_digit(),
+                                    b'w' => c.is_ascii_alphanumeric() || c == b'_',
+                                    b's' => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'),
+                                    _ => false,
+                                };
+                                tbl[c as usize] = m;
+                            }
+                            atoms.push(MiniClassAtom::Nested(Box::new(MiniClass {
+                                table: tbl,
+                                ranges: Vec::new(),
+                                atoms: Vec::new(),
+                                neg: sneg,
+                                ci: false,
+                                fold_mode: cur.fold_mode,
+                            })));
+                        } else {
+                            atoms.push(MiniClassAtom::Shorthand(next));
+                        }
+                        tokens.push(SetClsTok::Atom);
+                    }
+                    b'h' | b'H' => {
+                        let mut tbl = Box::new([false; 256]);
+                        tbl[0x09] = true;
+                        tbl[0x20] = true;
+                        atoms.push(MiniClassAtom::Nested(Box::new(MiniClass {
+                            table: tbl,
+                            ranges: vec![
+                                (0xA0, 0xA0),
+                                (0x1680, 0x1680),
+                                (0x2000, 0x200A),
+                                (0x202F, 0x202F),
+                                (0x205F, 0x205F),
+                                (0x3000, 0x3000),
+                            ],
+                            atoms: Vec::new(),
+                            neg: next == b'H',
+                            ci: false,
+                            fold_mode: FoldMode::Default,
+                        })));
+                        tokens.push(SetClsTok::Atom);
+                    }
+                    b'v' | b'V' => {
+                        let mut tbl = Box::new([false; 256]);
+                        for &c in &[0x0Au8, 0x0B, 0x0C, 0x0D] {
+                            tbl[c as usize] = true;
+                        }
+                        atoms.push(MiniClassAtom::Nested(Box::new(MiniClass {
+                            table: tbl,
+                            ranges: vec![(0x85, 0x85), (0x2028, 0x2029)],
+                            atoms: Vec::new(),
+                            neg: next == b'V',
+                            ci: false,
+                            fold_mode: FoldMode::Default,
+                        })));
+                        tokens.push(SetClsTok::Atom);
+                    }
+                    b'p' | b'P' => {
+                        let prop = if self.bytes.get(self.pos) == Some(&b'{') {
+                            let rel = self.pat[self.pos + 1..].find('}')?;
+                            let s = &self.pat[self.pos + 1..self.pos + 1 + rel];
+                            self.pos += 1 + rel + 1;
+                            s
+                        } else if self
+                            .bytes
+                            .get(self.pos)
+                            .map(|c| c.is_ascii_alphabetic())
+                            .unwrap_or(false)
+                        {
+                            let s = &self.pat[self.pos..self.pos + 1];
+                            self.pos += 1;
+                            s
+                        } else {
+                            return None;
+                        };
+                        let kind = parse_mini_prop_name(prop)?;
+                        atoms.push(MiniClassAtom::UnicodeProp(kind, next == b'P'));
+                        tokens.push(SetClsTok::Atom);
+                    }
+                    b'c' => {
+                        let cb = *self.bytes.get(self.pos)?;
+                        if cb.is_ascii() {
+                            self.pos += 1;
+                            tokens.push(SetClsTok::Char(true, (cb.to_ascii_uppercase() ^ 0x40) as char));
+                        } else {
+                            let ch = self.pat[self.pos..].chars().next()?;
+                            self.pos += ch.len_utf8();
+                            tokens.push(SetClsTok::Char(true, ch));
+                        }
+                    }
+                    b'0'..=b'7' => {
+                        let mut val = (next - b'0') as u32;
+                        let mut digits = 1usize;
+                        while digits < 3
+                            && self.pos < self.bytes.len()
+                            && (b'0'..=b'7').contains(&self.bytes[self.pos])
+                        {
+                            val = val * 8 + (self.bytes[self.pos] - b'0') as u32;
+                            self.pos += 1;
+                            digits += 1;
+                        }
+                        tokens.push(SetClsTok::Char(true, char::from_u32(val)?));
+                    }
+                    b'8' | b'9' => {
+                        return None;
+                    }
+                    b'o' if self.bytes.get(self.pos) == Some(&b'{') => {
+                        let rel = self.pat[self.pos + 1..].find('}')?;
+                        let raw = &self.pat[self.pos + 1..self.pos + 1 + rel];
+                        self.pos += 1 + rel + 1;
+                        tokens.push(SetClsTok::Char(true, parse_octal_str(raw)?));
+                    }
+                    b'N' => {
+                        if self.bytes.get(self.pos) == Some(&b'{') {
+                            let rel = self.pat[self.pos + 1..].find('}')?;
+                            let raw = &self.pat[self.pos + 1..self.pos + 1 + rel];
+                            self.pos += 1 + rel + 1;
+                            tokens.push(SetClsTok::Char(true, parse_n_uplus_str(raw)?));
+                        } else {
+                            return None;
+                        }
+                    }
+                    b'x' | b'u' => {
+                        let cp = if self.bytes.get(self.pos) == Some(&b'{') {
+                            let rel = self.pat[self.pos + 1..].find('}')?;
+                            let cleaned: String = self.pat[self.pos + 1..self.pos + 1 + rel]
+                                .chars()
+                                .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+                                .collect();
+                            self.pos += 1 + rel + 1;
+                            u32::from_str_radix(&cleaned, 16).ok()?
+                        } else if next == b'x' {
+                            let mut j = self.pos;
+                            while j < self.pos + 2
+                                && j < self.bytes.len()
+                                && self.bytes[j].is_ascii_hexdigit()
+                            {
+                                j += 1;
+                            }
+                            let val = if j > self.pos {
+                                u32::from_str_radix(&self.pat[self.pos..j], 16).ok()?
+                            } else {
+                                0
+                            };
+                            self.pos = j;
+                            val
+                        } else {
+                            return None;
+                        };
+                        tokens.push(SetClsTok::Char(true, char::from_u32(cp)?));
+                    }
+                    b'n' => tokens.push(SetClsTok::Char(true, '\n')),
+                    b'r' => tokens.push(SetClsTok::Char(true, '\r')),
+                    b't' => tokens.push(SetClsTok::Char(true, '\t')),
+                    b'f' => tokens.push(SetClsTok::Char(true, '\x0c')),
+                    b'a' => tokens.push(SetClsTok::Char(true, '\x07')),
+                    b'e' => tokens.push(SetClsTok::Char(true, '\x1b')),
+                    other => {
+                        if other < 0x80 {
+                            tokens.push(SetClsTok::Char(true, other as char));
+                        } else {
+                            self.pos -= 1;
+                            let ch = self.pat[self.pos..].chars().next()?;
+                            self.pos += ch.len_utf8();
+                            tokens.push(SetClsTok::Char(true, ch));
+                        }
+                    }
+                }
+            } else {
+                let ch = self.pat[self.pos..].chars().next()?;
+                self.pos += ch.len_utf8();
+                tokens.push(SetClsTok::Char(false, ch));
+            }
+        }
+        None
+    }
+
     fn parse_class(&mut self) -> Option<MiniClass> {
-        let (cur_i, _, _, _, cur_aa) = self.cur_flags();
+        let cur = self.cur_flags();
+        let (cur_i, cur_fm) = (cur.ci, cur.fold_mode);
         self.pos += 1; // skip `[`
         let mut neg = false;
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'^' {
@@ -1657,7 +2865,7 @@ impl<'a> MiniCompiler<'a> {
                     atoms,
                     neg,
                     ci: cur_i,
-                    ascii_aa: cur_aa,
+                    fold_mode: cur_fm,
                 });
             }
             first = false;
@@ -1709,7 +2917,7 @@ impl<'a> MiniCompiler<'a> {
                                 atoms: Vec::new(),
                                 neg: pneg,
                                 ci: cur_i && pname != "ascii",
-                                ascii_aa: cur_aa || pname == "ascii",
+                                fold_mode: if pname == "ascii" { FoldMode::AsciiAA } else { cur_fm },
                             })));
                             self.pos += 2 + rel + 2;
                             continue;
@@ -1781,7 +2989,8 @@ impl<'a> MiniCompiler<'a> {
     }
 
     fn parse_escape(&mut self) -> Option<Vec<MiniInst>> {
-        let (cur_i, _, _, _, cur_aa) = self.cur_flags();
+        let cur = self.cur_flags();
+        let (cur_i, cur_fm) = (cur.ci, cur.fold_mode);
         self.pos += 1;
         if self.pos >= self.bytes.len() {
             return None;
@@ -1830,7 +3039,7 @@ impl<'a> MiniCompiler<'a> {
                 Some(vec![MiniInst::Backref {
                     group: g,
                     ci: cur_i,
-                    ascii_aa: cur_aa,
+                    fold_mode: cur_fm,
                 }])
             }
             b'k' if self.bytes.get(self.pos) == Some(&b'<') => {
@@ -1841,7 +3050,7 @@ impl<'a> MiniCompiler<'a> {
                 Some(vec![MiniInst::Backref {
                     group: g,
                     ci: cur_i,
-                    ascii_aa: cur_aa,
+                    fold_mode: cur_fm,
                 }])
             }
             b'p' | b'P' => {
@@ -1873,7 +3082,7 @@ impl<'a> MiniCompiler<'a> {
                     if cur_i {
                         Some(vec![MiniInst::ByteCI {
                             b: ch as u8,
-                            ascii_aa: cur_aa,
+                            fold_mode: cur_fm,
                         }])
                     } else {
                         Some(vec![MiniInst::Byte(ch as u8)])
@@ -1881,7 +3090,7 @@ impl<'a> MiniCompiler<'a> {
                 } else if cur_i {
                     Some(vec![MiniInst::CharCI {
                         ch,
-                        ascii_aa: cur_aa,
+                        fold_mode: cur_fm,
                     }])
                 } else {
                     Some(vec![MiniInst::Char(ch)])
@@ -1894,7 +3103,7 @@ impl<'a> MiniCompiler<'a> {
                     if cur_i {
                         Some(vec![MiniInst::ByteCI {
                             b: other,
-                            ascii_aa: cur_aa,
+                            fold_mode: cur_fm,
                         }])
                     } else {
                         Some(vec![MiniInst::Byte(other)])
@@ -1906,7 +3115,7 @@ impl<'a> MiniCompiler<'a> {
                     if cur_i {
                         Some(vec![MiniInst::CharCI {
                             ch,
-                            ascii_aa: cur_aa,
+                            fold_mode: cur_fm,
                         }])
                     } else {
                         Some(vec![MiniInst::Char(ch)])
@@ -1916,6 +3125,9 @@ impl<'a> MiniCompiler<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_conditional(&mut self) -> Option<Vec<MiniInst>> {
         let cur = self.cur_flags();
         // `self.pos` points right after `(?(`
@@ -1983,14 +3195,14 @@ impl<'a> MiniCompiler<'a> {
             let has_no = no_branch.is_some();
             let no_pc = yes_start + yes_branch.len() + if has_no { 1 } else { 0 };
             let mut out = Vec::new();
-            out.push(MiniInst::CondAssert {
+            out.push(MiniInst::CondAssert(Box::new(CondAssertInst {
                 cond_end_pc,
                 neg,
                 is_lookbehind: is_lb,
                 lb_min,
                 lb_max,
                 no_pc,
-            });
+            })));
             out.extend(cond_body);
             out.push(MiniInst::Match);
             out.extend(yes_branch);
@@ -2090,19 +3302,23 @@ impl<'a> MiniCompiler<'a> {
     fn parse_group(&mut self) -> Option<Vec<MiniInst>> {
         self.pos += 1; // skip `(`
         let cur = self.cur_flags();
-        // Backtracking control verbs `(*FAIL)`, `(*F)`, `(*ACCEPT)`, `(*PRUNE)`, `(*THEN)`, `(*SKIP)`, `(*MARK:...)`
+        // Backtracking control verbs `(*FAIL)`, `(*F)`, `(*ACCEPT)`, `(*PRUNE)`, `(*THEN)`, `(*SKIP)`, `(*MARK:...)`, `(*:...)`
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'*' {
             let rel = self.pat[self.pos + 1..].find(')')?;
             let raw_verb = &self.pat[self.pos + 1..self.pos + 1 + rel];
             self.pos += 1 + rel + 1;
-            let verb = raw_verb.split(':').next().unwrap_or(raw_verb);
+            let (verb, has_colon) = match raw_verb.find(':') {
+                Some(ci) => (&raw_verb[..ci], true),
+                None => (raw_verb, false),
+            };
             let inst = match verb {
                 "FAIL" | "F" => MiniInst::VerbFail,
                 "ACCEPT" => MiniInst::VerbAccept,
                 "PRUNE" | "COMMIT" => MiniInst::VerbPrune,
                 "THEN" => MiniInst::VerbThen,
                 "SKIP" => MiniInst::VerbSkip,
-                "MARK" | "" => return Some(Vec::new()),
+                "MARK" => return Some(Vec::new()),
+                "" if has_colon => return Some(Vec::new()),
                 _ => return None,
             };
             return Some(vec![inst]);
@@ -2114,6 +3330,55 @@ impl<'a> MiniCompiler<'a> {
                 return None;
             }
             match self.bytes[self.pos] {
+                b'[' => {
+                    self.pos += 1;
+                    let expr = self.parse_regex_set()?;
+                    return Some(vec![MiniInst::SetExpr(Box::new(expr))]);
+                }
+                b'|' => {
+                    // Branch reset group `(?|...|...)`
+                    self.pos += 1;
+                    self.has_branch_reset = true;
+                    let base_caps = self.num_caps;
+                    let mut max_caps = base_caps;
+                    let mut branches = Vec::new();
+                    self.flag_stack.push(cur);
+                    branches.push(self.parse_seq()?);
+                    loop {
+                        self.skip_x_ws();
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'|' {
+                            max_caps = max_caps.max(self.num_caps);
+                            self.num_caps = base_caps;
+                            self.pos += 1;
+                            branches.push(self.parse_seq()?);
+                        } else {
+                            break;
+                        }
+                    }
+                    self.flag_stack.pop();
+                    if self.bytes.get(self.pos) != Some(&b')') {
+                        return None;
+                    }
+                    self.pos += 1;
+                    self.num_caps = max_caps.max(self.num_caps);
+                    if branches.len() == 1 {
+                        return branches.pop();
+                    }
+                    let mut out = branches.pop().unwrap();
+                    while let Some(mut left) = branches.pop() {
+                        let left_len = left.len();
+                        let right_len = out.len();
+                        shift_mini_pcs(&mut left, 1);
+                        shift_mini_pcs(&mut out, 1 + left_len + 1);
+                        let mut combined = Vec::with_capacity(1 + left_len + 1 + right_len);
+                        combined.push(MiniInst::AltSplit(1, 1 + left_len + 1));
+                        combined.extend(left);
+                        combined.push(MiniInst::Jump(1 + left_len + 1 + right_len));
+                        combined.extend(out);
+                        out = combined;
+                    }
+                    return Some(out);
+                }
                 b'(' => {
                     self.pos += 1;
                     return self.parse_conditional();
@@ -2129,7 +3394,7 @@ impl<'a> MiniCompiler<'a> {
                     let rel = self.pat[self.pos + 1..].find(')')?;
                     let name = self.pat[self.pos + 1..self.pos + 1 + rel].to_owned();
                     self.pos += 1 + rel + 1;
-                    return Some(vec![MiniInst::SubCallNamed { name, target_pc: 0 }]);
+                    return Some(vec![MiniInst::SubCallNamed(Box::new((name, 0)))]);
                 }
                 b'0'..=b'9' => {
                     let start = self.pos;
@@ -2241,25 +3506,35 @@ impl<'a> MiniCompiler<'a> {
                         }
                         self.pos += 1;
                         let (min_len, max_len) = measure_mini_len(&body, 0, body.len());
+                        match measure_mini_max_chars(&body, 0, body.len()) {
+                            None => return None,
+                            Some((mc, has_sub)) if !has_sub && mc > 255 => return None,
+                            _ => {}
+                        }
                         let end_pc = 1 + body.len();
                         shift_mini_pcs(&mut body, 1);
                         let mut out = Vec::with_capacity(body.len() + 2);
-                        out.push(MiniInst::Lookbehind {
+                        out.push(MiniInst::Lookbehind(Box::new(LookbehindInst {
                             neg,
                             min_len,
                             max_len,
                             end_pc,
-                        });
+                        })));
                         out.extend(body);
                         out.push(MiniInst::Match);
                         return Some(out);
                     }
                     let rel = self.pat[self.pos..].find('>')?;
                     let name = self.pat[self.pos..self.pos + rel].to_owned();
+                    if !is_valid_group_name(&name) {
+                        return None;
+                    }
                     self.pos += rel + 1;
                     self.num_caps += 1;
                     let g = self.num_caps;
-                    self.name_to_group.insert(name, g);
+                    self.name_to_group.insert(name.clone(), g);
+                    let perl_name = strip_pdup_prefix(&name);
+                    self.named_groups.push((perl_name.to_owned(), g));
                     self.flag_stack.push(cur);
                     let mut body = self.parse_alt()?;
                     self.flag_stack.pop();
@@ -2280,27 +3555,40 @@ impl<'a> MiniCompiler<'a> {
                     let mut new_f = cur;
                     let mut in_off = false;
                     let mut a_cnt = 0u8;
+                    if self.bytes.get(self.pos) == Some(&b'^') {
+                        self.pos += 1;
+                        new_f = MiniFlagFrame {
+                            ci: false,
+                            m: false,
+                            s: false,
+                            x: false,
+                            ascii_a: false,
+                            fold_mode: FoldMode::Default,
+                        };
+                    }
                     while self.pos < self.bytes.len() {
                         let c = self.bytes[self.pos];
                         if c == b'-' && !in_off {
                             in_off = true;
                             self.pos += 1;
-                        } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'a' | b'u' | b'd' | b'l' | b'p')
+                        } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'a' | b'u' | b'd' | b'l' | b'p' | b'n')
                         {
                             let val = !in_off;
                             match c {
-                                b'i' => new_f.0 = val,
-                                b'm' => new_f.1 = val,
-                                b's' => new_f.2 = val,
-                                b'x' => new_f.3 = val,
+                                b'i' => new_f.ci = val,
+                                b'm' => new_f.m = val,
+                                b's' => new_f.s = val,
+                                b'x' => new_f.x = val,
                                 b'a' if !in_off => {
                                     a_cnt = a_cnt.saturating_add(1);
+                                    new_f.ascii_a = true;
                                     if a_cnt >= 2 {
-                                        new_f.4 = true;
+                                        new_f.fold_mode = FoldMode::AsciiAA;
                                     }
                                 }
                                 b'u' | b'd' | b'l' if !in_off => {
-                                    new_f.4 = false;
+                                    new_f.ascii_a = false;
+                                    new_f.fold_mode = FoldMode::Default;
                                 }
                                 _ => {}
                             }
@@ -2357,10 +3645,19 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         pat: normalized,
         bytes: normalized.as_bytes(),
         pos: 0,
-        flag_stack: vec![flags],
+        flag_stack: vec![MiniFlagFrame {
+            ci: flags.0,
+            m: flags.1,
+            s: flags.2,
+            x: flags.3,
+            ascii_a: flags.4,
+            fold_mode: if flags.4 { FoldMode::AsciiAA } else { FoldMode::Default },
+        }],
         num_caps: 0,
         num_loops: 0,
         name_to_group: FxHashMap::default(),
+        named_groups: Vec::new(),
+        has_branch_reset: false,
     };
     let mut code = comp.parse_alt()?;
     comp.skip_x_ws();
@@ -2369,7 +3666,7 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
     }
     code.push(MiniInst::Match);
 
-    // Patch pass: resolve GroupEntry(g) PCs and patch SubCall / SubCallNamed targets.
+    // Patch pass: resolve GroupEntry(g) PCs, validate Backrefs, and patch SubCall / SubCallNamed targets.
     let mut group_pcs: Vec<Option<usize>> = vec![None; comp.num_caps + 1];
     group_pcs[0] = Some(0);
     for (idx, inst) in code.iter().enumerate() {
@@ -2381,23 +3678,41 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
     }
     for inst in &mut code {
         match inst {
+            MiniInst::Backref { group, .. } => {
+                if *group == 0 || *group > comp.num_caps {
+                    return None;
+                }
+            }
             MiniInst::SubCall { group, target_pc } => {
                 let pc = *group_pcs.get(*group)?.as_ref()?;
                 *target_pc = pc;
             }
-            MiniInst::SubCallNamed { name, target_pc } => {
-                let &g = comp.name_to_group.get(name.as_str())?;
+            MiniInst::SubCallNamed(sc) => {
+                let &g = comp.name_to_group.get(sc.0.as_str())?;
                 let pc = *group_pcs.get(g)?.as_ref()?;
-                *target_pc = pc;
+                sc.1 = pc;
             }
             _ => {}
         }
     }
 
+    let can_memo_fail = !code.iter().any(|inst| {
+        matches!(
+            inst,
+            MiniInst::Backref { .. }
+                | MiniInst::CondCap { .. }
+                | MiniInst::CondRec { .. }
+                | MiniInst::VerbPrune
+                | MiniInst::VerbThen
+                | MiniInst::VerbSkip
+        ) || matches!(inst, MiniInst::LoopStep(ls) if ls.max.is_some() || ls.min > 1)
+    });
+
     let anchored_g = matches!(code.first(), Some(MiniInst::AnchorG));
-    let anchored_start = matches!(code.first(), Some(MiniInst::AnchorAbsStart))
-        || (!flags.1
-            && matches!(code.first(), Some(MiniInst::AnchorStart { multiline: false })));
+    let anchored_start = matches!(
+        code.first(),
+        Some(MiniInst::AnchorAbsStart | MiniInst::AnchorStart { multiline: false })
+    );
     Some(MiniProg {
         code,
         num_caps: comp.num_caps,
@@ -2405,6 +3720,9 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         is_linear,
         anchored_g,
         anchored_start,
+        has_branch_reset: comp.has_branch_reset,
+        can_memo_fail,
+        named_groups: comp.named_groups,
     })
 }
 
@@ -2535,6 +3853,7 @@ impl MiniProg {
         capture_names: &[Option<String>],
     ) -> Option<MiniMatch> {
         let mut steps = 0usize;
+        let mut fail_memo: FxHashSet<(u32, u32, u64)> = FxHashSet::default();
         if self.anchored_g || self.anchored_start {
             let try_pos = if self.anchored_g {
                 start_byte
@@ -2544,7 +3863,7 @@ impl MiniProg {
                 return None;
             };
             let mut state = self.new_state(try_pos);
-            match self.exec_at(text, 0, try_pos, start_byte, &mut state, &mut steps, None, 0, 0) {
+            match self.exec_at(text, 0, try_pos, start_byte, &mut state, &mut steps, &mut fail_memo, None, 0, 0) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
                     return Some(self.build_result(text, state.match_start, end_pos, &state.caps, capture_names));
                 }
@@ -2556,7 +3875,7 @@ impl MiniProg {
         let mut pos = start_byte;
         while pos <= hay.len() {
             let mut state = self.new_state(pos);
-            match self.exec_at(text, 0, pos, start_byte, &mut state, &mut steps, None, 0, 0) {
+            match self.exec_at(text, 0, pos, start_byte, &mut state, &mut steps, &mut fail_memo, None, 0, 0) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
                     return Some(self.build_result(text, state.match_start, end_pos, &state.caps, capture_names));
                 }
@@ -2605,16 +3924,36 @@ impl MiniProg {
         let mut named = Vec::new();
         for i in 1..=self.num_caps {
             let sp = caps.get(i).copied().flatten();
-            if let Some(Some(name)) = capture_names.get(i - 1) {
-                named.push((name.clone(), sp.map(|span| text[span.0..span.1].to_owned())));
+            if !self.has_branch_reset {
+                if let Some(Some(name)) = capture_names.get(i - 1) {
+                    named.push((name.clone(), sp.map(|span| text[span.0..span.1].to_owned())));
+                }
             }
             captures.push(sp);
+        }
+        if self.has_branch_reset {
+            for (name, g) in &self.named_groups {
+                let sp = caps.get(*g).copied().flatten();
+                named.push((name.clone(), sp.map(|span| text[span.0..span.1].to_owned())));
+            }
         }
         MiniMatch {
             full_span: (start, end),
             captures,
             named,
         }
+    }
+
+    #[inline]
+    fn call_stack_sig(stack: &[MiniCallFrame]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for f in stack {
+            h ^= f.ret_pc as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            h ^= (f.group as u64) << 16;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2626,11 +3965,12 @@ impl MiniProg {
         g_pos: usize,
         state: &mut MiniExecState,
         steps: &mut usize,
+        fail_memo: &mut FxHashSet<(u32, u32, u64)>,
         exact_end: Option<usize>,
         depth: usize,
         base_call_depth: usize,
     ) -> MiniOutcome {
-        if depth > 512 {
+        if depth > 1536 {
             return MiniOutcome::Backtrack;
         }
         let hay = text.as_bytes();
@@ -2666,6 +4006,16 @@ impl MiniProg {
                     pc = *target;
                 }
                 MiniInst::Split(a, b) => {
+                    let memo_key = if self.can_memo_fail && exact_end.is_none() {
+                        let sig = Self::call_stack_sig(&state.call_stack[base_call_depth..]);
+                        let k = (pc as u32, pos as u32, sig);
+                        if fail_memo.contains(&k) {
+                            return MiniOutcome::Backtrack;
+                        }
+                        Some(k)
+                    } else {
+                        None
+                    };
                     let saved = state.clone();
                     match self.exec_at(
                         text,
@@ -2674,18 +4024,48 @@ impl MiniProg {
                         g_pos,
                         state,
                         steps,
+                        fail_memo,
                         exact_end,
                         depth + 1,
                         base_call_depth,
                     ) {
                         MiniOutcome::Backtrack => {
                             *state = saved;
-                            pc = *b;
+                            let res = self.exec_at(
+                                text,
+                                *b,
+                                pos,
+                                g_pos,
+                                state,
+                                steps,
+                                fail_memo,
+                                exact_end,
+                                depth + 1,
+                                base_call_depth,
+                            );
+                            if matches!(res, MiniOutcome::Backtrack) {
+                                if let Some(k) = memo_key {
+                                    if fail_memo.len() < 65_536 {
+                                        fail_memo.insert(k);
+                                    }
+                                }
+                            }
+                            return res;
                         }
                         other => return other,
                     }
                 }
                 MiniInst::AltSplit(a, b) => {
+                    let memo_key = if self.can_memo_fail && exact_end.is_none() {
+                        let sig = Self::call_stack_sig(&state.call_stack[base_call_depth..]);
+                        let k = (pc as u32, pos as u32, sig);
+                        if fail_memo.contains(&k) {
+                            return MiniOutcome::Backtrack;
+                        }
+                        Some(k)
+                    } else {
+                        None
+                    };
                     let saved = state.clone();
                     match self.exec_at(
                         text,
@@ -2694,13 +4074,33 @@ impl MiniProg {
                         g_pos,
                         state,
                         steps,
+                        fail_memo,
                         exact_end,
                         depth + 1,
                         base_call_depth,
                     ) {
                         MiniOutcome::Backtrack | MiniOutcome::Then => {
                             *state = saved;
-                            pc = *b;
+                            let res = self.exec_at(
+                                text,
+                                *b,
+                                pos,
+                                g_pos,
+                                state,
+                                steps,
+                                fail_memo,
+                                exact_end,
+                                depth + 1,
+                                base_call_depth,
+                            );
+                            if matches!(res, MiniOutcome::Backtrack) {
+                                if let Some(k) = memo_key {
+                                    if fail_memo.len() < 65_536 {
+                                        fail_memo.insert(k);
+                                    }
+                                }
+                            }
+                            return res;
                         }
                         other => return other,
                     }
@@ -2750,7 +4150,7 @@ impl MiniProg {
                     }
                 }
                 MiniInst::SubCall { group, target_pc } => {
-                    if state.call_stack.len() >= 64
+                    if state.call_stack.len() >= 128
                         || state
                             .call_stack
                             .iter()
@@ -2771,13 +4171,14 @@ impl MiniProg {
                     state.call_stack.push(frame);
                     pc = *target_pc;
                 }
-                MiniInst::SubCallNamed { target_pc, .. } => {
+                MiniInst::SubCallNamed(sc) => {
+                    let target_pc = &sc.1;
                     // Patched during compile; find group from target_pc - 1
                     let group = match self.code.get(target_pc.saturating_sub(1)) {
                         Some(MiniInst::GroupEntry(g)) => *g,
                         _ => 0,
                     };
-                    if state.call_stack.len() >= 64
+                    if state.call_stack.len() >= 128
                         || state
                             .call_stack
                             .iter()
@@ -2803,15 +4204,16 @@ impl MiniProg {
                     state.loop_pos[*slot] = usize::MAX;
                     pc += 1;
                 }
-                MiniInst::LoopStep {
-                    slot,
-                    min,
-                    max,
-                    body_pc,
-                    exit_pc,
-                    lazy,
-                    clear_caps,
-                } => {
+                MiniInst::LoopStep(ls) => {
+                    let LoopStepInst {
+                        slot,
+                        min,
+                        max,
+                        body_pc,
+                        exit_pc,
+                        lazy,
+                        clear_caps,
+                    } = ls.as_ref();
                     let count = state.loop_counts[*slot];
                     let last_pos = state.loop_pos[*slot];
                     if count < *min {
@@ -2834,6 +4236,16 @@ impl MiniProg {
                         pc = *exit_pc;
                         continue;
                     }
+                    let memo_key = if self.can_memo_fail && exact_end.is_none() && max.is_none() {
+                        let sig = Self::call_stack_sig(&state.call_stack[base_call_depth..]);
+                        let k = (pc as u32, pos as u32, sig);
+                        if fail_memo.contains(&k) {
+                            return MiniOutcome::Backtrack;
+                        }
+                        Some(k)
+                    } else {
+                        None
+                    };
                     let saved = state.clone();
                     if *lazy {
                         if count == 0 {
@@ -2851,6 +4263,7 @@ impl MiniProg {
                             g_pos,
                             state,
                             steps,
+                            fail_memo,
                             exact_end,
                             depth + 1,
                             base_call_depth,
@@ -2859,7 +4272,26 @@ impl MiniProg {
                                 *state = saved;
                                 state.loop_counts[*slot] = count + 1;
                                 state.loop_pos[*slot] = pos;
-                                pc = *body_pc;
+                                let res = self.exec_at(
+                                    text,
+                                    *body_pc,
+                                    pos,
+                                    g_pos,
+                                    state,
+                                    steps,
+                                    fail_memo,
+                                    exact_end,
+                                    depth + 1,
+                                    base_call_depth,
+                                );
+                                if matches!(res, MiniOutcome::Backtrack) {
+                                    if let Some(k) = memo_key {
+                                        if fail_memo.len() < 65_536 {
+                                            fail_memo.insert(k);
+                                        }
+                                    }
+                                }
+                                return res;
                             }
                             other => return other,
                         }
@@ -2873,6 +4305,7 @@ impl MiniProg {
                             g_pos,
                             state,
                             steps,
+                            fail_memo,
                             exact_end,
                             depth + 1,
                             base_call_depth,
@@ -2887,7 +4320,26 @@ impl MiniProg {
                                         }
                                     }
                                 }
-                                pc = *exit_pc;
+                                let res = self.exec_at(
+                                    text,
+                                    *exit_pc,
+                                    pos,
+                                    g_pos,
+                                    state,
+                                    steps,
+                                    fail_memo,
+                                    exact_end,
+                                    depth + 1,
+                                    base_call_depth,
+                                );
+                                if matches!(res, MiniOutcome::Backtrack) {
+                                    if let Some(k) = memo_key {
+                                        if fail_memo.len() < 65_536 {
+                                            fail_memo.insert(k);
+                                        }
+                                    }
+                                }
+                                return res;
                             }
                             other => return other,
                         }
@@ -2901,7 +4353,7 @@ impl MiniProg {
                         return MiniOutcome::Backtrack;
                     }
                 }
-                MiniInst::ByteCI { b, ascii_aa } => {
+                MiniInst::ByteCI { b, fold_mode } => {
                     if pos >= hay.len() {
                         return MiniOutcome::Backtrack;
                     }
@@ -2912,11 +4364,11 @@ impl MiniProg {
                         } else {
                             return MiniOutcome::Backtrack;
                         }
-                    } else if !*ascii_aa {
+                    } else if *fold_mode == FoldMode::Default {
                         let Some(ch) = text[pos..].chars().next() else {
                             return MiniOutcome::Backtrack;
                         };
-                        if chars_eq_ci(*b as char, ch, false) {
+                        if chars_eq_ci(*b as char, ch, FoldMode::Default) {
                             pos += ch.len_utf8();
                             pc += 1;
                         } else {
@@ -2937,11 +4389,11 @@ impl MiniProg {
                         return MiniOutcome::Backtrack;
                     }
                 }
-                MiniInst::CharCI { ch: target, ascii_aa } => {
+                MiniInst::CharCI { ch: target, fold_mode } => {
                     let Some(ch) = text[pos..].chars().next() else {
                         return MiniOutcome::Backtrack;
                     };
-                    if chars_eq_ci(*target, ch, *ascii_aa) {
+                    if chars_eq_ci(*target, ch, *fold_mode) {
                         pos += ch.len_utf8();
                         pc += 1;
                     } else {
@@ -2983,6 +4435,30 @@ impl MiniProg {
                             return MiniOutcome::Backtrack;
                         };
                         if cls.matches_char(ch) {
+                            pos += ch.len_utf8();
+                            pc += 1;
+                        } else {
+                            return MiniOutcome::Backtrack;
+                        }
+                    }
+                }
+                MiniInst::SetExpr(expr) => {
+                    if pos >= hay.len() {
+                        return MiniOutcome::Backtrack;
+                    }
+                    let b0 = hay[pos];
+                    if b0 < 0x80 {
+                        if expr.matches_char(b0 as char) {
+                            pos += 1;
+                            pc += 1;
+                        } else {
+                            return MiniOutcome::Backtrack;
+                        }
+                    } else {
+                        let Some(ch) = text[pos..].chars().next() else {
+                            return MiniOutcome::Backtrack;
+                        };
+                        if expr.matches_char(ch) {
                             pos += ch.len_utf8();
                             pc += 1;
                         } else {
@@ -3083,7 +4559,7 @@ impl MiniProg {
                 MiniInst::Backref {
                     group,
                     ci,
-                    ascii_aa,
+                    fold_mode,
                 } => {
                     let Some((cs, ce)) = state.caps.get(*group).copied().flatten() else {
                         return MiniOutcome::Backtrack;
@@ -3098,7 +4574,7 @@ impl MiniProg {
                             }
                             pos += sub.len();
                         } else {
-                            let Some(next_pos) = match_backref_ci_full(text, pos, sub, *ascii_aa) else {
+                            let Some(next_pos) = match_backref_ci_full(text, pos, sub, *fold_mode) else {
                                 return MiniOutcome::Backtrack;
                             };
                             pos = next_pos;
@@ -3114,8 +4590,9 @@ impl MiniProg {
                 MiniInst::Lookahead { neg, end_pc } => {
                     let mut tmp = state.clone();
                     let sub_base = tmp.call_stack.len();
+                    let mut sub_memo = FxHashSet::default();
                     let matched = matches!(
-                        self.exec_at(text, pc + 1, pos, g_pos, &mut tmp, steps, None, depth + 1, sub_base),
+                        self.exec_at(text, pc + 1, pos, g_pos, &mut tmp, steps, &mut sub_memo, None, depth + 1, sub_base),
                         MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)
                     );
                     if *neg {
@@ -3131,12 +4608,13 @@ impl MiniProg {
                     }
                     pc = *end_pc + 1;
                 }
-                MiniInst::Lookbehind {
-                    neg,
-                    min_len,
-                    max_len,
-                    end_pc,
-                } => {
+                MiniInst::Lookbehind(lb) => {
+                    let LookbehindInst {
+                        neg,
+                        min_len,
+                        max_len,
+                        end_pc,
+                    } = lb.as_ref();
                     let mut matched = false;
                     if pos >= *min_len {
                         let min_start = match *max_len {
@@ -3145,6 +4623,7 @@ impl MiniProg {
                         };
                         let max_start = pos - *min_len;
                         let mut cand = min_start;
+                        let mut sub_memo = FxHashSet::default();
                         while cand <= max_start {
                             if text.is_char_boundary(cand) {
                                 let mut tmp = state.clone();
@@ -3157,6 +4636,7 @@ impl MiniProg {
                                         g_pos,
                                         &mut tmp,
                                         steps,
+                                        &mut sub_memo,
                                         Some(pos),
                                         depth + 1,
                                         sub_base,
@@ -3181,6 +4661,7 @@ impl MiniProg {
                 }
                 MiniInst::Atomic { end_pc } => {
                     let sub_base = state.call_stack.len();
+                    let mut sub_memo = FxHashSet::default();
                     match self.exec_at(
                         text,
                         pc + 1,
@@ -3188,6 +4669,7 @@ impl MiniProg {
                         g_pos,
                         state,
                         steps,
+                        &mut sub_memo,
                         None,
                         depth + 1,
                         sub_base,
@@ -3221,15 +4703,17 @@ impl MiniProg {
                         pc = *no_pc;
                     }
                 }
-                MiniInst::CondAssert {
-                    cond_end_pc,
-                    neg,
-                    is_lookbehind,
-                    lb_min,
-                    lb_max,
-                    no_pc,
-                } => {
+                MiniInst::CondAssert(ca) => {
+                    let CondAssertInst {
+                        cond_end_pc,
+                        neg,
+                        is_lookbehind,
+                        lb_min,
+                        lb_max,
+                        no_pc,
+                    } = ca.as_ref();
                     let mut cond_ok = false;
+                    let mut sub_memo = FxHashSet::default();
                     if *is_lookbehind {
                         if pos >= *lb_min {
                             let min_start = match *lb_max {
@@ -3250,6 +4734,7 @@ impl MiniProg {
                                             g_pos,
                                             &mut tmp,
                                             steps,
+                                            &mut sub_memo,
                                             Some(pos),
                                             depth + 1,
                                             sub_base,
@@ -3278,6 +4763,7 @@ impl MiniProg {
                                 g_pos,
                                 &mut tmp,
                                 steps,
+                                &mut sub_memo,
                                 None,
                                 depth + 1,
                                 sub_base,
@@ -3328,6 +4814,7 @@ impl MiniProg {
                         g_pos,
                         state,
                         steps,
+                        fail_memo,
                         exact_end,
                         depth + 1,
                         base_call_depth,
@@ -3344,6 +4831,7 @@ impl MiniProg {
                         g_pos,
                         state,
                         steps,
+                        fail_memo,
                         exact_end,
                         depth + 1,
                         base_call_depth,
@@ -3361,6 +4849,7 @@ impl MiniProg {
                         g_pos,
                         state,
                         steps,
+                        fail_memo,
                         exact_end,
                         depth + 1,
                         base_call_depth,
@@ -3661,6 +5150,16 @@ enum CharsetMode {
     AsciiAA,
 }
 
+impl CharsetMode {
+    #[inline]
+    fn fold_mode(self) -> FoldMode {
+        match self {
+            CharsetMode::AsciiAA => FoldMode::AsciiAA,
+            _ => FoldMode::Default,
+        }
+    }
+}
+
 fn expand_posix_unicode(name: &str, neg: bool) -> Option<&'static str> {
     let s = match (name, neg) {
         ("alnum", false) => r"\p{Alphabetic}\p{Nd}",
@@ -3711,6 +5210,7 @@ struct NormFlagFrame {
 /// returning `(normalized_pattern, perl_capture_names, needs_fancy, needs_perl_vm, has_huge_quant)`.
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
     if after.starts_with("pla:") {
         Some(("(?=", 4))
@@ -3735,6 +5235,266 @@ fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
     }
 }
 
+#[inline]
+fn is_valid_group_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let first_ok = if first.is_ascii() {
+        is_ident_start(first as u8)
+    } else {
+        first.is_alphabetic()
+    };
+    if !first_ok {
+        return false;
+    }
+    chars.all(|c| {
+        if c.is_ascii() {
+            is_ident_cont(c as u8)
+        } else {
+            is_perl_word_char(c)
+        }
+    })
+}
+
+fn strip_pdup_prefix(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("__pdup_") {
+        if let Some(pos) = rest.find('_') {
+            if !rest[..pos].is_empty() && rest[..pos].bytes().all(|b| b.is_ascii_digit()) {
+                return &rest[pos + 1..];
+            }
+        }
+    }
+    name
+}
+
+#[cold]
+#[inline(never)]
+fn is_quantifier_brace(bytes: &[u8], start: usize) -> bool {
+    if bytes.get(start) != Some(&b'{') {
+        return false;
+    }
+    let mut j = start + 1;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    let d1 = j;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    let has_d1 = j > d1;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    let mut has_comma = false;
+    let mut has_d2 = false;
+    if j < bytes.len() && bytes[j] == b',' {
+        has_comma = true;
+        j += 1;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        let d2 = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        has_d2 = j > d2;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+    }
+    j < bytes.len() && bytes[j] == b'}' && (has_d1 || (has_comma && has_d2))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_octal_str(raw: &str) -> Option<char> {
+    let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+    if cleaned.is_empty() || !cleaned.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    let val = u32::from_str_radix(&cleaned, 8).ok()?;
+    char::from_u32(val)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_n_uplus_str(raw: &str) -> Option<char> {
+    let inner = raw.trim();
+    let hex = inner.strip_prefix("U+")?;
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    char::from_u32(val)
+}
+
+#[cold]
+#[inline(never)]
+fn scan_regex_set_end(pattern: &str, start: usize) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    if bytes.get(start) != Some(&b'(')
+        || bytes.get(start + 1) != Some(&b'?')
+        || bytes.get(start + 2) != Some(&b'[')
+    {
+        return None;
+    }
+    let mut i = start + 3;
+    let mut set_paren_stack: Vec<usize> = vec![0];
+    let mut paren_depth: usize = 0;
+    let mut in_bracket = false;
+    let mut bracket_first = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_bracket {
+            if matches!(b, b' ' | b'\t') {
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                if bytes.get(i + 1) == Some(&b'c') {
+                    if i + 2 >= bytes.len() {
+                        return None;
+                    }
+                    let ch = pattern[i + 2..].chars().next()?;
+                    i += 2 + ch.len_utf8();
+                } else {
+                    let ch = pattern[i + 1..].chars().next()?;
+                    i += 1 + ch.len_utf8();
+                }
+                bracket_first = false;
+                continue;
+            }
+            if b == b'^' && bracket_first {
+                i += 1;
+                continue;
+            }
+            if b == b']' && bracket_first {
+                bracket_first = false;
+                i += 1;
+                continue;
+            }
+            if b == b']' {
+                in_bracket = false;
+                i += 1;
+                continue;
+            }
+            if b == b'[' && bytes.get(i + 1) == Some(&b':') {
+                if let Some(rel) = pattern[i + 2..].find(":]") {
+                    let inner = &pattern[i + 2..i + 2 + rel];
+                    let pname = inner.strip_prefix('^').unwrap_or(inner);
+                    if !pname.is_empty() && pname.bytes().all(|c| c.is_ascii_alphabetic()) {
+                        i += 2 + rel + 2;
+                        bracket_first = false;
+                        continue;
+                    }
+                }
+            }
+            bracket_first = false;
+            let ch = pattern[i..].chars().next()?;
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' {
+            if bytes.get(i + 1) == Some(&b'c') {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let ch = pattern[i + 2..].chars().next()?;
+                i += 2 + ch.len_utf8();
+            } else {
+                let ch = pattern[i + 1..].chars().next()?;
+                i += 1 + ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            if bytes.get(i + 1) == Some(&b'?') {
+                if bytes.get(i + 2) == Some(&b'#') {
+                    let mut j = i + 3;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                        } else if bytes[j] == b')' {
+                            j += 1;
+                            closed = true;
+                            break;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    i = j;
+                    continue;
+                }
+                if bytes.get(i + 2) == Some(&b'[') {
+                    set_paren_stack.push(paren_depth);
+                    i += 3;
+                    continue;
+                }
+            }
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            if bytes.get(i + 1) == Some(&b')') {
+                let expected_pd = *set_paren_stack.last()?;
+                if paren_depth != expected_pd {
+                    return None;
+                }
+                set_paren_stack.pop();
+                i += 2;
+                if set_paren_stack.is_empty() {
+                    return Some(i);
+                }
+                continue;
+            }
+            return None;
+        }
+        if b == b')' {
+            if paren_depth == 0 {
+                return None;
+            }
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            if bytes.get(i + 1) == Some(&b':') {
+                if let Some(rel) = pattern[i + 2..].find(":]") {
+                    let inner = &pattern[i + 2..i + 2 + rel];
+                    let pname = inner.strip_prefix('^').unwrap_or(inner);
+                    if !pname.is_empty() && pname.bytes().all(|c| c.is_ascii_alphabetic()) {
+                        i += 2 + rel + 2;
+                        continue;
+                    }
+                }
+            }
+            in_bracket = true;
+            bracket_first = true;
+            i += 1;
+            continue;
+        }
+        let ch = pattern[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
 pub fn normalize_perl_regex(
     pattern: &str,
     flags: RegexFlags,
@@ -3753,7 +5513,10 @@ pub fn normalize_perl_regex(
     let mut capture_names: Vec<Option<String>> = Vec::new();
     let mut name_to_internal: FxHashMap<String, Vec<(usize, String)>> = FxHashMap::default();
     let mut capture_count = 0usize;
+    let mut max_capture_count = 0usize;
     let mut has_named_caps = false;
+    let mut branch_reset_stack: Vec<(usize, usize, usize)> = Vec::new();
+    let mut referenced_backrefs: Vec<usize> = Vec::new();
 
     let init_charset = if flags.is_ascii_aa() {
         CharsetMode::AsciiAA
@@ -3774,13 +5537,26 @@ pub fn normalize_perl_regex(
     let mut group_meta_stack: Vec<(usize, bool)> = vec![(0, false)];
     let mut last_closed_cap = false;
     let mut last_closed_had_opt_cap = false;
+    let mut last_was_quant = false;
+    let mut last_was_keep = false;
     let mut last_atom_start = out.len();
     let mut needs_fancy = false;
     let mut needs_perl_vm = flags.is_ascii_aa();
+    let has_regex_set = pattern.contains("(?[");
     let mut has_huge_quant = false;
     let mut in_char_class = false;
     let mut class_start = false;
     let mut ci_expand_count = 0usize;
+
+    let make_err = |msg: &str| {
+        (
+            format!("(?@PERL_ERR:{})", msg),
+            Vec::<Option<String>>::new(),
+            true,
+            true,
+            false,
+        )
+    };
 
     let bytes = pattern.as_bytes();
     let mut i = 0;
@@ -3902,6 +5678,50 @@ pub fn normalize_perl_regex(
                         class_start = false;
                         continue;
                     }
+                    b'o' if bytes.get(i + 2) == Some(&b'{') => {
+                        if let Some(rel_end) = pattern[i + 3..].find('}') {
+                            let raw = &pattern[i + 3..i + 3 + rel_end];
+                            if let Some(ch) = parse_octal_str(raw) {
+                                out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                i = i + 3 + rel_end + 1;
+                                class_start = false;
+                                continue;
+                            }
+                            return make_err("Invalid octal number");
+                        }
+                        return make_err("Missing right brace on \\o{}");
+                    }
+                    b'N' => {
+                        if bytes.get(i + 2) == Some(&b'{') {
+                            if let Some(rel_end) = pattern[i + 3..].find('}') {
+                                let raw = &pattern[i + 3..i + 3 + rel_end];
+                                if let Some(ch) = parse_n_uplus_str(raw) {
+                                    out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                    i = i + 3 + rel_end + 1;
+                                    class_start = false;
+                                    continue;
+                                }
+                                return make_err("Invalid hexadecimal number");
+                            }
+                            return make_err("Missing right brace on \\N{}");
+                        }
+                        return make_err("\\N in a character class must be a named character");
+                    }
+                    b'p' | b'P' if bytes.get(i + 2) == Some(&b'{') => {
+                        if let Some(rel_end) = pattern[i + 3..].find('}') {
+                            let prop = &pattern[i + 3..i + 3 + rel_end];
+                            if matches!(prop.trim(), "L_" | "L&" | "LC" | "Cased_Letter") {
+                                if next == b'p' {
+                                    out.push_str(r"\p{Lu}\p{Ll}\p{Lt}");
+                                } else {
+                                    out.push_str(r"[^\p{Lu}\p{Ll}\p{Lt}]");
+                                }
+                                i = i + 3 + rel_end + 1;
+                                class_start = false;
+                                continue;
+                            }
+                        }
+                    }
                     b'p' | b'P'
                         if bytes.get(i + 2).map(|b| b.is_ascii_alphabetic()).unwrap_or(false) =>
                     {
@@ -3947,6 +5767,8 @@ pub fn normalize_perl_regex(
                             i = end;
                             class_start = false;
                             continue;
+                        } else if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphabetic()) {
+                            return make_err("POSIX class unknown");
                         }
                     }
                 }
@@ -3990,11 +5812,13 @@ pub fn normalize_perl_regex(
         if bytes[i] == b'[' {
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
+            last_was_quant = false;
+            last_was_keep = false;
             last_atom_start = out.len();
             // Positive or negated Unicode multi-char casefold class
             if cur_i && ci_expand_count < 16 {
                 if let Some((expanded, end_pos)) =
-                    try_expand_ci_multifold_class(pattern, i, cur_charset == CharsetMode::AsciiAA)
+                    try_expand_ci_multifold_class(pattern, i, cur_charset.fold_mode())
                 {
                     out.push_str(&expanded);
                     ci_expand_count += 1;
@@ -4012,6 +5836,8 @@ pub fn normalize_perl_regex(
         if bytes[i] == b'^' {
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
+            last_was_quant = false;
+            last_was_keep = false;
             last_atom_start = out.len();
             if cur_m {
                 // Perl `/m` `^` does NOT match at EOF after a trailing `\n`.
@@ -4025,6 +5851,8 @@ pub fn normalize_perl_regex(
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
+            last_was_quant = false;
+            last_was_keep = false;
             let next = bytes[i + 1];
             match next {
                 // Perl \Z is zero-width before optional trailing newline at end of string
@@ -4038,18 +5866,78 @@ pub fn normalize_perl_regex(
                 // Perl \K keeps everything before \K out of $&
                 b'K' => {
                     last_atom_start = out.len();
+                    last_was_keep = true;
                     out.push_str("\\K");
                     needs_fancy = true;
                     needs_perl_vm = true;
                     i += 2;
                     continue;
                 }
-                // Perl \N (without `{...}`) matches any char except \n (even under /s)
-                b'N' if bytes.get(i + 2) != Some(&b'{') => {
+                // Perl \N ([^\n], \N{m,n} quantifier, or \N{U+HEX})
+                b'N' => {
                     last_atom_start = out.len();
+                    if bytes.get(i + 2) == Some(&b'{') {
+                        if is_quantifier_brace(bytes, i + 2) {
+                            out.push_str("[^\\n]");
+                            i += 2;
+                            continue;
+                        }
+                        if let Some(rel_end) = pattern[i + 3..].find('}') {
+                            let raw = &pattern[i + 3..i + 3 + rel_end];
+                            if let Some(ch) = parse_n_uplus_str(raw) {
+                                out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                i = i + 3 + rel_end + 1;
+                                continue;
+                            }
+                            return make_err("Invalid hexadecimal number");
+                        }
+                        return make_err("Missing right brace on \\N{}");
+                    }
+                    // Check for `\N {U+41}` / `\N(?#comment){SPACE}` (Missing braces on \N{})
+                    let mut ahead = i + 2;
+                    while ahead < bytes.len() {
+                        if cur_x && bytes[ahead].is_ascii_whitespace() {
+                            ahead += 1;
+                        } else if bytes[ahead] == b'('
+                            && bytes.get(ahead + 1) == Some(&b'?')
+                            && bytes.get(ahead + 2) == Some(&b'#')
+                        {
+                            let mut j = ahead + 3;
+                            while j < bytes.len() {
+                                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                    j += 2;
+                                } else if bytes[j] == b')' {
+                                    j += 1;
+                                    break;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                            ahead = j;
+                        } else {
+                            break;
+                        }
+                    }
+                    if bytes.get(ahead) == Some(&b'{') && !is_quantifier_brace(bytes, ahead) {
+                        return make_err("Missing braces on \\N{}");
+                    }
                     out.push_str("[^\\n]");
                     i += 2;
                     continue;
+                }
+                // Perl \o{...} octal character escape
+                b'o' if bytes.get(i + 2) == Some(&b'{') => {
+                    last_atom_start = out.len();
+                    if let Some(rel_end) = pattern[i + 3..].find('}') {
+                        let raw = &pattern[i + 3..i + 3 + rel_end];
+                        if let Some(ch) = parse_octal_str(raw) {
+                            out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                            i = i + 3 + rel_end + 1;
+                            continue;
+                        }
+                        return make_err("Invalid octal number");
+                    }
+                    return make_err("Missing right brace on \\o{}");
                 }
                 // Perl \R matches \r\n atomically or any vertical whitespace char
                 b'R' => {
@@ -4174,7 +6062,7 @@ pub fn normalize_perl_regex(
                     last_atom_start = out.len();
                     if cur_i && ci_expand_count < 16 {
                         if let Some((exp, end_pos)) =
-                            try_expand_ci_multifold_seq(pattern, i, cur_charset == CharsetMode::AsciiAA)
+                            try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode())
                         {
                             out.push_str(exp);
                             ci_expand_count += 1;
@@ -4203,7 +6091,7 @@ pub fn normalize_perl_regex(
                         let hex = &pattern[i + 2..i + 4];
                         if let Ok(cp) = u32::from_str_radix(hex, 16) {
                             if cur_i
-                                && cur_charset != CharsetMode::AsciiAA
+                                && cur_charset.fold_mode() == FoldMode::Default
                                 && ci_expand_count < 16
                                 && cp == 0xDF
                             {
@@ -4221,12 +6109,21 @@ pub fn normalize_perl_regex(
                     i += 2;
                     continue;
                 }
-                // \p{...}, \P{...}, \N{...} are single atoms; also single-letter \pL / \PL
-                b'p' | b'P' | b'N' if bytes.get(i + 2) == Some(&b'{') => {
+                // \p{...}, \P{...} are single atoms; also single-letter \pL / \PL
+                b'p' | b'P' if bytes.get(i + 2) == Some(&b'{') => {
                     last_atom_start = out.len();
                     if let Some(rel_end) = pattern[i + 3..].find('}') {
                         let end = i + 3 + rel_end + 1;
-                        out.push_str(&pattern[i..end]);
+                        let prop = &pattern[i + 3..i + 3 + rel_end];
+                        if matches!(prop.trim(), "L_" | "L&" | "LC" | "Cased_Letter") {
+                            if next == b'p' {
+                                out.push_str(r"[\p{Lu}\p{Ll}\p{Lt}]");
+                            } else {
+                                out.push_str(r"[^\p{Lu}\p{Ll}\p{Lt}]");
+                            }
+                        } else {
+                            out.push_str(&pattern[i..end]);
+                        }
                         i = end;
                         continue;
                     }
@@ -4253,16 +6150,21 @@ pub fn normalize_perl_regex(
                     needs_fancy = true;
                     if i + 2 < bytes.len() && bytes[i + 2] == b'{' {
                         if let Some(rel_end) = pattern[i + 3..].find('}') {
-                            let inner = &pattern[i + 3..i + 3 + rel_end];
+                            let inner = pattern[i + 3..i + 3 + rel_end].trim();
                             let after = i + 3 + rel_end + 1;
                             let next_dig = bytes.get(after).map(|b| b.is_ascii_digit()).unwrap_or(false);
                             if let Some(neg_s) = inner.strip_prefix('-') {
                                 if !neg_s.is_empty() && neg_s.bytes().all(|b| b.is_ascii_digit()) {
                                     if let Ok(n) = neg_s.parse::<usize>() {
-                                        if n >= 1 && n <= capture_count {
+                                        if n == 0 {
+                                            return make_err("Reference to invalid group 0");
+                                        }
+                                        if n <= capture_count {
+                                            let target_g = capture_count + 1 - n;
+                                            referenced_backrefs.push(target_g);
                                             emit_numbered_backref(
                                                 &mut out,
-                                                capture_count + 1 - n,
+                                                target_g,
                                                 &capture_names,
                                                 &name_to_internal,
                                                 next_dig,
@@ -4270,27 +6172,34 @@ pub fn normalize_perl_regex(
                                             i = after;
                                             continue;
                                         }
+                                        return make_err("Reference to nonexistent or unclosed group");
                                     }
+                                    return make_err("Reference to nonexistent or unclosed group");
                                 }
+                                return make_err("Group name must start with a non-digit word character");
                             } else if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
                                 if let Ok(n) = inner.parse::<usize>() {
-                                    if n >= 1 {
-                                        emit_numbered_backref(
-                                            &mut out,
-                                            n,
-                                            &capture_names,
-                                            &name_to_internal,
-                                            next_dig,
-                                        );
-                                        i = after;
-                                        continue;
+                                    if n == 0 {
+                                        return make_err("Reference to invalid group 0");
                                     }
+                                    referenced_backrefs.push(n);
+                                    emit_numbered_backref(
+                                        &mut out,
+                                        n,
+                                        &capture_names,
+                                        &name_to_internal,
+                                        next_dig,
+                                    );
+                                    i = after;
+                                    continue;
                                 }
-                            } else if !inner.is_empty() {
+                                return make_err("Reference to nonexistent group");
+                            } else if is_valid_group_name(inner) {
                                 emit_named_backref(&mut out, inner, &name_to_internal, next_dig);
                                 i = after;
                                 continue;
                             }
+                            return make_err("Group name must start with a non-digit word character");
                         }
                     } else {
                         let mut j = i + 2;
@@ -4303,13 +6212,18 @@ pub fn normalize_perl_regex(
                             j += 1;
                         }
                         if j > dstart {
+                            let next_dig = bytes.get(j).map(|b| b.is_ascii_digit()).unwrap_or(false);
                             if let Ok(n) = pattern[dstart..j].parse::<usize>() {
-                                let next_dig = bytes.get(j).map(|b| b.is_ascii_digit()).unwrap_or(false);
+                                if n == 0 {
+                                    return make_err("Reference to invalid group 0");
+                                }
                                 if neg {
-                                    if n >= 1 && n <= capture_count {
+                                    if n <= capture_count {
+                                        let target_g = capture_count + 1 - n;
+                                        referenced_backrefs.push(target_g);
                                         emit_numbered_backref(
                                             &mut out,
-                                            capture_count + 1 - n,
+                                            target_g,
                                             &capture_names,
                                             &name_to_internal,
                                             next_dig,
@@ -4317,7 +6231,9 @@ pub fn normalize_perl_regex(
                                         i = j;
                                         continue;
                                     }
-                                } else if n >= 1 {
+                                    return make_err("Reference to nonexistent or unclosed group");
+                                } else {
+                                    referenced_backrefs.push(n);
                                     emit_numbered_backref(
                                         &mut out,
                                         n,
@@ -4329,6 +6245,7 @@ pub fn normalize_perl_regex(
                                     continue;
                                 }
                             }
+                            return make_err("Reference to nonexistent group");
                         }
                     }
                     out.push_str("\\g");
@@ -4344,6 +6261,7 @@ pub fn normalize_perl_regex(
                     if cur_i {
                         needs_perl_vm = true;
                     }
+                    let is_brace = bytes[i + 2] == b'{';
                     let close_ch = match bytes[i + 2] {
                         b'<' => '>',
                         b'\'' => '\'',
@@ -4351,18 +6269,17 @@ pub fn normalize_perl_regex(
                     };
                     if let Some(rel_end) = pattern[i + 3..].find(close_ch) {
                         let raw_name = &pattern[i + 3..i + 3 + rel_end];
-                        let name = raw_name.trim();
+                        let name = if is_brace { raw_name.trim() } else { raw_name };
                         let after = i + 3 + rel_end + 1;
                         let next_dig = bytes.get(after).map(|b| b.is_ascii_digit()).unwrap_or(false);
-                        if !name.is_empty() {
-                            emit_named_backref(&mut out, name, &name_to_internal, next_dig);
-                            i = after;
-                            continue;
+                        if !is_valid_group_name(name) {
+                            return make_err("Group name must start with a non-digit word character");
                         }
+                        emit_named_backref(&mut out, name, &name_to_internal, next_dig);
+                        i = after;
+                        continue;
                     }
-                    out.push_str("\\k");
-                    i += 2;
-                    continue;
+                    return make_err("Sequence \\k... not terminated");
                 }
                 // Octal escape \0, \00, \000..
                 b'0' => {
@@ -4395,22 +6312,27 @@ pub fn normalize_perl_regex(
                         if is_self_or_fwd || has_named_caps || cur_i {
                             needs_perl_vm = true;
                         }
+                        referenced_backrefs.push(g);
                         out.push('\\');
                         out.push(next as char);
                         i += 2;
                         continue;
                     }
-                    // Multi-digit: if decimal <= capture_count, it's a backref; otherwise octal.
+                    // Multi-digit: if decimal <= capture_count, it's a backref; otherwise octal (unless starts with 8/9).
                     let dec_opt = pattern[dstart..dend].parse::<usize>().ok();
                     if let Some(g) = dec_opt {
                         if g <= capture_count {
                             needs_fancy = true;
                             needs_perl_vm = true;
+                            referenced_backrefs.push(g);
                             out.push('\\');
                             out.push_str(&pattern[dstart..dend]);
                             i = dend;
                             continue;
                         }
+                    }
+                    if matches!(next, b'8' | b'9') {
+                        return make_err("Reference to nonexistent group");
                     }
                     // Parse up to 3 octal digits
                     let mut j = dstart;
@@ -4445,6 +6367,8 @@ pub fn normalize_perl_regex(
         if bytes[i] == b'(' {
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
+            last_was_quant = false;
+            last_was_keep = false;
             // Backtracking control verbs & Perl 5.28+ alphabetic assertions `(*pla:...)`, `(*nla:...)`, etc.
             if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
                 if let Some((repl, plen)) = match_alpha_assertion_prefix(&pattern[i + 2..]) {
@@ -4459,6 +6383,10 @@ pub fn normalize_perl_regex(
                     continue;
                 }
                 if let Some(rel_end) = pattern[i + 2..].find(')') {
+                    let raw_verb = &pattern[i + 2..i + 2 + rel_end];
+                    if raw_verb.is_empty() {
+                        return make_err("Unknown verb");
+                    }
                     let end = i + 2 + rel_end + 1;
                     last_atom_start = out.len();
                     out.push_str(&pattern[i..end]);
@@ -4471,18 +6399,52 @@ pub fn normalize_perl_regex(
             if i + 1 < bytes.len() && bytes[i + 1] == b'?' {
                 if i + 2 < bytes.len() {
                     match bytes[i + 2] {
+                        // Extended bracketed character class `(?[...])`
+                        b'[' => {
+                            if let Some(end) = scan_regex_set_end(pattern, i) {
+                                needs_fancy = true;
+                                needs_perl_vm = true;
+                                last_atom_start = out.len();
+                                out.push_str(&pattern[i..end]);
+                                i = end;
+                                continue;
+                            }
+                            return make_err("Syntax error in (?[...])");
+                        }
+                        // Branch reset group `(?|...|...)`
+                        b'|' => {
+                            needs_fancy = true;
+                            needs_perl_vm = true;
+                            group_start_stack.push(out.len());
+                            last_atom_start = out.len();
+                            flag_stack.push(cur);
+                            group_meta_stack.push((0, false));
+                            branch_reset_stack.push((
+                                group_start_stack.len(),
+                                capture_count,
+                                capture_count,
+                            ));
+                            out.push_str("(?|");
+                            i += 3;
+                            continue;
+                        }
                         // Inline comment `(?#...)`
                         b'#' => {
                             let mut j = i + 3;
+                            let mut closed = false;
                             while j < bytes.len() {
                                 if bytes[j] == b'\\' && j + 1 < bytes.len() {
                                     j += 2;
                                 } else if bytes[j] == b')' {
                                     j += 1;
+                                    closed = true;
                                     break;
                                 } else {
                                     j += 1;
                                 }
+                            }
+                            if !closed {
+                                return make_err("Sequence (?#... not terminated");
                             }
                             i = j;
                             continue;
@@ -4595,7 +6557,7 @@ pub fn normalize_perl_regex(
                                         };
                                     }
                                     'u' => new_charset = CharsetMode::Unicode,
-                                    'd' => new_charset = CharsetMode::Default,
+                                    'd' | 'l' => new_charset = CharsetMode::Default,
                                     _ => {}
                                 }
                                 j += 1;
@@ -4603,6 +6565,9 @@ pub fn normalize_perl_regex(
                             if new_charset == CharsetMode::AsciiAA {
                                 needs_perl_vm = true;
                                 on.push_str("aa");
+                            } else if new_charset == CharsetMode::Ascii && has_regex_set {
+                                needs_perl_vm = true;
+                                on.push('a');
                             }
                             let mut off = String::new();
                             for c in ['i', 'm', 's', 'x'] {
@@ -4659,30 +6624,31 @@ pub fn normalize_perl_regex(
                         b'\'' => {
                             if let Some(rel_end) = pattern[i + 3..].find('\'') {
                                 let name = &pattern[i + 3..i + 3 + rel_end];
-                                if !name.is_empty()
-                                    && is_ident_start(name.as_bytes()[0])
-                                    && name.as_bytes()[1..].iter().all(|&b| is_ident_cont(b))
-                                {
-                                    group_start_stack.push(out.len());
-                                    last_atom_start = out.len();
-                                    capture_count += 1;
-                                    has_named_caps = true;
-                                    capture_names.push(Some(name.to_owned()));
-                                    let entry = name_to_internal.entry(name.to_owned()).or_default();
-                                    let internal = if entry.is_empty() {
-                                        name.to_owned()
-                                    } else {
-                                        format!("__pdup_{}_{}", capture_count, name)
-                                    };
-                                    out.push_str("(?<");
-                                    out.push_str(&internal);
-                                    out.push('>');
-                                    entry.push((capture_count, internal));
-                                    flag_stack.push(cur);
-                                    group_meta_stack.push((capture_count, false));
-                                    i = i + 3 + rel_end + 1;
-                                    continue;
+                                if !is_valid_group_name(name) {
+                                    return make_err("Group name must start with a non-digit word character");
                                 }
+                                group_start_stack.push(out.len());
+                                last_atom_start = out.len();
+                                capture_count += 1;
+                                max_capture_count = max_capture_count.max(capture_count);
+                                has_named_caps = true;
+                                if capture_names.len() < capture_count {
+                                    capture_names.push(Some(name.to_owned()));
+                                }
+                                let entry = name_to_internal.entry(name.to_owned()).or_default();
+                                let internal = if entry.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("__pdup_{}_{}", capture_count, name)
+                                };
+                                out.push_str("(?<");
+                                out.push_str(&internal);
+                                out.push('>');
+                                entry.push((capture_count, internal));
+                                flag_stack.push(cur);
+                                group_meta_stack.push((capture_count, false));
+                                i = i + 3 + rel_end + 1;
+                                continue;
                             }
                         }
                         // `(?<name>...)` vs lookbehind `(?<=...)` / `(?<!...)`
@@ -4700,60 +6666,94 @@ pub fn normalize_perl_regex(
                             }
                             if let Some(rel_end) = pattern[i + 3..].find('>') {
                                 let name = &pattern[i + 3..i + 3 + rel_end];
-                                if !name.is_empty()
-                                    && is_ident_start(name.as_bytes()[0])
-                                    && name.as_bytes()[1..].iter().all(|&b| is_ident_cont(b))
-                                {
-                                    group_start_stack.push(out.len());
-                                    last_atom_start = out.len();
-                                    capture_count += 1;
-                                    has_named_caps = true;
-                                    capture_names.push(Some(name.to_owned()));
-                                    let entry = name_to_internal.entry(name.to_owned()).or_default();
-                                    let internal = if entry.is_empty() {
-                                        name.to_owned()
-                                    } else {
-                                        format!("__pdup_{}_{}", capture_count, name)
-                                    };
-                                    out.push_str("(?<");
-                                    out.push_str(&internal);
-                                    out.push('>');
-                                    entry.push((capture_count, internal));
-                                    flag_stack.push(cur);
-                                    group_meta_stack.push((capture_count, false));
-                                    i = i + 3 + rel_end + 1;
-                                    continue;
+                                if !is_valid_group_name(name) {
+                                    return make_err("Group name must start with a non-digit word character");
                                 }
+                                group_start_stack.push(out.len());
+                                last_atom_start = out.len();
+                                capture_count += 1;
+                                max_capture_count = max_capture_count.max(capture_count);
+                                has_named_caps = true;
+                                if capture_names.len() < capture_count {
+                                    capture_names.push(Some(name.to_owned()));
+                                }
+                                let entry = name_to_internal.entry(name.to_owned()).or_default();
+                                let internal = if entry.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("__pdup_{}_{}", capture_count, name)
+                                };
+                                out.push_str("(?<");
+                                out.push_str(&internal);
+                                out.push('>');
+                                entry.push((capture_count, internal));
+                                flag_stack.push(cur);
+                                group_meta_stack.push((capture_count, false));
+                                i = i + 3 + rel_end + 1;
+                                continue;
                             }
                         }
-                        // `(?P<name>...)`
+                        // `(?P<name>...)`, `(?P=name)`, `(?P>name)`
                         b'P' if i + 3 < bytes.len() && bytes[i + 3] == b'<' => {
                             if let Some(rel_end) = pattern[i + 4..].find('>') {
                                 let name = &pattern[i + 4..i + 4 + rel_end];
-                                if !name.is_empty()
-                                    && is_ident_start(name.as_bytes()[0])
-                                    && name.as_bytes()[1..].iter().all(|&b| is_ident_cont(b))
-                                {
-                                    group_start_stack.push(out.len());
-                                    last_atom_start = out.len();
-                                    capture_count += 1;
-                                    has_named_caps = true;
-                                    capture_names.push(Some(name.to_owned()));
-                                    let entry = name_to_internal.entry(name.to_owned()).or_default();
-                                    let internal = if entry.is_empty() {
-                                        name.to_owned()
-                                    } else {
-                                        format!("__pdup_{}_{}", capture_count, name)
-                                    };
-                                    out.push_str("(?<");
-                                    out.push_str(&internal);
-                                    out.push('>');
-                                    entry.push((capture_count, internal));
-                                    flag_stack.push(cur);
-                                    group_meta_stack.push((capture_count, false));
-                                    i = i + 4 + rel_end + 1;
-                                    continue;
+                                if !is_valid_group_name(name) {
+                                    return make_err("Group name must start with a non-digit word character");
                                 }
+                                group_start_stack.push(out.len());
+                                last_atom_start = out.len();
+                                capture_count += 1;
+                                max_capture_count = max_capture_count.max(capture_count);
+                                has_named_caps = true;
+                                if capture_names.len() < capture_count {
+                                    capture_names.push(Some(name.to_owned()));
+                                }
+                                let entry = name_to_internal.entry(name.to_owned()).or_default();
+                                let internal = if entry.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("__pdup_{}_{}", capture_count, name)
+                                };
+                                out.push_str("(?<");
+                                out.push_str(&internal);
+                                out.push('>');
+                                entry.push((capture_count, internal));
+                                flag_stack.push(cur);
+                                group_meta_stack.push((capture_count, false));
+                                i = i + 4 + rel_end + 1;
+                                continue;
+                            }
+                        }
+                        b'P' if i + 3 < bytes.len() && bytes[i + 3] == b'=' => {
+                            if let Some(rel_end) = pattern[i + 4..].find(')') {
+                                let name = &pattern[i + 4..i + 4 + rel_end];
+                                if !is_valid_group_name(name) {
+                                    return make_err("Group name must start with a non-digit word character");
+                                }
+                                let after = i + 4 + rel_end + 1;
+                                let next_dig = bytes.get(after).map(|b| b.is_ascii_digit()).unwrap_or(false);
+                                needs_fancy = true;
+                                needs_perl_vm = true;
+                                last_atom_start = out.len();
+                                emit_named_backref(&mut out, name, &name_to_internal, next_dig);
+                                i = after;
+                                continue;
+                            }
+                        }
+                        b'P' if i + 3 < bytes.len() && bytes[i + 3] == b'>' => {
+                            if let Some(rel_end) = pattern[i + 4..].find(')') {
+                                let name = &pattern[i + 4..i + 4 + rel_end];
+                                if !is_valid_group_name(name) {
+                                    return make_err("Group name must start with a non-digit word character");
+                                }
+                                needs_fancy = true;
+                                needs_perl_vm = true;
+                                last_atom_start = out.len();
+                                out.push_str("(?&");
+                                out.push_str(name);
+                                out.push(')');
+                                i = i + 4 + rel_end + 1;
+                                continue;
                             }
                         }
                         // Non-capturing / lookahead / atomic
@@ -4821,7 +6821,7 @@ pub fn normalize_perl_regex(
                                             };
                                         }
                                         b'u' if !in_off => new_charset = CharsetMode::Unicode,
-                                        b'd' if !in_off => new_charset = CharsetMode::Default,
+                                        b'd' | b'l' if !in_off => new_charset = CharsetMode::Default,
                                         _ => {}
                                     }
                                     j += 1;
@@ -4836,6 +6836,9 @@ pub fn normalize_perl_regex(
                                 if new_charset == CharsetMode::AsciiAA {
                                     needs_perl_vm = true;
                                     on.push_str("aa");
+                                } else if new_charset == CharsetMode::Ascii && has_regex_set {
+                                    needs_perl_vm = true;
+                                    on.push('a');
                                 }
                                 let mut new_frame = cur;
                                 new_frame.charset = new_charset;
@@ -4921,7 +6924,10 @@ pub fn normalize_perl_regex(
                 out.push_str("(?:");
             } else {
                 capture_count += 1;
-                capture_names.push(None);
+                max_capture_count = max_capture_count.max(capture_count);
+                if capture_names.len() < capture_count {
+                    capture_names.push(None);
+                }
                 flag_stack.push(cur);
                 group_meta_stack.push((capture_count, false));
                 out.push('(');
@@ -4931,6 +6937,16 @@ pub fn normalize_perl_regex(
         }
 
         if bytes[i] == b')' {
+            if let Some(&(br_depth, _, _)) = branch_reset_stack.last() {
+                if br_depth == group_start_stack.len() {
+                    let (_, _, mx) = branch_reset_stack.pop().unwrap();
+                    capture_count = mx.max(capture_count);
+                    max_capture_count = max_capture_count.max(capture_count);
+                    if capture_names.len() < capture_count {
+                        capture_names.resize(capture_count, None);
+                    }
+                }
+            }
             if flag_stack.len() > 1 {
                 flag_stack.pop();
             }
@@ -4941,6 +6957,8 @@ pub fn normalize_perl_regex(
             };
             last_closed_cap = closed_cap > 0;
             last_closed_had_opt_cap = closed_opt;
+            last_was_quant = false;
+            last_was_keep = false;
             if closed_opt {
                 if let Some(parent) = group_meta_stack.last_mut() {
                     parent.1 = true;
@@ -4953,8 +6971,16 @@ pub fn normalize_perl_regex(
         }
 
         if bytes[i] == b'|' {
+            if let Some(br) = branch_reset_stack.last_mut() {
+                if br.0 == group_start_stack.len() {
+                    br.2 = br.2.max(capture_count);
+                    capture_count = br.1;
+                }
+            }
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
+            last_was_quant = false;
+            last_was_keep = false;
             out.push('|');
             last_atom_start = out.len();
             i += 1;
@@ -4963,7 +6989,13 @@ pub fn normalize_perl_regex(
 
         // Quantifiers `*`, `+`, `?` (including possessive `*+`, `++`, `?+` -> `(?>...)`)
         if matches!(bytes[i], b'*' | b'+' | b'?') {
+            if last_was_quant {
+                return make_err("Nested quantifiers");
+            }
             let q = bytes[i] as char;
+            if last_was_keep && (q == '*' || q == '+') {
+                return make_err("\\K+ is forbidden - matches null string many times in regex");
+            }
             if (q == '?' || q == '*') && last_closed_cap {
                 if let Some(parent) = group_meta_stack.last_mut() {
                     parent.1 = true;
@@ -4974,7 +7006,15 @@ pub fn normalize_perl_regex(
             }
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
-            if bytes.get(i + 1) == Some(&b'+') && last_atom_start < out.len() {
+            last_was_quant = true;
+            last_was_keep = false;
+            let mut mod_pos = i + 1;
+            if cur_x {
+                while mod_pos < bytes.len() && bytes[mod_pos].is_ascii_whitespace() {
+                    mod_pos += 1;
+                }
+            }
+            if bytes.get(mod_pos) == Some(&b'+') && last_atom_start < out.len() {
                 let atom = out[last_atom_start..].to_owned();
                 out.truncate(last_atom_start);
                 out.push_str("(?>");
@@ -4982,13 +7022,13 @@ pub fn normalize_perl_regex(
                 out.push(q);
                 out.push(')');
                 needs_fancy = true;
-                i += 2;
+                i = mod_pos + 1;
                 continue;
             }
             out.push(q);
-            if bytes.get(i + 1) == Some(&b'?') {
+            if bytes.get(mod_pos) == Some(&b'?') {
                 out.push('?');
-                i += 2;
+                i = mod_pos + 1;
             } else {
                 i += 1;
             }
@@ -5048,6 +7088,8 @@ pub fn normalize_perl_regex(
                             // Perl treats `{m,n}` with m > n (e.g. `{37,17}`) as literal text!
                             last_closed_cap = false;
                             last_closed_had_opt_cap = false;
+                            last_was_quant = false;
+                            last_was_keep = false;
                             out.push_str("\\{");
                             out.push_str(&pattern[i + 1..j]);
                             out.push_str("\\}");
@@ -5057,6 +7099,12 @@ pub fn normalize_perl_regex(
                         if mx > 32766 {
                             has_huge_quant = true;
                         }
+                    }
+                    if last_was_quant {
+                        return make_err("Nested quantifiers");
+                    }
+                    if last_was_keep && (max_v.is_none() || max_v.unwrap_or(0) > 1) {
+                        return make_err("\\K+ is forbidden - matches null string many times in regex");
                     }
                     if mn > 32766 {
                         has_huge_quant = true;
@@ -5071,12 +7119,20 @@ pub fn normalize_perl_regex(
                     }
                     last_closed_cap = false;
                     last_closed_had_opt_cap = false;
+                    last_was_quant = true;
+                    last_was_keep = false;
                     let norm_q = match (has_comma, max_v) {
                         (false, _) => format!("{{{}}}", mn),
                         (true, None) => format!("{{{},}}", mn),
                         (true, Some(mx)) => format!("{{{},{}}}", mn, mx),
                     };
-                    if bytes.get(j + 1) == Some(&b'+') && last_atom_start < out.len() {
+                    let mut mod_pos = j + 1;
+                    if cur_x {
+                        while mod_pos < bytes.len() && bytes[mod_pos].is_ascii_whitespace() {
+                            mod_pos += 1;
+                        }
+                    }
+                    if bytes.get(mod_pos) == Some(&b'+') && last_atom_start < out.len() {
                         let atom = out[last_atom_start..].to_owned();
                         out.truncate(last_atom_start);
                         out.push_str("(?>");
@@ -5084,13 +7140,13 @@ pub fn normalize_perl_regex(
                         out.push_str(&norm_q);
                         out.push(')');
                         needs_fancy = true;
-                        i = j + 2;
+                        i = mod_pos + 1;
                         continue;
                     }
                     out.push_str(&norm_q);
-                    if bytes.get(j + 1) == Some(&b'?') {
+                    if bytes.get(mod_pos) == Some(&b'?') {
                         out.push('?');
-                        i = j + 2;
+                        i = mod_pos + 1;
                     } else {
                         i = j + 1;
                     }
@@ -5102,9 +7158,11 @@ pub fn normalize_perl_regex(
         // Full multi-char Unicode casefolding under /i (e.g. `ß` <-> `ss`, `ﬁ` <-> `fi`, Greek/Armenian)
         if cur_i && ci_expand_count < 16 {
             if let Some((exp, end_pos)) =
-                try_expand_ci_multifold_seq(pattern, i, cur_charset == CharsetMode::AsciiAA)
+                try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode())
             {
                 last_atom_start = out.len();
+                last_was_quant = false;
+                last_was_keep = false;
                 out.push_str(exp);
                 ci_expand_count += 1;
                 i = end_pos;
@@ -5116,10 +7174,17 @@ pub fn normalize_perl_regex(
         if !(cur_x && ch.is_ascii_whitespace()) {
             last_closed_cap = false;
             last_closed_had_opt_cap = false;
+            last_was_quant = false;
+            last_was_keep = false;
             last_atom_start = out.len();
         }
         out.push(ch);
         i += ch.len_utf8();
+    }
+    for &g in &referenced_backrefs {
+        if g == 0 || g > max_capture_count {
+            return make_err("Reference to nonexistent group");
+        }
     }
     (out, capture_names, needs_fancy, needs_perl_vm, has_huge_quant)
 }

@@ -1,5 +1,7 @@
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
+
 use crate::intern::{Interner, SymId};
 use crate::regex_engine::CompiledRegex;
 use crate::value::Value;
@@ -71,6 +73,7 @@ pub mod warn_flags {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_category(cat: &str) -> u32 {
         match cat {
             "all" => ALL,
@@ -909,6 +912,12 @@ pub enum CompileHintEvent {
     Snapshot(u32),
 }
 
+#[derive(Clone, Default)]
+pub struct ConstDedup {
+    pub vals: FxHashMap<u64, u16>,
+    pub strs: FxHashMap<String, u16>,
+}
+
 #[derive(Clone)]
 pub struct CompiledSub {
     pub id: u32,
@@ -919,6 +928,7 @@ pub struct CompiledSub {
     pub const_vals: Vec<Value>,
     pub const_strs: Vec<String>,
     pub const_str_vals: Vec<Value>,
+    pub const_dedup: Option<Box<ConstDedup>>,
     pub regex_specs: Vec<(String, String)>,
     pub regexes: Vec<Option<Rc<CompiledRegex>>>,
     pub sub_protos: Vec<u32>,
@@ -928,7 +938,7 @@ pub struct CompiledSub {
     pub num_regs: u16,
     pub is_eval: bool,
     pub uses_match_vars: bool,
-    pub leaf_method: Option<LeafMethod>,
+    pub leaf_method: Option<Box<LeafMethod>>,
     pub forward_method: Option<(SymId, bool)>,
     pub is_const_sub: bool,
     pub file: SymId,
@@ -944,6 +954,7 @@ pub struct CompiledSub {
 }
 
 impl CompiledSub {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn new(id: u32, name: SymId, package: SymId, file: SymId) -> Self {
         Self {
             id,
@@ -954,6 +965,7 @@ impl CompiledSub {
             const_vals: Vec::new(),
             const_strs: Vec::new(),
             const_str_vals: Vec::new(),
+            const_dedup: None,
             regex_specs: Vec::new(),
             regexes: Vec::new(),
             sub_protos: Vec::new(),
@@ -1170,10 +1182,10 @@ impl CompiledSub {
                         _ => false,
                     };
                     if ok {
-                        self.leaf_method = Some(LeafMethod {
+                        self.leaf_method = Some(Box::new(LeafMethod {
                             ops: leaf_ops,
                             len: leaf_len as u8,
-                        });
+                        }));
                     }
                     return;
                 }
@@ -1184,10 +1196,10 @@ impl CompiledSub {
                     ) = (rem[0], rem[1])
                     {
                         if last_ret_reg == Some(ms) && rs == mr {
-                            self.leaf_method = Some(LeafMethod {
+                            self.leaf_method = Some(Box::new(LeafMethod {
                                 ops: leaf_ops,
                                 len: leaf_len as u8,
-                            });
+                            }));
                             return;
                         }
                     }
@@ -1927,6 +1939,39 @@ impl CompiledSub {
 
     pub fn add_const_val(&mut self, v: Value) -> u16 {
         debug_assert!(!v.is_heap(), "const_vals must only hold unboxed values");
+        if let Some(dedup) = self.const_dedup.as_mut() {
+            if !dedup.vals.is_empty() || self.const_vals.len() >= 64 {
+                if dedup.vals.is_empty() {
+                    dedup.vals.reserve(self.const_vals.len() + 16);
+                    for (i, &existing) in self.const_vals.iter().enumerate() {
+                        dedup.vals.insert(existing.0, i as u16);
+                    }
+                }
+                if let Some(&idx) = dedup.vals.get(&v.0) {
+                    return idx;
+                }
+                let idx = self.const_vals.len() as u16;
+                self.const_vals.push(v);
+                dedup.vals.insert(v.0, idx);
+                return idx;
+            }
+        } else if self.const_vals.len() >= 64 {
+            let mut dedup = Box::new(ConstDedup::default());
+            dedup.vals.reserve(self.const_vals.len() + 16);
+            for (i, &existing) in self.const_vals.iter().enumerate() {
+                dedup.vals.insert(existing.0, i as u16);
+            }
+            let idx = if let Some(&idx) = dedup.vals.get(&v.0) {
+                idx
+            } else {
+                let idx = self.const_vals.len() as u16;
+                self.const_vals.push(v);
+                dedup.vals.insert(v.0, idx);
+                idx
+            };
+            self.const_dedup = Some(dedup);
+            return idx;
+        }
         for (i, &existing) in self.const_vals.iter().enumerate() {
             if existing == v {
                 return i as u16;
@@ -1938,6 +1983,39 @@ impl CompiledSub {
     }
 
     pub fn add_const_str(&mut self, s: String) -> u16 {
+        if let Some(dedup) = self.const_dedup.as_mut() {
+            if !dedup.strs.is_empty() || self.const_strs.len() >= 64 {
+                if dedup.strs.is_empty() {
+                    dedup.strs.reserve(self.const_strs.len() + 16);
+                    for (i, existing) in self.const_strs.iter().enumerate() {
+                        dedup.strs.insert(existing.clone(), i as u16);
+                    }
+                }
+                if let Some(&idx) = dedup.strs.get(&s) {
+                    return idx;
+                }
+                let idx = self.const_strs.len() as u16;
+                dedup.strs.insert(s.clone(), idx);
+                self.const_strs.push(s);
+                return idx;
+            }
+        } else if self.const_strs.len() >= 64 {
+            let mut dedup = Box::new(ConstDedup::default());
+            dedup.strs.reserve(self.const_strs.len() + 16);
+            for (i, existing) in self.const_strs.iter().enumerate() {
+                dedup.strs.insert(existing.clone(), i as u16);
+            }
+            let idx = if let Some(&idx) = dedup.strs.get(&s) {
+                idx
+            } else {
+                let idx = self.const_strs.len() as u16;
+                dedup.strs.insert(s.clone(), idx);
+                self.const_strs.push(s);
+                idx
+            };
+            self.const_dedup = Some(dedup);
+            return idx;
+        }
         for (i, existing) in self.const_strs.iter().enumerate() {
             if existing == &s {
                 return i as u16;
@@ -1982,8 +2060,221 @@ impl CompiledSub {
     }
 }
 
+
+impl Op {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn mnemonic(&self) -> &'static str {
+        match self {
+            Op::Nop => "Nop",
+            Op::LoadConst { .. } => "LoadConst",
+            Op::LoadStr { .. } => "LoadStr",
+            Op::LoadUndef { .. } => "LoadUndef",
+            Op::Move { .. } => "Move",
+            Op::ClearReg { .. } => "ClearReg",
+            Op::ClearRegs { .. } => "ClearRegs",
+            Op::ClearRegsKeepStr { .. } => "ClearRegsKeepStr",
+            Op::DrainDestroys => "DrainDestroys",
+            Op::NewCell { .. } => "NewCell",
+            Op::LoadCell { .. } => "LoadCell",
+            Op::StoreCell { .. } => "StoreCell",
+            Op::LoadUpval { .. } => "LoadUpval",
+            Op::StoreUpval { .. } => "StoreUpval",
+            Op::GetUpvalContainer { .. } => "GetUpvalContainer",
+            Op::LoadGlobal { .. } => "LoadGlobal",
+            Op::StoreGlobal { .. } => "StoreGlobal",
+            Op::GetGlobalContainer { .. } => "GetGlobalContainer",
+            Op::SaveLocalGlobal { .. } => "SaveLocalGlobal",
+            Op::SaveLocalElem { .. } => "SaveLocalElem",
+            Op::LoadArgsArray { .. } => "LoadArgsArray",
+            Op::LoadArgElem { .. } => "LoadArgElem",
+            Op::ShiftArg { .. } => "ShiftArg",
+            Op::LoadPackage { .. } => "LoadPackage",
+            Op::LoadCurrentSub { .. } => "LoadCurrentSub",
+            Op::LoadDataHandle { .. } => "LoadDataHandle",
+            Op::NewArray { .. } => "NewArray",
+            Op::NewHash { .. } => "NewHash",
+            Op::NewArrayFromList { .. } => "NewArrayFromList",
+            Op::NewArrayRefFromList { .. } => "NewArrayRefFromList",
+            Op::NewArrayRef1 { .. } => "NewArrayRef1",
+            Op::NewHashRefFromList { .. } => "NewHashRefFromList",
+            Op::NewHashRef1 { .. } => "NewHashRef1",
+            Op::NewHashRef2 { .. } => "NewHashRef2",
+            Op::LoopCtlNonLocal { .. } => "LoopCtlNonLocal",
+            Op::MakeRef { .. } => "MakeRef",
+            Op::MakeScalarRef { .. } => "MakeScalarRef",
+            Op::Deref { .. } => "Deref",
+            Op::ArrayLen { .. } => "ArrayLen",
+            Op::ArrayLastIdx { .. } => "ArrayLastIdx",
+            Op::HashToList { .. } => "HashToList",
+            Op::ArrayToList { .. } => "ArrayToList",
+            Op::AssignListToArray { .. } => "AssignListToArray",
+            Op::AssignListToHash { .. } => "AssignListToHash",
+            Op::UndefHash { .. } => "UndefHash",
+            Op::ListBufGet { .. } => "ListBufGet",
+            Op::ListBufTailToArray { .. } => "ListBufTailToArray",
+            Op::ListBufTailToHash { .. } => "ListBufTailToHash",
+            Op::ClearList => "ClearList",
+            Op::PushList { .. } => "PushList",
+            Op::PushListFlatten { .. } => "PushListFlatten",
+            Op::PopListTo { .. } => "PopListTo",
+            Op::PopListRaw { .. } => "PopListRaw",
+            Op::ListLen { .. } => "ListLen",
+            Op::BuildRangeList { .. } => "BuildRangeList",
+            Op::IndexGet { .. } => "IndexGet",
+            Op::ArrayGetImm { .. } => "ArrayGetImm",
+            Op::IndexSet { .. } => "IndexSet",
+            Op::ArraySetImm { .. } => "ArraySetImm",
+            Op::HashSetConst { .. } => "HashSetConst",
+            Op::HashInc { .. } => "HashInc",
+            Op::HashAddVal { .. } => "HashAddVal",
+            Op::HashIncConcatConst { .. } => "HashIncConcatConst",
+            Op::HashIncConcat2 { .. } => "HashIncConcat2",
+            Op::IndexExists { .. } => "IndexExists",
+            Op::IndexDelete { .. } => "IndexDelete",
+            Op::SliceToList { .. } => "SliceToList",
+            Op::Add { .. } => "Add",
+            Op::AddNoWarnLhs { .. } => "AddNoWarnLhs",
+            Op::Sub { .. } => "Sub",
+            Op::Mul { .. } => "Mul",
+            Op::Div { .. } => "Div",
+            Op::Mod { .. } => "Mod",
+            Op::AddInt { .. } => "AddInt",
+            Op::SubInt { .. } => "SubInt",
+            Op::MulInt { .. } => "MulInt",
+            Op::DivInt { .. } => "DivInt",
+            Op::ModInt { .. } => "ModInt",
+            Op::NegInt { .. } => "NegInt",
+            Op::IntCmp { .. } => "IntCmp",
+            Op::MakeElemRef { .. } => "MakeElemRef",
+            Op::Pow { .. } => "Pow",
+            Op::Neg { .. } => "Neg",
+            Op::Pos { .. } => "Pos",
+            Op::Inc { .. } => "Inc",
+            Op::Dec { .. } => "Dec",
+            Op::AddImm { .. } => "AddImm",
+            Op::ModImm { .. } => "ModImm",
+            Op::SplitSpaceToArray { .. } => "SplitSpaceToArray",
+            Op::SplitLitToArray { .. } => "SplitLitToArray",
+            Op::Concat { .. } => "Concat",
+            Op::ConcatConst { .. } => "ConcatConst",
+            Op::Repeat { .. } => "Repeat",
+            Op::AppendStr { .. } => "AppendStr",
+            Op::NumEq { .. } => "NumEq",
+            Op::NumNe { .. } => "NumNe",
+            Op::NumLt { .. } => "NumLt",
+            Op::NumLe { .. } => "NumLe",
+            Op::NumGt { .. } => "NumGt",
+            Op::NumGe { .. } => "NumGe",
+            Op::NumCmp { .. } => "NumCmp",
+            Op::StrEq { .. } => "StrEq",
+            Op::StrNe { .. } => "StrNe",
+            Op::StrLt { .. } => "StrLt",
+            Op::StrLe { .. } => "StrLe",
+            Op::StrGt { .. } => "StrGt",
+            Op::StrGe { .. } => "StrGe",
+            Op::StrCmp { .. } => "StrCmp",
+            Op::BitAnd { .. } => "BitAnd",
+            Op::BitOr { .. } => "BitOr",
+            Op::BitXor { .. } => "BitXor",
+            Op::BitNot { .. } => "BitNot",
+            Op::BitAndNum { .. } => "BitAndNum",
+            Op::BitOrNum { .. } => "BitOrNum",
+            Op::BitXorNum { .. } => "BitXorNum",
+            Op::BitNotNum { .. } => "BitNotNum",
+            Op::BitAndInt { .. } => "BitAndInt",
+            Op::BitOrInt { .. } => "BitOrInt",
+            Op::BitXorInt { .. } => "BitXorInt",
+            Op::BitNotInt { .. } => "BitNotInt",
+            Op::StrBitAnd { .. } => "StrBitAnd",
+            Op::StrBitOr { .. } => "StrBitOr",
+            Op::StrBitXor { .. } => "StrBitXor",
+            Op::StrBitNot { .. } => "StrBitNot",
+            Op::Isa { .. } => "Isa",
+            Op::Shl { .. } => "Shl",
+            Op::Shr { .. } => "Shr",
+            Op::Not { .. } => "Not",
+            Op::IsDefined { .. } => "IsDefined",
+            Op::SubExists { .. } => "SubExists",
+            Op::IsDefinedGlob { .. } => "IsDefinedGlob",
+            Op::Xor { .. } => "Xor",
+            Op::Jump { .. } => "Jump",
+            Op::JumpIfTrue { .. } => "JumpIfTrue",
+            Op::JumpIfFalse { .. } => "JumpIfFalse",
+            Op::JumpIfDefined { .. } => "JumpIfDefined",
+            Op::JumpUnlessNumCmp { .. } => "JumpUnlessNumCmp",
+            Op::ForIntStep { .. } => "ForIntStep",
+            Op::ForeachIter { .. } => "ForeachIter",
+            Op::MakeClosure { .. } => "MakeClosure",
+            Op::CallNamed { .. } => "CallNamed",
+            Op::CallValue { .. } => "CallValue",
+            Op::CallMethod { .. } => "CallMethod",
+            Op::CallMethodDyn { .. } => "CallMethodDyn",
+            Op::CallBuiltin { .. } => "CallBuiltin",
+            Op::SortList { .. } => "SortList",
+            Op::Return { .. } => "Return",
+            Op::MatchRegex { .. } => "MatchRegex",
+            Op::MatchRegexDyn { .. } => "MatchRegexDyn",
+            Op::MakeQr { .. } => "MakeQr",
+            Op::MakeQrDyn { .. } => "MakeQrDyn",
+            Op::SubstRegex { .. } => "SubstRegex",
+            Op::SubstRegexDyn { .. } => "SubstRegexDyn",
+            Op::SubstRegexEval { .. } => "SubstRegexEval",
+            Op::SubstRegexDynEval { .. } => "SubstRegexDynEval",
+            Op::Translit { .. } => "Translit",
+            Op::LoadCapture { .. } => "LoadCapture",
+            Op::Readline { .. } => "Readline",
+            Op::Glob { .. } => "Glob",
+            Op::Qx { .. } => "Qx",
+            Op::FileTest { .. } => "FileTest",
+            Op::PushTry { .. } => "PushTry",
+            Op::PopTry => "PopTry",
+            Op::EvalString { .. } => "EvalString",
+            Op::SmartMatch { .. } => "SmartMatch",
+            Op::DoFile { .. } => "DoFile",
+            Op::RequireModule { .. } => "RequireModule",
+            Op::UseModule { .. } => "UseModule",
+            Op::ApplyCaseModes { .. } => "ApplyCaseModes",
+            Op::PushCaseMode { .. } => "PushCaseMode",
+            Op::PushCaseText { .. } => "PushCaseText",
+            Op::ClearCaseBuf => "ClearCaseBuf",
+            Op::JoinArrayWithListSep { .. } => "JoinArrayWithListSep",
+            Op::ArrayPush { .. } => "ArrayPush",
+            Op::ArrayExtendList { .. } => "ArrayExtendList",
+            Op::SetPackage { .. } => "SetPackage",
+            Op::BlessConst { .. } => "BlessConst",
+            Op::ConcatBytes { .. } => "ConcatBytes",
+            Op::StrEqBytes { .. } => "StrEqBytes",
+            Op::PushLvalueElem { .. } => "PushLvalueElem",
+            Op::MakeLvalueSubstr { .. } => "MakeLvalueSubstr",
+            Op::MakeLvalueVec { .. } => "MakeLvalueVec",
+            Op::MakeConstRef { .. } => "MakeConstRef",
+            Op::MakeConstClosure { .. } => "MakeConstClosure",
+            Op::MatchAltMarker { .. } => "MatchAltMarker",
+            Op::PushLocalMark => "PushLocalMark",
+            Op::PopLocalMark => "PopLocalMark",
+            Op::KvSliceToList { .. } => "KvSliceToList",
+            Op::SliceAssign { .. } => "SliceAssign",
+            Op::SliceDelete { .. } => "SliceDelete",
+            Op::SetNextCallLvalue => "SetNextCallLvalue",
+            Op::LoadLvalueCtx { .. } => "LoadLvalueCtx",
+            Op::PushElemRefs { .. } => "PushElemRefs",
+            Op::RepeatList { .. } => "RepeatList",
+            Op::GotoSub { .. } => "GotoSub",
+            Op::SetPos { .. } => "SetPos",
+            Op::GetPos { .. } => "GetPos",
+            Op::HashGetConst { .. } => "HashGetConst",
+            Op::ConcatRange { .. } => "ConcatRange",
+            Op::AppendConcatRange { .. } => "AppendConcatRange",
+            Op::SetWarnings { .. } => "SetWarnings",
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn disassemble(sub: &CompiledSub, interner: &Interner) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -1996,7 +2287,7 @@ pub fn disassemble(sub: &CompiledSub, interner: &Interner) -> String {
     ));
     for (i, op) in sub.ops.iter().enumerate() {
         let line = sub.lines.get(i).copied().unwrap_or(0);
-        out.push_str(&format!("{:04}  L{:<4}  {:?}\n", i, line, op));
+        out.push_str(&format!("{:04}  L{:<4}  {}\n", i, line, op.mnemonic()));
     }
     out
 }

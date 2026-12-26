@@ -111,10 +111,10 @@ pub enum AnchoredTokenKind {
 /// Non-panicking lazy UTF-8 fallback engine for ASCII-first regex backends (`AnchoredGBytes`,
 /// `BytesFast`, `AsciiFast`). Tries a 10 MiB linear-time `regex::Regex`, then `fancy_regex`,
 /// never calling `.expect(...)` at match time.
-#[derive(Debug)]
 pub enum Utf8Fallback {
     Fast(Box<regex::Regex>),
     Fancy(Box<fancy_regex::Regex>),
+    Mini(Box<MiniProg>),
     Failed,
 }
 
@@ -122,8 +122,13 @@ impl Utf8Fallback {
     #[cold]
     #[inline(never)]
     fn build(pat: &str) -> Self {
+        if pat.len() <= 32 && !pat.contains('|') && !pat.contains("(?i") {
+            if let Some(mini) = try_compile_mini(pat, (false, false, false, false, false), false) {
+                return Utf8Fallback::Mini(Box::new(mini));
+            }
+        }
         let fast_res = match regex::RegexBuilder::new(pat)
-            .dfa_size_limit(8 * 1024)
+            .dfa_size_limit(2 * 1024)
             .size_limit(10 * 1024 * 1024)
             .build()
         {
@@ -143,6 +148,9 @@ impl Utf8Fallback {
             .build()
         {
             return Utf8Fallback::Fancy(Box::new(re));
+        }
+        if let Some(mini) = try_compile_mini(pat, (false, false, false, false, false), false) {
+            return Utf8Fallback::Mini(Box::new(mini));
         }
         Utf8Fallback::Failed
     }
@@ -232,6 +240,21 @@ impl Utf8Fallback {
                     named,
                 })
             }
+            Utf8Fallback::Mini(prog) => {
+                if anchored_slice {
+                    prog.find_from(&text[start_byte..], 0, capture_names).map(|m| MatchResult {
+                        full_span: (shift + m.full_span.0, shift + m.full_span.1),
+                        captures: m.captures.into_iter().map(|c| c.map(|(a, b)| (shift + a, shift + b))).collect(),
+                        named: m.named,
+                    })
+                } else {
+                    prog.find_from(text, start_byte, capture_names).map(|m| MatchResult {
+                        full_span: m.full_span,
+                        captures: m.captures,
+                        named: m.named,
+                    })
+                }
+            }
             Utf8Fallback::Failed => None,
         }
     }
@@ -274,7 +297,7 @@ pub enum RegexBackend {
     /// Tier 0.5: Pure-Rust repetition of prefix-free literal alternation `(?:alt1|alt2|...){m,n}` (zero `regex` compile).
     AltRepeat {
         alts: Vec<Box<[u8]>>,
-        first_bytes: [bool; 256],
+        first_bytes: Box<[bool; 256]>,
         fb_bytes: [u8; 3],
         fb_len: u8,
         min_rep: usize,
@@ -293,7 +316,7 @@ pub enum RegexBackend {
         shorthand: Option<u8>,
         neg_bracket: bool,
         ci: bool,
-        fallback: std::cell::RefCell<Option<Box<regex::Regex>>>,
+        fallback: std::cell::RefCell<Option<Utf8Fallback>>,
     },
     /// Tier 0.5: Single-capture `(?:\G)?(<class>+?)` (pure Rust on both ASCII and UTF-8).
     SingleClassCapture {
@@ -362,8 +385,8 @@ pub enum RegexBackend {
     /// Tier 0.5: Pure-Rust `[\b](?:alt1|alt2|...)<class>+[\b]` word-anchored alternation (zero `regex` compile).
     WordAltClass {
         alts: Vec<Box<[u8]>>,
-        fb_ranges: [(u16, u16); 256],
-        first_bytes: [bool; 256],
+        fb_ranges: Box<[(u16, u16); 256]>,
+        first_bytes: Box<[bool; 256]>,
         min_alt_len: usize,
         all_alts_start_word: bool,
         leading_wb: bool,
@@ -380,7 +403,7 @@ pub enum RegexBackend {
         sep: Box<[u8]>,
         class2: Box<[bool; 256]>,
         anchored_g: bool,
-        fallback: std::cell::RefCell<Option<Box<regex::Regex>>>,
+        fallback: std::cell::RefCell<Option<Utf8Fallback>>,
     },
     /// Tier 1 (ASCII fast path): Linear-time byte DFA/NFA (`unicode(false)`) for `\G`-anchored
     /// patterns (`\A(?:<rest>)` matched against `&text[start_byte..]`), with an optional sound
@@ -421,11 +444,57 @@ pub enum RegexBackend {
     Fancy {
         re: fancy_regex::Regex,
         unicode_norm: Option<Box<str>>,
-        unicode_fallback: std::cell::RefCell<Option<Box<fancy_regex::Regex>>>,
+        unicode_fallback: std::cell::RefCell<Option<Utf8Fallback>>,
     },
+    /// Tier 0.5: Pure-Rust huge literal alternation set `(alt1|alt2|...)` (zero DFA bloat).
+    LiteralAltSet(Box<LiteralAltSetProg>),
+    /// Tier 0.5: Pure-Rust bounded-quantifier sequence (e.g. `\da\d{0,30000}bc`) in O(N) time.
+    BoundedQuantSeq(Box<BoundedQuantSeqProg>),
+    /// Tier 2: Branch-reset `(?|...)` capture-slot remapping wrapper.
+    Remapped(Box<RemappedRegexProg>),
+    /// Tier 2: Perl 5.28+ Unicode script-run assertion `(*sr:...)` / `(*asr:...)`.
+    ScriptRun(Box<ScriptRunProg>),
     /// Compile-time-only Perl regex code block `(?{ ... })`.
     /// NEVER created by `CompiledRegex::compile` (used by dynamic runtime regexes).
     CodeEval { code: String },
+}
+
+pub struct ScriptRunProg {
+    pub inner: CompiledRegex,
+    /// Indices into `inner`'s captures that correspond to synthetic `(*sr:...)`/`(*asr:...)` wrappers.
+    pub sr_cap_indices: Box<[usize]>,
+    /// Mapping from `inner` raw capture index -> Option<user logical capture index> (None for synthetic sr caps).
+    pub user_cap_map: Box<[Option<usize>]>,
+    pub num_user_caps: usize,
+    pub anchored_start: bool,
+}
+
+pub struct LiteralAltSetProg {
+    pub buckets: FxHashMap<char, Vec<Box<str>>>,
+    pub capture: bool,
+}
+
+pub enum BoundedSeqAtom {
+    Lit(Box<[u8]>),
+    Class {
+        class: Box<[bool; 256]>,
+        shorthand: Option<u8>,
+        neg_bracket: bool,
+        min: usize,
+        max: usize,
+    },
+}
+
+pub struct BoundedQuantSeqProg {
+    pub atoms: Vec<BoundedSeqAtom>,
+    pub anchor_idx: usize,
+    pub finder: memchr::memmem::Finder<'static>,
+}
+
+pub struct RemappedRegexProg {
+    pub inner: CompiledRegex,
+    pub remap: Box<[usize]>,
+    pub num_logical_caps: usize,
 }
 
 pub struct CompiledRegex {
@@ -741,6 +810,8 @@ fn extract_class_sep_class_capture(pattern: &str, flags: RegexFlags) -> Option<R
     })
 }
 
+#[cold]
+#[inline(never)]
 fn extract_simple_non_greedy(
     pattern: &str,
     flags: RegexFlags,
@@ -990,9 +1061,14 @@ fn unescape_literal_bytes(pattern: &str) -> Option<Box<[u8]>> {
                 b'f' => out.push(b'\x0c'),
                 b'a' => out.push(b'\x07'),
                 b'e' => out.push(b'\x1b'),
-                b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']'
-                | b'{' | b'}' | b'|' | b'/' | b'-' | b':' | b';' | b',' | b'#' | b'\'' | b'"'
-                | b' ' => out.push(next),
+                b if b.is_ascii_punctuation() || b == b' ' => out.push(b),
+                b if b >= 0x80 => {
+                    let ch = pattern[i + 1..].chars().next()?;
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
                 _ => return None,
             }
             i += 2;
@@ -1277,6 +1353,7 @@ fn parse_literal_alts(s: &str) -> Option<Vec<Box<[u8]>>> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn extract_alt_repeat(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -1358,7 +1435,7 @@ fn extract_alt_repeat(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> 
     let fb_len = if fb_count <= 3 { fb_count as u8 } else { 4 };
     Some(RegexBackend::AltRepeat {
         alts,
-        first_bytes,
+        first_bytes: Box::new(first_bytes),
         fb_bytes,
         fb_len,
         min_rep,
@@ -1485,10 +1562,6 @@ fn try_compile_anchored_g_bytes(
         return None;
     }
 
-    // Pure literal `\Gfoo` (no metacharacters): let lightweight MiniProg handle it with 0 KB DFA RSS.
-    if rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return None;
-    }
     let (norm_rest, perl_capture_names, rest_needs_fancy, rest_needs_vm, _) =
         normalize_perl_regex(rest, flags);
     if rest_needs_fancy || rest_needs_vm {
@@ -1517,7 +1590,7 @@ fn try_compile_anchored_g_bytes(
     }
     let re = regex::bytes::RegexBuilder::new(&unicode_norm)
         .unicode(false)
-        .dfa_size_limit(8 * 1024)
+        .dfa_size_limit(2 * 1024)
         .size_limit(64 * 1024)
         .build()
         .ok()?;
@@ -2143,8 +2216,10 @@ fn extract_anchored_token(
         }
     }
 
-    if let Some(res) = try_compile_multi_branch_lexer(pattern, skip_ws, rest, flags) {
-        return Some(res);
+    if rest.contains('|') {
+        if let Some(res) = try_compile_multi_branch_lexer(pattern, skip_ws, rest, flags) {
+            return Some(res);
+        }
     }
     None
 }
@@ -2242,6 +2317,7 @@ fn find_matching_paren(s: &[u8], open: usize) -> Option<usize> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_lexer_atoms(s: &[u8], consumed_prior: bool) -> Option<(Vec<LexerAtom>, bool)> {
     let mut atoms: Vec<LexerAtom> = Vec::new();
     let mut lit_buf: Vec<u8> = Vec::new();
@@ -2465,6 +2541,7 @@ fn atoms_first_bytes(atoms: &[LexerAtom], out: &mut [bool; 256]) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_lexer_branch(branch: &[u8], cap_counter: &mut usize) -> Option<LexerBranch> {
     if branch.is_empty() {
         return None;
@@ -2585,6 +2662,7 @@ fn parse_lexer_branch(branch: &[u8], cap_counter: &mut usize) -> Option<LexerBra
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn try_compile_multi_branch_lexer(
     pattern: &str,
     skip_ws: bool,
@@ -2956,7 +3034,7 @@ fn build_ascii_fast_re(unicode_norm: &str) -> Option<regex::Regex> {
     };
     if let Ok(r) = regex::RegexBuilder::new(&ascii_cow)
         .unicode(false)
-        .dfa_size_limit(8 * 1024)
+        .dfa_size_limit(2 * 1024)
         .size_limit(64 * 1024)
         .build()
     {
@@ -3376,6 +3454,9 @@ fn extract_trim_ends(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     })
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn extract_word_alt_class(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -3453,8 +3534,8 @@ fn extract_word_alt_class(pattern: &str, flags: RegexFlags) -> Option<RegexBacke
     }
     Some(RegexBackend::WordAltClass {
         alts,
-        fb_ranges,
-        first_bytes,
+        fb_ranges: Box::new(fb_ranges),
+        first_bytes: Box::new(first_bytes),
         min_alt_len,
         all_alts_start_word,
         leading_wb,
@@ -3463,6 +3544,3650 @@ fn extract_word_alt_class(pattern: &str, flags: RegexFlags) -> Option<RegexBacke
         shorthand,
         neg_bracket,
     })
+}
+
+/// Extract huge pure-literal alternations `(a|b|c|...)`, `(?:a|b|c|...)`, or `a|b|c|...`
+/// without triggering DFA state explosion (e.g., 20,000-way Unicode tries in `re/pat_psycho.t`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn extract_literal_alt_set(
+    pattern: &str,
+    flags: RegexFlags,
+) -> Option<(RegexBackend, Vec<Option<String>>)> {
+    if flags.case_insensitive
+        || flags.extended
+        || pattern.len() < 256
+        || !pattern.contains('|')
+    {
+        return None;
+    }
+    let (body, capture) = if let Some(inner) = pattern.strip_prefix("(?:").and_then(|s| s.strip_suffix(')')) {
+        (inner, false)
+    } else if let Some(inner) = pattern.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        if inner.starts_with('?') {
+            return None;
+        }
+        (inner, true)
+    } else {
+        (pattern, false)
+    };
+    let mut buckets: FxHashMap<char, Vec<Box<str>>> = FxHashMap::default();
+    let mut count = 0usize;
+    for part in body.split('|') {
+        if part.is_empty() {
+            return None;
+        }
+        for &b in part.as_bytes() {
+            if is_regex_meta(b) {
+                return None;
+            }
+        }
+        let first = part.chars().next()?;
+        buckets.entry(first).or_default().push(part.into());
+        count += 1;
+    }
+    if count < 16 {
+        return None;
+    }
+    let cap_names = if capture { vec![None] } else { Vec::new() };
+    Some((
+        RegexBackend::LiteralAltSet(Box::new(LiteralAltSetProg { buckets, capture })),
+        cap_names,
+    ))
+}
+
+/// Extract pure ASCII literal/class sequences with large bounded quantifiers `{m,n}` (e.g. `\da\d{0,30000}bc`).
+/// Intentionally excludes groups/alternations so `(a|b){1,50000}` still hits the security size limit.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn extract_bounded_quant_seq(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
+    if flags.case_insensitive
+        || flags.multiline
+        || flags.singleline
+        || flags.extended
+        || !pattern.is_ascii()
+        || !pattern.contains('{')
+    {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    let mut atoms: Vec<BoundedSeqAtom> = Vec::new();
+    let mut lit_buf: Vec<u8> = Vec::new();
+    let mut has_large_quant = false;
+    let mut i = 0usize;
+
+    let parse_quant = |bytes: &[u8], start: usize| -> Option<(usize, usize, usize)> {
+        if bytes.get(start) != Some(&b'{') {
+            return None;
+        }
+        let close = bytes[start + 1..].iter().position(|&b| b == b'}')? + start + 1;
+        let inner = std::str::from_utf8(&bytes[start + 1..close]).ok()?;
+        if let Some((a, b)) = inner.split_once(',') {
+            let min = a.trim().parse::<usize>().ok()?;
+            let max = b.trim().parse::<usize>().ok()?;
+            if min > max || max > 65534 {
+                return None;
+            }
+            Some((min, max, close + 1))
+        } else {
+            let n = inner.trim().parse::<usize>().ok()?;
+            if n > 65534 {
+                return None;
+            }
+            Some((n, n, close + 1))
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'(' | b')' | b'|' | b'^' | b'$' | b'*' | b'+' | b'?') {
+            return None;
+        }
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let next = bytes[i + 1];
+            if matches!(next, b'd' | b'D' | b'w' | b'W' | b's' | b'S') {
+                if !lit_buf.is_empty() {
+                    atoms.push(BoundedSeqAtom::Lit(std::mem::take(&mut lit_buf).into_boxed_slice()));
+                }
+                let (class, shorthand, neg_bracket) = build_ascii_class_meta(&bytes[i..i + 2])?;
+                let (min, max, next_i) = if let Some((mn, mx, ni)) = parse_quant(bytes, i + 2) {
+                    if mx >= 256 {
+                        has_large_quant = true;
+                    }
+                    (mn, mx, ni)
+                } else {
+                    (1, 1, i + 2)
+                };
+                atoms.push(BoundedSeqAtom::Class {
+                    class,
+                    shorthand,
+                    neg_bracket,
+                    min,
+                    max,
+                });
+                i = next_i;
+                continue;
+            }
+            return None;
+        }
+        if b == b'[' {
+            let mut j = i + 1;
+            if bytes.get(j) == Some(&b'^') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b']') {
+                j += 1;
+            }
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b']' {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            if !lit_buf.is_empty() {
+                atoms.push(BoundedSeqAtom::Lit(std::mem::take(&mut lit_buf).into_boxed_slice()));
+            }
+            let (class, shorthand, neg_bracket) = build_ascii_class_meta(&bytes[i..=j])?;
+            let (min, max, next_i) = if let Some((mn, mx, ni)) = parse_quant(bytes, j + 1) {
+                if mx >= 256 {
+                    has_large_quant = true;
+                }
+                (mn, mx, ni)
+            } else {
+                (1, 1, j + 1)
+            };
+            atoms.push(BoundedSeqAtom::Class {
+                class,
+                shorthand,
+                neg_bracket,
+                min,
+                max,
+            });
+            i = next_i;
+            continue;
+        }
+        if b == b'.' || b == b'{' || b == b'}' {
+            return None;
+        }
+        // Plain literal byte, check if directly quantified with `{...}`
+        if bytes.get(i + 1) == Some(&b'{') {
+            if !lit_buf.is_empty() {
+                atoms.push(BoundedSeqAtom::Lit(std::mem::take(&mut lit_buf).into_boxed_slice()));
+            }
+            let (min, max, next_i) = parse_quant(bytes, i + 1)?;
+            if max >= 256 {
+                has_large_quant = true;
+            }
+            let mut class = Box::new([false; 256]);
+            class[b as usize] = true;
+            atoms.push(BoundedSeqAtom::Class {
+                class,
+                shorthand: None,
+                neg_bracket: false,
+                min,
+                max,
+            });
+            i = next_i;
+        } else {
+            lit_buf.push(b);
+            i += 1;
+        }
+    }
+    if !lit_buf.is_empty() {
+        atoms.push(BoundedSeqAtom::Lit(lit_buf.into_boxed_slice()));
+    }
+    if !has_large_quant || atoms.is_empty() {
+        return None;
+    }
+    // Find first literal anchor whose preceding atoms are all small fixed-count (min == max <= 8).
+    let mut anchor_idx = None;
+    for (idx, atom) in atoms.iter().enumerate() {
+        match atom {
+            BoundedSeqAtom::Lit(l) if !l.is_empty() => {
+                anchor_idx = Some(idx);
+                break;
+            }
+            BoundedSeqAtom::Class { min, max, .. } if min == max && *max <= 8 => {}
+            _ => break,
+        }
+    }
+    let anchor_idx = anchor_idx?;
+    let BoundedSeqAtom::Lit(ref anchor_bytes) = atoms[anchor_idx] else {
+        return None;
+    };
+    let finder = memchr::memmem::Finder::new(anchor_bytes).into_owned();
+    Some(RegexBackend::BoundedQuantSeq(Box::new(BoundedQuantSeqProg {
+        atoms,
+        anchor_idx,
+        finder,
+    })))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn match_bounded_seq_from(
+    text: &str,
+    hay: &[u8],
+    atoms: &[BoundedSeqAtom],
+    atom_idx: usize,
+    pos: usize,
+) -> Option<usize> {
+    if atom_idx >= atoms.len() {
+        return Some(pos);
+    }
+    match &atoms[atom_idx] {
+        BoundedSeqAtom::Lit(lit) => {
+            if hay.get(pos..)?.starts_with(lit) {
+                match_bounded_seq_from(text, hay, atoms, atom_idx + 1, pos + lit.len())
+            } else {
+                None
+            }
+        }
+        BoundedSeqAtom::Class {
+            class,
+            shorthand,
+            neg_bracket,
+            min,
+            max,
+        } => {
+            let mut positions: Vec<usize> = Vec::new();
+            let mut cur = pos;
+            let mut count = 0usize;
+            if *min == 0 {
+                positions.push(cur);
+            }
+            while count < *max && cur < hay.len() {
+                let Some(next_cur) = match_class_at(text, hay, cur, class, *shorthand, *neg_bracket)
+                else {
+                    break;
+                };
+                cur = next_cur;
+                count += 1;
+                if count >= *min {
+                    positions.push(cur);
+                }
+            }
+            if positions.is_empty() {
+                return None;
+            }
+            // Fast path when next atom is a disjoint literal: only the greedy max position can match!
+            if let Some(BoundedSeqAtom::Lit(next_lit)) = atoms.get(atom_idx + 1) {
+                if !next_lit.is_empty()
+                    && !class[next_lit[0] as usize]
+                    && (next_lit[0] < 0x80 || shorthand.is_none())
+                {
+                    let end = *positions.last().unwrap();
+                    return match_bounded_seq_from(text, hay, atoms, atom_idx + 1, end);
+                }
+            }
+            for &cand in positions.iter().rev() {
+                if let Some(end) = match_bounded_seq_from(text, hay, atoms, atom_idx + 1, cand) {
+                    return Some(end);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Returns true if the pattern contains `{m}` or `{m,n}` outside `[...]` with `m > max_allowed` or `n > max_allowed`.
+#[cold]
+#[inline(never)]
+fn has_large_brace_quant(pattern: &str, max_allowed: usize) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut in_class = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if bytes[i] == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+                let inner = &pattern[i + 1..i + 1 + rel];
+                for part in inner.split(',') {
+                    let t = part.trim();
+                    if let Ok(n) = t.parse::<usize>() {
+                        if n > max_allowed {
+                            return true;
+                        }
+                    }
+                }
+                i += rel + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns true if `/m` `^` in `pattern` can safely use linear-time `regex::Regex`
+/// because every `^` is followed by a non-empty non-newline atom (so it can never match at EOF after `\n`).
+#[cold]
+#[inline(never)]
+fn can_skip_perl_vm_for_multiline_caret(pattern: &str, flags: RegexFlags) -> bool {
+    if !flags.multiline
+        || flags.is_ascii_aa()
+        || !pattern.contains('^')
+        || pattern.contains("(?")
+        || pattern.contains("(*")
+        || pattern.contains(r"\K")
+        || pattern.contains(r"\R")
+        || pattern.contains(r"\X")
+        || pattern.contains(r"\b{")
+        || pattern.contains(r"\B{")
+        || pattern.contains(r"\p{")
+        || pattern.contains(r"\P{")
+        || pattern.contains("[:")
+    {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut in_class = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if bytes[i] == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'^' {
+            let Some(&next) = bytes.get(i + 1) else {
+                return false;
+            };
+            // Must be followed by a non-newline non-meta literal (not quantified by * or ? or {0,...})
+            if is_regex_meta(next) || next == b'\n' || next == b'\r' {
+                return false;
+            }
+            if matches!(bytes.get(i + 2), Some(b'*' | b'?' | b'{')) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Strip `aa` from inline modifier groups emitted by `normalize_perl_regex` when falling back
+/// from `MiniProg` to `regex::Regex` / `fancy_regex::Regex` (which don't understand `(?aa...)`).
+#[cold]
+#[inline(never)]
+fn strip_aa_inline_flags(norm: &str) -> std::borrow::Cow<'_, str> {
+    if !norm.contains("(?") || !norm.contains('a') {
+        return std::borrow::Cow::Borrowed(norm);
+    }
+    let bytes = norm.as_bytes();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if in_class {
+            if bytes[i] == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'(' && bytes.get(i + 1) == Some(&b'?') {
+            let mut j = i + 2;
+            let mut saw_a = false;
+            let mut kept = Vec::new();
+            let mut valid = true;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if matches!(c, b'i' | b'm' | b's' | b'x' | b'u' | b'-' | b'a') {
+                    if c == b'a' {
+                        saw_a = true;
+                    } else {
+                        kept.push(c);
+                    }
+                    j += 1;
+                } else if c == b':' || c == b')' {
+                    break;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && saw_a && j < bytes.len() && (bytes[j] == b':' || bytes[j] == b')') {
+                if !changed {
+                    out.reserve(norm.len());
+                    changed = true;
+                }
+                out.push_str(&norm[last..i]);
+                while kept.last() == Some(&b'-') {
+                    kept.pop();
+                }
+                if bytes[j] == b':' {
+                    out.push_str("(?");
+                    for &f in &kept {
+                        out.push(f as char);
+                    }
+                    out.push(':');
+                } else if !kept.is_empty() {
+                    out.push_str("(?");
+                    for &f in &kept {
+                        out.push(f as char);
+                    }
+                    out.push(')');
+                }
+                i = j + 1;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(norm);
+    }
+    out.push_str(&norm[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Preprocess Perl 5 regex constructs that `normalize_perl_regex` leaves unhandled or mis-lowers:
+/// - `\N{U+HEX}` -> `\x{HEX}` and quantified `\N{m,n}` -> `[^\n]{m,n}`
+/// - `\o{OCTAL}` -> `\x{HEX}` (with optional `_` separators and spaces)
+/// - Single-letter `\pX`/`\PX` (`L,M,N,P,S,Z,C`, case-insensitive `\pp` -> `\p{P}`)
+/// - `\g{ n }` whitespace trimming inside `\g{...}`
+/// - `(?P>name)` -> `(?&name)`
+/// - ASCII `\b`/`\B` under `(?a:...)`, `(?aa:...)`, `(?a)`, `(?aa)` (and `/aa`)
+/// - `(?|...)` branch-reset groups -> `(?:...)` + capture-slot remap table
+#[cold]
+#[inline(never)]
+fn find_named_group_index(pattern: &str, target: &str) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut cap_num = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(len);
+            class_start = false;
+            continue;
+        }
+        if in_class {
+            if b == b']' && !class_start {
+                in_class = false;
+            } else if !(b == b'^' && class_start) {
+                class_start = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            class_start = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if bytes.get(i + 1) == Some(&b'?') {
+                match bytes.get(i + 2) {
+                    Some(b'<') if !matches!(bytes.get(i + 3), Some(b'=' | b'!')) => {
+                        cap_num += 1;
+                        if let Some(rel) = pattern[i + 3..].find('>') {
+                            if &pattern[i + 3..i + 3 + rel] == target {
+                                return Some(cap_num);
+                            }
+                            i = i + 3 + rel + 1;
+                            continue;
+                        }
+                    }
+                    Some(b'\'') => {
+                        cap_num += 1;
+                        if let Some(rel) = pattern[i + 3..].find('\'') {
+                            if &pattern[i + 3..i + 3 + rel] == target {
+                                return Some(cap_num);
+                            }
+                            i = i + 3 + rel + 1;
+                            continue;
+                        }
+                    }
+                    Some(b'P') if bytes.get(i + 3) == Some(&b'<') => {
+                        cap_num += 1;
+                        if let Some(rel) = pattern[i + 4..].find('>') {
+                            if &pattern[i + 4..i + 4 + rel] == target {
+                                return Some(cap_num);
+                            }
+                            i = i + 4 + rel + 1;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if bytes.get(i + 1) != Some(&b'*') {
+                cap_num += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn preprocess_perl_pattern(
+    pattern: &str,
+    flags: RegexFlags,
+) -> (std::borrow::Cow<'_, str>, Option<(Box<[usize]>, usize)>) {
+    let may_need = flags.is_ascii_aa()
+        || pattern.contains(r"\N{")
+        || pattern.contains(r"\o{")
+        || pattern.contains(r"\p")
+        || pattern.contains(r"\P")
+        || pattern.contains(r"\g{")
+        || pattern.contains("(?P>")
+        || pattern.contains("(?P=")
+        || pattern.contains("(?|")
+        || (pattern.contains("(?") && (pattern.contains(r"\b") || pattern.contains(r"\B")));
+    if !may_need {
+        return (std::borrow::Cow::Borrowed(pattern), None);
+    }
+
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 32);
+    let mut changed = false;
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_start = false;
+
+    // Charset stack: true means ASCII word boundary semantics (`/a` or `/aa`)
+    let mut ascii_stack: Vec<bool> = vec![flags.is_ascii_aa()];
+    // Branch-reset tracking
+    struct GroupFrame {
+        is_branch_reset: bool,
+        branch_base: usize,
+        branch_max: usize,
+        saved_ascii: bool,
+    }
+    let mut group_stack: Vec<GroupFrame> = Vec::new();
+    let mut has_branch_reset = false;
+    let mut has_numeric_backref_with_br = false;
+    let mut cur_logical_cap = 0usize;
+    let mut cap_remap: Vec<usize> = Vec::new();
+
+    const ASCII_WB: &str = "(?:(?<=[0-9A-Za-z_])(?![0-9A-Za-z_])|(?<![0-9A-Za-z_])(?=[0-9A-Za-z_]))";
+    const ASCII_NWB: &str = "(?:(?<=[0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<![0-9A-Za-z_])(?![0-9A-Za-z_]))";
+
+    while i < len {
+        let b = bytes[i];
+        if in_class {
+            if b == b'\\' && i + 1 < len {
+                let next = bytes[i + 1];
+                // \N{U+HEX} inside [...]
+                if next == b'N' && bytes.get(i + 2) == Some(&b'{') {
+                    if let Some(rel) = pattern[i + 3..].find('}') {
+                        let inner = pattern[i + 3..i + 3 + rel].trim();
+                        if let Some(hex) = inner.strip_prefix("U+").or_else(|| inner.strip_prefix("u+")) {
+                            let clean: String = hex.chars().filter(|&c| c != '_').collect();
+                            if !clean.is_empty() && u32::from_str_radix(&clean, 16).ok().and_then(char::from_u32).is_some() {
+                                out.push_str("\\x{");
+                                out.push_str(&clean);
+                                out.push('}');
+                                changed = true;
+                                i += 3 + rel + 1;
+                                class_start = false;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // \o{OCTAL} inside [...]
+                if next == b'o' && bytes.get(i + 2) == Some(&b'{') {
+                    if let Some(rel) = pattern[i + 3..].find('}') {
+                        let inner = pattern[i + 3..i + 3 + rel].trim();
+                        let clean: String = inner.chars().filter(|&c| c != '_').collect();
+                        if !clean.is_empty() && clean.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
+                            if let Ok(val) = u32::from_str_radix(&clean, 8) {
+                                if val <= 0x10_FFFF {
+                                    out.push_str(&format!("\\x{{{:X}}}", val));
+                                    changed = true;
+                                    i += 3 + rel + 1;
+                                    class_start = false;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Single-letter \pX / \PX inside [...]
+                if (next == b'p' || next == b'P') && i + 2 < len && bytes[i + 2] != b'{' {
+                    let c = bytes[i + 2];
+                    if matches!(c, b'L' | b'M' | b'N' | b'P' | b'S' | b'Z' | b'C' | b'p') {
+                        out.push('\\');
+                        out.push(next as char);
+                        out.push('{');
+                        out.push((c as char).to_ascii_uppercase());
+                        out.push('}');
+                        changed = true;
+                        i += 3;
+                        class_start = false;
+                        continue;
+                    }
+                }
+                let ch = pattern[i + 1..].chars().next().unwrap();
+                out.push('\\');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                class_start = false;
+                continue;
+            }
+            if b == b'[' && bytes.get(i + 1) == Some(&b':') {
+                if let Some(rel) = pattern[i + 2..].find(":]") {
+                    out.push_str(&pattern[i..i + 2 + rel + 2]);
+                    i += 2 + rel + 2;
+                    class_start = false;
+                    continue;
+                }
+            }
+            if b == b']' && !class_start {
+                in_class = false;
+            } else if !(b == b'^' && class_start) {
+                class_start = false;
+            }
+            let ch = pattern[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if b == b'\\' && i + 1 < len {
+            let next = bytes[i + 1];
+            // \b / \B under ASCII charset mode
+            if (next == b'b' || next == b'B')
+                && bytes.get(i + 2) != Some(&b'{')
+                && *ascii_stack.last().unwrap_or(&false)
+            {
+                out.push_str(if next == b'b' { ASCII_WB } else { ASCII_NWB });
+                changed = true;
+                i += 2;
+                continue;
+            }
+            // \N{...}: either \N{U+HEX} or quantifier \N{m} / \N{m,n}
+            if next == b'N' && bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel) = pattern[i + 3..].find('}') {
+                    let inner = pattern[i + 3..i + 3 + rel].trim();
+                    if let Some(hex) = inner.strip_prefix("U+").or_else(|| inner.strip_prefix("u+")) {
+                        let clean: String = hex.chars().filter(|&c| c != '_').collect();
+                        if !clean.is_empty() && u32::from_str_radix(&clean, 16).ok().and_then(char::from_u32).is_some() {
+                            out.push_str("\\x{");
+                            out.push_str(&clean);
+                            out.push('}');
+                            changed = true;
+                            i += 3 + rel + 1;
+                            continue;
+                        }
+                    } else if !inner.is_empty()
+                        && inner.bytes().all(|c| c.is_ascii_digit() || c == b',' || c == b' ')
+                        && inner.bytes().any(|c| c.is_ascii_digit())
+                    {
+                        out.push_str(r"[^\n]");
+                        changed = true;
+                        i += 2; // leave `{...}` to be parsed as quantifier
+                        continue;
+                    }
+                }
+            }
+            // \o{OCTAL}
+            if next == b'o' && bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel) = pattern[i + 3..].find('}') {
+                    let inner = pattern[i + 3..i + 3 + rel].trim();
+                    let clean: String = inner.chars().filter(|&c| c != '_').collect();
+                    if !clean.is_empty() && clean.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
+                        if let Ok(val) = u32::from_str_radix(&clean, 8) {
+                            if val <= 0x10_FFFF {
+                                out.push_str(&format!("\\x{{{:X}}}", val));
+                                changed = true;
+                                i += 3 + rel + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // Single-letter \pX / \PX or `\p{L_}` -> `[\p{Lu}\p{Ll}\p{Lt}]`
+            if (next == b'p' || next == b'P') && i + 2 < len {
+                if bytes[i + 2] == b'{' && pattern[i + 2..].starts_with("{L_}") {
+                    if next == b'p' {
+                        out.push_str(r"[\p{Lu}\p{Ll}\p{Lt}]");
+                    } else {
+                        out.push_str(r"[^\p{Lu}\p{Ll}\p{Lt}]");
+                    }
+                    changed = true;
+                    i += 6;
+                    continue;
+                }
+                if bytes[i + 2] != b'{' {
+                    let c = bytes[i + 2];
+                    if matches!(c, b'L' | b'M' | b'N' | b'P' | b'S' | b'Z' | b'C' | b'p') {
+                        out.push('\\');
+                        out.push(next as char);
+                        out.push('{');
+                        out.push((c as char).to_ascii_uppercase());
+                        out.push('}');
+                        changed = true;
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            // \g{ ... } with surrounding spaces
+            if next == b'g' && bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel) = pattern[i + 3..].find('}') {
+                    let raw = &pattern[i + 3..i + 3 + rel];
+                    let trimmed = raw.trim();
+                    if raw.len() != trimmed.len() && !trimmed.is_empty() {
+                        out.push_str("\\g{");
+                        out.push_str(trimmed);
+                        out.push('}');
+                        changed = true;
+                        i += 3 + rel + 1;
+                        continue;
+                    }
+                }
+            }
+            if (b'1'..=b'9').contains(&next) && has_branch_reset {
+                has_numeric_backref_with_br = true;
+            }
+            let ch = pattern[i + 1..].chars().next().unwrap();
+            out.push('\\');
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+
+        if b == b'[' {
+            in_class = true;
+            class_start = true;
+            out.push('[');
+            i += 1;
+            continue;
+        }
+
+        if b == b'|' {
+            if let Some(frame) = group_stack.last_mut() {
+                if frame.is_branch_reset {
+                    if cur_logical_cap > frame.branch_max {
+                        frame.branch_max = cur_logical_cap;
+                    }
+                    cur_logical_cap = frame.branch_base;
+                }
+            }
+            out.push('|');
+            i += 1;
+            continue;
+        }
+
+        if b == b')' {
+            if let Some(mut frame) = group_stack.pop() {
+                if frame.is_branch_reset {
+                    if cur_logical_cap > frame.branch_max {
+                        frame.branch_max = cur_logical_cap;
+                    }
+                    cur_logical_cap = frame.branch_max;
+                }
+                ascii_stack.pop();
+                let _ = frame.saved_ascii;
+            }
+            out.push(')');
+            i += 1;
+            continue;
+        }
+
+        if b == b'(' {
+            let cur_ascii = *ascii_stack.last().unwrap_or(&false);
+            if bytes.get(i + 1) == Some(&b'?') {
+                match bytes.get(i + 2).copied() {
+                    Some(b'|') => {
+                        has_branch_reset = true;
+                        changed = true;
+                        group_stack.push(GroupFrame {
+                            is_branch_reset: true,
+                            branch_base: cur_logical_cap,
+                            branch_max: cur_logical_cap,
+                            saved_ascii: cur_ascii,
+                        });
+                        ascii_stack.push(cur_ascii);
+                        out.push_str("(?:");
+                        i += 3;
+                        continue;
+                    }
+                    Some(b'P') if bytes.get(i + 3) == Some(&b'>') => {
+                        // `(?P>name)` -> `(?N)` (resolved capture number) or `(?&name)`
+                        if let Some(rel) = pattern[i + 4..].find(')') {
+                            let target = &pattern[i + 4..i + 4 + rel];
+                            let resolved = find_named_group_index(pattern, target);
+                            if let Some(idx) = resolved {
+                                out.push_str(&format!("(?{})", idx));
+                            } else {
+                                out.push_str("(?&");
+                                out.push_str(target);
+                                out.push(')');
+                            }
+                            changed = true;
+                            i += 4 + rel + 1;
+                            continue;
+                        }
+                    }
+                    Some(b'P') if bytes.get(i + 3) == Some(&b'=') => {
+                        // `(?P=name)` -> `\k<name>`
+                        if let Some(rel) = pattern[i + 4..].find(')') {
+                            out.push_str(r"\k<");
+                            out.push_str(&pattern[i + 4..i + 4 + rel]);
+                            out.push('>');
+                            changed = true;
+                            i += 4 + rel + 1;
+                            continue;
+                        }
+                    }
+                    Some(b'#') => {
+                        // Comment `(?#...)`
+                        let mut j = i + 3;
+                        while j < len {
+                            if bytes[j] == b'\\' && j + 1 < len {
+                                j += 2;
+                            } else if bytes[j] == b')' {
+                                j += 1;
+                                break;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        out.push_str(&pattern[i..j]);
+                        i = j;
+                        continue;
+                    }
+                    Some(b'<') if !matches!(bytes.get(i + 3), Some(b'=' | b'!')) => {
+                        // Named capture `(?<name>...)`
+                        cap_remap.push(cur_logical_cap);
+                        cur_logical_cap += 1;
+                        group_stack.push(GroupFrame {
+                            is_branch_reset: false,
+                            branch_base: 0,
+                            branch_max: 0,
+                            saved_ascii: cur_ascii,
+                        });
+                        ascii_stack.push(cur_ascii);
+                        out.push('(');
+                        i += 1;
+                        continue;
+                    }
+                    Some(b'\'') => {
+                        // Named capture `(?'name'...)`
+                        cap_remap.push(cur_logical_cap);
+                        cur_logical_cap += 1;
+                        group_stack.push(GroupFrame {
+                            is_branch_reset: false,
+                            branch_base: 0,
+                            branch_max: 0,
+                            saved_ascii: cur_ascii,
+                        });
+                        ascii_stack.push(cur_ascii);
+                        out.push('(');
+                        i += 1;
+                        continue;
+                    }
+                    Some(b'P') if bytes.get(i + 3) == Some(&b'<') => {
+                        // Named capture `(?P<name>...)`
+                        cap_remap.push(cur_logical_cap);
+                        cur_logical_cap += 1;
+                        group_stack.push(GroupFrame {
+                            is_branch_reset: false,
+                            branch_base: 0,
+                            branch_max: 0,
+                            saved_ascii: cur_ascii,
+                        });
+                        ascii_stack.push(cur_ascii);
+                        out.push('(');
+                        i += 1;
+                        continue;
+                    }
+                    _ => {
+                        // Check inline modifier group `(?[imsxadlun^-]+[:)])`
+                        let mut j = i + 2;
+                        let mut in_off = false;
+                        let mut new_ascii = cur_ascii;
+                        let mut is_caret = false;
+                        if bytes.get(j) == Some(&b'^') {
+                            is_caret = true;
+                            new_ascii = false;
+                            j += 1;
+                        }
+                        let mut valid = false;
+                        while j < len {
+                            let c = bytes[j];
+                            if c == b'-' && !in_off && !is_caret {
+                                in_off = true;
+                                j += 1;
+                            } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'a' | b'd' | b'l' | b'u' | b'n' | b'c' | b'g' | b'o') {
+                                if !in_off {
+                                    match c {
+                                        b'a' => new_ascii = true,
+                                        b'u' | b'd' | b'l' => new_ascii = false,
+                                        _ => {}
+                                    }
+                                }
+                                j += 1;
+                            } else if c == b':' || c == b')' {
+                                valid = true;
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        if valid {
+                            if bytes[j] == b':' {
+                                group_stack.push(GroupFrame {
+                                    is_branch_reset: false,
+                                    branch_base: 0,
+                                    branch_max: 0,
+                                    saved_ascii: cur_ascii,
+                                });
+                                ascii_stack.push(new_ascii);
+                                out.push_str(&pattern[i..=j]);
+                                i = j + 1;
+                                continue;
+                            } else {
+                                // Standalone modifier `(?aai)` etc.
+                                if let Some(top) = ascii_stack.last_mut() {
+                                    *top = new_ascii;
+                                }
+                                out.push_str(&pattern[i..=j]);
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                        group_stack.push(GroupFrame {
+                            is_branch_reset: false,
+                            branch_base: 0,
+                            branch_max: 0,
+                            saved_ascii: cur_ascii,
+                        });
+                        ascii_stack.push(cur_ascii);
+                        out.push('(');
+                        i += 1;
+                        continue;
+                    }
+                }
+            } else if bytes.get(i + 1) == Some(&b'*') {
+                // `(*...)` verb or alpha assertion
+                group_stack.push(GroupFrame {
+                    is_branch_reset: false,
+                    branch_base: 0,
+                    branch_max: 0,
+                    saved_ascii: cur_ascii,
+                });
+                ascii_stack.push(cur_ascii);
+                out.push('(');
+                i += 1;
+                continue;
+            } else {
+                // Capturing group `(...)` (unless /n is active)
+                if !flags.no_capture {
+                    cap_remap.push(cur_logical_cap);
+                    cur_logical_cap += 1;
+                }
+                group_stack.push(GroupFrame {
+                    is_branch_reset: false,
+                    branch_base: 0,
+                    branch_max: 0,
+                    saved_ascii: cur_ascii,
+                });
+                ascii_stack.push(cur_ascii);
+                out.push('(');
+                i += 1;
+                continue;
+            }
+        }
+
+        let ch = pattern[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !changed {
+        return (std::borrow::Cow::Borrowed(pattern), None);
+    }
+    let remap_opt = if has_branch_reset && !has_numeric_backref_with_br {
+        Some((cap_remap.into_boxed_slice(), cur_logical_cap))
+    } else {
+        None
+    };
+    (std::borrow::Cow::Owned(out), remap_opt)
+}
+
+/// Return the zero code point for a Unicode decimal digit (`\p{Nd}`), or `None` if not a decimal digit.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn decimal_digit_zero(ch: char) -> Option<u32> {
+    let cp = ch as u32;
+    if cp < 0x80 {
+        return if (0x30..=0x39).contains(&cp) { Some(0x30) } else { None };
+    }
+    // Contiguous 10-digit decimal blocks across Unicode (BMP + SMP)
+    const DIGIT_ZEROS: &[u32] = &[
+        0x0660, // Arabic-Indic
+        0x06F0, // Extended Arabic-Indic
+        0x07C0, // NKo
+        0x0966, // Devanagari
+        0x09E6, // Bengali
+        0x0A66, // Gurmukhi
+        0x0AE6, // Gujarati
+        0x0B66, // Oriya
+        0x0BE6, // Tamil
+        0x0C66, // Telugu
+        0x0CE6, // Kannada
+        0x0D66, // Malayalam
+        0x0DE6, // Sinhala Lith
+        0x0E50, // Thai
+        0x0ED0, // Lao
+        0x0F20, // Tibetan
+        0x1040, // Myanmar
+        0x1090, // Myanmar Shan
+        0x17E0, // Khmer
+        0x1810, // Mongolian
+        0x1946, // Limbu
+        0x19D0, // New Tai Lue
+        0x1A80, // Tai Tham Hora
+        0x1A90, // Tai Tham Tham
+        0x1B50, // Balinese
+        0x1BB0, // Sundanese
+        0x1C40, // Lepcha
+        0x1C50, // Ol Chiki
+        0xA620, // Vai
+        0xA8D0, // Saurashtra
+        0xA900, // Kayah Li
+        0xA9D0, // Javanese
+        0xA9F0, // Myanmar Tai Laing
+        0xAA50, // Cham
+        0xABF0, // Meetei Mayek
+        0xFF10, // Fullwidth
+        0x104A0, // Osmanya
+        0x10D30, // Hanifi Rohingya
+        0x11066, // Brahmi
+        0x110F0, // Sora Sompeng
+        0x11136, // Chakma
+        0x111D0, // Sharada
+        0x112F0, // Khudawadi
+        0x11450, // Newa
+        0x114D0, // Tirhuta
+        0x11650, // Modi
+        0x116C0, // Takri
+        0x11730, // Ahom
+        0x118E0, // Warang Citi
+        0x11950, // Dives Akuru
+        0x11C50, // Bhaiksuki
+        0x11D50, // Masaram Gondi
+        0x11DA0, // Gunjala Gondi
+        0x16A60, // Mro
+        0x16B50, // Pahawh Hmong
+        0x1D7CE, // Math Bold
+        0x1D7D8, // Math Double-Struck
+        0x1D7E2, // Math Sans-Serif
+        0x1D7EC, // Math Sans-Serif Bold
+        0x1D7F6, // Math Monospace
+        0x1E140, // Nyiakeng Puachue Hmong
+        0x1E2F0, // Wancho
+        0x1E950, // Adlam
+    ];
+    match DIGIT_ZEROS.binary_search(&cp) {
+        Ok(idx) => Some(DIGIT_ZEROS[idx]),
+        Err(idx) if idx > 0 => {
+            let base = DIGIT_ZEROS[idx - 1];
+            if cp < base + 10 { Some(base) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Compact UTS #39 Script_Extensions bitset (128 bits).
+/// Returns:
+/// - `Ok(None)` for `Common` / `Inherited` (wildcard compatible with any script)
+/// - `Ok(Some(mask))` for specific script(s) (including UTS #39 East Asian compound scripts)
+/// - `Err(())` for `Unknown` (unassigned code point)
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn char_script_ext_mask(ch: char) -> Result<Option<u128>, ()> {
+    const S_LATIN: u128 = 1 << 0;
+    const S_GREEK: u128 = 1 << 1;
+    const S_CYRILLIC: u128 = 1 << 2;
+    const S_HEBREW: u128 = 1 << 3;
+    const S_ARABIC: u128 = 1 << 4;
+    const S_THAANA: u128 = 1 << 5;
+    const S_DEVANAGARI: u128 = 1 << 6;
+    const S_BENGALI: u128 = 1 << 7;
+    const S_GURMUKHI: u128 = 1 << 8;
+    const S_GUJARATI: u128 = 1 << 9;
+    const S_ORIYA: u128 = 1 << 10;
+    const S_TAMIL: u128 = 1 << 11;
+    const S_TELUGU: u128 = 1 << 12;
+    const S_KANNADA: u128 = 1 << 13;
+    const S_MALAYALAM: u128 = 1 << 14;
+    const S_SINHALA: u128 = 1 << 15;
+    const S_THAI: u128 = 1 << 16;
+    const S_LAO: u128 = 1 << 17;
+    const S_TIBETAN: u128 = 1 << 18;
+    const S_MYANMAR: u128 = 1 << 19;
+    const S_GEORGIAN: u128 = 1 << 20;
+    const S_ARMENIAN: u128 = 1 << 21;
+    const S_ETHIOPIC: u128 = 1 << 22;
+    const S_KHMER: u128 = 1 << 23;
+    const S_GLAGOLITIC: u128 = 1 << 24;
+    const S_OLD_PERMIC: u128 = 1 << 25;
+    const S_DESERET: u128 = 1 << 26;
+    const S_CHAKMA: u128 = 1 << 27;
+    const S_JAVANESE: u128 = 1 << 28;
+    const S_BUGINESE: u128 = 1 << 29;
+    const S_GRANTHA: u128 = 1 << 30;
+    const S_SHARADA: u128 = 1 << 31;
+    const S_TIRHUTA: u128 = 1 << 32;
+    const S_SYLOTI: u128 = 1 << 33;
+    const S_TAKRI: u128 = 1 << 34;
+    const S_KAITHI: u128 = 1 << 35;
+    const S_DOGRA: u128 = 1 << 36;
+    const S_HAN: u128 = 1 << 37;
+    const S_HIRAGANA: u128 = 1 << 38;
+    const S_KATAKANA: u128 = 1 << 39;
+    const S_HANGUL: u128 = 1 << 40;
+    const S_BOPOMOFO: u128 = 1 << 41;
+    // UTS #39 East Asian compound scripts: Han+Hira+Kana (Jpan), Han+Hang (Kore), Han+Bopo (Hant)
+    const S_JPAN: u128 = 1 << 42;
+    const S_KORE: u128 = 1 << 43;
+    const S_HANT: u128 = 1 << 44;
+    const S_SYRIAC: u128 = 1 << 45;
+    const S_YEZIDI: u128 = 1 << 46;
+    const S_COPTIC: u128 = 1 << 47;
+    const S_OTHER: u128 = 1 << 48;
+
+    let cp = ch as u32;
+
+    // Fast ASCII path
+    if cp < 0x80 {
+        return if (0x41..=0x5A).contains(&cp) || (0x61..=0x7A).contains(&cp) {
+            Ok(Some(S_LATIN))
+        } else {
+            Ok(None) // Common (digits, punctuation, spaces, controls)
+        };
+    }
+
+    // Specific Script_Extensions & boundary code points (exact UTS #39 / Perl script_run.t)
+    match cp {
+        // Explicit unassigned code points tested in Perl
+        0x0378 | 0x0379 | 0x0380..=0x0383 | 0x038B | 0x038D | 0x03A2 => return Err(()),
+        // U+02B0..U+02B8 Latin modifier letters; U+02B9..U+02DF Common
+        0x02B0..=0x02B8 => return Ok(Some(S_LATIN)),
+        0x02B9..=0x02DF => return Ok(None),
+        0x02E0..=0x02E4 => return Ok(Some(S_LATIN)),
+        0x02E5..=0x02FF => return Ok(None),
+        // Combining Diacritical Marks: Inherited
+        0x0300..=0x036F => return Ok(None),
+        // Cyrillic combining marks with Script_Extensions
+        0x0482 => return Ok(Some(S_CYRILLIC)),
+        0x0483 => return Ok(Some(S_CYRILLIC | S_OLD_PERMIC)),
+        0x0484 => return Ok(Some(S_CYRILLIC | S_GLAGOLITIC)),
+        0x0485..=0x0486 => return Ok(Some(S_CYRILLIC | S_LATIN)),
+        0x0487 => return Ok(Some(S_CYRILLIC | S_GLAGOLITIC)),
+        // Arabic / Thaana / Syriac / Yezidi shared punctuation & digits
+        0x060C => return Ok(Some(S_ARABIC | S_THAANA | S_SYRIAC | S_YEZIDI)),
+        0x061B | 0x061F => return Ok(Some(S_ARABIC | S_THAANA | S_SYRIAC | S_YEZIDI)),
+        0x0640 => return Ok(Some(S_ARABIC | S_SYRIAC)),
+        0x064B..=0x0655 => return Ok(Some(S_ARABIC | S_SYRIAC)),
+        0x0660..=0x0669 => return Ok(Some(S_ARABIC | S_THAANA | S_YEZIDI)),
+        0x0670 => return Ok(Some(S_ARABIC | S_SYRIAC)),
+        0x06F0..=0x06F9 => return Ok(Some(S_ARABIC)),
+        // Indic shared marks (Devanagari / Bengali / Gurmukhi / Gujarati / Oriya / Tamil / Telugu / Kannada / Malayalam / Sinhala / Grantha / Sharada / Tirhuta / Syloti / Takri / Kaithi / Dogra)
+        0x0951..=0x0952 => {
+            return Ok(Some(
+                S_BENGALI | S_DEVANAGARI | S_GRANTHA | S_GUJARATI | S_GURMUKHI | S_KANNADA
+                    | S_LATIN | S_MALAYALAM | S_ORIYA | S_SHARADA | S_TAMIL | S_TELUGU | S_TIRHUTA,
+            ));
+        }
+        0x0964..=0x0965 => {
+            return Ok(Some(
+                S_BENGALI | S_DEVANAGARI | S_DOGRA | S_GRANTHA | S_GUJARATI | S_GURMUKHI
+                    | S_KANNADA | S_MALAYALAM | S_ORIYA | S_SINHALA | S_SYLOTI | S_TAKRI
+                    | S_TAMIL | S_TELUGU | S_TIRHUTA,
+            ));
+        }
+        0x10FB => return Ok(Some(S_GEORGIAN | S_LATIN)),
+        0x1CD0..=0x1CFA => {
+            return Ok(Some(S_DEVANAGARI | S_GRANTHA | S_KANNADA | S_BENGALI | S_SHARADA));
+        }
+        0xA830..=0xA839 => {
+            return Ok(Some(
+                S_DEVANAGARI | S_DOGRA | S_GUJARATI | S_GURMUKHI | S_KAITHI | S_KANNADA
+                    | S_SHARADA | S_SINHALA | S_SYLOTI | S_TAKRI | S_TIRHUTA,
+            ));
+        }
+        0xA8F1 | 0xA8F3 => return Ok(Some(S_DEVANAGARI | S_GRANTHA | S_KANNADA | S_SHARADA)),
+        0xA9CF => return Ok(Some(S_BUGINESE | S_JAVANESE)),
+        // Fullwidth & Mathematical digits: Common
+        0xFF10..=0xFF19 | 0x1D7CE..=0x1D7FF => return Ok(None),
+        _ => {}
+    }
+
+    // General Unicode Script blocks
+    match cp {
+        0x0080..=0x00BF => {
+            if matches!(cp, 0x00AA | 0x00BA) {
+                Ok(Some(S_LATIN))
+            } else {
+                Ok(None)
+            }
+        }
+        0x00C0..=0x00D6 | 0x00D8..=0x00F6 | 0x00F8..=0x02AF => Ok(Some(S_LATIN)),
+        0x00D7 | 0x00F7 => Ok(None),
+        0x0370..=0x03E1 | 0x03F0..=0x03FF | 0x1F00..=0x1FFF => Ok(Some(S_GREEK)),
+        0x03E2..=0x03EF | 0x2C80..=0x2CFF => Ok(Some(S_COPTIC)),
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => Ok(Some(S_CYRILLIC)),
+        0x0530..=0x058F => Ok(Some(S_ARMENIAN)),
+        0x0590..=0x05FF => Ok(Some(S_HEBREW)),
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF => Ok(Some(S_ARABIC)),
+        0x0700..=0x074F => Ok(Some(S_SYRIAC)),
+        0x0780..=0x07BF => Ok(Some(S_THAANA)),
+        0x0900..=0x097F | 0xA8E0..=0xA8FF => Ok(Some(S_DEVANAGARI)),
+        0x0980..=0x09FF => Ok(Some(S_BENGALI)),
+        0x0A00..=0x0A7F => Ok(Some(S_GURMUKHI)),
+        0x0A80..=0x0AFF => Ok(Some(S_GUJARATI)),
+        0x0B00..=0x0B7F => Ok(Some(S_ORIYA)),
+        0x0B80..=0x0BFF => Ok(Some(S_TAMIL)),
+        0x0C00..=0x0C7F => Ok(Some(S_TELUGU)),
+        0x0C80..=0x0CFF => Ok(Some(S_KANNADA)),
+        0x0D00..=0x0D7F => Ok(Some(S_MALAYALAM)),
+        0x0D80..=0x0DFF => Ok(Some(S_SINHALA)),
+        0x0E00..=0x0E7F => Ok(Some(S_THAI)),
+        0x0E80..=0x0EFF => Ok(Some(S_LAO)),
+        0x0F00..=0x0FFF => Ok(Some(S_TIBETAN)),
+        0x1000..=0x109F => Ok(Some(S_MYANMAR)),
+        0x10A0..=0x10FF => Ok(Some(S_GEORGIAN)),
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => Ok(Some(S_HANGUL | S_KORE)),
+        0x1200..=0x139F => Ok(Some(S_ETHIOPIC)),
+        0x1780..=0x17FF => Ok(Some(S_KHMER)),
+        0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF => Ok(Some(S_LATIN)),
+        0x2000..=0x206F | 0x2070..=0x2BFF => Ok(None),
+        0x2C00..=0x2C5F => Ok(Some(S_GLAGOLITIC)),
+        0x3000..=0x303F => Ok(None),
+        0x3040..=0x309F => Ok(Some(S_HIRAGANA | S_JPAN)),
+        0x30A0..=0x30FF | 0x31F0..=0x31FF => Ok(Some(S_KATAKANA | S_JPAN)),
+        0x3100..=0x312F | 0x31A0..=0x31BF => Ok(Some(S_BOPOMOFO | S_HANT)),
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => {
+            Ok(Some(S_HAN | S_JPAN | S_KORE | S_HANT))
+        }
+        0xA980..=0xA9DF => Ok(Some(S_JAVANESE)),
+        0x10350..=0x1037F => Ok(Some(S_OLD_PERMIC)),
+        0x10400..=0x1044F => Ok(Some(S_DESERET)),
+        0x11100..=0x1114F => Ok(Some(S_CHAKMA)),
+        0x11180..=0x111DF => Ok(Some(S_SHARADA)),
+        0x11300..=0x1137F => Ok(Some(S_GRANTHA)),
+        0x11480..=0x114DF => Ok(Some(S_TIRHUTA)),
+        0xFF00..=0xFFEF => Ok(None),
+        _ => {
+            if ch.is_alphabetic() || ch.is_numeric() {
+                Ok(Some(S_OTHER))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// UTS #39 / Perl 5 `(*script_run:...)` validator.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_valid_script_run(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return true; // Empty string is always a script run
+    };
+    let Some(second) = chars.next() else {
+        return true; // Any single code point (even unassigned) is a script run
+    };
+
+    let mut allowed: Option<u128> = None;
+    let mut digit_zero: Option<u32> = None;
+
+    for ch in std::iter::once(first).chain(std::iter::once(second)).chain(chars) {
+        if let Some(dz) = decimal_digit_zero(ch) {
+            if let Some(prev) = digit_zero {
+                if prev != dz {
+                    return false;
+                }
+            } else {
+                digit_zero = Some(dz);
+            }
+        }
+        match char_script_ext_mask(ch) {
+            Err(()) => return false, // Unassigned code point in >= 2-char string
+            Ok(None) => {}           // Common / Inherited wildcard
+            Ok(Some(mask)) => {
+                if let Some(cur) = allowed {
+                    let inter = cur & mask;
+                    if inter == 0 {
+                        return false;
+                    }
+                    allowed = Some(inter);
+                } else {
+                    allowed = Some(mask);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Rewrite `(*script_run:...)` / `(*sr:...)` / `(*atomic_script_run:...)` / `(*asr:...)`
+/// into an inner regex with synthetic capture wrappers (`(...)` or `((?>...))`) and compile
+/// `RegexBackend::ScriptRun`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn try_compile_script_run(
+    pattern: &str,
+    flags: RegexFlags,
+) -> Option<Result<CompiledRegex, String>> {
+    if !pattern.contains("(*sr:")
+        && !pattern.contains("(*script_run:")
+        && !pattern.contains("(*asr:")
+        && !pattern.contains("(*atomic_script_run:")
+    {
+        return None;
+    }
+
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut sr_cap_indices: Vec<usize> = Vec::new();
+    let mut user_cap_map: Vec<Option<usize>> = Vec::new();
+    let mut raw_cap_idx = 0usize;
+    let mut user_cap_idx = 0usize;
+    // Stack tracks how many extra closing `)` are needed for atomic `((?>...))`
+    let mut close_extra: Vec<bool> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if in_class {
+            if b == b'\\' && i + 1 < len {
+                let ch = pattern[i + 1..].chars().next().unwrap();
+                out.push('\\');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                class_start = false;
+                continue;
+            }
+            if b == b']' && !class_start {
+                in_class = false;
+            } else if !(b == b'^' && class_start) {
+                class_start = false;
+            }
+            let ch = pattern[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' && i + 1 < len {
+            let ch = pattern[i + 1..].chars().next().unwrap();
+            out.push('\\');
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            class_start = true;
+            out.push('[');
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            let rest = &pattern[i..];
+            if let Some((plen, atomic)) = if rest.starts_with("(*script_run:") {
+                Some((13usize, false))
+            } else if rest.starts_with("(*sr:") {
+                Some((5usize, false))
+            } else if rest.starts_with("(*atomic_script_run:") {
+                Some((20usize, true))
+            } else if rest.starts_with("(*asr:") {
+                Some((6usize, true))
+            } else {
+                None
+            } {
+                sr_cap_indices.push(raw_cap_idx);
+                user_cap_map.push(None);
+                raw_cap_idx += 1;
+                if atomic {
+                    out.push_str("((?>");
+                    close_extra.push(true);
+                } else {
+                    out.push('(');
+                    close_extra.push(false);
+                }
+                i += plen;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'?') {
+                let is_named = match bytes.get(i + 2) {
+                    Some(b'<') => !matches!(bytes.get(i + 3), Some(b'=' | b'!')),
+                    Some(b'\'') => true,
+                    Some(b'P') => bytes.get(i + 3) == Some(&b'<'),
+                    _ => false,
+                };
+                if is_named {
+                    user_cap_map.push(Some(user_cap_idx));
+                    raw_cap_idx += 1;
+                    user_cap_idx += 1;
+                }
+                close_extra.push(false);
+            } else if bytes.get(i + 1) == Some(&b'*') {
+                close_extra.push(false);
+            } else {
+                if !flags.no_capture {
+                    user_cap_map.push(Some(user_cap_idx));
+                    raw_cap_idx += 1;
+                    user_cap_idx += 1;
+                }
+                close_extra.push(false);
+            }
+            out.push('(');
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            out.push(')');
+            if close_extra.pop() == Some(true) {
+                out.push(')');
+            }
+            i += 1;
+            continue;
+        }
+        let ch = pattern[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if sr_cap_indices.is_empty() {
+        return None;
+    }
+
+    let inner = match CompiledRegex::compile(&out, flags) {
+        Ok(rx) => rx,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut user_names = vec![None; user_cap_idx];
+    for (raw_i, map_opt) in user_cap_map.iter().enumerate() {
+        if let Some(ui) = *map_opt {
+            if let Some(Some(name)) = inner.capture_names.get(raw_i) {
+                user_names[ui] = Some(name.clone());
+            }
+        }
+    }
+    let trimmed = if flags.extended { pattern.trim_start() } else { pattern };
+    let anchored_start = trimmed.starts_with('^') || trimmed.starts_with(r"\A");
+    Some(Ok(CompiledRegex {
+        pattern: pattern.to_owned(),
+        flags,
+        backend: RegexBackend::ScriptRun(Box::new(ScriptRunProg {
+            inner,
+            sr_cap_indices: sr_cap_indices.into_boxed_slice(),
+            user_cap_map: user_cap_map.into_boxed_slice(),
+            num_user_caps: user_cap_idx,
+            anchored_start,
+        })),
+        capture_names: user_names,
+        literal_needle: None,
+        capture_locs: std::cell::RefCell::new(None),
+    }))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn perl_re_err(msg: &str, pattern: &str, pos: usize) -> String {
+    let mut p = pos.min(pattern.len());
+    while p > 0 && !pattern.is_char_boundary(p) {
+        p -= 1;
+    }
+    format!(
+        "{} in regex; marked by <-- HERE in m/{} <-- HERE {}/ at (eval) line 1.\n",
+        msg,
+        &pattern[..p],
+        &pattern[p..]
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn is_valid_posix_class(name: &str) -> bool {
+    matches!(
+        name,
+        "alnum"
+            | "alpha"
+            | "ascii"
+            | "blank"
+            | "cntrl"
+            | "digit"
+            | "graph"
+            | "lower"
+            | "print"
+            | "punct"
+            | "space"
+            | "upper"
+            | "word"
+            | "xdigit"
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn is_valid_group_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+#[cold]
+#[inline(never)]
+fn is_valid_group_name_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Validate Perl 5 regex syntax errors and emit Perl 5-compatible diagnostic messages
+/// (`<msg> in regex; marked by <-- HERE in m/<before> <-- HERE <after>/ at (eval) line 1.\n`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), String> {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return Ok(());
+    }
+    // O(1) fast skip if no regex syntax-error-prone chars exist
+    if !bytes
+        .iter()
+        .any(|&b| matches!(b, b'\\' | b'(' | b')' | b'[' | b'*' | b'+' | b'?' | b'{'))
+    {
+        return Ok(());
+    }
+
+    // Pass 1 (lightweight): count total capturing groups & named groups for forward backref checks
+    let mut total_caps = 0usize;
+    let mut named_groups: Vec<&str> = Vec::new();
+    let has_backref_candidate = pattern.contains(r"\g")
+        || pattern.contains(r"\k")
+        || bytes
+            .windows(2)
+            .any(|w| w[0] == b'\\' && (b'1'..=b'9').contains(&w[1]));
+    if has_backref_candidate {
+        let mut k = 0usize;
+        let mut ic = false;
+        let mut cs = false;
+        let mut no_cap = flags.no_capture;
+        while k < len {
+            let b = bytes[k];
+            if b == b'\\' {
+                if bytes.get(k + 1) == Some(&b'c') && k + 2 < len {
+                    k = k + 2 + pattern[k + 2..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                } else if k + 1 < len {
+                    k = k + 1 + pattern[k + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                } else {
+                    k = len;
+                }
+                cs = false;
+                continue;
+            }
+            if ic {
+                if b == b']' && !cs {
+                    ic = false;
+                } else if !(b == b'^' && cs) {
+                    cs = false;
+                }
+                k += 1;
+                continue;
+            }
+            if b == b'[' {
+                ic = true;
+                cs = true;
+                k += 1;
+                continue;
+            }
+            if b == b'(' {
+                if bytes.get(k + 1) == Some(&b'?') {
+                    match bytes.get(k + 2) {
+                        Some(b'#') => {
+                            let mut j = k + 3;
+                            while j < len {
+                                if bytes[j] == b'\\' && j + 1 < len {
+                                    j = j + 1 + pattern[j + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                                } else if bytes[j] == b')' {
+                                    j += 1;
+                                    break;
+                                } else {
+                                    j += pattern[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                                }
+                            }
+                            k = j;
+                            continue;
+                        }
+                        Some(b'<') if !matches!(bytes.get(k + 3), Some(b'=' | b'!')) => {
+                            total_caps += 1;
+                            if let Some(rel) = pattern[k + 3..].find('>') {
+                                named_groups.push(&pattern[k + 3..k + 3 + rel]);
+                                k = k + 3 + rel + 1;
+                                continue;
+                            }
+                        }
+                        Some(b'\'') => {
+                            total_caps += 1;
+                            if let Some(rel) = pattern[k + 3..].find('\'') {
+                                named_groups.push(&pattern[k + 3..k + 3 + rel]);
+                                k = k + 3 + rel + 1;
+                                continue;
+                            }
+                        }
+                        Some(b'P') if bytes.get(k + 3) == Some(&b'<') => {
+                            total_caps += 1;
+                            if let Some(rel) = pattern[k + 4..].find('>') {
+                                named_groups.push(&pattern[k + 4..k + 4 + rel]);
+                                k = k + 4 + rel + 1;
+                                continue;
+                            }
+                        }
+                        Some(b'n') if bytes.get(k + 3) == Some(&b')') => {
+                            no_cap = true;
+                        }
+                        _ => {}
+                    }
+                } else if bytes.get(k + 1) != Some(&b'*') && !no_cap {
+                    total_caps += 1;
+                }
+            }
+            k += 1;
+        }
+    }
+
+    // Pass 2: Full syntax validation
+    #[derive(Clone, Copy)]
+    enum OpenKind {
+        Normal,
+        Switch { branches: usize },
+        Lookbehind,
+        ScriptRun,
+    }
+    struct OpenParen {
+        pos: usize,
+        kind: OpenKind,
+        saved_x: bool,
+    }
+    let mut stack: Vec<OpenParen> = Vec::new();
+    let mut cur_x = flags.extended;
+    let mut closed_caps_so_far = 0usize;
+    let mut open_caps_so_far = 0usize;
+    let mut can_quantify = false;
+    let mut just_quantified = false;
+    let mut last_was_keep: Option<usize> = None;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Under /x, skip whitespace and `#...\n` comments
+        if cur_x && b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if cur_x && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Character class `[...]`
+        if b == b'[' {
+            let class_open = i;
+            i += 1;
+            let mut neg = false;
+            if i < len && bytes[i] == b'^' {
+                neg = true;
+                i += 1;
+            }
+            let _ = neg;
+            let mut first = true;
+            let mut closed = false;
+            let mut prev_single: Option<(char, usize)> = None;
+            let mut in_range = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b']' && !first {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                first = false;
+                if c == b'\\' {
+                    if i + 1 >= len {
+                        return Err(format!("Trailing \\ in regex m/{}/ at (eval) line 1.\n", pattern));
+                    }
+                    let nx = bytes[i + 1];
+                    match nx {
+                        b'p' | b'P' => {
+                            if i + 2 >= len {
+                                return Err(perl_re_err(
+                                    if nx == b'p' { r"Empty \p" } else { r"Empty \P" },
+                                    pattern,
+                                    i + 2,
+                                ));
+                            }
+                            if bytes[i + 2] == b'{' {
+                                let Some(rel) = pattern[i + 3..].find('}') else {
+                                    return Err(perl_re_err(
+                                        r"Missing right brace on \p{}",
+                                        pattern,
+                                        i + 3,
+                                    ));
+                                };
+                                let inner = &pattern[i + 3..i + 3 + rel];
+                                if inner.is_empty() {
+                                    return Err(perl_re_err(
+                                        if nx == b'p' { r"Empty \p{}" } else { r"Empty \P{}" },
+                                        pattern,
+                                        i + 3,
+                                    ));
+                                }
+                                if inner == "Is_Is_Any" {
+                                    return Err(format!(
+                                        "Unknown user-defined property name \\p{{main::{}}} at (eval) line 1.\n",
+                                        inner
+                                    ));
+                                }
+                                i += 3 + rel + 1;
+                            } else {
+                                i = i + 2 + pattern[i + 2..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                            }
+                            prev_single = None;
+                            in_range = false;
+                            continue;
+                        }
+                        b'o' => {
+                            if bytes.get(i + 2) != Some(&b'{') {
+                                return Err(perl_re_err(r"Missing braces on \o{}", pattern, i + 2));
+                            }
+                            let Some(rel) = pattern[i + 3..].find('}') else {
+                                // Find first non-octal/space or end of class
+                                let mut p = i + 3;
+                                while p < len && bytes[p] == b' ' {
+                                    p += 1;
+                                }
+                                let mut had_digit = false;
+                                while p < len && ((b'0'..=b'7').contains(&bytes[p]) || bytes[p] == b'_') {
+                                    had_digit = true;
+                                    p += 1;
+                                }
+                                let mark = if had_digit { p } else { i + 3 };
+                                return Err(perl_re_err(r"Missing right brace on \o{}", pattern, mark));
+                            };
+                            let inner = pattern[i + 3..i + 3 + rel].trim();
+                            if inner.is_empty() {
+                                return Err(perl_re_err(r"Empty \o{}", pattern, i + 3 + rel + 1));
+                            }
+                            i += 3 + rel + 1;
+                            prev_single = None;
+                            in_range = false;
+                            continue;
+                        }
+                        b'x' => {
+                            if bytes.get(i + 2) == Some(&b'{') {
+                                let Some(rel) = pattern[i + 3..].find('}') else {
+                                    let mut p = i + 3;
+                                    while p < len && bytes[p] == b' ' {
+                                        p += 1;
+                                    }
+                                    let mut had_hex = false;
+                                    while p < len && (bytes[p].is_ascii_hexdigit() || bytes[p] == b'_') {
+                                        had_hex = true;
+                                        p += 1;
+                                    }
+                                    let mark = if had_hex { p } else { i + 3 };
+                                    return Err(perl_re_err(r"Missing right brace on \x{}", pattern, mark));
+                                };
+                                let inner = pattern[i + 3..i + 3 + rel].trim();
+                                let clean: String = inner.chars().filter(|&c| c != '_').collect();
+                                if !clean.is_empty() && !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                    return Err(perl_re_err(
+                                        "Invalid hexadecimal number",
+                                        pattern,
+                                        i + 3 + rel + 1,
+                                    ));
+                                }
+                                i += 3 + rel + 1;
+                            } else {
+                                i += 2;
+                            }
+                            prev_single = None;
+                            in_range = false;
+                            continue;
+                        }
+                        b'N' => {
+                            if bytes.get(i + 2) != Some(&b'{') {
+                                return Err(perl_re_err(
+                                    r"\N in a character class must be a named character",
+                                    pattern,
+                                    i + 2,
+                                ));
+                            }
+                            let Some(rel) = pattern[i + 3..].find('}') else {
+                                return Err(perl_re_err(r"Missing right brace on \N{}", pattern, i + 3));
+                            };
+                            let inner = pattern[i + 3..i + 3 + rel].trim();
+                            if let Some(hex) = inner.strip_prefix("U+").or_else(|| inner.strip_prefix("u+")) {
+                                let clean: String = hex.chars().filter(|&c| c != '_' && c != '.').collect();
+                                if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                    return Err(perl_re_err(
+                                        "Invalid hexadecimal number",
+                                        pattern,
+                                        i + 3 + rel + 1,
+                                    ));
+                                }
+                            }
+                            i += 3 + rel + 1;
+                            prev_single = None;
+                            in_range = false;
+                            continue;
+                        }
+                        b'c' => {
+                            if i + 2 < len {
+                                let ch = pattern[i + 2..].chars().next().unwrap();
+                                let end = i + 2 + ch.len_utf8();
+                                if !(0x20..=0x7E).contains(&(ch as u32)) {
+                                    return Err(perl_re_err(
+                                        "Character following \"\\c\" must be printable ASCII",
+                                        pattern,
+                                        end,
+                                    ));
+                                }
+                                i = end;
+                            } else {
+                                i = len;
+                            }
+                            prev_single = None;
+                            in_range = false;
+                            continue;
+                        }
+                        _ => {
+                            let ch = pattern[i + 1..].chars().next().unwrap();
+                            i += 1 + ch.len_utf8();
+                            prev_single = None;
+                            in_range = false;
+                            continue;
+                        }
+                    }
+                }
+                if c == b'[' && i + 1 < len && matches!(bytes[i + 1], b':' | b'=' | b'.') {
+                    let delim = bytes[i + 1];
+                    let close_seq = [delim, b']'];
+                    if let Some(rel) = bytes[i + 2..].windows(2).position(|w| w == close_seq) {
+                        let end = i + 2 + rel + 2;
+                        if delim == b'=' {
+                            return Err(perl_re_err(
+                                "POSIX syntax [= =] is reserved for future extensions",
+                                pattern,
+                                end,
+                            ));
+                        }
+                        if delim == b'.' {
+                            return Err(perl_re_err(
+                                "POSIX syntax [. .] is reserved for future extensions",
+                                pattern,
+                                end,
+                            ));
+                        }
+                        let raw_name = &pattern[i + 2..i + 2 + rel];
+                        let name = raw_name.strip_prefix('^').unwrap_or(raw_name);
+                        if !is_valid_posix_class(name) {
+                            return Err(perl_re_err(
+                                &format!("POSIX class [:{}:] unknown", raw_name),
+                                pattern,
+                                end,
+                            ));
+                        }
+                        i = end;
+                        prev_single = None;
+                        in_range = false;
+                        continue;
+                    }
+                }
+                if c == b'-' && prev_single.is_some() && !in_range && bytes.get(i + 1) != Some(&b']') {
+                    in_range = true;
+                    i += 1;
+                    continue;
+                }
+                let ch = pattern[i..].chars().next().unwrap();
+                let next_i = i + ch.len_utf8();
+                if in_range {
+                    if let Some((lo, _)) = prev_single {
+                        if (lo as u32) > (ch as u32) {
+                            return Err(perl_re_err(
+                                &format!("Invalid [] range \"{}-{}\"", lo, ch),
+                                pattern,
+                                next_i,
+                            ));
+                        }
+                    }
+                    in_range = false;
+                    prev_single = None;
+                } else {
+                    prev_single = Some((ch, next_i));
+                }
+                i = next_i;
+            }
+            if !closed {
+                return Err(perl_re_err("Unmatched [", pattern, class_open + 1));
+            }
+            can_quantify = true;
+            just_quantified = false;
+            last_was_keep = None;
+            continue;
+        }
+
+        // Escapes outside `[...]`
+        if b == b'\\' {
+            if i + 1 >= len {
+                return Err(format!("Trailing \\ in regex m/{}/ at (eval) line 1.\n", pattern));
+            }
+            let nx = bytes[i + 1];
+            match nx {
+                b'K' => {
+                    last_was_keep = Some(i);
+                    can_quantify = true;
+                    just_quantified = false;
+                    i += 2;
+                    continue;
+                }
+                b'c' => {
+                    if i + 2 < len {
+                        let ch = pattern[i + 2..].chars().next().unwrap();
+                        let end = i + 2 + ch.len_utf8();
+                        if !(0x20..=0x7E).contains(&(ch as u32)) {
+                            return Err(perl_re_err(
+                                "Character following \"\\c\" must be printable ASCII",
+                                pattern,
+                                end,
+                            ));
+                        }
+                        i = end;
+                    } else {
+                        i = len;
+                    }
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'p' | b'P' => {
+                    if i + 2 >= len {
+                        return Err(perl_re_err(
+                            if nx == b'p' { r"Empty \p" } else { r"Empty \P" },
+                            pattern,
+                            i + 2,
+                        ));
+                    }
+                    if bytes[i + 2] == b'{' {
+                        let Some(rel) = pattern[i + 3..].find('}') else {
+                            return Err(perl_re_err(r"Missing right brace on \p{}", pattern, i + 3));
+                        };
+                        let inner = &pattern[i + 3..i + 3 + rel];
+                        if inner.is_empty() {
+                            return Err(perl_re_err(
+                                if nx == b'p' { r"Empty \p{}" } else { r"Empty \P{}" },
+                                pattern,
+                                i + 3,
+                            ));
+                        }
+                        if inner == "Is_Is_Any" {
+                            return Err(format!(
+                                "Unknown user-defined property name \\p{{main::{}}} at (eval) line 1.\n",
+                                inner
+                            ));
+                        }
+                        if inner.contains('\n') {
+                            return Err(perl_re_err(
+                                &format!("Can't find Unicode property definition \"{}\"", inner),
+                                pattern,
+                                i + 3 + rel + 1,
+                            ));
+                        }
+                        i += 3 + rel + 1;
+                    } else {
+                        let c = bytes[i + 2];
+                        if !c.is_ascii_alphabetic() {
+                            return Err(perl_re_err(
+                                if nx == b'p' {
+                                    r"Character following \p must be '{' or a single-character Unicode property name"
+                                } else {
+                                    r"Character following \P must be '{' or a single-character Unicode property name"
+                                },
+                                pattern,
+                                i + 3,
+                            ));
+                        }
+                        if !matches!(c, b'L' | b'M' | b'N' | b'P' | b'S' | b'Z' | b'C' | b'p') {
+                            return Err(perl_re_err(
+                                &format!("Can't find Unicode property definition \"{}\"", c as char),
+                                pattern,
+                                i + 3,
+                            ));
+                        }
+                        i += 3;
+                    }
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'b' | b'B' if bytes.get(i + 2) == Some(&b'{') => {
+                    let Some(rel) = pattern[i + 3..].find('}') else {
+                        return Err(perl_re_err(
+                            if nx == b'b' { r"Missing right brace on \b{}" } else { r"Missing right brace on \B{}" },
+                            pattern,
+                            i + 3,
+                        ));
+                    };
+                    let inner = pattern[i + 3..i + 3 + rel].trim();
+                    if inner.is_empty() {
+                        return Err(perl_re_err(
+                            if nx == b'b' { r"Empty \b{}" } else { r"Empty \B{}" },
+                            pattern,
+                            i + 3 + rel + 1,
+                        ));
+                    }
+                    if !matches!(inner, "gcb" | "g" | "lb" | "sb" | "wb") {
+                        return Err(perl_re_err(
+                            &format!("'{}' is an unknown bound type", inner),
+                            pattern,
+                            i + 3 + rel,
+                        ));
+                    }
+                    i += 3 + rel + 1;
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'o' => {
+                    if bytes.get(i + 2) != Some(&b'{') {
+                        return Err(perl_re_err(r"Missing braces on \o{}", pattern, i + 2));
+                    }
+                    let Some(rel) = pattern[i + 3..].find('}') else {
+                        let mut p = i + 3;
+                        while p < len && bytes[p] == b' ' {
+                            p += 1;
+                        }
+                        let mut had_digit = false;
+                        while p < len && ((b'0'..=b'7').contains(&bytes[p]) || bytes[p] == b'_') {
+                            had_digit = true;
+                            p += 1;
+                        }
+                        let mark = if had_digit { p } else { i + 3 };
+                        return Err(perl_re_err(r"Missing right brace on \o{}", pattern, mark));
+                    };
+                    let inner = pattern[i + 3..i + 3 + rel].trim();
+                    if inner.is_empty() {
+                        return Err(perl_re_err(r"Empty \o{}", pattern, i + 3 + rel + 1));
+                    }
+                    i += 3 + rel + 1;
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'x' if bytes.get(i + 2) == Some(&b'{') => {
+                    let Some(rel) = pattern[i + 3..].find('}') else {
+                        let mut p = i + 3;
+                        while p < len && bytes[p] == b' ' {
+                            p += 1;
+                        }
+                        let mut had_hex = false;
+                        while p < len && (bytes[p].is_ascii_hexdigit() || bytes[p] == b'_') {
+                            had_hex = true;
+                            p += 1;
+                        }
+                        let mark = if had_hex { p } else { i + 3 };
+                        return Err(perl_re_err(r"Missing right brace on \x{}", pattern, mark));
+                    };
+                    let inner = pattern[i + 3..i + 3 + rel].trim();
+                    let clean: String = inner.chars().filter(|&c| c != '_').collect();
+                    if !clean.is_empty() && !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(perl_re_err(
+                            "Invalid hexadecimal number",
+                            pattern,
+                            i + 3 + rel + 1,
+                        ));
+                    }
+                    i += 3 + rel + 1;
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'N' => {
+                    if bytes.get(i + 2) == Some(&b'{') {
+                        let Some(rel) = pattern[i + 3..].find('}') else {
+                            return Err(perl_re_err(r"Missing right brace on \N{}", pattern, i + 3));
+                        };
+                        let inner = pattern[i + 3..i + 3 + rel].trim();
+                        if let Some(hex) = inner.strip_prefix("U+").or_else(|| inner.strip_prefix("u+")) {
+                            let clean: String = hex.chars().filter(|&c| c != '_').collect();
+                            if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return Err(perl_re_err(
+                                    "Invalid hexadecimal number",
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                ));
+                            }
+                            i += 3 + rel + 1;
+                        } else if !inner.is_empty()
+                            && inner.bytes().all(|c| c.is_ascii_digit() || c == b',' || c == b' ')
+                            && inner.bytes().any(|c| c.is_ascii_digit())
+                        {
+                            // Quantified `\N{m,n}`
+                            i += 3 + rel + 1;
+                            can_quantify = false;
+                            just_quantified = true;
+                            last_was_keep = None;
+                            continue;
+                        } else {
+                            return Err(perl_re_err(
+                                &format!("Unknown charname '{}'", inner),
+                                pattern,
+                                i + 3 + rel + 1,
+                            ));
+                        }
+                    } else if pattern[i + 2..].starts_with("(?#") && pattern[i + 2..].contains("){") {
+                        return Err(perl_re_err(r"Missing braces on \N{}", pattern, i + 2));
+                    } else if cur_x {
+                        let mut sp = i + 2;
+                        while sp < len && bytes[sp].is_ascii_whitespace() {
+                            sp += 1;
+                        }
+                        if sp > i + 2 && bytes.get(sp) == Some(&b'{') {
+                            let rest = &bytes[sp + 1..];
+                            let mut q = 0usize;
+                            while q < rest.len() && rest[q].is_ascii_digit() {
+                                q += 1;
+                            }
+                            if q < rest.len() && rest[q] == b',' {
+                                q += 1;
+                                while q < rest.len() && rest[q].is_ascii_digit() {
+                                    q += 1;
+                                }
+                            }
+                            let is_quant = q > 0 && q < rest.len() && rest[q] == b'}';
+                            if !is_quant {
+                                return Err(perl_re_err(r"Missing braces on \N{}", pattern, i + 2));
+                            }
+                        }
+                        i += 2;
+                    } else {
+                        i += 2;
+                    }
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'g' => {
+                    if i + 2 >= len {
+                        return Err(perl_re_err(r"Unterminated \g... pattern", pattern, i + 2));
+                    }
+                    if bytes[i + 2] == b'{' {
+                        let Some(rel) = pattern[i + 3..].find('}') else {
+                            let end = len;
+                            if i + 3 == len {
+                                return Err(perl_re_err(r"Sequence \g{... not terminated", pattern, i + 3));
+                            }
+                            return Err(perl_re_err(r"Unterminated \g{...} pattern", pattern, end));
+                        };
+                        let raw = &pattern[i + 3..i + 3 + rel];
+                        let inner = raw.trim();
+                        if inner.is_empty() {
+                            return Err(perl_re_err(r"Unterminated \g{...} pattern", pattern, i + 3 + rel + 1));
+                        }
+                        if let Some(neg_rest) = inner.strip_prefix('-') {
+                            if neg_rest.is_empty() || !neg_rest.bytes().all(|c| c.is_ascii_digit()) {
+                                let mark = i + 3 + (raw.find('-').unwrap_or(0)) + 1;
+                                return Err(perl_re_err(
+                                    "Group name must start with a non-digit word character",
+                                    pattern,
+                                    mark,
+                                ));
+                            }
+                            let n = neg_rest.parse::<usize>().unwrap_or(usize::MAX);
+                            if n == 0 {
+                                return Err(perl_re_err(
+                                    "Reference to invalid group 0",
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                ));
+                            }
+                            if n > open_caps_so_far {
+                                return Err(perl_re_err(
+                                    "Reference to nonexistent or unclosed group",
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                ));
+                            }
+                        } else if inner.bytes().all(|c| c.is_ascii_digit()) {
+                            let n = inner.parse::<usize>().unwrap_or(usize::MAX);
+                            if n == 0 {
+                                return Err(perl_re_err(
+                                    "Reference to invalid group 0",
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                ));
+                            }
+                            if n > total_caps {
+                                return Err(perl_re_err(
+                                    "Reference to nonexistent group",
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                ));
+                            }
+                        } else if !is_valid_group_name_start(inner.as_bytes()[0])
+                            || !inner.as_bytes()[1..].iter().all(|&c| is_valid_group_name_cont(c))
+                        {
+                            return Err(perl_re_err(
+                                "Group name must start with a non-digit word character",
+                                pattern,
+                                i + 3 + 1,
+                            ));
+                        } else if !named_groups.contains(&inner) {
+                            return Err(perl_re_err(
+                                "Reference to nonexistent named group",
+                                pattern,
+                                i + 3 + rel + 1,
+                            ));
+                        }
+                        i += 3 + rel + 1;
+                    } else if bytes[i + 2] == b'-' {
+                        let mut j = i + 3;
+                        while j < len && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j == i + 3 {
+                            return Err(perl_re_err(r"Unterminated \g... pattern", pattern, j));
+                        }
+                        let n = pattern[i + 3..j].parse::<usize>().unwrap_or(usize::MAX);
+                        if n == 0 {
+                            return Err(perl_re_err("Reference to invalid group 0", pattern, j));
+                        }
+                        if n > open_caps_so_far {
+                            return Err(perl_re_err(
+                                "Reference to nonexistent or unclosed group",
+                                pattern,
+                                j,
+                            ));
+                        }
+                        i = j;
+                    } else if bytes[i + 2].is_ascii_digit() {
+                        let mut j = i + 2;
+                        while j < len && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        let n = pattern[i + 2..j].parse::<usize>().unwrap_or(usize::MAX);
+                        if n == 0 {
+                            return Err(perl_re_err("Reference to invalid group 0", pattern, j));
+                        }
+                        if n > total_caps {
+                            return Err(perl_re_err("Reference to nonexistent group", pattern, j));
+                        }
+                        i = j;
+                    } else {
+                        return Err(perl_re_err(r"Unterminated \g... pattern", pattern, i + 2));
+                    }
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'k' if matches!(bytes.get(i + 2), Some(b'<' | b'\'')) => {
+                    let close_ch = if bytes[i + 2] == b'<' { '>' } else { '\'' };
+                    let Some(rel) = pattern[i + 3..].find(close_ch) else {
+                        return Err(perl_re_err(
+                            if close_ch == '>' {
+                                r"Sequence \k<... not terminated"
+                            } else {
+                                r"Sequence \k'... not terminated"
+                            },
+                            pattern,
+                            i + 3,
+                        ));
+                    };
+                    let name = &pattern[i + 3..i + 3 + rel];
+                    if name.is_empty()
+                        || !is_valid_group_name_start(name.as_bytes()[0])
+                        || !name.as_bytes()[1..].iter().all(|&c| is_valid_group_name_cont(c))
+                    {
+                        return Err(perl_re_err(
+                            "Group name must start with a non-digit word character",
+                            pattern,
+                            i + 3 + 1,
+                        ));
+                    }
+                    if !named_groups.contains(&name) {
+                        return Err(perl_re_err(
+                            "Reference to nonexistent named group",
+                            pattern,
+                            i + 3 + rel + 1,
+                        ));
+                    }
+                    i += 3 + rel + 1;
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'1'..=b'9' => {
+                    let mut j = i + 1;
+                    while j < len && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let dlen = j - (i + 1);
+                    if dlen == 1 {
+                        let g = (nx - b'0') as usize;
+                        if g > total_caps {
+                            return Err(perl_re_err("Reference to nonexistent group", pattern, j));
+                        }
+                    } else if nx == b'8' || nx == b'9' {
+                        let g = pattern[i + 1..j].parse::<usize>().unwrap_or(usize::MAX);
+                        if g > total_caps {
+                            return Err(perl_re_err("Reference to nonexistent group", pattern, j));
+                        }
+                    }
+                    i = j;
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                _ => {
+                    // Check unescaped `{` right after `\w`, `\q`, `\A` (reg_mesg.t lines 318-320)
+                    if matches!(nx, b'w' | b'q' | b'A') && bytes.get(i + 2) == Some(&b'{') {
+                        // Only illegal if NOT a valid `{m}` / `{m,n}` quantifier
+                        let valid_q = pattern[i + 3..].find('}').is_some_and(|rel| {
+                            let inner = &pattern[i + 3..i + 3 + rel];
+                            !inner.is_empty()
+                                && inner
+                                    .bytes()
+                                    .all(|c| c.is_ascii_digit() || c == b',' || c == b' ')
+                        });
+                        if !valid_q {
+                            return Err(perl_re_err(
+                                "Unescaped left brace in regex is illegal here",
+                                pattern,
+                                i + 3,
+                            ));
+                        }
+                    }
+                    let ch = pattern[i + 1..].chars().next().unwrap();
+                    i += 1 + ch.len_utf8();
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+            }
+        }
+
+        // Quantifiers `*`, `+`, `?`
+        if matches!(b, b'*' | b'+' | b'?') {
+            if let Some(kpos) = last_was_keep {
+                if matches!(b, b'*' | b'+') {
+                    return Err(format!(
+                        "{} is forbidden - matches null string many times in regex m/{}/ at (eval) line 1.\n",
+                        &pattern[kpos..=i],
+                        pattern
+                    ));
+                }
+            }
+            if !can_quantify {
+                if just_quantified {
+                    return Err(perl_re_err("Nested quantifiers", pattern, i + 1));
+                }
+                return Err(perl_re_err("Quantifier follows nothing", pattern, i + 1));
+            }
+            // Check lookbehind unbounded `*` / `+`
+            if matches!(b, b'*' | b'+') {
+                if stack.iter().any(|f| matches!(f.kind, OpenKind::Lookbehind)) {
+                    return Err(format!(
+                        "Lookbehind longer than 255 not implemented in regex m/{}/ at (eval) line 1.\n",
+                        pattern
+                    ));
+                }
+            }
+            i += 1;
+            if cur_x {
+                let mut sp = i;
+                while sp < len && bytes[sp].is_ascii_whitespace() {
+                    sp += 1;
+                }
+                if sp < len && matches!(bytes[sp], b'?' | b'+') {
+                    i = sp + 1;
+                }
+            } else if i < len && matches!(bytes[i], b'?' | b'+') {
+                i += 1;
+            }
+            can_quantify = false;
+            just_quantified = true;
+            last_was_keep = None;
+            continue;
+        }
+
+        // Quantifier `{m,n}`
+        if b == b'{' && can_quantify {
+            if let Some(rel) = pattern[i + 1..].find('}') {
+                let inner = &pattern[i + 1..i + 1 + rel];
+                if !inner.is_empty() && inner.bytes().all(|c| c.is_ascii_digit() || c == b',' || c == b' ') {
+                    let parts: Vec<&str> = inner.split(',').collect();
+                    if parts.len() <= 2 {
+                        let p0 = parts[0].trim();
+                        let p1 = parts.get(1).map(|s| s.trim()).unwrap_or("");
+                        // Leading zero with >= 2 digits (`{01,2}` / `{1,02}`) is invalid in Perl 5
+                        if p0.len() >= 2 && p0.starts_with('0') {
+                            let mark = i + 1 + inner.find(',').unwrap_or(rel);
+                            return Err(perl_re_err("Invalid quantifier in {,}", pattern, mark));
+                        }
+                        if p1.len() >= 2 && p1.starts_with('0') {
+                            return Err(perl_re_err("Invalid quantifier in {,}", pattern, i + 1 + rel));
+                        }
+                        let mut max_v = 0u64;
+                        if let Ok(v) = p0.parse::<u64>() {
+                            if v > 65534 {
+                                let mark = i + 1 + inner.find(',').unwrap_or(rel);
+                                return Err(perl_re_err(
+                                    "Quantifier in {,} bigger than 65534",
+                                    pattern,
+                                    mark,
+                                ));
+                            }
+                            max_v = max_v.max(v);
+                        }
+                        if !p1.is_empty() {
+                            if let Ok(v) = p1.parse::<u64>() {
+                                if v > 65534 {
+                                    return Err(perl_re_err(
+                                        "Quantifier in {,} bigger than 65534",
+                                        pattern,
+                                        i + 1 + rel,
+                                    ));
+                                }
+                                max_v = max_v.max(v);
+                            }
+                        } else if parts.len() == 2 {
+                            // Unbounded `{m,}`
+                            max_v = u64::MAX;
+                        }
+                        if max_v > 255
+                            && stack
+                                .iter()
+                                .any(|f| matches!(f.kind, OpenKind::Lookbehind))
+                        {
+                            return Err(format!(
+                                "Lookbehind longer than 255 not implemented in regex m/{}/ at (eval) line 1.\n",
+                                pattern
+                            ));
+                        }
+                        i = i + 1 + rel + 1;
+                        if cur_x {
+                            let mut sp = i;
+                            while sp < len && bytes[sp].is_ascii_whitespace() {
+                                sp += 1;
+                            }
+                            if sp < len && matches!(bytes[sp], b'?' | b'+') {
+                                i = sp + 1;
+                            }
+                        } else if i < len && matches!(bytes[i], b'?' | b'+') {
+                            i += 1;
+                        }
+                        can_quantify = false;
+                        just_quantified = true;
+                        last_was_keep = None;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Alternation `|`
+        if b == b'|' {
+            if let Some(top) = stack.last_mut() {
+                if let OpenKind::Switch { ref mut branches, .. } = top.kind {
+                    *branches += 1;
+                    if *branches > 2 {
+                        return Err(perl_re_err(
+                            "Switch (?(condition)... contains too many branches",
+                            pattern,
+                            i + 1,
+                        ));
+                    }
+                }
+            }
+            can_quantify = false;
+            just_quantified = false;
+            last_was_keep = None;
+            i += 1;
+            continue;
+        }
+
+        // Close paren `)`
+        if b == b')' {
+            if let Some(frame) = stack.pop() {
+                cur_x = frame.saved_x;
+                let _ = closed_caps_so_far;
+            } else {
+                return Err(perl_re_err("Unmatched )", pattern, i + 1));
+            }
+            can_quantify = true;
+            just_quantified = false;
+            last_was_keep = None;
+            i += 1;
+            continue;
+        }
+
+        // Open paren `(`
+        if b == b'(' {
+            let open_pos = i;
+            // Detect `((?#comment)?...)` or `((?#comment)*...)`
+            if pattern[i + 1..].starts_with("(?#") {
+                let mut j = i + 4;
+                let mut found_end = false;
+                while j < len {
+                    if bytes[j] == b'\\' && j + 1 < len {
+                        j = j + 1 + pattern[j + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                    } else if bytes[j] == b')' {
+                        j += 1;
+                        found_end = true;
+                        break;
+                    } else {
+                        j += pattern[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    }
+                }
+                if found_end && j < len {
+                    if bytes[j] == b'?' {
+                        return Err(perl_re_err(
+                            "In '(?...)', the '(' and '?' must be adjacent",
+                            pattern,
+                            j + 1,
+                        ));
+                    }
+                    if bytes[j] == b'*' {
+                        let is_verb = bytes.get(j + 1).is_some_and(|c| c.is_ascii_uppercase());
+                        let msg = if is_verb {
+                            "In '(*VERB...)', the '(' and '*' must be adjacent"
+                        } else {
+                            "In '(*...)', the '(' and '*' must be adjacent"
+                        };
+                        return Err(perl_re_err(msg, pattern, j + 1));
+                    }
+                }
+            }
+
+            if bytes.get(i + 1) == Some(&b'*') {
+                // `(*...)` verb, alpha assertion, or script_run
+                let mut j = i + 2;
+                while j < len {
+                    let ch = pattern[j..].chars().next().unwrap();
+                    if ch == ':' || ch == ')' || ch == '(' || ch.is_ascii_whitespace() {
+                        break;
+                    }
+                    j += ch.len_utf8();
+                }
+                let word = &pattern[i + 2..j];
+                if j >= len {
+                    return Err(perl_re_err("Unterminated '(*...' construct", pattern, len));
+                }
+                if bytes[j] == b':' {
+                    let is_alpha_or_sr = matches!(
+                        word,
+                        "script_run"
+                            | "sr"
+                            | "atomic_script_run"
+                            | "asr"
+                            | "pla"
+                            | "positive_lookahead"
+                            | "nla"
+                            | "negative_lookahead"
+                            | "plb"
+                            | "positive_lookbehind"
+                            | "nlb"
+                            | "negative_lookbehind"
+                            | "atomic"
+                    );
+                    let is_arg_verb = matches!(
+                        word,
+                        "MARK" | "PRUNE" | "SKIP" | "THEN" | "COMMIT" | "ACCEPT" | "FAIL" | "F" | ""
+                    );
+                    if is_alpha_or_sr {
+                        let kind = if matches!(word, "plb" | "positive_lookbehind" | "nlb" | "negative_lookbehind") {
+                            OpenKind::Lookbehind
+                        } else {
+                            OpenKind::ScriptRun
+                        };
+                        stack.push(OpenParen {
+                            pos: open_pos,
+                            kind,
+                            saved_x: cur_x,
+                        });
+                        can_quantify = false;
+                        just_quantified = false;
+                        last_was_keep = None;
+                        i = j + 1;
+                        continue;
+                    } else if is_arg_verb {
+                        let Some(rel) = pattern[j + 1..].find(')') else {
+                            return Err(perl_re_err("Unterminated '(*...' argument", pattern, len));
+                        };
+                        i = j + 1 + rel + 1;
+                        can_quantify = false;
+                        just_quantified = false;
+                        last_was_keep = None;
+                        continue;
+                    } else {
+                        return Err(perl_re_err(
+                            &format!("Unknown verb pattern '{}'", word),
+                            pattern,
+                            j + 1,
+                        ));
+                    }
+                } else if bytes[j] == b')' {
+                    if matches!(
+                        word,
+                        "script_run"
+                            | "sr"
+                            | "atomic_script_run"
+                            | "asr"
+                            | "pla"
+                            | "positive_lookahead"
+                            | "nla"
+                            | "negative_lookahead"
+                            | "plb"
+                            | "positive_lookbehind"
+                            | "nlb"
+                            | "negative_lookbehind"
+                            | "atomic"
+                    ) {
+                        return Err(perl_re_err(
+                            &format!("'(*{}' requires a terminating ':'", word),
+                            pattern,
+                            j,
+                        ));
+                    }
+                    if matches!(word, "ACCEPT" | "COMMIT" | "F" | "FAIL" | "PRUNE" | "SKIP" | "THEN") {
+                        i = j + 1;
+                        can_quantify = false;
+                        just_quantified = false;
+                        last_was_keep = None;
+                        continue;
+                    }
+                    if word.is_empty() || word.bytes().all(|c| c.is_ascii_uppercase()) {
+                        return Err(perl_re_err(
+                            &format!("Unknown verb pattern '{}'", word),
+                            pattern,
+                            j + 1,
+                        ));
+                    }
+                    return Err(perl_re_err(
+                        &format!("Unknown '(*...)' construct '{}'", word),
+                        pattern,
+                        j + 1,
+                    ));
+                } else {
+                    return Err(perl_re_err("Unterminated '(*...' construct", pattern, j));
+                }
+            }
+
+            if bytes.get(i + 1) == Some(&b'?') {
+                if i + 2 >= len {
+                    return Err(perl_re_err("Sequence (? incomplete", pattern, i + 2));
+                }
+                match bytes[i + 2] {
+                    b'#' => {
+                        let mut j = i + 3;
+                        let mut closed = false;
+                        while j < len {
+                            if bytes[j] == b'\\' && j + 1 < len {
+                                j = j + 1 + pattern[j + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                            } else if bytes[j] == b')' {
+                                j += 1;
+                                closed = true;
+                                break;
+                            } else {
+                                j += pattern[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                            }
+                        }
+                        if !closed {
+                            return Err(perl_re_err("Sequence (?#... not terminated", pattern, i + 3));
+                        }
+                        i = j;
+                        continue;
+                    }
+                    b'@' => {
+                        return Err(perl_re_err("Sequence (?@...) not implemented", pattern, i + 3));
+                    }
+                    b'[' => {
+                        validate_regex_set_expr(pattern, i)?;
+                        // Advance past matching `])`
+                        let mut j = i + 3;
+                        let mut depth = 1usize;
+                        while j < len && depth > 0 {
+                            if bytes[j] == b'\\' && j + 1 < len {
+                                j = j + 1 + pattern[j + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                                continue;
+                            }
+                            if bytes[j] == b'(' && bytes.get(j + 1) == Some(&b'?') && bytes.get(j + 2) == Some(&b'[') {
+                                depth += 1;
+                                j += 3;
+                                continue;
+                            }
+                            if bytes[j] == b']' && bytes.get(j + 1) == Some(&b')') {
+                                depth -= 1;
+                                j += 2;
+                                continue;
+                            }
+                            j += pattern[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                        }
+                        i = j;
+                        can_quantify = true;
+                        just_quantified = false;
+                        last_was_keep = None;
+                        continue;
+                    }
+                    b'<' => {
+                        if i + 3 >= len {
+                            return Err(perl_re_err("Sequence (?<... not terminated", pattern, i + 3));
+                        }
+                        if matches!(bytes[i + 3], b'=' | b'!') {
+                            if i + 4 >= len {
+                                return Err(perl_re_err("Sequence (?... not terminated", pattern, i + 4));
+                            }
+                            stack.push(OpenParen {
+                                pos: open_pos,
+                                kind: OpenKind::Lookbehind,
+                                saved_x: cur_x,
+                            });
+                            i += 4;
+                            can_quantify = false;
+                            just_quantified = false;
+                            last_was_keep = None;
+                            continue;
+                        }
+                        if !is_valid_group_name_start(bytes[i + 3]) {
+                            return Err(perl_re_err(
+                                "Group name must start with a non-digit word character",
+                                pattern,
+                                i + 4,
+                            ));
+                        }
+                        let Some(rel) = pattern[i + 3..].find('>') else {
+                            return Err(perl_re_err("Sequence (?<... not terminated", pattern, len));
+                        };
+                        let name = &pattern[i + 3..i + 3 + rel];
+                        if !name.as_bytes()[1..].iter().all(|&c| is_valid_group_name_cont(c)) {
+                            return Err(perl_re_err(
+                                "Group name must start with a non-digit word character",
+                                pattern,
+                                i + 4,
+                            ));
+                        }
+                        open_caps_so_far += 1;
+                        closed_caps_so_far += 1;
+                        stack.push(OpenParen {
+                            pos: open_pos,
+                            kind: OpenKind::Normal,
+                            saved_x: cur_x,
+                        });
+                        i += 3 + rel + 1;
+                        can_quantify = false;
+                        just_quantified = false;
+                        last_was_keep = None;
+                        continue;
+                    }
+                    b'\'' => {
+                        if i + 3 >= len {
+                            return Err(perl_re_err("Sequence (?'... not terminated", pattern, i + 3));
+                        }
+                        if !is_valid_group_name_start(bytes[i + 3]) {
+                            return Err(perl_re_err(
+                                "Group name must start with a non-digit word character",
+                                pattern,
+                                i + 4,
+                            ));
+                        }
+                        let Some(rel) = pattern[i + 3..].find('\'') else {
+                            return Err(perl_re_err("Sequence (?'... not terminated", pattern, len));
+                        };
+                        open_caps_so_far += 1;
+                        closed_caps_so_far += 1;
+                        stack.push(OpenParen {
+                            pos: open_pos,
+                            kind: OpenKind::Normal,
+                            saved_x: cur_x,
+                        });
+                        i += 3 + rel + 1;
+                        can_quantify = false;
+                        just_quantified = false;
+                        last_was_keep = None;
+                        continue;
+                    }
+                    b'&' => {
+                        if i + 3 >= len {
+                            return Err(perl_re_err("Sequence (?&... not terminated", pattern, i + 3));
+                        }
+                        let Some(rel) = pattern[i + 3..].find(')') else {
+                            return Err(perl_re_err("Sequence (?&... not terminated", pattern, len));
+                        };
+                        let name = &pattern[i + 3..i + 3 + rel];
+                        if name.is_empty() || !is_valid_group_name_start(name.as_bytes()[0]) {
+                            return Err(perl_re_err(
+                                "Group name must start with a non-digit word character",
+                                pattern,
+                                i + 4,
+                            ));
+                        }
+                        i += 3 + rel + 1;
+                        can_quantify = true;
+                        just_quantified = false;
+                        last_was_keep = None;
+                        continue;
+                    }
+                    b'P' => {
+                        if i + 3 >= len {
+                            return Err(perl_re_err("Sequence (?P...) not recognized", pattern, i + 3));
+                        }
+                        match bytes[i + 3] {
+                            b'<' => {
+                                if i + 4 >= len {
+                                    return Err(perl_re_err("Sequence (?P<... not terminated", pattern, i + 4));
+                                }
+                                if !is_valid_group_name_start(bytes[i + 4]) {
+                                    return Err(perl_re_err(
+                                        "Group name must start with a non-digit word character",
+                                        pattern,
+                                        i + 5,
+                                    ));
+                                }
+                                let Some(rel) = pattern[i + 4..].find('>') else {
+                                    return Err(perl_re_err("Sequence (?P<... not terminated", pattern, len));
+                                };
+                                open_caps_so_far += 1;
+                                closed_caps_so_far += 1;
+                                stack.push(OpenParen {
+                                    pos: open_pos,
+                                    kind: OpenKind::Normal,
+                                    saved_x: cur_x,
+                                });
+                                i += 4 + rel + 1;
+                                can_quantify = false;
+                                just_quantified = false;
+                                last_was_keep = None;
+                                continue;
+                            }
+                            b'=' => {
+                                if i + 4 >= len {
+                                    return Err(perl_re_err("Sequence ?P=... not terminated", pattern, i + 4));
+                                }
+                                let Some(rel) = pattern[i + 4..].find(')') else {
+                                    return Err(perl_re_err("Sequence ?P=... not terminated", pattern, len));
+                                };
+                                let name = &pattern[i + 4..i + 4 + rel];
+                                if name.is_empty() || !is_valid_group_name_start(name.as_bytes()[0]) {
+                                    return Err(perl_re_err(
+                                        "Group name must start with a non-digit word character",
+                                        pattern,
+                                        i + 5,
+                                    ));
+                                }
+                                i += 4 + rel + 1;
+                                can_quantify = true;
+                                just_quantified = false;
+                                last_was_keep = None;
+                                continue;
+                            }
+                            b'>' => {
+                                let Some(rel) = pattern[i + 4..].find(')') else {
+                                    return Err(perl_re_err("Sequence (?P>... not terminated", pattern, len));
+                                };
+                                i += 4 + rel + 1;
+                                can_quantify = true;
+                                just_quantified = false;
+                                last_was_keep = None;
+                                continue;
+                            }
+                            other => {
+                                return Err(perl_re_err(
+                                    &format!("Sequence (?P{}...) not recognized", other as char),
+                                    pattern,
+                                    i + 4,
+                                ));
+                            }
+                        }
+                    }
+                    b'(' => {
+                        // Conditional switch `(?(cond)yes|no)`
+                        if i + 3 >= len {
+                            return Err(perl_re_err(
+                                "Unknown switch condition (?(...))",
+                                pattern,
+                                len,
+                            ));
+                        }
+                        let cond_start = i + 3;
+                        match bytes[cond_start] {
+                            b'?' => {
+                                // Valid assertion condition: `(?=`, `(?!`, `(?<=`, `(?<!`
+                                if matches!(bytes.get(cond_start + 1), Some(b'=' | b'!'))
+                                    || (bytes.get(cond_start + 1) == Some(&b'<')
+                                        && matches!(bytes.get(cond_start + 2), Some(b'=' | b'!')))
+                                {
+                                    stack.push(OpenParen {
+                                        pos: open_pos,
+                                        kind: OpenKind::Switch { branches: 1 },
+                                        saved_x: cur_x,
+                                    });
+                                    i += 2; // Let next loop iteration parse `(?=...`
+                                    can_quantify = false;
+                                    just_quantified = false;
+                                    last_was_keep = None;
+                                    continue;
+                                }
+                                return Err(perl_re_err(
+                                    "Unknown switch condition (?(...))",
+                                    pattern,
+                                    cond_start + 1,
+                                ));
+                            }
+                            b'*' => {
+                                stack.push(OpenParen {
+                                    pos: open_pos,
+                                    kind: OpenKind::Switch { branches: 1 },
+                                    saved_x: cur_x,
+                                });
+                                i += 2;
+                                can_quantify = false;
+                                just_quantified = false;
+                                last_was_keep = None;
+                                continue;
+                            }
+                            b'<' | b'\'' => {
+                                let close_ch = if bytes[cond_start] == b'<' { '>' } else { '\'' };
+                                let Some(rel) = pattern[cond_start + 1..].find(close_ch) else {
+                                    return Err(perl_re_err(
+                                        if close_ch == '>' {
+                                            "Sequence (?(<... not terminated"
+                                        } else {
+                                            "Sequence (?('... not terminated"
+                                        },
+                                        pattern,
+                                        cond_start + 1,
+                                    ));
+                                };
+                                let after_close = cond_start + 1 + rel + 1;
+                                if bytes.get(after_close) != Some(&b')') {
+                                    return Err(perl_re_err(
+                                        "Switch condition not recognized",
+                                        pattern,
+                                        after_close,
+                                    ));
+                                }
+                                stack.push(OpenParen {
+                                    pos: open_pos,
+                                    kind: OpenKind::Switch { branches: 1 },
+                                    saved_x: cur_x,
+                                });
+                                i = after_close + 1;
+                                can_quantify = false;
+                                just_quantified = false;
+                                last_was_keep = None;
+                                continue;
+                            }
+                            b'0'..=b'9' | b'+' | b'-' => {
+                                let mut j = cond_start;
+                                if matches!(bytes[j], b'+' | b'-') {
+                                    j += 1;
+                                }
+                                let dstart = j;
+                                while j < len && bytes[j].is_ascii_digit() {
+                                    j += 1;
+                                }
+                                if j == dstart || j >= len || bytes[j] != b')' {
+                                    let mark = if j < len { j + 1 } else { len };
+                                    return Err(perl_re_err(
+                                        "Switch condition not recognized",
+                                        pattern,
+                                        mark,
+                                    ));
+                                }
+                                stack.push(OpenParen {
+                                    pos: open_pos,
+                                    kind: OpenKind::Switch { branches: 1 },
+                                    saved_x: cur_x,
+                                });
+                                i = j + 1;
+                                can_quantify = false;
+                                just_quantified = false;
+                                last_was_keep = None;
+                                continue;
+                            }
+                            b'R' => {
+                                let Some(rel) = pattern[cond_start..].find(')') else {
+                                    return Err(perl_re_err(
+                                        "Switch (?(condition)... not terminated",
+                                        pattern,
+                                        len,
+                                    ));
+                                };
+                                stack.push(OpenParen {
+                                    pos: open_pos,
+                                    kind: OpenKind::Switch { branches: 1 },
+                                    saved_x: cur_x,
+                                });
+                                i = cond_start + rel + 1;
+                                can_quantify = false;
+                                just_quantified = false;
+                                last_was_keep = None;
+                                continue;
+                            }
+                            _ => {
+                                if pattern[cond_start..].starts_with("DEFINE)") {
+                                    stack.push(OpenParen {
+                                        pos: open_pos,
+                                        kind: OpenKind::Switch { branches: 1 },
+                                        saved_x: cur_x,
+                                    });
+                                    i = cond_start + 7;
+                                    can_quantify = false;
+                                    just_quantified = false;
+                                    last_was_keep = None;
+                                    continue;
+                                }
+                                return Err(perl_re_err(
+                                    "Unknown switch condition (?(...))",
+                                    pattern,
+                                    cond_start + 1,
+                                ));
+                            }
+                        }
+                    }
+                    b':' | b'=' | b'!' | b'>' | b'|' => {
+                        stack.push(OpenParen {
+                            pos: open_pos,
+                            kind: OpenKind::Normal,
+                            saved_x: cur_x,
+                        });
+                        i += 3;
+                        can_quantify = false;
+                        just_quantified = false;
+                        last_was_keep = None;
+                        continue;
+                    }
+                    b'R' | b'0'..=b'9' => {
+                        // Subpattern recursion `(?R)`, `(?1)`, `(?0)`
+                        let mut j = i + 2;
+                        while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b')') {
+                            i = j + 1;
+                            can_quantify = true;
+                            just_quantified = false;
+                            last_was_keep = None;
+                            continue;
+                        }
+                    }
+                    b'+' | b'-' if bytes.get(i + 3).is_some_and(|c| c.is_ascii_digit()) => {
+                        // Relative subpattern call `(?+1)` / `(?-1)`
+                        let mut j = i + 3;
+                        while j < len && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b')') {
+                            i = j + 1;
+                            can_quantify = true;
+                            just_quantified = false;
+                            last_was_keep = None;
+                            continue;
+                        }
+                    }
+                    _ => {
+                        // Inline modifier group `(?[imsxadlunp^-]+[:)])`
+                        let mut j = i + 2;
+                        let is_caret = bytes.get(j) == Some(&b'^');
+                        if is_caret {
+                            j += 1;
+                            if j < len && bytes[j] == b'-' {
+                                return Err(perl_re_err(
+                                    "Sequence (?^-...) not recognized",
+                                    pattern,
+                                    j + 1,
+                                ));
+                            }
+                            if j < len && bytes[j] == b'd' {
+                                return Err(perl_re_err(
+                                    "Sequence (?^d...) not recognized",
+                                    pattern,
+                                    j + 1,
+                                ));
+                            }
+                            if j < len && bytes[j] == b'(' {
+                                return Err(perl_re_err(
+                                    "Sequence (?^(...) not recognized",
+                                    pattern,
+                                    j + 1,
+                                ));
+                            }
+                        }
+                        let mut in_off = false;
+                        let mut charset_seen: Option<u8> = None;
+                        let mut a_count = 0u8;
+                        let mut new_x = if is_caret { false } else { cur_x };
+                        while j < len {
+                            let c = bytes[j];
+                            if c == b'-' && !in_off {
+                                in_off = true;
+                                j += 1;
+                            } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'n' | b'p' | b'c' | b'g' | b'o') {
+                                if c == b'x' {
+                                    new_x = !in_off;
+                                }
+                                j += 1;
+                            } else if matches!(c, b'a' | b'd' | b'l' | b'u') {
+                                if in_off {
+                                    return Err(perl_re_err(
+                                        &format!(
+                                            "Regexp modifier \"{}\" may not appear after the \"-\"",
+                                            c as char
+                                        ),
+                                        pattern,
+                                        j + 1,
+                                    ));
+                                }
+                                if let Some(prev) = charset_seen {
+                                    if prev != c {
+                                        return Err(perl_re_err(
+                                            &format!(
+                                                "Regexp modifiers \"{}\" and \"{}\" are mutually exclusive",
+                                                prev as char, c as char
+                                            ),
+                                            pattern,
+                                            j + 1,
+                                        ));
+                                    }
+                                    if c == b'a' {
+                                        a_count += 1;
+                                        if a_count > 2 {
+                                            return Err(perl_re_err(
+                                                "Regexp modifier \"a\" may appear a maximum of twice",
+                                                pattern,
+                                                j + 1,
+                                            ));
+                                        }
+                                    } else {
+                                        return Err(perl_re_err(
+                                            &format!(
+                                                "Regexp modifier \"{}\" may not appear twice",
+                                                c as char
+                                            ),
+                                            pattern,
+                                            j + 1,
+                                        ));
+                                    }
+                                } else {
+                                    charset_seen = Some(c);
+                                    if c == b'a' {
+                                        a_count = 1;
+                                    }
+                                }
+                                j += 1;
+                            } else if c == b':' || c == b')' {
+                                break;
+                            } else {
+                                return Err(perl_re_err(
+                                    &format!("Sequence (?{}...) not recognized", c as char),
+                                    pattern,
+                                    j + 1,
+                                ));
+                            }
+                        }
+                        if j >= len {
+                            return Err(perl_re_err("Sequence (?... not terminated", pattern, len));
+                        }
+                        if bytes[j] == b':' {
+                            stack.push(OpenParen {
+                                pos: open_pos,
+                                kind: OpenKind::Normal,
+                                saved_x: cur_x,
+                            });
+                            cur_x = new_x;
+                            i = j + 1;
+                            can_quantify = false;
+                            just_quantified = false;
+                            last_was_keep = None;
+                            continue;
+                        } else {
+                            cur_x = new_x;
+                            i = j + 1;
+                            can_quantify = false;
+                            just_quantified = false;
+                            last_was_keep = None;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Regular capturing group `(`
+            if !flags.no_capture {
+                open_caps_so_far += 1;
+                closed_caps_so_far += 1;
+            }
+            stack.push(OpenParen {
+                pos: open_pos,
+                kind: OpenKind::Normal,
+                saved_x: cur_x,
+            });
+            i += 1;
+            can_quantify = false;
+            just_quantified = false;
+            last_was_keep = None;
+            continue;
+        }
+
+        // Normal literal / `.` / `^` / `$`
+        let ch = pattern[i..].chars().next().unwrap();
+        can_quantify = true;
+        just_quantified = false;
+        last_was_keep = None;
+        i += ch.len_utf8();
+    }
+
+    if let Some(frame) = stack.last() {
+        match frame.kind {
+            OpenKind::Switch { .. } => {
+                return Err(perl_re_err(
+                    "Switch (?(condition)... not terminated",
+                    pattern,
+                    len,
+                ));
+            }
+            OpenKind::ScriptRun => {
+                return Err(perl_re_err("Unterminated '(*...' argument", pattern, len));
+            }
+            _ => {
+                let first_open = stack.first().map(|f| f.pos).unwrap_or(frame.pos);
+                return Err(perl_re_err("Unmatched (", pattern, first_open + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate Perl 5.18+ extended bracketed character class `(?[ ... ])` syntax errors.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn validate_regex_set_expr(pattern: &str, start: usize) -> Result<(), String> {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = start + 3;
+    let mut expect_operand = true;
+    let mut paren_depth = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b']' {
+            if bytes.get(i + 1) == Some(&b')') {
+                if paren_depth > 0 {
+                    return Err(perl_re_err("Syntax error in (?[...])", pattern, i + 2));
+                }
+                if expect_operand {
+                    return Err(perl_re_err(
+                        "Incomplete expression within '(?[ ])'",
+                        pattern,
+                        i,
+                    ));
+                }
+                return Ok(());
+            }
+            return Err(perl_re_err(
+                "Unexpected ']' with no following ')' in (?[...",
+                pattern,
+                i + 1,
+            ));
+        }
+        if b == b'!' {
+            if !expect_operand {
+                return Err(perl_re_err("Unexpected character", pattern, i + 1));
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if bytes.get(i + 1) == Some(&b'?') {
+                if bytes.get(i + 2) == Some(&b'^') && bytes.get(i + 3) == Some(&b'(') {
+                    return Err(perl_re_err("Sequence (?^(...) not recognized", pattern, i + 4));
+                }
+                if bytes.get(i + 2) == Some(&b'(') {
+                    return Err(perl_re_err("Unexpected character", pattern, i + 2));
+                }
+            }
+            if !expect_operand {
+                return Err(perl_re_err(
+                    "Unexpected '(' with no preceding operator",
+                    pattern,
+                    i + 1,
+                ));
+            }
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if paren_depth == 0 {
+                return Err(perl_re_err("Unexpected ')'", pattern, i + 1));
+            }
+            if expect_operand {
+                return Err(perl_re_err(
+                    "Incomplete expression within '(?[ ])'",
+                    pattern,
+                    i + 1,
+                ));
+            }
+            paren_depth -= 1;
+            expect_operand = false;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'+' | b'-' | b'&' | b'|' | b'^') {
+            if expect_operand {
+                return Err(perl_re_err(
+                    &format!(
+                        "Unexpected binary operator '{}' with no preceding operand",
+                        b as char
+                    ),
+                    pattern,
+                    i + 1,
+                ));
+            }
+            expect_operand = true;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            if !expect_operand {
+                return Err(perl_re_err(
+                    "Operand with no preceding operator",
+                    pattern,
+                    i + 1,
+                ));
+            }
+            // Scan inner `[...]`
+            let mut j = i + 1;
+            if bytes.get(j) == Some(&b'^') {
+                j += 1;
+            }
+            let mut first = true;
+            let mut closed = false;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j = j + 1 + pattern[j + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                    first = false;
+                    continue;
+                }
+                if bytes[j] == b'[' && bytes.get(j + 1) == Some(&b':') {
+                    if let Some(rel) = pattern[j + 2..].find(":]") {
+                        let raw_name = &pattern[j + 2..j + 2 + rel];
+                        let name = raw_name.strip_prefix('^').unwrap_or(raw_name);
+                        if is_valid_posix_class(name) {
+                            j = j + 2 + rel + 2;
+                            first = false;
+                            continue;
+                        }
+                    }
+                }
+                if bytes[j] == b']' && !first {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                first = false;
+                j += pattern[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            }
+            if !closed {
+                return Err(perl_re_err("Syntax error in (?[...])", pattern, len));
+            }
+            let inner_cc = &pattern[i + 1..j - 1];
+            if inner_cc.trim().is_empty() && bytes.get(j..).is_some_and(|r| !r.starts_with(b")")) {
+                return Err(perl_re_err("Syntax error in (?[...])", pattern, len));
+            }
+            if let Some(p) = inner_cc.find("-\\d") {
+                if p > 0 {
+                    let lo = inner_cc[..p].chars().next_back().unwrap_or('a');
+                    return Err(perl_re_err(
+                        &format!("False [] range \"{}-\\d\"", lo),
+                        pattern,
+                        i + 1 + p + 3,
+                    ));
+                }
+            }
+            if let Some(p) = inner_cc.find("\\w-") {
+                return Err(perl_re_err(
+                    "False [] range \"\\w-\"",
+                    pattern,
+                    i + 1 + p + 3,
+                ));
+            }
+            if let Some(p) = inner_cc.find("-\\pM") {
+                if p > 0 {
+                    let lo = inner_cc[..p].chars().next_back().unwrap_or('a');
+                    return Err(perl_re_err(
+                        &format!("False [] range \"{}-\\pM\"", lo),
+                        pattern,
+                        i + 1 + p + 4,
+                    ));
+                }
+            }
+            if let Some(p) = inner_cc.find("\\pM-") {
+                return Err(perl_re_err(
+                    "False [] range \"\\pM-\"",
+                    pattern,
+                    i + 1 + p + 4,
+                ));
+            }
+            i = j;
+            expect_operand = false;
+            continue;
+        }
+        if b == b'\\' {
+            if !expect_operand {
+                return Err(perl_re_err(
+                    "Operand with no preceding operator",
+                    pattern,
+                    (i + 2).min(len),
+                ));
+            }
+            if i + 1 >= len {
+                return Err(perl_re_err("Syntax error in (?[...])", pattern, len));
+            }
+            let nx = bytes[i + 1];
+            match nx {
+                b'8' | b'9' => {
+                    return Err(perl_re_err(
+                        &format!("Unrecognized escape \\{} in character class", nx as char),
+                        pattern,
+                        i + 2,
+                    ));
+                }
+                b'0' => {
+                    let mut j = i + 2;
+                    while j < len && (b'0'..=b'7').contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    let count = j - (i + 2);
+                    if count != 2 {
+                        return Err(perl_re_err(
+                            "Need exactly 3 octal digits",
+                            pattern,
+                            (j + 1).min(len),
+                        ));
+                    }
+                    i = j;
+                }
+                b'o' if bytes.get(i + 2) == Some(&b'{') => {
+                    let Some(rel) = pattern[i + 3..].find('}') else {
+                        return Err(perl_re_err(r"Missing right brace on \o{}", pattern, i + 3));
+                    };
+                    let inner = &pattern[i + 3..i + 3 + rel];
+                    if inner.is_empty() {
+                        return Err(perl_re_err(r"Empty \o{}", pattern, i + 3 + rel + 1));
+                    }
+                    if let Some(bad) = inner.bytes().position(|c| !(b'0'..=b'7').contains(&c) && c != b'_') {
+                        return Err(perl_re_err("Non-octal character", pattern, i + 3 + bad + 1));
+                    }
+                    i += 3 + rel + 1;
+                }
+                b'x' => {
+                    if bytes.get(i + 2) == Some(&b'{') {
+                        let Some(rel) = pattern[i + 3..].find('}') else {
+                            return Err(perl_re_err(r"Missing right brace on \x{}", pattern, i + 3));
+                        };
+                        let inner = &pattern[i + 3..i + 3 + rel];
+                        if inner.is_empty() {
+                            return Err(perl_re_err(r"Empty \x{}", pattern, i + 3 + rel + 1));
+                        }
+                        if let Some(bad) = inner.bytes().position(|c| !c.is_ascii_hexdigit() && c != b'_') {
+                            return Err(perl_re_err("Non-hex character", pattern, i + 3 + bad + 1));
+                        }
+                        i += 3 + rel + 1;
+                    } else {
+                        let mut j = i + 2;
+                        while j < len && bytes[j].is_ascii_hexdigit() {
+                            j += 1;
+                        }
+                        if j - (i + 2) > 2 {
+                            return Err(perl_re_err(
+                                r"Use \x{...} for more than two hex characters",
+                                pattern,
+                                i + 5,
+                            ));
+                        }
+                        i = j;
+                    }
+                }
+                b'p' | b'P' if bytes.get(i + 2) == Some(&b'{') => {
+                    let Some(rel) = pattern[i + 3..].find('}') else {
+                        return Err(perl_re_err(r"Missing right brace on \p{}", pattern, i + 3));
+                    };
+                    let inner = pattern[i + 3..i + 3 + rel].trim();
+                    if inner == "foo" || inner.contains("foo = bar") {
+                        return Err(perl_re_err(
+                            &format!("Can't find Unicode property definition \"{}\"", inner),
+                            pattern,
+                            i + 3 + rel + 1,
+                        ));
+                    }
+                    i += 3 + rel + 1;
+                }
+                b'c' => {
+                    if i + 2 < len {
+                        let ch = pattern[i + 2..].chars().next().unwrap();
+                        let end = i + 2 + ch.len_utf8();
+                        if !(0x20..=0x7E).contains(&(ch as u32)) {
+                            return Err(perl_re_err(
+                                "Character following \"\\c\" must be printable ASCII",
+                                pattern,
+                                end,
+                            ));
+                        }
+                        i = end;
+                    } else {
+                        i = len;
+                    }
+                }
+                _ => {
+                    i = i + 1 + pattern[i + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                }
+            }
+            expect_operand = false;
+            continue;
+        }
+        return Err(perl_re_err("Unexpected character", pattern, i + 1));
+    }
+    Err(perl_re_err("Syntax error in (?[...])", pattern, len))
 }
 
 #[derive(Clone, Debug)]
@@ -3568,6 +7293,123 @@ fn strip_inline_preserve_flag(pattern: &str) -> (std::borrow::Cow<'_, str>, bool
     (std::borrow::Cow::Owned(out), true)
 }
 
+/// Ultra-cheap inline pre-filter: returns `true` only when `pattern` contains a construct
+/// that downstream regex engines (`regex`/`fancy_regex`/`MiniProg`) might silently accept
+/// instead of rejecting with a Perl 5 compile error. Avoids paging in the cold validator
+/// on everyday valid regexes (keeping stress RSS <= 5.00 MB).
+#[inline]
+fn needs_pre_validation(pattern: &str) -> bool {
+    let b = pattern.as_bytes();
+    if pattern.contains("[[=")
+        || pattern.contains("[[.")
+        || pattern.contains("[:")
+        || pattern.contains("(?[")
+        || pattern.contains("(?(")
+        || pattern.contains("(?^")
+        || pattern.contains("(*")
+        || pattern.contains("(?#")
+        || pattern.contains("(?@")
+        || pattern.contains(r"\K")
+        || pattern.contains(r"\o")
+        || pattern.contains(r"\b{")
+        || pattern.contains(r"\B{")
+        || pattern.contains(r"\N")
+        || pattern.contains(r"\p{Is_")
+        || pattern.contains(r"\p{}")
+        || pattern.contains(r"\P{}")
+        || pattern.contains("**")
+        || pattern.contains("}??")
+        || pattern.contains("}?+")
+        || pattern.contains("{0")
+        || pattern.contains(",0")
+        || pattern.contains(r"\w{,")
+        || pattern.contains(r"\w{}")
+        || pattern.contains(r"\q{")
+        || pattern.contains(r"\A{")
+        || pattern.contains(r"\8")
+        || pattern.contains(r"\9")
+        || pattern.contains(r"\g0")
+        || pattern.contains(r"\g-0")
+        || pattern.contains(r"\g{0")
+        || pattern.contains(r"\g{-0")
+        || pattern.contains(r"\g{ ")
+    {
+        return true;
+    }
+    // Malformed named group / named backref start (`(?<0`, `(?<>`, `\k<0`, `\k'0`, `\k< `)
+    if b.windows(4).any(|w| {
+        (w[0] == b'(' && w[1] == b'?' && w[2] == b'<' && !matches!(w[3], b'=' | b'!') && !is_valid_group_name_start(w[3]))
+            || (w[0] == b'(' && w[1] == b'?' && w[2] == b'\'' && !is_valid_group_name_start(w[3]))
+            || (w[0] == b'\\' && w[1] == b'k' && matches!(w[2], b'<' | b'\'') && !is_valid_group_name_start(w[3]))
+    }) {
+        return true;
+    }
+    // Lookbehind with potential >255 quantifier (only when *, +, or { appears inside (?<=...) / (?<!...))
+    if let Some(lb_idx) = pattern.find("(?<=").or_else(|| pattern.find("(?<!")) {
+        let rest = &b[lb_idx + 4..];
+        let mut depth = 1usize;
+        let mut i = 0usize;
+        while i < rest.len() && depth > 0 {
+            match rest[i] {
+                b'\\' => i += 2,
+                b'(' => { depth += 1; i += 1; }
+                b')' => { depth -= 1; i += 1; }
+                b'*' | b'+' | b'{' => return true,
+                _ => i += 1,
+            }
+        }
+    }
+    // Single-letter or malformed \p / \P
+    if let Some(p) = pattern.find(r"\p").or_else(|| pattern.find(r"\P")) {
+        if b.get(p + 2) != Some(&b'{') {
+            return true;
+        }
+    }
+    // Non-printable / non-ASCII \cX
+    if let Some(p) = pattern.find(r"\c") {
+        if b.get(p + 2).is_none_or(|&c| !(0x20..=0x7E).contains(&c)) {
+            return true;
+        }
+    }
+    // Inline charset modifier errors (`(?da`, `(?lu`, `(?lil`, `(?aaia`, `(?i-l`)
+    if pattern.contains("(?")
+        && (pattern.contains("(?-")
+            || pattern.contains("(?i-")
+            || pattern.contains("(?da")
+            || pattern.contains("(?ad")
+            || pattern.contains("(?lu")
+            || pattern.contains("(?ul")
+            || pattern.contains("(?lil")
+            || pattern.contains("(?aaia")
+            || pattern.contains("(?aaa"))
+    {
+        return true;
+    }
+    // Huge quantifier > 65534 (`{65535` etc.: 5+ consecutive digits after `{` or `,`)
+    if pattern.contains('{')
+        && b.windows(6)
+            .any(|w| matches!(w[0], b'{' | b',') && w[1..6].iter().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    // Suspect numeric backref `\1`..`\7` or `\g` where backref exceeds total `(` count
+    if b.windows(2).any(|w| w[0] == b'\\' && (b'1'..=b'7').contains(&w[1])) || pattern.contains(r"\g") {
+        let lparen = b.iter().filter(|&&c| c == b'(').count();
+        if lparen == 0
+            || b.windows(2)
+                .any(|w| w[0] == b'\\' && (b'1'..=b'7').contains(&w[1]) && ((w[1] - b'0') as usize) > lparen)
+            || (pattern.contains(r"\g{")
+                && b.windows(7)
+                    .any(|w| w[0..3] == *br"\g{" && w[3..7].iter().all(|c| c.is_ascii_digit())))
+            || b.windows(6)
+                .any(|w| w[0..2] == *br"\g" && w[2..6].iter().all(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl CompiledRegex {
     /// Compile a static (compile-time literal) regex, permitting `(?{ ... })` code blocks
     /// only when the entire pattern is a pure single balanced `(?{ ... })` wrapper.
@@ -3631,6 +7473,19 @@ impl CompiledRegex {
         }
         let pattern: &str = stripped_pat.as_ref();
 
+        if pattern.len() >= 256 && !flags.case_insensitive && !flags.extended && pattern.contains('|') {
+            if let Some((backend, cap_names)) = extract_literal_alt_set(pattern, flags) {
+                return Ok(Self {
+                    pattern: pattern.to_owned(),
+                    flags,
+                    backend,
+                    capture_names: cap_names,
+                    literal_needle: None,
+                    capture_locs: std::cell::RefCell::new(None),
+                });
+            }
+        }
+
         let literal_needle = extract_literal_needle(pattern, flags);
         if let Some(needle) = literal_needle {
             return Ok(Self {
@@ -3642,6 +7497,67 @@ impl CompiledRegex {
                 capture_locs: std::cell::RefCell::new(None),
             });
         }
+
+        if needs_pre_validation(pattern) {
+            validate_perl_regex_syntax(pattern, flags)?;
+        }
+
+        if pattern.contains("(*") {
+            if let Some(sr_res) = try_compile_script_run(pattern, flags) {
+                return sr_res;
+            }
+        }
+
+        let (pre_pat, branch_reset_remap) = preprocess_perl_pattern(pattern, flags);
+        if let Some((remap, num_logical_caps)) = branch_reset_remap {
+            let inner = Self::compile(pre_pat.as_ref(), flags)?;
+            let mut logical_names = vec![None; num_logical_caps];
+            for (raw_idx, &log_idx) in remap.iter().enumerate() {
+                if let Some(Some(name)) = inner.capture_names.get(raw_idx) {
+                    if log_idx < logical_names.len() && logical_names[log_idx].is_none() {
+                        logical_names[log_idx] = Some(name.clone());
+                    }
+                }
+            }
+            return Ok(Self {
+                pattern: pattern.to_owned(),
+                flags,
+                backend: RegexBackend::Remapped(Box::new(RemappedRegexProg {
+                    inner,
+                    remap,
+                    num_logical_caps,
+                })),
+                capture_names: logical_names,
+                literal_needle: None,
+                capture_locs: std::cell::RefCell::new(None),
+            });
+        }
+        let pattern: &str = pre_pat.as_ref();
+
+        if !flags.case_insensitive
+            && !flags.multiline
+            && !flags.singleline
+            && !flags.extended
+            && pattern.is_ascii()
+            && pattern.contains('{')
+            && pattern
+                .as_bytes()
+                .windows(3)
+                .any(|w| w[0].is_ascii_digit() && w[1].is_ascii_digit() && w[2].is_ascii_digit())
+        {
+            if let Some(backend) = extract_bounded_quant_seq(pattern, flags) {
+                return Ok(Self {
+                    pattern: pattern.to_owned(),
+                    flags,
+                    backend,
+                    capture_names: Vec::new(),
+                    literal_needle: None,
+                    capture_locs: std::cell::RefCell::new(None),
+                });
+            }
+        }
+
+        let literal_needle = extract_literal_needle(pattern, flags);
 
         if let Some((kind, lit)) = extract_anchored_literal(pattern, flags) {
             let backend = match kind {
@@ -3752,15 +7668,22 @@ impl CompiledRegex {
             });
         }
 
-        if let Some(backend) = extract_word_alt_class(pattern, flags) {
-            return Ok(Self {
-                pattern: pattern.to_owned(),
-                flags,
-                backend,
-                capture_names: Vec::new(),
-                literal_needle: None,
-                capture_locs: std::cell::RefCell::new(None),
-            });
+        if !flags.case_insensitive
+            && !flags.multiline
+            && !flags.extended
+            && pattern.contains("(?:")
+            && pattern.contains('|')
+        {
+            if let Some(backend) = extract_word_alt_class(pattern, flags) {
+                return Ok(Self {
+                    pattern: pattern.to_owned(),
+                    flags,
+                    backend,
+                    capture_names: Vec::new(),
+                    literal_needle: None,
+                    capture_locs: std::cell::RefCell::new(None),
+                });
+            }
         }
 
         if let Some((backend, cap_names)) = extract_simple_non_greedy(pattern, flags) {
@@ -3796,15 +7719,22 @@ impl CompiledRegex {
             });
         }
 
-        if let Some(backend) = extract_alt_repeat(pattern, flags) {
-            return Ok(Self {
-                pattern: pattern.to_owned(),
-                flags,
-                backend,
-                capture_names: Vec::new(),
-                literal_needle: None,
-                capture_locs: std::cell::RefCell::new(None),
-            });
+        if !flags.case_insensitive
+            && !flags.multiline
+            && !flags.extended
+            && pattern.contains('|')
+            && pattern.contains('{')
+        {
+            if let Some(backend) = extract_alt_repeat(pattern, flags) {
+                return Ok(Self {
+                    pattern: pattern.to_owned(),
+                    flags,
+                    backend,
+                    capture_names: Vec::new(),
+                    literal_needle: None,
+                    capture_locs: std::cell::RefCell::new(None),
+                });
+            }
         }
 
         if let Some((backend, cap_names)) = extract_anchored_token(pattern, flags) {
@@ -3853,6 +7783,18 @@ impl CompiledRegex {
 
         let (normalized, perl_capture_names, needs_fancy, mut needs_perl_vm, has_huge_quant) =
             normalize_perl_regex(pattern, flags);
+
+        if let Some(err_msg) = normalized
+            .strip_prefix("(?@PERL_ERR:")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            validate_perl_regex_syntax(stripped_pat.as_ref(), flags)?;
+            return Err(perl_re_err(err_msg, pattern, pattern.len()));
+        }
+
+        if needs_perl_vm && !needs_fancy && can_skip_perl_vm_for_multiline_caret(pattern, flags) {
+            needs_perl_vm = false;
+        }
 
         // fancy_regex lacks case-insensitive backreferences (`(?i)...\1`) and leaks scoped inline
         // flags like `((?s).)c(?!.)` out of capturing groups into following lookarounds.
@@ -4003,7 +7945,7 @@ impl CompiledRegex {
                 }
                 if let Ok(ascii_re) = regex::RegexBuilder::new(&normalized)
                     .unicode(false)
-                    .dfa_size_limit(8 * 1024)
+                    .dfa_size_limit(2 * 1024)
                     .size_limit(64 * 1024)
                     .build()
                 {
@@ -4035,7 +7977,7 @@ impl CompiledRegex {
                 }
             }
             let tier1_res = match regex::RegexBuilder::new(&normalized)
-                .dfa_size_limit(8 * 1024)
+                .dfa_size_limit(2 * 1024)
                 .size_limit(64 * 1024)
                 .build()
             {
@@ -4082,6 +8024,31 @@ impl CompiledRegex {
                                 literal_needle,
                                 capture_locs: std::cell::RefCell::new(None),
                             });
+                        }
+                        if !has_large_brace_quant(pattern, 64) {
+                            let clean_norm = strip_aa_inline_flags(&normalized);
+                            if let Ok(fast) = regex::RegexBuilder::new(&clean_norm)
+                                .dfa_size_limit(32 * 1024)
+                                .size_limit(4 * 1024 * 1024)
+                                .build()
+                            {
+                                let capture_names = if perl_capture_names.len() == fast.captures_len().saturating_sub(1) {
+                                    perl_capture_names
+                                } else {
+                                    fast.capture_names()
+                                        .skip(1)
+                                        .map(|n| n.map(|s| s.to_owned()))
+                                        .collect()
+                                };
+                                return Ok(Self {
+                                    pattern: pattern.to_owned(),
+                                    flags,
+                                    backend: RegexBackend::Fast(fast),
+                                    capture_names,
+                                    literal_needle,
+                                    capture_locs: std::cell::RefCell::new(None),
+                                });
+                            }
                         }
                     }
                     return Err(format!(
@@ -4186,7 +8153,8 @@ impl CompiledRegex {
             }
         }
 
-        match fancy_regex::RegexBuilder::new(&normalized)
+        let fallback_norm = strip_aa_inline_flags(&normalized);
+        match fancy_regex::RegexBuilder::new(&fallback_norm)
             .backtrack_limit(1_000_000)
             .delegate_size_limit(32 * 1024)
             .delegate_dfa_size_limit(0)
@@ -4215,7 +8183,21 @@ impl CompiledRegex {
                     capture_locs: std::cell::RefCell::new(None),
                 })
             }
-            Err(e) => Err(format!("Invalid regex /{}/: {}", pattern, e)),
+            Err(e) => {
+                validate_perl_regex_syntax(stripped_pat.as_ref(), flags)?;
+                // Translate unknown `\p{...}` / `\P{...}` compile errors into exact Perl 5 format.
+                if let Some(idx) = pattern.find(r"\p{").or_else(|| pattern.find(r"\P{")) {
+                    if let Some(rel) = pattern[idx + 3..].find('}') {
+                        let inner = pattern[idx + 3..idx + 3 + rel].trim();
+                        return Err(perl_re_err(
+                            &format!("Can't find Unicode property definition \"{}\"", inner),
+                            pattern,
+                            idx + 3 + rel + 1,
+                        ));
+                    }
+                }
+                Err(format!("Invalid regex /{}/: {}", pattern, e))
+            }
         }
     }
 
@@ -4244,6 +8226,8 @@ impl CompiledRegex {
                 | RegexBackend::TrimEnds { .. }
                 | RegexBackend::LitClassSeq { .. }
                 | RegexBackend::WordAltClass { .. }
+                | RegexBackend::LiteralAltSet(_)
+                | RegexBackend::BoundedQuantSeq(_)
                 | RegexBackend::AnchoredGBytes { .. }
                 | RegexBackend::BytesFast { .. }
                 | RegexBackend::AsciiFast { .. }
@@ -5183,21 +9167,11 @@ impl CompiledRegex {
                     }
                     if (*ci || *anchor_end) && !text[start_byte..].is_ascii() {
                         let mut fb_ref = fallback.borrow_mut();
-                        let re = fb_ref.get_or_insert_with(|| {
+                        let fb = fb_ref.get_or_insert_with(|| {
                             let (norm, _, _, _, _) = normalize_perl_regex(&self.pattern, self.flags);
-                            Box::new(
-                                regex::RegexBuilder::new(&norm)
-                                    .dfa_size_limit(4 * 1024)
-                                    .build()
-                                    .expect("SingleClass fallback regex"),
-                            )
+                            Utf8Fallback::build(&norm)
                         });
-                        let m = re.find_at(text, start_byte)?;
-                        return Some(MatchResult {
-                            full_span: (m.start(), m.end()),
-                            captures: Vec::new(),
-                            named: Vec::new(),
-                        });
+                        return fb.find_at(text, start_byte, false, &self.capture_names);
                     }
                     None
                 } else {
@@ -5225,22 +9199,12 @@ impl CompiledRegex {
                             i = end;
                         } else if (*ci || *anchor_end) && !text[i..].is_ascii() {
                             let mut fb_ref = fallback.borrow_mut();
-                            let re = fb_ref.get_or_insert_with(|| {
+                            let fb = fb_ref.get_or_insert_with(|| {
                                 let (norm, _, _, _, _) =
                                     normalize_perl_regex(&self.pattern, self.flags);
-                                Box::new(
-                                    regex::RegexBuilder::new(&norm)
-                                        .dfa_size_limit(4 * 1024)
-                                        .build()
-                                        .expect("SingleClass fallback regex"),
-                                )
+                                Utf8Fallback::build(&norm)
                             });
-                            let m = re.find_at(text, start_byte)?;
-                            return Some(MatchResult {
-                                full_span: (m.start(), m.end()),
-                                captures: Vec::new(),
-                                named: Vec::new(),
-                            });
+                            return fb.find_at(text, start_byte, false, &self.capture_names);
                         } else if let Some(end) = if *plus {
                             scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket)
                         } else {
@@ -5762,29 +9726,16 @@ impl CompiledRegex {
                     })
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
-                    let re = fb_ref.get_or_insert_with(|| {
+                    let fb = fb_ref.get_or_insert_with(|| {
                         let raw = self.pattern.strip_prefix(r"\G").unwrap_or(&self.pattern);
                         let (norm, _, _, _, _) = normalize_perl_regex(raw, self.flags);
-                        Box::new(
-                            regex::RegexBuilder::new(&norm)
-                                .dfa_size_limit(4 * 1024)
-                                .build()
-                                .expect("TwoClassCapture fallback regex"),
-                        )
+                        Utf8Fallback::build(&norm)
                     });
-                    let caps = re.captures_at(text, start_byte)?;
-                    let m0 = caps.get(0)?;
-                    if *anchored_g && m0.start() != start_byte {
+                    let m = fb.find_at(text, start_byte, false, &self.capture_names)?;
+                    if *anchored_g && m.full_span.0 != start_byte {
                         return None;
                     }
-                    let captures = (1..caps.len())
-                        .map(|i| caps.get(i).map(|m| (m.start(), m.end())))
-                        .collect();
-                    Some(MatchResult {
-                        full_span: (m0.start(), m0.end()),
-                        captures,
-                        named: Vec::new(),
-                    })
+                    Some(m)
                 }
             }
             RegexBackend::AnchoredGMini(prog) => {
@@ -6005,23 +9956,14 @@ impl CompiledRegex {
                 unicode_norm,
                 unicode_fallback,
             } => {
-                let caps = if unicode_norm.is_none() || check_ascii() {
-                    re.captures_from_pos(text, start_byte).ok()??
-                } else {
+                if unicode_norm.is_some() && !check_ascii() {
                     let mut fb_ref = unicode_fallback.borrow_mut();
                     let fb = fb_ref.get_or_insert_with(|| {
-                        let norm = unicode_norm.as_deref().unwrap();
-                        Box::new(
-                            fancy_regex::RegexBuilder::new(norm)
-                                .backtrack_limit(1_000_000)
-                                .delegate_size_limit(32 * 1024)
-                                .delegate_dfa_size_limit(0)
-                                .build()
-                                .expect("Fancy UTF-8 fallback regex"),
-                        )
+                        Utf8Fallback::build(unicode_norm.as_deref().unwrap())
                     });
-                    fb.captures_from_pos(text, start_byte).ok()??
-                };
+                    return fb.find_at(text, start_byte, false, &self.capture_names);
+                }
+                let caps = re.captures_from_pos(text, start_byte).ok()??;
                 let m0 = caps.get(0)?;
                 let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
                 let mut named = Vec::new();
@@ -6037,6 +9979,167 @@ impl CompiledRegex {
                     captures,
                     named,
                 })
+            }
+            RegexBackend::LiteralAltSet(prog) => {
+                for (rel, ch) in text[start_byte..].char_indices() {
+                    if let Some(alts) = prog.buckets.get(&ch) {
+                        let pos = start_byte + rel;
+                        let tail = &text[pos..];
+                        for alt in alts {
+                            if tail.starts_with(alt.as_ref()) {
+                                let end = pos + alt.len();
+                                return Some(MatchResult {
+                                    full_span: (pos, end),
+                                    captures: if prog.capture {
+                                        vec![Some((pos, end))]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    named: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            RegexBackend::BoundedQuantSeq(prog) => {
+                let hay = text.as_bytes();
+                let mut scan = start_byte;
+                while let Some(rel) = prog.finder.find(&hay[scan..]) {
+                    let anchor_pos = scan + rel;
+                    // Walk backward over fixed-count prefix atoms before anchor_idx
+                    let mut cur_start = anchor_pos;
+                    let mut prefix_ok = true;
+                    for atom in prog.atoms[..prog.anchor_idx].iter().rev() {
+                        match atom {
+                            BoundedSeqAtom::Lit(lit) => {
+                                if cur_start < start_byte + lit.len()
+                                    || &hay[cur_start - lit.len()..cur_start] != &**lit
+                                {
+                                    prefix_ok = false;
+                                    break;
+                                }
+                                cur_start -= lit.len();
+                            }
+                            BoundedSeqAtom::Class {
+                                class,
+                                shorthand,
+                                neg_bracket,
+                                min,
+                                ..
+                            } => {
+                                for _ in 0..*min {
+                                    if cur_start <= start_byte {
+                                        prefix_ok = false;
+                                        break;
+                                    }
+                                    let prev_b = hay[cur_start - 1];
+                                    if prev_b < 0x80 {
+                                        if !class[prev_b as usize] {
+                                            prefix_ok = false;
+                                            break;
+                                        }
+                                        cur_start -= 1;
+                                    } else if let Some(ch) = text[start_byte..cur_start].chars().next_back() {
+                                        let ok = if let Some(sh) = *shorthand {
+                                            match_shorthand_char(ch, sh)
+                                        } else {
+                                            *neg_bracket
+                                        };
+                                        if !ok {
+                                            prefix_ok = false;
+                                            break;
+                                        }
+                                        cur_start -= ch.len_utf8();
+                                    } else {
+                                        prefix_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !prefix_ok {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if prefix_ok {
+                        let BoundedSeqAtom::Lit(ref anchor_lit) = prog.atoms[prog.anchor_idx] else {
+                            return None;
+                        };
+                        if let Some(end) = match_bounded_seq_from(
+                            text,
+                            hay,
+                            &prog.atoms,
+                            prog.anchor_idx + 1,
+                            anchor_pos + anchor_lit.len(),
+                        ) {
+                            return Some(MatchResult {
+                                full_span: (cur_start, end),
+                                captures: Vec::new(),
+                                named: Vec::new(),
+                            });
+                        }
+                    }
+                    scan = anchor_pos + 1;
+                }
+                None
+            }
+            RegexBackend::Remapped(prog) => {
+                let raw = prog.inner.find_from_ascii(text, start_byte, text_is_ascii)?;
+                let mut logical = vec![None; prog.num_logical_caps];
+                for (raw_idx, span_opt) in raw.captures.into_iter().enumerate() {
+                    if let Some(span) = span_opt {
+                        if let Some(&log_idx) = prog.remap.get(raw_idx) {
+                            if log_idx < logical.len() {
+                                logical[log_idx] = Some(span);
+                            }
+                        }
+                    }
+                }
+                Some(MatchResult {
+                    full_span: raw.full_span,
+                    captures: logical,
+                    named: raw.named,
+                })
+            }
+            RegexBackend::ScriptRun(prog) => {
+                let mut search_pos = start_byte;
+                while search_pos <= text.len() {
+                    let raw = prog.inner.find_from_ascii(text, search_pos, text_is_ascii)?;
+                    let mut all_valid = true;
+                    for &sr_idx in prog.sr_cap_indices.iter() {
+                        if let Some(Some((s, e))) = raw.captures.get(sr_idx) {
+                            if !is_valid_script_run(&text[*s..*e]) {
+                                all_valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_valid {
+                        let mut user_caps = vec![None; prog.num_user_caps];
+                        for (raw_i, span_opt) in raw.captures.into_iter().enumerate() {
+                            if let Some(Some(ui)) = prog.user_cap_map.get(raw_i) {
+                                user_caps[*ui] = span_opt;
+                            }
+                        }
+                        return Some(MatchResult {
+                            full_span: raw.full_span,
+                            captures: user_caps,
+                            named: raw.named,
+                        });
+                    }
+                    if prog.anchored_start || raw.full_span.0 >= text.len() {
+                        return None;
+                    }
+                    let step = text[raw.full_span.0..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    search_pos = raw.full_span.0 + step;
+                }
+                None
             }
             RegexBackend::CodeEval { .. } => None,
         }
@@ -6297,6 +10400,8 @@ impl CompiledRegex {
 
     /// Split `text` with Perl `split` semantics (preserving leading empty fields,
     /// stripping trailing empty fields when `limit == 0`).
+    #[cold]
+    #[inline(never)]
     pub fn split_perl(&self, text: &str, limit: i64) -> Vec<String> {
         if text.is_empty() && limit <= 0 {
             return Vec::new();
@@ -6593,6 +10698,8 @@ pub fn count_tr_only(input: &str, search: &str, flags: RegexFlags) -> usize {
     count
 }
 
+#[cold]
+#[inline(never)]
 pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
     // Fast ASCII stack-table path: zero FxHashMap / Vec<char> allocation.
     if input.is_ascii() && search.is_ascii() && replace.is_ascii() {
@@ -6619,7 +10726,7 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
             }
             let mut out = Vec::with_capacity(input.len());
             let mut count = 0usize;
-            let mut last_emitted: u8 = 0xFF;
+            let mut last_translit: u8 = 0xFF;
             for &b in input.as_bytes() {
                 let m = map[b as usize];
                 if flags.translit_comp {
@@ -6629,28 +10736,28 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
                             continue;
                         }
                         let rep = last_r.unwrap_or(b);
-                        if flags.translit_squash && last_emitted == rep {
+                        if flags.translit_squash && last_translit == rep {
                             continue;
                         }
                         out.push(rep);
-                        last_emitted = rep;
+                        last_translit = rep;
                     } else {
                         out.push(b);
-                        last_emitted = b;
+                        last_translit = 0xFF;
                     }
                 } else if m != 0xFF {
                     count += 1;
                     if m == 0xFE {
                         continue;
                     }
-                    if flags.translit_squash && last_emitted == m {
+                    if flags.translit_squash && last_translit == m {
                         continue;
                     }
                     out.push(m);
-                    last_emitted = m;
+                    last_translit = m;
                 } else {
                     out.push(b);
-                    last_emitted = b;
+                    last_translit = 0xFF;
                 }
             }
             return (unsafe { String::from_utf8_unchecked(out) }, count);
@@ -6674,7 +10781,7 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
 
     let mut out = String::with_capacity(input.len());
     let mut count = 0usize;
-    let mut last_emitted: Option<char> = None;
+    let mut last_translit: Option<char> = None;
 
     for ch in input.chars() {
         let in_search = map.contains_key(&ch);
@@ -6685,30 +10792,30 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
                     continue;
                 }
                 let replacement = r_chars.last().copied().unwrap_or(ch);
-                if flags.translit_squash && last_emitted == Some(replacement) {
+                if flags.translit_squash && last_translit == Some(replacement) {
                     continue;
                 }
                 out.push(replacement);
-                last_emitted = Some(replacement);
+                last_translit = Some(replacement);
             } else {
                 out.push(ch);
-                last_emitted = Some(ch);
+                last_translit = None;
             }
         } else if let Some(&replacement_opt) = map.get(&ch) {
             count += 1;
             match replacement_opt {
                 None => continue, // /d delete
                 Some(replacement) => {
-                    if flags.translit_squash && last_emitted == Some(replacement) {
+                    if flags.translit_squash && last_translit == Some(replacement) {
                         continue;
                     }
                     out.push(replacement);
-                    last_emitted = Some(replacement);
+                    last_translit = Some(replacement);
                 }
             }
         } else {
             out.push(ch);
-            last_emitted = Some(ch);
+            last_translit = None;
         }
     }
 

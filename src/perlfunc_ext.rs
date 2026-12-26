@@ -19,6 +19,7 @@ use std::path::PathBuf;
 const CRYPT_ITOA64: &[u8; 64] =
     b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn crypt_a64_val(b: u8) -> u32 {
     match b {
         b'.' => 0,
@@ -102,6 +103,7 @@ const DES_S: [[u8; 64]; 8] = [
     ],
 ];
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn des_key_schedule(key64: u64) -> [u64; 16] {
     let mut k56 = 0u64;
     for (i, &pos) in DES_PC1.iter().enumerate() {
@@ -128,6 +130,7 @@ fn des_key_schedule(key64: u64) -> [u64; 16] {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_crypt(plaintext: &str, salt: &str) -> String {
     let sb = salt.as_bytes();
     let s0 = sb.first().copied().unwrap_or(b'.');
@@ -317,6 +320,7 @@ mod unix_db {
         fn endgrent();
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     unsafe fn cstr_to_string(p: *const c_char) -> String {
         if p.is_null() {
             String::new()
@@ -325,6 +329,7 @@ mod unix_db {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     unsafe fn pw_from_ptr(p: *mut Passwd) -> Option<PwEntry> {
         if p.is_null() {
             return None;
@@ -343,6 +348,7 @@ mod unix_db {
         })
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     unsafe fn gr_from_ptr(p: *mut Group) -> Option<GrEntry> {
         if p.is_null() {
             return None;
@@ -368,35 +374,45 @@ mod unix_db {
         })
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpwnam(name: &str) -> Option<PwEntry> {
         let cs = CString::new(name).ok()?;
         unsafe { pw_from_ptr(getpwnam(cs.as_ptr())) }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpwuid(uid: u32) -> Option<PwEntry> {
         unsafe { pw_from_ptr(getpwuid(uid)) }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpwent() -> Option<PwEntry> {
         unsafe { pw_from_ptr(getpwent()) }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_setpwent() {
         unsafe { setpwent() }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_endpwent() {
         unsafe { endpwent() }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getgrnam(name: &str) -> Option<GrEntry> {
         let cs = CString::new(name).ok()?;
         unsafe { gr_from_ptr(getgrnam(cs.as_ptr())) }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getgrgid(gid: u32) -> Option<GrEntry> {
         unsafe { gr_from_ptr(getgrgid(gid)) }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getgrent() -> Option<GrEntry> {
         unsafe { gr_from_ptr(getgrent()) }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_setgrent() {
         unsafe { setgrent() }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_endgrent() {
         unsafe { endgrent() }
     }
@@ -405,15 +421,25 @@ mod unix_db {
 #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
 mod unix_db {
     use super::{GrEntry, PwEntry};
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpwnam(_name: &str) -> Option<PwEntry> { None }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpwuid(_uid: u32) -> Option<PwEntry> { None }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpwent() -> Option<PwEntry> { None }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_setpwent() {}
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_endpwent() {}
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getgrnam(_name: &str) -> Option<GrEntry> { None }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getgrgid(_gid: u32) -> Option<GrEntry> { None }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getgrent() -> Option<GrEntry> { None }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_setgrent() {}
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_endgrent() {}
 }
 
@@ -441,6 +467,7 @@ thread_local! {
     };
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let parts: Vec<&str> = s.split('.').collect();
     if parts.len() != 4 {
@@ -453,6 +480,7 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     Some(out)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_net_addr(s: &str) -> Option<u32> {
     let parts: Vec<&str> = s.split('.').collect();
     if parts.is_empty() || parts.len() > 4 {
@@ -469,6 +497,7 @@ fn parse_net_addr(s: &str) -> Option<u32> {
     Some(acc)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn load_hosts() -> Vec<HostEntry> {
     let mut out = Vec::new();
     let Ok(txt) = fs::read_to_string("/etc/hosts") else {
@@ -495,6 +524,7 @@ fn load_hosts() -> Vec<HostEntry> {
     out
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn load_nets() -> Vec<NetEntry> {
     let mut out = Vec::new();
     let Ok(txt) = fs::read_to_string("/etc/networks") else {
@@ -520,6 +550,7 @@ fn load_nets() -> Vec<NetEntry> {
     out
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn load_protos() -> Vec<ProtoEntry> {
     let mut out = Vec::new();
     let Ok(txt) = fs::read_to_string("/etc/protocols") else {
@@ -549,6 +580,7 @@ fn load_protos() -> Vec<ProtoEntry> {
     out
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn load_servs() -> Vec<ServEntry> {
     let mut out = Vec::new();
     let Ok(txt) = fs::read_to_string("/etc/services") else {
@@ -580,6 +612,7 @@ fn load_servs() -> Vec<ServEntry> {
     out
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_gethostent() -> Option<HostEntry> {
     NET_DBS.with(|c| {
         let mut dbs = c.borrow_mut();
@@ -593,13 +626,19 @@ pub fn os_gethostent() -> Option<HostEntry> {
         }
     })
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_sethostent() {
     NET_DBS.with(|c| c.borrow_mut().hosts = Some((load_hosts(), 0)));
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_endhostent() {
     NET_DBS.with(|c| c.borrow_mut().hosts = None);
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_gethostbyname(name: &str) -> Option<HostEntry> {
+    if name.as_bytes().contains(&0) {
+        return None;
+    }
     if let Some(ip) = parse_ipv4(name) {
         return Some(HostEntry {
             name: name.to_owned(),
@@ -642,6 +681,7 @@ pub fn os_gethostbyname(name: &str) -> Option<HostEntry> {
     }
     None
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_gethostbyaddr(addr: &[u8]) -> Option<HostEntry> {
     if addr.len() != 4 {
         return None;
@@ -664,6 +704,7 @@ pub fn os_gethostbyaddr(addr: &[u8]) -> Option<HostEntry> {
     None
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getnetent() -> Option<NetEntry> {
     NET_DBS.with(|c| {
         let mut dbs = c.borrow_mut();
@@ -677,22 +718,27 @@ pub fn os_getnetent() -> Option<NetEntry> {
         }
     })
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_setnetent() {
     NET_DBS.with(|c| c.borrow_mut().nets = Some((load_nets(), 0)));
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_endnetent() {
     NET_DBS.with(|c| c.borrow_mut().nets = None);
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getnetbyname(name: &str) -> Option<NetEntry> {
     load_nets().into_iter().find(|e| {
         e.name.eq_ignore_ascii_case(name)
             || e.aliases.split_whitespace().any(|a| a.eq_ignore_ascii_case(name))
     })
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getnetbyaddr(net: u32) -> Option<NetEntry> {
     load_nets().into_iter().find(|e| e.net == net)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getprotoent() -> Option<ProtoEntry> {
     NET_DBS.with(|c| {
         let mut dbs = c.borrow_mut();
@@ -706,22 +752,27 @@ pub fn os_getprotoent() -> Option<ProtoEntry> {
         }
     })
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_setprotoent() {
     NET_DBS.with(|c| c.borrow_mut().protos = Some((load_protos(), 0)));
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_endprotoent() {
     NET_DBS.with(|c| c.borrow_mut().protos = None);
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getprotobyname(name: &str) -> Option<ProtoEntry> {
     load_protos().into_iter().find(|e| {
         e.name.eq_ignore_ascii_case(name)
             || e.aliases.split_whitespace().any(|a| a.eq_ignore_ascii_case(name))
     })
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getprotobynumber(num: i32) -> Option<ProtoEntry> {
     load_protos().into_iter().find(|e| e.proto == num)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getservent() -> Option<ServEntry> {
     NET_DBS.with(|c| {
         let mut dbs = c.borrow_mut();
@@ -735,12 +786,15 @@ pub fn os_getservent() -> Option<ServEntry> {
         }
     })
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_setservent() {
     NET_DBS.with(|c| c.borrow_mut().servs = Some((load_servs(), 0)));
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_endservent() {
     NET_DBS.with(|c| c.borrow_mut().servs = None);
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getservbyname(name: &str, proto: &str) -> Option<ServEntry> {
     load_servs().into_iter().find(|e| {
         (proto.is_empty() || e.proto.eq_ignore_ascii_case(proto))
@@ -748,6 +802,7 @@ pub fn os_getservbyname(name: &str, proto: &str) -> Option<ServEntry> {
                 || e.aliases.split_whitespace().any(|a| a.eq_ignore_ascii_case(name)))
     })
 }
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn os_getservbyport(port: i32, proto: &str) -> Option<ServEntry> {
     load_servs().into_iter().find(|e| {
         e.port == port && (proto.is_empty() || e.proto.eq_ignore_ascii_case(proto))
@@ -776,6 +831,22 @@ mod unix_sys {
     #[cfg(not(target_os = "macos"))]
     const SC_CLK_TCK: i32 = 2;
 
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct UtimeTimeVal {
+        tv_sec: i64,
+        tv_usec: i32,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct UtimeTimeVal {
+        tv_sec: isize,
+        tv_usec: isize,
+    }
+
     extern "C" {
         fn times(buf: *mut Tms) -> isize;
         fn sysconf(name: i32) -> isize;
@@ -793,7 +864,7 @@ mod unix_sys {
         fn link(old: *const c_char, new: *const c_char) -> i32;
         fn ftruncate(fd: i32, len: i64) -> i32;
         fn umask(mask: u32) -> u32;
-        fn utimes(path: *const c_char, times: *const [isize; 4]) -> i32;
+        fn utimes(path: *const c_char, times: *const UtimeTimeVal) -> i32;
         // SysV IPC
         fn shmget(key: i32, size: usize, shmflg: i32) -> i32;
         fn shmctl(shmid: i32, cmd: i32, buf: *mut c_void) -> i32;
@@ -809,6 +880,7 @@ mod unix_sys {
             -> isize;
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_times() -> (f64, f64, f64, f64) {
         let mut buf = Tms {
             tms_utime: 0,
@@ -828,6 +900,7 @@ mod unix_sys {
         )
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getlogin() -> Option<String> {
         let p = unsafe { getlogin() };
         if p.is_null() {
@@ -837,6 +910,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpgrp(pid: i32) -> Result<i32, i32> {
         let rc = unsafe { getpgid(pid) };
         if rc < 0 {
@@ -846,6 +920,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_setpgrp(pid: i32, pgrp: i32) -> Result<(), i32> {
         if unsafe { setpgid(pid, pgrp) } < 0 {
             Err(crate::platform::os_last_errno())
@@ -854,6 +929,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpriority(which: i32, who: u32) -> Result<i32, i32> {
         crate::platform::os_set_last_errno(0);
         let rc = unsafe { getpriority(which, who) };
@@ -865,6 +941,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_setpriority(which: i32, who: u32, prio: i32) -> Result<(), i32> {
         if unsafe { setpriority(which, who, prio) } < 0 {
             Err(crate::platform::os_last_errno())
@@ -873,6 +950,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_chroot(path: &str) -> Result<(), i32> {
         let Ok(cs) = CString::new(path) else {
             return Err(22);
@@ -884,6 +962,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_ioctl_int(fd: i32, req: usize, arg: usize) -> Result<i32, i32> {
         let rc = unsafe { ioctl(fd, req, arg) };
         if rc < 0 {
@@ -893,6 +972,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_ioctl(fd: i32, req: usize, buf: &mut [u8]) -> Result<i32, i32> {
         let ptr = if buf.is_empty() {
             std::ptr::null_mut()
@@ -907,6 +987,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_chown(uid: i32, gid: i32, path: &str) -> Result<(), i32> {
         let Ok(cs) = CString::new(path) else { return Err(22); };
         if unsafe { chown(cs.as_ptr(), uid as u32, gid as u32) } < 0 {
@@ -916,17 +997,20 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_fcntl_int(fd: i32, cmd: i32, arg: usize) -> Result<i32, i32> {
         let rc = unsafe { fcntl(fd, cmd, arg) };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_fcntl_buf(fd: i32, cmd: i32, buf: &mut [u8]) -> Result<i32, i32> {
         let ptr = if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr() as *mut c_void };
         let rc = unsafe { fcntl(fd, cmd, ptr) };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_link(old: &str, new: &str) -> Result<(), i32> {
         let (Ok(c1), Ok(c2)) = (CString::new(old), CString::new(new)) else { return Err(22); };
         if unsafe { link(c1.as_ptr(), c2.as_ptr()) } < 0 {
@@ -936,17 +1020,29 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_symlink(old: &str, new: &str) -> Result<(), i32> {
+        if old.as_bytes().contains(&0) || new.as_bytes().contains(&0) {
+            return Err(22);
+        }
         std::os::unix::fs::symlink(old, new).map_err(|e| e.raw_os_error().unwrap_or(22))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_readlink(path: &str) -> Result<String, i32> {
+        if path.as_bytes().contains(&0) {
+            return Err(22);
+        }
         std::fs::read_link(path)
             .map(|p| p.to_string_lossy().into_owned())
             .map_err(|e| e.raw_os_error().unwrap_or(2))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_truncate_path(path: &str, len: u64) -> Result<(), i32> {
+        if path.as_bytes().contains(&0) {
+            return Err(22);
+        }
         let f = std::fs::OpenOptions::new()
             .write(true)
             .open(path)
@@ -954,6 +1050,7 @@ mod unix_sys {
         f.set_len(len).map_err(|e| e.raw_os_error().unwrap_or(5))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_ftruncate_fd(fd: i32, len: i64) -> Result<(), i32> {
         if unsafe { ftruncate(fd, len) } < 0 {
             Err(crate::platform::os_last_errno())
@@ -962,6 +1059,7 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_umask(mask: Option<u32>) -> u32 {
         match mask {
             Some(m) => unsafe { umask(m) },
@@ -973,22 +1071,41 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_utime(atime: Option<f64>, mtime: Option<f64>, path: &str) -> Result<(), i32> {
         let Ok(cs) = CString::new(path) else { return Err(22); };
+        let to_tv = |v: f64| -> Result<UtimeTimeVal, i32> {
+            if !v.is_finite() {
+                return Err(22);
+            }
+            let sec_f = v.floor();
+            let usec = ((v - sec_f) * 1_000_000.0).round().clamp(0.0, 999_999.0);
+            #[cfg(target_os = "macos")]
+            {
+                Ok(UtimeTimeVal {
+                    tv_sec: sec_f as i64,
+                    tv_usec: usec as i32,
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Ok(UtimeTimeVal {
+                    tv_sec: sec_f as isize,
+                    tv_usec: usec as isize,
+                })
+            }
+        };
         let rc = match (atime, mtime) {
             (Some(a), Some(m)) => {
-                let a_sec = a.trunc() as isize;
-                let a_usec = ((a - a.trunc()) * 1_000_000.0).max(0.0) as isize;
-                let m_sec = m.trunc() as isize;
-                let m_usec = ((m - m.trunc()) * 1_000_000.0).max(0.0) as isize;
-                let tv: [isize; 4] = [a_sec, a_usec, m_sec, m_usec];
-                unsafe { utimes(cs.as_ptr(), &tv) }
+                let tv = [to_tv(a)?, to_tv(m)?];
+                unsafe { utimes(cs.as_ptr(), tv.as_ptr()) }
             }
             _ => unsafe { utimes(cs.as_ptr(), std::ptr::null()) },
         };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(()) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_syscall(num: isize, args: &[usize]) -> Result<isize, i32> {
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
         let rc = unsafe {
@@ -1009,37 +1126,45 @@ mod unix_sys {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_abort() -> ! {
         unsafe { abort() }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_shmget(key: i32, size: usize, flags: i32) -> Result<i32, i32> {
         let rc = unsafe { shmget(key, size, flags) };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_shmctl(id: i32, cmd: i32, buf: Option<&mut [u8]>) -> Result<i32, i32> {
         let ptr = buf.map(|b| b.as_mut_ptr() as *mut c_void).unwrap_or(std::ptr::null_mut());
         let rc = unsafe { shmctl(id, cmd, ptr) };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn os_shm_segsz(id: i32) -> Result<usize, i32> {
         const IPC_STAT: i32 = 2;
-        let mut ds_buf = [0u8; 256];
+        let mut ds_buf = [0u64; 32];
         let rc = unsafe { shmctl(id, IPC_STAT, ds_buf.as_mut_ptr() as *mut c_void) };
         if rc < 0 {
             return Err(crate::platform::os_last_errno());
         }
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(ds_buf.as_ptr() as *const u8, std::mem::size_of_val(&ds_buf))
+        };
         #[cfg(target_os = "macos")]
         const SEGSZ_OFF: usize = 24;
         #[cfg(not(target_os = "macos"))]
         const SEGSZ_OFF: usize = 48;
         let mut raw = [0u8; std::mem::size_of::<usize>()];
-        raw.copy_from_slice(&ds_buf[SEGSZ_OFF..SEGSZ_OFF + std::mem::size_of::<usize>()]);
+        raw.copy_from_slice(&bytes[SEGSZ_OFF..SEGSZ_OFF + std::mem::size_of::<usize>()]);
         Ok(usize::from_ne_bytes(raw))
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_shmread(id: i32, pos: usize, size: usize) -> Result<Vec<u8>, i32> {
         if size > 16 * 1024 * 1024 {
             return Err(22);
@@ -1065,6 +1190,7 @@ mod unix_sys {
         Ok(out)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_shmwrite(id: i32, data: &[u8], pos: usize, size: usize) -> Result<(), i32> {
         if size > 16 * 1024 * 1024 {
             return Err(22);
@@ -1094,16 +1220,19 @@ mod unix_sys {
         Ok(())
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_semget(key: i32, nsems: i32, flags: i32) -> Result<i32, i32> {
         let rc = unsafe { semget(key, nsems, flags) };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_semctl(id: i32, semnum: i32, cmd: i32, arg: usize) -> Result<i32, i32> {
         let rc = unsafe { semctl(id, semnum, cmd, arg) };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_semop(id: i32, ops_bytes: &mut [u8]) -> Result<(), i32> {
         // Each struct sembuf is 3 x u16 = 6 bytes
         let nsops = ops_bytes.len() / 6;
@@ -1114,17 +1243,20 @@ mod unix_sys {
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(()) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_msgget(key: i32, flags: i32) -> Result<i32, i32> {
         let rc = unsafe { msgget(key, flags) };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_msgctl(id: i32, cmd: i32, buf: Option<&mut [u8]>) -> Result<i32, i32> {
         let ptr = buf.map(|b| b.as_mut_ptr() as *mut c_void).unwrap_or(std::ptr::null_mut());
         let rc = unsafe { msgctl(id, cmd, ptr) };
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_msgsnd(id: i32, msg: &[u8], flags: i32) -> Result<(), i32> {
         let long_sz = std::mem::size_of::<isize>();
         if msg.len() < long_sz {
@@ -1135,6 +1267,7 @@ mod unix_sys {
         if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(()) }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_msgrcv(id: i32, size: usize, mtype: isize, flags: i32) -> Result<Vec<u8>, i32> {
         if size > 16 * 1024 * 1024 {
             return Err(22);
@@ -1157,37 +1290,69 @@ mod unix_sys {
 #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
 mod unix_sys {
     const ENOSYS: i32 = 38;
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_times() -> (f64, f64, f64, f64) { (0.0, 0.0, 0.0, 0.0) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getlogin() -> Option<String> { None }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpgrp(_pid: i32) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_setpgrp(_pid: i32, _pgrp: i32) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getpriority(_which: i32, _who: u32) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_setpriority(_which: i32, _who: u32, _prio: i32) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_chroot(_path: &str) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_ioctl(_fd: i32, _req: usize, _buf: &mut [u8]) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_ioctl_int(_fd: i32, _req: usize, _arg: usize) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_chown(_uid: i32, _gid: i32, _path: &str) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_fcntl_int(_fd: i32, _cmd: i32, _arg: usize) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_fcntl_buf(_fd: i32, _cmd: i32, _buf: &mut [u8]) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_link(_old: &str, _new: &str) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_symlink(_old: &str, _new: &str) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_readlink(_path: &str) -> Result<String, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_truncate_path(_path: &str, _len: u64) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_ftruncate_fd(_fd: i32, _len: i64) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_umask(_mask: Option<u32>) -> u32 { 0o022 }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_utime(_atime: Option<f64>, _mtime: Option<f64>, _path: &str) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_syscall(_num: isize, _args: &[usize]) -> Result<isize, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_abort() -> ! { std::process::abort() }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_shmget(_key: i32, _size: usize, _flags: i32) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_shmctl(_id: i32, _cmd: i32, _buf: Option<&mut [u8]>) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_shmread(_id: i32, _pos: usize, _size: usize) -> Result<Vec<u8>, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_shmwrite(_id: i32, _data: &[u8], _pos: usize, _size: usize) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_semget(_key: i32, _nsems: i32, _flags: i32) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_semctl(_id: i32, _semnum: i32, _cmd: i32, _arg: usize) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_semop(_id: i32, _ops_bytes: &mut [u8]) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_msgget(_key: i32, _flags: i32) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_msgctl(_id: i32, _cmd: i32, _buf: Option<&mut [u8]>) -> Result<i32, i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_msgsnd(_id: i32, _msg: &[u8], _flags: i32) -> Result<(), i32> { Err(ENOSYS) }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_msgrcv(_id: i32, _size: usize, _mtype: isize, _flags: i32) -> Result<Vec<u8>, i32> { Err(ENOSYS) }
 }
 
@@ -1208,6 +1373,7 @@ pub use unix_sys::{
 /// to `$^A`.
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn format_picture(picture: &str, values: &mut [String]) -> String {
     let mut out = String::new();
     let mut val_idx = 0usize;
@@ -1215,15 +1381,30 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
     for raw_line in picture.split_inclusive('\n') {
         let has_nl = raw_line.ends_with('\n');
         let line_body = if has_nl { &raw_line[..raw_line.len() - 1] } else { raw_line };
-        let (repeat_until_empty, suppress_if_blank, clean_line_owned) =
-            if let Some(rest) = line_body.strip_prefix("~~") {
-                (true, true, format!("  {}", rest))
-            } else if let Some(rest) = line_body.strip_prefix('~') {
-                (false, true, format!(" {}", rest))
-            } else {
-                (false, false, line_body.to_owned())
-            };
-        let clean_line = clean_line_owned.as_str();
+        let raw_chars: Vec<char> = line_body.chars().collect();
+        let mut clean_chars = Vec::with_capacity(raw_chars.len());
+        let mut repeat_until_empty = false;
+        let mut suppress_if_blank = false;
+        {
+            let mut k = 0usize;
+            while k < raw_chars.len() {
+                if raw_chars[k] == '~' {
+                    suppress_if_blank = true;
+                    if k + 1 < raw_chars.len() && raw_chars[k + 1] == '~' {
+                        repeat_until_empty = true;
+                        clean_chars.push(' ');
+                        clean_chars.push(' ');
+                        k += 2;
+                    } else {
+                        clean_chars.push(' ');
+                        k += 1;
+                    }
+                } else {
+                    clean_chars.push(raw_chars[k]);
+                    k += 1;
+                }
+            }
+        }
 
         let start_val_idx = val_idx;
         let mut guard = 0usize;
@@ -1235,14 +1416,16 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
             val_idx = start_val_idx;
             let mut rendered = String::new();
             let mut any_nonblank_field = false;
-            let chars: Vec<char> = clean_line.chars().collect();
+            let mut any_fill_field = false;
+            let mut trim_trailing_if_no_nl = false;
+            let chars = &clean_chars;
             let mut i = 0usize;
             while i < chars.len() {
                 let c = chars[i];
-                if (c == '@' || c == '^') && i + 1 < chars.len() {
+                if c == '@' || c == '^' {
                     let is_fill = c == '^';
-                    let next = chars[i + 1];
-                    if !is_fill && next == '*' {
+                    let next = chars.get(i + 1).copied();
+                    if !is_fill && next == Some('*') {
                         let v = values.get(val_idx).cloned().unwrap_or_default();
                         if !v.trim().is_empty() {
                             any_nonblank_field = true;
@@ -1254,87 +1437,126 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                         }
                         val_idx += 1;
                         i += 2;
+                        trim_trailing_if_no_nl = false;
                         continue;
                     }
-                    if matches!(next, '<' | '>' | '|' | '#') {
+                    // Numeric field: @#, ^#, @0#, ^0#, @.#, ^.#
+                    let is_numeric = matches!(next, Some('#'))
+                        || (next == Some('0') && chars.get(i + 2) == Some(&'#'))
+                        || (next == Some('.') && chars.get(i + 2) == Some(&'#'));
+                    if is_numeric {
                         let start = i;
                         i += 1;
+                        let zero_pad = if chars.get(i) == Some(&'0') {
+                            i += 1;
+                            true
+                        } else {
+                            false
+                        };
                         let mut dot_pos = None;
                         while i < chars.len() {
                             let ch = chars[i];
-                            if ch == next || (next == '#' && ch == '.' && dot_pos.is_none()) {
-                                if ch == '.' {
-                                    dot_pos = Some(i - start);
-                                }
+                            if ch == '#' {
+                                i += 1;
+                            } else if ch == '.' && dot_pos.is_none() {
+                                dot_pos = Some(i - start);
                                 i += 1;
                             } else {
                                 break;
                             }
                         }
                         let width = i - start;
-                        let raw_val = if is_fill {
-                            if let Some(slot) = values.get_mut(val_idx) {
-                                let trimmed = slot.trim_start_matches([' ', '\t', '\n']);
-                                let taken = take_fill_chunk(trimmed, width);
-                                let rest_start = slot.len().saturating_sub(trimmed.len()) + taken.len();
-                                let new_slot = slot[rest_start..].trim_start_matches([' ', '\t']).to_owned();
-                                *slot = new_slot;
-                                taken
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            let v = values.get(val_idx).cloned().unwrap_or_default();
-                            v.split('\n').next().unwrap_or("").to_owned()
-                        };
-                        if !raw_val.trim().is_empty() {
-                            any_nonblank_field = true;
-                        }
+                        let raw_val = values.get(val_idx).cloned().unwrap_or_default();
                         val_idx += 1;
-                        let formatted = match next {
-                            '<' => {
-                                let s: String = raw_val.chars().take(width).collect();
-                                format!("{:<w$}", s, w = width)
-                            }
-                            '>' => {
-                                let s: String = raw_val.chars().take(width).collect();
-                                format!("{:>w$}", s, w = width)
-                            }
-                            '|' => {
-                                let s: String = raw_val.chars().take(width).collect();
-                                let pad = width.saturating_sub(s.chars().count());
-                                let left = pad / 2;
-                                let right = pad - left;
-                                format!("{}{}{}", " ".repeat(left), s, " ".repeat(right))
-                            }
-                            '#' => {
-                                let num: f64 = raw_val.trim().parse().unwrap_or(0.0);
-                                if let Some(dp) = dot_pos {
-                                    let prec = width.saturating_sub(dp + 1);
-                                    format!("{:>w$.p$}", num, w = width, p = prec)
-                                } else {
-                                    format!("{:>w$.0}", num, w = width)
-                                }
-                            }
-                            _ => raw_val,
-                        };
-                        rendered.push_str(&formatted);
+                        if is_fill && raw_val.is_empty() {
+                            rendered.push_str(&" ".repeat(width));
+                        } else {
+                            any_nonblank_field = true;
+                            let num = parse_perl_num_prefix(raw_val.trim());
+                            let formatted = format_perl_numeric(num, width, dot_pos, zero_pad);
+                            rendered.push_str(&formatted);
+                        }
+                        trim_trailing_if_no_nl = false;
                         continue;
                     }
+                    // Text field: @<, @>, @|, ^<, ^>, ^|, or bare @ / ^ (1-char left-justified)
+                    let start = i;
+                    i += 1;
+                    let align = if let Some(ch @ ('<' | '>' | '|')) = next {
+                        while i < chars.len() && chars[i] == ch {
+                            i += 1;
+                        }
+                        ch
+                    } else {
+                        '<'
+                    };
+                    let base_width = i - start;
+                    let has_ellipsis = i + 2 < chars.len()
+                        && chars[i] == '.'
+                        && chars[i + 1] == '.'
+                        && chars[i + 2] == '.';
+                    if has_ellipsis {
+                        i += 3;
+                    }
+                    let total_width = if has_ellipsis { base_width + 3 } else { base_width };
+                    let (raw_val, overflowed) = if is_fill {
+                        any_fill_field = true;
+                        if let Some(slot) = values.get_mut(val_idx) {
+                            take_fill_chunk_and_advance(slot, total_width)
+                        } else {
+                            (String::new(), false)
+                        }
+                    } else {
+                        let v = values.get(val_idx).cloned().unwrap_or_default();
+                        let line = v.split(['\n', '\r']).next().unwrap_or("").to_owned();
+                        let over = line.chars().count() > total_width;
+                        (line, over)
+                    };
+                    if !raw_val.trim().is_empty() {
+                        any_nonblank_field = true;
+                    }
+                    val_idx += 1;
+                    let display_val = if has_ellipsis && overflowed {
+                        let mut s: String = raw_val.chars().take(base_width).collect();
+                        s.push_str("...");
+                        s
+                    } else {
+                        raw_val.chars().take(total_width).collect()
+                    };
+                    let formatted = match align {
+                        '<' => format!("{:<w$}", display_val, w = total_width),
+                        '>' => format!("{:>w$}", display_val, w = total_width),
+                        '|' => {
+                            let len = display_val.chars().count();
+                            let pad = total_width.saturating_sub(len);
+                            let left = pad / 2;
+                            let right = pad - left;
+                            format!("{}{}{}", " ".repeat(left), display_val, " ".repeat(right))
+                        }
+                        _ => display_val,
+                    };
+                    rendered.push_str(&formatted);
+                    trim_trailing_if_no_nl =
+                        matches!(align, '<' | '|') && !(has_ellipsis && is_fill);
+                    continue;
                 }
                 rendered.push(c);
+                trim_trailing_if_no_nl = false;
                 i += 1;
             }
 
-            let trimmed_right = rendered.trim_end_matches(' ');
             if suppress_if_blank && !any_nonblank_field {
                 break;
             }
-            out.push_str(trimmed_right);
             if has_nl {
+                out.push_str(rendered.trim_end_matches([' ', '\t']));
                 out.push('\n');
+            } else if trim_trailing_if_no_nl {
+                out.push_str(rendered.trim_end_matches(' '));
+            } else {
+                out.push_str(&rendered);
             }
-            if !repeat_until_empty {
+            if !repeat_until_empty || !any_fill_field {
                 break;
             }
         }
@@ -1342,27 +1564,132 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
     out
 }
 
-fn take_fill_chunk(s: &str, width: usize) -> String {
-    if s.is_empty() || width == 0 {
-        return String::new();
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_perl_num_prefix(s: &str) -> f64 {
+    if let Ok(v) = s.parse::<f64>() {
+        return v;
     }
-    if let Some(nl) = s.find('\n') {
-        let before_nl = &s[..nl];
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if has_digit && i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut exp_digits = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            exp_digits = true;
+            i += 1;
+        }
+        if !exp_digits {
+            i = exp_start;
+        }
+    }
+    if !has_digit {
+        return 0.0;
+    }
+    s[..i].parse::<f64>().unwrap_or(0.0)
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_perl_numeric(num: f64, width: usize, dot_pos: Option<usize>, zero_pad: bool) -> String {
+    if !num.is_finite() || num.abs() >= 1e30 {
+        return "#".repeat(width);
+    }
+    let formatted = match dot_pos {
+        Some(dp) => {
+            let prec = width.saturating_sub(dp + 1);
+            if prec == 0 {
+                let int_w = width.saturating_sub(1);
+                if zero_pad {
+                    format!("{:0w$.0}.", num, w = int_w)
+                } else {
+                    format!("{:>w$.0}.", num, w = int_w)
+                }
+            } else if zero_pad {
+                format!("{:0w$.p$}", num, w = width, p = prec)
+            } else {
+                format!("{:>w$.p$}", num, w = width, p = prec)
+            }
+        }
+        None => {
+            if zero_pad {
+                format!("{:0w$.0}", num, w = width)
+            } else {
+                format!("{:>w$.0}", num, w = width)
+            }
+        }
+    };
+    if formatted.len() > width {
+        "#".repeat(width)
+    } else {
+        formatted
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn take_fill_chunk_and_advance(slot: &mut String, width: usize) -> (String, bool) {
+    let trimmed = slot.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || width == 0 {
+        *slot = String::new();
+        return (String::new(), false);
+    }
+    if let Some(nl) = trimmed.find(['\n', '\r']) {
+        let before_nl = &trimmed[..nl];
         if before_nl.chars().count() <= width {
-            return before_nl.to_owned();
+            let chunk = before_nl.trim_end_matches([' ', '\t']).to_owned();
+            let rest = &trimmed[nl + 1..];
+            let new_slot = rest.trim_start_matches([' ', '\t']).to_owned();
+            let has_more = !new_slot.trim().is_empty();
+            *slot = new_slot;
+            return (chunk, has_more);
         }
     }
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() <= width {
-        return s.to_owned();
+        let chunk = trimmed.trim_end_matches([' ', '\t']).to_owned();
+        *slot = String::new();
+        return (chunk, false);
     }
-    // Break at last whitespace within width if possible
-    for idx in (0..=width).rev() {
-        if idx < chars.len() && chars[idx].is_whitespace() {
-            return chars[..idx].iter().collect();
+    // Search backward from width for whitespace or '-' break
+    let mut break_idx = None;
+    for idx in (1..=width).rev() {
+        if matches!(chars[idx], ' ' | '\t' | '\n' | '\r') {
+            break_idx = Some((idx, idx + 1));
+            break;
+        }
+        if chars[idx - 1] == '-' {
+            break_idx = Some((idx, idx));
+            break;
         }
     }
-    chars[..width].iter().collect()
+    let (take_end, rest_start) = break_idx.unwrap_or((width, width));
+    let chunk: String = chars[..take_end]
+        .iter()
+        .collect::<String>()
+        .trim_end_matches([' ', '\t'])
+        .to_owned();
+    let rest_str: String = chars[rest_start..].iter().collect();
+    let new_slot = rest_str.trim_start_matches([' ', '\t']).to_owned();
+    let has_more = !new_slot.trim().is_empty();
+    *slot = new_slot;
+    (chunk, has_more)
 }
 
 // ============================================================================
@@ -1379,7 +1706,11 @@ pub struct DbmFile {
 }
 
 impl DbmFile {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn open(dbname: &str, mode: Option<u32>) -> Result<Self, i32> {
+        if dbname.as_bytes().contains(&0) {
+            return Err(22);
+        }
         let path = PathBuf::from(format!("{}.db", dbname));
         let mut entries = BTreeMap::new();
         if path.exists() {
@@ -1388,13 +1719,17 @@ impl DbmFile {
                 let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
                 let mut pos = 8usize;
                 for _ in 0..count {
-                    if pos + 8 > bytes.len() {
+                    if pos.checked_add(8).is_none_or(|p| p > bytes.len()) {
                         break;
                     }
                     let klen = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
                     let vlen = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
                     pos += 8;
-                    if pos + klen + vlen > bytes.len() {
+                    if pos
+                        .checked_add(klen)
+                        .and_then(|p| p.checked_add(vlen))
+                        .is_none_or(|end| end > bytes.len())
+                    {
                         break;
                     }
                     let k = String::from_utf8_lossy(&bytes[pos..pos + klen]).into_owned();
@@ -1422,6 +1757,7 @@ impl DbmFile {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn flush(&self) -> Result<(), i32> {
         if self.read_only {
             return Ok(());

@@ -655,12 +655,14 @@ mod imp {
     /// ending in `Op::ForIntStep`.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn try_compile_for_loop(ops: &[Op], body_start: usize, back_edge_ip: usize) -> Option<CompiledLoop> {
         try_compile_for_loop_with_consts(ops, body_start, back_edge_ip, None)
     }
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn try_compile_for_loop_with_consts(
         ops: &[Op],
         body_start: usize,
@@ -1206,6 +1208,7 @@ mod imp {
     /// Exit targets must point strictly to `back_edge_ip + 1`.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn try_compile_float_while_loop(
         ops: &[Op],
         loop_start: usize,
@@ -1697,6 +1700,7 @@ mod imp {
     /// `Vec<Value>` array loads/stores and `FSQRT`.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn try_compile_float_for_loop(
         ops: &[Op],
         body_start: usize,
@@ -2530,6 +2534,7 @@ mod imp {
             false
         }
     }
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn try_compile_for_loop(_ops: &[Op], _body_start: usize, _back_edge_ip: usize) -> Option<CompiledLoop> {
         None
     }
@@ -2541,6 +2546,9 @@ mod imp {
     ) -> Option<CompiledLoop> {
         None
     }
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn try_compile_float_while_loop(
         _ops: &[Op],
         _loop_start: usize,
@@ -2549,6 +2557,9 @@ mod imp {
     ) -> Option<CompiledLoop> {
         None
     }
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn try_compile_float_for_loop(
         _ops: &[Op],
         _body_start: usize,

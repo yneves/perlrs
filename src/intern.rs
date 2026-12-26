@@ -110,109 +110,13 @@ impl SymId {
     pub const PLUS: SymId = Self::LAST_PAREN;
 }
 
-const BUILTIN_NAMES: [&str; 101] = [
-    "main",
-    "UNIVERSAL",
-    "DESTROY",
-    "AUTOLOAD",
-    "ISA",
-    "import",
-    "unimport",
-    "_",
-    "ARGV",
-    "INC",
-    "ENV",
-    "SIG",
-    "a",
-    "b",
-    "STDIN",
-    "STDOUT",
-    "STDERR",
-    "DATA",
-    "",
-    "new",
-    "SUPER",
-    "EXPORT",
-    "EXPORT_OK",
-    "EXPORT_TAGS",
-    "VERSION",
-    "can",
-    "isa",
-    "F",
-    "ARGVOUT",
-    "CORE",
-    "@",
-    "!",
-    "?",
-    "$",
-    "0",
-    "/",
-    "\\",
-    ",",
-    "\"",
-    "|",
-    ".",
-    "^O",
-    "]",
-    "^V",
-    "&",
-    "`",
-    "'",
-    "+",
-    "^X",
-    "ARGV_INTERNAL",
-    "mro",
-    "bytes",
-    "warnings",
-    "strict",
-    "utf8",
-    "next",
-    "maybe::next",
-    "method",
-    "DOES",
-    "overload",
-    "prototype",
-    "-",
-    "^W",
-    "TIESCALAR",
-    "TIEARRAY",
-    "TIEHASH",
-    "TIEHANDLE",
-    "FETCH",
-    "STORE",
-    "FETCHSIZE",
-    "STORESIZE",
-    "EXISTS",
-    "DELETE",
-    "CLEAR",
-    "FIRSTKEY",
-    "NEXTKEY",
-    "PUSH",
-    "POP",
-    "SHIFT",
-    "UNSHIFT",
-    "SPLICE",
-    "PRINT",
-    "PRINTF",
-    "READLINE",
-    "GETC",
-    "CLOSE",
-    "fallback",
-    "nomethod",
-    "constant",
-    "base",
-    "parent",
-    "feature",
-    "Scalar::Util",
-    "IO::Socket::INET",
-    "IO::Socket::UNIX",
-    "Socket",
-    "Fcntl",
-    "POSIX",
-    "re",
-    "next::method",
-    "maybe::next::method",
-];
+const BUILTIN_NAMES_LEN: usize = 101;
+const BUILTIN_NAMES_BLOB: &str = "mainUNIVERSALDESTROYAUTOLOADISAimportunimport_ARGVINCENVSIGabSTDINSTDOUTSTDERRDATAnewSUPEREXPORTEXPORT_OKEXPORT_TAGSVERSIONcanisaFARGVOUTCORE@!?$0/\\,\"|.^O]^V&`'+^XARGV_INTERNALmrobyteswarningsstrictutf8nextmaybe::nextmethodDOESoverloadprototype-^WTIESCALARTIEARRAYTIEHASHTIEHANDLEFETCHSTOREFETCHSIZESTORESIZEEXISTSDELETECLEARFIRSTKEYNEXTKEYPUSHPOPSHIFTUNSHIFTSPLICEPRINTPRINTFREADLINEGETCCLOSEfallbacknomethodconstantbaseparentfeatureScalar::UtilIO::Socket::INETIO::Socket::UNIXSocketFcntlPOSIXrenext::methodmaybe::next::method";
+const BUILTIN_NAMES_OFFS: [u16; 102] = [0, 4, 13, 20, 28, 31, 37, 45, 46, 50, 53, 56, 59, 60, 61, 66, 72, 78, 82, 82, 85, 90, 96, 105, 116, 123, 126, 129, 130, 137, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 154, 155, 157, 158, 159, 160, 161, 163, 176, 179, 184, 192, 198, 202, 206, 217, 223, 227, 235, 244, 245, 247, 256, 264, 271, 280, 285, 290, 299, 308, 314, 320, 325, 333, 340, 344, 347, 352, 359, 365, 370, 376, 384, 388, 393, 401, 409, 417, 421, 427, 434, 446, 462, 478, 484, 489, 494, 496, 508, 527];
+#[inline]
+fn builtin_name(idx: usize) -> &'static str {
+    &BUILTIN_NAMES_BLOB[BUILTIN_NAMES_OFFS[idx] as usize..BUILTIN_NAMES_OFFS[idx + 1] as usize]
+}
 
 #[inline]
 fn lookup_builtin_sym(s: &str) -> Option<SymId> {
@@ -334,6 +238,7 @@ impl Default for Interner {
 }
 
 impl Interner {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn new() -> Self {
         Self {
             strings: Vec::new(),
@@ -349,7 +254,7 @@ impl Interner {
         if let Some(&id) = self.map.get(s) {
             return id;
         }
-        let id = SymId((BUILTIN_NAMES.len() + self.strings.len()) as u32);
+        let id = SymId((BUILTIN_NAMES_LEN + self.strings.len()) as u32);
         let owned = s.to_owned();
         self.strings.push(owned.clone());
         self.map.insert(owned, id);
@@ -367,10 +272,10 @@ impl Interner {
     #[inline]
     pub fn resolve(&self, id: SymId) -> &str {
         let idx = id.0 as usize;
-        if idx < BUILTIN_NAMES.len() {
-            BUILTIN_NAMES[idx]
+        if idx < BUILTIN_NAMES_LEN {
+            builtin_name(idx)
         } else {
-            &self.strings[idx - BUILTIN_NAMES.len()]
+            &self.strings[idx - BUILTIN_NAMES_LEN]
         }
     }
 }

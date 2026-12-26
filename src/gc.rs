@@ -3833,11 +3833,12 @@ impl Default for Heap {
 }
 
 impl Heap {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn new() -> Self {
         Self {
-            slots: Vec::with_capacity(32),
+            slots: Vec::with_capacity(96),
             free_list: Vec::new(),
-            generations: Vec::with_capacity(32),
+            generations: Vec::with_capacity(96),
             free_strings: Vec::new(),
             free_vecs: Vec::new(),
             free_gcid_vecs: Vec::new(),

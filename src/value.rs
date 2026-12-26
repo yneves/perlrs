@@ -321,7 +321,7 @@ impl Value {
                 Some(HeapObj::ScalarCell(inner)) => inner.to_f64(heap),
                 Some(HeapObj::Ref(t)) => t.0 as f64 + (0x1000_0000 as f64),
                 Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as f64 + (0x1000_0000 as f64),
-                Some(HeapObj::Regex(_)) => 0.0,
+                Some(HeapObj::Regex(_)) | Some(HeapObj::Glob(_)) => 0.0,
                 // References numify to their address/id in Perl 5
                 Some(_) => id.0 as f64 + (0x1000_0000 as f64),
             };
@@ -376,7 +376,7 @@ impl Value {
                 Some(HeapObj::ScalarCell(inner)) => inner.to_i64(heap),
                 Some(HeapObj::Ref(t)) => t.0 as i64 + 0x1000_0000,
                 Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as i64 + 0x1000_0000,
-                Some(HeapObj::Regex(_)) => 0,
+                Some(HeapObj::Regex(_)) | Some(HeapObj::Glob(_)) => 0,
                 Some(_) => id.0 as i64 + 0x1000_0000,
             };
         }
@@ -462,6 +462,7 @@ impl Value {
                 Some(HeapObj::ScalarCell(inner)) => inner.to_u64(heap),
                 Some(HeapObj::Ref(t)) => (t.0 as u64).wrapping_add(0x1000_0000),
                 Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => (t.0 as u64).wrapping_add(0x1000_0000),
+                Some(HeapObj::Regex(_)) | Some(HeapObj::Glob(_)) => 0,
                 Some(_) => (id.0 as u64).wrapping_add(0x1000_0000),
             };
         }
@@ -795,6 +796,90 @@ pub fn format_perl_float(f: f64) -> String {
     }
 }
 
+#[inline]
+fn parse_perl_special_f64_prefix(rest: &[u8], neg: bool) -> Option<f64> {
+    let b0 = *rest.first()?;
+    if b0 != b'i' && b0 != b'I' && b0 != b'n' && b0 != b'N' && b0 != b'q' && b0 != b'Q'
+        && b0 != b's' && b0 != b'S' && b0 != b'1'
+    {
+        return None;
+    }
+    parse_perl_special_f64_prefix_cold(rest, neg)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_perl_special_f64_prefix_cold(rest: &[u8], neg: bool) -> Option<f64> {
+    if rest.len() >= 3 {
+        if rest[..3].eq_ignore_ascii_case(b"inf") {
+            return Some(if neg { f64::NEG_INFINITY } else { f64::INFINITY });
+        }
+        if rest[..3].eq_ignore_ascii_case(b"nan") {
+            return Some(f64::NAN);
+        }
+    }
+    if rest.len() >= 4
+        && (rest[..4].eq_ignore_ascii_case(b"qnan") || rest[..4].eq_ignore_ascii_case(b"snan"))
+    {
+        return Some(f64::NAN);
+    }
+    if rest.len() >= 6 && rest[..3] == *b"1.#" {
+        if rest[3..6].eq_ignore_ascii_case(b"inf") {
+            return Some(if neg { f64::NEG_INFINITY } else { f64::INFINITY });
+        }
+        if rest[3..6].eq_ignore_ascii_case(b"ind") {
+            return Some(f64::NAN);
+        }
+        if rest.len() >= 7
+            && (rest[3..7].eq_ignore_ascii_case(b"qnan")
+                || rest[3..7].eq_ignore_ascii_case(b"snan"))
+        {
+            return Some(f64::NAN);
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn is_perl_special_f64_exact(rest: &[u8]) -> bool {
+    if rest.eq_ignore_ascii_case(b"inf")
+        || rest.eq_ignore_ascii_case(b"infinity")
+        || rest.eq_ignore_ascii_case(b"nan")
+        || rest.eq_ignore_ascii_case(b"nanq")
+        || rest.eq_ignore_ascii_case(b"nans")
+        || rest.eq_ignore_ascii_case(b"qnan")
+        || rest.eq_ignore_ascii_case(b"snan")
+    {
+        return true;
+    }
+    if rest.len() >= 6
+        && rest[..4].eq_ignore_ascii_case(b"nan(")
+        && *rest.last().unwrap() == b')'
+    {
+        let inner = &rest[4..rest.len() - 1];
+        if !inner.is_empty() && inner.iter().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if rest.len() >= 6 && rest[..3] == *b"1.#" {
+        let tail = &rest[3..];
+        if tail.len() >= 3
+            && (tail[..3].eq_ignore_ascii_case(b"inf") || tail[..3].eq_ignore_ascii_case(b"ind"))
+            && tail[3..].iter().all(|&b| b == b'0')
+        {
+            return true;
+        }
+        if tail.len() >= 4
+            && (tail[..4].eq_ignore_ascii_case(b"qnan") || tail[..4].eq_ignore_ascii_case(b"snan"))
+            && tail[4..].iter().all(|&b| b == b'0')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Classic Perl 5 string-to-number prefix parsing.
 /// Skips leading whitespace, parses optional sign, digits, decimal, and exponent.
 /// Special strings "inf", "infinity", "nan" are recognized case-insensitively.
@@ -814,18 +899,8 @@ pub fn perl_str_to_f64(s: &str) -> f64 {
         false
     };
     let rest = &bytes[i..];
-    if rest.len() >= 3 {
-        let low3 = [
-            rest[0].to_ascii_lowercase(),
-            rest[1].to_ascii_lowercase(),
-            rest[2].to_ascii_lowercase(),
-        ];
-        if &low3 == b"inf" {
-            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
-        }
-        if &low3 == b"nan" {
-            return f64::NAN;
-        }
+    if let Some(special) = parse_perl_special_f64_prefix(rest, neg) {
+        return special;
     }
 
     let start = i;
@@ -876,8 +951,7 @@ pub fn perl_looks_like_number(s: &str) -> bool {
     if i >= bytes.len() {
         return false;
     }
-    let rest_lower = String::from_utf8_lossy(&bytes[i..]).to_ascii_lowercase();
-    if rest_lower == "inf" || rest_lower == "infinity" || rest_lower == "nan" {
+    if is_perl_special_f64_exact(&bytes[i..]) {
         return true;
     }
     let mut has_digits = false;

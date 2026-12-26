@@ -165,6 +165,9 @@ pub struct Program {
     pub typed_my_classes: Vec<(String, String, u32, usize)>,
     pub typed_field_checks: Vec<(String, String, String, u32, usize)>,
     pub lex_warnings: Vec<(u32, String)>,
+    pub has_format: bool,
+    pub has_tie_or_overload: bool,
+    pub needs_phase_lexical_scan: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -188,19 +191,19 @@ pub enum StmtKind {
         stmt: Box<Stmt>,
     },
     If {
-        cond: Expr,
+        cond: Box<Expr>,
         then_block: Vec<Stmt>,
         elsifs: Vec<(Expr, Vec<Stmt>)>,
         else_block: Option<Vec<Stmt>>,
     },
     Unless {
-        cond: Expr,
+        cond: Box<Expr>,
         then_block: Vec<Stmt>,
         elsifs: Vec<(Expr, Vec<Stmt>)>,
         else_block: Option<Vec<Stmt>>,
     },
     While {
-        cond: Expr,
+        cond: Box<Expr>,
         body: Vec<Stmt>,
         continue_block: Option<Vec<Stmt>>,
         negated: bool, // until
@@ -244,17 +247,17 @@ pub enum StmtKind {
         negated: bool, // no vs use
         module: String,
         version: Option<String>,
-        args: Option<Expr>,
+        args: Option<Box<Expr>>,
     },
     /// Statement modifier: `stmt if cond`, `stmt while cond`, `stmt for @list`, etc.
     Modifier {
         stmt: Box<Stmt>,
         kind: ModifierKind,
-        expr: Expr,
+        expr: Box<Expr>,
     },
     /// `given (EXPR) { ... }` (localizes `$_` and allows `when`/`default`/`break`)
     Given {
-        topic: Expr,
+        topic: Box<Expr>,
         body: Vec<Stmt>,
     },
     TryCatch {
@@ -265,7 +268,7 @@ pub enum StmtKind {
     },
     /// `when (EXPR) { ... }` (smartmatches `$_` against `cond`, executes `body`, then breaks enclosing `given`)
     When {
-        cond: Expr,
+        cond: Box<Expr>,
         body: Vec<Stmt>,
     },
     /// `default { ... }` (executes `body` and breaks enclosing `given`)

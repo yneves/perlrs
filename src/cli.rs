@@ -44,6 +44,7 @@ pub struct RunConfig {
     pub inc_dirs: Vec<String>,
     pub preload_mods: Vec<PreloadMod>,
     pub debugger: Option<DebuggerSpec>,
+    pub debugger_threaded: bool,
     pub warnings: bool,
     pub warnings_all: bool,
     pub warnings_none: bool,
@@ -64,7 +65,7 @@ pub struct RunConfig {
 
 impl RunConfig {
     pub fn parse(args: &[String]) -> Result<Self, String> {
-        Self::parse_inner(args, None, false, None)
+        Self::parse_inner(args, None, false, None, false)
     }
 
     fn parse_inner(
@@ -72,6 +73,7 @@ impl RunConfig {
         initial_irs: Option<Option<String>>,
         in_shebang: bool,
         shebang_script: Option<&str>,
+        in_perl5opt: bool,
     ) -> Result<Self, String> {
         let mut cfg = RunConfig::default();
         cfg.irs_override = initial_irs;
@@ -80,20 +82,26 @@ impl RunConfig {
         while i < args.len() {
             let arg = &args[i];
             if arg == "--" {
+                if in_perl5opt {
+                    return Err("Illegal switch in PERL5OPT: --".to_owned());
+                }
                 i += 1;
                 break;
             }
-            if !in_shebang && arg == "--gc-stats" {
+            if !in_shebang && !in_perl5opt && arg == "--gc-stats" {
                 cfg.gc_stats = true;
                 i += 1;
                 continue;
             }
-            if !in_shebang && arg == "--disasm" {
+            if !in_shebang && !in_perl5opt && arg == "--disasm" {
                 cfg.disasm = true;
                 i += 1;
                 continue;
             }
             if arg == "-" || !arg.starts_with('-') {
+                if in_perl5opt {
+                    return Err(format!("Illegal switch in PERL5OPT: {}", arg));
+                }
                 break;
             }
 
@@ -101,6 +109,14 @@ impl RunConfig {
             let mut j = 0;
             while j < chars.len() {
                 let sw = chars[j];
+                if in_perl5opt
+                    && !matches!(
+                        sw,
+                        'C' | 'D' | 'I' | 'M' | 'm' | 'd' | 'U' | 'W' | 'X' | 't' | 'w'
+                    )
+                {
+                    return Err(format!("Illegal switch in PERL5OPT: -{}", sw));
+                }
                 if in_shebang {
                     let sname = shebang_script.unwrap_or("-e");
                     if matches!(sw, 'e' | 'f' | 'x' | 'E' | 'S' | 'V') {
@@ -202,8 +218,8 @@ impl RunConfig {
                     '0' => {
                         let mut k = j + 1;
                         if k + 1 < chars.len()
-                            && chars[k] == 'x'
-                            || (k < chars.len() && chars[k] == 'X')
+                            && (chars[k] == 'x' || chars[k] == 'X')
+                            && chars[k + 1].is_ascii_hexdigit()
                         {
                             let mut h = k + 1;
                             while h < chars.len() && chars[h].is_ascii_hexdigit() {
@@ -249,6 +265,8 @@ impl RunConfig {
                         let rest: String = chars[j + 1..].iter().collect();
                         if !rest.is_empty() {
                             cfg.inc_dirs.push(rest);
+                        } else if in_perl5opt {
+                            return Err("No directory specified for -I.".to_owned());
                         } else {
                             i += 1;
                             if i >= args.len() {
@@ -262,6 +280,8 @@ impl RunConfig {
                         let rest: String = chars[j + 1..].iter().collect();
                         let spec = if !rest.is_empty() {
                             rest
+                        } else if in_perl5opt {
+                            return Err(format!("Missing argument to -{}.", sw));
                         } else {
                             i += 1;
                             if i >= args.len() {
@@ -270,6 +290,9 @@ impl RunConfig {
                             args[i].clone()
                         };
                         let pm = parse_module_switch(sw, &spec)?;
+                        if in_perl5opt && pm.raw_tail.is_some() {
+                            return Err(format!("Illegal switch in PERL5OPT: -{}", sw));
+                        }
                         cfg.preload_mods.push(pm);
                         break;
                     }
@@ -325,11 +348,12 @@ impl RunConfig {
                     'd' => {
                         let mut k = j + 1;
                         if k < chars.len() && chars[k] == 't' {
+                            cfg.debugger_threaded = true;
                             k += 1;
                         }
                         if k < chars.len() && chars[k] == ':' {
                             let spec: String = chars[k + 1..].iter().collect();
-                            cfg.debugger = Some(parse_debugger_module(&spec));
+                            cfg.debugger = Some(parse_debugger_module(&spec)?);
                             break;
                         }
                         if cfg.debugger.is_none() {
@@ -400,6 +424,7 @@ impl RunConfig {
             self.irs_override.clone(),
             true,
             Some(script_name),
+            false,
         )?;
         if let Some(sb_u) = sb.unicode_flags {
             let cli_u = self.unicode_flags.unwrap_or(0);
@@ -437,10 +462,12 @@ impl RunConfig {
         }
         if sb.warnings_none {
             self.warnings = false;
+            self.warnings_all = false;
             self.warnings_none = true;
         } else if sb.warnings_all {
             self.warnings = true;
             self.warnings_all = true;
+            self.warnings_none = false;
         } else if sb.warnings && !self.warnings_none {
             self.warnings = true;
         }
@@ -455,6 +482,9 @@ impl RunConfig {
         }
         if sb.debugger.is_some() && self.debugger.is_none() {
             self.debugger = sb.debugger;
+        }
+        if sb.debugger_threaded {
+            self.debugger_threaded = true;
         }
         self.inc_dirs.extend(sb.inc_dirs);
         self.preload_mods.extend(sb.preload_mods);
@@ -663,12 +693,8 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
         match dbg {
             DebuggerSpec::Default => {
                 if let Some(ref code) = cfg.perl5db_code {
-                    pre.push_str("BEGIN {\n");
                     pre.push_str(code);
-                    if !code.ends_with('\n') {
-                        pre.push('\n');
-                    }
-                    pre.push_str("}\n");
+                    pre.push_str("\n;\n");
                 } else {
                     pre.push_str("BEGIN { require 'perl5db.pl'; }\n");
                 }
@@ -789,74 +815,103 @@ fn parse_module_switch(sw: char, spec: &str) -> Result<PreloadMod, String> {
 
 #[cold]
 #[inline(never)]
-fn parse_debugger_module(spec: &str) -> DebuggerSpec {
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn parse_debugger_module(spec: &str) -> Result<DebuggerSpec, String> {
     let (negated, rest) = if let Some(r) = spec.strip_prefix('-') {
         (true, r)
     } else {
         (false, spec)
     };
+    if rest.is_empty() || rest.starts_with('=') || rest.starts_with(char::is_whitespace) {
+        return Err("Module name required with -d option".to_owned());
+    }
     let (short_name, import_args) = if let Some((m, imp)) = rest.split_once('=') {
         (m, Some(imp.to_owned()))
     } else {
         (rest, None)
     };
-    DebuggerSpec::Module {
+    if !is_valid_module_name(short_name) {
+        return Err(format!("Invalid module name {} with -d option", short_name));
+    }
+    Ok(DebuggerSpec::Module {
         mod_name: format!("Devel::{}", short_name),
         negated,
         import_args,
+    })
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> {
+    let trimmed = opt_str.trim();
+    if trimmed.is_empty() {
+        return Ok(());
     }
+    if trimmed.contains('\0') {
+        return Err("Illegal switch in PERL5OPT.".to_owned());
+    }
+    // Per perlrun: if PERL5OPT begins with -T, tainting is enabled and all subsequent options are ignored.
+    if trimmed.starts_with("-T") {
+        cfg.taint_mode = 1;
+        return Ok(());
+    }
+    let tokens: Vec<String> = trimmed.split_whitespace().map(|s| s.to_owned()).collect();
+    validate_perl5opt_tokens(&tokens)?;
+    let opt = RunConfig::parse_inner(&tokens, None, false, None, true)?;
+    if !opt.eval_exprs.is_empty()
+        || opt.script_path.is_some()
+        || !opt.script_args.is_empty()
+        || opt.preload_mods.iter().any(|pm| pm.raw_tail.is_some())
+    {
+        return Err("Illegal switch in PERL5OPT.".to_owned());
+    }
+    if opt.warnings_none {
+        cfg.warnings = false;
+        cfg.warnings_all = false;
+        cfg.warnings_none = true;
+    } else if opt.warnings_all {
+        cfg.warnings = true;
+        cfg.warnings_all = true;
+        cfg.warnings_none = false;
+    } else if opt.warnings && !cfg.warnings_none {
+        cfg.warnings = true;
+    }
+    if opt.taint_mode != 0 && cfg.taint_mode == 0 {
+        cfg.taint_mode = opt.taint_mode;
+    }
+    if opt.unicode_flags.is_some() && cfg.unicode_flags.is_none() {
+        cfg.unicode_flags = opt.unicode_flags;
+        cfg.unicode_raw = opt.unicode_raw;
+    }
+    if opt.debugger.is_some() && cfg.debugger.is_none() {
+        cfg.debugger = opt.debugger;
+    }
+    if opt.debugger_threaded {
+        cfg.debugger_threaded = true;
+    }
+    cfg.inc_dirs.extend(opt.inc_dirs);
+    cfg.preload_mods.extend(opt.preload_mods);
+    Ok(())
 }
 
 #[cold]
 #[inline(never)]
 fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
-    // 1. PERL_UNICODE (only if -C not specified on CLI and not taint mode)
+    // 1. PERL5OPT (ignored when -T or -t taint mode is active on CLI;
+    //    processed before PERL_UNICODE so PERL5OPT -C overrides PERL_UNICODE)
+    if cfg.taint_mode == 0 {
+        if let Ok(opt_str) = std::env::var("PERL5OPT") {
+            apply_perl5opt_str(cfg, &opt_str)?;
+        }
+    }
+
+    // 2. PERL_UNICODE (only if -C not specified on CLI or PERL5OPT, and not taint mode)
     if cfg.unicode_flags.is_none() && cfg.taint_mode <= 0 {
         if let Ok(val) = std::env::var("PERL_UNICODE") {
             let mask = parse_unicode_switch(&val)?;
             cfg.unicode_flags = Some(mask);
             cfg.unicode_raw = Some(format!("C{}", val));
-        }
-    }
-
-    // 2. PERL5OPT (ignored when -T taint mode is active on CLI)
-    if cfg.taint_mode <= 0 {
-        if let Ok(opt_str) = std::env::var("PERL5OPT") {
-            let trimmed = opt_str.trim();
-            if !trimmed.is_empty() {
-                if trimmed == "-T"
-                    || trimmed.starts_with("-T ")
-                    || trimmed.starts_with("-T\t")
-                {
-                    cfg.taint_mode = 1;
-                } else {
-                    let tokens: Vec<String> =
-                        trimmed.split_whitespace().map(|s| s.to_owned()).collect();
-                    validate_perl5opt_tokens(&tokens)?;
-                    let opt = RunConfig::parse(&tokens)?;
-                    if opt.warnings_none {
-                        cfg.warnings = false;
-                        cfg.warnings_none = true;
-                    } else if opt.warnings_all {
-                        cfg.warnings = true;
-                        cfg.warnings_all = true;
-                    } else if opt.warnings && !cfg.warnings_none {
-                        cfg.warnings = true;
-                    }
-                    if opt.taint_mode != 0 && cfg.taint_mode == 0 {
-                        cfg.taint_mode = opt.taint_mode;
-                    }
-                    if opt.unicode_flags.is_some() && cfg.unicode_flags.is_none() {
-                        cfg.unicode_flags = opt.unicode_flags;
-                        cfg.unicode_raw = opt.unicode_raw;
-                    }
-                    if opt.debugger.is_some() && cfg.debugger.is_none() {
-                        cfg.debugger = opt.debugger;
-                    }
-                    cfg.inc_dirs.extend(opt.inc_dirs);
-                    cfg.preload_mods.extend(opt.preload_mods);
-                }
-            }
         }
     }
 
@@ -897,10 +952,9 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn validate_perl5opt_tokens(tokens: &[String]) -> Result<(), String> {
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = &tokens[i];
+    for tok in tokens {
         if !tok.starts_with('-') || tok == "-" {
             return Err(format!("Illegal switch in PERL5OPT: {}", tok));
         }
@@ -909,10 +963,29 @@ fn validate_perl5opt_tokens(tokens: &[String]) -> Result<(), String> {
         while j < chars.len() {
             let ch = chars[j];
             match ch {
-                'C' | 'D' | 'I' | 'M' | 'm' => {
-                    if matches!(ch, 'I' | 'M' | 'm') && j + 1 >= chars.len() {
-                        i += 1;
+                'I' => {
+                    if j + 1 >= chars.len() {
+                        return Err("No directory specified for -I.".to_owned());
                     }
+                    break;
+                }
+                'M' | 'm' => {
+                    if j + 1 >= chars.len() {
+                        return Err(format!("Missing argument to -{}.", ch));
+                    }
+                    let spec: String = chars[j + 1..].iter().collect();
+                    let pm = parse_module_switch(ch, &spec)?;
+                    if pm.raw_tail.is_some() {
+                        return Err(format!("Illegal switch in PERL5OPT: -{}", ch));
+                    }
+                    break;
+                }
+                'C' => {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    parse_unicode_switch(&rest)?;
+                    break;
+                }
+                'D' => {
                     break;
                 }
                 'd' => {
@@ -921,6 +994,8 @@ fn validate_perl5opt_tokens(tokens: &[String]) -> Result<(), String> {
                         k += 1;
                     }
                     if k < chars.len() && chars[k] == ':' {
+                        let spec: String = chars[k + 1..].iter().collect();
+                        parse_debugger_module(&spec)?;
                         break;
                     }
                     j = k;
@@ -933,13 +1008,13 @@ fn validate_perl5opt_tokens(tokens: &[String]) -> Result<(), String> {
             }
             j += 1;
         }
-        i += 1;
     }
     Ok(())
 }
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_hash_seed_debug() {
     let raw_seed = std::env::var("PERL_HASH_SEED").ok();
     let is_literal_zero = raw_seed.as_deref().map(|s| s.trim() == "0").unwrap_or(false);
@@ -987,6 +1062,7 @@ fn emit_hash_seed_debug() {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_help_output() -> String {
     concat!(
         "\nUsage: ./perl [switches] [--] [programfile] [arguments]\n",
@@ -1024,6 +1100,7 @@ fn format_help_output() -> String {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_version_short() -> String {
     format!(
         "\nThis is perl 5, version 34, subversion 1 (v5.34.1) built for {}\n\
@@ -1038,6 +1115,7 @@ fn format_version_short() -> String {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
     if let Some(pat) = query {
         let mut vm = Vm::new();
@@ -1195,6 +1273,19 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
             crate::value::Value::from_i48_unchecked(0x73f),
         );
     }
+    if cfg.debugger_threaded {
+        let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
+        let one = vm.heap.alloc_str_slice("1");
+        let prev = if let Some(crate::gc::HeapObj::Hash(m)) = vm.heap.get_mut(env_id) {
+            m.insert("PERL5DB_THREADED".to_owned(), one)
+        } else {
+            vm.heap.release(one);
+            None
+        };
+        if let Some(old) = prev {
+            vm.heap.release(old);
+        }
+    }
 
     let warn_val = crate::value::Value::from_i48_unchecked(if cfg.warnings { 1 } else { 0 });
     vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, warn_val);
@@ -1321,6 +1412,32 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn format_run_error(err: &str, file_name: &str) -> String {
+    let mut out = if err.ends_with('\n') {
+        err.to_owned()
+    } else {
+        format!("{}\n", err)
+    };
+    let already_has_footer = out.contains("aborted due to compilation errors.")
+        || out.contains("Compilation failed in require")
+        || out.contains("BEGIN failed--compilation aborted");
+    if !already_has_footer {
+        let file_marker = format!(" at {} line ", file_name);
+        let is_top_level_compile_err = (out.contains("requires explicit package name")
+            || out.contains("not allowed while \"strict subs\" in use"))
+            && out.contains(&file_marker);
+        if is_top_level_compile_err {
+            out.push_str(&format!(
+                "Execution of {} aborted due to compilation errors.\n",
+                file_name
+            ));
+        }
+    }
+    out
 }
 
 #[cold]
@@ -1520,11 +1637,7 @@ pub fn execute_captured(
                 code_str.parse().unwrap_or(0)
             } else {
                 if !stderr_is_closed(&vm) {
-                    stderr.push_str(&if e.ends_with('\n') {
-                        e
-                    } else {
-                        format!("{}\n", e)
-                    });
+                    stderr.push_str(&format_run_error(&e, &file_name));
                 }
                 vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }
@@ -1616,7 +1729,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
                 code_str.parse().unwrap_or(0)
             } else {
                 if !stderr_is_closed(&vm) {
-                    eprint!("{}", if e.ends_with('\n') { e } else { format!("{}\n", e) });
+                    eprint!("{}", format_run_error(&e, &file_name));
                 }
                 vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
             }
@@ -1632,6 +1745,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn execute_cli_disasm(source: &str, file_name: &str) -> i32 {
     let prog = match Parser::parse_source(source) {
         Ok(p) => p,
@@ -1658,6 +1772,7 @@ fn execute_cli_disasm(source: &str, file_name: &str) -> i32 {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32 {
     let mut vm = Vm::new();
     vm.set_program_name(file_name);
@@ -1686,6 +1801,7 @@ fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_unicode_switch(rest: &str) -> Result<u32, String> {
     if rest.is_empty() {
         return Ok(31); // I|O|E|i|o (classic Perl 5 bare `-C`)
@@ -1717,4 +1833,128 @@ fn parse_unicode_switch(rest: &str) -> Result<u32, String> {
         }
     }
     Ok(mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perl5opt_rejects_disallowed_switches_and_tail_injection() {
+        let disallowed = [
+            "-e 1",
+            "-E 1",
+            "-we1",
+            "-Mstrict -e 1",
+            "-Mstrict -E 1",
+            "-I/tmp -e 1",
+            "-M -e1",
+            "-m -e1",
+            "-I -e1",
+            "-wM -e1",
+            "-wI -e1",
+            "-Mstrict;system(1)",
+            "-mstrict;system(1)",
+            "-d:Foo;system(1)",
+            "-dt:Foo;system(1)",
+            "-d:-Foo;system(1)",
+            "-d:",
+            "-d:-",
+            "-de1",
+            "-dte1",
+            "-C -e 1",
+            "-Ce1",
+            "-D -e 1",
+            "-- -e 1",
+            "--disasm",
+            "--gc-stats",
+            "-w -T",
+            "-n",
+            "-p",
+            "-i.bak",
+            "-Mstrict\0-e1",
+            "foo",
+            "-",
+        ];
+        for opt in disallowed {
+            let mut cfg = RunConfig::default();
+            let res = apply_perl5opt_str(&mut cfg, opt);
+            assert!(
+                res.is_err(),
+                "PERL5OPT={opt:?} MUST be rejected, got Ok({cfg:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn perl5opt_accepts_valid_switches_and_leading_taint() {
+        let valid = [
+            "-w",
+            "-W",
+            "-X",
+            "-t",
+            "-w -Mstrict",
+            "-Mstrict -w",
+            "-MExporter -MExporter",
+            "-Mstrict -Mwarnings",
+            "-I. -MtmpOooof",
+            "-I./ -MtmpOooof",
+            "-w -w",
+            "-Mstrict=refs",
+            "-m-strict",
+            "-d:switchd_empty",
+            "-dt:switchd=a,42",
+            "-d:-switchd=a,42",
+            "-CS",
+            "-C7",
+            "-D",
+        ];
+        for opt in valid {
+            let mut cfg = RunConfig::default();
+            let res = apply_perl5opt_str(&mut cfg, opt);
+            assert!(res.is_ok(), "PERL5OPT={opt:?} should succeed, got {res:?}");
+        }
+
+        // Leading -T enables taint and ignores all subsequent switches (including -e)
+        for opt in ["-T", "-Tw", "-T -w", "-T -e 1"] {
+            let mut cfg = RunConfig::default();
+            apply_perl5opt_str(&mut cfg, opt).expect("leading -T should succeed");
+            assert_eq!(cfg.taint_mode, 1, "PERL5OPT={opt:?} should set taint_mode=1");
+            assert!(cfg.eval_exprs.is_empty());
+            assert!(!cfg.warnings);
+        }
+    }
+
+    #[test]
+    fn debugger_dt_sets_perl5db_threaded_and_perl5db_runs_top_level() {
+        let args: Vec<String> = vec![
+            "-dt:switchd_empty".to_owned(),
+            "-e".to_owned(),
+            "print $ENV{PERL5DB_THREADED}".to_owned(),
+        ];
+        let cfg = RunConfig::parse(&args).expect("parse -dt:switchd_empty");
+        assert!(cfg.debugger_threaded);
+        assert!(matches!(
+            cfg.debugger,
+            Some(DebuggerSpec::Module { ref mod_name, negated: false, .. }) if mod_name == "Devel::switchd_empty"
+        ));
+
+        let mut cfg_db = RunConfig::parse(&["-d".to_owned(), "-e".to_owned(), "warn".to_owned()])
+            .expect("parse -d");
+        cfg_db.perl5db_code = Some("sub DB::DB{}\nwarn".to_owned());
+        let (src, _) = cfg_db.build_source().expect("build_source");
+        assert!(src.starts_with("sub DB::DB{}\nwarn\n;\n#line 1 \"-e\"\nwarn"));
+    }
+
+    #[test]
+    fn format_run_error_appends_execution_aborted_for_top_level_strict() {
+        let err = "Global symbol \"$x\" requires explicit package name (did you forget to declare \"my $x\"?) at -e line 1.\n";
+        assert_eq!(
+            format_run_error(err, "-e"),
+            "Global symbol \"$x\" requires explicit package name (did you forget to declare \"my $x\"?) at -e line 1.\nExecution of -e aborted due to compilation errors.\n"
+        );
+        // Module compile errors must not get top-level -e footer
+        let mod_err = "Global symbol \"$x\" requires explicit package name (did you forget to declare \"my $x\"?) at run/flib/broken.pm line 6.\n";
+        assert_eq!(format_run_error(mod_err, "-e"), mod_err);
+    }
 }

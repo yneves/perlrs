@@ -419,3 +419,23 @@ fn reentrant_recursion_hits_limit_not_sigabrt() {
         );
     }
 }
+
+#[test]
+fn localtime_env_tz_embedded_nul_does_not_abort() {
+    let code = r#"local $ENV{TZ} = "EST\0foo"; print scalar localtime(0), "\n";"#;
+    let (out, err, status) = run_bin(&["-e", code], None);
+    assert_eq!(status, 0, "stderr: {err}");
+    assert_eq!(
+        String::from_utf8_lossy(&out).trim(),
+        "Wed Dec 31 19:00:00 1969",
+        "stderr: {err}"
+    );
+
+    let code2 = r#"local $ENV{TZ} = "\0UTC"; print scalar localtime(0), "\n";"#;
+    let (out2, err2, status2) = run_bin(&["-e", code2], None);
+    assert_eq!(status2, 0, "stderr: {err2}");
+    assert!(
+        !String::from_utf8_lossy(&out2).trim().is_empty(),
+        "expected valid localtime string, stderr: {err2}"
+    );
+}
