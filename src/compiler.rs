@@ -651,6 +651,7 @@ pub struct Compiler<'a> {
     has_refaliasing_elem: bool,
     tied_scalar_vars: FxHashSet<String>,
     has_concat_overload: bool,
+    has_qr_overload: bool,
     initial_current_sub: bool,
     initial_bitwise: bool,
     initial_mro_c3: bool,
@@ -726,6 +727,7 @@ impl<'a> Compiler<'a> {
             has_refaliasing_elem: false,
             tied_scalar_vars: FxHashSet::default(),
             has_concat_overload: false,
+            has_qr_overload: false,
             initial_current_sub: false,
             initial_bitwise: false,
             initial_mro_c3: false,
@@ -1394,10 +1396,11 @@ impl<'a> Compiler<'a> {
         // compiling `StmtKind::SubDef`, `use constant`, or `use subs`), never retroactively
         // to calls appearing earlier in the source (e.g. `test.pl`'s `like` -> `like_yn`).
         if prog.has_tie_or_overload {
-            let (has_tie, tied_vars, has_concat_ov) = collect_tie_and_overload_in_stmts(&prog.stmts);
+            let (has_tie, tied_vars, has_concat_ov, has_qr_ov) = collect_tie_and_overload_in_stmts(&prog.stmts);
             self.has_tie = has_tie;
             self.tied_scalar_vars = tied_vars;
             self.has_concat_overload = has_concat_ov;
+            self.has_qr_overload = has_qr_ov;
         }
         {
             let (top_my, first_my_idx) = collect_top_my_decls(&prog.stmts);
@@ -1549,10 +1552,11 @@ impl<'a> Compiler<'a> {
         }
         // Prototypes are registered in declaration order inside `StmtKind::SubDef`.
         if prog.has_tie_or_overload {
-            let (has_tie, tied_vars, has_concat_ov) = collect_tie_and_overload_in_stmts(&prog.stmts);
+            let (has_tie, tied_vars, has_concat_ov, has_qr_ov) = collect_tie_and_overload_in_stmts(&prog.stmts);
             self.has_tie = has_tie;
             self.tied_scalar_vars = tied_vars;
             self.has_concat_overload = has_concat_ov;
+            self.has_qr_overload = has_qr_ov;
         }
         {
             let (top_my, first_my_idx) = collect_top_my_decls(&prog.stmts);
@@ -7774,6 +7778,7 @@ impl<'a> Compiler<'a> {
                             ExprKind::Match { target: None, regex, negated: false }
                                 if regex.interp_parts.is_none()
                                     && regex.flags.is_empty()
+                                    && regex.code_blocks.is_empty()
                                     && regex.pattern.is_empty()
                         )
             )
@@ -11771,10 +11776,10 @@ impl<'a> Compiler<'a> {
                 if let InterpPart::Expr(single) = &parts[0] {
                     self.compile_expr(single, Context::Scalar, pr)?;
                 } else {
-                    self.compile_interp_str(parts, pr, line)?;
+                    self.compile_regex_interp_parts(parts, pr, line)?;
                 }
             } else {
-                self.compile_interp_str(parts, pr, line)?;
+                self.compile_regex_interp_parts(parts, pr, line)?;
             }
             let tr = self.cur().alloc_reg();
             if let Some(t) = target {
@@ -11899,7 +11904,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some(pparts) = &subst.pattern_interp {
             let pr = self.cur().alloc_reg();
-            self.compile_interp_str(pparts, pr, line)?;
+            self.compile_regex_interp_parts(pparts, pr, line)?;
             let fidx = self.cur().sub.add_const_str(subst.flags.clone());
             self.cur().sub.emit(
                 Op::SubstRegexDyn {
@@ -11974,6 +11979,91 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         self.compile_interp_str_refs(&rewritten, dst, line)
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn compile_regex_interp_parts(&mut self, parts: &[InterpPart], dst: Reg, line: u32) -> Result<(), String> {
+        if !self.has_qr_overload {
+            return self.compile_interp_str(parts, dst, line);
+        }
+        let mut rewritten = Vec::with_capacity(parts.len());
+        let mut quote_depth = 0u32;
+        for p in parts {
+            match p {
+                InterpPart::CaseMode(CaseMode::QuoteMeta) => {
+                    quote_depth = quote_depth.saturating_add(1);
+                    rewritten.push(p.clone());
+                }
+                InterpPart::CaseMode(CaseMode::End) => {
+                    quote_depth = 0;
+                    rewritten.push(p.clone());
+                }
+                InterpPart::Expr(e) if quote_depth == 0 => {
+                    let is_list_interp = matches!(
+                        &e.kind,
+                        ExprKind::Var { sigil: VarSigil::Array, .. }
+                            | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                            | ExprKind::Slice { .. }
+                    );
+                    let wrapped = if is_list_interp {
+                        let resolved = Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("overload::_resolve_qr".to_owned()),
+                                    line,
+                                }),
+                                args: vec![Expr {
+                                    kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "_".to_owned() },
+                                    line,
+                                }],
+                                filehandle: None,
+                            },
+                            line,
+                        };
+                        let mapped = Expr {
+                            kind: ExprKind::Map {
+                                block_or_expr: BlockOrExpr::Expr(Box::new(resolved)),
+                                list: vec![e.clone()],
+                            },
+                            line,
+                        };
+                        Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("join".to_owned()),
+                                    line,
+                                }),
+                                args: vec![
+                                    Expr {
+                                        kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "\"".to_owned() },
+                                        line,
+                                    },
+                                    mapped,
+                                ],
+                                filehandle: None,
+                            },
+                            line,
+                        }
+                    } else {
+                        Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("overload::_resolve_qr".to_owned()),
+                                    line,
+                                }),
+                                args: vec![e.clone()],
+                                filehandle: None,
+                            },
+                            line,
+                        }
+                    };
+                    rewritten.push(InterpPart::Expr(wrapped));
+                }
+                _ => rewritten.push(p.clone()),
+            }
+        }
+        self.compile_interp_str(&rewritten, dst, line)
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
@@ -15841,6 +15931,7 @@ impl<'a> Compiler<'a> {
                         ExprKind::Match { target: None, regex, negated: false }
                             if regex.interp_parts.is_none()
                                 && regex.flags.is_empty()
+                                && regex.code_blocks.is_empty()
                                 && is_plain_literal_str(&regex.pattern) =>
                         {
                             Some(regex.pattern.as_str())
@@ -22357,10 +22448,10 @@ impl<'a> Compiler<'a> {
                 if let InterpPart::Expr(single) = &parts[0] {
                     self.compile_expr(single, Context::Scalar, pr)?;
                 } else {
-                    self.compile_interp_str(parts, pr, line)?;
+                    self.compile_regex_interp_parts(parts, pr, line)?;
                 }
             } else {
-                self.compile_interp_str(parts, pr, line)?;
+                self.compile_regex_interp_parts(parts, pr, line)?;
             }
             let fidx = if let Some(descs) = code_descs {
                 self.cur().sub.add_dyn_re_code_spec(regex.flags.clone(), descs)
@@ -22656,7 +22747,7 @@ impl<'a> Compiler<'a> {
                         let loop_pc = self.cur().sub.ops.len() as u32;
                         if let Some(parts) = &regex.interp_parts {
                             let pr = self.cur().alloc_reg();
-                            self.compile_interp_str(parts, pr, line)?;
+                            self.compile_regex_interp_parts(parts, pr, line)?;
                             let fidx = self.cur().sub.add_const_str(regex.flags.clone());
                             self.cur().sub.emit(
                                 Op::MatchRegexDyn {
@@ -22732,7 +22823,7 @@ impl<'a> Compiler<'a> {
                     }
                     if let Some(parts) = &regex.interp_parts {
                         let pr = self.cur().alloc_reg();
-                        self.compile_interp_str(parts, pr, line)?;
+                        self.compile_regex_interp_parts(parts, pr, line)?;
                         let fidx = self.cur().sub.add_const_str(regex.flags.clone());
                         self.cur().sub.emit(
                             Op::MatchRegexDyn {
@@ -23069,10 +23160,10 @@ impl<'a> Compiler<'a> {
                         if let InterpPart::Expr(single) = &parts[0] {
                             self.compile_expr(single, Context::Scalar, pr)?;
                         } else {
-                            self.compile_interp_str(parts, pr, line)?;
+                            self.compile_regex_interp_parts(parts, pr, line)?;
                         }
                     } else {
-                        self.compile_interp_str(parts, pr, line)?;
+                        self.compile_regex_interp_parts(parts, pr, line)?;
                     }
                     let tr = self.cur().alloc_reg();
                     if let Some(t) = target {
@@ -23240,7 +23331,7 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.sub_protos.push(fid);
                     if let Some(pparts) = &subst.pattern_interp {
                         let pr = self.cur().alloc_reg();
-                        self.compile_interp_str(pparts, pr, line)?;
+                        self.compile_regex_interp_parts(pparts, pr, line)?;
                         let fidx = if let Some(descs) = code_descs {
                             self.cur().sub.add_dyn_re_code_spec(subst.flags.clone(), descs)
                         } else {
@@ -23288,7 +23379,7 @@ impl<'a> Compiler<'a> {
                     }
                     if let Some(pparts) = &subst.pattern_interp {
                         let pr = self.cur().alloc_reg();
-                        self.compile_interp_str(pparts, pr, line)?;
+                        self.compile_regex_interp_parts(pparts, pr, line)?;
                         let fidx = if let Some(descs) = code_descs {
                             self.cur().sub.add_dyn_re_code_spec(subst.flags.clone(), descs)
                         } else {
@@ -31132,7 +31223,7 @@ fn collect_own_state_decls(stmts: &[Stmt]) -> Vec<(usize, VarSigil, String)> {
 
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
-fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>, bool) {
+fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>, bool, bool) {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn walk_expr(e: &Expr, has_tie: &mut bool, tied_vars: &mut FxHashSet<String>) {
@@ -31223,7 +31314,7 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
                     walk_expr(x, has_tie, tied_vars);
                 }
                 match block_or_expr {
-                    BlockOrExpr::Block(bs) => walk_stmts(bs, has_tie, tied_vars, &mut false),
+                    BlockOrExpr::Block(bs) => walk_stmts(bs, has_tie, tied_vars, &mut false, &mut false),
                     BlockOrExpr::Expr(ex) => walk_expr(ex, has_tie, tied_vars),
                 }
             }
@@ -31232,11 +31323,11 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
                     walk_expr(x, has_tie, tied_vars);
                 }
                 if let Some(SortCmp::Block(bs)) = cmp {
-                    walk_stmts(bs, has_tie, tied_vars, &mut false);
+                    walk_stmts(bs, has_tie, tied_vars, &mut false, &mut false);
                 }
             }
             ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) | ExprKind::AnonSub { body: bs, .. } => {
-                walk_stmts(bs, has_tie, tied_vars, &mut false);
+                walk_stmts(bs, has_tie, tied_vars, &mut false, &mut false);
             }
             _ => {}
         }
@@ -31248,6 +31339,7 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
         has_tie: &mut bool,
         tied_vars: &mut FxHashSet<String>,
         has_concat_ov: &mut bool,
+        has_qr_ov: &mut bool,
     ) {
         for s in stmts {
             match &s.kind {
@@ -31258,59 +31350,62 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
                     if items.iter().any(|it| it == "." || it == ".=") {
                         *has_concat_ov = true;
                     }
+                    if items.iter().any(|it| it == "qr") {
+                        *has_qr_ov = true;
+                    }
                     walk_expr(arg_expr, has_tie, tied_vars);
                 }
                 StmtKind::Block(bs)
                 | StmtKind::SubDef { body: bs, .. }
                 | StmtKind::PhaseBlock { body: bs, .. }
                 | StmtKind::Package { block: Some(bs), .. } => {
-                    walk_stmts(bs, has_tie, tied_vars, has_concat_ov);
+                    walk_stmts(bs, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
                 StmtKind::BlockContinue { body, continue_block } => {
-                    walk_stmts(body, has_tie, tied_vars, has_concat_ov);
-                    walk_stmts(continue_block, has_tie, tied_vars, has_concat_ov);
+                    walk_stmts(body, has_tie, tied_vars, has_concat_ov, has_qr_ov);
+                    walk_stmts(continue_block, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
                 StmtKind::Labeled { stmt, .. } => {
-                    walk_stmts(std::slice::from_ref(stmt.as_ref()), has_tie, tied_vars, has_concat_ov);
+                    walk_stmts(std::slice::from_ref(stmt.as_ref()), has_tie, tied_vars, has_concat_ov, has_qr_ov);
                 }
                 StmtKind::If { cond, then_block, elsifs, else_block }
                 | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
                     walk_expr(cond, has_tie, tied_vars);
-                    walk_stmts(then_block, has_tie, tied_vars, has_concat_ov);
+                    walk_stmts(then_block, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     for (c, b) in elsifs {
                         walk_expr(c, has_tie, tied_vars);
-                        walk_stmts(b, has_tie, tied_vars, has_concat_ov);
+                        walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
                     if let Some(b) = else_block {
-                        walk_stmts(b, has_tie, tied_vars, has_concat_ov);
+                        walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
                 }
                 StmtKind::While { cond, body, continue_block, .. } => {
                     walk_expr(cond, has_tie, tied_vars);
-                    walk_stmts(body, has_tie, tied_vars, has_concat_ov);
+                    walk_stmts(body, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     if let Some(b) = continue_block {
-                        walk_stmts(b, has_tie, tied_vars, has_concat_ov);
+                        walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
                 }
                 StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
                     if let Some(e) = init { walk_expr(e, has_tie, tied_vars); }
                     if let Some(e) = cond { walk_expr(e, has_tie, tied_vars); }
                     if let Some(e) = step { walk_expr(e, has_tie, tied_vars); }
-                    walk_stmts(body, has_tie, tied_vars, has_concat_ov);
+                    walk_stmts(body, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     if let Some(b) = continue_block {
-                        walk_stmts(b, has_tie, tied_vars, has_concat_ov);
+                        walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
                 }
                 StmtKind::Foreach { var, list, body, continue_block, .. } => {
                     if let Some(v) = var { walk_expr(v, has_tie, tied_vars); }
                     walk_expr(list, has_tie, tied_vars);
-                    walk_stmts(body, has_tie, tied_vars, has_concat_ov);
+                    walk_stmts(body, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     if let Some(b) = continue_block {
-                        walk_stmts(b, has_tie, tied_vars, has_concat_ov);
+                        walk_stmts(b, has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     }
                 }
                 StmtKind::Modifier { stmt, expr, .. } => {
-                    walk_stmts(std::slice::from_ref(stmt.as_ref()), has_tie, tied_vars, has_concat_ov);
+                    walk_stmts(std::slice::from_ref(stmt.as_ref()), has_tie, tied_vars, has_concat_ov, has_qr_ov);
                     walk_expr(expr, has_tie, tied_vars);
                 }
                 _ => {}
@@ -31320,8 +31415,9 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
     let mut has_tie = false;
     let mut tied_vars = FxHashSet::default();
     let mut has_concat_ov = false;
-    walk_stmts(stmts, &mut has_tie, &mut tied_vars, &mut has_concat_ov);
-    (has_tie, tied_vars, has_concat_ov)
+    let mut has_qr_ov = false;
+    walk_stmts(stmts, &mut has_tie, &mut tied_vars, &mut has_concat_ov, &mut has_qr_ov);
+    (has_tie, tied_vars, has_concat_ov, has_qr_ov)
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
