@@ -2204,6 +2204,40 @@ impl CompiledSub {
         idx
     }
 
+    /// Store compiled `(?{...})` / `(??{...})` / `(?(?{...})...)` closure descriptors
+    /// for static regex `rx_idx` (`Op::MatchRegex`, `Op::MakeQr`, `Op::SubstRegex`,
+    /// `Op::SubstRegexEval`). Allocates `re_code_subs` lazily so subs without code
+    /// blocks keep `re_code_subs: None` with zero overhead.
+    ///
+    /// Invariant: each `ReCodeSubDesc::func_id` is a program-relative index into
+    /// `CompiledProgram::subs` (NOT registered in `sub_protos`). The VM shifts all
+    /// `desc.func_id` values by `offset` inside `install_compiled_program`.
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn set_re_code_subs(&mut self, rx_idx: u16, subs: Vec<ReCodeSubDesc>) {
+        let table = self.re_code_subs.get_or_insert_with(|| Box::new(Vec::new()));
+        let need = rx_idx as usize + 1;
+        if table.len() < need {
+            table.resize_with(need, Vec::new);
+        }
+        table[rx_idx as usize] = subs;
+    }
+
+    /// Register compiled `(?{...})` / `(??{...})` closure descriptors for a dynamic
+    /// regex (`Op::MatchRegexDyn`, `Op::MakeQrDyn`, `Op::SubstRegexDyn`,
+    /// `Op::SubstRegexDynEval`) without growing `Op` or adding fields to `CompiledSub`.
+    ///
+    /// Reserves a unique `rx_idx` in `regex_specs` with placeholder pattern `"\x01DYN"`
+    /// and the real `flags`, stores `subs` at `re_code_subs[rx_idx]`, and returns a
+    /// `const_strs` index containing `"\x01RECODE:{rx_idx}:{flags}"`.
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn add_dyn_re_code_spec(&mut self, flags: String, subs: Vec<ReCodeSubDesc>) -> u32 {
+        let rx_idx = self.add_regex_spec("\x01DYN".to_owned(), flags.clone());
+        self.set_re_code_subs(rx_idx, subs);
+        self.add_const_str(format!("\x01RECODE:{}:{}", rx_idx, flags))
+    }
+
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn emit(&mut self, op: Op, line: u32) -> usize {
         if let Op::Move { dst, src } = op {
@@ -2580,7 +2614,28 @@ mod tests {
         assert_eq!(restored.regex_specs.len(), 1);
         assert_eq!(restored.regexes.len(), 1);
         assert!(restored.regexes[0].is_none());
+        assert!(restored.re_code_subs.is_none());
         assert_eq!(restored.proto.as_deref(), Some("$@"));
+    }
+
+    #[test]
+    fn re_code_subs_lazy_and_snapshot_roundtrip() {
+        let mut sub = CompiledSub::new(3, SymId::MAIN, SymId::MAIN, SymId::EMPTY);
+        assert!(sub.re_code_subs.is_none());
+        let r0 = sub.add_regex_spec("a".to_owned(), String::new());
+        let r1 = sub.add_regex_spec("b\x01REEVAL:0\x01".to_owned(), "g".to_owned());
+        let d0 = ReCodeSubDesc { func_id: 7, is_postponed: false, is_cond: false };
+        let d1 = ReCodeSubDesc { func_id: 8, is_postponed: true, is_cond: false };
+        sub.set_re_code_subs(r1, vec![d0, d1]);
+        let fidx = sub.add_dyn_re_code_spec("im".to_owned(), vec![d1]);
+        assert_eq!(sub.const_strs[fidx as usize], "\x01RECODE:2:im");
+        let snap = sub.snapshot_cold();
+        let restored = CompiledSub::from_snapshot_cold(snap);
+        let tbl = restored.re_code_subs.expect("re_code_subs preserved");
+        assert_eq!(tbl.len(), 3);
+        assert!(tbl[r0 as usize].is_empty());
+        assert_eq!(tbl[r1 as usize], vec![d0, d1]);
+        assert_eq!(tbl[2], vec![d1]);
     }
 
     #[test]
