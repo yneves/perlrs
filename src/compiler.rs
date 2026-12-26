@@ -11827,6 +11827,7 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<(), String> {
+        let target = target.map(|t| unwrap_const_utf8_mark_str(t).unwrap_or(t));
         if let Some(parts) = &regex.interp_parts {
             let tr = self.cur().alloc_reg();
             if let Some(t) = target {
@@ -22932,6 +22933,7 @@ impl<'a> Compiler<'a> {
                 regex,
                 negated,
             } => {
+                let target = target.as_deref().map(|t| unwrap_const_utf8_mark_str(t).unwrap_or(t));
                 // Compile-time literal `/(?{ ... })/` code block (never allowed in MatchRegexDyn!).
                 // Strictly require `interp_parts.is_none()` and a single balanced `(?{...})` wrapper,
                 // and always evaluate `target` first so side effects are preserved.
@@ -23453,7 +23455,7 @@ impl<'a> Compiler<'a> {
                     if let Some(descs) = code_descs {
                         self.cur().sub.set_re_code_subs(ridx, descs);
                     }
-                    let direct_local = match target.as_deref().map(|e| &e.kind) {
+                    let direct_local = match target.map(|e| &e.kind) {
                         Some(ExprKind::Var { sigil: VarSigil::Scalar, name })
                             if !self.has_tie || !self.tied_scalar_vars.contains(name) =>
                         {
@@ -34226,6 +34228,69 @@ fn expr_mentions_caret_p(e: &Expr) -> bool {
 }
 
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn unwrap_const_utf8_mark_str(expr: &Expr) -> Option<&Expr> {
+    let ExprKind::DoBlock(stmts) = &expr.kind else {
+        return None;
+    };
+    if stmts.len() != 3 {
+        return None;
+    }
+    let StmtKind::Expr(Expr {
+        kind: ExprKind::Binary { op: BinOp::Assign, lhs, rhs },
+        ..
+    }) = &stmts[0].kind
+    else {
+        return None;
+    };
+    let ExprKind::Decl { kind: DeclKind::My, target: decl_t } = &lhs.kind else {
+        return None;
+    };
+    let ExprKind::Var { sigil: VarSigil::Scalar, name: uvar } = &decl_t.kind else {
+        return None;
+    };
+    if !uvar.starts_with("__perlrs_u8_") {
+        return None;
+    }
+    let ExprKind::Str(s) = &rhs.kind else {
+        return None;
+    };
+    if !s.chars().any(|c| (c as u32) > 0xFF) {
+        return None;
+    }
+    let StmtKind::Expr(Expr {
+        kind: ExprKind::Call { callee, args, filehandle: None },
+        ..
+    }) = &stmts[1].kind
+    else {
+        return None;
+    };
+    let ExprKind::Bareword(cname) = &callee.kind else {
+        return None;
+    };
+    if cname != "utf8::upgrade" || args.len() != 1 {
+        return None;
+    }
+    let ExprKind::Var { sigil: VarSigil::Scalar, name: a_name } = &args[0].kind else {
+        return None;
+    };
+    if a_name != uvar {
+        return None;
+    }
+    let StmtKind::Expr(Expr {
+        kind: ExprKind::Var { sigil: VarSigil::Scalar, name: ret_name },
+        ..
+    }) = &stmts[2].kind
+    else {
+        return None;
+    };
+    if ret_name != uvar {
+        return None;
+    }
+    Some(rhs)
+}
+
+#[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn fold_const_repost_verbs(regex: &RegexLit) -> Option<RegexLit> {
     if regex.interp_parts.is_some()
@@ -34737,5 +34802,88 @@ mod re_code_tests {
         let re_sub = &compiled.subs[re_fid];
         assert!(re_sub.ops.iter().any(|op| matches!(op, Op::IsDefined { .. })));
         assert!(re_sub.ops.iter().any(|op| matches!(op, Op::CallBuiltin { id, .. } if *id == BuiltinId::Warn as u16)));
+    }
+
+    #[test]
+    fn match_const_utf8_mark_str_unwraps_to_load_str() {
+        let uvar = Expr {
+            kind: ExprKind::Var {
+                sigil: VarSigil::Scalar,
+                name: "__perlrs_u8_0".to_owned(),
+            },
+            line: 1,
+        };
+        let wide = Expr {
+            kind: ExprKind::Str("\u{100}bc".to_owned()),
+            line: 1,
+        };
+        let do_target = Expr {
+            kind: ExprKind::DoBlock(vec![
+                Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Assign,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Decl {
+                                    kind: DeclKind::My,
+                                    target: Box::new(uvar.clone()),
+                                },
+                                line: 1,
+                            }),
+                            rhs: Box::new(wide),
+                        },
+                        line: 1,
+                    }),
+                    line: 1,
+                },
+                Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("utf8::upgrade".to_owned()),
+                                line: 1,
+                            }),
+                            args: vec![uvar.clone()],
+                            filehandle: None,
+                        },
+                        line: 1,
+                    }),
+                    line: 1,
+                },
+                Stmt {
+                    kind: StmtKind::Expr(uvar),
+                    line: 1,
+                },
+            ]),
+            line: 1,
+        };
+        let rx = RegexLit {
+            pattern: "(..?)".to_owned(),
+            interp_parts: None,
+            flags: "g".to_owned(),
+            code_blocks: Vec::new(),
+        };
+        let m_expr = Expr {
+            kind: ExprKind::Match {
+                target: Some(Box::new(do_target)),
+                regex: Box::new(rx),
+                negated: false,
+            },
+            line: 1,
+        };
+        let prog = mk_program(vec![Stmt { kind: StmtKind::Expr(m_expr), line: 1 }]);
+        let mut interner = Interner::new();
+        let compiler = Compiler::new(&mut interner, "test.pl");
+        let compiled = compiler.compile_program(&prog, SymId::MAIN).expect("compile ok");
+        let main = &compiled.subs[compiled.main_id as usize];
+        assert!(
+            main.ops.iter().any(|op| matches!(op, Op::LoadStr { .. })),
+            "expected LoadStr for unwrapped wide utf8-mark literal, got {:?}",
+            main.ops
+        );
+        assert!(
+            !main.ops.iter().any(|op| matches!(op, Op::NewCell { .. })),
+            "did not expect NewCell allocation for unwrapped wide utf8-mark literal"
+        );
     }
 }
