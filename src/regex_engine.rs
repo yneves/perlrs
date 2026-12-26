@@ -121,6 +121,7 @@ pub enum Utf8Fallback {
 impl Utf8Fallback {
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn build(pat: &str) -> Self {
         if pat.len() <= 32 && !pat.contains('|') && !pat.contains("(?i") {
             if let Some(mini) = try_compile_mini(pat, (false, false, false, false, false), false) {
@@ -821,6 +822,7 @@ fn extract_class_sep_class_capture(pattern: &str, flags: RegexFlags) -> Option<R
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn extract_simple_non_greedy(
     pattern: &str,
     flags: RegexFlags,
@@ -1267,6 +1269,7 @@ fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn extract_non_greedy_delimited(
     pattern: &str,
     flags: RegexFlags,
@@ -3918,6 +3921,7 @@ fn match_bounded_seq_from(
 /// Returns true if the pattern contains `{m}` or `{m,n}` outside `[...]` with `m > max_allowed` or `n > max_allowed`.
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn has_large_brace_quant(pattern: &str, max_allowed: usize) -> bool {
     let bytes = pattern.as_bytes();
     let mut i = 0usize;
@@ -3963,6 +3967,7 @@ fn has_large_brace_quant(pattern: &str, max_allowed: usize) -> bool {
 /// because every `^` is followed by a non-empty non-newline atom (so it can never match at EOF after `\n`).
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn can_skip_perl_vm_for_multiline_caret(pattern: &str, flags: RegexFlags) -> bool {
     if !flags.multiline
         || flags.is_ascii_aa()
@@ -4021,6 +4026,7 @@ fn can_skip_perl_vm_for_multiline_caret(pattern: &str, flags: RegexFlags) -> boo
 /// from `MiniProg` to `regex::Regex` / `fancy_regex::Regex` (which don't understand `(?aa...)`).
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn strip_aa_inline_flags(norm: &str) -> std::borrow::Cow<'_, str> {
     if !norm.contains("(?") || !norm.contains('a') {
         return std::borrow::Cow::Borrowed(norm);
@@ -4115,6 +4121,7 @@ fn strip_aa_inline_flags(norm: &str) -> std::borrow::Cow<'_, str> {
 /// - `(?|...)` branch-reset groups -> `(?:...)` + capture-slot remap table
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_named_group_index(pattern: &str, target: &str) -> Option<usize> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -7623,6 +7630,7 @@ fn perl_re_err(msg: &str, pattern: &str, pos: usize) -> String {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_valid_posix_class(name: &str) -> bool {
     matches!(
         name,
@@ -7645,12 +7653,14 @@ fn is_valid_posix_class(name: &str) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_valid_group_name_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_valid_group_name_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
@@ -10286,6 +10296,7 @@ pub struct MatchResult {
 /// while preserving any surrounding inline flags.
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn strip_inline_preserve_flag(pattern: &str) -> (std::borrow::Cow<'_, str>, bool) {
     if !pattern.contains("(?") || !pattern.contains('p') {
         return (std::borrow::Cow::Borrowed(pattern), false);
@@ -10524,6 +10535,7 @@ impl CompiledRegex {
     /// only when the entire pattern is a pure single balanced `(?{ ... })` wrapper.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn compile_static(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
         if let Some(code) = perlrs_frontend::parser::extract_pure_code_eval(pattern) {
             return Ok(Self {
@@ -13685,6 +13697,7 @@ impl CompiledRegex {
     /// stripping trailing empty fields when `limit == 0`).
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn split_perl(&self, text: &str, limit: i64) -> Vec<String> {
         if text.is_empty() && limit <= 0 {
             return Vec::new();

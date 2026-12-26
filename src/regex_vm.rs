@@ -1817,6 +1817,7 @@ pub struct MiniProg {
     named_groups: Vec<(String, usize)>,
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn shift_mini_pcs(insts: &mut [MiniInst], delta: usize) {
     if delta == 0 {
         return;
@@ -1983,6 +1984,7 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
     (min_l, max_l)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn find_direct_cap_range(atom: &[MiniInst]) -> Option<(usize, usize)> {
     let first = match atom.first() {
         Some(MiniInst::SaveStart(g)) => *g,
@@ -2174,6 +2176,7 @@ impl<'a> MiniCompiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_alt(&mut self) -> Option<Vec<MiniInst>> {
         let mut branches = Vec::new();
         branches.push(self.parse_seq()?);
@@ -2205,6 +2208,7 @@ impl<'a> MiniCompiler<'a> {
         Some(out)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_seq(&mut self) -> Option<Vec<MiniInst>> {
         let mut out = Vec::new();
         loop {
@@ -2318,6 +2322,7 @@ impl<'a> MiniCompiler<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_quantified(&mut self) -> Option<Vec<MiniInst>> {
         let atom = self.parse_atom()?;
         self.skip_x_ws();
@@ -2394,6 +2399,7 @@ impl<'a> MiniCompiler<'a> {
         Some(atom)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_atom(&mut self) -> Option<Vec<MiniInst>> {
         self.skip_x_ws();
         if self.pos >= self.bytes.len() {
@@ -6571,6 +6577,9 @@ fn emit_backref_num(out: &mut String, num: usize, next_is_digit: bool) {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_named_backref(
     out: &mut String,
     name: &str,
@@ -6601,6 +6610,9 @@ fn emit_named_backref(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_numbered_backref(
     out: &mut String,
     num: usize,
@@ -6623,6 +6635,9 @@ fn emit_numbered_backref(
 
 /// Expand `\d`, `\w`, `\s`, `\b` to pure ASCII character classes when compiling
 /// ASCII-only `fancy_regex` patterns (avoiding `regex_syntax` Unicode table page-ins).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn expand_ascii_shorthands(norm: &str) -> Option<String> {
     let bytes = norm.as_bytes();
     let mut out = String::with_capacity(norm.len() + 32);
@@ -6900,6 +6915,7 @@ fn strip_pdup_prefix(name: &str) -> &str {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_quantifier_brace(bytes: &[u8], start: usize) -> bool {
     if bytes.get(start) != Some(&b'{') {
         return false;
@@ -6938,6 +6954,7 @@ fn is_quantifier_brace(bytes: &[u8], start: usize) -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_octal_str(raw: &str) -> Option<char> {
     let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
     if cleaned.is_empty() || !cleaned.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
@@ -6949,6 +6966,7 @@ fn parse_octal_str(raw: &str) -> Option<char> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_n_uplus_str(raw: &str) -> Option<char> {
     let inner = raw.trim();
     let hex = inner.strip_prefix("U+")?;
