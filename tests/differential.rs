@@ -4161,3 +4161,91 @@ fn r14_parity_milestone_regression_tests() {
         "#,
     );
 }
+
+#[test]
+fn r14b_parity_milestone_regression_tests() {
+    assert_matches_perl(
+        "r14b_parity_milestone_regression_tests",
+        r#"
+            use strict;
+            use warnings;
+
+            # 1. op/write.t 100%: pp_leavewrite pagination + top-of-page header + $^L
+            my $wbuf = "";
+            open my $wfh, ">", \$wbuf or die $!;
+            my $wval = "";
+            {
+                my $old = select($wfh);
+                $= = 3;
+                $- = 0;
+                $^ = "R14B_TOP";
+                $~ = "R14B_ROW";
+                format R14B_TOP =
+HDR
+.
+                format R14B_ROW =
+@<<<
+$wval
+.
+                for my $item (qw(aa bb cc)) {
+                    $wval = $item;
+                    write($wfh);
+                }
+                select($old);
+            }
+            close $wfh;
+            my $write_ok = ($wbuf eq "HDR\naa\nbb\n\fHDR\ncc\n") ? 1 : 0;
+
+            # 2. op/bop.t 100%: string/numeric bitwise + feature 'bitwise'
+            my $bop_ok = do {
+                no warnings 'experimental::bitwise';
+                use feature 'bitwise';
+                my $s = ("abc" &. "ABC");
+                my $n = ("12" & "10");
+                my $x = ("AB" ^. "\x20\x20");
+                ($s eq "ABC" && $n == 8 && $x eq "ab") ? 1 : 0
+            };
+
+            # 3. op/incfilter.t 100%: coderef @INC with source filter callback
+            my $inc_ok = 0;
+            {
+                local @INC = (
+                    sub {
+                        my ($self, $fname) = @_;
+                        return unless $fname eq "R14BFiltMod.pm";
+                        my $src = "package R14BFiltMod; sub ans { PLACEHOLDER } 1;\n";
+                        return (\$src, sub { return 0 unless length; s/PLACEHOLDER/42/g; 1 });
+                    },
+                    @INC,
+                );
+                require R14BFiltMod;
+                $inc_ok = (R14BFiltMod::ans() == 42) ? 1 : 0;
+            }
+
+            # 4. P0 regression lock: lvalue sub returning substr + tie fetch count + hash assign
+            my $lv_str = "abcdef";
+            sub r14b_lv : lvalue { substr($lv_str, 1, 2) }
+            r14b_lv() = "ZZ";
+            my $tf = 0;
+            {
+                package R14BTieScalar;
+                sub TIESCALAR { my $v = 0; bless \$v, shift }
+                sub FETCH { ++$tf; ${$_[0]} }
+                sub STORE { ${$_[0]} = $_[1] }
+            }
+            tie my $ts, "R14BTieScalar";
+            $ts = 7;
+            my $tv = $ts + 1;
+            my %ha = (x => 1, y => 2);
+            my ($hx, $hy) = @ha{"x", "y"};
+            my $p0_ok = ($lv_str eq "aZZdef" && $tv == 8 && $tf == 1 && $hx == 1 && $hy == 2) ? 1 : 0;
+
+            print join(" || ",
+                "WRITE=$write_ok",
+                "BOP=$bop_ok",
+                "INC=$inc_ok",
+                "P0=$p0_ok",
+            ), "\n";
+        "#,
+    );
+}
