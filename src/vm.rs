@@ -15377,14 +15377,21 @@ impl Vm {
             || crate::regex_vm::has_code_eval_sentinel(eff_pat)
             || flags.keep_pos
         {
-            Rc::new(
-                CompiledRegex::compile_static(eff_pat, flags)
-                    .map_err(|e| self.format_regex_compile_err(e))?,
-            )
+            match CompiledRegex::compile_static(eff_pat, flags) {
+                Ok(r) => Rc::new(r),
+                Err(e) => {
+                    let formatted = self.format_regex_compile_err_for_pat(eff_pat, e);
+                    return Err(self.maybe_emit_re_debug_on_compile_err(&pat, formatted));
+                }
+            }
         } else {
-            self.regex_cache
-                .get_or_compile(eff_pat, flags)
-                .map_err(|e| self.format_regex_compile_err(e))?
+            match self.regex_cache.get_or_compile(eff_pat, flags) {
+                Ok(r) => r,
+                Err(e) => {
+                    let formatted = self.format_regex_compile_err_for_pat(eff_pat, e);
+                    return Err(self.maybe_emit_re_debug_on_compile_err(&pat, formatted));
+                }
+            }
         };
         if rx.raw_code_blocks().is_empty() {
             if let Some(descs) = self.subs[fid]
@@ -15712,6 +15719,21 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn format_regex_compile_err_for_pat(&self, pat: &str, err: String) -> String {
+        if self.current_frame_re_eval_hint() && (pat.contains("(?{") || pat.contains("(??{")) {
+            if let Some(prefix) = err
+                .strip_suffix(" at (eval) line 1.\n")
+                .or_else(|| err.strip_suffix(" at (eval) line 1."))
+            {
+                return format!("{} at (eval 1) line 1.\n", prefix);
+            }
+        }
+        self.format_regex_compile_err(err)
     }
 
     #[cold]
@@ -17552,6 +17574,7 @@ impl Vm {
         let active_rx = g_rx_owned.as_ref().unwrap_or(rx);
         let mut out = String::with_capacity(text.len());
         let mut pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
+        let mut g_pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
         let mut count = 0usize;
         let mut any_repl_tainted = false;
 
@@ -17560,12 +17583,16 @@ impl Vm {
                 break;
             }
             let Some(m) = (if use_native_gpos {
-                active_rx.find_from_with_gpos_ascii(text, 0, pos, None)
+                active_rx.find_from_with_gpos_ascii(text, 0, g_pos, None)
             } else {
                 active_rx.find_from(text, pos)
             }) else {
                 break;
             };
+            let copy_from = if count == 0 { 0 } else { pos };
+            if m.full_span.0 < copy_from {
+                break;
+            }
             self.record_match(text, &m, rx.flags.preserve_match);
             if let Some((_, _, _, cap_tainted)) = taint_ctx {
                 self.last_captures.tainted = cap_tainted;
@@ -17575,7 +17602,7 @@ impl Vm {
                     self.pos_map.insert(pkey, (m.full_span.0, sig));
                 }
             }
-            out.push_str(&text[pos..m.full_span.0]);
+            out.push_str(&text[copy_from..m.full_span.0]);
             for &u in upvals {
                 self.heap.retain_id(u);
             }
@@ -17615,10 +17642,14 @@ impl Vm {
                 }
             } else {
                 pos = m.full_span.1;
+                g_pos = m.full_span.1;
             }
             if !rx.flags.global {
                 break;
             }
+        }
+        if count == 0 {
+            return Ok((text.to_owned(), 0, any_repl_tainted));
         }
         if pos < text.len() {
             out.push_str(&text[pos..]);
@@ -19736,12 +19767,12 @@ impl Vm {
             } else if has_re_eval || crate::regex_vm::has_code_eval_sentinel(eff_pat) {
                 Rc::new(
                     CompiledRegex::compile_with_eval(eff_pat, fl, allow_re_eval || trusted_qr_eval)
-                        .map_err(|e| self.format_regex_compile_err(e))?,
+                        .map_err(|e| self.format_regex_compile_err_for_pat(eff_pat, e))?,
                 )
             } else {
                 self.regex_cache
                     .get_or_compile(eff_pat, fl)
-                    .map_err(|e| self.format_regex_compile_err(e))?
+                    .map_err(|e| self.format_regex_compile_err_for_pat(eff_pat, e))?
             };
             if !Self::is_standalone_qr_string(&pat) {
                 self.maybe_emit_regex_compile_warnings(&pat, fl)?;
@@ -31331,6 +31362,434 @@ impl Vm {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn maybe_emit_re_debug_on_compile_err(&mut self, pat: &str, err: String) -> String {
+        if !self.re_debug {
+            return err;
+        }
+        let mode = self
+            .current_frame_hint_str("re/debug_mode")
+            .unwrap_or_else(|| "ALL".to_owned());
+        let mode_up = mode.to_ascii_uppercase();
+        let want_parse = mode_up.contains("PARSE") || mode_up == "ALL";
+        if want_parse {
+            if let Some(trace) = Self::format_re_debug_parse_trace_cold(pat, true) {
+                let _ = self.write_stderr(trace.as_bytes());
+                return format!("{}Freeing REx: \"{}\"\n", err, pat);
+            }
+        }
+        err
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn format_re_debug_parse_trace_cold(pat: &str, stop_on_unmatched: bool) -> Option<String> {
+        #[derive(Clone)]
+        enum Node {
+            Code(String),
+            NamedGroup { name: String, children: Vec<Node> },
+            RefN(String),
+            Gosub(String),
+            Exact(String),
+        }
+        fn parse_seq_opt(
+            s: &str,
+            pos: &mut usize,
+            in_group: bool,
+            code_count: &mut usize,
+            partial_nodes: &mut Vec<Node>,
+            allow_unclosed: bool,
+        ) -> Option<bool> {
+            let b = s.as_bytes();
+            while *pos < b.len() {
+                if b[*pos] == b')' {
+                    if in_group {
+                        *pos += 1;
+                        return Some(false);
+                    }
+                    return None;
+                }
+                if s[*pos..].starts_with("(?{") {
+                    let start = *pos;
+                    *pos += 3;
+                    let mut depth = 1usize;
+                    while *pos < b.len() && depth > 0 {
+                        match b[*pos] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        *pos += 1;
+                    }
+                    if depth != 0 {
+                        return None;
+                    }
+                    *code_count += 1;
+                    partial_nodes.push(Node::Code(s[start..*pos].to_owned()));
+                } else if s[*pos..].starts_with("(?<") {
+                    let name_start = *pos + 3;
+                    let rel = s[name_start..].find('>')?;
+                    let name = &s[name_start..name_start + rel];
+                    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                        return None;
+                    }
+                    *pos = name_start + rel + 1;
+                    let mut children = Vec::new();
+                    let unclosed = parse_seq_opt(s, pos, true, code_count, &mut children, allow_unclosed)?;
+                    partial_nodes.push(Node::NamedGroup { name: name.to_owned(), children });
+                    if unclosed {
+                        return Some(true);
+                    }
+                } else if s[*pos..].starts_with("(?&") {
+                    let name_start = *pos + 3;
+                    let rel = s[name_start..].find(')')?;
+                    let name = &s[name_start..name_start + rel];
+                    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                        return None;
+                    }
+                    *pos = name_start + rel + 1;
+                    partial_nodes.push(Node::Gosub(name.to_owned()));
+                } else if s[*pos..].starts_with("\\g{") {
+                    let name_start = *pos + 3;
+                    let rel = s[name_start..].find('}')?;
+                    let name = &s[name_start..name_start + rel];
+                    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                        return None;
+                    }
+                    *pos = name_start + rel + 1;
+                    partial_nodes.push(Node::RefN(name.to_owned()));
+                } else if matches!(
+                    b[*pos],
+                    b'(' | b'[' | b']' | b'\\' | b'*' | b'+' | b'?' | b'|' | b'.' | b'^' | b'$' | b'{' | b'}'
+                ) {
+                    return None;
+                } else {
+                    let start = *pos;
+                    while *pos < b.len()
+                        && !matches!(
+                            b[*pos],
+                            b'(' | b')' | b'[' | b']' | b'\\' | b'*' | b'+' | b'?' | b'|' | b'.' | b'^' | b'$' | b'{' | b'}'
+                        )
+                    {
+                        *pos += s[*pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    }
+                    partial_nodes.push(Node::Exact(s[start..*pos].to_owned()));
+                }
+            }
+            if in_group {
+                if allow_unclosed { Some(true) } else { None }
+            } else {
+                Some(false)
+            }
+        }
+
+        let mut pos = 0usize;
+        let mut code_count = 0usize;
+        let mut ast = Vec::new();
+        let unclosed = parse_seq_opt(pat, &mut pos, false, &mut code_count, &mut ast, stop_on_unmatched)?;
+        if stop_on_unmatched != unclosed || ast.is_empty() {
+            return None;
+        }
+
+        fn fmt_slice(rest: &str) -> String {
+            if rest.len() > 14 {
+                let mut take = 11.min(rest.len());
+                while take > 0 && !rest.is_char_boundary(take) {
+                    take -= 1;
+                }
+                format!("<{}>...", &rest[..take])
+            } else {
+                format!("{:<16}", format!("<{}>", rest))
+            }
+        }
+        fn push_line(out: &mut String, slice: &str, node: Option<usize>, indent: usize, msg: &str) {
+            use std::fmt::Write;
+            let s = fmt_slice(slice);
+            let n = match node {
+                Some(k) => format!("{:>4}", k),
+                None => "    ".to_owned(),
+            };
+            let _ = writeln!(out, "{}|{}|  {}{}", s, n, " ".repeat(indent), msg);
+        }
+        fn push_blank_line(out: &mut String, node: Option<usize>, indent: usize, msg: &str) {
+            use std::fmt::Write;
+            let n = match node {
+                Some(k) => format!("{:>4}", k),
+                None => "    ".to_owned(),
+            };
+            let _ = writeln!(out, "                |{}|  {}{}", n, " ".repeat(indent), msg);
+        }
+        fn node_text_len(n: &Node) -> usize {
+            match n {
+                Node::Code(s) => s.len(),
+                Node::NamedGroup { name, children } => {
+                    3 + name.len() + 1 + children.iter().map(node_text_len).sum::<usize>() + 1
+                }
+                Node::RefN(name) => 3 + name.len() + 1,
+                Node::Gosub(name) => 3 + name.len() + 1,
+                Node::Exact(s) => s.len(),
+            }
+        }
+        fn fmt_node_label(
+            n: &str,
+            kind: &str,
+            id: usize,
+            gnum: Option<usize>,
+            start: usize,
+            gosub_target: Option<usize>,
+            known: &FxHashMap<String, (usize, usize)>,
+        ) -> String {
+            match kind {
+                "OPEN" => format!("OPEN{} '{}' ({})", gnum.unwrap_or(id), n, start),
+                "CLOSE" => format!("CLOSE{} '{}' ({})", gnum.unwrap_or(id), n, start),
+                "REFN" => {
+                    if let Some(&(gid, _)) = known.get(n) {
+                        format!("REFN1{} '{}' ({})", gid, n, start)
+                    } else {
+                        format!("REFN0 ({})", start)
+                    }
+                }
+                "EXACT" => format!("EXACT <{}> ({})", n, start),
+                "GOSUB" => format!(
+                    "GOSUB{}[+0:{}] '{}' ({})",
+                    gnum.unwrap_or(id),
+                    gosub_target.unwrap_or(0),
+                    n,
+                    start
+                ),
+                _ => format!("{} ({})", kind, start),
+            }
+        }
+        fn flush_tail(
+            out: &mut String,
+            slice: &str,
+            node: Option<usize>,
+            indent: usize,
+            lines: &[String],
+            arrow: &str,
+        ) {
+            if let Some((first, rest_lines)) = lines.split_first() {
+                if rest_lines.is_empty() {
+                    push_line(out, slice, node, indent, &format!("tail~ {} -> {}", first, arrow));
+                } else {
+                    push_line(out, slice, node, indent, &format!("tail~ {}  ", first));
+                    for (ri, line) in rest_lines.iter().enumerate() {
+                        if ri + 1 == rest_lines.len() {
+                            push_blank_line(out, None, indent + 4, &format!("~ {} -> {}", line, arrow));
+                        } else {
+                            push_blank_line(out, None, indent + 4, &format!("~ {}  ", line));
+                        }
+                    }
+                }
+            }
+        }
+
+        let elem_count = 1 + code_count;
+        let has_code = code_count > 0;
+        let mut out = String::new();
+        use std::fmt::Write;
+        let _ = writeln!(out, "Assembling pattern from {} elements", elem_count);
+        let _ = writeln!(out, "Compiling REx \"{}\"", pat);
+
+        let mut known: FxHashMap<String, (usize, usize)> = FxHashMap::default();
+        let max_passes = if stop_on_unmatched { 1usize } else { 2usize };
+        for pass in 0..max_passes {
+            let _ = writeln!(out, "Starting parse and generation");
+            let mut cur_node = 1usize;
+            let mut next_gid = 1usize;
+            let mut redo = false;
+            let mut top_chain: Vec<String> = Vec::new();
+            let mut first_top_label: Option<String> = None;
+            let mut first_top_pos: Option<usize> = None;
+            let mut rest_idx = 0usize;
+            let mut pending_top_tail: Option<Vec<String>> = None;
+            let mut last_flushed_tail = false;
+
+            push_line(&mut out, &pat[rest_idx..], Some(cur_node), 0, "reg    ");
+            push_blank_line(&mut out, None, 2, "brnc   ");
+
+            for (idx, item) in ast.iter().enumerate() {
+                let item_len = node_text_len(item);
+                let is_last = idx + 1 == ast.len();
+                match item {
+                    Node::Code(code_s) => {
+                        if idx == 0 {
+                            push_blank_line(&mut out, None, 4, "piec   ");
+                            push_blank_line(&mut out, None, 6, "atom   ");
+                            push_line(&mut out, &pat[rest_idx + 1..], None, 8, "reg    ");
+                        }
+                        cur_node += 3;
+                        rest_idx += code_s.len();
+                        last_flushed_tail = false;
+                    }
+                    Node::NamedGroup { name, children } => {
+                        let open_node = cur_node;
+                        let gid = next_gid;
+                        next_gid += 1;
+                        if first_top_pos.is_none() {
+                            first_top_pos = Some(open_node);
+                        }
+                        if idx == 0 || last_flushed_tail {
+                            push_blank_line(&mut out, None, 4, "piec   ");
+                        } else {
+                            push_line(&mut out, &pat[rest_idx..], None, 4, "piec   ");
+                        }
+                        last_flushed_tail = false;
+                        push_blank_line(&mut out, None, 6, "atom   ");
+                        push_line(&mut out, &pat[rest_idx + 1..], None, 8, "reg    ");
+                        if has_code {
+                            push_blank_line(&mut out, None, 10, &format!("Setting open paren #{} to {}", gid, open_node));
+                        }
+                        let open_lbl = fmt_node_label(name, "OPEN", gid, Some(gid), open_node, None, &known);
+                        let mut group_chain = vec![open_lbl.clone()];
+                        let after_header = rest_idx + 3 + name.len() + 1;
+                        cur_node += 2;
+                        let mut child_idx = after_header;
+                        let mut last_br_lbl = String::new();
+                        let mut last_br_pos = cur_node;
+                        for (ci, child) in children.iter().enumerate() {
+                            let clen = node_text_len(child);
+                            match child {
+                                Node::RefN(rn) => {
+                                    if !known.contains_key(rn) {
+                                        redo = true;
+                                    }
+                                    push_line(&mut out, &pat[child_idx..], Some(cur_node), 10, "brnc   ");
+                                    push_blank_line(&mut out, None, 12, "piec   ");
+                                    push_blank_line(&mut out, None, 14, "atom   ");
+                                    let lbl = fmt_node_label(rn, "REFN", gid, None, cur_node, None, &known);
+                                    last_br_lbl = lbl.clone();
+                                    last_br_pos = cur_node;
+                                    group_chain.push(lbl);
+                                    if ci == 0 {
+                                        let next_s = &pat[child_idx + clen..];
+                                        cur_node += 2;
+                                        push_line(&mut out, next_s, Some(cur_node), 10, &format!("tail~ {} -> REFN", open_lbl));
+                                    } else {
+                                        cur_node += 2;
+                                    }
+                                }
+                                Node::Exact(ex) => {
+                                    push_line(&mut out, &pat[child_idx..], Some(cur_node), 10, "brnc   ");
+                                    push_blank_line(&mut out, None, 12, "piec   ");
+                                    push_blank_line(&mut out, None, 14, "atom   ");
+                                    let lbl = fmt_node_label(ex, "EXACT", gid, None, cur_node, None, &known);
+                                    last_br_lbl = lbl.clone();
+                                    last_br_pos = cur_node;
+                                    group_chain.push(lbl);
+                                    if ci == 0 {
+                                        let next_s = &pat[child_idx + clen..];
+                                        cur_node += 2;
+                                        push_line(&mut out, next_s, Some(cur_node), 10, &format!("tail~ {} -> EXACT", open_lbl));
+                                    } else {
+                                        cur_node += 2;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                            child_idx += clen;
+                        }
+                        let close_node = cur_node;
+                        if has_code {
+                            push_blank_line(&mut out, None, 10, &format!("Setting close paren #{} to {}", gid, close_node));
+                        }
+                        let close_lbl = fmt_node_label(name, "CLOSE", gid, Some(gid), close_node, None, &known);
+                        let tie_node = close_node + 2;
+                        push_blank_line(
+                            &mut out,
+                            Some(tie_node),
+                            8,
+                            &format!(
+                                "lsbr~ tying lastbr {} to ender {} offset {}",
+                                last_br_lbl,
+                                close_lbl,
+                                close_node - last_br_pos
+                            ),
+                        );
+                        push_blank_line(&mut out, None, 10, &format!("tail~ {} -> CLOSE", last_br_lbl));
+                        group_chain.push(close_lbl);
+                        if first_top_label.is_none() {
+                            first_top_label = Some(open_lbl);
+                        }
+                        known.insert(name.clone(), (gid, open_node));
+                        top_chain.extend(group_chain.clone());
+                        cur_node = tie_node;
+                        rest_idx = if stop_on_unmatched { pat.len() } else { child_idx + 1 };
+                        if let Some(prev_tail) = pending_top_tail.take() {
+                            flush_tail(&mut out, &pat[rest_idx..], None, 4, &prev_tail, "OPEN");
+                            last_flushed_tail = true;
+                        }
+                        if !is_last && !stop_on_unmatched {
+                            pending_top_tail = Some(group_chain);
+                        }
+                    }
+                    Node::Gosub(target_name) => {
+                        let (tgid, _tnode) = known.get(target_name).copied().unwrap_or((1, 1));
+                        push_blank_line(&mut out, None, 4, "piec   ");
+                        push_blank_line(&mut out, None, 6, "atom   ");
+                        push_line(&mut out, &pat[rest_idx + 1..], None, 8, "reg    ");
+                        let lbl = fmt_node_label(target_name, "GOSUB", tgid, Some(tgid), cur_node, Some(cur_node), &known);
+                        top_chain.push(lbl);
+                        cur_node += 3;
+                        rest_idx += item_len;
+                        if let Some(prev_tail) = pending_top_tail.take() {
+                            flush_tail(&mut out, &pat[rest_idx..], Some(cur_node), 4, &prev_tail, "GOSUB");
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            if stop_on_unmatched {
+                return Some(out);
+            }
+            let end_node = cur_node;
+            if let Some(prev_tail) = pending_top_tail.take() {
+                flush_tail(&mut out, &pat[rest_idx..], Some(end_node), 4, &prev_tail, "END");
+            }
+            if let Some(first_lbl) = first_top_label.as_deref() {
+                let first_pos = first_top_pos.unwrap_or(1);
+                push_blank_line(
+                    &mut out,
+                    Some(end_node + 1),
+                    0,
+                    &format!(
+                        "lsbr~ tying lastbr {} to ender END ({}) offset {}",
+                        first_lbl,
+                        end_node,
+                        end_node - first_pos
+                    ),
+                );
+                if let Some((first, rest_lines)) = top_chain.split_first() {
+                    if rest_lines.is_empty() {
+                        push_blank_line(&mut out, None, 2, &format!("tail~ {} -> END", first));
+                    } else {
+                        push_blank_line(&mut out, None, 2, &format!("tail~ {}  ", first));
+                        for (ri, line) in rest_lines.iter().enumerate() {
+                            if ri + 1 == rest_lines.len() {
+                                push_blank_line(&mut out, None, 6, &format!("~ {} -> END", line));
+                            } else {
+                                push_blank_line(&mut out, None, 6, &format!("~ {}  ", line));
+                            }
+                        }
+                    }
+                }
+            }
+            if redo && pass == 0 {
+                let _ = writeln!(out, "Need to redo parse");
+                let _ = writeln!(out, "Freeing REx: \"{}\"", pat);
+                continue;
+            }
+            let _ = writeln!(out, "Required size {} nodes", end_node);
+            let _ = writeln!(out, "first at 3");
+            let _ = writeln!(out, "Freeing REx: \"{}\"", pat);
+            return Some(out);
+        }
+        Some(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn emit_re_debug(&mut self, pat: &str, flags: RegexFlags, is_utf8: bool, double_compile: bool) {
         let mode = self
             .current_frame_hint_str("re/debug_mode")
@@ -31340,6 +31799,10 @@ impl Vm {
         let want_compile = mode_up.contains("COMPILE") || mode_up == "ALL";
         let mut msg = String::new();
         if want_parse && !want_compile {
+            if let Some(trace) = Self::format_re_debug_parse_trace_cold(pat, false) {
+                let _ = self.write_stderr(trace.as_bytes());
+                return;
+            }
             let _ = std::fmt::Write::write_fmt(
                 &mut msg,
                 format_args!("Assembling pattern from 1 elements\nCompiling REx \"{}\"\nStarting parse and generation\nRequired size 16 nodes\nfirst at 3\nFreeing REx: \"{}\"\n", pat, pat),
@@ -35412,6 +35875,7 @@ fn exec_subst_pure_from(
     };
     let active_rx = g_rx_owned.as_ref().unwrap_or(rx);
     let mut pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
+    let mut g_pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
     let mut count = 0usize;
     let mut last_m: Option<crate::regex_engine::MatchResult> = None;
     let mut out: Option<String> = None;
@@ -35421,13 +35885,16 @@ fn exec_subst_pure_from(
             break;
         }
         let Some(m) = (if use_native_gpos {
-            active_rx.find_from_with_gpos_ascii(text, 0, pos, None)
+            active_rx.find_from_with_gpos_ascii(text, 0, g_pos, None)
         } else {
             active_rx.find_from(text, pos)
         }) else {
             break;
         };
         let copy_from = if count == 0 { 0 } else { pos };
+        if m.full_span.0 < copy_from {
+            break;
+        }
         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         buf.push_str(&text[copy_from..m.full_span.0]);
         let expanded = expand_subst_repl(repl, text, &m);
@@ -35462,6 +35929,7 @@ fn exec_subst_pure_from(
             }
         } else {
             pos = end;
+            g_pos = end;
             if !rx.flags.global {
                 break;
             }
@@ -35875,16 +36343,25 @@ pub fn exec_subst_pure(
     }
     }
 
+    let use_native_gpos = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
     let mut pos = 0usize;
+    let mut g_pos = 0usize;
     let mut count = 0usize;
     let mut last_m: Option<crate::regex_engine::MatchResult> = None;
     let mut out: Option<String> = None;
     let mut alt_branches: Option<Vec<CompiledRegex>> = None;
 
     loop {
-        let Some(m) = rx.find_from(text, pos) else {
+        let Some(m) = (if use_native_gpos {
+            rx.find_from_with_gpos_ascii(text, 0, g_pos, None)
+        } else {
+            rx.find_from(text, pos)
+        }) else {
             break;
         };
+        if m.full_span.0 < pos {
+            break;
+        }
         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         buf.push_str(&text[pos..m.full_span.0]);
         let expanded = expand_subst_repl(repl, text, &m);
@@ -35921,6 +36398,7 @@ pub fn exec_subst_pure(
             }
         } else {
             pos = end;
+            g_pos = end;
             if !rx.flags.global {
                 break;
             }
@@ -38596,21 +39074,25 @@ impl Vm {
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info, false)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
+        let mut g_pos = pos;
         let run_res: Result<(), String> = (|| {
             while pos <= text.len() {
                 let (m_opt, _) = if has_g {
-                    exec_mini_with_eval_gpos_vm(rx, text, 0, pos, &mut hook)?
+                    exec_mini_with_eval_gpos_vm(rx, text, 0, g_pos, &mut hook)?
                 } else {
                     rx.exec_mini_with_eval(text, pos, &mut hook)?
                 };
                 let Some(mm) = m_opt else {
                     break;
                 };
+                let (s, e) = mm.full_span;
+                let copy_from = if count == 0 { 0 } else { pos };
+                if s < copy_from {
+                    break;
+                }
                 if let Some(ref mk) = mm.regmark {
                     hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
                 }
-                let (s, e) = mm.full_span;
-                let copy_from = if count == 0 { 0 } else { pos };
                 out.push_str(&text[copy_from..s]);
                 let m = crate::regex_engine::MatchResult {
                     full_span: mm.full_span,
@@ -38644,6 +39126,7 @@ impl Vm {
                     pos = e + ch_len;
                 } else {
                     pos = e;
+                    g_pos = e;
                 }
             }
             Ok(())
@@ -38708,21 +39191,25 @@ impl Vm {
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_ctx, false)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
+        let mut g_pos = pos;
         let run_res: Result<(), String> = (|| {
             while pos <= text.len() {
                 let (m_opt, _) = if has_g {
-                    exec_mini_with_eval_gpos_vm(rx, text, 0, pos, &mut hook)?
+                    exec_mini_with_eval_gpos_vm(rx, text, 0, g_pos, &mut hook)?
                 } else {
                     rx.exec_mini_with_eval(text, pos, &mut hook)?
                 };
                 let Some(mm) = m_opt else {
                     break;
                 };
+                let (s, e) = mm.full_span;
+                let copy_from = if count == 0 { 0 } else { pos };
+                if s < copy_from {
+                    break;
+                }
                 if let Some(ref mk) = mm.regmark {
                     hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
                 }
-                let (s, e) = mm.full_span;
-                let copy_from = if count == 0 { 0 } else { pos };
                 out.push_str(&text[copy_from..s]);
                 let m = crate::regex_engine::MatchResult {
                     full_span: mm.full_span,
@@ -38774,6 +39261,7 @@ impl Vm {
                     pos = e + ch.len_utf8();
                 } else {
                     pos = e;
+                    g_pos = e;
                 }
             }
             Ok(())

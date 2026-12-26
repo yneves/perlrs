@@ -9972,6 +9972,25 @@ fn fast_match_regex_dyn_op(
     )
 }
 
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn regex_needs_default_utf8_flag(rx: &CompiledRegex, is_ascii: Option<bool>) -> bool {
+    if rx.flags.is_unicode_u()
+        || rx.flags.is_ascii_a()
+        || rx.flags.ascii_aa
+        || rx.flags.is_locale()
+    {
+        return false;
+    }
+    match &rx.backend {
+        RegexBackend::Mini(_) => true,
+        RegexBackend::AsciiFast { .. } | RegexBackend::FastTrailingNl { .. } => {
+            is_ascii != Some(true)
+        }
+        _ => false,
+    }
+}
+
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn fast_match_regex_op(
@@ -10044,6 +10063,9 @@ fn fast_match_regex_op(
                 None
             };
             if !matches!(prev_op, Some(Op::LoadArgElem { .. } | Op::LoadCapture { .. })) {
+                if regex_needs_default_utf8_flag(rx, known_ascii) {
+                    return None;
+                }
                 if let Some(pos_info) = resolve_fast_pos_key(
                     prev_op,
                     regs,
@@ -10374,6 +10396,9 @@ fn fast_match_regex_op(
                 (None, false)
             };
             if let Some(s) = s_opt {
+                if regex_needs_default_utf8_flag(rx, Some(is_ascii)) {
+                    return None;
+                }
                 if let Some(m) = rx.find_from_ascii(s, 0, Some(is_ascii)) {
                     let nc = m.captures.len();
                     if nc > 0 {
@@ -10443,6 +10468,9 @@ fn fast_subst_regex_op(
     let (Some(text_ref), Some(repl_ref)) = (text_opt, repl_opt) else {
         return false;
     };
+    if regex_needs_default_utf8_flag(rx, Some(text_ref.is_ascii())) {
+        return false;
+    }
     let (new_text_opt, count, _) =
         exec_subst_pure(rx, text_ref, repl_ref, false, last_captures);
     let tv = if let Some(new_text) = new_text_opt {
