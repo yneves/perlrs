@@ -240,10 +240,16 @@ fn encode_perl_ext_utf8(cp: u64, out: &mut Vec<u8>) {
         out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
         out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
         out.push((0x80 | (cp & 0x3F)) as u8);
-    } else {
+    } else if cp < 0x10_0000_0000 {
         out.push(0xFE);
         for shift in [30u32, 24, 18, 12, 6, 0] {
             out.push((0x80 | ((cp >> shift) & 0x3F)) as u8);
+        }
+    } else {
+        out.push(0xFF);
+        for shift in [66u32, 60, 54, 48, 42, 36, 30, 24, 18, 12, 6, 0] {
+            let chunk = if shift >= 64 { 0 } else { (cp >> shift) & 0x3F };
+            out.push((0x80 | chunk) as u8);
         }
     }
 }
@@ -255,7 +261,11 @@ fn decode_extended_utf8_sentinels(s: &str) -> Vec<u8> {
         out.extend_from_slice(&rest.as_bytes()[..pos]);
         let at_prefix = &rest[pos..];
         if let Some((cp, byte_len)) = parse_ext_utf8_sentinel(at_prefix) {
-            encode_perl_ext_utf8(cp, &mut out);
+            if (cp & 0xFF00_0000_0000_0000) == 0xFF00_0000_0000_0000 {
+                out.push((cp & 0xFF) as u8);
+            } else {
+                encode_perl_ext_utf8(cp, &mut out);
+            }
             rest = &at_prefix[byte_len..];
             continue;
         }
@@ -1704,7 +1714,11 @@ fn call_builtin_rest(
             if args.len() == 4 {
                 return builtin_select4(vm, &args, ctx);
             }
-            Ok(vm.exec_select1(args.first().copied()))
+            let out = vm.exec_select1(args.first().copied());
+            if !args.is_empty() {
+                vivify_selected_glob_io(vm);
+            }
+            Ok(out)
         }
         BuiltinId::Select4 => builtin_select4(vm, &args, ctx),
         BuiltinId::Getc => {
@@ -2761,6 +2775,22 @@ fn call_builtin_rest(
                     });
                 if is_empty_pat && limit == 0 {
                     vm.list_buf.clear();
+                    if is_cur_bytes_mode(vm) {
+                        let s = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let is_u = crate::stdlib::is_utf8_flagged(vm, str_val);
+                        let raw = perl_str_to_raw_bytes(&s, is_u);
+                        let count = raw.len() as i64;
+                        if ctx == Context::List {
+                            vm.list_buf.reserve(raw.len());
+                            for &b in &raw {
+                                let ch = b as char;
+                                let mut u = [0u8; 4];
+                                let enc = ch.encode_utf8(&mut u);
+                                vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
+                            }
+                        }
+                        return Ok(Value::from_i48_unchecked(count));
+                    }
                     if let Some((b, l)) = str_val.as_small_str() {
                         let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
                         let mut count = 0i64;
@@ -3124,14 +3154,19 @@ fn call_builtin_rest(
             Ok(maybe_taint_result(vm, res, &args))
         }
         BuiltinId::Unpack => {
-            if args.len() < 2 {
+            if args.is_empty() {
                 return Ok(Value::UNDEF);
             }
+            let data_val = if args.len() >= 2 {
+                args[1]
+            } else {
+                vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE)
+            };
             if vm.taint_mode == 0 {
             if let Some((tb, tl)) = args[0].as_small_str() {
                 if tl > 0
                     && tb[..tl].iter().all(|&c| matches!(c, b'C' | b'n' | b'N'))
-                    && !crate::stdlib::is_utf8_flagged(vm, args[1])
+                    && !crate::stdlib::is_utf8_flagged(vm, data_val)
                 {
                     let mut raw = [0u8; 32];
                     let mut rlen = 0usize;
@@ -3147,10 +3182,10 @@ fn call_builtin_rest(
                             rlen += 1;
                         }
                     };
-                    if let Some((sb, sl)) = args[1].as_small_str() {
+                    if let Some((sb, sl)) = data_val.as_small_str() {
                         let s = unsafe { std::str::from_utf8_unchecked(&sb[..sl]) };
                         extract(s);
-                    } else if let Some(sid) = args[1].as_heap() {
+                    } else if let Some(sid) = data_val.as_heap() {
                         if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
                             extract(s.as_str());
                         } else {
@@ -3191,10 +3226,10 @@ fn call_builtin_rest(
             }
             }
             let tmpl = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let data = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let data_is_utf8 = crate::stdlib::is_utf8_flagged(vm, args[1]);
+            let data = data_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let data_is_utf8 = crate::stdlib::is_utf8_flagged(vm, data_val);
             let mut vals = perl_unpack_str(vm, &tmpl, &data, data_is_utf8)?;
-            if vm.taint_mode != 0 && args.iter().any(|&a| vm.is_value_tainted(a)) {
+            if vm.taint_mode != 0 && (args.iter().any(|&a| vm.is_value_tainted(a)) || vm.is_value_tainted(data_val)) {
                 for v in &mut vals {
                     if v.is_defined(&vm.heap) && !vm.is_value_tainted(*v) {
                         let tv = vm.taint_value(*v);
@@ -3385,11 +3420,7 @@ fn call_builtin_rest(
             if let Some(&v) = args.first() {
                 if let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
                     if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
-                        let scalar_sym = vm.interner.intern("SCALAR");
-                        if let Some(res) = call_tied_method_opt(vm, tie_obj, scalar_sym, &[], Context::Scalar) {
-                            return res;
-                        }
-                        return Ok(Value::ZERO);
+                        return tied_hash_scalar_or_firstkey(vm, tie_obj);
                     }
                     if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                         if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
@@ -3430,6 +3461,9 @@ fn call_builtin_rest(
             }
             vm.refresh_errno_hash_if_needed(id);
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
+                if ctx != Context::List && is_builtin_bool_context(vm, false) {
+                    return tied_hash_scalar_or_firstkey(vm, tie_obj);
+                }
                 let mut key_vals = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
                     let mut cur = first_res?;
@@ -3506,6 +3540,9 @@ fn call_builtin_rest(
             }
             vm.refresh_errno_hash_if_needed(id);
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
+                if ctx != Context::List && is_builtin_bool_context(vm, false) {
+                    return tied_hash_scalar_or_firstkey(vm, tie_obj);
+                }
                 let mut val_list = Vec::new();
                 if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
                     let mut cur = first_res?;
@@ -4218,6 +4255,7 @@ fn call_builtin_rest(
             if args.len() < 2 {
                 return Ok(Value::FALSE);
             }
+            check_opendir_handle_conflict(vm, args[0])?;
             let dir = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
             let mut entries = vec![".".to_owned(), "..".to_owned()];
             let rd = match fs::read_dir(&dir) {
@@ -4858,9 +4896,7 @@ fn call_builtin_ext(
             vm.heap.retain(v);
             Ok(v)
         }
-        BuiltinId::Dump => {
-            crate::perlfunc_ext::os_abort();
-        }
+        BuiltinId::Dump => builtin_dump(vm, &args),
         BuiltinId::Import => Ok(Value::ONE),
         BuiltinId::Chown => builtin_chown(vm, &args),
         BuiltinId::Fcntl => builtin_fcntl(vm, &args),
@@ -5229,6 +5265,9 @@ fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         TieTarget::Handle(io_id) => vm.tied_handles.get(&io_id).copied(),
     };
     if let Some(obj) = obj_opt {
+        if is_builtin_bool_context(vm, true) && (vm.overloads.is_empty() || !vm.is_overloaded(obj)) {
+            return Ok(Value::ONE);
+        }
         vm.heap.retain(obj);
         Ok(obj)
     } else {
@@ -5312,17 +5351,7 @@ fn builtin_pipe(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         return Ok(Value::UNDEF);
     }
     for &a in &args[..2] {
-        if let Some(id) = a.as_heap() {
-            if let Some(HeapObj::Ref(tid)) = vm.heap.get(id) {
-                if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(*tid) {
-                    if inner.is_defined(&vm.heap)
-                        && !matches!(inner.as_heap().and_then(|i| vm.heap.get(i)), Some(HeapObj::Io(_) | HeapObj::Glob(_)))
-                    {
-                        return Err("Not a GLOB reference\n".to_owned());
-                    }
-                }
-            }
-        }
+        validate_pipe_fh_arg(vm, a)?;
     }
     match crate::platform::os_pipe() {
         Ok((rfd, wfd)) => {
@@ -5468,6 +5497,9 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 None => Ok(Value::UNDEF),
             };
         }
+        if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer) {
+            return Err(vm.err_at("sysread() isn't allowed on :utf8 handles"));
+        }
     }
     let raw_len = args[2].to_i64(&vm.heap);
     if raw_len < 0 {
@@ -5555,6 +5587,9 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     };
     if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
         return call_tied_syswrite(vm, tie_obj, args);
+    }
+    if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer) {
+        return Err(vm.err_at("syswrite() isn't allowed on :utf8 handles"));
     }
     let (mut sv, mut sv_owned) = read_lvalue_arg_maybe_tied(vm, args[1])?;
     if !vm.overloads.is_empty() && vm.is_overloaded(sv) {
@@ -5997,22 +6032,28 @@ fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
                 heap.alloc_str(raw_bytes_to_perl_str(bytes))
             };
             if let Some(buf) = r_vec {
-                let nv = encode_select_val(&mut vm.heap, buf.as_slice());
-                let sr = store_lvalue_arg_maybe_tied(vm, args[0], nv);
-                vm.heap.release(nv);
-                sr?;
+                if !buf.as_slice().is_empty() {
+                    let nv = encode_select_val(&mut vm.heap, buf.as_slice());
+                    let sr = store_lvalue_arg_maybe_tied(vm, args[0], nv);
+                    vm.heap.release(nv);
+                    sr?;
+                }
             }
             if let Some(buf) = w_vec {
-                let nv = encode_select_val(&mut vm.heap, buf.as_slice());
-                let sr = store_lvalue_arg_maybe_tied(vm, args[1], nv);
-                vm.heap.release(nv);
-                sr?;
+                if !buf.as_slice().is_empty() {
+                    let nv = encode_select_val(&mut vm.heap, buf.as_slice());
+                    let sr = store_lvalue_arg_maybe_tied(vm, args[1], nv);
+                    vm.heap.release(nv);
+                    sr?;
+                }
             }
             if let Some(buf) = e_vec {
-                let nv = encode_select_val(&mut vm.heap, buf.as_slice());
-                let sr = store_lvalue_arg_maybe_tied(vm, args[2], nv);
-                vm.heap.release(nv);
-                sr?;
+                if !buf.as_slice().is_empty() {
+                    let nv = encode_select_val(&mut vm.heap, buf.as_slice());
+                    let sr = store_lvalue_arg_maybe_tied(vm, args[2], nv);
+                    vm.heap.release(nv);
+                    sr?;
+                }
             }
             if ctx == Context::List {
                 vm.list_buf.clear();
@@ -6837,6 +6878,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     {
         return Err(vm.err_at("Modification of a read-only value attempted"));
     }
+    check_open_handle_conflict(vm, args[0])?;
 
     // Detect 2-arg forking pipe (`open(my $fh, "-|")` / `open(my $fh, "|-")`)
     if args.len() == 2 {
@@ -10898,19 +10940,76 @@ fn find_matching_paren(chars: &[char], open_pos: usize) -> usize {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_pack_warning_enabled(vm: &Vm) -> bool {
+    let wmask = vm.caller_warnings_mask(0);
+    if (wmask & crate::bytecode::warn_flags::MISC) != 0
+        && (wmask & crate::bytecode::warn_flags::MISC_OFF) == 0
+    {
+        return true;
+    }
+    let wflag = vm
+        .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
+        .is_truthy(&vm.heap);
+    let Some(wsym) = vm.interner.get("warnings") else {
+        return wflag;
+    };
+    let classify = |b: &crate::bytecode::CompiledSub| -> Option<bool> {
+        for op in &b.ops {
+            if let crate::bytecode::Op::UseModule {
+                negated,
+                mod_sym,
+                has_args,
+            } = *op
+            {
+                if mod_sym == wsym {
+                    if !has_args
+                        || b.const_strs
+                            .iter()
+                            .any(|s| matches!(s.as_str(), "pack" | "misc" | "all"))
+                    {
+                        return Some(!negated);
+                    }
+                }
+            }
+        }
+        None
+    };
+    eval_hint_pragma_at_callsite(vm, wflag, classify)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn emit_pack_warning(vm: &mut Vm, msg: &str) {
+    if is_pack_warning_enabled(vm) {
+        let full = vm.err_at(msg);
+        let _ = vm.emit_runtime_warning(full);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn pack_type_allows_endian(ch: char) -> bool {
+    matches!(
+        ch,
+        's' | 'S' | 'i' | 'I' | 'l' | 'L' | 'q' | 'Q' | 'j' | 'J' | 'f' | 'F' | 'd' | 'D' | 'p'
+            | 'P' | '('
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_pack_mods_checked(
-    vm: &Vm,
+    vm: &mut Vm,
     op_name: &str,
     ch: char,
     chars: &[char],
     i: &mut usize,
     group_endian: PackEndian,
 ) -> VmResult<(PackEndian, bool)> {
-    let allow_endian = matches!(
-        ch,
-        's' | 'S' | 'i' | 'I' | 'l' | 'L' | 'q' | 'Q' | 'j' | 'J' | 'f' | 'F' | 'd' | 'D' | 'p'
-            | 'P' | '('
-    );
+    let allow_endian = pack_type_allows_endian(ch);
     let allow_bang = matches!(
         ch,
         's' | 'S' | 'i' | 'I' | 'l' | 'L' | 'n' | 'N' | 'v' | 'V' | 'x' | 'X' | '.' | '@'
@@ -10940,6 +11039,12 @@ fn parse_pack_mods_checked(
                         op_name
                     )));
                 }
+                if saw_gt {
+                    emit_pack_warning(
+                        vm,
+                        &format!("Duplicate modifier '>' after '{}' in {}", ch, op_name),
+                    );
+                }
                 saw_gt = true;
                 end = PackEndian::Big;
                 *i += 1;
@@ -10963,6 +11068,12 @@ fn parse_pack_mods_checked(
                         op_name
                     )));
                 }
+                if saw_lt {
+                    emit_pack_warning(
+                        vm,
+                        &format!("Duplicate modifier '<' after '{}' in {}", ch, op_name),
+                    );
+                }
                 saw_lt = true;
                 end = PackEndian::Little;
                 *i += 1;
@@ -10973,6 +11084,12 @@ fn parse_pack_mods_checked(
                         "'!' allowed only after types sSiIlLnNvVxX.@ in {}",
                         op_name
                     )));
+                }
+                if bang {
+                    emit_pack_warning(
+                        vm,
+                        &format!("Duplicate modifier '!' after '{}' in {}", ch, op_name),
+                    );
                 }
                 bang = true;
                 *i += 1;
@@ -11045,7 +11162,7 @@ fn find_matching_bracket(chars: &[char], open_pos: usize) -> usize {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn pack_template_byte_len(chars: &[char], base_off: usize) -> usize {
+fn pack_template_byte_len(vm: &Vm, chars: &[char], base_off: usize) -> VmResult<usize> {
     let mut i = 0usize;
     let mut len = 0usize;
     while i < chars.len() {
@@ -11060,20 +11177,23 @@ fn pack_template_byte_len(chars: &[char], base_off: usize) -> usize {
             }
             continue;
         }
+        if ch == '@' {
+            return Err(vm.err_at("Within []-length '@' not allowed"));
+        }
         if ch == '(' {
             let close = find_matching_paren(chars, i);
             let sub = &chars[i..close];
             i = (close + 1).min(chars.len());
             let _ = parse_pack_mods(chars, &mut i);
-            let (_star, count) = parse_pack_count(chars, &mut i);
+            let (_star, count) = parse_pack_count(vm, chars, &mut i)?;
             for _ in 0..count {
-                let sub_len = pack_template_byte_len(sub, base_off + len);
+                let sub_len = pack_template_byte_len(vm, sub, base_off + len)?;
                 len += sub_len;
             }
             continue;
         }
         let (_endian, is_bang) = parse_pack_mods(chars, &mut i);
-        let (_star, count) = parse_pack_count(chars, &mut i);
+        let (_star, count) = parse_pack_count(vm, chars, &mut i)?;
         match ch {
             'c' | 'C' | 'W' | 'a' | 'A' | 'Z' => len += count,
             's' | 'S' | 'n' | 'v' => len += 2 * count,
@@ -11116,20 +11236,19 @@ fn pack_template_byte_len(chars: &[char], base_off: usize) -> usize {
                     len = len.saturating_sub(count);
                 }
             }
-            '@' => len = count,
             _ => {}
         }
     }
-    len
+    Ok(len)
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn parse_pack_count_with_flag(chars: &[char], i: &mut usize) -> (bool, usize, bool) {
+fn parse_pack_count_with_flag(vm: &Vm, chars: &[char], i: &mut usize) -> VmResult<(bool, usize, bool)> {
     if *i < chars.len() && chars[*i] == '*' {
         *i += 1;
-        return (true, 1, true);
+        return Ok((true, 1, true));
     }
     if *i < chars.len() && chars[*i] == '[' {
         let close = find_matching_bracket(chars, *i + 1);
@@ -11145,17 +11264,22 @@ fn parse_pack_count_with_flag(chars: &[char], i: &mut usize) -> (bool, usize, bo
         }
         let trimmed = &inner[s..e];
         if trimmed.len() == 1 && trimmed[0] == '*' {
-            return (true, 1, true);
+            return Ok((true, 1, true));
         }
-        if !trimmed.is_empty() && trimmed.iter().all(|c| c.is_ascii_digit()) {
-            let count = trimmed
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(1);
-            return (false, count, true);
+        if let Some(&first) = trimmed.first() {
+            if first.is_ascii_digit() {
+                if !trimmed.iter().all(|c| c.is_ascii_digit()) {
+                    return Err(vm.err_at("Malformed integer in []"));
+                }
+                let count = trimmed
+                    .iter()
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(1);
+                return Ok((false, count, true));
+            }
         }
-        return (false, pack_template_byte_len(trimmed, 0), true);
+        return Ok((false, pack_template_byte_len(vm, trimmed, 0)?, true));
     }
     let start = *i;
     while *i < chars.len() && chars[*i].is_ascii_digit() {
@@ -11167,50 +11291,65 @@ fn parse_pack_count_with_flag(chars: &[char], i: &mut usize) -> (bool, usize, bo
             .collect::<String>()
             .parse()
             .unwrap_or(1);
-        (false, count, true)
+        Ok((false, count, true))
     } else {
-        (false, 1, false)
+        Ok((false, 1, false))
     }
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn parse_pack_count(chars: &[char], i: &mut usize) -> (bool, usize) {
-    let (star, count, _) = parse_pack_count_with_flag(chars, i);
-    (star, count)
+fn parse_pack_count(vm: &Vm, chars: &[char], i: &mut usize) -> VmResult<(bool, usize)> {
+    let (star, count, _) = parse_pack_count_with_flag(vm, chars, i)?;
+    Ok((star, count))
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn pack_arg_i128(vm: &Vm, ch: char, args: &[Value], ai: &mut usize) -> VmResult<i128> {
-    let val = args.get(*ai).copied().unwrap_or(Value::ZERO);
+fn pack_arg_i128(vm: &mut Vm, ch: char, args: &[Value], ai: &mut usize) -> VmResult<i128> {
+    let raw_val = args.get(*ai).copied().unwrap_or(Value::ZERO);
     *ai += 1;
-    if let Some(iv) = val.as_exact_i128(&vm.heap) {
-        return Ok(iv);
-    }
-    let f = val.to_f64(&vm.heap);
-    if !f.is_finite() {
-        let label = if f.is_nan() {
-            "NaN"
-        } else if f.is_sign_negative() {
-            "-Inf"
-        } else {
-            "Inf"
-        };
-        if ch == 'w' {
-            return Err(vm.err_at_cur_parts("Cannot compress ", label, " in pack"));
+    let mut val = raw_val;
+    let mut val_owned = false;
+    if !vm.overloads.is_empty() && vm.is_overloaded(val) {
+        if let Some(res) = vm.call_unary_overload(val, "0+") {
+            val = res?;
+            val_owned = true;
         }
-        return Err(format!(
-            "Cannot pack {} with '{}' at {} line {}.\n",
-            label,
-            ch,
-            vm.current_file(),
-            vm.current_line()
-        ));
     }
-    Ok(val.to_i64(&vm.heap) as i128)
+    let result = if let Some(iv) = val.as_exact_i128(&vm.heap) {
+        Ok(iv)
+    } else {
+        let f = val.to_f64(&vm.heap);
+        if !f.is_finite() {
+            let label = if f.is_nan() {
+                "NaN"
+            } else if f.is_sign_negative() {
+                "-Inf"
+            } else {
+                "Inf"
+            };
+            if ch == 'w' {
+                Err(vm.err_at_cur_parts("Cannot compress ", label, " in pack"))
+            } else {
+                Err(format!(
+                    "Cannot pack {} with '{}' at {} line {}.\n",
+                    label,
+                    ch,
+                    vm.current_file(),
+                    vm.current_line()
+                ))
+            }
+        } else {
+            Ok(val.to_i64(&vm.heap) as i128)
+        }
+    };
+    if val_owned {
+        vm.heap.release(val);
+    }
+    result
 }
 
 #[cold]
@@ -11477,7 +11616,29 @@ fn encode_ber_f64_large(f: f64, out: &mut Vec<u8>) {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn pack_ber_value(vm: &Vm, val: Value, out: &mut Vec<u8>) -> VmResult<()> {
+fn pack_ber_value(vm: &mut Vm, raw_val: Value, out: &mut Vec<u8>) -> VmResult<()> {
+    let mut val = raw_val;
+    let mut val_owned = false;
+    if !vm.overloads.is_empty() && vm.is_overloaded(val) {
+        if let Some(res) = vm.call_unary_overload(val, "\"\"") {
+            val = res?;
+            val_owned = true;
+        } else if let Some(res) = vm.call_unary_overload(val, "0+") {
+            val = res?;
+            val_owned = true;
+        }
+    }
+    let res = pack_ber_value_inner(vm, val, out);
+    if val_owned {
+        vm.heap.release(val);
+    }
+    res
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn pack_ber_value_inner(vm: &Vm, val: Value, out: &mut Vec<u8>) -> VmResult<()> {
     if let Some(iv) = val.as_exact_i128(&vm.heap) {
         if iv < 0 {
             return Err(vm.err_at("Cannot compress negative numbers in pack"));
@@ -11613,13 +11774,149 @@ fn pack_resolve_str_arg(vm: &mut Vm, v: Value) -> VmResult<(String, bool)> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn pack_template_starts_with_u(chars: &[char]) -> bool {
+    let mut k = 0usize;
+    pack_skip_ws_comments(chars, &mut k);
+    while k < chars.len() && chars[k] == '(' {
+        k += 1;
+        pack_skip_ws_comments(chars, &mut k);
+    }
+    k < chars.len() && chars[k] == 'U'
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_pack_arg_temporary(vm: &Vm, pack_arg_idx: usize) -> bool {
+    use crate::bytecode::Op;
+    let Some(frame) = vm.frames.last() else {
+        return false;
+    };
+    let Some(sub) = vm.subs.get(frame.func_id as usize) else {
+        return false;
+    };
+    let call_ip = frame.ip.saturating_sub(1).min(sub.ops.len());
+    let scan_start = call_ip.saturating_sub(48);
+    let mut clear_ip = scan_start;
+    for k in (scan_start..call_ip).rev() {
+        if matches!(sub.ops[k], Op::ClearList) {
+            clear_ip = k + 1;
+            break;
+        }
+    }
+    let mut push_count = 0usize;
+    let mut target_push_ip = None;
+    let mut src_reg = None;
+    for k in clear_ip..call_ip {
+        match sub.ops[k] {
+            Op::ArrayToList { .. }
+            | Op::CallNamed { .. }
+            | Op::CallValue { .. }
+            | Op::CallMethod { .. }
+            | Op::CallMethodDyn { .. } => {
+                return true;
+            }
+            Op::PushList { src } => {
+                if push_count == pack_arg_idx {
+                    target_push_ip = Some(k);
+                    src_reg = Some(src);
+                    break;
+                }
+                push_count += 1;
+            }
+            Op::PushListFlatten { .. } => {
+                if push_count == pack_arg_idx {
+                    return true;
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+    let Some(push_ip) = target_push_ip else {
+        return false;
+    };
+    let Some(reg) = src_reg else {
+        return false;
+    };
+    let back_start = push_ip.saturating_sub(8);
+    for k in (back_start..push_ip).rev() {
+        match sub.ops[k] {
+            Op::CallNamed { dst, .. }
+            | Op::CallValue { dst, .. }
+            | Op::CallMethod { dst, .. }
+            | Op::CallMethodDyn { dst, .. }
+            | Op::CallBuiltin { dst, .. }
+            | Op::Concat { dst, .. }
+            | Op::Add { dst, .. }
+            | Op::Sub { dst, .. }
+            | Op::Mul { dst, .. }
+            | Op::Div { dst, .. }
+            | Op::LoadConst { dst, .. }
+            | Op::LoadStr { dst, .. }
+                if dst == reg =>
+            {
+                return true;
+            }
+            Op::LoadGlobal { dst, .. }
+            | Op::LoadCell { dst, .. }
+            | Op::LoadUpval { dst, .. }
+            | Op::IndexGet { dst, .. }
+            | Op::Move { dst, .. }
+                if dst == reg =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn push_u0_raw_bytes_to_chars(bytes: &[u8], out_chars: &mut String) {
+    let mut k = 0usize;
+    while k < bytes.len() {
+        match std::str::from_utf8(&bytes[k..]) {
+            Ok(valid) => {
+                out_chars.push_str(valid);
+                break;
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    let valid = unsafe { std::str::from_utf8_unchecked(&bytes[k..k + valid_len]) };
+                    out_chars.push_str(valid);
+                    k += valid_len;
+                }
+                let bad_len = e.error_len().unwrap_or(bytes.len() - k).max(1);
+                for &b in &bytes[k..k + bad_len] {
+                    out_chars.push_str(EXT_UTF8_PREFIX);
+                    use std::fmt::Write as _;
+                    let _ = write!(out_chars, "ff000000000000{:02x}", b);
+                    out_chars.push(EXT_UTF8_SUFFIX);
+                }
+                k += bad_len;
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_pack_str(vm: &mut Vm, tmpl: &str, args: &[Value]) -> VmResult<(String, bool)> {
     let chars: Vec<char> = tmpl.chars().collect();
     let mut out_bytes = Vec::new();
     let mut out_chars = String::new();
     let mut is_utf8 = false;
+    let starts_u = pack_template_starts_with_u(&chars);
     let mut u0_mode = false;
-    let mut c0_mode = false;
+    let mut c0_mode = !starts_u;
+    let mut explicit_c0 = false;
+    let mut warned_comma = false;
     let mut ai = 0usize;
     let mut group_bases = vec![0usize];
     perl_pack_slice(
@@ -11632,6 +11929,8 @@ fn perl_pack_str(vm: &mut Vm, tmpl: &str, args: &[Value]) -> VmResult<(String, b
         &mut is_utf8,
         &mut u0_mode,
         &mut c0_mode,
+        &mut explicit_c0,
+        &mut warned_comma,
         &mut group_bases,
         PackEndian::Native,
         0,
@@ -11670,6 +11969,8 @@ fn perl_pack_slice(
     is_utf8: &mut bool,
     u0_mode: &mut bool,
     c0_mode: &mut bool,
+    explicit_c0: &mut bool,
+    warned_comma: &mut bool,
     group_bases: &mut Vec<usize>,
     group_endian: PackEndian,
     depth: usize,
@@ -11690,6 +11991,13 @@ fn perl_pack_slice(
             }
             continue;
         }
+        if ch == ',' {
+            if !*warned_comma {
+                *warned_comma = true;
+                emit_pack_warning(vm, "Invalid type ',' in pack");
+            }
+            continue;
+        }
         if ch == '/' {
             return Err(vm.err_at("Invalid type '/' in pack"));
         }
@@ -11700,9 +12008,10 @@ fn perl_pack_slice(
             i = (close + 1).min(chars.len());
             let (sub_endian, _) =
                 parse_pack_mods_checked(vm, "pack", '(', chars, &mut i, group_endian)?;
-            let (star, count) = parse_pack_count(chars, &mut i);
+            let (star, count) = parse_pack_count(vm, chars, &mut i)?;
             let saved_u0 = *u0_mode;
             let saved_c0 = *c0_mode;
+            let saved_explicit_c0 = *explicit_c0;
             if star {
                 while *ai < args.len() {
                     let prev_ai = *ai;
@@ -11710,7 +12019,7 @@ fn perl_pack_slice(
                     group_bases.push(sub_base);
                     let res = perl_pack_slice(
                         vm, sub, args, ai, out_bytes, out_chars, is_utf8, u0_mode, c0_mode,
-                        group_bases, sub_endian, depth + 1,
+                        explicit_c0, warned_comma, group_bases, sub_endian, depth + 1,
                     );
                     group_bases.pop();
                     res?;
@@ -11724,7 +12033,7 @@ fn perl_pack_slice(
                     group_bases.push(sub_base);
                     let res = perl_pack_slice(
                         vm, sub, args, ai, out_bytes, out_chars, is_utf8, u0_mode, c0_mode,
-                        group_bases, sub_endian, depth + 1,
+                        explicit_c0, warned_comma, group_bases, sub_endian, depth + 1,
                     );
                     group_bases.pop();
                     res?;
@@ -11732,12 +12041,21 @@ fn perl_pack_slice(
             }
             *u0_mode = saved_u0;
             *c0_mode = saved_c0;
+            *explicit_c0 = saved_explicit_c0;
             continue;
+        }
+        if !matches!(
+            ch,
+            'a' | 'A' | 'Z' | 'b' | 'B' | 'h' | 'H' | 'c' | 'C' | 'W' | 's' | 'S' | 'l' | 'L'
+                | 'i' | 'I' | 'n' | 'N' | 'v' | 'V' | 'q' | 'Q' | 'j' | 'J' | 'f' | 'F' | 'd'
+                | 'D' | 'p' | 'P' | 'u' | 'U' | 'w' | 'x' | 'X' | '@' | '.'
+        ) {
+            return Err(vm.err_at(&format!("Invalid type '{}' in pack", ch)));
         }
 
         let (endian, is_bang) =
             parse_pack_mods_checked(vm, "pack", ch, chars, &mut i, group_endian)?;
-        let (star, count, has_count) = parse_pack_count_with_flag(chars, &mut i);
+        let (star, count, has_count) = parse_pack_count_with_flag(vm, chars, &mut i)?;
 
         // Check for counted prefix `TYPE/ITEM` (allowing optional whitespace before `/`)
         let mut slash_pos = i;
@@ -11756,13 +12074,14 @@ fn perl_pack_slice(
             i += 1;
             let (item_endian, item_bang) =
                 parse_pack_mods_checked(vm, "pack", item_ch, chars, &mut i, group_endian)?;
-            let (item_star, item_count, item_has_count) = parse_pack_count_with_flag(chars, &mut i);
+            let (item_star, item_count, item_has_count) = parse_pack_count_with_flag(vm, chars, &mut i)?;
             let is_string_item = matches!(item_ch, 'a' | 'A' | 'Z' | 'H' | 'h' | 'B' | 'b' | 'u');
             let mut item_bytes = Vec::new();
             let mut item_chars = String::new();
             let mut item_utf8 = false;
             let mut item_u0 = *u0_mode;
             let mut item_c0 = *c0_mode;
+            let mut item_explicit_c0 = *explicit_c0;
             let mut item_bases = vec![0usize];
             let pfx_len: usize;
             if is_string_item {
@@ -11785,6 +12104,8 @@ fn perl_pack_slice(
                     &mut item_utf8,
                     &mut item_u0,
                     &mut item_c0,
+                    &mut item_explicit_c0,
+                    warned_comma,
                     &mut item_bases,
                     group_endian,
                     depth + 1,
@@ -11803,10 +12124,12 @@ fn perl_pack_slice(
                 pfx_len = n_items;
                 if n_items > 0 {
                     let mut synth = vec![item_ch];
-                    match item_endian {
-                        PackEndian::Big => synth.push('>'),
-                        PackEndian::Little => synth.push('<'),
-                        PackEndian::Native => {}
+                    if pack_type_allows_endian(item_ch) {
+                        match item_endian {
+                            PackEndian::Big => synth.push('>'),
+                            PackEndian::Little => synth.push('<'),
+                            PackEndian::Native => {}
+                        }
                     }
                     if item_bang {
                         synth.push('!');
@@ -11824,6 +12147,8 @@ fn perl_pack_slice(
                         &mut item_utf8,
                         &mut item_u0,
                         &mut item_c0,
+                        &mut item_explicit_c0,
+                        warned_comma,
                         &mut item_bases,
                         PackEndian::Native,
                         depth + 1,
@@ -11855,12 +12180,13 @@ fn perl_pack_slice(
         if ch == 'C' && !star && count == 0 {
             *u0_mode = false;
             *c0_mode = true;
+            *explicit_c0 = true;
             continue;
         }
         if ch == 'U' && !star && count == 0 {
             *u0_mode = true;
             *c0_mode = false;
-            promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
+            *explicit_c0 = false;
             continue;
         }
 
@@ -11884,8 +12210,15 @@ fn perl_pack_slice(
             promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
             let limit = if star { args.len().saturating_sub(*ai) } else { count };
             for _ in 0..limit {
-                let cp = pack_arg_i128(vm, ch, args, ai)?.max(0) as u32;
-                out_chars.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                let cp = pack_arg_i128(vm, ch, args, ai)?.max(0) as u64;
+                if cp <= 0x10FFFF && !(0xD800..=0xDFFF).contains(&cp) {
+                    out_chars.push(char::from_u32(cp as u32).unwrap_or('\u{FFFD}'));
+                } else {
+                    out_chars.push_str(EXT_UTF8_PREFIX);
+                    use std::fmt::Write as _;
+                    let _ = write!(out_chars, "{:x}", cp);
+                    out_chars.push(EXT_UTF8_SUFFIX);
+                }
             }
             continue;
         }
@@ -11895,11 +12228,12 @@ fn perl_pack_slice(
             *ai += 1;
             let (s, flagged_u) = pack_resolve_str_arg(vm, v)?;
             let v_utf8 = flagged_u || s.chars().any(|c| (c as u32) > 0xFF);
-            if v_utf8 && !*c0_mode && !*u0_mode {
+            if v_utf8 && !*explicit_c0 && !*u0_mode {
                 promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
             }
             if *u0_mode {
-                let bs = s.into_bytes();
+                promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
+                let bs = perl_str_to_raw_bytes(&s, false);
                 let n = if star {
                     bs.len() + if ch == 'Z' { 1 } else { 0 }
                 } else {
@@ -11913,17 +12247,7 @@ fn perl_pack_slice(
                 for _ in take..n {
                     tmp.push(pad);
                 }
-                if *is_utf8 {
-                    if let Ok(utf_s) = String::from_utf8(tmp.clone()) {
-                        out_chars.push_str(&utf_s);
-                    } else {
-                        for b in tmp {
-                            out_chars.push(b as char);
-                        }
-                    }
-                } else {
-                    out_bytes.extend_from_slice(&tmp);
-                }
+                push_u0_raw_bytes_to_chars(&tmp, out_chars);
             } else if *is_utf8 {
                 let sc: Vec<char> = s.chars().collect();
                 let n = if star {
@@ -12027,7 +12351,7 @@ fn perl_pack_slice(
         }
 
         let mut tmp_bytes = Vec::new();
-        let target: &mut Vec<u8> = if *is_utf8 { &mut tmp_bytes } else { out_bytes };
+        let target: &mut Vec<u8> = if *is_utf8 || *u0_mode { &mut tmp_bytes } else { out_bytes };
 
         match ch {
             'C' | 'c' => {
@@ -12200,6 +12524,9 @@ fn perl_pack_slice(
                 *ai += 1;
                 let (s, _) = pack_resolve_str_arg(vm, v)?;
                 let bs = perl_str_to_raw_bytes(&s, false);
+                if has_count && !star && count > 63 {
+                    emit_pack_warning(vm, "Field too wide in 'u' format in pack");
+                }
                 let line_len = if !has_count || star { 45 } else { count };
                 uuencode_bytes(&bs, line_len, target);
             }
@@ -12212,11 +12539,15 @@ fn perl_pack_slice(
                     count
                 };
                 for _ in 0..limit {
-                    let v = args.get(*ai).copied().unwrap_or(Value::UNDEF);
+                    let arg_pos = *ai;
+                    let v = args.get(arg_pos).copied().unwrap_or(Value::UNDEF);
                     *ai += 1;
                     let handle: usize = if !v.is_defined(&vm.heap) {
                         0
                     } else {
+                        if is_pack_arg_temporary(vm, arg_pos + 1) {
+                            emit_pack_warning(vm, "Attempt to pack pointer to temporary value");
+                        }
                         let (s, _) = pack_resolve_str_arg(vm, v)?;
                         let bs = perl_str_to_raw_bytes(&s, false);
                         PACK_PTR_TABLE.with(|t| {
@@ -12309,9 +12640,14 @@ fn perl_pack_slice(
             }
             _ => {}
         }
-        if *is_utf8 && !tmp_bytes.is_empty() {
-            for b in tmp_bytes {
-                out_chars.push(b as char);
+        if !tmp_bytes.is_empty() {
+            if *u0_mode {
+                promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
+                push_u0_raw_bytes_to_chars(&tmp_bytes, out_chars);
+            } else if *is_utf8 {
+                for b in tmp_bytes {
+                    out_chars.push(b as char);
+                }
             }
         }
     }
@@ -12494,9 +12830,12 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
     let utf8_bytes = ext_utf8.as_deref().unwrap_or_else(|| data.as_bytes());
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let starts_u = pack_template_starts_with_u(&chars);
     let mut u0_mode = is_cur_bytes_mode(vm)
         && (data_is_utf8 || data.chars().any(|c| (c as u32) > 0xFF));
-    let mut c0_mode = false;
+    let mut c0_mode = !u0_mode && !starts_u;
+    let mut explicit_c0 = false;
+    let mut warned_comma = false;
     let mut group_bases = vec![0usize];
     perl_unpack_slice(
         vm,
@@ -12508,6 +12847,8 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
         &mut pos,
         &mut u0_mode,
         &mut c0_mode,
+        &mut explicit_c0,
+        &mut warned_comma,
         &mut out,
         &mut group_bases,
         PackEndian::Native,
@@ -12684,6 +13025,8 @@ fn perl_unpack_slice(
     pos: &mut usize,
     u0_mode: &mut bool,
     c0_mode: &mut bool,
+    explicit_c0: &mut bool,
+    warned_comma: &mut bool,
     out: &mut Vec<Value>,
     group_bases: &mut Vec<usize>,
     group_endian: PackEndian,
@@ -12702,6 +13045,13 @@ fn perl_unpack_slice(
         if ch == '#' {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
+            }
+            continue;
+        }
+        if ch == ',' {
+            if !*warned_comma {
+                *warned_comma = true;
+                emit_pack_warning(vm, "Invalid type ',' in unpack");
             }
             continue;
         }
@@ -12730,11 +13080,11 @@ fn perl_unpack_slice(
                     let close = find_matching_paren(chars, i + 1);
                     i = (close + 1).min(chars.len());
                     let _ = parse_pack_mods(chars, &mut i);
-                    let _ = parse_pack_count(chars, &mut i);
+                    let _ = parse_pack_count(vm, chars, &mut i)?;
                 } else {
                     i += 1;
                     let _ = parse_pack_mods(chars, &mut i);
-                    let _ = parse_pack_count(chars, &mut i);
+                    let _ = parse_pack_count(vm, chars, &mut i)?;
                     let mut sp = i;
                     pack_skip_ws_comments(chars, &mut sp);
                     if sp < chars.len() && chars[sp] == '/' {
@@ -12743,7 +13093,7 @@ fn perl_unpack_slice(
                         if i < chars.len() {
                             i += 1;
                             let _ = parse_pack_mods(chars, &mut i);
-                            let _ = parse_pack_count(chars, &mut i);
+                            let _ = parse_pack_count(vm, chars, &mut i)?;
                         }
                     }
                 }
@@ -12758,12 +13108,19 @@ fn perl_unpack_slice(
                     pos,
                     u0_mode,
                     c0_mode,
+                    explicit_c0,
+                    warned_comma,
                     &mut sub_out,
                     group_bases,
                     group_endian,
                     depth + 1,
                 )?;
-                if matches!(lead_ch, 'B' | 'b') {
+                if lead_ch == 'u' {
+                    for v in sub_out {
+                        vm.heap.release(v);
+                    }
+                    out.push(Value::ZERO);
+                } else if matches!(lead_ch, 'B' | 'b') {
                     let mut bits_sum: u128 = 0;
                     for v in sub_out {
                         let s = v.to_perl_string(&vm.heap, &vm.interner);
@@ -12827,16 +13184,17 @@ fn perl_unpack_slice(
             i = (close + 1).min(chars.len());
             let (sub_endian, _) =
                 parse_pack_mods_checked(vm, "unpack", '(', chars, &mut i, group_endian)?;
-            let (star, count) = parse_pack_count(chars, &mut i);
+            let (star, count) = parse_pack_count(vm, chars, &mut i)?;
             let saved_u0 = *u0_mode;
             let saved_c0 = *c0_mode;
+            let saved_explicit_c0 = *explicit_c0;
             if star {
                 while *pos < bytes.len() {
                     let prev_pos = *pos;
                     group_bases.push(prev_pos);
                     let res = perl_unpack_slice(
                         vm, sub, raw_bytes, utf8_bytes, data_chars, data_is_utf8, pos, u0_mode,
-                        c0_mode, out, group_bases, sub_endian, depth + 1,
+                        c0_mode, explicit_c0, warned_comma, out, group_bases, sub_endian, depth + 1,
                     );
                     group_bases.pop();
                     res?;
@@ -12850,20 +13208,39 @@ fn perl_unpack_slice(
                     group_bases.push(sub_base);
                     let res = perl_unpack_slice(
                         vm, sub, raw_bytes, utf8_bytes, data_chars, data_is_utf8, pos, u0_mode,
-                        c0_mode, out, group_bases, sub_endian, depth + 1,
+                        c0_mode, explicit_c0, warned_comma, out, group_bases, sub_endian, depth + 1,
                     );
                     group_bases.pop();
                     res?;
                 }
             }
+            if *u0_mode != saved_u0 {
+                if saved_u0 {
+                    *pos = data_chars[..(*pos).min(data_chars.len())]
+                        .iter()
+                        .map(|c| c.len_utf8())
+                        .sum();
+                } else {
+                    *pos = utf8_byte_to_char_idx(data_chars, 0, *pos);
+                }
+            }
             *u0_mode = saved_u0;
             *c0_mode = saved_c0;
+            *explicit_c0 = saved_explicit_c0;
             continue;
+        }
+        if !matches!(
+            ch,
+            'a' | 'A' | 'Z' | 'b' | 'B' | 'h' | 'H' | 'c' | 'C' | 'W' | 's' | 'S' | 'l' | 'L'
+                | 'i' | 'I' | 'n' | 'N' | 'v' | 'V' | 'q' | 'Q' | 'j' | 'J' | 'f' | 'F' | 'd'
+                | 'D' | 'p' | 'P' | 'u' | 'U' | 'w' | 'x' | 'X' | '@' | '.'
+        ) {
+            return Err(vm.err_at(&format!("Invalid type '{}' in unpack", ch)));
         }
 
         let (endian, is_bang) =
             parse_pack_mods_checked(vm, "unpack", ch, chars, &mut i, group_endian)?;
-        let (star, count) = parse_pack_count(chars, &mut i);
+        let (star, count) = parse_pack_count(vm, chars, &mut i)?;
 
         // Counted prefix `TYPE/ITEM` (supports whitespace before `/`, `a3/A`, `Z*/A*`, `A/(SL)`, chained `a/a*/a*`)
         let mut slash_pos = i;
@@ -12871,10 +13248,12 @@ fn perl_unpack_slice(
         if slash_pos < chars.len() && chars[slash_pos] == '/' {
             // Unpack the length prefix using `ch`
             let mut pfx_synth = vec![ch];
-            match endian {
-                PackEndian::Big => pfx_synth.push('>'),
-                PackEndian::Little => pfx_synth.push('<'),
-                PackEndian::Native => {}
+            if pack_type_allows_endian(ch) {
+                match endian {
+                    PackEndian::Big => pfx_synth.push('>'),
+                    PackEndian::Little => pfx_synth.push('<'),
+                    PackEndian::Native => {}
+                }
             }
             if is_bang {
                 pfx_synth.push('!');
@@ -12897,6 +13276,8 @@ fn perl_unpack_slice(
                 pos,
                 u0_mode,
                 c0_mode,
+                explicit_c0,
+                warned_comma,
                 &mut pfx_out,
                 group_bases,
                 PackEndian::Native,
@@ -12920,6 +13301,9 @@ fn perl_unpack_slice(
                     return Err(vm.err_at("'/' does not take a repeat count in unpack"));
                 }
                 let Some(item_len) = cur_len else {
+                    if *pos > 0 || depth > 0 {
+                        return Err(vm.err_at("length/code after end of string in unpack"));
+                    }
                     // Consume the item syntax and stop
                     if chars[i] == '(' {
                         let close = find_matching_paren(chars, i + 1);
@@ -12928,7 +13312,7 @@ fn perl_unpack_slice(
                     } else {
                         i += 1;
                         let _ = parse_pack_mods(chars, &mut i);
-                        let _ = parse_pack_count(chars, &mut i);
+                        let _ = parse_pack_count(vm, chars, &mut i)?;
                     }
                     break;
                 };
@@ -12941,25 +13325,37 @@ fn perl_unpack_slice(
                         parse_pack_mods_checked(vm, "unpack", '(', chars, &mut i, group_endian)?;
                     let saved_u0 = *u0_mode;
                     let saved_c0 = *c0_mode;
+                    let saved_explicit_c0 = *explicit_c0;
                     for _ in 0..item_len {
                         let sub_base = *pos;
                         group_bases.push(sub_base);
                         let res = perl_unpack_slice(
                             vm, sub, raw_bytes, utf8_bytes, data_chars, data_is_utf8, pos, u0_mode,
-                            c0_mode, out, group_bases, sub_endian, depth + 1,
+                            c0_mode, explicit_c0, warned_comma, out, group_bases, sub_endian, depth + 1,
                         );
                         group_bases.pop();
                         res?;
                     }
+                    if *u0_mode != saved_u0 {
+                        if saved_u0 {
+                            *pos = data_chars[..(*pos).min(data_chars.len())]
+                                .iter()
+                                .map(|c| c.len_utf8())
+                                .sum();
+                        } else {
+                            *pos = utf8_byte_to_char_idx(data_chars, 0, *pos);
+                        }
+                    }
                     *u0_mode = saved_u0;
                     *c0_mode = saved_c0;
+                    *explicit_c0 = saved_explicit_c0;
                     break;
                 }
                 let item_ch = chars[i];
                 i += 1;
                 let (item_endian, item_bang) =
                     parse_pack_mods_checked(vm, "unpack", item_ch, chars, &mut i, group_endian)?;
-                let (item_star, _item_count) = parse_pack_count(chars, &mut i);
+                let (item_star, _item_count) = parse_pack_count(vm, chars, &mut i)?;
                 let mut next_slash = i;
                 pack_skip_ws_comments(chars, &mut next_slash);
                 let has_chained_slash = next_slash < chars.len() && chars[next_slash] == '/';
@@ -12967,11 +13363,16 @@ fn perl_unpack_slice(
                 if !has_chained_slash && item_star && matches!(item_ch, 'a' | 'A' | 'Z') && *pos + item_len > cur_bytes.len() {
                     return Err(vm.err_at("length/code after end of string in unpack"));
                 }
+                if !has_chained_slash && item_len == 0 && matches!(item_ch, 'C' | 'U') {
+                    break;
+                }
                 let mut synth = vec![item_ch];
-                match item_endian {
-                    PackEndian::Big => synth.push('>'),
-                    PackEndian::Little => synth.push('<'),
-                    PackEndian::Native => {}
+                if pack_type_allows_endian(item_ch) {
+                    match item_endian {
+                        PackEndian::Big => synth.push('>'),
+                        PackEndian::Little => synth.push('<'),
+                        PackEndian::Native => {}
+                    }
                 }
                 if item_bang {
                     synth.push('!');
@@ -12991,6 +13392,8 @@ fn perl_unpack_slice(
                         pos,
                         u0_mode,
                         c0_mode,
+                        explicit_c0,
+                        warned_comma,
                         &mut tmp_out,
                         group_bases,
                         PackEndian::Native,
@@ -13012,6 +13415,8 @@ fn perl_unpack_slice(
                         pos,
                         u0_mode,
                         c0_mode,
+                        explicit_c0,
+                        warned_comma,
                         out,
                         group_bases,
                         PackEndian::Native,
@@ -13024,13 +13429,24 @@ fn perl_unpack_slice(
         }
 
         if ch == 'C' && !star && count == 0 {
+            if *u0_mode {
+                *pos = utf8_byte_to_char_idx(data_chars, 0, *pos);
+            }
             *u0_mode = false;
             *c0_mode = true;
+            *explicit_c0 = true;
             continue;
         }
         if ch == 'U' && !star && count == 0 {
+            if !*u0_mode {
+                *pos = data_chars[..(*pos).min(data_chars.len())]
+                    .iter()
+                    .map(|c| c.len_utf8())
+                    .sum();
+            }
             *u0_mode = true;
             *c0_mode = false;
+            *explicit_c0 = false;
             continue;
         }
 
@@ -13080,9 +13496,7 @@ fn perl_unpack_slice(
                     *pos += slice_chars.len();
                     let mut s: String = slice_chars.iter().collect();
                     if ch == 'A' {
-                        let uni_ws = data_is_utf8
-                            && !*c0_mode
-                            && data_chars.iter().any(|&c| (c as u32) > 0xFF);
+                        let uni_ws = data_is_utf8 && !*explicit_c0;
                         if uni_ws {
                             s = s.trim_end_matches(|c: char| c.is_whitespace() || c == '\0').to_owned();
                         } else {
@@ -14563,7 +14977,7 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
         if tn.is_empty() {
             return Err("Undefined top format \"\"".to_owned());
         }
-        if tn == "STDOUT_TOP" && fh_short_name != "STDOUT" {
+        if tn.ends_with("_TOP") && tn != default_top_name {
             let nv = vm.heap.alloc_str(default_top_name.clone());
             vm.set_global_scalar(SymId::MAIN, caret, nv);
             vm.heap.release(nv);
@@ -14639,24 +15053,28 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
     let mut final_out = String::new();
     let mut top_lines = 0i64;
     if lines_left <= 0 || (body_lines > 0 && lines_left < body_lines) {
-        page_num += 1;
-        let pv = Value::from_i64(page_num, &mut vm.heap);
-        vm.set_global_scalar(SymId::MAIN, pct_sym, pv);
-        vm.heap.release(pv);
-        if page_num > 1 {
-            let ff_v = vm.get_global_scalar(SymId::MAIN, formfeed_sym);
-            if ff_v.is_defined(&vm.heap) {
-                final_out.push_str(&ff_v.to_perl_string(&vm.heap, &vm.interner));
-            } else {
-                final_out.push('\x0c');
-            }
-        }
         if let Some(top_closure) = top_closure_opt {
+            page_num += 1;
+            let pv = Value::from_i64(page_num, &mut vm.heap);
+            vm.set_global_scalar(SymId::MAIN, pct_sym, pv);
+            vm.heap.release(pv);
+            if page_num > 1 {
+                let ff_v = vm.get_global_scalar(SymId::MAIN, formfeed_sym);
+                if ff_v.is_defined(&vm.heap) {
+                    final_out.push_str(&ff_v.to_perl_string(&vm.heap, &vm.interner));
+                } else {
+                    final_out.push('\x0c');
+                }
+            }
             let top_rendered = vm.call_value(top_closure, Vec::new(), Context::Scalar)?;
             let top_str = top_rendered.to_perl_string(&vm.heap, &vm.interner).into_owned();
             vm.heap.release(top_rendered);
             top_lines = top_str.bytes().filter(|&b| b == b'\n').count() as i64;
             final_out.push_str(&top_str);
+        } else if vm.get_global_scalar(SymId::MAIN, pct_sym).is_undef() {
+            let pv = Value::from_i64(page_num, &mut vm.heap);
+            vm.set_global_scalar(SymId::MAIN, pct_sym, pv);
+            vm.heap.release(pv);
         }
         lines_left = (lines_per_page - top_lines - body_lines).max(0);
     } else {
@@ -15125,7 +15543,7 @@ fn builtin_readpipe(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value
 /// Format: `\n`-separated records of `name\tproto`, where `proto == "\x01"` denotes `undef`.
 const CORE_PROTOS: &str = concat!(
     "__FILE__\t\n__LINE__\t\n__PACKAGE__\t\n__DATA__\t\x01\n__END__\t\x01\n__SUB__\t\n",
-    "AUTOLOAD\t\x01\nBEGIN\t\x01\nCHECK\t\x01\nCORE\t\x01\nDESTROY\t\x01\nEND\t\x01\nINIT\t\x01\nUNITCHECK\t\x01\n",
+    "AUTOLOAD\t\x01\nBEGIN\t\x01\nCHECK\t\x01\nDESTROY\t\x01\nEND\t\x01\nINIT\t\x01\nUNITCHECK\t\x01\n",
     "abs\t_\naccept\t**\nalarm\t_\nand\t\x01\natan2\t$$\nbind\t*$\nbinmode\t*;$\n",
     "bless\t$;$\nbreak\t\ncaller\t;$\ncatch\t\x01\nchdir\t;$\nchmod\t@\nchomp\t\x01\nchop\t\x01\n",
     "chown\t@\nchr\t_\nchroot\t_\nclose\t;*\nclosedir\t*\ncmp\t\x01\nconnect\t*$\n",
@@ -15211,10 +15629,336 @@ fn builtin_prototype(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             };
         }
     }
-    match vm.get_sub_proto(arg) {
+    match vm.get_sub_proto(arg).or_else(|| find_stub_sub_proto(vm, arg)) {
         Some(p) => Ok(vm.heap.alloc_str(p)),
         None => Ok(Value::UNDEF),
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn find_stub_sub_proto(vm: &Vm, arg: Value) -> Option<String> {
+    if let Some((b, l)) = arg.as_small_str() {
+        let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        return find_stub_sub_proto_by_name(vm, name);
+    }
+    let mut cur = arg;
+    for _ in 0..8 {
+        let id = cur.as_heap()?;
+        match vm.heap.get(id)? {
+            HeapObj::Closure { func_id: u32::MAX, package, .. } => {
+                let target_val = Value::from_heap(id);
+                for (&(gpkg, gsym), &gid) in &vm.stashes {
+                    if gpkg == *package {
+                        if let Some(HeapObj::Glob(g)) = vm.heap.get(gid) {
+                            if g.code == Some(target_val) {
+                                return vm.sub_proto_cache.get(&(gpkg, gsym)).cloned();
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            HeapObj::Ref(tid) => cur = Value::from_heap(*tid),
+            HeapObj::WeakRef(tid, gen) if vm.heap.is_alive_gen(*tid, *gen) => {
+                cur = Value::from_heap(*tid);
+            }
+            HeapObj::ScalarCell(inner) => cur = *inner,
+            HeapObj::Str(name) => return find_stub_sub_proto_by_name(vm, name),
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn find_stub_sub_proto_by_name(vm: &Vm, name: &str) -> Option<String> {
+    let (pkg, short) = if let Some(pos) = name.rfind("::") {
+        let p = &name[..pos];
+        let s = &name[pos + 2..];
+        let psym = if p.is_empty() {
+            SymId::MAIN
+        } else {
+            vm.interner.get(p)?
+        };
+        (psym, vm.interner.get(s)?)
+    } else {
+        (vm.current_package(), vm.interner.get(name)?)
+    };
+    let (found_pkg, cv) = if let Some(cv) = vm.find_sub_in_pkg(pkg, short) {
+        (pkg, cv)
+    } else if !name.contains("::") {
+        (SymId::MAIN, vm.find_sub_in_pkg(SymId::MAIN, short)?)
+    } else {
+        return None;
+    };
+    if let Some(cid) = cv.as_heap() {
+        if matches!(vm.heap.get(cid), Some(HeapObj::Closure { func_id: u32::MAX, .. })) {
+            return vm.sub_proto_cache.get(&(found_pkg, short)).cloned();
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn vivify_selected_glob_io(vm: &mut Vm) {
+    let Some(ret) = vm.selected_fh_ret else {
+        return;
+    };
+    let Some(gid) = extract_glob_gc_id(vm, ret) else {
+        return;
+    };
+    let needs_io = matches!(vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.io.is_none());
+    if !needs_io {
+        return;
+    }
+    let mut io = IoObj::from_in_memory_read(Vec::new());
+    io.inner = IoInner::Closed;
+    let io_id = vm.heap.alloc_io(io);
+    set_glob_obj_io(vm, gid, io_id);
+    vm.selected_fh = Some(io_id);
+    vm.heap.release_id(io_id);
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn tied_hash_scalar_or_firstkey(vm: &mut Vm, tie_obj: Value) -> VmResult<Value> {
+    let scalar_sym = vm.interner.intern("SCALAR");
+    if let Some(res) = call_tied_method_opt(vm, tie_obj, scalar_sym, &[], Context::Scalar) {
+        return res;
+    }
+    if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
+        let first = first_res?;
+        let has_any = first.is_defined(&vm.heap);
+        vm.heap.release(first);
+        return Ok(if has_any { Value::ONE } else { Value::ZERO });
+    }
+    Ok(Value::ZERO)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_builtin_bool_context(vm: &Vm, strict_discard: bool) -> bool {
+    use crate::bytecode::Op;
+    let Some(frame) = vm.frames.last() else {
+        return false;
+    };
+    let Some(sub) = vm.subs.get(frame.func_id as usize) else {
+        return false;
+    };
+    let call_ip = frame.ip.saturating_sub(1);
+    let Some(Op::CallBuiltin { dst, .. }) = sub.ops.get(call_ip).copied() else {
+        return false;
+    };
+    match sub.ops.get(frame.ip).copied() {
+        Some(Op::Not { src, .. }) if src == dst => true,
+        Some(Op::JumpIfFalse { cond, .. }) if cond == dst => {
+            if !strict_discard {
+                return true;
+            }
+            !matches!(
+                sub.ops.get(frame.ip + 1),
+                Some(Op::Move { src, .. } | Op::StoreCell { src, .. } | Op::StoreGlobal { src, .. })
+                    if *src == dst
+            )
+        }
+        Some(Op::Move { src, .. }) if src == dst => matches!(
+            sub.ops.get(frame.ip + 1).copied(),
+            Some(Op::JumpIfFalse { cond, .. } | Op::JumpIfTrue { cond, .. }) if cond == dst
+        ),
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn infer_fh_conflict_name(vm: &Vm, fh_arg: Value) -> String {
+    if let Some((b, l)) = fh_arg.as_small_str() {
+        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        let clean = s.strip_prefix("*main::").or_else(|| s.strip_prefix('*')).unwrap_or(s);
+        return clean.to_owned();
+    }
+    if let Some(id) = fh_arg.as_heap() {
+        match vm.heap.get(id) {
+            Some(HeapObj::Str(s)) => {
+                let clean = s.strip_prefix("*main::").or_else(|| s.strip_prefix('*')).unwrap_or(s);
+                return clean.to_owned();
+            }
+            Some(HeapObj::Glob(g)) if g.name != SymId::EMPTY => {
+                return vm.interner.resolve(g.name).to_owned();
+            }
+            Some(HeapObj::Ref(tid)) => {
+                if let Some(HeapObj::Glob(g)) = vm.heap.get(*tid) {
+                    if g.name != SymId::EMPTY {
+                        return vm.interner.resolve(g.name).to_owned();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(vname) = infer_fh_arg_var_name(vm, 0) {
+        return vname;
+    }
+    if let Some(vname) = infer_uninit_print_arg_name(vm, 0) {
+        return vname;
+    }
+    fh_arg.to_perl_string(&vm.heap, &vm.interner).into_owned()
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn infer_fh_arg_var_name(vm: &Vm, arg_idx: usize) -> Option<String> {
+    use crate::bytecode::{GlobalSigil, Op};
+    let frame = vm.frames.last()?;
+    let sub = vm.subs.get(frame.func_id as usize)?;
+    let call_ip = frame.ip.saturating_sub(1).min(sub.ops.len());
+    let scan_start = call_ip.saturating_sub(32);
+    let mut clear_ip = scan_start;
+    for k in (scan_start..call_ip).rev() {
+        if matches!(sub.ops[k], Op::ClearList) {
+            clear_ip = k + 1;
+            break;
+        }
+    }
+    let mut push_count = 0usize;
+    let mut target_push_ip = None;
+    let mut src_reg = None;
+    for k in clear_ip..call_ip {
+        match sub.ops[k] {
+            Op::PushList { src } => {
+                if push_count == arg_idx {
+                    target_push_ip = Some(k);
+                    src_reg = Some(src);
+                    break;
+                }
+                push_count += 1;
+            }
+            Op::PushListFlatten { .. } => return None,
+            _ => {}
+        }
+    }
+    let push_ip = target_push_ip?;
+    let mut reg = src_reg?;
+    let back_start = push_ip.saturating_sub(8);
+    for k in (back_start..push_ip).rev() {
+        match sub.ops[k] {
+            Op::GetGlobalContainer { dst, sigil: GlobalSigil::Scalar, pkg, name }
+            | Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name }
+                if dst == reg =>
+            {
+                let n = vm.interner.resolve(name);
+                if pkg == SymId::MAIN || pkg == frame.package {
+                    return Some(format!("${}", n));
+                }
+                return Some(format!("${}::{}", vm.interner.resolve(pkg), n));
+            }
+            Op::Move { dst, src }
+            | Op::LoadCell { dst, cell: src }
+            | Op::MakeRef { dst, src }
+                if dst == reg =>
+            {
+                reg = src;
+            }
+            _ => {}
+        }
+    }
+    if let Some(names) = sub.local_var_names.as_deref() {
+        if let Some((_, n)) = names.iter().rev().find(|(r, _)| *r == reg) {
+            return Some(format!("${}", n));
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_open_handle_conflict(vm: &Vm, fh_arg: Value) -> VmResult<()> {
+    if let Some(io_id) = resolve_io_id_ext(vm, fh_arg) {
+        if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::DirRead(_, _))) {
+            let name = infer_fh_conflict_name(vm, fh_arg);
+            return Err(vm.err_at_cur_parts(
+                "Cannot open ",
+                &name,
+                " as a filehandle: it is already open as a dirhandle",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_opendir_handle_conflict(vm: &Vm, fh_arg: Value) -> VmResult<()> {
+    if let Some(io_id) = resolve_io_id_ext(vm, fh_arg) {
+        if matches!(
+            vm.heap.get(io_id),
+            Some(HeapObj::Io(io)) if !matches!(io.inner, IoInner::DirRead(_, _) | IoInner::Closed)
+        ) {
+            let name = infer_fh_conflict_name(vm, fh_arg);
+            return Err(vm.err_at_cur_parts(
+                "Cannot open ",
+                &name,
+                " as a dirhandle: it is already open as a filehandle",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn validate_pipe_fh_arg(vm: &Vm, a: Value) -> VmResult<()> {
+    if a.is_undef() {
+        return Err(vm.err_at("Bad symbol for filehandle"));
+    }
+    if let Some((_, 0)) = a.as_small_str() {
+        return Err(vm.err_at("Bad symbol for filehandle"));
+    }
+    if let Some(id) = a.as_heap() {
+        match vm.heap.get(id) {
+            Some(HeapObj::Str(s)) if s.is_empty() => {
+                return Err(vm.err_at("Bad symbol for filehandle"));
+            }
+            Some(HeapObj::Ref(tid)) => {
+                if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(*tid) {
+                    if inner.is_defined(&vm.heap)
+                        && !matches!(
+                            inner.as_heap().and_then(|i| vm.heap.get(i)),
+                            Some(HeapObj::Io(_) | HeapObj::Glob(_))
+                        )
+                    {
+                        return Err("Not a GLOB reference\n".to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn builtin_dump(vm: &Vm, args: &[Value]) -> VmResult<Value> {
+    if let Some(&lbl_val) = args.first() {
+        let lbl = lbl_val.to_perl_string(&vm.heap, &vm.interner);
+        return Err(vm.err_at_cur_parts("Can't find label ", &lbl, ""));
+    }
+    Err(vm.err_at("dump() must be written as CORE::dump() as of Perl 5.30"))
 }
 
 #[cold]
