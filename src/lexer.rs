@@ -5656,19 +5656,26 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 }
                 continue;
             }
-            // $#arr interpolation
+            // $#arr, $#-, $#+ interpolation
             if next == '#'
                 && i + 2 < chars.len()
-                && (chars[i + 2].is_ascii_alphabetic() || chars[i + 2] == '_')
+                && (chars[i + 2].is_ascii_alphabetic()
+                    || chars[i + 2] == '_'
+                    || matches!(chars[i + 2], '-' | '+'))
             {
                 if !lit.is_empty() {
                     parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
                 }
                 i += 2;
                 let mut name = String::new();
-                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                if matches!(chars[i], '-' | '+') {
                     name.push(chars[i]);
                     i += 1;
+                } else {
+                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                        name.push(chars[i]);
+                        i += 1;
+                    }
                 }
                 parts.push(RawInterpPart::ExprCode(format!("$#{}", name)));
                 continue;

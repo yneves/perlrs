@@ -10806,6 +10806,25 @@ impl Parser {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn map_bad_evalled_subst_err(&self, err: String, base_line: u32) -> String {
+        if err.contains("near unexpected token RBrace") || err.ends_with(", got RBrace") {
+            let line = err
+                .rsplit_once(" line ")
+                .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(base_line);
+            format!(
+                "Bad evalled substitution pattern at {} line {}.",
+                self.current_file, line
+            )
+        } else {
+            err
+        }
+    }
+
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn make_subst_lit(
@@ -10833,7 +10852,9 @@ impl Parser {
                     line: base_line,
                 }
             } else {
-                let mut stmts = self.parse_sub_source_with_context(&replace, base_line)?;
+                let mut stmts = self
+                    .parse_sub_source_with_context(&replace, base_line)
+                    .map_err(|err| self.map_bad_evalled_subst_err(err, base_line))?;
                 if stmts.len() == 1 {
                     if let StmtKind::Expr(e) = stmts.remove(0).kind {
                         e
