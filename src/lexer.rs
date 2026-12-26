@@ -8967,17 +8967,12 @@ fn re_code_scan_bare_regex(bytes: &[u8], slash_pos: usize) -> Option<usize> {
     None
 }
 
-/// Scans a balanced `(?{ ... })` or `(??{ ... })` Perl code block starting at the
-/// opening `{` byte offset `brace_pos`. Returns `Ok((close_brace, close_paren))`
-/// where `close_paren == close_brace + 1` and `bytes[close_paren] == b')'`.
+/// Scans a balanced `{ ... }` Perl code block starting at `brace_pos`.
+/// Returns `Some(close_brace)` when a matching `}` is found, respecting
+/// comments, strings, bare regexes, and quote-like operators.
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
-pub fn scan_re_code_block_brace(
-    bytes: &[u8],
-    brace_pos: usize,
-    outer_line: u32,
-    is_postponed: bool,
-) -> Result<(usize, usize), String> {
+fn scan_re_balanced_brace(bytes: &[u8], brace_pos: usize) -> Option<usize> {
     let mut i = brace_pos + 1;
     let mut depth = 1usize;
     while i < bytes.len() {
@@ -9037,17 +9032,34 @@ pub fn scan_re_code_block_brace(
         } else if b == b'}' {
             depth -= 1;
             if depth == 0 {
-                if bytes.get(i + 1) == Some(&b')') {
-                    return Ok((i, i + 1));
-                }
-                return Err(format!(
-                    "Sequence ({}{{...}}) not terminated with ')' at - line {}.",
-                    if is_postponed { "??" } else { "?" },
-                    outer_line
-                ));
+                return Some(i);
             }
         }
         i += 1;
+    }
+    None
+}
+
+/// Scans a balanced `(?{ ... })` or `(??{ ... })` Perl code block starting at the
+/// opening `{` byte offset `brace_pos`. Returns `Ok((close_brace, close_paren))`
+/// where `close_paren == close_brace + 1` and `bytes[close_paren] == b')'`.
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn scan_re_code_block_brace(
+    bytes: &[u8],
+    brace_pos: usize,
+    outer_line: u32,
+    is_postponed: bool,
+) -> Result<(usize, usize), String> {
+    if let Some(close_brace) = scan_re_balanced_brace(bytes, brace_pos) {
+        if bytes.get(close_brace + 1) == Some(&b')') {
+            return Ok((close_brace, close_brace + 1));
+        }
+        return Err(format!(
+            "Sequence ({}{{...}}) not terminated with ')' at - line {}.",
+            if is_postponed { "??" } else { "?" },
+            outer_line
+        ));
     }
     Err(format!(
         "Missing right curly or square bracket at - line {}, within pattern\nExecution of - aborted due to compilation errors.",
@@ -9226,6 +9238,17 @@ pub fn find_re_code_blocks(
         if b == b'[' {
             i = re_skip_char_class(bytes, i, &mut line_offset);
             continue;
+        }
+        if interpolate && matches!(b, b'$' | b'@') && bytes.get(i + 1) == Some(&b'{') {
+            if let Some(close_brace) = scan_re_balanced_brace(bytes, i + 1) {
+                let nl_in_interp = bytes[i + 1..=close_brace]
+                    .iter()
+                    .filter(|&&c| c == b'\n')
+                    .count() as u32;
+                line_offset = line_offset.saturating_add(nl_in_interp);
+                i = close_brace + 1;
+                continue;
+            }
         }
         if b == b'(' {
             if bytes.get(i + 1) == Some(&b'?') {
@@ -9512,6 +9535,32 @@ mod re_code_block_tests {
         assert!(err3.contains("Missing right curly or square bracket"), "got {err3}");
         let err4 = find_re_code_blocks("a(?{{1}+", "", true, 1).unwrap_err();
         assert!(err4.contains("Missing right curly or square bracket"), "got {err4}");
+    }
+
+    #[test]
+    fn skips_interp_blocks_in_find_re_code_blocks() {
+        let skipped = [
+            r#"b${\do { package baz; qr|(?{ $::pack = __PACKAGE__ })a| }}"#,
+            r#"b${\do { use re "/i"; qr|(?{ $::re = qr-- })a| }}"#,
+            r#"${\'(?{ $::pack = __PACKAGE__ })a'}"#,
+            r#"@{[ qr/(?{ 1 })a/ ]}"#,
+            r#"${\do { my $x = '}'; qr|(?{ 2 })a| }}"#,
+        ];
+        for pat in skipped {
+            let spans = find_re_code_blocks(pat, "", true, 1)
+                .unwrap_or_else(|e| panic!("unexpected err on {pat}: {e}"));
+            assert!(spans.is_empty(), "expected no spans for {pat}, got {spans:?}");
+        }
+        // After an interpolated block, a subsequent literal code block IS found with right line offset
+        let pat = "b${\ndo { package baz; qr|(?{ 1 })a| }\n}(?{ 2 })";
+        let spans = find_re_code_blocks(pat, "", true, 10).unwrap();
+        assert_eq!(spans.len(), 1, "got {spans:?}");
+        assert_eq!(&pat[spans[0].start..spans[0].end], "(?{ 2 })");
+        assert_eq!(spans[0].line_offset, 2);
+        // With interpolate == false (e.g. m'...'), ${...} does NOT suppress a literal (?{...})
+        let pat_no_interp = r#"${\do { qr|(?{ 1 })a| }}"#;
+        let spans_no_interp = find_re_code_blocks(pat_no_interp, "", false, 1).unwrap();
+        assert_eq!(spans_no_interp.len(), 1, "got {spans_no_interp:?}");
     }
 
     #[test]
