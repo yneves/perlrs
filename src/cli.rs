@@ -1763,6 +1763,7 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
 
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     crate::stdlib::ensure_hooks();
+    crate::stdlib::install_io_file_autoload(vm);
     let mut arg_idx = 0usize;
     let mut switch_syms: Vec<SymId> = Vec::new();
     if cfg.switch_vars {

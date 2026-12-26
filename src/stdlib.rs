@@ -149,6 +149,100 @@ pub fn is_utf8_flagged(vm: &Vm, v: Value) -> bool {
     false
 }
 
+/// Install a lazy `IO::File::AUTOLOAD` bootstrapper so calling methods on
+/// blessed `IO::File` handles (e.g. `*STDOUT{IO}->autoflush`) auto-loads
+/// `IO::File` / `IO::Handle` on first use without polluting `%INC` or setting
+/// `heap.has_any_destroy`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn install_io_file_autoload(vm: &mut Vm) {
+    let io_pkg = vm.interner.intern("IO::File");
+    if vm.find_sub_in_pkg(io_pkg, SymId::AUTOLOAD).is_some() {
+        return;
+    }
+    let had_destroy = vm.heap.has_any_destroy;
+    vm.register_native_sub(io_pkg, SymId::AUTOLOAD, io_file_autoload);
+    vm.heap.has_any_destroy = had_destroy;
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn clear_bootstrap_io_file_autoload(vm: &mut Vm) {
+    let io_pkg = vm.interner.intern("IO::File");
+    let Some(&gid) = vm.stashes.get(&(io_pkg, SymId::AUTOLOAD)) else {
+        return;
+    };
+    let is_bootstrap = match vm.heap.get(gid) {
+        Some(HeapObj::Glob(g)) => g.code.and_then(|v| v.as_heap()).is_some_and(|cid| {
+            if let Some(HeapObj::Closure { func_id, .. }) = vm.heap.get(cid) {
+                if (*func_id & 0x8000_0000) != 0 {
+                    let idx = (*func_id & 0x7FFF_FFFF) as usize;
+                    matches!(
+                        vm.native_entries.get(idx),
+                        Some(SubEntry::Native(f)) if (*f as usize) == (io_file_autoload as usize)
+                    )
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }),
+        _ => false,
+    };
+    if is_bootstrap {
+        let old = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(gid) {
+            g.code.take()
+        } else {
+            None
+        };
+        if let Some(o) = old {
+            vm.heap.release(o);
+        }
+        vm.bump_pkg_gen(io_pkg);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn io_file_autoload(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let io_pkg = vm.interner.intern("IO::File");
+    let full = vm.get_global_scalar_str(io_pkg, SymId::AUTOLOAD);
+    let (target_pkg_str, method_name) = full
+        .rsplit_once("::")
+        .unwrap_or(("IO::File", full.as_str()));
+    if matches!(method_name, "DESTROY" | "import" | "unimport") {
+        return Ok(Value::UNDEF);
+    }
+    clear_bootstrap_io_file_autoload(vm);
+    require_module(vm, "IO::File")?;
+    let target_pkg = vm.interner.intern(target_pkg_str);
+    let method_sym = vm.interner.intern(method_name);
+    let mro = vm.linear_isa(target_pkg);
+    let callee_opt = mro
+        .iter()
+        .find_map(|&cls| vm.find_sub_in_pkg(cls, method_sym));
+    if let Some(callee) = callee_opt {
+        for &a in &args {
+            vm.heap.retain(a);
+        }
+        vm.heap.retain(callee);
+        let res = vm.call_value(callee, args, ctx);
+        vm.heap.release(callee);
+        return res;
+    }
+    Err(format!(
+        "Can't locate object method \"{}\" via package \"{}\" at {} line {}.\n",
+        method_name,
+        target_pkg_str,
+        vm.current_file(),
+        vm.current_line()
+    ))
+}
+
 /// Load a module via `use` / `no` / `require`.
 #[cold]
 #[inline(never)]
@@ -2556,6 +2650,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "IO::Handle" | "IO::File" | "FileHandle" => {
+            clear_bootstrap_io_file_autoload(vm);
             let _ = vm.run_source_in_file(
                 r#"
                 package IO::Handle;
@@ -8674,6 +8769,7 @@ struct FilterStream {
     source: FilterSource,
     base_pending: String,
     base_eof: bool,
+    inc_residual_flush: bool,
     layers: Vec<FilterLayer>,
     /// Index of the filter layer currently executing (`layers.len()` when
     /// pulling from the top of the stack; decremented as each layer calls
@@ -8724,10 +8820,12 @@ pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
     let key = vm as *const Vm as usize;
     let lines = split_lines_deque(&remaining_source);
     let base_eof = lines.is_empty();
+    let inc_residual_flush = lines.len() > 1 && !remaining_source.contains("BEGIN");
     let stream = FilterStream {
         source: FilterSource::RawLines(lines),
         base_pending: String::new(),
         base_eof,
+        inc_residual_flush,
         layers: Vec::new(),
         active_depth: 0,
         next_layer_id: 1,
@@ -8768,6 +8866,7 @@ pub fn filter_util_push_inc_stream(
         source,
         base_pending: String::new(),
         base_eof,
+        inc_residual_flush: false,
         layers: Vec::new(),
         active_depth: 0,
         next_layer_id: 1,
@@ -8795,6 +8894,7 @@ pub fn filter_util_push_inc_generator(vm: &mut Vm, gen_code: Value, state: Optio
         },
         base_pending: String::new(),
         base_eof: false,
+        inc_residual_flush: false,
         layers: Vec::new(),
         active_depth: 0,
         next_layer_id: 1,
@@ -9145,12 +9245,20 @@ fn filter_read_at_depth(
                 };
                 if let Some(size_n) = size {
                     if !stream.base_pending.is_empty() {
-                        return (filter_take_chunk(&mut stream.base_pending, Some(size_n)), false);
+                        let chunk = filter_take_chunk(&mut stream.base_pending, Some(size_n));
+                        if !stream.base_pending.is_empty() {
+                            stream.inc_residual_flush = true;
+                        }
+                        return (chunk, false);
                     }
                 } else if stream.base_pending.contains('\n')
                     || (!stream.base_pending.is_empty() && stream.base_eof)
                 {
-                    return (filter_take_chunk(&mut stream.base_pending, None), false);
+                    let chunk = filter_take_chunk(&mut stream.base_pending, None);
+                    if !stream.base_pending.is_empty() {
+                        stream.inc_residual_flush = true;
+                    }
+                    return (chunk, false);
                 }
                 (None, stream.base_eof)
             });
@@ -9159,21 +9267,45 @@ fn filter_read_at_depth(
                 return Ok((status, Some(chunk)));
             }
             if taken.1 {
+                let flush_empty = FILTER_UTIL_STREAMS.with(|m| {
+                    let mut map = m.borrow_mut();
+                    if let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) {
+                        if stream.inc_residual_flush {
+                            stream.inc_residual_flush = false;
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if flush_empty {
+                    return Ok((1, Some(String::new())));
+                }
                 return Ok((0, None));
             }
             let got = filter_refill_base(vm)?;
             if !got {
                 // Flush any remaining partial line without trailing '\n'
-                let tail = FILTER_UTIL_STREAMS.with(|m| {
+                let (tail, flush_empty) = FILTER_UTIL_STREAMS.with(|m| {
                     let mut map = m.borrow_mut();
                     let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                        return None;
+                        return (None, false);
                     };
-                    filter_take_chunk(&mut stream.base_pending, size)
+                    let t = filter_take_chunk(&mut stream.base_pending, size);
+                    if t.is_some() {
+                        return (t, false);
+                    }
+                    if stream.inc_residual_flush {
+                        stream.inc_residual_flush = false;
+                        return (None, true);
+                    }
+                    (None, false)
                 });
                 if let Some(chunk) = tail {
                     let status = if chunk.is_empty() { 0 } else { chunk.len() as i64 };
                     return Ok((status, Some(chunk)));
+                }
+                if flush_empty {
+                    return Ok((1, Some(String::new())));
                 }
                 return Ok((0, None));
             }
@@ -9356,6 +9488,7 @@ fn filter_util_add(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
                 source: FilterSource::RawLines(VecDeque::new()),
                 base_pending: String::new(),
                 base_eof: true,
+                inc_residual_flush: false,
                 layers: Vec::new(),
                 active_depth: 0,
                 next_layer_id: 1,

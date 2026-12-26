@@ -49,7 +49,9 @@ thread_local! {
 struct LexSubEntry {
     fq_name: String,
     is_our: bool,
+    is_my: bool,
     scope_depth: usize,
+    decl_anon_depth: u32,
 }
 
 pub struct Parser {
@@ -80,6 +82,9 @@ pub struct Parser {
     no_warn_smartmatch: bool,
     warn_redefine_on: bool,
     no_warn_redefine: bool,
+    warn_closure_on: bool,
+    in_locale: bool,
+    anon_sub_depth: u32,
     has_line_file_directive: bool,
     defined_formats: FxHashSet<String>,
     declared_packages: FxHashSet<String>,
@@ -236,6 +241,9 @@ impl Parser {
             no_warn_smartmatch: false,
             warn_redefine_on: false,
             no_warn_redefine: false,
+            warn_closure_on: false,
+            in_locale: false,
+            anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: FxHashSet::default(),
             declared_packages: FxHashSet::default(),
@@ -290,6 +298,10 @@ impl Parser {
         let mut stmts = Vec::new();
         while !parser.at(&TokenKind::Eof) {
             if parser.eat(&TokenKind::Semi) {
+                continue;
+            }
+            if parser.at(&TokenKind::RBrace) {
+                parser.handle_unmatched_rbrace_cold();
                 continue;
             }
             match parser.parse_stmt() {
@@ -375,6 +387,9 @@ impl Parser {
             no_warn_smartmatch: false,
             warn_redefine_on: false,
             no_warn_redefine: false,
+            warn_closure_on: false,
+            in_locale: false,
+            anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: FxHashSet::default(),
             declared_packages: FxHashSet::default(),
@@ -395,6 +410,9 @@ impl Parser {
             raw_sub_protos: FxHashMap::default(),
         };
         let expr = parser.parse_expr(0)?;
+        if !parser.deferred_errors.is_empty() {
+            return Err(parser.format_deferred_errors_cold());
+        }
         if !parser.at(&TokenKind::Eof) {
             return Err(format!(
                 "Syntax error near {:?} at line {}",
@@ -751,6 +769,8 @@ impl Parser {
         let saved_no_warn_smartmatch = self.no_warn_smartmatch;
         let saved_warn_redefine_on = self.warn_redefine_on;
         let saved_no_warn_redefine = self.no_warn_redefine;
+        let saved_warn_closure_on = self.warn_closure_on;
+        let saved_in_locale = self.in_locale;
         let res = (|| {
             self.expect(&TokenKind::LBrace, "'{'")?;
             if self.at(&TokenKind::RBracket) {
@@ -790,6 +810,8 @@ impl Parser {
         self.no_warn_smartmatch = saved_no_warn_smartmatch;
         self.warn_redefine_on = saved_warn_redefine_on;
         self.no_warn_redefine = saved_no_warn_redefine;
+        self.warn_closure_on = saved_warn_closure_on;
+        self.in_locale = saved_in_locale;
         self.block_depth -= 1;
         res
     }
@@ -2262,7 +2284,9 @@ impl Parser {
                     LexSubEntry {
                         fq_name: fq.clone(),
                         is_our: true,
+                        is_my: false,
                         scope_depth: self.block_depth,
+                        decl_anon_depth: 0,
                     },
                 ));
                 (fq.clone(), fq, false, binding)
@@ -2302,7 +2326,9 @@ impl Parser {
                     LexSubEntry {
                         fq_name: fq.clone(),
                         is_our: false,
+                        is_my: lk == DeclKind::My,
                         scope_depth: self.block_depth,
+                        decl_anon_depth: self.anon_sub_depth,
                     },
                 ));
                 (fq, name.clone(), true, binding)
@@ -3310,59 +3336,8 @@ impl Parser {
                     }
                 }
             }
-        } else if module == "warnings" {
-            if let Some(ref expr) = args {
-                let items = flatten_comma(expr.clone());
-                for it in items {
-                    let mut names_vec = Vec::new();
-                    match it.kind {
-                        ExprKind::Str(n) | ExprKind::Bareword(n) => names_vec.push(n),
-                        ExprKind::Qw(ns) => names_vec.extend(ns),
-                        _ => {}
-                    }
-                    for n in names_vec {
-                        match n.as_str() {
-                            "all" | "experimental" => {
-                                self.no_warn_declared_refs = negated;
-                                self.no_warn_refaliasing = negated;
-                                self.no_warn_smartmatch = negated;
-                                if n == "all" {
-                                    self.no_warn_illegalproto = negated;
-                                    self.warn_redefine_on = !negated;
-                                    self.no_warn_redefine = negated;
-                                }
-                            }
-                            "redefine" => {
-                                self.warn_redefine_on = !negated;
-                                self.no_warn_redefine = negated;
-                            }
-                            "experimental::declared_refs" => {
-                                self.no_warn_declared_refs = negated;
-                            }
-                            "experimental::refaliasing" => {
-                                self.no_warn_refaliasing = negated;
-                            }
-                            "experimental::smartmatch" => {
-                                self.no_warn_smartmatch = negated;
-                            }
-                            "illegalproto" | "syntax" => {
-                                self.no_warn_illegalproto = negated;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            } else if negated {
-                self.no_warn_declared_refs = true;
-                self.no_warn_refaliasing = true;
-                self.no_warn_illegalproto = true;
-                self.no_warn_smartmatch = true;
-                self.warn_redefine_on = false;
-                self.no_warn_redefine = true;
-            } else {
-                self.warn_redefine_on = true;
-                self.no_warn_redefine = false;
-            }
+        } else if module == "warnings" || module == "locale" {
+            self.update_use_pragma_flags_cold(&module, negated, args.as_ref());
         }
         if let Some(ref ver) = version {
             let vtrim = ver.trim_start_matches('v');
@@ -5989,11 +5964,14 @@ impl Parser {
                     return Err(self.missing_right_bracket_eof_err());
                 }
                 let inner = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
-                Ok(Expr {
-                    kind: ExprKind::HashRef(flatten_comma(inner)),
-                    line,
-                })
+                if self.eat(&TokenKind::RBrace) {
+                    Ok(Expr {
+                        kind: ExprKind::HashRef(flatten_comma(inner)),
+                        line,
+                    })
+                } else {
+                    self.finish_hashref_primary_cold(inner, line)
+                }
             }
             TokenKind::DotDotDot => {
                 return Err(format!("syntax error at line {}, near \"...\"", line));
@@ -6687,7 +6665,10 @@ impl Parser {
                     }
                     return Err(self.err_at_line("Illegal declaration of anonymous subroutine", line));
                 }
-                let user_body = self.parse_block()?;
+                self.anon_sub_depth = self.anon_sub_depth.saturating_add(1);
+                let user_body_res = self.parse_block();
+                self.anon_sub_depth = self.anon_sub_depth.saturating_sub(1);
+                let user_body = user_body_res?;
                 let mut body = if let Some(sig) = sig_opt {
                     let fq_name = format!("{}::__ANON__", self.current_package);
                     self.desugar_signature_body(&fq_name, sig, user_body, line)
@@ -8353,6 +8334,10 @@ impl Parser {
             prefix.push_str("no warnings 'experimental::smartmatch'; ");
         }
         if !self.lex_subs.is_empty() {
+            let eval_lit = match &expr.kind {
+                ExprKind::Str(s) => Some(s.as_str()),
+                _ => None,
+            };
             let mut entries: Vec<(&String, &LexSubEntry)> = self
                 .lex_subs
                 .iter()
@@ -8360,6 +8345,7 @@ impl Parser {
                 .collect();
             if !entries.is_empty() {
                 entries.sort_by(|a, b| a.0.cmp(b.0));
+                let mut unavail_warns: Vec<&str> = Vec::new();
                 for (short, entry) in entries {
                     if let Some(pos) = entry.fq_name.rfind("::") {
                         let pkg = &entry.fq_name[..pos];
@@ -8368,11 +8354,28 @@ impl Parser {
                         prefix.push_str("; our sub ");
                         prefix.push_str(short);
                         prefix.push_str("; ");
+                        if self.warn_closure_on
+                            && entry.is_my
+                            && entry.decl_anon_depth > 0
+                            && self.anon_sub_depth > entry.decl_anon_depth
+                        {
+                            if let Some(code_s) = eval_lit {
+                                let amp = format!("&{}", short);
+                                if code_s.contains(&amp) {
+                                    unavail_warns.push(short.as_str());
+                                }
+                            }
+                        }
                     }
                 }
                 prefix.push_str("package ");
                 prefix.push_str(&self.current_package);
                 prefix.push_str("; ");
+                for short in unavail_warns {
+                    prefix.push_str("BEGIN { warn \"Subroutine \\\"&");
+                    prefix.push_str(short);
+                    prefix.push_str("\\\" is not available at \" . __FILE__ . \" line \" . __LINE__ . \".\\n\"; } ");
+                }
             }
         }
         if let ExprKind::Str(s) = expr.kind {
@@ -9827,6 +9830,9 @@ impl Parser {
             no_warn_smartmatch: self.no_warn_smartmatch,
             warn_redefine_on: self.warn_redefine_on,
             no_warn_redefine: self.no_warn_redefine,
+            warn_closure_on: self.warn_closure_on,
+            in_locale: self.in_locale,
+            anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: FxHashSet::default(),
             declared_packages: self.declared_packages.clone(),
@@ -9859,6 +9865,9 @@ impl Parser {
             if !parser.pending_after_stmts.is_empty() {
                 stmts.append(&mut parser.pending_after_stmts);
             }
+        }
+        if !parser.deferred_errors.is_empty() {
+            return Err(parser.format_deferred_errors_cold());
         }
         Ok(stmts)
     }
@@ -9901,6 +9910,9 @@ impl Parser {
             no_warn_smartmatch: self.no_warn_smartmatch,
             warn_redefine_on: self.warn_redefine_on,
             no_warn_redefine: self.no_warn_redefine,
+            warn_closure_on: self.warn_closure_on,
+            in_locale: self.in_locale,
+            anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: FxHashSet::default(),
             declared_packages: self.declared_packages.clone(),
@@ -9921,6 +9933,9 @@ impl Parser {
             raw_sub_protos: FxHashMap::default(),
         };
         let expr = parser.parse_expr(0)?;
+        if !parser.deferred_errors.is_empty() {
+            return Err(parser.format_deferred_errors_cold());
+        }
         if !parser.at(&TokenKind::Eof) {
             return Err(format!(
                 "Syntax error near {:?} at line {}",
@@ -9967,7 +9982,230 @@ impl Parser {
                 RawInterpPart::CaseMode(m) => out.push(InterpPart::CaseMode(m)),
             }
         }
+        if self.in_locale {
+            self.strip_locale_fc_sentinel_cold(&mut out);
+        }
         Ok(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn strip_locale_fc_sentinel_cold(&self, parts: &mut Vec<InterpPart>) {
+        // Under `use locale`, `\F$x` produces `[CaseMode(LowerAll), Lit("\u{FDD0}\u{FDD1}FC\u{FDD0}"), Expr(e), ...]`.
+        // Drop the internal foldcase sentinel so compiler.rs routes the single-expr `\F$x` through `BuiltinId::Fc`
+        // (preserving locale taint semantics).
+        let mut fc_idx: Option<usize> = None;
+        let mut non_empty_count = 0usize;
+        let mut saw_lower = false;
+        let mut saw_expr = false;
+        for (idx, p) in parts.iter().enumerate() {
+            match p {
+                InterpPart::Lit(s) if s.is_empty() => {}
+                InterpPart::Lit(s) if s == "\u{FDD0}\u{FDD1}FC\u{FDD0}" && saw_lower && fc_idx.is_none() => {
+                    fc_idx = Some(idx);
+                }
+                InterpPart::CaseMode(CaseMode::LowerAll) if non_empty_count == 0 => {
+                    saw_lower = true;
+                    non_empty_count += 1;
+                }
+                InterpPart::Expr(_) if saw_lower && fc_idx.is_some() && !saw_expr => {
+                    saw_expr = true;
+                    non_empty_count += 1;
+                }
+                InterpPart::CaseMode(CaseMode::End) if saw_expr => {}
+                _ => return,
+            }
+        }
+        if saw_expr {
+            if let Some(idx) = fc_idx {
+                parts.remove(idx);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn update_use_pragma_flags_cold(&mut self, module: &str, negated: bool, args: Option<&Expr>) {
+        if module == "locale" {
+            self.in_locale = !negated;
+            return;
+        }
+        if let Some(expr) = args {
+            let items = flatten_comma(expr.clone());
+            for it in items {
+                let mut names_vec = Vec::new();
+                match it.kind {
+                    ExprKind::Str(n) | ExprKind::Bareword(n) => names_vec.push(n),
+                    ExprKind::Qw(ns) => names_vec.extend(ns),
+                    _ => {}
+                }
+                for n in names_vec {
+                    match n.as_str() {
+                        "all" | "experimental" => {
+                            self.no_warn_declared_refs = negated;
+                            self.no_warn_refaliasing = negated;
+                            self.no_warn_smartmatch = negated;
+                            if n == "all" {
+                                self.no_warn_illegalproto = negated;
+                                self.warn_redefine_on = !negated;
+                                self.no_warn_redefine = negated;
+                                self.warn_closure_on = !negated;
+                            }
+                        }
+                        "redefine" => {
+                            self.warn_redefine_on = !negated;
+                            self.no_warn_redefine = negated;
+                        }
+                        "closure" => {
+                            self.warn_closure_on = !negated;
+                        }
+                        "experimental::declared_refs" => {
+                            self.no_warn_declared_refs = negated;
+                        }
+                        "experimental::refaliasing" => {
+                            self.no_warn_refaliasing = negated;
+                        }
+                        "experimental::smartmatch" => {
+                            self.no_warn_smartmatch = negated;
+                        }
+                        "illegalproto" | "syntax" => {
+                            self.no_warn_illegalproto = negated;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if negated {
+            self.no_warn_declared_refs = true;
+            self.no_warn_refaliasing = true;
+            self.no_warn_illegalproto = true;
+            self.no_warn_smartmatch = true;
+            self.warn_redefine_on = false;
+            self.no_warn_redefine = true;
+            self.warn_closure_on = false;
+        } else {
+            self.warn_redefine_on = true;
+            self.no_warn_redefine = false;
+            self.warn_closure_on = true;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn finish_hashref_primary_cold(&mut self, inner: Expr, line: u32) -> Result<Expr, String> {
+        if self.eat(&TokenKind::Semi) {
+            let file = self.current_file.clone();
+            if self.eat(&TokenKind::RBrace) {
+                let err_line = self.line();
+                self.deferred_errors.push((
+                    err_line,
+                    format!("syntax error at {} line {}, near \"; }}\"", file, err_line),
+                ));
+                return Ok(Expr {
+                    kind: ExprKind::HashRef(flatten_comma(inner)),
+                    line,
+                });
+            }
+            if let TokenKind::Ident(tok) = self.peek().kind.clone() {
+                let tok_line = self.line();
+                self.deferred_errors.push((
+                    tok_line,
+                    format!("syntax error at {} line {}, near \"{}\"", file, tok_line, tok),
+                ));
+                let mut brace_depth = 0usize;
+                let mut paren_depth = 0usize;
+                let mut prev_ident: Option<String> = None;
+                while !self.at(&TokenKind::Eof) {
+                    match self.peek().kind.clone() {
+                        TokenKind::LBrace => {
+                            brace_depth += 1;
+                            prev_ident = None;
+                            self.bump();
+                        }
+                        TokenKind::LParen => {
+                            paren_depth += 1;
+                            prev_ident = None;
+                            self.bump();
+                        }
+                        TokenKind::RParen => {
+                            paren_depth = paren_depth.saturating_sub(1);
+                            prev_ident = None;
+                            self.bump();
+                        }
+                        TokenKind::Ident(w) => {
+                            prev_ident = Some(w);
+                            self.bump();
+                        }
+                        TokenKind::RBrace => {
+                            if brace_depth > 0 {
+                                brace_depth -= 1;
+                                prev_ident = None;
+                                self.bump();
+                            } else {
+                                let rb_line = self.line();
+                                if paren_depth > 0 {
+                                    if let Some(ref pi) = prev_ident {
+                                        self.deferred_errors.push((
+                                            rb_line,
+                                            format!(
+                                                "syntax error at {} line {}, near \"{}}}\"",
+                                                file, rb_line, pi
+                                            ),
+                                        ));
+                                    }
+                                }
+                                self.bump();
+                                break;
+                            }
+                        }
+                        _ => {
+                            prev_ident = None;
+                            self.bump();
+                        }
+                    }
+                }
+                return Ok(Expr {
+                    kind: ExprKind::HashRef(flatten_comma(inner)),
+                    line,
+                });
+            }
+            let err_line = self.line();
+            self.deferred_errors.push((
+                err_line,
+                format!("syntax error at {} line {}, near \";\"", file, err_line),
+            ));
+            while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+                self.bump();
+            }
+            self.eat(&TokenKind::RBrace);
+            return Ok(Expr {
+                kind: ExprKind::HashRef(flatten_comma(inner)),
+                line,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Expr {
+            kind: ExprKind::HashRef(flatten_comma(inner)),
+            line,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn handle_unmatched_rbrace_cold(&mut self) {
+        let rb_line = self.line();
+        self.bump();
+        self.deferred_errors.push((
+            rb_line,
+            format!(
+                "Unmatched right curly bracket at {} line {}, at end of line",
+                self.current_file, rb_line
+            ),
+        ));
     }
 
     #[cold]
@@ -10215,9 +10453,13 @@ impl Parser {
             }
             let pic_nl = format!("{}\n", pic);
             if format_line_has_fields(pic) && idx < raw_lines.len() {
+                let expr_start_idx = idx;
                 let mut expr_line = raw_lines[idx].trim().to_owned();
                 idx += 1;
                 let exprs = loop {
+                    let mut arg_line = base_line
+                        .saturating_add(1)
+                        .saturating_add(expr_start_idx as u32);
                     let mut trimmed = expr_line.trim().trim_end_matches(';').trim();
                     if trimmed.is_empty() {
                         break Vec::new();
@@ -10238,16 +10480,23 @@ impl Parser {
                             }
                         }
                         if wraps_all && depth == 0 {
-                            trimmed = trimmed[1..trimmed.len() - 1].trim().trim_end_matches(';').trim();
+                            let inner_raw = &trimmed[1..trimmed.len() - 1];
+                            let lead_ws_end = inner_raw.len() - inner_raw.trim_start().len();
+                            let lead_nl = inner_raw[..lead_ws_end]
+                                .bytes()
+                                .filter(|&b| b == b'\n')
+                                .count() as u32;
+                            arg_line = arg_line.saturating_add(lead_nl);
+                            trimmed = inner_raw.trim().trim_end_matches(';').trim();
                         }
                     }
-                    match self.parse_sub_expr_with_context(trimmed, base_line) {
+                    match self.parse_sub_expr_with_context(trimmed, arg_line) {
                         Ok(e) => break flatten_comma_exprs(e),
                         Err(err) => {
-                            if let Ok(stmts) = self.parse_sub_source_with_context(trimmed, base_line) {
+                            if let Ok(stmts) = self.parse_sub_source_with_context(trimmed, arg_line) {
                                 break vec![Expr {
                                     kind: ExprKind::DoBlock(stmts),
-                                    line: base_line,
+                                    line: arg_line,
                                 }];
                             }
                             if idx < raw_lines.len() {
