@@ -1327,4 +1327,25 @@ pub fn perl_str_bitwise(op: u8, a: &str, b: &str) -> String {
     }
 }
 
+pub fn perl_str_bitwise_checked(
+    op: u8,
+    is_str_op: bool,
+    a: &str,
+    b: &str,
+) -> Result<String, &'static str> {
+    let has_wide = (!a.is_ascii() && a.chars().any(|c| (c as u32) > 0xFF))
+        || (op != 3 && !b.is_ascii() && b.chars().any(|c| (c as u32) > 0xFF));
+    if has_wide {
+        let msg = match (op, is_str_op) {
+            (0, _) => "Use of strings with code points over 0xFF as arguments to bitwise and (&) operator is not allowed",
+            (1, _) => "Use of strings with code points over 0xFF as arguments to bitwise or (|) operator is not allowed",
+            (2, _) => "Use of strings with code points over 0xFF as arguments to bitwise xor (^) operator is not allowed",
+            (3, true) => "Use of strings with code points over 0xFF as arguments to string 1's complement (~) operator is not allowed",
+            _ => "Use of strings with code points over 0xFF as arguments to 1's complement (~) operator is not allowed",
+        };
+        return Err(msg);
+    }
+    Ok(perl_str_bitwise(op, a, b))
+}
+
 pub use perlrs_regex_vm::perl_fc;
