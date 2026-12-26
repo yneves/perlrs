@@ -530,7 +530,10 @@ impl RunConfig {
             self.debugger_threaded = true;
         }
         self.debug_flags |= sb.debug_flags;
-        self.inc_dirs.extend(sb.inc_dirs);
+        // Per perl.c: each -I on the #! line unshifts onto @INC ahead of CLI -I / PERL5LIB.
+        for dir in sb.inc_dirs {
+            self.inc_dirs.insert(0, dir);
+        }
         self.preload_mods.extend(sb.preload_mods);
         Ok(())
     }
@@ -779,6 +782,27 @@ fn format_perl5db_env(mod_name: &str, negated: bool, import_args: Option<&str>) 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn module_inc_key(mod_name: &str) -> Option<String> {
+    let bytes = mod_name.as_bytes();
+    if bytes.is_empty() || bytes[0].is_ascii_digit() {
+        return None;
+    }
+    if bytes[0] == b'v'
+        && bytes.len() > 1
+        && bytes[1].is_ascii_digit()
+        && bytes[1..].iter().all(|b| b.is_ascii_digit() || *b == b'.' || *b == b'_')
+    {
+        return None;
+    }
+    Some(format!(
+        "{}.pm",
+        mod_name.replace("::", "/").replace('\'', "/")
+    ))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> String {
     let mut pre = String::new();
     for pm in &cfg.preload_mods {
@@ -835,6 +859,17 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
             pre.push_str(&format!("use {};\n", pm.mod_name));
         } else {
             pre.push_str(&format!("use {} ();\n", pm.mod_name));
+        }
+        // Per Perl 5 pp_require: modules loaded from `.` or `./` record bare `Foo.pm` in %INC,
+        // not `./Foo.pm`.
+        if !is_pragma {
+            if let Some(inc_key) = module_inc_key(&pm.mod_name) {
+                let sq_key = inc_key.replace('\\', "\\\\").replace('\'', "\\'");
+                pre.push_str(&format!(
+                    "BEGIN {{ $::INC{{'{k}'}} = '{k}' if defined($::INC{{'{k}'}}) && $::INC{{'{k}'}} eq './{k}'; }}\n",
+                    k = sq_key
+                ));
+            }
         }
     }
     if let Some(ref dbg) = cfg.debugger {
@@ -1361,6 +1396,9 @@ fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
     out
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_check_error(err: &str, file_name: &str) -> String {
     let trimmed = err.trim_end();
     if let Some(line_str) = trimmed.strip_prefix("Unexpected token Eof at line ") {
@@ -1388,6 +1426,45 @@ fn format_check_error(err: &str, file_name: &str) -> String {
     } else {
         format!("{}\n{} had compilation errors.\n", trimmed, file_name)
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &str) -> String {
+    let out = if err.ends_with('\n') {
+        err.to_owned()
+    } else {
+        format!("{}\n", err)
+    };
+    let already_has_footer = out.contains("had compilation errors.")
+        || out.contains("aborted due to compilation errors.")
+        || out.contains("Compilation failed in require")
+        || out.contains("BEGIN failed--compilation aborted")
+        || out.contains("CHECK failed--call queue aborted");
+    if !already_has_footer {
+        let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
+        let phase_val = vm.get_global_scalar(SymId::MAIN, phase_sym);
+        if phase_val.is_defined(&vm.heap) {
+            let phase = phase_val
+                .to_perl_string(&vm.heap, &vm.interner)
+                .into_owned();
+            if phase == "START" {
+                if let Some(line) = find_begin_abort_line(source, &out, file_name) {
+                    return format!(
+                        "{}BEGIN failed--compilation aborted at {} line {}.\n",
+                        out, file_name, line
+                    );
+                }
+                if out.contains("Can't locate ") {
+                    return format!("{}BEGIN failed--compilation aborted.\n", out);
+                }
+            } else if phase == "CHECK" {
+                return format!("{}CHECK failed--call queue aborted.\n", out);
+            }
+        }
+    }
+    format_check_error(err, file_name)
 }
 
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
@@ -2017,7 +2094,7 @@ pub fn execute_captured(
                 if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
                     code_str.parse().unwrap_or(0)
                 } else {
-                    stderr.push_str(&format_check_error(&e, &file_name));
+                    stderr.push_str(&format_check_error_with_vm(&mut vm, &source, &e, &file_name));
                     255
                 }
             }
@@ -2265,7 +2342,7 @@ fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32
             if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
                 code_str.parse().unwrap_or(0)
             } else {
-                eprint!("{}", format_check_error(&e, file_name));
+                eprint!("{}", format_check_error_with_vm(&mut vm, source, &e, file_name));
                 255
             }
         }
@@ -2699,5 +2776,84 @@ mod tests {
         let cfg_s = RunConfig::parse(&["-S".to_owned(), "foo.pl".to_owned()]).expect("parse -S");
         assert!(cfg_s.search_path);
         assert_eq!(cfg_s.script_path.as_deref(), Some("foo.pl"));
+    }
+
+    #[test]
+    fn cli_r7_inc_dot_normalization_shebang_inc_order_and_check_begin_footer() {
+        // 1. module_inc_key skips version numbers and converts :: and ' to /
+        assert_eq!(module_inc_key("5.010"), None);
+        assert_eq!(module_inc_key("v5.34.0"), None);
+        assert_eq!(module_inc_key("tmpOooof").as_deref(), Some("tmpOooof.pm"));
+        assert_eq!(module_inc_key("Foo::Bar").as_deref(), Some("Foo/Bar.pm"));
+        assert_eq!(module_inc_key("Foo'Bar").as_deref(), Some("Foo/Bar.pm"));
+
+        // 2. -M preamble normalizes ./Mod.pm -> Mod.pm in %INC
+        let mut cfg_m = RunConfig::parse(&[
+            "-I.".to_owned(),
+            "-MtmpOooof".to_owned(),
+            "-e".to_owned(),
+            "1".to_owned(),
+        ])
+        .expect("parse -I. -MtmpOooof");
+        let (src, _) = cfg_m.build_source().expect("build_source");
+        assert!(
+            src.contains("$::INC{'tmpOooof.pm'} = 'tmpOooof.pm' if defined($::INC{'tmpOooof.pm'}) && $::INC{'tmpOooof.pm'} eq './tmpOooof.pm';"),
+            "missing %INC dot normalization in preamble: {src}"
+        );
+
+        // 3. Shebang -I unshifts ahead of CLI -I (matching perl.c S_incpush)
+        let mut cfg_sb = RunConfig::parse(&["-Icli1".to_owned()]).expect("parse CLI -I");
+        cfg_sb
+            .apply_shebang_switches("#!perl -Isb1 -Isb2", "test.pl")
+            .expect("apply shebang -I");
+        assert_eq!(cfg_sb.inc_dirs, vec!["sb2", "sb1", "cli1"]);
+
+        // 4. -c with dying BEGIN emits BEGIN failed--compilation aborted
+        let r_begin = execute_captured(
+            &[
+                "-c".to_owned(),
+                "-e".to_owned(),
+                "BEGIN { die \"boom\\n\" }".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_ne!(r_begin.exit_code, 0);
+        assert_eq!(
+            r_begin.stderr,
+            "boom\nBEGIN failed--compilation aborted at -e line 1.\n"
+        );
+
+        // 5. -c with missing module in use emits BEGIN failed--compilation aborted
+        let r_use = execute_captured(
+            &[
+                "-c".to_owned(),
+                "-e".to_owned(),
+                "use NoSuchCliModR7Test;".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_ne!(r_use.exit_code, 0);
+        assert!(
+            r_use
+                .stderr
+                .ends_with("BEGIN failed--compilation aborted at -e line 1.\n"),
+            "unexpected -c use stderr: {:?}",
+            r_use.stderr
+        );
+
+        // 6. -c with syntax error still emits "<file> had compilation errors."
+        let r_syn = execute_captured(
+            &["-c".to_owned(), "-e".to_owned(), "if (".to_owned()],
+            b"",
+            Some(4096),
+        );
+        assert_ne!(r_syn.exit_code, 0);
+        assert!(
+            r_syn.stderr.ends_with("-e had compilation errors.\n"),
+            "unexpected -c syntax stderr: {:?}",
+            r_syn.stderr
+        );
     }
 }
