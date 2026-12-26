@@ -52,6 +52,7 @@ pub struct RunConfig {
     pub inplace_ext: Option<String>,
     pub extract_script: Option<String>,
     pub inc_dirs: Vec<String>,
+    pub env_inc_dirs: Vec<String>,
     pub preload_mods: Vec<PreloadMod>,
     pub debugger: Option<DebuggerSpec>,
     pub debugger_from_shebang: bool,
@@ -529,6 +530,7 @@ impl RunConfig {
         }
         if sb.taint_mode != 0 && self.taint_mode == 0 {
             self.taint_mode = sb.taint_mode;
+            self.env_inc_dirs.clear();
         }
         if sb.switch_vars {
             self.switch_vars = true;
@@ -1368,7 +1370,7 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
             let sep = if cfg!(windows) { ';' } else { ':' };
             for dir in lib_str.split(sep) {
                 if !dir.is_empty() {
-                    cfg.inc_dirs.push(dir.to_owned());
+                    cfg.env_inc_dirs.push(dir.to_owned());
                 }
             }
         }
@@ -1762,6 +1764,7 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     crate::stdlib::ensure_hooks();
     let mut arg_idx = 0usize;
+    let mut switch_syms: Vec<SymId> = Vec::new();
     if cfg.switch_vars {
         while arg_idx < cfg.script_args.len() {
             let a = &cfg.script_args[arg_idx];
@@ -1779,10 +1782,16 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
                 let sv = vm.heap.alloc_str(val.to_owned());
                 vm.set_global_scalar(SymId::MAIN, sym, sv);
                 vm.heap.release(sv);
+                if cfg.taint_mode != 0 {
+                    switch_syms.push(sym);
+                }
             } else {
                 let norm = body.replace('-', "_");
                 let sym = vm.interner.intern(&norm);
                 vm.set_global_scalar(SymId::MAIN, sym, crate::value::Value::from_i48_unchecked(1));
+                if cfg.taint_mode != 0 {
+                    switch_syms.push(sym);
+                }
             }
             arg_idx += 1;
         }
@@ -1791,6 +1800,13 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
         vm.set_argv(&cfg.script_args[arg_idx..]);
     }
 
+    if cfg.taint_mode != 0 {
+        strip_dot_from_inc_cold(vm);
+    } else {
+        for dir in cfg.env_inc_dirs.iter().rev() {
+            vm.prepend_inc(dir);
+        }
+    }
     for dir in cfg.inc_dirs.iter().rev() {
         vm.prepend_inc(dir);
     }
@@ -1861,13 +1877,7 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     }
     vm.taint_mode = cfg.taint_mode;
     if cfg.taint_mode != 0 {
-        let taint_sym = vm.interner.intern("^TAINT");
-        vm.set_global_scalar(
-            SymId::MAIN,
-            taint_sym,
-            crate::value::Value::from_i48_unchecked(cfg.taint_mode as i64),
-        );
-        vm.seed_taint_env_if_needed();
+        apply_taint_startup_cold(vm, cfg.taint_mode, &switch_syms);
     }
     let uni_mask = cfg.unicode_flags.unwrap_or(0);
     vm.unicode_flags = uni_mask;
@@ -2505,6 +2515,14 @@ pub fn execute_cli(args: &[String]) -> i32 {
         return 0;
     }
 
+    if cfg.eval_exprs.is_empty()
+        && cfg.script_path.is_none()
+        && !cfg.preload_mods.is_empty()
+        && !cfg.disasm
+    {
+        return execute_cli_stdin_with_preloads_cold(&mut cfg);
+    }
+
     let (source, file_name) = match cfg.build_source() {
         Ok(pair) => pair,
         Err(e) => {
@@ -2613,6 +2631,185 @@ pub fn execute_cli(args: &[String]) -> i32 {
     crate::platform::os_flush_stdio();
     // Process is about to exit immediately via `std::process::exit(code)` in `main.rs`;
     // skip tearing down heap/interner allocations after END + DESTROY + IO flush completed.
+    std::mem::forget(vm);
+    code
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn strip_dot_from_inc_cold(vm: &mut Vm) {
+    let inc_id = vm.get_global_array(SymId::MAIN, SymId::INC);
+    let cur_items: Vec<crate::value::Value> = match vm.heap.get(inc_id) {
+        Some(crate::gc::HeapObj::Array(a)) => a.clone(),
+        _ => return,
+    };
+    let mut keep_vals: Vec<crate::value::Value> = Vec::with_capacity(cur_items.len());
+    let mut drop_vals: Vec<crate::value::Value> = Vec::new();
+    for v in cur_items {
+        if v.to_perl_string(&vm.heap, &vm.interner) == "." {
+            drop_vals.push(v);
+        } else {
+            keep_vals.push(v);
+        }
+    }
+    if !drop_vals.is_empty() {
+        if let Some(crate::gc::HeapObj::Array(a)) = vm.heap.get_mut(inc_id) {
+            *a = keep_vals;
+        }
+        for v in drop_vals {
+            if v.is_heap() {
+                vm.heap.release(v);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn apply_taint_startup_cold(vm: &mut Vm, taint_mode: i8, switch_syms: &[SymId]) {
+    let taint_sym = vm.interner.intern("^TAINT");
+    vm.set_global_scalar(
+        SymId::MAIN,
+        taint_sym,
+        crate::value::Value::from_i48_unchecked(taint_mode as i64),
+    );
+    // Ensure `$^X` is materialized before `seed_taint_env_if_needed()` so
+    // `Scalar::Util::tainted($^X)` sees a tainted `$^X` even on first access.
+    let caret_x = vm.interner.intern("^X");
+    if !vm.get_global_scalar(SymId::MAIN, caret_x).is_defined(&vm.heap) {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_owned()))
+            .unwrap_or_else(|| "perlrs".to_owned());
+        let xv = vm.heap.alloc_str(exe);
+        vm.set_global_scalar(SymId::MAIN, caret_x, xv);
+        vm.heap.release(xv);
+    }
+    vm.seed_taint_env_if_needed();
+    for &sym in switch_syms {
+        let cur = vm.get_global_scalar(SymId::MAIN, sym);
+        if cur.is_defined(&vm.heap) {
+            let tv = vm.taint_value(cur);
+            vm.set_global_scalar(SymId::MAIN, sym, tv);
+            if tv.is_heap() {
+                vm.heap.release(tv);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn execute_cli_stdin_with_preloads_cold(cfg: &mut RunConfig) -> i32 {
+    let mut vm = Vm::new();
+    vm.skip_exit_gc = !cfg.gc_stats;
+    vm.set_program_name("-");
+    vm.inplace_ext = cfg.inplace_ext.clone();
+    if let Err(e) = apply_config_to_vm(&mut vm, cfg) {
+        eprintln!("{}", e);
+        return 2;
+    }
+
+    let mut pre = String::new();
+    for pm in &cfg.preload_mods {
+        emit_preload_mod(&mut pre, pm);
+    }
+    let pre_res = if cfg.check_only {
+        vm.check_syntax(&pre, "-", cfg.warnings).map(|()| crate::value::Value::UNDEF)
+    } else {
+        vm.run_source(&pre, "-")
+    };
+    if let Err(e) = pre_res {
+        let code = if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
+            code_str.parse().unwrap_or(0)
+        } else {
+            if !stderr_is_closed(&vm) && !is_already_flushed_phase_err(&e) {
+                let formatted = if cfg.check_only {
+                    format_check_error_with_vm(&mut vm, &pre, &e, "-")
+                } else {
+                    format_run_error_with_vm(&mut vm, &pre, &e, "-")
+                };
+                eprint!("{}", formatted);
+            }
+            if cfg.check_only {
+                255
+            } else {
+                vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
+            }
+        };
+        vm.heap.flush_all_io();
+        crate::platform::os_flush_stdio();
+        std::mem::forget(vm);
+        return code;
+    }
+    if let Some(code) = vm.requested_exit {
+        vm.heap.flush_all_io();
+        crate::platform::os_flush_stdio();
+        std::mem::forget(vm);
+        return code;
+    }
+
+    // Keep only lexical pragmas in `preload_mods` so non-pragma modules aren't imported twice.
+    cfg.preload_mods.retain(|pm| {
+        matches!(
+            pm.mod_name.as_str(),
+            "strict" | "warnings" | "utf8" | "integer" | "feature" | "mro" | "bytes" | "re"
+        )
+    });
+
+    let (source, file_name) = match cfg.build_source() {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("{}", e);
+            vm.heap.flush_all_io();
+            crate::platform::os_flush_stdio();
+            std::mem::forget(vm);
+            return 2;
+        }
+    };
+
+    if cfg.check_only {
+        let code = match vm.check_syntax(&source, &file_name, cfg.warnings) {
+            Ok(()) => {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                eprintln!("{} syntax OK", file_name);
+                0
+            }
+            Err(e) => {
+                if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
+                    code_str.parse().unwrap_or(0)
+                } else {
+                    eprint!("{}", format_check_error_with_vm(&mut vm, &source, &e, &file_name));
+                    255
+                }
+            }
+        };
+        vm.heap.flush_all_io();
+        crate::platform::os_flush_stdio();
+        std::mem::forget(vm);
+        return code;
+    }
+
+    let res = vm.run_source(&source, &file_name);
+    let code = match res {
+        Ok(_) => vm.requested_exit.unwrap_or(0),
+        Err(e) => {
+            if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
+                code_str.parse().unwrap_or(0)
+            } else {
+                if !stderr_is_closed(&vm) && !is_already_flushed_phase_err(&e) {
+                    eprint!("{}", format_run_error_with_vm(&mut vm, &source, &e, &file_name));
+                }
+                vm.requested_exit.unwrap_or_else(|| vm.die_exit_code())
+            }
+        }
+    };
+    vm.heap.flush_all_io();
+    crate::platform::os_flush_stdio();
     std::mem::forget(vm);
     code
 }
@@ -3454,5 +3651,64 @@ mod tests {
             res_exists_c.stderr,
             "exists argument is not a subroutine name at -e line 1.\n"
         );
+    }
+
+    #[test]
+    fn r13_taint_omits_dot_from_inc_and_taints_switch_vars() {
+        // 1. -T omits default "." from @INC
+        let r_t = execute_captured(
+            &[
+                "-T".to_owned(),
+                "-e".to_owned(),
+                r#"print join("|", grep { $_ eq "." } @INC)"#.to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(r_t.exit_code, 0, "stderr: {}", r_t.stderr);
+        assert_eq!(r_t.stdout, "");
+
+        // 2. -t also omits default "." from @INC
+        let r_lt = execute_captured(
+            &[
+                "-t".to_owned(),
+                "-e".to_owned(),
+                r#"print join("|", grep { $_ eq "." } @INC)"#.to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(r_lt.exit_code, 0, "stderr: {}", r_lt.stderr);
+        assert_eq!(r_lt.stdout, "");
+
+        // 3. Explicit -I. under -T re-adds "." to @INC
+        let r_ti = execute_captured(
+            &[
+                "-T".to_owned(),
+                "-I.".to_owned(),
+                "-e".to_owned(),
+                r#"print join("|", grep { $_ eq "." } @INC)"#.to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(r_ti.exit_code, 0, "stderr: {}", r_ti.stderr);
+        assert_eq!(r_ti.stdout, ".");
+
+        // 4. -T -s taints -foo=bar switch variable
+        let r_ts = execute_captured(
+            &[
+                "-T".to_owned(),
+                "-s".to_owned(),
+                "-e".to_owned(),
+                r#"use Scalar::Util qw(tainted); print "$foo:", tainted($foo)"#.to_owned(),
+                "--".to_owned(),
+                "-foo=bar".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(r_ts.exit_code, 0, "stderr: {}", r_ts.stderr);
+        assert_eq!(r_ts.stdout, "bar:1");
     }
 }

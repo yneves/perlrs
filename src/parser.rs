@@ -969,7 +969,7 @@ impl Parser {
             TokenKind::Ident(s) => s,
             _ => unreachable!(),
         };
-        let body = self.parse_block()?;
+        let mut body = self.parse_block()?;
         if phase == "BEGIN" {
             let mut eval_strs: Vec<String> = Vec::new();
             #[cold]
@@ -994,19 +994,95 @@ impl Parser {
                     _ => {}
                 }
             }
-            for st in &body {
+            let mut begin_const_names: Vec<String> = Vec::new();
+            #[cold]
+            #[inline(never)]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+            fn collect_begin_const_imports(e: &mut Expr, out: &mut Vec<String>) {
+                match &mut e.kind {
+                    ExprKind::MethodCall {
+                        invocant,
+                        method: MethodName::Static(m),
+                        args,
+                        ..
+                    } if m == "import"
+                        && matches!(
+                            &invocant.kind,
+                            ExprKind::Bareword(w) | ExprKind::Str(w) if w == "constant"
+                        ) =>
+                    {
+                        if let Some(first) = args.first() {
+                            match &first.kind {
+                                ExprKind::Str(cname) | ExprKind::Bareword(cname) => {
+                                    out.push(cname.clone());
+                                }
+                                ExprKind::HashRef(items) => {
+                                    for k in items.iter().step_by(2) {
+                                        if let ExprKind::Str(cname) | ExprKind::Bareword(cname) = &k.kind {
+                                            out.push(cname.clone());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Ensure rvalue glob-slot expressions like `*Config::{NAME}` passed to
+                        // `constant->import(...)` are evaluated as rvalues rather than lvalue elems.
+                        for arg in args.iter_mut().skip(1) {
+                            let is_glob_slot = matches!(
+                                &arg.kind,
+                                ExprKind::Index {
+                                    target,
+                                    is_hash: true,
+                                    ..
+                                } if matches!(
+                                    &target.kind,
+                                    ExprKind::Var { sigil: VarSigil::Glob, .. }
+                                        | ExprKind::Deref { sigil: VarSigil::Glob, .. }
+                                )
+                            );
+                            if is_glob_slot {
+                                let line = arg.line;
+                                let inner = std::mem::replace(
+                                    arg,
+                                    Expr {
+                                        kind: ExprKind::Undef,
+                                        line,
+                                    },
+                                );
+                                *arg = Expr {
+                                    kind: ExprKind::Unary {
+                                        op: UnOp::Pos,
+                                        operand: Box::new(inner),
+                                    },
+                                    line,
+                                };
+                            }
+                        }
+                    }
+                    ExprKind::Unary { operand, .. } => collect_begin_const_imports(operand, out),
+                    ExprKind::Binary { lhs, rhs, .. } => {
+                        collect_begin_const_imports(lhs, out);
+                        collect_begin_const_imports(rhs, out);
+                    }
+                    _ => {}
+                }
+            }
+            for st in &mut body {
                 let mut req_path = None;
-                if let StmtKind::Expr(e) = &st.kind {
+                if let StmtKind::Expr(e) = &mut st.kind {
                     collect_eval_use_strs(e, &mut eval_strs);
+                    collect_begin_const_imports(e, &mut begin_const_names);
                     if let ExprKind::Require(inner) = &e.kind {
                         if let ExprKind::Str(p) = &inner.kind {
                             req_path = Some(p.clone());
                         }
                     }
-                } else if let StmtKind::Modifier { stmt, expr, .. } = &st.kind {
+                } else if let StmtKind::Modifier { stmt, expr, .. } = &mut st.kind {
                     collect_eval_use_strs(expr, &mut eval_strs);
-                    if let StmtKind::Expr(e) = &stmt.kind {
+                    if let StmtKind::Expr(e) = &mut stmt.kind {
                         collect_eval_use_strs(e, &mut eval_strs);
+                        collect_begin_const_imports(e, &mut begin_const_names);
                         if let ExprKind::Require(inner) = &e.kind {
                             if let ExprKind::Str(p) = &inner.kind {
                                 req_path = Some(p.clone());
@@ -1031,6 +1107,9 @@ impl Parser {
                         }
                     }
                 }
+            }
+            for cname in begin_const_names {
+                self.register_declared_sub(&cname, Some(""));
             }
             for es in eval_strs {
                 if let Some(pos) = es.find("qw(") {
@@ -2999,15 +3078,16 @@ impl Parser {
                             cur = lhs;
                         }
                         if let ExprKind::Str(cname) | ExprKind::Bareword(cname) = &cur.kind {
-                            self.declared_subs.insert(cname.clone());
-                            self.sub_protos.insert(cname.clone(), String::new());
+                            self.register_declared_sub(cname, Some(""));
                         }
+                    }
+                    ExprKind::Str(cname) | ExprKind::Bareword(cname) => {
+                        self.register_declared_sub(cname, Some(""));
                     }
                     ExprKind::HashRef(items) => {
                         for k in items.iter().step_by(2) {
                             if let ExprKind::Str(cname) | ExprKind::Bareword(cname) = &k.kind {
-                                self.declared_subs.insert(cname.clone());
-                                self.sub_protos.insert(cname.clone(), String::new());
+                                self.register_declared_sub(cname, Some(""));
                             }
                         }
                     }
@@ -3019,16 +3099,16 @@ impl Parser {
                 match &expr.kind {
                     ExprKind::Qw(names) => {
                         for n in names {
-                            self.declared_subs.insert(n.clone());
+                            self.register_declared_sub(n, None);
                         }
                     }
                     ExprKind::Str(n) => {
-                        self.declared_subs.insert(n.clone());
+                        self.register_declared_sub(n, None);
                     }
                     ExprKind::List(items) => {
                         for it in items {
                             if let ExprKind::Str(n) = &it.kind {
-                                self.declared_subs.insert(n.clone());
+                                self.register_declared_sub(n, None);
                             }
                         }
                     }
@@ -3041,12 +3121,12 @@ impl Parser {
                 for it in items.into_iter().skip(2) {
                     match it.kind {
                         ExprKind::Str(n) | ExprKind::Bareword(n) if !n.starts_with(':') && !n.starts_with('-') => {
-                            self.declared_subs.insert(n);
+                            self.register_declared_sub(&n, None);
                         }
                         ExprKind::Qw(names) => {
                             for n in names {
                                 if !n.starts_with(':') && !n.starts_with('-') {
-                                    self.declared_subs.insert(n);
+                                    self.register_declared_sub(&n, None);
                                 }
                             }
                         }
@@ -3330,6 +3410,17 @@ impl Parser {
                 }
             }
         }
+        if !negated && module == "Filter::Util::Call" {
+            let empty_import = matches!(
+                args.as_ref().map(|e| &e.kind),
+                Some(ExprKind::List(items)) if items.is_empty()
+            );
+            if !empty_import {
+                for fn_name in ["filter_add", "filter_del", "filter_read", "filter_read_exact"] {
+                    self.register_declared_sub(fn_name, None);
+                }
+            }
+        }
         if !negated && module == "threads::shared" {
             for (fn_name, proto) in [
                 ("share", Some("\\[$@%]")),
@@ -3341,10 +3432,7 @@ impl Parser {
                 ("cond_broadcast", Some("\\[$@%]")),
                 ("lock", Some("\\[$@%]")),
             ] {
-                self.declared_subs.insert(fn_name.to_owned());
-                if let Some(p) = proto {
-                    self.sub_protos.insert(fn_name.to_owned(), p.to_owned());
-                }
+                self.register_declared_sub(fn_name, proto);
             }
         }
         if !negated && module == "File::Spec::Functions" {
@@ -3367,7 +3455,7 @@ impl Parser {
                 "rel2abs",
                 "case_tolerant",
             ] {
-                self.declared_subs.insert(fn_name.to_owned());
+                self.register_declared_sub(fn_name, None);
             }
         }
         if module == "mro" {

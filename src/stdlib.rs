@@ -610,33 +610,7 @@ fn load_module_slow(
                 return Ok(());
             }
             "constant" => {
-                if import_args.len() == 1 {
-                    let hash_entries: Option<Vec<(String, Value)>> = import_args[0]
-                        .as_ref_target(&vm.heap)
-                        .and_then(|hid| match vm.heap.get(hid) {
-                            Some(HeapObj::Hash(m)) => Some(m.entries_vec()),
-                            _ => None,
-                        });
-                    if let Some(entries) = hash_entries {
-                        for (k, v) in entries {
-                            let sym = vm.interner.intern(&k);
-                            vm.register_constant_sub(caller_pkg, sym, v);
-                        }
-                    } else {
-                        let name = import_args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                        let sym = vm.interner.intern(&name);
-                        vm.register_constant_list_sub(caller_pkg, sym, Vec::new());
-                    }
-                } else if import_args.len() == 2 {
-                    let name = import_args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    let val = import_args[1];
-                    let sym = vm.interner.intern(&name);
-                    vm.register_constant_sub(caller_pkg, sym, val);
-                } else if import_args.len() > 2 {
-                    let name = import_args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    let sym = vm.interner.intern(&name);
-                    vm.register_constant_list_sub(caller_pkg, sym, import_args[1..].to_vec());
-                }
+                register_constants_from_args(vm, caller_pkg, &import_args);
                 return Ok(());
             }
             "Test::More" => {
@@ -924,6 +898,10 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         "base" | "parent" => {
             let pkg = vm.interner.intern(mod_name);
             register_native(vm, pkg, "import", base_or_parent_import, false);
+        }
+        "constant" => {
+            let pkg = vm.interner.intern("constant");
+            register_native(vm, pkg, "import", constant_import, false);
         }
         "charnames" => {
             let pkg = vm.interner.intern("charnames");
@@ -2684,6 +2662,11 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "unweaken", su_unweaken, false);
             register_native(vm, pkg, "looks_like_number", su_looks_like_number, false);
             register_native(vm, pkg, "dualvar", su_dualvar, false);
+            register_native(vm, pkg, "tainted", su_tainted, false);
+            register_native(vm, pkg, "isdual", su_isdual, false);
+            register_native(vm, pkg, "openhandle", su_openhandle, false);
+            register_native(vm, pkg, "readonly", su_readonly, false);
+            register_native(vm, pkg, "isvstring", su_isvstring, false);
             true
         }
         "List::Util" => {
@@ -3538,6 +3521,7 @@ pub fn native_wants_lvalue(f: NativeFn) -> bool {
     p == (su_weaken as NativeFn) as usize
         || p == (su_isweak as NativeFn) as usize
         || p == (su_unweaken as NativeFn) as usize
+        || p == (su_readonly as NativeFn) as usize
         || p == (encode_utf8_on as NativeFn) as usize
         || p == (encode_utf8_off as NativeFn) as usize
         || p == (utf8_upgrade as NativeFn) as usize
@@ -3677,6 +3661,116 @@ fn su_dualvar(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         .unwrap_or_default();
     let id = vm.heap.alloc(HeapObj::DualVar { num, iv, str_val });
     Ok(Value::from_heap(id))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn su_tainted(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if vm.taint_mode == 0 {
+        return Ok(Value::ZERO);
+    }
+    let Some(&v) = args.first() else {
+        return Ok(Value::ZERO);
+    };
+    let cur = vm.deref_lvalue_elem(v);
+    let slot_v = su_read_slot(vm, cur);
+    let is_t = vm.is_value_tainted(v) || vm.is_value_tainted(cur) || vm.is_value_tainted(slot_v);
+    Ok(if is_t { Value::ONE } else { Value::ZERO })
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn su_isdual(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let is_d = args
+        .first()
+        .and_then(|v| su_read_slot(vm, *v).as_heap())
+        .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::DualVar { .. })));
+    Ok(if is_d {
+        Value::ONE
+    } else {
+        vm.heap.alloc_str(String::new())
+    })
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn su_openhandle(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(Value::UNDEF);
+    };
+    let Some(id) = v.as_heap() else {
+        return Ok(Value::UNDEF);
+    };
+    let target_id = match vm.heap.get(id) {
+        Some(HeapObj::Ref(t)) => *t,
+        _ => id,
+    };
+    let io_id_opt = match vm.heap.get(target_id) {
+        Some(HeapObj::Io(_)) => Some(target_id),
+        Some(HeapObj::Glob(g)) => g.io,
+        _ => None,
+    };
+    let is_open = io_id_opt.is_some_and(|io_id| {
+        matches!(
+            vm.heap.get(io_id),
+            Some(HeapObj::Io(io)) if !matches!(io.inner, crate::gc::IoInner::Closed)
+        )
+    });
+    if is_open {
+        vm.heap.retain(v);
+        Ok(v)
+    } else {
+        Ok(Value::UNDEF)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn su_readonly(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let Some(&v) = args.first() else {
+        return Ok(Value::ZERO);
+    };
+    let Some(id) = v.as_heap() else {
+        return Ok(Value::ZERO);
+    };
+    let ro = match vm.heap.get(id) {
+        Some(HeapObj::ScalarCell(_)) => vm.is_readonly(id),
+        Some(HeapObj::LvalueElem { container, key, is_hash }) => {
+            let container = *container;
+            let key = *key;
+            let is_hash = *is_hash;
+            if vm.is_readonly(container) {
+                true
+            } else if is_hash && !vm.readonly_hash_keys.is_empty() {
+                let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let g = vm.heap.gen_of(container);
+                vm.readonly_hash_keys.contains(&(container, g, ks))
+            } else {
+                false
+            }
+        }
+        _ => vm.is_readonly(id),
+    };
+    Ok(if ro { Value::ONE } else { Value::ZERO })
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn su_isvstring(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let is_vs = args
+        .first()
+        .and_then(|v| su_read_slot(vm, *v).as_heap())
+        .is_some_and(|id| vm.heap.is_vstring(id));
+    Ok(if is_vs {
+        Value::ONE
+    } else {
+        vm.heap.alloc_str(String::new())
+    })
 }
 
 // =========================================================================
@@ -8570,6 +8664,7 @@ enum FilterSource {
 }
 
 struct FilterLayer {
+    id: u64,
     callback: Value,
     pending: String,
     eof: bool,
@@ -8584,6 +8679,7 @@ struct FilterStream {
     /// pulling from the top of the stack; decremented as each layer calls
     /// `filter_read` to pull from the layer immediately below it).
     active_depth: usize,
+    next_layer_id: u64,
 }
 
 thread_local! {
@@ -8634,6 +8730,7 @@ pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
         base_eof,
         layers: Vec::new(),
         active_depth: 0,
+        next_layer_id: 1,
     };
     FILTER_UTIL_STREAMS.with(|m| {
         m.borrow_mut().entry(key).or_default().push(stream);
@@ -8673,6 +8770,7 @@ pub fn filter_util_push_inc_stream(
         base_eof,
         layers: Vec::new(),
         active_depth: 0,
+        next_layer_id: 1,
     };
     FILTER_UTIL_STREAMS.with(|m| {
         m.borrow_mut().entry(key).or_default().push(stream);
@@ -8699,6 +8797,7 @@ pub fn filter_util_push_inc_generator(vm: &mut Vm, gen_code: Value, state: Optio
         base_eof: false,
         layers: Vec::new(),
         active_depth: 0,
+        next_layer_id: 1,
     };
     FILTER_UTIL_STREAMS.with(|m| {
         m.borrow_mut().entry(key).or_default().push(stream);
@@ -8987,19 +9086,14 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn filter_invoke_callback(vm: &mut Vm, cb: Value) -> VmResult<i64> {
-    let is_code = cb
+    let blessed_pkg = cb
         .as_heap()
-        .and_then(|id| vm.heap.get(id))
-        .is_some_and(|o| matches!(o, HeapObj::Closure { .. }));
-    let res = if is_code {
-        vm.heap.retain(cb);
-        let r = vm.call_value(cb, Vec::new(), Context::Scalar);
-        vm.heap.release(cb);
-        r
-    } else if let Some(pkg) = cb.as_heap().and_then(|id| vm.heap.blessed(id)).or_else(|| {
-        cb.as_ref_target(&vm.heap)
-            .and_then(|tid| vm.heap.blessed(tid))
-    }) {
+        .and_then(|id| vm.heap.blessed(id))
+        .or_else(|| {
+            cb.as_ref_target(&vm.heap)
+                .and_then(|tid| vm.heap.blessed(tid))
+        });
+    let res = if let Some(pkg) = blessed_pkg {
         if let Some(method) = attributes_find_mro_method(vm, pkg, "filter") {
             vm.heap.retain(cb);
             vm.heap.retain(method);
@@ -9009,6 +9103,19 @@ fn filter_invoke_callback(vm: &mut Vm, cb: Value) -> VmResult<i64> {
         } else {
             return Err(vm.err_at_cur("Can't locate object method \"filter\""));
         }
+    } else if let Some(code_val) = cb.as_heap().and_then(|id| match vm.heap.get(id) {
+        Some(HeapObj::Closure { .. }) => Some(cb),
+        Some(HeapObj::Ref(tid))
+            if matches!(vm.heap.get(*tid), Some(HeapObj::Closure { .. })) =>
+        {
+            Some(Value::from_heap(*tid))
+        }
+        _ => None,
+    }) {
+        vm.heap.retain(code_val);
+        let r = vm.call_value(code_val, Vec::new(), Context::Scalar);
+        vm.heap.release(code_val);
+        r
     } else {
         return Err(vm.err_at_cur("Filter::Util::Call callback is not a CODE ref or object"));
     };
@@ -9109,15 +9216,17 @@ fn filter_read_at_depth(
 
         // Pull next chunk from `layers[layer_idx]` with `active_depth = layer_idx`
         // so that `filter_read()` inside the callback reads from `layer_idx` (upstream).
-        let (cb, prev_depth) = match FILTER_UTIL_STREAMS.with(|m| {
+        let (cb, layer_id, prev_depth) = match FILTER_UTIL_STREAMS.with(|m| {
             let mut map = m.borrow_mut();
             let stream = map.get_mut(&key)?.last_mut()?;
-            let cb = stream.layers.get(layer_idx)?.callback;
+            let layer = stream.layers.get(layer_idx)?;
+            let cb = layer.callback;
+            let lid = layer.id;
             let pd = stream.active_depth;
             stream.active_depth = layer_idx;
-            Some((cb, pd))
+            Some((cb, lid, pd))
         }) {
-            Some(pair) => pair,
+            Some(triple) => triple,
             None => return Ok((0, None)),
         };
 
@@ -9151,22 +9260,22 @@ fn filter_read_at_depth(
             return Ok((status, None));
         }
 
-        let after_eof = FILTER_UTIL_STREAMS.with(|m| {
+        let (after_eof, deleted_self) = FILTER_UTIL_STREAMS.with(|m| {
             let mut map = m.borrow_mut();
             let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                return true;
+                return (true, false);
             };
-            if let Some(layer) = stream.layers.get_mut(layer_idx) {
+            if let Some(layer) = stream.layers.iter_mut().find(|l| l.id == layer_id) {
                 if !produced.is_empty() {
                     layer.pending.push_str(&produced);
                 }
                 if status == 0 {
                     layer.eof = true;
                 }
-                layer.eof && layer.pending.is_empty()
+                (layer.eof && layer.pending.is_empty(), false)
             } else {
                 // Filter removed itself via `filter_del()` during invocation;
-                // deliver any text it already placed in `$_`.
+                // deliver any text it already placed in `$_` to its upstream layer.
                 if !produced.is_empty() {
                     if layer_idx == 0 {
                         stream.base_pending.insert_str(0, &produced);
@@ -9174,20 +9283,14 @@ fn filter_read_at_depth(
                         prev_l.pending.insert_str(0, &produced);
                     }
                 }
-                false
+                (false, true)
             }
         });
         if after_eof {
             return Ok((0, None));
         }
-        // If the layer deleted itself via `filter_del()`, fall through to its upstream.
-        let still_exists = FILTER_UTIL_STREAMS.with(|m| {
-            m.borrow()
-                .get(&key)
-                .and_then(|v| v.last())
-                .is_some_and(|s| layer_idx < s.layers.len())
-        });
-        if !still_exists {
+        // If this layer deleted itself via `filter_del()`, fall through to its upstream.
+        if deleted_self {
             return filter_read_at_depth(vm, layer_idx, size);
         }
     }
@@ -9255,10 +9358,14 @@ fn filter_util_add(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
                 base_eof: true,
                 layers: Vec::new(),
                 active_depth: 0,
+                next_layer_id: 1,
             });
         }
         let stream = stack.last_mut().unwrap();
+        let lid = stream.next_layer_id;
+        stream.next_layer_id = lid.wrapping_add(1);
         stream.layers.push(FilterLayer {
+            id: lid,
             callback: cb,
             pending: String::new(),
             eof: false,
@@ -15288,6 +15395,68 @@ fn overload_const_bit(cat: &str) -> Option<i64> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[Value]) {
+    if import_args.len() == 1 {
+        let a0 = vm.deref_lvalue_elem(import_args[0]);
+        let hash_entries: Option<Vec<(String, Value)>> = a0
+            .as_ref_target(&vm.heap)
+            .and_then(|hid| match vm.heap.get(hid) {
+                Some(HeapObj::Hash(m)) => Some(m.entries_vec()),
+                _ => None,
+            });
+        if let Some(entries) = hash_entries {
+            for (k, v) in entries {
+                let sym = vm.interner.intern(&k);
+                let dv = vm.deref_lvalue_elem(v);
+                vm.register_constant_sub(caller_pkg, sym, dv);
+            }
+        } else {
+            let name = a0.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let sym = vm.interner.intern(&name);
+            vm.register_constant_list_sub(caller_pkg, sym, Vec::new());
+        }
+    } else if import_args.len() == 2 {
+        let name = vm
+            .deref_lvalue_elem(import_args[0])
+            .to_perl_string(&vm.heap, &vm.interner)
+            .into_owned();
+        let val = vm.deref_lvalue_elem(import_args[1]);
+        let sym = vm.interner.intern(&name);
+        vm.register_constant_sub(caller_pkg, sym, val);
+    } else if import_args.len() > 2 {
+        let name = vm
+            .deref_lvalue_elem(import_args[0])
+            .to_perl_string(&vm.heap, &vm.interner)
+            .into_owned();
+        let sym = vm.interner.intern(&name);
+        let vals: Vec<Value> = import_args[1..]
+            .iter()
+            .map(|&v| vm.deref_lvalue_elem(v))
+            .collect();
+        vm.register_constant_list_sub(caller_pkg, sym, vals);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn constant_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let c_pkg = vm.interner.intern("constant");
+    let cur_pkg = vm.current_package();
+    let caller_pkg = if cur_pkg == c_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
+    if args.len() > 1 {
+        register_constants_from_args(vm, caller_pkg, &args[1..]);
+    }
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn overload_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let ol_pkg = vm.interner.intern("overload");
     let cur_pkg = vm.current_package();
@@ -17880,5 +18049,98 @@ mod gap04_tests {
             String::from_utf8_lossy(vm.capture_stdout.as_ref().unwrap()),
             "7FFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF"
         );
+    }
+
+    #[test]
+    fn r13_scalar_util_tainted_constant_import_and_stacked_filter_del() {
+        ensure_hooks();
+        // 1. Scalar::Util::tainted, isdual, openhandle, readonly
+        let mut vm = Vm::new();
+        vm.taint_mode = 1;
+        vm.set_program_name("taint_unit_test.pl");
+        vm.seed_taint_env_if_needed();
+        vm.capture_stdout = Some(Vec::new());
+        vm.run_source(
+            r#"
+            use Scalar::Util qw(tainted isdual dualvar openhandle readonly);
+            my $d = dualvar(42, "hello");
+            my $x = "clean";
+            my $ro = "locked_val";
+            Internals::SvREADONLY($ro, 1);
+            print join(":",
+                tainted($0),
+                tainted($x),
+                isdual($d) ? 1 : 0,
+                isdual($x) ? 1 : 0,
+                openhandle(*STDOUT) ? 1 : 0,
+                openhandle($x) ? 1 : 0,
+                readonly($ro) ? 1 : 0,
+                readonly($x) ? 1 : 0,
+            );
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm.capture_stdout.as_ref().unwrap()),
+            "1:0:1:0:1:0:1:0"
+        );
+
+        // 2. BEGIN { require Config; require constant; constant->import(constcow => *Config::{NAME}) }
+        let mut vm2 = Vm::new();
+        vm2.capture_stdout = Some(Vec::new());
+        vm2.run_source(
+            r#"
+            BEGIN {
+                require Config;
+                require constant;
+                constant->import(constcow => *Config::{NAME});
+            }
+            my $a = constcow =~ s/Config/David/r;
+            print $a;
+            "#,
+            "-e",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(vm2.capture_stdout.as_ref().unwrap()),
+            "David::"
+        );
+
+        // 3. Stacked Filter::Util::Call with inner filter_del() + blessed CODE ref
+        let mut vm3 = Vm::new();
+        vm3.capture_stdout = Some(Vec::new());
+        vm3.run_source(
+            r#"
+            use Filter::Util::Call;
+            package MyCodeFilter {
+                sub filter {
+                    my $s = Filter::Util::Call::filter_read();
+                    s/foo/bar/g;
+                    $s;
+                }
+            }
+            "#,
+            "-e",
+        )
+        .unwrap();
+        filter_util_push_stream(&mut vm3, "foo1\nfoo2\n".to_owned());
+        vm3.run_source(
+            r#"
+            use Filter::Util::Call;
+            filter_add(sub {
+                my $s = filter_read();
+                tr/a-z/A-Z/;
+                filter_del();
+                $s;
+            });
+            filter_add(bless sub { die "should call ->filter" }, 'MyCodeFilter');
+            "#,
+            "-e",
+        )
+        .unwrap();
+        let drained = filter_util_drain_filtered(&mut vm3).unwrap();
+        filter_util_pop_stream(&mut vm3);
+        assert_eq!(drained, "FOO1\nbar2\n");
     }
 }
