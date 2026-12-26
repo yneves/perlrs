@@ -522,6 +522,7 @@ fn parse_mini_prop_name(prop: &str) -> Option<MiniPropKind> {
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn simple_casefold_non_ascii(ch: char) -> char {
     let cp = ch as u32;
@@ -736,6 +737,7 @@ impl MiniClass {
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn full_casefold_char(ch: char, out: &mut Vec<char>) {
     if ch.is_ascii() {
@@ -821,6 +823,7 @@ fn full_casefold_char(ch: char, out: &mut Vec<char>) {
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
     if ch.is_ascii() {
@@ -867,6 +870,7 @@ fn full_casefold_char_locale(ch: char, out: &mut Vec<char>) {
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> Option<usize> {
     let mut sub_folded: Vec<char> = Vec::with_capacity(sub.len());
@@ -900,6 +904,7 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> O
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_peer_for_cp(cp: u32, mode: FoldMode) -> Option<&'static str> {
     if mode == FoldMode::Locale && !is_locale_utf8() && matches!(cp, 0x00DF | 0x1E9E) {
@@ -937,6 +942,7 @@ fn multifold_expansion_for_cp_locale(cp: u32) -> Option<(&'static str, &'static 
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_expansion_for_cp_aa(cp: u32) -> Option<(&'static str, &'static str)> {
     match cp {
@@ -948,6 +954,7 @@ fn multifold_expansion_for_cp_aa(cp: u32) -> Option<(&'static str, &'static str)
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
     match cp {
@@ -1029,6 +1036,7 @@ fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
     let bytes = pattern.as_bytes();
@@ -1165,6 +1173,7 @@ fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Option<(&'static str, usize)> {
     let bytes = pattern.as_bytes();
@@ -1388,6 +1397,7 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) ->
 }
 
 #[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[inline(never)]
 fn simple_casefold_peers(cp: u32) -> &'static [u32] {
     match cp {

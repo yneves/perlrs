@@ -6033,6 +6033,12 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
                 out_layer = Some(val);
             }
             i += 2;
+        } else if key.starts_with(':') {
+            vm.set_live_hint_str("open<", Some(&key));
+            vm.set_live_hint_str("open>", Some(&key));
+            in_layer = Some(key.clone());
+            out_layer = Some(key);
+            i += 1;
         } else {
             i += 1;
         }

@@ -9127,8 +9127,7 @@ impl CompiledRegex {
                 || pattern.contains(r"\p{Ll}")
                 || pattern.contains(r"\p{Nd}")
                 || pattern.contains(r"\p{Alphabetic}"));
-        if ((needs_perl_vm || normalized.contains(r"\p{") || normalized.contains(r"\P{"))
-            && normalized.len() <= 8192)
+        if (needs_perl_vm && normalized.len() <= 8192)
             || (pattern.len() <= 256
                 && !prefer_fancy_ascii_backref
                 && !pattern.starts_with(r"\G")

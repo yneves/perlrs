@@ -1232,7 +1232,7 @@ mod imp {
         let mut min_regs_len: usize = 0;
         let mut has_float_const = false;
         let mut consts_f64: Vec<f64> = Vec::new();
-        let mut const_slot_map: Vec<(u16, usize)> = Vec::new();
+        let mut const_slot_map: Vec<(u32, usize)> = Vec::new();
 
         let mut op_use = vec![0u32; n_ops];
         let mut op_def = vec![0u32; n_ops];
@@ -1255,7 +1255,7 @@ mod imp {
                 Some(pos)
             };
 
-            let mut add_const = |cidx: u16| -> Option<usize> {
+            let mut add_const = |cidx: u32| -> Option<usize> {
                 if let Some(&(_, slot)) = const_slot_map.iter().find(|&&(ci, _)| ci == cidx) {
                     return Some(slot);
                 }
@@ -1386,7 +1386,7 @@ mod imp {
             regs_used.iter().position(|&x| x == r).unwrap()
         };
         let fp_of = |r: u16| -> u32 { FP_POOL[pos_of(r)] };
-        let const_slot_of = |cidx: u16| -> usize {
+        let const_slot_of = |cidx: u32| -> usize {
             const_slot_map.iter().find(|&&(ci, _)| ci == cidx).unwrap().1
         };
 
@@ -1731,7 +1731,7 @@ mod imp {
         let mut min_regs_len: usize = 0;
         let mut has_clears = false;
         let mut consts_f64: Vec<f64> = Vec::new();
-        let mut const_slot_map: Vec<(u16, usize)> = Vec::new();
+        let mut const_slot_map: Vec<(u32, usize)> = Vec::new();
 
         // Recognize 3-op `ClearList; PushList { src }; CallBuiltin { dst, Sqrt, Scalar }`
         let mut sqrt_start = vec![None::<(u16, u16)>; n_ops]; // (src, dst) at bi of ClearList
@@ -1803,7 +1803,7 @@ mod imp {
                 arr_regs.push((r, is_write));
                 Some(pos)
             };
-            let mut add_const = |cidx: u16| -> Option<usize> {
+            let mut add_const = |cidx: u32| -> Option<usize> {
                 if let Some(&(_, slot)) = const_slot_map.iter().find(|&&(ci, _)| ci == cidx) {
                     return Some(slot);
                 }
@@ -2137,7 +2137,7 @@ mod imp {
         let live_in_mask = live_in[0];
         let fp_of = |r: u16| -> u32 { FP_POOL[pos_of(r)] };
         let arr_slot_of = |r: u16| -> usize { arr_regs.iter().position(|&(x, _)| x == r).unwrap() };
-        let const_slot_of = |cidx: u16| -> usize {
+        let const_slot_of = |cidx: u32| -> usize {
             const_slot_map.iter().find(|&&(ci, _)| ci == cidx).unwrap().1
         };
 

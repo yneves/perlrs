@@ -327,7 +327,7 @@ pub struct CompiledProgram {
     pub data_section: Option<String>,
     pub data_pkg: SymId,
     pub compile_warnings: Vec<String>,
-    pub utf8_const_strs: Vec<(u32, u16)>,
+    pub utf8_const_strs: Vec<(u32, u32)>,
     pub mentioned_globals: Vec<(SymId, SymId)>,
     pub typed_my_classes: Vec<(String, String, u32, usize)>,
     pub typed_field_checks: Vec<(String, String, String, u32, usize)>,
@@ -361,8 +361,8 @@ pub struct Compiler<'a> {
     global_mention_order: Vec<(SymId, SymId)>,
     seen_mention_nodes: FxHashSet<usize>,
     phase_lexicals: FxHashMap<(VarSigil, String), (SymId, SymId)>,
-    utf8_const_strs: Vec<(u32, u16)>,
-    utf8_const_seen: FxHashSet<(u32, u16)>,
+    utf8_const_strs: Vec<(u32, u32)>,
+    utf8_const_seen: FxHashSet<(u32, u32)>,
     known_bareword_subs: FxHashMap<SymId, FxHashSet<String>>,
     pending_closure_state_binds: Option<FxHashMap<usize, (String, String)>>,
     has_tie: bool,
@@ -465,7 +465,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn add_str_const(&mut self, s: String) -> u16 {
+    fn add_str_const(&mut self, s: String) -> u32 {
         let is_utf8 = self.cur().utf8_mode && !self.cur().bytes_mode && !s.is_ascii();
         let sub_id = self.cur().sub.id;
         let idx = self.cur().sub.add_const_str(s);
@@ -2506,7 +2506,7 @@ impl<'a> Compiler<'a> {
                     let begin_sym = self.interner.intern("BEGIN");
                     let ver_sym = self.interner.intern("VERSION");
                     let mut sub = CompiledSub::new(fid, begin_sym, pkg_sym, self.file);
-                    let sidx = sub.const_strs.len() as u16;
+                    let sidx = sub.const_strs.len() as u32;
                     sub.const_strs.push(ver.clone());
                     sub.emit(Op::LoadStr { dst: 0, idx: sidx }, line);
                     sub.emit(
@@ -2638,6 +2638,9 @@ impl<'a> Compiler<'a> {
                                     if (mask & warn_flags::TRY_OFF) != 0 {
                                         self.cur().warnings_mask |= warn_flags::TRY_OFF;
                                     }
+                                    if (mask & warn_flags::UTF8) != 0 {
+                                        self.cur().warnings_mask |= warn_flags::UTF8_OFF;
+                                    }
                                 } else {
                                     self.cur().uses_warnings = true;
                                     self.cur().warnings_mask |= mask;
@@ -2659,6 +2662,9 @@ impl<'a> Compiler<'a> {
                                     if (mask & warn_flags::TRY_OFF) != 0 {
                                         self.cur().warnings_mask &= !warn_flags::TRY_OFF;
                                     }
+                                    if (mask & warn_flags::UTF8) != 0 {
+                                        self.cur().warnings_mask &= !warn_flags::UTF8_OFF;
+                                    }
                                 }
                             } else if *negated {
                                 self.cur().uses_warnings = false;
@@ -2671,7 +2677,8 @@ impl<'a> Compiler<'a> {
                                     | warn_flags::REDEFINE_OFF
                                     | warn_flags::PROTOTYPE_OFF
                                     | warn_flags::CONST_ATTR_OFF
-                                    | warn_flags::TRY_OFF;
+                                    | warn_flags::TRY_OFF
+                                    | warn_flags::UTF8_OFF;
                             } else {
                                 self.cur().uses_warnings = true;
                                 self.cur().warnings_mask = (self.cur().warnings_mask
@@ -2928,7 +2935,7 @@ impl<'a> Compiler<'a> {
                 if skip_import {
                     if mod_ver_expr.is_none() {
                         let mr = self.cur().alloc_reg();
-                        let sidx = self.cur().sub.const_strs.len() as u16;
+                        let sidx = self.cur().sub.const_strs.len() as u32;
                         self.cur().sub.const_strs.push(module.to_owned());
                         self.cur().sub.emit(Op::LoadStr { dst: mr, idx: sidx }, line);
                         self.cur().sub.emit(
@@ -3973,7 +3980,7 @@ impl<'a> Compiler<'a> {
         let mut sub = CompiledSub::new(fid, begin_sym, pkg, self.file);
         sub.uses_warnings = true;
         sub.warnings_mask = self.cur().warnings_mask;
-        let sidx = sub.const_strs.len() as u16;
+        let sidx = sub.const_strs.len() as u32;
         sub.const_strs.push(warn_msg);
         sub.emit(Op::LoadStr { dst: 0, idx: sidx }, line);
         sub.emit(Op::ClearList, line);
@@ -4060,42 +4067,45 @@ impl<'a> Compiler<'a> {
         let mark = self.cur().next_reg;
         if let Some((affix, rhs_expr, is_suffix)) = match_const_affix_concat(index) {
             let sidx = self.cur().sub.add_const_str(affix.to_owned());
-            let er = if let ExprKind::Var { sigil: VarSigil::Scalar, name: kname } = &rhs_expr.kind {
-                if let VarResolution::Local(klr, false) = self.resolve_var_target(VarSigil::Scalar, kname) {
-                    klr
+            if let Ok(sidx16) = u16::try_from(sidx) {
+                let er = if let ExprKind::Var { sigil: VarSigil::Scalar, name: kname } = &rhs_expr.kind {
+                    if let VarResolution::Local(klr, false) = self.resolve_var_target(VarSigil::Scalar, kname) {
+                        klr
+                    } else {
+                        let t = self.cur().alloc_reg();
+                        self.compile_expr(rhs_expr, Context::Scalar, t)?;
+                        t
+                    }
                 } else {
                     let t = self.cur().alloc_reg();
                     self.compile_expr(rhs_expr, Context::Scalar, t)?;
                     t
-                }
-            } else {
-                let t = self.cur().alloc_reg();
-                self.compile_expr(rhs_expr, Context::Scalar, t)?;
-                t
-            };
-            self.cur().sub.emit(
-                Op::HashIncConcatConst {
-                    target,
-                    str_idx: sidx,
-                    src: er,
-                    delta,
-                    dst,
-                    is_post,
-                    want_val,
-                    magic_str,
-                    is_suffix,
-                },
-                line,
-            );
-            self.cur().free_to(mark);
-            return Ok(());
+                };
+                self.cur().sub.emit(
+                    Op::HashIncConcatConst {
+                        target,
+                        str_idx: sidx16,
+                        src: er,
+                        delta,
+                        dst,
+                        is_post,
+                        want_val,
+                        magic_str,
+                        is_suffix,
+                    },
+                    line,
+                );
+                self.cur().free_to(mark);
+                return Ok(());
+            }
         }
         if let Some((expr_a, sep_opt, expr_b)) = match_concat2(index) {
-            let sep_idx = if let Some(sep) = sep_opt {
-                self.cur().sub.add_const_str(sep.to_owned())
+            let sep_idx_opt = if let Some(sep) = sep_opt {
+                u16::try_from(self.cur().sub.add_const_str(sep.to_owned())).ok()
             } else {
-                u16::MAX
+                Some(u16::MAX)
             };
+            if let Some(sep_idx) = sep_idx_opt {
             let ra = if let ExprKind::Var { sigil: VarSigil::Scalar, name: kname } = &expr_a.kind {
                 if let VarResolution::Local(klr, false) = self.resolve_var_target(VarSigil::Scalar, kname) {
                     klr
@@ -4138,6 +4148,7 @@ impl<'a> Compiler<'a> {
             );
             self.cur().free_to(mark);
             return Ok(());
+            }
         }
         let kr = if let ExprKind::Var { sigil: VarSigil::Scalar, name: kname } = &index.kind {
             if let VarResolution::Local(klr, false) = self.resolve_var_target(VarSigil::Scalar, kname) {
@@ -8216,8 +8227,9 @@ impl<'a> Compiler<'a> {
                 } else if items.len() == 4 {
                     if let (ExprKind::Str(k1), ExprKind::Str(k2)) = (&items[0].kind, &items[2].kind) {
                         if k1.len() <= 6 && k2.len() <= 6 {
-                            let k1_idx = self.cur().sub.add_const_str(k1.clone());
-                            let k2_idx = self.cur().sub.add_const_str(k2.clone());
+                            let k1_idx_u32 = self.cur().sub.add_const_str(k1.clone());
+                            let k2_idx_u32 = self.cur().sub.add_const_str(k2.clone());
+                            if let (Ok(k1_idx), Ok(k2_idx)) = (u16::try_from(k1_idx_u32), u16::try_from(k2_idx_u32)) {
                             let mut free_mark: Option<Reg> = None;
                             let v1 = if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &items[1].kind {
                                 if let VarResolution::Local(lr, false) = self.resolve_var_target(VarSigil::Scalar, name) {
@@ -8261,6 +8273,7 @@ impl<'a> Compiler<'a> {
                                 self.cur().free_to(m);
                             }
                             return Ok(());
+                            }
                         }
                     }
                 }
@@ -16149,7 +16162,7 @@ impl<'a> Compiler<'a> {
                                 target_out: out_reg,
                                 target: tr,
                                 pat_reg: pr,
-                                flags_str: fidx,
+                                flags_str: fidx as u16,
                                 eval_sub_idx: pidx,
                                 negated: *negated,
                                 non_destructive,
@@ -16190,7 +16203,7 @@ impl<'a> Compiler<'a> {
                                 target_out: out_reg,
                                 target: tr,
                                 pat_reg: pr,
-                                flags_str: fidx,
+                                flags_str: fidx as u16,
                                 repl_reg: repl,
                                 negated: *negated,
                                 non_destructive,
@@ -16245,9 +16258,9 @@ impl<'a> Compiler<'a> {
                         dst,
                         target_out: out_reg,
                         target: tr,
-                        search_str: sidx,
-                        replace_str: ridx,
-                        flags_str: fidx,
+                        search_str: sidx as u16,
+                        replace_str: ridx as u16,
+                        flags_str: fidx as u16,
                         negated: *negated,
                         non_destructive,
                     },

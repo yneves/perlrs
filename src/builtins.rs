@@ -6949,6 +6949,9 @@ fn warn_wide_char_in_print(vm: &mut Vm, fh_val: Option<Value>, text: &str) {
     if text.is_ascii() || !text.chars().any(|c| (c as u32) > 0xFF) {
         return;
     }
+    if (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UTF8_OFF) != 0 {
+        return;
+    }
     let io_id = fh_val
         .and_then(|f| resolve_io_id_ext(vm, f))
         .or(vm.selected_fh)

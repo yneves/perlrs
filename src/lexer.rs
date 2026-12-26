@@ -512,6 +512,7 @@ impl Lexer {
     }
 
     #[cold]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn collect_heredocs(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut self.pending_heredocs);
@@ -660,6 +661,7 @@ impl Lexer {
     }
 
     #[cold]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn resolve_inline_heredoc_in_line(&mut self, line_str: &str) -> String {
         let Some(at_pos) = line_str.find("@{[") else {
@@ -715,6 +717,7 @@ impl Lexer {
     }
 
     #[cold]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn extract_heredocs_from_subst_eval(&mut self, replace: &str) -> String {
         let chars: Vec<char> = replace.chars().collect();
@@ -2359,6 +2362,7 @@ impl Lexer {
     }
 
     #[cold]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn lex_format_decl(&mut self) -> Option<TokenKind> {
         let saved_pos = self.pos;
@@ -3371,6 +3375,7 @@ impl Lexer {
     }
 
     #[cold]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn read_heredoc_header(&mut self) -> Result<String, String> {
         let start_line = self.line;
@@ -3496,6 +3501,7 @@ impl Lexer {
     }
 
     #[cold]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn extract_heredocs_in_interp_parts(&mut self, parts: &mut [RawInterpPart]) {
         for p in parts.iter_mut() {
@@ -3522,6 +3528,7 @@ impl Lexer {
     }
 
     #[cold]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn read_diamond(&mut self) -> Result<String, String> {
         let dline = self.line;
@@ -5297,7 +5304,6 @@ impl Lexer {
         }
         match self.chars.get(i) {
             None => Err(format!("syntax error at - line {}, at EOF", line)),
-            Some(&'=') => Err(format!("syntax error at - line {}, near \"$ =\"", line)),
             _ => Ok(()),
         }
     }

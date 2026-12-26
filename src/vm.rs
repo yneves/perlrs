@@ -18460,7 +18460,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_split_lit_to_array_op(&mut self, fid: usize, base: usize, dst_arr: Reg, src_str: Reg, sep_idx: u16) -> VmResult<()> {
+    fn exec_split_lit_to_array_op(&mut self, fid: usize, base: usize, dst_arr: Reg, src_str: Reg, sep_idx: u32) -> VmResult<()> {
         let arr_v = self.reg_at(base + dst_arr as usize);
         let str_v = self.reg_at(base + src_str as usize);
         let Some(arr_id) = arr_v.as_heap() else {
@@ -18768,7 +18768,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn resolve_dyn_regex(&mut self, fid: usize, ip: usize, base: usize, pat_reg: Reg, flags_str: u16) -> VmResult<Rc<CompiledRegex>> {
+    fn resolve_dyn_regex(&mut self, fid: usize, ip: usize, base: usize, pat_reg: Reg, flags_str: u32) -> VmResult<Rc<CompiledRegex>> {
         let fs = self.sub_at(fid).const_strs[flags_str as usize].clone();
         let is_once = fs.contains('o');
         if is_once {
@@ -20508,7 +20508,7 @@ impl Vm {
         dst: Reg,
         target: Reg,
         pat_reg: Reg,
-        flags_str: u16,
+        flags_str: u32,
         negated: bool,
         ctx: Context,
     ) -> VmResult<()> {
@@ -20858,7 +20858,7 @@ impl Vm {
         negated: bool,
         non_destructive: bool,
     ) -> VmResult<()> {
-        let rx = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
+        let rx = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str as u32)?;
         let tv_in = self.reg_at(base + target as usize);
         let text = tv_in.to_perl_string(&self.heap, &self.interner).into_owned();
         let repl = self.reg_at(base + repl_reg as usize).to_perl_string(&self.heap, &self.interner).into_owned();
@@ -20971,7 +20971,7 @@ impl Vm {
         negated: bool,
         non_destructive: bool,
     ) -> VmResult<()> {
-        let rx = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
+        let rx = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str as u32)?;
         let tv_in = self.reg_at(base + target as usize);
         let text = tv_in.to_perl_string(&self.heap, &self.interner).into_owned();
         let eval_fid = self.subs[fid].sub_protos[eval_sub_idx as usize];
@@ -24967,7 +24967,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_glob_op(&mut self, fid: usize, base: usize, dst: Reg, pat_str: u16, ctx: Context) -> VmResult<()> {
+    fn exec_glob_op(&mut self, fid: usize, base: usize, dst: Reg, pat_str: u32, ctx: Context) -> VmResult<()> {
         let pat = self.sub_at(fid).const_strs[pat_str as usize].clone();
         let pv = self.heap.alloc_str(pat);
         let res = builtins::call_builtin(self, BuiltinId::Glob, vec![pv], None, ctx)?;
@@ -25039,7 +25039,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_hash_get_const_op(&mut self, fid: usize, base: usize, dst: Reg, target: Reg, key_idx: u16) -> VmResult<()> {
+    fn exec_hash_get_const_op(&mut self, fid: usize, base: usize, dst: Reg, target: Reg, key_idx: u32) -> VmResult<()> {
         let mut tv = self.reg_at(base + target as usize);
         if tv.is_undef() {
             let rv = self.heap.alloc_hash_ref(PerlHash::new());
@@ -25219,7 +25219,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_hash_set_const_op(&mut self, base: usize, target: Reg, key_idx: u16, val: Reg) -> VmResult<()> {
+    fn exec_hash_set_const_op(&mut self, base: usize, target: Reg, key_idx: u32, val: Reg) -> VmResult<()> {
         let fid = self.frame_at(self.frames.len() - 1).func_id as usize;
         let kv = self.subs[fid].const_str_vals[key_idx as usize];
         let mut tv = self.reg_at(base + target as usize);
@@ -29705,7 +29705,7 @@ fn fast_array_extend_list(
 #[allow(clippy::too_many_arguments)]
 fn fast_match_regex_dyn_op(
     sub: &CompiledSub,
-    flags_str: u16,
+    flags_str: u32,
     pat_reg: Reg,
     target: Reg,
     negated: bool,

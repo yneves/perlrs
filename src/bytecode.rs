@@ -68,7 +68,9 @@ pub mod warn_flags {
     pub const CONST_ATTR_OFF: u32 = 1 << 19;
     pub const TRY_OFF: u32 = 1 << 20;
     pub const STRICT_REFS: u32 = 1 << 21;
-    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF | TRY_OFF | STRICT_REFS;
+    pub const UTF8: u32 = 1 << 22;
+    pub const UTF8_OFF: u32 = 1 << 23;
+    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF | TRY_OFF | STRICT_REFS | UTF8_OFF;
     pub const ALL: u32 = 0xFFFF_FFFF & !SPECIAL_BITS;
 
     #[cold]
@@ -90,6 +92,7 @@ pub mod warn_flags {
             "taint" => TAINT,
             "misc" => MISC,
             "deprecated" => DEPRECATED,
+            "utf8" | "non_unicode" | "surrogate" | "nonchar" => UTF8,
             "experimental" => CONST_ATTR_OFF | TRY_OFF,
             "experimental::const_attr" => CONST_ATTR_OFF,
             "experimental::try" => TRY_OFF,
@@ -498,8 +501,8 @@ impl BuiltinId {
 pub enum Op {
     Nop,
     // Constants & moves
-    LoadConst { dst: Reg, idx: u16 },
-    LoadStr { dst: Reg, idx: u16 },
+    LoadConst { dst: Reg, idx: u32 },
+    LoadStr { dst: Reg, idx: u32 },
     LoadUndef { dst: Reg },
     Move { dst: Reg, src: Reg },
     /// Release heap value in `reg` and reset to `undef` (scope exit / pad clearing).
@@ -546,7 +549,7 @@ pub enum Op {
     /// Fused `{ k => v, ... }` allocating Hash with rc=1 directly owned by Ref (zero purple root bounce!).
     NewHashRefFromList { dst: Reg },
     /// Direct 1-entry `{ small_const_key => val }` bypassing `vm.list_buf` completely.
-    NewHashRef1 { dst: Reg, key_idx: u16, val: Reg },
+    NewHashRef1 { dst: Reg, key_idx: u32, val: Reg },
     /// Direct 2-entry `{ k1 => v1, k2 => v2 }` bypassing `vm.list_buf` completely.
     NewHashRef2 { dst: Reg, k1_idx: u16, v1: Reg, k2_idx: u16, v2: Reg },
     /// Dynamic non-local `last`/`next`/`redo` unwinding across subroutine call frames.
@@ -589,7 +592,7 @@ pub enum Op {
     /// Direct constant-index array element store (`$a->[idx] = $val`) bypassing key register load.
     ArraySetImm { target: Reg, idx: u16, val: Reg },
     /// Direct constant-key hash element store (`$h{key} = $val`, `$obj->{field} = $val`) bypassing `LoadStr`.
-    HashSetConst { target: Reg, key_idx: u16, val: Reg },
+    HashSetConst { target: Reg, key_idx: u32, val: Reg },
     /// Single-lookup in-place hash increment/decrement (`$h{$k}++`, `$_[0]->{n}++`, `$h{$k} += k`).
     HashInc { target: Reg, key: Reg, delta: i8, dst: Reg, is_post: bool, want_val: bool, magic_str: bool },
     /// Single-lookup in-place hash add of a dynamic register value (`$h{$k} += $v`).
@@ -632,12 +635,12 @@ pub enum Op {
     /// Fused `@arr = split(' ', $src_str)` with ASCII whitespace scan and Vec reuse.
     SplitSpaceToArray { dst_arr: Reg, src_str: Reg },
     /// Fused `@arr = split('lit', $src_str)` with memchr/memmem scan and Vec reuse.
-    SplitLitToArray { dst_arr: Reg, src_str: Reg, sep_idx: u16 },
+    SplitLitToArray { dst_arr: Reg, src_str: Reg, sep_idx: u32 },
 
     // Strings
     Concat { dst: Reg, a: Reg, b: Reg },
     /// Constant prefix/suffix string concat (`"prefix" . $x` / `$x . "suffix"`) without `LoadStr` rc traffic.
-    ConcatConst { dst: Reg, str_idx: u16, src: Reg, is_suffix: bool },
+    ConcatConst { dst: Reg, str_idx: u32, src: Reg, is_suffix: bool },
     Repeat { dst: Reg, a: Reg, b: Reg, list_ctx: bool },
     AppendStr { dst: Reg, src: Reg },
 
@@ -746,12 +749,12 @@ pub enum Op {
         dst: Reg,
         target: Reg,
         pat_reg: Reg,
-        flags_str: u16,
+        flags_str: u32,
         negated: bool,
         ctx: Context,
     },
     MakeQr { dst: Reg, rx_idx: u16 },
-    MakeQrDyn { dst: Reg, pat_reg: Reg, flags_str: u16 },
+    MakeQrDyn { dst: Reg, pat_reg: Reg, flags_str: u32 },
     SubstRegex {
         dst: Reg,
         target_out: Reg,
@@ -804,7 +807,7 @@ pub enum Op {
 
     // File I/O, shell, eval, modules
     Readline { dst: Reg, fh_reg: u16, ctx: Context }, // u16::MAX => ARGV/<>
-    Glob { dst: Reg, pat_str: u16, ctx: Context },
+    Glob { dst: Reg, pat_str: u32, ctx: Context },
     Qx { dst: Reg, cmd_reg: Reg, ctx: Context },
     FileTest { dst: Reg, flag: char, operand: Reg },
     PushTry { catch_target: u32, dst: Reg },
@@ -865,7 +868,7 @@ pub enum Op {
     /// Read `pos($target)` into `dst`.
     GetPos { dst: Reg, target: Reg },
     /// Direct constant-key hash element load (`$h{key}`, `$obj->{field}`) bypassing `LoadStr`.
-    HashGetConst { dst: Reg, target: Reg, key_idx: u16 },
+    HashGetConst { dst: Reg, target: Reg, key_idx: u32 },
     /// Fused multi-part string interpolation concatenating `regs[start..start+count]`.
     ConcatRange { dst: Reg, start: Reg, count: u16, is_bytes: bool },
     /// Fused `$dst .= "<expr>..."`: appends `regs[start..start+count]` directly onto `regs[dst]`
@@ -914,8 +917,8 @@ pub enum CompileHintEvent {
 
 #[derive(Clone, Default)]
 pub struct ConstDedup {
-    pub vals: FxHashMap<u64, u16>,
-    pub strs: FxHashMap<String, u16>,
+    pub vals: FxHashMap<u64, u32>,
+    pub strs: FxHashMap<String, u32>,
 }
 
 #[derive(Clone)]
@@ -1940,20 +1943,20 @@ impl CompiledSub {
         }
     }
 
-    pub fn add_const_val(&mut self, v: Value) -> u16 {
+    pub fn add_const_val(&mut self, v: Value) -> u32 {
         debug_assert!(!v.is_heap(), "const_vals must only hold unboxed values");
         if let Some(dedup) = self.const_dedup.as_mut() {
             if !dedup.vals.is_empty() || self.const_vals.len() >= 64 {
                 if dedup.vals.is_empty() {
                     dedup.vals.reserve(self.const_vals.len() + 16);
                     for (i, &existing) in self.const_vals.iter().enumerate() {
-                        dedup.vals.insert(existing.0, i as u16);
+                        dedup.vals.insert(existing.0, i as u32);
                     }
                 }
                 if let Some(&idx) = dedup.vals.get(&v.0) {
                     return idx;
                 }
-                let idx = self.const_vals.len() as u16;
+                let idx = self.const_vals.len() as u32;
                 self.const_vals.push(v);
                 dedup.vals.insert(v.0, idx);
                 return idx;
@@ -1962,12 +1965,12 @@ impl CompiledSub {
             let mut dedup = Box::new(ConstDedup::default());
             dedup.vals.reserve(self.const_vals.len() + 16);
             for (i, &existing) in self.const_vals.iter().enumerate() {
-                dedup.vals.insert(existing.0, i as u16);
+                dedup.vals.insert(existing.0, i as u32);
             }
             let idx = if let Some(&idx) = dedup.vals.get(&v.0) {
                 idx
             } else {
-                let idx = self.const_vals.len() as u16;
+                let idx = self.const_vals.len() as u32;
                 self.const_vals.push(v);
                 dedup.vals.insert(v.0, idx);
                 idx
@@ -1977,27 +1980,27 @@ impl CompiledSub {
         }
         for (i, &existing) in self.const_vals.iter().enumerate() {
             if existing == v {
-                return i as u16;
+                return i as u32;
             }
         }
-        let idx = self.const_vals.len() as u16;
+        let idx = self.const_vals.len() as u32;
         self.const_vals.push(v);
         idx
     }
 
-    pub fn add_const_str(&mut self, s: String) -> u16 {
+    pub fn add_const_str(&mut self, s: String) -> u32 {
         if let Some(dedup) = self.const_dedup.as_mut() {
             if !dedup.strs.is_empty() || self.const_strs.len() >= 64 {
                 if dedup.strs.is_empty() {
                     dedup.strs.reserve(self.const_strs.len() + 16);
                     for (i, existing) in self.const_strs.iter().enumerate() {
-                        dedup.strs.insert(existing.clone(), i as u16);
+                        dedup.strs.insert(existing.clone(), i as u32);
                     }
                 }
                 if let Some(&idx) = dedup.strs.get(&s) {
                     return idx;
                 }
-                let idx = self.const_strs.len() as u16;
+                let idx = self.const_strs.len() as u32;
                 dedup.strs.insert(s.clone(), idx);
                 self.const_strs.push(s);
                 return idx;
@@ -2006,12 +2009,12 @@ impl CompiledSub {
             let mut dedup = Box::new(ConstDedup::default());
             dedup.strs.reserve(self.const_strs.len() + 16);
             for (i, existing) in self.const_strs.iter().enumerate() {
-                dedup.strs.insert(existing.clone(), i as u16);
+                dedup.strs.insert(existing.clone(), i as u32);
             }
             let idx = if let Some(&idx) = dedup.strs.get(&s) {
                 idx
             } else {
-                let idx = self.const_strs.len() as u16;
+                let idx = self.const_strs.len() as u32;
                 dedup.strs.insert(s.clone(), idx);
                 self.const_strs.push(s);
                 idx
@@ -2021,10 +2024,10 @@ impl CompiledSub {
         }
         for (i, existing) in self.const_strs.iter().enumerate() {
             if existing == &s {
-                return i as u16;
+                return i as u32;
             }
         }
-        let idx = self.const_strs.len() as u16;
+        let idx = self.const_strs.len() as u32;
         self.const_strs.push(s);
         idx
     }
@@ -2301,7 +2304,7 @@ fn find_arg0_hash_get_const_key(
     ops: &[Op],
     const_strs: &[String],
     st_target: Reg,
-    sk_key_idx: u16,
+    sk_key_idx: u32,
     val_reg: Reg,
 ) -> Option<(Value, bool)> {
     let sk_str = const_strs.get(sk_key_idx as usize)?.as_str();
