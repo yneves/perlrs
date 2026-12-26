@@ -159,26 +159,29 @@ fn dynamic_regex_cannot_execute_code_eval() {
         "-e",
         r#"
             $hit = 0;
-            sub hit_sidefx { $hit = 1 }
+            $lit_hit = 0;
+            sub hit_sidefx { $lit_hit += 1 }
             my $p = '(?{ $hit = 1 })';
             eval { "x" =~ /$p/ };
             my $e1 = ($@ =~ /Eval-group not allowed at runtime/) ? 1 : 0;
             eval { my $r = qr/$p/; "x" =~ $r };
             my $e2 = ($@ =~ /Eval-group not allowed at runtime/) ? 1 : 0;
             eval { my $r = qr/(?{ $hit = 1 }) $p (?{ 1 })/ };
-            my $e3 = $@ ? 1 : 0;
+            my $e3 = ($@ =~ /Eval-group not allowed at runtime/) ? 1 : 0;
+            # Compile-time literal (?{...}) executes under Perl 5.34.1 semantics:
             eval { "ab" =~ /a(?{ hit_sidefx() })b/ };
-            my $e4 = $@ ? 1 : 0;
-            eval { "ab" =~ m'(?{ hit_sidefx() }) $p' };
-            my $e5 = $@ ? 1 : 0;
-            eval { my $r = qr/a(?{ hit_sidefx() })b/ };
-            my $e6 = $@ ? 1 : 0;
+            my $e4 = ($@ eq "") ? 1 : 0;
+            # Mixed literal + untrusted interpolated $p MUST still fail closed!
+            eval { "ab" =~ m"(?{ hit_sidefx() }) $p" };
+            my $e5 = ($@ =~ /Eval-group not allowed at runtime/) ? 1 : 0;
+            eval { my $r = qr/a(?{ hit_sidefx() })b/; "ab" =~ $r };
+            my $e6 = ($@ eq "") ? 1 : 0;
             eval { my $t = "ab"; $t =~ s/a(?{ hit_sidefx() })b// };
-            my $e7 = $@ ? 1 : 0;
+            my $e7 = ($@ eq "") ? 1 : 0;
             my $s = 0;
             sub sidefx { $s = 1; "a" }
             sidefx() =~ /(?{ 1 })/;
-            print "$hit:$e1:$e2:$e3:$e4:$e5:$e6:$e7:$s\n";
+            print "$hit:$e1:$e2:$e3:$e4:$e5:$e6:$e7:$lit_hit:$s\n";
         "#,
     ]
     .into_iter()
@@ -187,8 +190,8 @@ fn dynamic_regex_cannot_execute_code_eval() {
     let run = perlrs::execute_captured(&args, b"", Some(4096));
     assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
     assert_eq!(
-        run.stdout, "0:1:1:1:1:1:1:1:1\n",
-        "dynamic/non-pure (?{{}}) must fail without executing and target side effects must run"
+        run.stdout, "0:1:1:1:1:1:1:1:3:1\n",
+        "dynamic/mixed (?{{}}) must fail without executing; literal (?{{}}) and target side effects must run"
     );
 
     // Under -T, tainted dynamic /(?{...})/ MUST fail closed even WITH `use re 'eval'`.
