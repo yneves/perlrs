@@ -1142,7 +1142,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::BitAnd { dst, a, b } => {
+                        Op::BitAnd { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
@@ -1161,7 +1161,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::BitOr { dst, a, b } => {
+                        Op::BitOr { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
@@ -1178,17 +1178,19 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::BitXor { dst, a, b } => {
+                        Op::BitXor { dst, a, b } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             if let (Some(ia), Some(ib)) = (va.as_inline_int(), vb.as_inline_int()) {
-                                let r = ia ^ ib;
-                                if (INT48_MIN..=INT48_MAX).contains(&r) {
-                                    let slot = &mut regs[dst as usize];
-                                    let old = *slot;
-                                    *slot = Value::from_i48_unchecked(r);
-                                    if old.is_heap() { heap.release(old); }
-                                    continue;
+                                if ia >= 0 && ib >= 0 {
+                                    let r = ia ^ ib;
+                                    if (INT48_MIN..=INT48_MAX).contains(&r) {
+                                        let slot = &mut regs[dst as usize];
+                                        let old = *slot;
+                                        *slot = Value::from_i48_unchecked(r);
+                                        if old.is_heap() { heap.release(old); }
+                                        continue;
+                                    }
                                 }
                             }
                             break Some(cur_op);
@@ -1917,6 +1919,7 @@ impl VmHotExt for Vm {
                                     ascii_str_cache,
                                     pos_map_empty: pos_map.is_empty(),
                                     has_tied_containers,
+                                    isa_array_mask,
                                     cached_split_arr,
                                     allow_lit_match: !vm_uses_match_vars
                                         && !has_overloads
@@ -1940,12 +1943,12 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::SplitSpaceToArray { dst_arr, src_str } => {
-                            if has_tied_containers {
+                            if has_tied_containers || has_overloads {
                                 break Some(cur_op);
                             }
                             let arr_v = regs[dst_arr as usize];
                             let str_v = regs[src_str as usize];
-                            if fast_split_space_to_array(heap, arr_v, str_v) {
+                            if fast_split_space_to_array(heap, arr_v, str_v, isa_array_mask) {
                                 continue;
                             }
                             break Some(cur_op);
@@ -2317,13 +2320,13 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::SplitLitToArray { dst_arr, src_str, sep_idx } => {
-                            if has_tied_containers {
+                            if has_tied_containers || has_overloads {
                                 break Some(cur_op);
                             }
                             let arr_v = regs[dst_arr as usize];
                             let str_v = regs[src_str as usize];
                             let sep = sub.const_strs[sep_idx as usize].as_bytes();
-                            if fast_split_lit_to_array(heap, ascii_str_cache, arr_v, str_v, sep) {
+                            if fast_split_lit_to_array(heap, ascii_str_cache, arr_v, str_v, sep, isa_array_mask) {
                                 continue;
                             }
                             break Some(cur_op);
@@ -5272,6 +5275,7 @@ struct FastReadlineCtx<'a> {
     ascii_str_cache: &'a mut Option<(GcId, u32, usize)>,
     pos_map_empty: bool,
     has_tied_containers: bool,
+    isa_array_mask: u64,
     cached_split_arr: &'a mut Option<GcId>,
     allow_lit_match: bool,
 }
@@ -5294,9 +5298,13 @@ fn fast_readline_argv_op(
     let ascii_str_cache = &mut *ctx.ascii_str_cache;
     let pos_map_empty = ctx.pos_map_empty;
     let has_tied_containers = ctx.has_tied_containers;
+    let isa_array_mask = ctx.isa_array_mask;
     let cached_split_arr = &mut *ctx.cached_split_arr;
     let nl_val = Value::from_small_str("\n").unwrap();
     if heap.cell_get(irs_cell) != nl_val {
+        return None;
+    }
+    if matches!(heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer || io.last_bad_utf8_byte.is_some()) {
         return None;
     }
     let ops = sub.ops.as_slice();
@@ -5344,7 +5352,11 @@ fn fast_readline_argv_op(
             };
             if let Some((_r_arr, r_sr, arr_pkg, arr_name, sep_byte_opt)) = split_match {
                 let arr_id_opt = container_ic4.iter().find_map(|e| {
-                    if e.0 == GlobalSigil::Array && e.1 == arr_pkg && e.2 == arr_name {
+                    if e.0 == GlobalSigil::Array
+                        && e.1 == arr_pkg
+                        && e.2 == arr_name
+                        && (isa_array_mask & (1u64 << (e.3.0 & 63))) == 0
+                    {
                         Some(e.3)
                     } else {
                         None
@@ -5557,8 +5569,8 @@ fn fast_readline_argv_op(
                                 out_idx += 1;
                             }
                         }
-                        if out_idx < prev_len {
-                            for k in out_idx..prev_len {
+                        if out_idx < vec.len() {
+                            for k in out_idx..vec.len() {
                                 if vec[k].is_heap() { heap.release(vec[k]); }
                             }
                             vec.truncate(out_idx);
@@ -6269,10 +6281,13 @@ fn fast_readline_argv_op(
 
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
-fn fast_split_space_to_array(heap: &mut Heap, arr_v: Value, str_v: Value) -> bool {
+fn fast_split_space_to_array(heap: &mut Heap, arr_v: Value, str_v: Value, isa_array_mask: u64) -> bool {
     let Some(arr_id) = arr_v.as_heap() else {
         return false;
     };
+    if (isa_array_mask & (1u64 << (arr_id.0 & 63))) != 0 {
+        return false;
+    }
     let mut sbuf = std::mem::MaybeUninit::<[u8; 512]>::uninit();
     let sbuf_ptr = sbuf.as_mut_ptr() as *mut u8;
     let mut ok = false;
@@ -6378,10 +6393,14 @@ fn fast_split_lit_to_array(
     arr_v: Value,
     str_v: Value,
     sep: &[u8],
+    isa_array_mask: u64,
 ) -> bool {
     let Some(arr_id) = arr_v.as_heap() else {
         return false;
     };
+    if (isa_array_mask & (1u64 << (arr_id.0 & 63))) != 0 {
+        return false;
+    }
     if sep.is_empty() {
         let mut sbuf_tiny = [0u8; 8];
         let mut bytes_buf = [0u8; 512];
@@ -6645,7 +6664,7 @@ fn fast_split_lit_to_array(
         while out_idx > 0 && vec[out_idx - 1] == empty_v {
             out_idx -= 1;
         }
-        if out_idx < prev_len {
+        if out_idx < vec.len() {
             for ov in vec.drain(out_idx..) {
                 if ov.is_heap() { heap.release(ov); }
             }
