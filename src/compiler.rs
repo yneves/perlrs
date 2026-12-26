@@ -1755,10 +1755,28 @@ impl<'a> Compiler<'a> {
                 return VarResolution::Capture(idx);
             }
         }
-        // Track PL_sawampersand (`$&`, `$``, `$'`, `$+`, `$^N`, `@-`, `@+`, `${^PREMATCH}`, `${^MATCH}`, `${^POSTMATCH}`)
+        // Track PL_sawampersand (`$&`, `$``, `$'`, `$+`, `$^N`, `$^R`, `@-`, `@+`, `%+`, `%-`, `${^PREMATCH}`, `${^MATCH}`, `${^POSTMATCH}`, `$REGMARK`, `$REGERROR`, English names)
         if (sigil == VarSigil::Scalar
-            && matches!(name, "&" | "`" | "'" | "+" | "^N" | "^PREMATCH" | "^MATCH" | "^POSTMATCH"))
-            || (sigil == VarSigil::Array && matches!(name, "-" | "+"))
+            && matches!(
+                name,
+                "&" | "`"
+                    | "'"
+                    | "+"
+                    | "^N"
+                    | "^R"
+                    | "^PREMATCH"
+                    | "^MATCH"
+                    | "^POSTMATCH"
+                    | "REGMARK"
+                    | "REGERROR"
+                    | "LAST_SUBMATCH_RESULT"
+                    | "LAST_PAREN_MATCH"
+                    | "MATCH"
+                    | "PREMATCH"
+                    | "POSTMATCH"
+            ))
+            || (matches!(sigil, VarSigil::Array | VarSigil::Hash)
+                && matches!(name, "-" | "+" | "^CAPTURE"))
         {
             self.cur().sub.uses_match_vars = true;
         }
@@ -21889,6 +21907,9 @@ impl<'a> Compiler<'a> {
             ExprKind::Unary { op: UnOp::Ref, operand } => {
                 self.compile_refalias_target(operand, src, line)?;
             }
+            ExprKind::Unary { op: UnOp::Pos, operand } => {
+                self.compile_assign_target(operand, src, line)?;
+            }
             ExprKind::Var { sigil: VarSigil::Scalar, name } => {
                 let res = self.resolve_and_record(target as *const Expr as usize, VarSigil::Scalar, name, line);
                 self.emit_store_var(res, src, line);
@@ -22492,7 +22513,7 @@ impl<'a> Compiler<'a> {
                 }
                 let may_use_match_vars = match &src_expr.kind {
                     ExprKind::Str(s) => {
-                        const MATCH_NEEDLES: &str = "$&|$`|$'|$+|$-|$^N|@-|@+|$#-|$#+|${|*&|*`|*'|*+|*-|MATCH|English|eval|require|do ";
+                        const MATCH_NEEDLES: &str = "$&|$`|$'|$+|$-|$^N|$^R|@-|@+|%-|%+|${|*&|*`|*'|*+|*-|$#-|$#+|REGMARK|REGERROR|CAPTURE|MATCH|English|eval|require|do ";
                         MATCH_NEEDLES.split('|').any(|p| s.contains(p))
                     }
                     _ => true,
