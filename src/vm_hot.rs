@@ -756,7 +756,10 @@ impl VmHotExt for Vm {
                                 };
                                 if let Some(arr) = arr_opt {
                                     let rv = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
-                                    if rv.is_heap() {
+                                    if let Some(rid) = rv.as_heap() {
+                                        if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. })) {
+                                            break Some(cur_op);
+                                        }
                                         heap.retain(rv);
                                     }
                                     let slot = &mut regs[dst as usize];
@@ -780,7 +783,10 @@ impl VmHotExt for Vm {
                                 if idx >= 0 {
                                     if let Some(HeapObj::Array(arr)) = heap.get(tid) {
                                         let rv = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
-                                        if rv.is_heap() {
+                                        if let Some(rid) = rv.as_heap() {
+                                            if matches!(heap.get(rid), Some(HeapObj::LvalueElem { .. })) {
+                                                break Some(cur_op);
+                                            }
                                             heap.retain(rv);
                                         }
                                         let slot = &mut regs[dst as usize];
