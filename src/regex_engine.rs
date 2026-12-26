@@ -17737,6 +17737,1988 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
     (out, count)
 }
 
+const RE_DBG_INFTY_CP: u64 = u64::MAX;
+const RE_DBG_UNICODE_MAX_CP: u64 = 0x10_FFFF;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ReDbgExactKind {
+    Exact,
+    ExactReq8,
+    ExactL,
+    ExactF,
+    ExactFU,
+    ExactFUSEdge,
+    ExactFUP,
+    ExactFUReq8,
+    ExactFAA,
+    ExactFL,
+    ExactFLU8,
+}
+
+#[derive(Clone, Debug)]
+struct ReDbgExactNode {
+    kind: ReDbgExactKind,
+    cps: Vec<u64>,
+    from_high_fold: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ReDbgNode {
+    Exact(ReDbgExactNode),
+    Other(String),
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_strip_modifiers(raw_pat: &str, flags: RegexFlags) -> (&str, bool, char) {
+    let mut s = raw_pat;
+    let mut fold = flags.case_insensitive;
+    let mut charset = if flags.is_ascii_aa() {
+        'A'
+    } else if flags.is_ascii_a() {
+        'a'
+    } else {
+        'd'
+    };
+
+    loop {
+        let Some(rest) = s.strip_prefix("(?") else {
+            break;
+        };
+        if rest.starts_with('[') {
+            break;
+        }
+        let Some(end) = rest.find(|c| c == ')' || c == ':') else {
+            break;
+        };
+        let mods = &rest[..end];
+        if !mods.bytes().all(|b| {
+            matches!(
+                b,
+                b'i' | b'd' | b'u' | b'a' | b'l' | b'm' | b's' | b'x' | b'n' | b'-' | b'^'
+            )
+        }) {
+            break;
+        }
+        let sep = rest.as_bytes()[end];
+        if sep == b':' {
+            // Only unwrap `(?mods:...)` if its matching `)` is the final character of `s`.
+            let rb = rest.as_bytes();
+            let mut depth = 1usize;
+            let mut idx = end + 1;
+            let mut in_class = false;
+            let mut match_end = None;
+            while idx < rb.len() {
+                if rb[idx] == b'\\' && idx + 1 < rb.len() {
+                    idx += 2;
+                    continue;
+                }
+                if in_class {
+                    if rb[idx] == b'[' && idx + 1 < rb.len() && rb[idx + 1] == b':' {
+                        if let Some(rel) = rest[idx + 2..].find(":]") {
+                            idx = idx + 2 + rel + 2;
+                            continue;
+                        }
+                    }
+                    if rb[idx] == b']' {
+                        in_class = false;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                match rb[idx] {
+                    b'[' => {
+                        in_class = true;
+                        idx += 1;
+                        if idx < rb.len() && rb[idx] == b'^' {
+                            idx += 1;
+                        }
+                        if idx < rb.len() && rb[idx] == b']' {
+                            idx += 1;
+                        }
+                    }
+                    b'(' => {
+                        depth += 1;
+                        idx += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            match_end = Some(idx);
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    _ => idx += 1,
+                }
+            }
+            if match_end != Some(rb.len() - 1) {
+                break;
+            }
+        }
+        let mut neg = false;
+        let mut a_count = 0u8;
+        for b in mods.bytes() {
+            match b {
+                b'^' => {
+                    fold = false;
+                    charset = 'd';
+                    neg = false;
+                }
+                b'-' => neg = true,
+                b'i' => fold = !neg,
+                b'd' if !neg => charset = 'd',
+                b'u' if !neg => charset = 'u',
+                b'l' if !neg => charset = 'l',
+                b'a' if !neg => {
+                    a_count += 1;
+                    charset = if a_count >= 2 { 'A' } else { 'a' };
+                }
+                _ => {}
+            }
+        }
+        if sep == b')' {
+            s = &rest[end + 1..];
+        } else {
+            s = &rest[end + 1..rest.len() - 1];
+        }
+    }
+    (s, fold, charset)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_parse_one_cp(bytes: &[u8], i: &mut usize) -> Option<u64> {
+    if *i >= bytes.len() {
+        return None;
+    }
+    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+        *i += 1;
+        let esc = bytes[*i];
+        *i += 1;
+        match esc {
+            b't' => Some(0x09),
+            b'n' => Some(0x0A),
+            b'r' => Some(0x0D),
+            b'f' => Some(0x0C),
+            b'a' => Some(0x07),
+            b'b' => Some(0x08),
+            b'e' => Some(0x1B),
+            b'c' => {
+                if *i < bytes.len() {
+                    let c = bytes[*i].to_ascii_uppercase();
+                    *i += 1;
+                    Some((c ^ 0x40) as u64)
+                } else {
+                    Some(b'c' as u64)
+                }
+            }
+            b'x' => {
+                if *i < bytes.len() && bytes[*i] == b'{' {
+                    *i += 1;
+                    let start = *i;
+                    while *i < bytes.len() && bytes[*i] != b'}' {
+                        *i += 1;
+                    }
+                    let hex = std::str::from_utf8(&bytes[start..*i]).ok()?;
+                    if *i < bytes.len() {
+                        *i += 1;
+                    }
+                    u64::from_str_radix(hex.trim(), 16).ok()
+                } else {
+                    let start = *i;
+                    let mut n = 0;
+                    while *i < bytes.len() && n < 2 && bytes[*i].is_ascii_hexdigit() {
+                        *i += 1;
+                        n += 1;
+                    }
+                    if n == 0 {
+                        Some(0)
+                    } else {
+                        let hex = std::str::from_utf8(&bytes[start..*i]).ok()?;
+                        u64::from_str_radix(hex, 16).ok()
+                    }
+                }
+            }
+            b'0'..=b'7' => {
+                let mut val = (esc - b'0') as u64;
+                for _ in 0..2 {
+                    if *i < bytes.len() && (b'0'..=b'7').contains(&bytes[*i]) {
+                        val = val * 8 + (bytes[*i] - b'0') as u64;
+                        *i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(val)
+            }
+            other => Some(other as u64),
+        }
+    } else {
+        let s_rem = std::str::from_utf8(&bytes[*i..]).ok()?;
+        let ch = s_rem.chars().next()?;
+        *i += ch.len_utf8();
+        Some(ch as u64)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_parse_uniprop<'a>(s: &'a str, i: &mut usize) -> Option<(String, bool)> {
+    let bytes = s.as_bytes();
+    if *i + 2 > bytes.len() || bytes[*i] != b'\\' {
+        return None;
+    }
+    let neg_outer = match bytes[*i + 1] {
+        b'p' => false,
+        b'P' => true,
+        _ => return None,
+    };
+    let mut j = *i + 2;
+    if j >= bytes.len() {
+        return None;
+    }
+    let raw_name = if bytes[j] == b'{' {
+        j += 1;
+        let start = j;
+        while j < bytes.len() && bytes[j] != b'}' {
+            j += 1;
+        }
+        if j >= bytes.len() {
+            return None;
+        }
+        let nm = &s[start..j];
+        j += 1;
+        nm.trim()
+    } else {
+        let start = j;
+        j += 1;
+        &s[start..j]
+    };
+    let (neg_inner, base) = if let Some(rest) = raw_name.strip_prefix('^') {
+        (true, rest.trim())
+    } else {
+        (false, raw_name)
+    };
+    *i = j;
+    Some((base.to_owned(), neg_outer ^ neg_inner))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_is_multifold_component(cp: u64) -> bool {
+    matches!(
+        cp,
+        0x02BC
+            | 0x02BE
+            | 0x0300
+            | 0x0301
+            | 0x0307
+            | 0x0308
+            | 0x030A
+            | 0x030C
+            | 0x0313
+            | 0x0331
+            | 0x0342
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_is_simple_two_way_high_pair(c1: u64, c2: u64) -> Option<u64> {
+    if c1 < 0x100 || c2 < 0x100 || c1 == c2 {
+        return None;
+    }
+    let ch1 = char::from_u32(c1 as u32)?;
+    let ch2 = char::from_u32(c2 as u32)?;
+    let mut b1 = [0u8; 4];
+    let mut b2 = [0u8; 4];
+    let fc1 = crate::perl_fc(ch1.encode_utf8(&mut b1));
+    let fc2 = crate::perl_fc(ch2.encode_utf8(&mut b2));
+    if fc1 != fc2 || fc1.chars().count() != 1 {
+        return None;
+    }
+    let target = fc1.chars().next()? as u64;
+    // Exclude known 3+/4-way Unicode fold targets so partial subsets don't falsely collapse.
+    if matches!(
+        target,
+        0x006B
+            | 0x0073
+            | 0x00E5
+            | 0x03B2
+            | 0x03B5
+            | 0x03B8
+            | 0x03B9
+            | 0x03BA
+            | 0x03BC
+            | 0x03C0
+            | 0x03C1
+            | 0x03C3
+            | 0x03C6
+            | 0x0432
+            | 0x0434
+            | 0x043E
+            | 0x0441
+            | 0x0442
+            | 0x044A
+            | 0x0463
+            | 0x1E61
+            | 0xA64B
+    ) {
+        return None;
+    }
+    Some(target)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_fold_single_cp(cp: u64, charset: char) -> (bool, Vec<u64>, bool) {
+    // Returns (participates_in_fold, folded_cps, is_locale_below_256_fold)
+    if cp > RE_DBG_UNICODE_MAX_CP {
+        return (false, vec![cp], false);
+    }
+    let Some(ch) = char::from_u32(cp as u32) else {
+        return (false, vec![cp], false);
+    };
+    let mut tmp = [0u8; 4];
+    let fc_s = crate::perl_fc(ch.encode_utf8(&mut tmp));
+    let fc_cps: Vec<u64> = fc_s.chars().map(|c| c as u64).collect();
+    let lc = ch.to_lowercase().next().unwrap_or(ch);
+    let uc = ch.to_uppercase().next().unwrap_or(ch);
+    let has_fold = lc != ch
+        || uc != ch
+        || fc_cps.len() != 1
+        || fc_cps[0] != cp
+        || re_dbg_is_multifold_component(cp);
+    if !has_fold {
+        return (false, vec![cp], false);
+    }
+
+    if charset == 'A' {
+        // Under /aa, non-ASCII characters cannot fold to ASCII characters.
+        if cp == 0x1E9E {
+            // Capital sharp S folds to ſſ (U+017F U+017F) under /aa.
+            return (true, vec![0x017F, 0x017F], false);
+        }
+        if cp >= 0x100 && fc_cps.iter().all(|&c| c < 0x80) {
+            // Ligatures FB00..FB04, long s 017F, Kelvin 212A etc. have no non-ASCII fold under /aa.
+            if !matches!(cp, 0xFB05 | 0xFB06) {
+                return (false, vec![cp], false);
+            }
+        }
+    }
+
+    if charset == 'l' && cp >= 0x100 {
+        // Under /l, an above-Latin-1 char that folds to a < 256 char (e.g. U+212A -> 'k')
+        // stays un-folded as EXACTFL because it may match a locale-dependent byte < 256.
+        if fc_cps.len() == 1 && fc_cps[0] < 0x100 {
+            return (true, vec![cp], true);
+        }
+    }
+
+    (true, fc_cps, false)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_has_ss(cps: &[u64]) -> bool {
+    cps.windows(2).any(|w| w[0] == b's' as u64 && w[1] == b's' as u64)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_make_exact_node_for_cps(
+    raw_cps: &[u64],
+    fold: bool,
+    charset: char,
+    pat_utf8: bool,
+    from_single_bracket: bool,
+) -> ReDbgExactNode {
+    if !fold {
+        let has_high = raw_cps.iter().any(|&c| c >= 0x100);
+        let kind = if charset == 'l' {
+            ReDbgExactKind::ExactL
+        } else if has_high {
+            ReDbgExactKind::ExactReq8
+        } else {
+            ReDbgExactKind::Exact
+        };
+        return ReDbgExactNode {
+            kind,
+            cps: raw_cps.to_vec(),
+            from_high_fold: false,
+        };
+    }
+
+    let mut any_fold = false;
+    let mut folded: Vec<u64> = Vec::with_capacity(raw_cps.len());
+    let mut any_locale_below_256 = false;
+    let mut any_latin1_d_fold = false;
+    let mut any_from_high = false;
+
+    for &cp in raw_cps {
+        let (f, fc_cps, loc_sub256) = re_dbg_fold_single_cp(cp, charset);
+        if f {
+            any_fold = true;
+            if cp >= 0x100 && fc_cps.len() > 1 {
+                any_from_high = true;
+            }
+            if charset == 'd' && !pat_utf8 && (0x80..=0xFF).contains(&cp) {
+                any_latin1_d_fold = true;
+            }
+        }
+        if loc_sub256 {
+            any_locale_below_256 = true;
+        }
+        folded.extend(fc_cps);
+    }
+
+    if !any_fold {
+        let has_high = folded.iter().any(|&c| c >= 0x100);
+        let kind = if charset == 'l' {
+            ReDbgExactKind::ExactL
+        } else if has_high {
+            ReDbgExactKind::ExactReq8
+        } else {
+            ReDbgExactKind::Exact
+        };
+        return ReDbgExactNode {
+            kind,
+            cps: folded,
+            from_high_fold: false,
+        };
+    }
+
+    let has_high = folded.iter().any(|&c| c >= 0x100);
+    let has_ss = re_dbg_has_ss(&folded);
+    let s_edge = folded.first() == Some(&(b's' as u64)) || folded.last() == Some(&(b's' as u64));
+
+    let kind = match charset {
+        'A' => ReDbgExactKind::ExactFAA,
+        'l' => {
+            if any_locale_below_256 || !has_high {
+                ReDbgExactKind::ExactFL
+            } else {
+                ReDbgExactKind::ExactFLU8
+            }
+        }
+        'u' => {
+            if has_high {
+                ReDbgExactKind::ExactFUReq8
+            } else if has_ss && !(from_single_bracket && any_from_high) {
+                ReDbgExactKind::ExactFUP
+            } else {
+                ReDbgExactKind::ExactFU
+            }
+        }
+        'a' => {
+            if has_high {
+                ReDbgExactKind::ExactFUReq8
+            } else {
+                ReDbgExactKind::ExactFU
+            }
+        }
+        _ => {
+            // /d
+            if has_high {
+                ReDbgExactKind::ExactFUReq8
+            } else if any_from_high && from_single_bracket {
+                ReDbgExactKind::ExactFU
+            } else if !pat_utf8 && (any_latin1_d_fold || has_ss) {
+                ReDbgExactKind::ExactF
+            } else if !pat_utf8 && s_edge {
+                ReDbgExactKind::ExactFUSEdge
+            } else if pat_utf8 && has_ss {
+                ReDbgExactKind::ExactFUP
+            } else {
+                ReDbgExactKind::ExactFU
+            }
+        }
+    };
+
+    ReDbgExactNode {
+        kind,
+        cps: folded,
+        from_high_fold: from_single_bracket && any_from_high,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_fmt_exact_cp_str(cps: &[u64]) -> String {
+    let mut out = String::new();
+    for &cp in cps {
+        if (0x20..=0x7E).contains(&cp) {
+            out.push(cp as u8 as char);
+        } else if cp < 0x100 {
+            out.push_str(&format!("\\x{{{:02x}}}", cp));
+        } else {
+            out.push_str(&format!("\\x{{{:x}}}", cp));
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_finalize_exact_node(node: &ReDbgExactNode, charset: char) -> String {
+    let mut kind = node.kind;
+    if kind == ReDbgExactKind::ExactFUSEdge {
+        kind = ReDbgExactKind::ExactFU;
+    }
+    // Single ASCII letter under /i (except /l, and except k/s when non-/aa) optimizes to ANYOFM[Bb].
+    if node.cps.len() == 1 && matches!(kind, ReDbgExactKind::ExactFU | ReDbgExactKind::ExactFAA) {
+        let cp = node.cps[0];
+        if (b'a' as u64..=b'z' as u64).contains(&cp) {
+            let b = cp as u8;
+            let ascii_pair_only = charset == 'A' || (b != b'k' && b != b's');
+            if ascii_pair_only {
+                let up = b.to_ascii_uppercase() as char;
+                let lo = b as char;
+                return format!("ANYOFM[{}{}]", up, lo);
+            }
+        }
+    }
+    let op = match kind {
+        ReDbgExactKind::Exact => "EXACT",
+        ReDbgExactKind::ExactReq8 => "EXACT_REQ8",
+        ReDbgExactKind::ExactL => "EXACTL",
+        ReDbgExactKind::ExactF => "EXACTF",
+        ReDbgExactKind::ExactFU | ReDbgExactKind::ExactFUSEdge => "EXACTFU",
+        ReDbgExactKind::ExactFUP => "EXACTFUP",
+        ReDbgExactKind::ExactFUReq8 => "EXACTFU_REQ8",
+        ReDbgExactKind::ExactFAA => "EXACTFAA",
+        ReDbgExactKind::ExactFL => "EXACTFL",
+        ReDbgExactKind::ExactFLU8 => "EXACTFLU8",
+    };
+    format!("{} <{}>", op, re_dbg_fmt_exact_cp_str(&node.cps))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_join_exact_nodes(
+    nodes: &[ReDbgExactNode],
+    charset: char,
+    pat_utf8: bool,
+) -> ReDbgExactNode {
+    let mut cur = nodes[0].clone();
+    let is_d_non_utf8 = charset == 'd' && !pat_utf8;
+
+    for idx in 1..nodes.len() {
+        let next = &nodes[idx];
+        match (cur.kind, next.kind) {
+            (
+                ReDbgExactKind::Exact | ReDbgExactKind::ExactReq8,
+                ReDbgExactKind::Exact | ReDbgExactKind::ExactReq8,
+            ) => {
+                cur.cps.extend_from_slice(&next.cps);
+                if next.kind == ReDbgExactKind::ExactReq8 {
+                    cur.kind = ReDbgExactKind::ExactReq8;
+                }
+            }
+            (ReDbgExactKind::ExactL, ReDbgExactKind::ExactL) => {
+                cur.cps.extend_from_slice(&next.cps);
+            }
+            (ReDbgExactKind::ExactFAA, ReDbgExactKind::ExactFAA) => {
+                cur.cps.extend_from_slice(&next.cps);
+            }
+            (
+                ReDbgExactKind::ExactFL | ReDbgExactKind::ExactFLU8,
+                ReDbgExactKind::ExactFL | ReDbgExactKind::ExactFLU8,
+            ) => {
+                cur.cps.extend_from_slice(&next.cps);
+                if cur.kind == ReDbgExactKind::ExactFL || next.kind == ReDbgExactKind::ExactFL {
+                    cur.kind = ReDbgExactKind::ExactFL;
+                }
+            }
+            (
+                ReDbgExactKind::ExactFU
+                | ReDbgExactKind::ExactFUSEdge
+                | ReDbgExactKind::ExactFUP
+                | ReDbgExactKind::ExactFUReq8
+                | ReDbgExactKind::ExactF,
+                ReDbgExactKind::ExactFU
+                | ReDbgExactKind::ExactFUSEdge
+                | ReDbgExactKind::ExactFUP
+                | ReDbgExactKind::ExactFUReq8
+                | ReDbgExactKind::ExactF,
+            ) => {
+                if is_d_non_utf8 {
+                    // Under /d (non-UTF8):
+                    // - Plain EXACTFU does not merge with EXACTF, nor with EXACTFU_S_EDGE
+                    //   when that EXACTFU_S_EDGE is immediately followed by EXACTF.
+                    // - EXACTF merges only with EXACTF or EXACTFU_S_EDGE, not plain EXACTFU.
+                    if cur.kind == ReDbgExactKind::ExactFU {
+                        if next.kind == ReDbgExactKind::ExactF {
+                            break;
+                        }
+                        if next.kind == ReDbgExactKind::ExactFUSEdge
+                            && nodes
+                                .get(idx + 1)
+                                .is_some_and(|n2| n2.kind == ReDbgExactKind::ExactF)
+                        {
+                            break;
+                        }
+                    } else if cur.kind == ReDbgExactKind::ExactF
+                        && next.kind == ReDbgExactKind::ExactFU
+                    {
+                        break;
+                    }
+                    cur.cps.extend_from_slice(&next.cps);
+                    if cur.kind == ReDbgExactKind::ExactF
+                        || next.kind == ReDbgExactKind::ExactF
+                        || re_dbg_has_ss(&cur.cps)
+                    {
+                        cur.kind = ReDbgExactKind::ExactF;
+                    } else if cur.cps.first() == Some(&(b's' as u64))
+                        || cur.cps.last() == Some(&(b's' as u64))
+                    {
+                        cur.kind = ReDbgExactKind::ExactFUSEdge;
+                    } else {
+                        cur.kind = ReDbgExactKind::ExactFU;
+                    }
+                } else {
+                    cur.cps.extend_from_slice(&next.cps);
+                    cur.from_high_fold = false;
+                    if cur.kind == ReDbgExactKind::ExactFUReq8
+                        || next.kind == ReDbgExactKind::ExactFUReq8
+                        || cur.cps.iter().any(|&c| c >= 0x100)
+                    {
+                        cur.kind = ReDbgExactKind::ExactFUReq8;
+                    } else if (charset == 'u' || pat_utf8) && re_dbg_has_ss(&cur.cps) {
+                        cur.kind = ReDbgExactKind::ExactFUP;
+                    } else {
+                        cur.kind = ReDbgExactKind::ExactFU;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    cur
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_fmt_latin1_byte(b: u8) -> String {
+    match b {
+        0x07 => "\\a".to_owned(),
+        0x08 => "\\b".to_owned(),
+        0x09 => "\\t".to_owned(),
+        0x0A => "\\n".to_owned(),
+        0x0C => "\\f".to_owned(),
+        0x0D => "\\r".to_owned(),
+        b'[' => "\\[".to_owned(),
+        b']' => "\\]".to_owned(),
+        b'\\' => "\\\\".to_owned(),
+        b'{' => "\\{".to_owned(),
+        b'}' => "\\}".to_owned(),
+        b'-' => "\\-".to_owned(),
+        0x20..=0x7E => (b as char).to_string(),
+        _ => format!("\\x{:02X}", b),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_byte_range_class(b: u8) -> u8 {
+    if b.is_ascii_digit() {
+        1
+    } else if b.is_ascii_uppercase() {
+        2
+    } else if b.is_ascii_lowercase() {
+        3
+    } else if b < 0x20 || b >= 0x7F {
+        if matches!(b, 0x07 | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D) {
+            0
+        } else {
+            4
+        }
+    } else {
+        0
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_fmt_latin1_set(bits: &[bool; 256], neg: bool) -> String {
+    let mut out = String::new();
+    if neg {
+        out.push('^');
+    }
+    let mut i = 0usize;
+    while i < 256 {
+        let want = if neg { !bits[i] } else { bits[i] };
+        if !want {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i + 1 < 256 && (if neg { !bits[i + 1] } else { bits[i + 1] }) {
+            i += 1;
+        }
+        let run_end = i;
+        // Whole-span non-printable ranges like \x00-\x7F, \x00-\xFF, \x00-\x1F
+        if (run_start == 0 && (run_end == 0x7F || run_end == 0xFF || run_end == 0x1F))
+            || (run_start >= 0x80 && run_end >= run_start + 2)
+        {
+            out.push_str(&re_dbg_fmt_latin1_byte(run_start as u8));
+            out.push('-');
+            out.push_str(&re_dbg_fmt_latin1_byte(run_end as u8));
+            i += 1;
+            continue;
+        }
+        // Partition run into range-eligible sub-runs (Perl 5 put_charclass_bitmap_innards rules):
+        // ASCII digits / upper / lower use `-` only for len >= 4; ASCII punctuation never uses `-`.
+        let mut p = run_start;
+        while p <= run_end {
+            let cls = re_dbg_byte_range_class(p as u8);
+            if cls == 0 {
+                out.push_str(&re_dbg_fmt_latin1_byte(p as u8));
+                p += 1;
+                continue;
+            }
+            let sub_start = p;
+            while p + 1 <= run_end && re_dbg_byte_range_class((p + 1) as u8) == cls {
+                p += 1;
+            }
+            let sub_end = p;
+            let min_range_len = if cls == 4 { 3 } else { 4 };
+            if sub_end - sub_start + 1 >= min_range_len {
+                out.push_str(&re_dbg_fmt_latin1_byte(sub_start as u8));
+                out.push('-');
+                out.push_str(&re_dbg_fmt_latin1_byte(sub_end as u8));
+            } else {
+                for k in sub_start..=sub_end {
+                    out.push_str(&re_dbg_fmt_latin1_byte(k as u8));
+                }
+            }
+            p += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_utf8_first_byte(cp: u64) -> u8 {
+    if cp < 0x80 {
+        cp as u8
+    } else if cp < 0x800 {
+        (0xC0 | (cp >> 6)) as u8
+    } else if cp < 0x1_0000 {
+        (0xE0 | (cp >> 12)) as u8
+    } else if cp < 0x20_0000 {
+        (0xF0 | (cp >> 18)) as u8
+    } else if cp < 0x400_0000 {
+        (0xF8 | (cp >> 24)) as u8
+    } else if cp < 0x8000_0000 {
+        (0xFC | (cp >> 30)) as u8
+    } else if cp < 0x10_0000_0000 {
+        0xFE
+    } else {
+        0xFF
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_merge_ranges(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (lo, hi) in v {
+        if lo > hi {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if lo <= last.1.saturating_add(1) {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+                continue;
+            }
+        }
+        out.push((lo, hi));
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_invert_high_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut inv = Vec::new();
+    let mut cur = 0x100u64;
+    let mut done = false;
+    for &(lo, hi) in ranges {
+        if cur < lo {
+            inv.push((cur, lo - 1));
+        }
+        if hi == RE_DBG_INFTY_CP {
+            done = true;
+            break;
+        }
+        cur = hi + 1;
+    }
+    if !done && cur <= RE_DBG_INFTY_CP {
+        inv.push((cur, RE_DBG_INFTY_CP));
+    }
+    inv
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_fmt_high_ranges(ranges: &[(u64, u64)]) -> String {
+    let mut parts = Vec::with_capacity(ranges.len());
+    for &(lo, hi) in ranges {
+        let lo_s = if lo == RE_DBG_INFTY_CP {
+            "INFTY".to_owned()
+        } else {
+            format!("{:04X}", lo)
+        };
+        if lo == hi {
+            parts.push(lo_s);
+        } else {
+            let hi_s = if hi == RE_DBG_INFTY_CP {
+                "INFTY".to_owned()
+            } else {
+                format!("{:04X}", hi)
+            };
+            parts.push(format!("{}-{}", lo_s, hi_s));
+        }
+    }
+    parts.join(" ")
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_posix_label(pname: &str) -> String {
+    match pname {
+        "digit" => "\\d".to_owned(),
+        "space" => "\\s".to_owned(),
+        "word" => "\\w".to_owned(),
+        "vertws" => "\\v".to_owned(),
+        other => format!(":{}:", other),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_posix_locale_token(pname: &str, neg: bool) -> String {
+    match (pname, neg) {
+        ("digit", false) => "\\d".to_owned(),
+        ("digit", true) => "\\D".to_owned(),
+        ("space", false) => "\\s".to_owned(),
+        ("space", true) => "\\S".to_owned(),
+        ("word", false) => "\\w".to_owned(),
+        ("word", true) => "\\W".to_owned(),
+        ("vertws", false) => "\\v".to_owned(),
+        ("vertws", true) => "\\V".to_owned(),
+        (other, false) => format!("[:{}:]", other),
+        (other, true) => format!("[:^{}:]", other),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_posix_sort_key(pname: &str, neg: bool) -> u8 {
+    // Perl 5 ANYOF_POSIXL canonical display order (`\w` before `\D`, etc.)
+    let base = match pname {
+        "word" => 0,
+        "alnum" => 2,
+        "alpha" => 4,
+        "ascii" => 6,
+        "blank" => 8,
+        "cased" => 10,
+        "cntrl" => 12,
+        "digit" => 14,
+        "graph" => 16,
+        "lower" => 18,
+        "print" => 20,
+        "punct" => 22,
+        "space" => 24,
+        "upper" => 26,
+        "xdigit" => 28,
+        _ => 30,
+    };
+    base + if neg { 1 } else { 0 }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_posix_bitmaps_and_high(
+    pname: &str,
+    charset: char,
+) -> ([bool; 256], [bool; 256], Vec<(u64, u64)>) {
+    let mut non_u8 = [false; 256];
+    let mut u8_bits = [false; 256];
+    let ascii_only = charset == 'a' || charset == 'A';
+
+    match pname {
+        "blank" => {
+            for &b in &[b'\t', b' '] {
+                non_u8[b as usize] = true;
+                u8_bits[b as usize] = true;
+            }
+            if !ascii_only {
+                u8_bits[0xA0] = true;
+            }
+            let high = if ascii_only {
+                Vec::new()
+            } else {
+                vec![
+                    (0x1680, 0x1680),
+                    (0x2000, 0x200A),
+                    (0x202F, 0x202F),
+                    (0x205F, 0x205F),
+                    (0x3000, 0x3000),
+                ]
+            };
+            if charset == 'u' {
+                non_u8 = u8_bits;
+            }
+            (non_u8, u8_bits, high)
+        }
+        "space" => {
+            for &b in &[0x09u8, 0x0A, 0x0B, 0x0C, 0x0D, 0x20] {
+                non_u8[b as usize] = true;
+                u8_bits[b as usize] = true;
+            }
+            if !ascii_only {
+                u8_bits[0x85] = true;
+                u8_bits[0xA0] = true;
+            }
+            let high = if ascii_only {
+                Vec::new()
+            } else {
+                vec![
+                    (0x1680, 0x1680),
+                    (0x2000, 0x200A),
+                    (0x2028, 0x2029),
+                    (0x202F, 0x202F),
+                    (0x205F, 0x205F),
+                    (0x3000, 0x3000),
+                ]
+            };
+            if charset == 'u' {
+                non_u8 = u8_bits;
+            }
+            (non_u8, u8_bits, high)
+        }
+        "vertws" => {
+            for &b in &[0x0Au8, 0x0B, 0x0C, 0x0D, 0x85] {
+                non_u8[b as usize] = true;
+                u8_bits[b as usize] = true;
+            }
+            (non_u8, u8_bits, vec![(0x2028, 0x2029)])
+        }
+        "ascii" => {
+            for b in 0..128usize {
+                non_u8[b] = true;
+                u8_bits[b] = true;
+            }
+            (non_u8, u8_bits, Vec::new())
+        }
+        _ => (non_u8, u8_bits, Vec::new()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_cp_in_posix_positive(pname: &str, cp: u64, charset: char, as_utf8: bool) -> bool {
+    if cp > RE_DBG_UNICODE_MAX_CP {
+        return false;
+    }
+    let ascii_only = (charset == 'a' || charset == 'A') && pname != "vertws";
+    if ascii_only && cp >= 0x80 {
+        return false;
+    }
+    if cp < 0x100 && !as_utf8 && charset == 'd' && pname != "vertws" {
+        if cp >= 0x80 {
+            return false;
+        }
+    }
+    let Some(ch) = char::from_u32(cp as u32) else {
+        return false;
+    };
+    match pname {
+        "ascii" => cp < 0x80,
+        "blank" => matches!(
+            cp,
+            0x09 | 0x20 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+        ),
+        "space" => is_perl_space_char(ch),
+        "vertws" => matches!(cp, 0x0A | 0x0B | 0x0C | 0x0D | 0x85 | 0x2028 | 0x2029),
+        "digit" => is_unicode_nd(ch),
+        "xdigit" => {
+            ch.is_ascii_hexdigit()
+                || matches!(cp, 0xFF10..=0xFF19 | 0xFF21..=0xFF26 | 0xFF41..=0xFF46)
+        }
+        "word" => is_perl_word_char(ch),
+        "alpha" => ch.is_alphabetic(),
+        "alnum" => ch.is_alphabetic() || is_unicode_nd(ch),
+        "lower" => is_unicode_ll(ch),
+        "upper" => is_unicode_lu(ch),
+        "cased" => is_unicode_ll(ch) || is_unicode_lu(ch) || ch.is_alphabetic() && {
+            let mut b = [0u8; 4];
+            let fc = crate::perl_fc(ch.encode_utf8(&mut b));
+            fc != ch.to_string() || ch.to_uppercase().next() != Some(ch)
+        },
+        "cntrl" => ch.is_control(),
+        "punct" => {
+            if cp < 0x80 {
+                (cp as u8).is_ascii_punctuation()
+            } else {
+                // Non-character / symbol checks: 0x02C2 is Sk (not punct)
+                let gc = crate::unidata::gc_class_of_cp(cp);
+                // General Category P* (Pc=11..=Po=17, mask 0x0003_F800)
+                matches!(gc, 11..=17)
+            }
+        }
+        "graph" => {
+            if cp < 0x80 {
+                (0x21..=0x7E).contains(&cp)
+            } else {
+                !ch.is_control()
+                    && !is_perl_space_char(ch)
+                    && !matches!(cp, 0xFDD0..=0xFDEF)
+                    && (cp & 0xFFFF) < 0xFFFE
+            }
+        }
+        "print" => {
+            if cp < 0x80 {
+                (0x20..=0x7E).contains(&cp)
+            } else {
+                !ch.is_control()
+                    && !matches!(cp, 0xFDD0..=0xFDEF)
+                    && (cp & 0xFFFF) < 0xFFFE
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_cp_absorbed_by_posix(
+    pname: &str,
+    pneg: bool,
+    cp: u64,
+    charset: char,
+    pat_utf8: bool,
+) -> bool {
+    if charset == 'l' {
+        if cp < 0x100 {
+            return false;
+        }
+        let in_u = re_dbg_cp_in_posix_positive(pname, cp, 'u', true);
+        return if pneg { !in_u } else { in_u };
+    }
+    if cp >= 0x100 {
+        let in_hi = re_dbg_cp_in_posix_positive(pname, cp, charset, true);
+        return if pneg { !in_hi } else { in_hi };
+    }
+    let in_u8 = re_dbg_cp_in_posix_positive(pname, cp, charset, true);
+    let eff_u8 = if pneg { !in_u8 } else { in_u8 };
+    if charset == 'd' && !pat_utf8 {
+        let in_non = re_dbg_cp_in_posix_positive(pname, cp, charset, false);
+        let eff_non = if pneg { !in_non } else { in_non };
+        eff_u8 && eff_non
+    } else {
+        eff_u8
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_compile_bracket_class(
+    inner: &str,
+    inverted: bool,
+    fold: bool,
+    charset: char,
+    pat_utf8_in: bool,
+) -> Option<ReDbgNode> {
+    let mut pat_utf8 = pat_utf8_in;
+    let ib = inner.as_bytes();
+    let mut posix_items: Vec<(&'static str, bool)> = Vec::new();
+    let mut runtime_props: Vec<String> = Vec::new();
+    let mut lit_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut has_all = false;
+    let mut has_any = false;
+
+    let mut k = 0usize;
+    while k < ib.len() {
+        // POSIX class `[:name:]` / `[:^name:]`
+        if ib[k] == b'[' && k + 1 < ib.len() && ib[k + 1] == b':' {
+            if let Some(rel) = inner[k + 2..].find(":]") {
+                let pname_raw = &inner[k + 2..k + 2 + rel];
+                let (pneg, base_name) = if let Some(rest) = pname_raw.strip_prefix('^') {
+                    (true, rest)
+                } else {
+                    (false, pname_raw)
+                };
+                let canon: &'static str = match base_name {
+                    "alpha" => "alpha",
+                    "alnum" => "alnum",
+                    "ascii" => "ascii",
+                    "blank" => "blank",
+                    "cntrl" => "cntrl",
+                    "digit" => "digit",
+                    "graph" => "graph",
+                    "lower" => {
+                        if fold {
+                            if charset == 'a' || charset == 'A' {
+                                "alpha"
+                            } else {
+                                "cased"
+                            }
+                        } else {
+                            "lower"
+                        }
+                    }
+                    "print" => "print",
+                    "punct" => "punct",
+                    "space" => "space",
+                    "upper" => {
+                        if fold {
+                            if charset == 'a' || charset == 'A' {
+                                "alpha"
+                            } else {
+                                "cased"
+                            }
+                        } else {
+                            "upper"
+                        }
+                    }
+                    "word" => "word",
+                    "xdigit" => "xdigit",
+                    _ => return None,
+                };
+                posix_items.push((canon, pneg));
+                k = k + 2 + rel + 2;
+                continue;
+            }
+        }
+        // Shorthands & Unicode properties
+        if ib[k] == b'\\' && k + 1 < ib.len() {
+            match ib[k + 1] {
+                b'd' => {
+                    posix_items.push(("digit", false));
+                    k += 2;
+                    continue;
+                }
+                b'D' => {
+                    posix_items.push(("digit", true));
+                    k += 2;
+                    continue;
+                }
+                b'w' => {
+                    posix_items.push(("word", false));
+                    k += 2;
+                    continue;
+                }
+                b'W' => {
+                    posix_items.push(("word", true));
+                    k += 2;
+                    continue;
+                }
+                b's' => {
+                    posix_items.push(("space", false));
+                    k += 2;
+                    continue;
+                }
+                b'S' => {
+                    posix_items.push(("space", true));
+                    k += 2;
+                    continue;
+                }
+                b'v' => {
+                    posix_items.push(("vertws", false));
+                    k += 2;
+                    continue;
+                }
+                b'V' => {
+                    posix_items.push(("vertws", true));
+                    k += 2;
+                    continue;
+                }
+                b'h' => {
+                    posix_items.push(("blank", false));
+                    k += 2;
+                    continue;
+                }
+                b'H' => {
+                    posix_items.push(("blank", true));
+                    k += 2;
+                    continue;
+                }
+                b'p' | b'P' => {
+                    let (prop_name, prop_neg) = re_dbg_parse_uniprop(inner, &mut k)?;
+                    if prop_name.eq_ignore_ascii_case("All") {
+                        if !prop_neg {
+                            has_all = true;
+                        }
+                    } else if prop_name.eq_ignore_ascii_case("Any") {
+                        if !prop_neg {
+                            has_any = true;
+                        } else {
+                            lit_ranges.push((RE_DBG_UNICODE_MAX_CP + 1, RE_DBG_INFTY_CP));
+                        }
+                    } else if is_deferred_user_prop(&prop_name) {
+                        let qual = if prop_name.contains("::") {
+                            prop_name
+                        } else {
+                            format!("main::{}", prop_name)
+                        };
+                        let prefix = if prop_neg { "!" } else { "+" };
+                        runtime_props.push(format!("{}{}", prefix, qual));
+                    } else {
+                        return None;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Literal codepoint or range `cp1-cp2`
+        let cp1 = re_dbg_parse_one_cp(ib, &mut k)?;
+        if cp1 > 0xFF {
+            pat_utf8 = true;
+        }
+        let cp2 = if k + 1 < ib.len() && ib[k] == b'-' {
+            k += 1;
+            let c2 = re_dbg_parse_one_cp(ib, &mut k)?;
+            if c2 > 0xFF {
+                pat_utf8 = true;
+            }
+            c2
+        } else {
+            cp1
+        };
+        lit_ranges.push((cp1, cp2));
+    }
+
+    // 1. `\p{All}` absorbs everything
+    if has_all {
+        return Some(ReDbgNode::Other(if inverted {
+            "OPFAIL".to_owned()
+        } else {
+            "SANY".to_owned()
+        }));
+    }
+
+    // 2. Runtime user properties (`\p{IsMyRuntimeProperty}`)
+    if !runtime_props.is_empty() {
+        let mut l1 = [false; 256];
+        let mut high = Vec::new();
+        for &(cp1, cp2) in &lit_ranges {
+            if cp1 <= 0xFF {
+                for b in (cp1 as usize)..=(cp2.min(0xFF) as usize) {
+                    l1[b] = true;
+                }
+                if cp2 > 0xFF {
+                    high.push((0x100, cp2));
+                }
+            } else {
+                high.push((cp1, cp2));
+            }
+        }
+        high = re_dbg_merge_ranges(high);
+        let l1_count = l1.iter().filter(|&&x| x).count();
+        let l1_str = if l1_count > 0 {
+            re_dbg_fmt_latin1_set(&l1, false)
+        } else {
+            String::new()
+        };
+        let props_str = runtime_props.join(" ");
+        let high_str = re_dbg_fmt_high_ranges(&high);
+        let out = if inverted {
+            format!("ANYOF[^{}{{{}}}{}]", l1_str, props_str, high_str)
+        } else if l1_str.is_empty() && high_str.is_empty() {
+            format!("ANYOF[{}]", props_str)
+        } else if high_str.is_empty() {
+            format!("ANYOF[{}][{}]", l1_str, props_str)
+        } else if l1_str.is_empty() {
+            format!("ANYOF[{} {}]", props_str, high_str)
+        } else {
+            format!("ANYOF[{}][{} {}]", l1_str, props_str, high_str)
+        };
+        return Some(ReDbgNode::Other(out));
+    }
+
+    // 3. POSIX / shorthand class simplifications
+    if !posix_items.is_empty() {
+        // Complement pair `[[:X:][:^X:]]` -> SANY / OPFAIL
+        for i in 0..posix_items.len() {
+            for j in (i + 1)..posix_items.len() {
+                if posix_items[i].0 == posix_items[j].0 && posix_items[i].1 != posix_items[j].1 {
+                    return Some(ReDbgNode::Other(if inverted {
+                        "OPFAIL".to_owned()
+                    } else {
+                        "SANY".to_owned()
+                    }));
+                }
+            }
+        }
+
+        // Non-locale subset simplifications: `\d ⊂ \w` => `[\d\w]` -> `[\w]`, `[\D\w]` -> SANY
+        if charset != 'l' {
+            let has_word_pos = posix_items.iter().any(|&(n, neg)| n == "word" && !neg);
+            let has_digit_neg = posix_items.iter().any(|&(n, neg)| n == "digit" && neg);
+            if has_word_pos && has_digit_neg {
+                return Some(ReDbgNode::Other(if inverted {
+                    "OPFAIL".to_owned()
+                } else {
+                    "SANY".to_owned()
+                }));
+            }
+            if has_word_pos {
+                posix_items.retain(|&(n, neg)| !(n == "digit" && !neg));
+            }
+        }
+
+        // `[^[:^X:][:^ascii:]]` -> `POSIXA[X]`
+        if posix_items.len() == 2
+            && inverted
+            && lit_ranges.is_empty()
+            && !has_any
+            && posix_items[0].1
+            && posix_items[1].1
+            && posix_items[1].0 == "ascii"
+        {
+            return Some(ReDbgNode::Other(format!(
+                "POSIXA[{}]",
+                re_dbg_posix_label(posix_items[0].0)
+            )));
+        }
+
+        // Single POSIX class with all extra literals absorbed -> `POSIX*` / `NPOSIX*` / `ANYOFM`
+        if posix_items.len() == 1 && !has_any {
+            let (pname, pneg) = posix_items[0];
+            let all_absorbed = lit_ranges.iter().all(|&(c1, c2)| {
+                c1 == c2 && re_dbg_cp_absorbed_by_posix(pname, pneg, c1, charset, pat_utf8)
+            });
+            if all_absorbed {
+                let eff_neg = pneg ^ inverted;
+                if pname == "ascii" {
+                    if charset == 'l' {
+                        let op = if eff_neg { "NPOSIXL" } else { "POSIXL" };
+                        return Some(ReDbgNode::Other(format!("{}[:ascii:]", op)));
+                    }
+                    let op = if eff_neg { "NANYOFM" } else { "ANYOFM" };
+                    return Some(ReDbgNode::Other(format!("{}[\\x00-\\x7F]", op)));
+                }
+                if pname == "vertws" {
+                    let op = if eff_neg { "NPOSIXU" } else { "POSIXU" };
+                    return Some(ReDbgNode::Other(format!("{}[\\v]", op)));
+                }
+                let eff_cs = if charset == 'd'
+                    && (pat_utf8 || pname == "digit" || pname == "xdigit")
+                {
+                    'u'
+                } else {
+                    charset
+                };
+                let cs_char = match eff_cs {
+                    'l' => 'L',
+                    'u' => 'U',
+                    'a' | 'A' => 'A',
+                    _ => 'D',
+                };
+                let prefix = if eff_neg { "NPOSIX" } else { "POSIX" };
+                return Some(ReDbgNode::Other(format!(
+                    "{}{}[{}]",
+                    prefix,
+                    cs_char,
+                    re_dbg_posix_label(pname)
+                )));
+            }
+        }
+
+        // Locale `/l` with unsimplified POSIX class(es) -> `ANYOFPOSIXL`
+        if charset == 'l' {
+            let mut high: Vec<(u64, u64)> = Vec::new();
+            let mut has_word_pos = false;
+            let mut has_digit_neg = false;
+            for &(pname, pneg) in &posix_items {
+                if pname == "word" && !pneg {
+                    has_word_pos = true;
+                }
+                if pname == "digit" && pneg {
+                    has_digit_neg = true;
+                }
+                let (_, _, p_high) = re_dbg_posix_bitmaps_and_high(pname, 'u');
+                if !p_high.is_empty() {
+                    if pneg {
+                        high.extend(re_dbg_invert_high_ranges(&p_high));
+                    } else {
+                        high.extend(p_high);
+                    }
+                }
+            }
+            if has_word_pos && has_digit_neg {
+                high.push((0x100, RE_DBG_INFTY_CP));
+            }
+            for &(cp1, cp2) in &lit_ranges {
+                if cp2 >= 0x100 {
+                    high.push((cp1.max(0x100), cp2));
+                }
+            }
+            high = re_dbg_merge_ranges(high);
+            if inverted {
+                high = re_dbg_invert_high_ranges(&high);
+            }
+            let mut sorted_items = posix_items.clone();
+            sorted_items.sort_by_key(|&(n, neg)| re_dbg_posix_sort_key(n, neg));
+            let mut pstr = String::new();
+            if inverted {
+                pstr.push('^');
+            }
+            for (n, neg) in sorted_items {
+                pstr.push_str(&re_dbg_posix_locale_token(n, neg));
+            }
+            let op = if fold {
+                "ANYOFPOSIXL{i}"
+            } else {
+                "ANYOFPOSIXL"
+            };
+            let out = if high.is_empty() {
+                format!("{}[{}]", op, pstr)
+            } else {
+                format!("{}[{}][{}]", op, pstr, re_dbg_fmt_high_ranges(&high))
+            };
+            return Some(ReDbgNode::Other(out));
+        }
+
+        // Non-locale mixed POSIX + non-absorbed literals: exact 3-set Boolean expansion
+        let mut l1_non = [false; 256];
+        let mut l1_u8 = [false; 256];
+        let mut high: Vec<(u64, u64)> = Vec::new();
+        for &(pname, pneg) in &posix_items {
+            let (mut p_non, mut p_u8, p_high) = re_dbg_posix_bitmaps_and_high(pname, charset);
+            let p_hi_eff = if pneg {
+                for b in p_non.iter_mut() {
+                    *b = !*b;
+                }
+                for b in p_u8.iter_mut() {
+                    *b = !*b;
+                }
+                re_dbg_invert_high_ranges(&p_high)
+            } else {
+                p_high
+            };
+            for idx in 0..256 {
+                l1_non[idx] |= p_non[idx];
+                l1_u8[idx] |= p_u8[idx];
+            }
+            high.extend(p_hi_eff);
+        }
+        for &(cp1, cp2) in &lit_ranges {
+            if cp1 <= 0xFF {
+                for b in (cp1 as usize)..=(cp2.min(0xFF) as usize) {
+                    l1_non[b] = true;
+                    l1_u8[b] = true;
+                }
+                if cp2 > 0xFF {
+                    high.push((0x100, cp2));
+                }
+            } else {
+                high.push((cp1, cp2));
+            }
+        }
+        high = re_dbg_merge_ranges(high);
+        if inverted {
+            for idx in 0..256 {
+                l1_non[idx] = !l1_non[idx];
+                l1_u8[idx] = !l1_u8[idx];
+            }
+            high = re_dbg_invert_high_ranges(&high);
+        }
+
+        if l1_non != l1_u8 {
+            // /d-dependent class -> ANYOFD[...{utf8}...][...]
+            let mut both = [false; 256];
+            let mut u8_only = [false; 256];
+            for idx in 0..256 {
+                both[idx] = l1_non[idx] && l1_u8[idx];
+                u8_only[idx] = l1_u8[idx] && !l1_non[idx];
+            }
+            let both_str = re_dbg_fmt_latin1_set(&both, false);
+            let u8_only_str = re_dbg_fmt_latin1_set(&u8_only, false);
+            let inner_l1 = if u8_only_str.is_empty() {
+                both_str
+            } else {
+                format!("{}{{utf8}}{}", both_str, u8_only_str)
+            };
+            let out = if high.is_empty() {
+                format!("ANYOFD[{}]", inner_l1)
+            } else {
+                format!("ANYOFD[{}][{}]", inner_l1, re_dbg_fmt_high_ranges(&high))
+            };
+            return Some(ReDbgNode::Other(out));
+        }
+
+        // l1_non == l1_u8 -> degrades cleanly to ANYOF!
+        let l1_count = l1_non.iter().filter(|&&x| x).count();
+        let all_high = high.len() == 1 && high[0] == (0x100, RE_DBG_INFTY_CP);
+        if l1_count == 256 && all_high {
+            return Some(ReDbgNode::Other("SANY".to_owned()));
+        }
+        if l1_count == 0 && high.is_empty() {
+            return Some(ReDbgNode::Other("OPFAIL".to_owned()));
+        }
+        let use_neg = l1_count > 128 && l1_count < 256;
+        let l1_str = re_dbg_fmt_latin1_set(&l1_non, use_neg);
+        let out = if high.is_empty() {
+            format!("ANYOF[{}]", l1_str)
+        } else {
+            format!("ANYOF[{}][{}]", l1_str, re_dbg_fmt_high_ranges(&high))
+        };
+        return Some(ReDbgNode::Other(out));
+    }
+
+    // 4. General character class compilation (no POSIX items)
+    let mut latin1 = [false; 256];
+    let mut high_ranges: Vec<(u64, u64)> = Vec::new();
+    if has_any {
+        latin1 = [true; 256];
+        high_ranges.push((0x100, RE_DBG_UNICODE_MAX_CP));
+    }
+    for &(cp1, cp2) in &lit_ranges {
+        if cp1 <= 0xFF {
+            let hi_l1 = cp2.min(0xFF) as usize;
+            for b in (cp1 as usize)..=hi_l1 {
+                latin1[b] = true;
+            }
+            if cp2 > 0xFF {
+                high_ranges.push((0x100, cp2));
+            }
+        } else {
+            high_ranges.push((cp1, cp2));
+        }
+    }
+    high_ranges = re_dbg_merge_ranges(high_ranges);
+
+    if inverted {
+        for b in latin1.iter_mut() {
+            *b = !*b;
+        }
+        high_ranges = re_dbg_invert_high_ranges(&high_ranges);
+    }
+
+    let l1_count = latin1.iter().filter(|&&b| b).count();
+    let all_high = high_ranges.len() == 1 && high_ranges[0] == (0x100, RE_DBG_INFTY_CP);
+
+    // Full set / REG_ANY / OPFAIL
+    if l1_count == 256 && all_high {
+        return Some(ReDbgNode::Other("SANY".to_owned()));
+    }
+    if l1_count == 255 && !latin1[b'\n' as usize] && all_high {
+        return Some(ReDbgNode::Other("REG_ANY".to_owned()));
+    }
+    if l1_count == 0 && high_ranges.is_empty() {
+        return Some(ReDbgNode::Other("OPFAIL".to_owned()));
+    }
+
+    // Locale + fold on Latin-1 class (e.g. `(?li:[a-z])`)
+    if charset == 'l' && fold && !inverted && high_ranges.is_empty() && l1_count > 1 {
+        let mut utf8_loc_extras: Vec<u64> = Vec::new();
+        if latin1[b's' as usize] || latin1[b'S' as usize] {
+            utf8_loc_extras.push(0x017F);
+        }
+        if latin1[0xFF] {
+            utf8_loc_extras.push(0x0178);
+        }
+        if latin1[0xB5] {
+            utf8_loc_extras.push(0x03BC);
+        }
+        if latin1[b'k' as usize] || latin1[b'K' as usize] {
+            utf8_loc_extras.push(0x212A);
+        }
+        if latin1[0xC5] || latin1[0xE5] {
+            utf8_loc_extras.push(0x212B);
+        }
+        utf8_loc_extras.sort_unstable();
+        let l1_str = re_dbg_fmt_latin1_set(&latin1, false);
+        let mut extra_str = String::new();
+        if !utf8_loc_extras.is_empty() {
+            extra_str.push_str("{utf8 locale}");
+            for cp in utf8_loc_extras {
+                extra_str.push_str(&format!("\\x{{{:04X}}}", cp));
+            }
+        }
+        return Some(ReDbgNode::Other(format!(
+            "ANYOFL{{i}}[{}{}]",
+            l1_str, extra_str
+        )));
+    }
+
+    // Single codepoint optimization -> EXACT*
+    if l1_count == 1 && high_ranges.is_empty() {
+        let b = latin1.iter().position(|&x| x).unwrap() as u64;
+        return Some(ReDbgNode::Exact(re_dbg_make_exact_node_for_cps(
+            &[b],
+            fold,
+            charset,
+            pat_utf8,
+            true,
+        )));
+    }
+    if l1_count == 0 && high_ranges.len() == 1 && high_ranges[0].0 == high_ranges[0].1 {
+        return Some(ReDbgNode::Exact(re_dbg_make_exact_node_for_cps(
+            &[high_ranges[0].0],
+            fold,
+            charset,
+            true,
+            true,
+        )));
+    }
+
+    // Small discrete high-cp set fold equivalence collapse (e.g. `(?8)(?i)[\x{345}\x{399}\x{3B9}\x{1FBE}]`, `[\x{103}\x{102}]`)
+    if l1_count == 0 && !high_ranges.is_empty() {
+        let mut small_cps: Option<Vec<u64>> = Some(Vec::new());
+        for &(lo, hi) in &high_ranges {
+            if hi.saturating_sub(lo) > 8 {
+                small_cps = None;
+                break;
+            }
+            if let Some(ref mut v) = small_cps {
+                for cp in lo..=hi {
+                    v.push(cp);
+                    if v.len() > 8 {
+                        small_cps = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(cps) = small_cps {
+            if fold && cps.len() >= 2 {
+                let first_fc = re_dbg_fold_single_cp(cps[0], charset);
+                if first_fc.0
+                    && cps
+                        .iter()
+                        .skip(1)
+                        .all(|&c| re_dbg_fold_single_cp(c, charset).1 == first_fc.1)
+                {
+                    return Some(ReDbgNode::Exact(re_dbg_make_exact_node_for_cps(
+                        &[cps[0]],
+                        true,
+                        charset,
+                        true,
+                        true,
+                    )));
+                }
+            } else if !fold && cps.len() == 2 {
+                if let Some(target) = re_dbg_is_simple_two_way_high_pair(cps[0], cps[1]) {
+                    return Some(ReDbgNode::Other(format!(
+                        "EXACTFU_REQ8 <\\x{{{:x}}}>",
+                        target
+                    )));
+                }
+            }
+        }
+    }
+
+    // Two-element Latin-1 fold pair (`[\xe0\xc0]` -> `EXACTFU <\x{e0}>`, `[aA]` -> `ANYOFM[Aa]`)
+    if l1_count == 2 && high_ranges.is_empty() {
+        let mut pair = [0u8; 2];
+        let mut pi = 0;
+        for (idx_b, &on) in latin1.iter().enumerate() {
+            if on {
+                pair[pi] = idx_b as u8;
+                pi += 1;
+            }
+        }
+        let (b0, b1) = (pair[0], pair[1]);
+        if b0 < 0x80 && b1 < 0x80 && (b0 ^ b1).count_ones() == 1 {
+            return Some(ReDbgNode::Other(format!(
+                "ANYOFM[{}]",
+                re_dbg_fmt_latin1_set(&latin1, false)
+            )));
+        }
+        if (0xC0..=0xDE).contains(&b0) && b0 != 0xC5 && b0 != 0xD7 && b1 == b0 + 0x20 {
+            return Some(ReDbgNode::Other(format!("EXACTFU <\\x{{{:02x}}}>", b1)));
+        }
+    }
+
+    // Inverted single ASCII char (`(?i:[^:])`) -> NANYOFM
+    if l1_count == 255 && all_high {
+        if let Some(off) = latin1.iter().position(|&x| !x) {
+            if off < 0x80 {
+                return Some(ReDbgNode::Other(format!(
+                    "NANYOFM[{}]",
+                    re_dbg_fmt_latin1_byte(off as u8)
+                )));
+            }
+        }
+    }
+
+    // High-only ranges (`ANYOFH`, `ANYOFHb`, `ANYOFRb`)
+    if l1_count == 0 && !high_ranges.is_empty() {
+        let min_cp = high_ranges[0].0;
+        let max_cp = high_ranges.last().unwrap().1;
+        let same_lead = re_dbg_utf8_first_byte(min_cp) == re_dbg_utf8_first_byte(max_cp);
+        let body = re_dbg_fmt_high_ranges(&high_ranges);
+        if same_lead {
+            if high_ranges.len() == 1 {
+                return Some(ReDbgNode::Other(format!("ANYOFRb[{}]", body)));
+            } else {
+                return Some(ReDbgNode::Other(format!("ANYOFHb[{}]", body)));
+            }
+        } else {
+            return Some(ReDbgNode::Other(format!("ANYOFH[{}]", body)));
+        }
+    }
+
+    // Single contiguous Latin-1 range with no high ranges -> ANYOFR
+    if high_ranges.is_empty() && l1_count >= 3 {
+        let first = latin1.iter().position(|&x| x).unwrap();
+        let last = latin1.iter().rposition(|&x| x).unwrap();
+        if last - first + 1 == l1_count {
+            return Some(ReDbgNode::Other(format!(
+                "ANYOFR[{}]",
+                re_dbg_fmt_latin1_set(&latin1, false)
+            )));
+        }
+    }
+
+    // General ANYOF
+    let use_neg_l1 = l1_count > 128 && l1_count < 256;
+    let l1_str = re_dbg_fmt_latin1_set(&latin1, use_neg_l1);
+    if high_ranges.is_empty() {
+        Some(ReDbgNode::Other(format!("ANYOF[{}]", l1_str)))
+    } else {
+        Some(ReDbgNode::Other(format!(
+            "ANYOF[{}][{}]",
+            l1_str,
+            re_dbg_fmt_high_ranges(&high_ranges)
+        )))
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_find_bracket_end(s: &str, open_idx: usize) -> Option<(usize, bool, usize)> {
+    let bytes = s.as_bytes();
+    if open_idx >= bytes.len() || bytes[open_idx] != b'[' {
+        return None;
+    }
+    let mut i = open_idx + 1;
+    let inverted = if i < bytes.len() && bytes[i] == b'^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut j = i;
+    if j < bytes.len() && bytes[j] == b']' {
+        j += 1;
+    }
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'[' && j + 1 < bytes.len() && bytes[j + 1] == b':' {
+            if let Some(rel) = s[j + 2..].find(":]") {
+                j = j + 2 + rel + 2;
+                continue;
+            }
+        }
+        if bytes[j] == b']' {
+            return Some((i, inverted, j));
+        }
+        j += 1;
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn re_dbg_pattern_has_high_cp(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'x' {
+            let mut j = i;
+            if let Some(cp) = re_dbg_parse_one_cp(bytes, &mut j) {
+                if cp > 0xFF {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+        }
+        if bytes[i] >= 0x80 {
+            if let Ok(rem) = std::str::from_utf8(&bytes[i..]) {
+                if let Some(ch) = rem.chars().next() {
+                    if ch as u32 > 0xFF {
+                        return true;
+                    }
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Format the first compiled regex node for `use re qw(Debug COMPILE);` output (Perl 5 `re/anyof.t`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn format_re_debug_first_node(
+    raw_pat: &str,
+    flags: RegexFlags,
+    is_utf8: bool,
+) -> Option<String> {
+    let (s, fold, charset) = re_dbg_strip_modifiers(raw_pat, flags);
+    if s.is_empty() {
+        return None;
+    }
+    let mut pat_utf8 = is_utf8 || re_dbg_pattern_has_high_cp(s);
+
+    // Case 1: Extended bracketed char class `(?[...])`
+    if let Some(inner_r) = s.strip_prefix("(?[").and_then(|r| r.strip_suffix("])")) {
+        let bytes = inner_r.as_bytes();
+        let mut idx = 0usize;
+        if let Some(cp) = re_dbg_parse_one_cp(bytes, &mut idx) {
+            if idx == bytes.len() && charset == 'l' {
+                if fold && cp == 0x212A {
+                    return Some("ANYOFL{utf8-locale-reqd}[Kk][212A]".to_owned());
+                }
+                return Some(format!("ANYOFL{{utf8-locale-reqd}}[{:04X}]", cp));
+            }
+        }
+        return None;
+    }
+
+    // Case 2: Standalone bare `\p{...}` / `\P{...}`
+    if s.starts_with("\\p") || s.starts_with("\\P") {
+        let mut idx = 0usize;
+        if let Some((pname, pneg)) = re_dbg_parse_uniprop(s, &mut idx) {
+            if idx == s.len() && pname.eq_ignore_ascii_case("All") {
+                return Some(if pneg {
+                    "OPFAIL".to_owned()
+                } else {
+                    "SANY".to_owned()
+                });
+            }
+        }
+    }
+
+    // Case 3: Sequence of bracket classes and/or literal runs (supports single `[...]`, bare `\x{..}`, and `join_exact`)
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    let mut exact_nodes: Vec<ReDbgExactNode> = Vec::new();
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'[' {
+            let (inner_start, inverted, end_idx) = re_dbg_find_bracket_end(s, pos)?;
+            let inner = &s[inner_start..end_idx];
+            let node = re_dbg_compile_bracket_class(inner, inverted, fold, charset, pat_utf8)?;
+            pos = end_idx + 1;
+            match node {
+                ReDbgNode::Other(rendered) => {
+                    if exact_nodes.is_empty() {
+                        return Some(rendered);
+                    }
+                    break;
+                }
+                ReDbgNode::Exact(ex) => {
+                    exact_nodes.push(ex);
+                }
+            }
+            continue;
+        }
+
+        // Reject metacharacters that break simple literal runs
+        if matches!(
+            bytes[pos],
+            b'(' | b')' | b'|' | b'*' | b'+' | b'?' | b'^' | b'$' | b'.' | b'{'
+        ) {
+            if exact_nodes.is_empty() {
+                return None;
+            }
+            break;
+        }
+
+        // Parse a contiguous literal run until the next `[` or metacharacter
+        let mut run_cps: Vec<u64> = Vec::new();
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if matches!(
+                b,
+                b'[' | b'(' | b')' | b'|' | b'*' | b'+' | b'?' | b'^' | b'$' | b'.' | b'{'
+            ) {
+                break;
+            }
+            if b == b'\\'
+                && pos + 1 < bytes.len()
+                && matches!(
+                    bytes[pos + 1],
+                    b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'v' | b'V' | b'h' | b'H' | b'p' | b'P'
+                )
+            {
+                break;
+            }
+            let Some(cp) = re_dbg_parse_one_cp(bytes, &mut pos) else {
+                return None;
+            };
+            if cp > 0xFF {
+                pat_utf8 = true;
+            }
+            run_cps.push(cp);
+        }
+        if run_cps.is_empty() {
+            if exact_nodes.is_empty() {
+                return None;
+            }
+            break;
+        }
+        exact_nodes.push(re_dbg_make_exact_node_for_cps(
+            &run_cps, fold, charset, pat_utf8, false,
+        ));
+    }
+
+    if exact_nodes.is_empty() {
+        return None;
+    }
+
+    let joined = re_dbg_join_exact_nodes(&exact_nodes, charset, pat_utf8);
+    Some(re_dbg_finalize_exact_node(&joined, charset))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18390,5 +20372,180 @@ mod tests {
         let w_semi = collect_regex_compile_warnings(r"[foo;punct;]]\x{100}", strict_flags);
         assert_eq!(w_semi.len(), 3);
         assert!(w_semi[0].1.contains("doesn't start with a '['"));
+    }
+
+    #[test]
+    fn r11_lane7b_format_re_debug_first_node() {
+        let fmt = |pat: &str, is_utf8: bool| -> String {
+            format_re_debug_first_node(pat, RegexFlags::default(), is_utf8)
+                .unwrap_or_else(|| panic!("expected Some for {pat:?}"))
+        };
+
+        // 1. Negated shorthands, mixed POSIX + literals, /d boolean algebra
+        assert_eq!(
+            fmt(r"[^\S ]", false),
+            r"ANYOFD[\t\n\x0B\f\r{utf8}\x85\xA0][1680 2000-200A 2028-2029 202F 205F 3000]"
+        );
+        assert_eq!(fmt(r"[ [:blank:]]", false), r"POSIXD[:blank:]");
+        assert_eq!(
+            fmt(r"[_[:blank:]]", false),
+            r"ANYOFD[\t _{utf8}\xA0][1680 2000-200A 202F 205F 3000]"
+        );
+        assert_eq!(fmt(r"[_[:^blank:]]", false), r"NPOSIXD[:blank:]");
+        assert_eq!(fmt(r"(?d:[_[:^blank:]])", false), r"NPOSIXD[:blank:]");
+        assert_eq!(
+            fmt(r"[\xA0[:^blank:]]", false),
+            r"ANYOF[^\t ][0100-167F 1681-1FFF 200B-202E 2030-205E 2060-2FFF 3001-INFTY]"
+        );
+
+        // 2. Character range display rules (punctuation never uses `-`; named controls)
+        assert_eq!(
+            fmt(r##"[^\/\|,\$\%%\@\ \%"\<\>\:\#\&\*\{\}\[\]\(\)]"##, false),
+            r##"ANYOF[^ "#$%&()*,/:<>@\[\]\{|\}][0100-INFTY]"##
+        );
+        assert_eq!(fmt(r"[\x{07}-\x{0B}]", false), r"ANYOFR[\a\b\t\n\x0B]");
+        assert_eq!(fmt(r"[[{]", false), r"ANYOFM[\[\{]");
+
+        // 3. POSIX /d upgrades (digit/xdigit) and absorbed high codepoints
+        assert_eq!(fmt(r"[[:digit:]]", false), r"POSIXU[\d]");
+        assert_eq!(fmt(r"[[:^digit:]]", false), r"NPOSIXU[\d]");
+        assert_eq!(fmt(r"[[:xdigit:]]", false), r"POSIXU[:xdigit:]");
+        assert_eq!(fmt(r"[[:^xdigit:]]", false), r"NPOSIXU[:xdigit:]");
+        assert_eq!(fmt(r"[[:^punct:]\x{2C2}]", false), r"NPOSIXU[:punct:]");
+        assert_eq!(fmt(r"(?l)[[:^punct:]\x{2C2}]", false), r"NPOSIXL[:punct:]");
+        assert_eq!(fmt(r"[[:^graph:]\x{FFFF}]", false), r"NPOSIXU[:graph:]");
+
+        // 4. \v / \V always Unicode regardless of charset
+        assert_eq!(fmt(r"[\v]", false), r"POSIXU[\v]");
+        assert_eq!(fmt(r"[^\v]", false), r"NPOSIXU[\v]");
+        assert_eq!(fmt(r"[\V\x{2C2}]", false), r"NPOSIXU[\v]");
+        assert_eq!(fmt(r"(?l)[\v]", false), r"POSIXU[\v]");
+        assert_eq!(fmt(r"(?a)[^\v]", false), r"NPOSIXU[\v]");
+        assert_eq!(fmt(r"[\v\V]", false), r"SANY");
+        assert_eq!(fmt(r"[^\v\V]", false), r"OPFAIL");
+
+        // 5. /i folding of [:lower:] and [:upper:]
+        assert_eq!(fmt(r"(?i)[[:lower:]]", false), r"POSIXD[:cased:]");
+        assert_eq!(fmt(r"(?i)[[:^lower:]\x{2C2}]", false), r"NPOSIXU[:cased:]");
+        assert_eq!(fmt(r"(?i)(?l)[[:lower:]]", false), r"POSIXL[:cased:]");
+        assert_eq!(fmt(r"(?i)(?a)[[:lower:]]", false), r"POSIXA[:alpha:]");
+        assert_eq!(fmt(r"(?i)(?a)[[:^upper:]\x{2C2}]", false), r"NPOSIXA[:alpha:]");
+
+        // 6. Shorthand combinations and locale classes
+        assert_eq!(fmt(r"(?i)[\d\w]", false), r"POSIXD[\w]");
+        assert_eq!(fmt(r"(?i)[\D\w]", false), r"SANY");
+        assert_eq!(
+            fmt(r"(?i)(?l)[\D\w]", false),
+            r"ANYOFPOSIXL{i}[\w\D][0100-INFTY]"
+        );
+        assert_eq!(
+            fmt(r"(?l:[\s\x{212A}])", false),
+            r"ANYOFPOSIXL[\s][1680 2000-200A 2028-2029 202F 205F 212A 3000]"
+        );
+        assert_eq!(
+            fmt(r"(?l:[^\S\x{202F}])", false),
+            r"ANYOFPOSIXL[^\S][1680 2000-200A 2028-2029 205F 3000]"
+        );
+        assert_eq!(
+            fmt(r"(?li:[a-z])", false),
+            r"ANYOFL{i}[a-z{utf8 locale}\x{017F}\x{212A}]"
+        );
+
+        // 7. Unicode properties & runtime user properties
+        assert_eq!(fmt(r"\p{All}", false), r"SANY");
+        assert_eq!(fmt(r"\P{All}", false), r"OPFAIL");
+        assert_eq!(fmt(r"[\p{Any}]", false), r"ANYOF[\x00-\xFF][0100-10FFFF]");
+        assert_eq!(
+            fmt(r"[\p{IsMyRuntimeProperty}]", false),
+            r"ANYOF[+main::IsMyRuntimeProperty]"
+        );
+        assert_eq!(
+            fmt(r"[^\p{IsMyRuntimeProperty}]", false),
+            r"ANYOF[^{+main::IsMyRuntimeProperty}]"
+        );
+        assert_eq!(
+            fmt(r"[a\p{IsMyRuntimeProperty}]", false),
+            r"ANYOF[a][+main::IsMyRuntimeProperty]"
+        );
+        assert_eq!(
+            fmt(r"[^a\p{IsMyRuntimeProperty}]", false),
+            r"ANYOF[^a{+main::IsMyRuntimeProperty}]"
+        );
+        assert_eq!(
+            fmt(r"[^a\x{100}\p{IsMyRuntimeProperty}]", false),
+            r"ANYOF[^a{+main::IsMyRuntimeProperty}0100]"
+        );
+        assert_eq!(fmt(r"[^\p{All}\p{IsMyRuntimeProperty}]", false), r"OPFAIL");
+        assert_eq!(fmt(r"[\p{All}\p{IsMyRuntimeProperty}]", false), r"SANY");
+
+        // 8. HIGHEST_CP (0x7FFF_FFFF_FFFF_FFFF) vs INFTY (u64::MAX)
+        assert_eq!(
+            fmt(r"[\x{00}-\x{7FFFFFFFFFFFFFFF}]", false),
+            r"ANYOF[\x00-\xFF][0100-7FFFFFFFFFFFFFFF]"
+        );
+        assert_eq!(fmt(r"[\x{00}-\x{FFFFFFFFFFFFFFFF}]", false), r"SANY");
+        assert_eq!(
+            fmt(r"[\x{101}-\x{7FFFFFFFFFFFFFFF}]", false),
+            r"ANYOFH[0101-7FFFFFFFFFFFFFFF]"
+        );
+        assert_eq!(
+            fmt(r"[\x{101}-\x{FFFFFFFFFFFFFFFF}]", false),
+            r"ANYOFH[0101-INFTY]"
+        );
+        assert_eq!(
+            fmt(r"[\x{7FFFFFFFFFFFFFFF}]", false),
+            r"EXACT_REQ8 <\x{7fffffffffffffff}>"
+        );
+
+        // 9. Fold equivalence, multi-char folds, /aa, /l, and (?[...])
+        assert_eq!(fmt(r"[\x{103}\x{102}]", false), r"EXACTFU_REQ8 <\x{103}>");
+        assert_eq!(fmt(r"(?i)[\x{399}]", true), r"EXACTFU_REQ8 <\x{3b9}>");
+        assert_eq!(
+            fmt(r"(?i)[\x{345}\x{399}\x{3B9}\x{1FBE}]", true),
+            r"EXACTFU_REQ8 <\x{3b9}>"
+        );
+        assert_eq!(fmt(r"(?i)[\x{2b9}]", false), r"EXACT_REQ8 <\x{2b9}>");
+        assert_eq!(fmt(r"(?i)[\x{2bc}]", false), r"EXACTFU_REQ8 <\x{2bc}>");
+        assert_eq!(
+            fmt(r"(?i)[\x{390}]", false),
+            r"EXACTFU_REQ8 <\x{3b9}\x{308}\x{301}>"
+        );
+        assert_eq!(fmt(r"(?i)[\x{1E9E}]", false), r"EXACTFU <ss>");
+        assert_eq!(fmt(r"(?iaa)[\x{1E9E}]", false), r"EXACTFAA <\x{17f}\x{17f}>");
+        assert_eq!(fmt(r"(?i)[\x{FB00}]", false), r"EXACTFU <ff>");
+        assert_eq!(fmt(r"(?iaa)[\x{FB00}]", false), r"EXACT_REQ8 <\x{fb00}>");
+        assert_eq!(fmt(r"(?i)[\x{FB03}]", false), r"EXACTFU <ffi>");
+        assert_eq!(fmt(r"(?i)[\x{FB06}]", false), r"EXACTFU <st>");
+        assert_eq!(fmt(r"(?il)[\x{212A}]", false), r"EXACTFL <\x{212a}>");
+        assert_eq!(fmt(r"(?l:[\x{212A}])", false), r"EXACTL <\x{212a}>");
+        assert_eq!(
+            fmt(r"(?l)(?[\x{2029}])", false),
+            r"ANYOFL{utf8-locale-reqd}[2029]"
+        );
+        assert_eq!(
+            fmt(r"(?il)(?[\x{212A}])", false),
+            r"ANYOFL{utf8-locale-reqd}[Kk][212A]"
+        );
+
+        // 10. Multi-atom join_exact + EXACTFU_S_EDGE / EXACTF / EXACTFUP
+        assert_eq!(fmt(r"(?i)b[s]\xe0", false), r"ANYOFM[Bb]");
+        assert_eq!(fmt(r"[a][b]", false), r"EXACT <ab>");
+        assert_eq!(fmt(r"[a]\x{100}", false), r"EXACT_REQ8 <a\x{100}>");
+        assert_eq!(fmt(r"[\x{100}]a", true), r"EXACT_REQ8 <\x{100}a>");
+        assert_eq!(fmt(r"(?i)[b][c]", false), r"EXACTFU <bc>");
+        assert_eq!(fmt(r"(?i)[b]\x{100}", false), r"EXACTFU_REQ8 <b\x{101}>");
+        assert_eq!(fmt(r"(?i)[\x{100}]b", true), r"EXACTFU_REQ8 <\x{101}b>");
+        assert_eq!(fmt(r"(?i)b[s]", false), r"EXACTFU <bs>");
+        assert_eq!(fmt(r"(?i)b[s]c", false), r"EXACTFU <bsc>");
+        assert_eq!(fmt(r"(?i)bs[s]c", false), r"EXACTF <bss>");
+        assert_eq!(fmt(r"(?iu)bs[s]c", false), r"EXACTFUP <bssc>");
+        assert_eq!(fmt(r"(?i)b[s]sc", false), r"EXACTF <bssc>");
+        assert_eq!(fmt(r"(?iu)b[s]sc", false), r"EXACTFUP <bssc>");
+        assert_eq!(fmt(r"(?i)[b]st", false), r"EXACTFU <bst>");
+        assert_eq!(fmt(r"(?i)[b]st[s]", false), r"EXACTFU <bsts>");
+        assert_eq!(fmt(r"(?i)[b]st[s]st", false), r"EXACTF <bstsst>");
+        assert_eq!(fmt(r"(?iu)[b]st[s]st", false), r"EXACTFUP <bstsst>");
+        assert_eq!(fmt(r"(?i)[s][s]", false), r"EXACTF <ss>");
+        assert_eq!(fmt(r"(?iu)[s][s]", false), r"EXACTFUP <ss>");
     }
 }
