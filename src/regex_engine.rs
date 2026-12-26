@@ -4194,7 +4194,8 @@ fn needs_preprocess_perl_pattern(pattern: &str, flags: RegexFlags) -> bool {
                 || pattern.contains(r"\d-")
                 || pattern.contains(r"\D-")
                 || pattern.contains(r"\s-")
-                || pattern.contains(r"\S-")))
+                || pattern.contains(r"\S-")
+                || pattern.contains("-[:")))
         || pattern.contains(r"\N{")
         || pattern.contains(r"\o{")
         || pattern.contains(r"\p")
@@ -4237,7 +4238,8 @@ fn preprocess_perl_pattern(
             || pattern.contains(r"\d-")
             || pattern.contains(r"\D-")
             || pattern.contains(r"\s-")
-            || pattern.contains(r"\S-"));
+            || pattern.contains(r"\S-")
+            || pattern.contains("-[:"));
     let may_need = flags.is_ascii_aa()
         || has_regex_set
         || has_loose_x
@@ -4569,6 +4571,19 @@ fn preprocess_perl_pattern(
                     class_start = false;
                     continue;
                 }
+            }
+            // Non-strict false range before POSIX class, e.g. `[a-[:digit:]]`
+            if regex_set_depth == 0
+                && b == b'-'
+                && !class_start
+                && bytes.get(i + 1) == Some(&b'[')
+                && bytes.get(i + 2) == Some(&b':')
+            {
+                out.push_str(r"\-");
+                changed = true;
+                i += 1;
+                class_start = false;
+                continue;
             }
             if b == b']' && !class_start {
                 in_class = false;
@@ -5803,6 +5818,9 @@ fn check_code_eval_syntax_error(pattern: &str, flags: RegexFlags) -> Result<(), 
                     }
                 }
                 if !closed {
+                    if pattern[bp..len].contains("(^") {
+                        return Err("syntax error at (eval) line 1, near \"(^\"\n".to_owned());
+                    }
                     return Err("Missing right curly or square bracket at (eval) line 1.\n".to_owned());
                 }
                 if bytes.get(j) != Some(&b')') {
@@ -5889,8 +5907,9 @@ fn check_code_eval_syntax_error(pattern: &str, flags: RegexFlags) -> Result<(), 
     Ok(())
 }
 
-/// Returns `true` if a `\p{...}` / `\P{...}` body uses an `Is_` or `In_` prefix
-/// together with a `=value` / `:value` specification, which Perl 5 rejects.
+/// Returns `true` if a `\p{...}` / `\P{...}` body uses an invalid `In_` prefix
+/// or contributory `Is_Other_*` property together with a `=value` / `:value`
+/// specification, which Perl 5 rejects, while allowing valid `Is_*=...` properties.
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -5899,8 +5918,45 @@ fn is_invalid_is_in_prop_with_value(inner: &str) -> bool {
         return false;
     };
     let lhs = inner[..sep].trim().trim_start_matches('^').trim();
-    lhs.len() > 3
-        && (lhs[..3].eq_ignore_ascii_case("is_") || lhs[..3].eq_ignore_ascii_case("in_"))
+    if lhs.len() <= 3 {
+        return false;
+    }
+    if lhs[..3].eq_ignore_ascii_case("in_")
+        || lhs[..3].eq_ignore_ascii_case("in ")
+        || lhs[..3].eq_ignore_ascii_case("in-")
+    {
+        return true;
+    }
+    if lhs[..3].eq_ignore_ascii_case("is_") {
+        let mut buf = [0u8; 48];
+        let mut n = 0usize;
+        for b in lhs[3..].bytes() {
+            if b == b'_' || b == b'-' || b.is_ascii_whitespace() {
+                continue;
+            }
+            if n < buf.len() {
+                buf[n] = b.to_ascii_lowercase();
+                n += 1;
+            }
+        }
+        let norm = &buf[..n];
+        if norm.starts_with(b"other")
+            || matches!(
+                norm,
+                b"oalpha"
+                    | b"odi"
+                    | b"ogrext"
+                    | b"oidc"
+                    | b"oids"
+                    | b"olower"
+                    | b"omath"
+                    | b"oupper"
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Maps known multi-codepoint Unicode Named Sequences (used in `\N{NAME}`) to
@@ -6415,6 +6471,16 @@ fn validate_uniprop_wildcard_subpat(subpat: &str) -> Result<(), String> {
                     ));
                 }
                 if matches!(c, b'a' | b'u' | b'd' | b'l') {
+                    // Perl 5 allows `(?aa)` (double `a`) in Unicode property wildcard subpatterns,
+                    // while rejecting single `(?a)`, `(?u)`, `(?d)`, and `(?l)`.
+                    if !in_off
+                        && c == b'a'
+                        && bytes.get(j + 1) == Some(&b'a')
+                        && bytes.get(j + 2) != Some(&b'a')
+                    {
+                        j += 2;
+                        continue;
+                    }
                     let close_pos = subpat[j + 1..]
                         .find([')', ':'])
                         .map(|r| j + 1 + r + 1)
@@ -6428,7 +6494,14 @@ fn validate_uniprop_wildcard_subpat(subpat: &str) -> Result<(), String> {
                         close_pos,
                     ));
                 }
-                if in_off && matches!(c, b'm' | b's' | b'i' | b'x' | b'n') {
+                if !in_off && c == b's' {
+                    return Err(perl_re_err(
+                        "Use of modifier 's' is not allowed in Unicode property wildcard subpatterns",
+                        subpat,
+                        j + 1,
+                    ));
+                }
+                if in_off && matches!(c, b'm' | b'i' | b'x' | b'n') {
                     return Err(perl_re_err(
                         &format!(
                             "Use of modifier '-{}' is not allowed in Unicode property wildcard subpatterns",
@@ -12884,6 +12957,7 @@ pub fn count_tr_only(input: &str, search: &str, flags: RegexFlags) -> usize {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
     // Fast ASCII stack-table path: zero FxHashMap / Vec<char> allocation.
     if input.is_ascii() && search.is_ascii() && replace.is_ascii() {
@@ -12893,19 +12967,39 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
             expand_tr_ascii_stack(search, &mut s_buf),
             expand_tr_ascii_stack(replace, &mut r_buf),
         ) {
-            // 0xFF = not in search, 0xFE = delete (/d), 0..127 = mapped byte
+            // 0xFF = not transliterated, 0xFE = delete (/d), 0..127 = mapped byte
             let mut map = [0xFFu8; 128];
             let last_r = if r_len > 0 { Some(r_buf[r_len - 1]) } else { None };
-            for idx in 0..s_len {
-                let sc = s_buf[idx] as usize;
-                if map[sc] == 0xFF {
-                    map[sc] = if idx < r_len {
-                        r_buf[idx]
-                    } else if flags.translit_del {
-                        0xFE
-                    } else {
-                        last_r.unwrap_or(s_buf[idx])
-                    };
+            if flags.translit_comp {
+                let mut in_s = [false; 128];
+                for &sc in &s_buf[..s_len] {
+                    in_s[sc as usize] = true;
+                }
+                let mut comp_idx = 0usize;
+                for c in 0usize..128 {
+                    if !in_s[c] {
+                        map[c] = if comp_idx < r_len {
+                            r_buf[comp_idx]
+                        } else if flags.translit_del {
+                            0xFE
+                        } else {
+                            last_r.unwrap_or(c as u8)
+                        };
+                        comp_idx += 1;
+                    }
+                }
+            } else {
+                for idx in 0..s_len {
+                    let sc = s_buf[idx] as usize;
+                    if map[sc] == 0xFF {
+                        map[sc] = if idx < r_len {
+                            r_buf[idx]
+                        } else if flags.translit_del {
+                            0xFE
+                        } else {
+                            last_r.unwrap_or(s_buf[idx])
+                        };
+                    }
                 }
             }
             let mut out = Vec::with_capacity(input.len());
@@ -12913,23 +13007,7 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
             let mut last_translit: u8 = 0xFF;
             for &b in input.as_bytes() {
                 let m = map[b as usize];
-                if flags.translit_comp {
-                    if m == 0xFF {
-                        count += 1;
-                        if flags.translit_del {
-                            continue;
-                        }
-                        let rep = last_r.unwrap_or(b);
-                        if flags.translit_squash && last_translit == rep {
-                            continue;
-                        }
-                        out.push(rep);
-                        last_translit = rep;
-                    } else {
-                        out.push(b);
-                        last_translit = 0xFF;
-                    }
-                } else if m != 0xFF {
+                if m != 0xFF {
                     count += 1;
                     if m == 0xFE {
                         continue;
@@ -12963,6 +13041,15 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
         map.entry(sc).or_insert(rc);
     }
 
+    let sorted_s: Vec<u32> = if flags.translit_comp && !r_chars.is_empty() {
+        let mut v: Vec<u32> = s_chars.iter().map(|&c| c as u32).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    } else {
+        Vec::new()
+    };
+
     let mut out = String::with_capacity(input.len());
     let mut count = 0usize;
     let mut last_translit: Option<char> = None;
@@ -12972,10 +13059,23 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
         if flags.translit_comp {
             if !in_search {
                 count += 1;
-                if flags.translit_del {
-                    continue;
-                }
-                let replacement = r_chars.last().copied().unwrap_or(ch);
+                let replacement = if r_chars.is_empty() {
+                    if flags.translit_del {
+                        continue;
+                    }
+                    ch
+                } else {
+                    let cp = ch as u32;
+                    let less_in_s = sorted_s.partition_point(|&x| x < cp);
+                    let comp_idx = (cp as usize) - less_in_s;
+                    if comp_idx < r_chars.len() {
+                        r_chars[comp_idx]
+                    } else if flags.translit_del {
+                        continue;
+                    } else {
+                        r_chars[r_chars.len() - 1]
+                    }
+                };
                 if flags.translit_squash && last_translit == Some(replacement) {
                     continue;
                 }
@@ -13139,5 +13239,50 @@ mod tests {
         // Security invariant still strictly enforced for balanced code eval
         let e_sec = CompiledRegex::compile("(?{ 1 })", RegexFlags::default()).err().unwrap();
         assert!(e_sec.contains("disabled"), "got {e_sec}");
+    }
+
+    #[test]
+    fn r6_lane9_is_props_wildcards_false_range_tr_comp() {
+        // GAP-17: valid Is_*=val Unicode properties accepted; In_*=val and contributory Is_Other_*=val rejected
+        assert_eq!(m_str(r"\p{Is_Block=Basic_Latin}", "", "A"), Some("A"));
+        assert_eq!(m_str(r"\p{Is_Blk=Basic_Latin}", "", "z"), Some("z"));
+        assert_eq!(m_str(r"\p{Is_Gc=Lu}", "", "aB"), Some("B"));
+        assert_eq!(m_str(r"\p{Is_General_Category=Lu}", "", "aB"), Some("B"));
+        assert_eq!(m_str(r"\p{Is_Script=Latin}", "", "1a"), Some("a"));
+        assert_eq!(m_str(r"\p{Is_Sc=Latin}", "", "1a"), Some("a"));
+        assert_eq!(m_str(r"\p{Is_Alphabetic=T}", "", "1a"), Some("a"));
+        assert!(CompiledRegex::compile(r"\p{In_Block=Basic_Latin}", RegexFlags::default()).is_err());
+        assert!(CompiledRegex::compile(r"\p{Is_Other_Alphabetic=F}", RegexFlags::default()).is_err());
+        assert!(CompiledRegex::compile(r"\p{Is_OAlpha=F}", RegexFlags::default()).is_err());
+
+        // Unicode property wildcard subpattern modifiers: (?aa) and (?-s) allowed; (?a), (?s), (?-m) rejected
+        assert_eq!(m_str(r"\p{gc=:(?aa)s:}", "", "a+"), Some("+"));
+        assert_eq!(m_str(r"\p{gc=:(?-s)s:}", "", "a "), Some(" "));
+        assert!(CompiledRegex::compile(r"\p{gc=:(?a)L:}", RegexFlags::default()).is_err());
+        assert!(CompiledRegex::compile(r"\p{gc=:(?s)L:}", RegexFlags::default()).is_err());
+        assert!(CompiledRegex::compile(r"\p{gc=:(?-m)L:}", RegexFlags::default()).is_err());
+
+        // False range before POSIX class in non-strict mode (re/regexp.t #928)
+        assert_eq!(m_cap(r"([a-[:digit:]]+)", "", "za-9z", 1), Some("a-9"));
+
+        // Unterminated (?{(^{}) reports syntax error (re/regexp.t #572)
+        let e_syn = CompiledRegex::compile(" (?{(^{})", RegexFlags::default()).err().unwrap();
+        assert!(e_syn.contains("syntax error"), "got {e_syn}");
+
+        // tr///c complement-index mapping (ASCII + Unicode + /cd /cs /csd + RT #132608)
+        let (out_c, cnt_c) = apply_tr("a@b", "@-z", "0123456789", RegexFlags::from_str("c"));
+        assert_eq!((out_c.as_str(), cnt_c), ("a@b", 0));
+        let (out_ac, cnt_ac) = apply_tr("\x00\x01@\x02", "\x01-z", "XY", RegexFlags::from_str("c"));
+        assert_eq!((out_ac.as_str(), cnt_ac), ("X\x01@\x02", 1));
+        let (out_cd, cnt_cd) = apply_tr("\x00\x01\x02", "\x01", "A", RegexFlags::from_str("cd"));
+        assert_eq!((out_cd.as_str(), cnt_cd), ("A\x01", 2));
+        let rep_large = "ABCDEFGHIJKLMNO".repeat(0xa000 / 15);
+        let (out_u, cnt_u) = apply_tr(
+            "\u{9000}\u{9001}\u{9002}",
+            "\u{0}-\u{ff}",
+            &rep_large,
+            RegexFlags::from_str("c"),
+        );
+        assert_eq!((out_u.as_str(), cnt_u), ("IJK", 3));
     }
 }
