@@ -1490,9 +1490,12 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                         min_no_nl_len = rendered.len();
                         continue;
                     }
-                    // Numeric field: @#, ^#, @0#, ^0#, @.#, ^.#
+                    // Numeric field: @#, ^#, @0#, ^0#, @0.#, ^0.#, @.#, ^.#
                     let is_numeric = matches!(next, Some('#'))
-                        || (next == Some('0') && chars.get(i + 2) == Some(&'#'))
+                        || (next == Some('0')
+                            && (chars.get(i + 2) == Some(&'#')
+                                || (chars.get(i + 2) == Some(&'.')
+                                    && chars.get(i + 3) == Some(&'#'))))
                         || (next == Some('.') && chars.get(i + 2) == Some(&'#'));
                     if is_numeric {
                         let start = i;

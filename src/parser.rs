@@ -73,6 +73,7 @@ pub struct Parser {
     feature_declared_refs: bool,
     feature_refaliasing: bool,
     feature_postderef_qq: bool,
+    feature_bitwise: bool,
     no_warn_declared_refs: bool,
     no_warn_refaliasing: bool,
     no_warn_illegalproto: bool,
@@ -206,6 +207,7 @@ impl Parser {
             feature_declared_refs: false,
             feature_refaliasing: false,
             feature_postderef_qq: false,
+            feature_bitwise: false,
             no_warn_declared_refs: false,
             no_warn_refaliasing: false,
             no_warn_illegalproto: false,
@@ -309,6 +311,7 @@ impl Parser {
             feature_declared_refs: false,
             feature_refaliasing: false,
             feature_postderef_qq: false,
+            feature_bitwise: false,
             no_warn_declared_refs: false,
             no_warn_refaliasing: false,
             no_warn_illegalproto: false,
@@ -597,6 +600,7 @@ impl Parser {
         let saved_declared_refs = self.feature_declared_refs;
         let saved_refaliasing = self.feature_refaliasing;
         let saved_postderef_qq = self.feature_postderef_qq;
+        let saved_bitwise = self.feature_bitwise;
         let saved_no_warn_declared_refs = self.no_warn_declared_refs;
         let saved_no_warn_refaliasing = self.no_warn_refaliasing;
         let saved_no_warn_illegalproto = self.no_warn_illegalproto;
@@ -632,6 +636,7 @@ impl Parser {
         self.feature_declared_refs = saved_declared_refs;
         self.feature_refaliasing = saved_refaliasing;
         self.feature_postderef_qq = saved_postderef_qq;
+        self.feature_bitwise = saved_bitwise;
         self.no_warn_declared_refs = saved_no_warn_declared_refs;
         self.no_warn_refaliasing = saved_no_warn_refaliasing;
         self.no_warn_illegalproto = saved_no_warn_illegalproto;
@@ -1454,6 +1459,20 @@ impl Parser {
         {
             return self.parse_phase_block_stmt(line);
         }
+        if (self.is_word("BEGIN")
+            || self.is_word("END")
+            || self.is_word("INIT")
+            || self.is_word("CHECK")
+            || self.is_word("UNITCHECK"))
+            && matches!(self.peek_at(1).kind, TokenKind::Diamond(_) | TokenKind::Lt)
+        {
+            if let TokenKind::Ident(kw) = self.peek().kind.clone() {
+                return Err(format!(
+                    "Illegal declaration of subroutine {} at {} line {}.",
+                    kw, self.current_file, line
+                ));
+            }
+        }
         if (self.is_word("DESTROY") || self.is_word("AUTOLOAD"))
             && matches!(self.peek_at(1).kind, TokenKind::LBrace)
         {
@@ -1644,6 +1663,12 @@ impl Parser {
                 self.check_for_refalias_cold(decl_ref, refalias, line)?;
             }
             let v = self.parse_primary()?;
+            if !refalias && !matches!(v.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }) {
+                return Err(format!(
+                    "Missing $ on loop variable at {} line {}.",
+                    self.current_file, line
+                ));
+            }
             var = Some(if refalias {
                 Expr {
                     kind: ExprKind::Unary {
@@ -1866,28 +1891,34 @@ impl Parser {
         };
         let (emit_name, fq_name_for_attrs, is_lex_only, lex_binding) = match lex_kind {
             Some(DeclKind::Our) => {
-                let fq = if name.contains("::") {
-                    name.strip_prefix("::")
-                        .map(|s| format!("main::{}", s))
-                        .unwrap_or_else(|| name.clone())
-                } else {
-                    format!("{}::{}", self.current_package, name)
-                };
-                let binding = if !name.contains("::") {
-                    Some((
-                        name.clone(),
-                        LexSubEntry {
-                            fq_name: fq.clone(),
-                            is_our: true,
-                            scope_depth: self.block_depth,
-                        },
-                    ))
-                } else {
-                    None
-                };
+                if name.contains("::") {
+                    return Err(format_lex_sub_pkg_err_cold(
+                        DeclKind::Our,
+                        &name,
+                        &self.current_file,
+                        line,
+                    ));
+                }
+                let fq = format!("{}::{}", self.current_package, name);
+                let binding = Some((
+                    name.clone(),
+                    LexSubEntry {
+                        fq_name: fq.clone(),
+                        is_our: true,
+                        scope_depth: self.block_depth,
+                    },
+                ));
                 (fq.clone(), fq, false, binding)
             }
-            Some(DeclKind::My) | Some(DeclKind::State) => {
+            Some(lk @ (DeclKind::My | DeclKind::State)) => {
+                if name.contains("::") {
+                    return Err(format_lex_sub_pkg_err_cold(
+                        lk,
+                        &name,
+                        &self.current_file,
+                        line,
+                    ));
+                }
                 let id = self.tmp_counter;
                 self.tmp_counter += 1;
                 let fq = format!("__perlrs_lexsub_{}::{}", id, name);
@@ -1946,7 +1977,7 @@ impl Parser {
             sub_cattrs = ca;
         } else {
             proto = if self.at(&TokenKind::LParen) {
-                let parsed = self.maybe_parse_proto();
+                let parsed = self.maybe_parse_proto()?;
                 if let Some(raw) = self
                     .raw_sub_protos
                     .get_mut(&(line, name.clone()))
@@ -2057,6 +2088,12 @@ impl Parser {
         let mut is_const = false;
         let mut is_lvalue = false;
         let mut custom_attrs: Vec<String> = Vec::new();
+        if self.at(&TokenKind::ColonEq) {
+            return Err(self.err_at_line(
+                "Use of := for an empty attribute list is not allowed",
+                self.line(),
+            ));
+        }
         if !self.eat(&TokenKind::Colon) {
             return Ok((false, custom_attrs));
         }
@@ -2276,6 +2313,7 @@ impl Parser {
                 TokenKind::Plus => out.push('+'),
                 TokenKind::Minus => out.push('-'),
                 TokenKind::Colon => out.push(':'),
+                TokenKind::ColonEq => out.push_str(":="),
                 TokenKind::Int(n) => out.push_str(&n.to_string()),
                 TokenKind::Float(f) => out.push_str(&f.to_string()),
                 TokenKind::Str(s) => {
@@ -2348,17 +2386,21 @@ impl Parser {
             }
         }
         if depth > 0 {
-            return Err(self.err_at_line("Unterminated attribute parameter in attribute list", attr_line));
+            return Err(format!(
+                "Unterminated attribute parameter in attribute list at {} line {}.",
+                self.current_file, attr_line
+            ));
         }
         Ok(out)
     }
 
     #[cold]
     #[inline(never)]
-    fn maybe_parse_proto(&mut self) -> Option<String> {
+    fn maybe_parse_proto(&mut self) -> Result<Option<String>, String> {
         if !self.at(&TokenKind::LParen) {
-            return None;
+            return Ok(None);
         }
+        let proto_line = self.line();
         self.bump();
         let mut proto = String::new();
         let mut depth = 1;
@@ -2386,6 +2428,7 @@ impl Parser {
                 TokenKind::Semi => proto.push(';'),
                 TokenKind::Comma => proto.push(','),
                 TokenKind::Eq => proto.push('='),
+                TokenKind::ColonEq => proto.push_str(":="),
                 TokenKind::LBracket => proto.push('['),
                 TokenKind::RBracket => proto.push(']'),
                 TokenKind::Plus => proto.push('+'),
@@ -2433,7 +2476,13 @@ impl Parser {
                 _ => {}
             }
         }
-        Some(proto)
+        if depth > 0 {
+            return Err(format!(
+                "Prototype not terminated at {} line {}.",
+                self.current_file, proto_line
+            ));
+        }
+        Ok(Some(proto))
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
@@ -2678,6 +2727,7 @@ impl Parser {
                 let mut touched_decl_refs = false;
                 let mut touched_refalias = false;
                 let mut touched_postderef_qq = false;
+                let mut touched_bitwise = false;
                 for it in items {
                     let check_name = |n: &str,
                                       touched: &mut bool,
@@ -2686,7 +2736,8 @@ impl Parser {
                                       touched_sigs: &mut bool,
                                       touched_decl_refs: &mut bool,
                                       touched_refalias: &mut bool,
-                                      touched_postderef_qq: &mut bool| {
+                                      touched_postderef_qq: &mut bool,
+                                      touched_bitwise: &mut bool| {
                         if matches!(
                             n,
                             "evalbytes" | ":5.16" | ":5.18" | ":5.20" | ":5.22" | ":5.24"
@@ -2722,6 +2773,13 @@ impl Parser {
                         ) {
                             *touched_postderef_qq = true;
                         }
+                        if matches!(
+                            n,
+                            "bitwise" | ":5.28" | ":5.30" | ":5.32" | ":5.34" | ":5.36"
+                                | ":5.38" | ":5.40" | ":all"
+                        ) {
+                            *touched_bitwise = true;
+                        }
                     };
                     match it.kind {
                         ExprKind::Str(n) | ExprKind::Bareword(n) => {
@@ -2734,6 +2792,7 @@ impl Parser {
                                 &mut touched_decl_refs,
                                 &mut touched_refalias,
                                 &mut touched_postderef_qq,
+                                &mut touched_bitwise,
                             );
                         }
                         ExprKind::Qw(names) => {
@@ -2747,6 +2806,7 @@ impl Parser {
                                     &mut touched_decl_refs,
                                     &mut touched_refalias,
                                     &mut touched_postderef_qq,
+                                    &mut touched_bitwise,
                                 );
                             }
                         }
@@ -2774,6 +2834,9 @@ impl Parser {
                 if touched_postderef_qq {
                     self.feature_postderef_qq = !negated;
                 }
+                if touched_bitwise {
+                    self.feature_bitwise = !negated;
+                }
             } else if negated {
                 self.feature_evalbytes = false;
                 self.feature_fc = false;
@@ -2782,6 +2845,7 @@ impl Parser {
                 self.feature_declared_refs = false;
                 self.feature_refaliasing = false;
                 self.feature_postderef_qq = false;
+                self.feature_bitwise = false;
             }
         } else if module == "experimental" {
             if let Some(ref expr) = args {
@@ -2809,6 +2873,7 @@ impl Parser {
                                 }
                             }
                             "postderef_qq" => self.feature_postderef_qq = !negated,
+                            "bitwise" => self.feature_bitwise = !negated,
                             "try" => self.feature_try = !negated,
                             _ => {}
                         }
@@ -2994,7 +3059,14 @@ impl Parser {
     #[cold]
     #[inline(never)]
     fn validate_assign_lhs_cold(&mut self, lhs: &Expr, line: u32) -> Result<(), String> {
-        if matches!(lhs.kind, ExprKind::List(_) | ExprKind::Ternary { .. }) {
+        if matches!(
+            lhs.kind,
+            ExprKind::List(_)
+                | ExprKind::Ternary { .. }
+                | ExprKind::Unary { op: UnOp::Ref, .. }
+                | ExprKind::Translit { .. }
+                | ExprKind::Call { .. }
+        ) {
             if let Some(err) = check_assign_lhs_errors(lhs, &self.current_file, line) {
                 return Err(err);
             }
@@ -3628,8 +3700,13 @@ impl Parser {
 
             let rhs = self.parse_expr(r_bp)?;
             if op == BinOp::Assign {
-                if matches!(lhs.kind, ExprKind::List(_) | ExprKind::Ternary { .. })
-                    || is_refalias_lhs(&lhs)
+                if matches!(
+                    lhs.kind,
+                    ExprKind::List(_)
+                        | ExprKind::Ternary { .. }
+                        | ExprKind::Translit { .. }
+                        | ExprKind::Call { .. }
+                ) || is_refalias_lhs(&lhs)
                 {
                     self.validate_assign_lhs_cold(&lhs, line)?;
                 }
@@ -3638,6 +3715,27 @@ impl Parser {
                 if matches!(lhs.kind, ExprKind::Deref { sigil: VarSigil::Hash, .. } | ExprKind::Var { sigil: VarSigil::Hash, .. }) {
                     return Err(self.err_at_line("Can't modify hash dereference in repeat (x)", line));
                 }
+            }
+            if matches!(
+                op,
+                BinOp::BitAndAssign
+                    | BinOp::BitOrAssign
+                    | BinOp::BitXorAssign
+                    | BinOp::StrBitAndAssign
+                    | BinOp::StrBitOrAssign
+                    | BinOp::StrBitXorAssign
+            ) && matches!(
+                lhs.kind,
+                ExprKind::Var { sigil: VarSigil::Array, .. }
+                    | ExprKind::Deref { sigil: VarSigil::Array, .. }
+            ) {
+                return Err(err_bitwise_assign_on_array_cold(
+                    op,
+                    self.feature_bitwise,
+                    &rhs,
+                    &self.current_file,
+                    line,
+                ));
             }
             lhs = Expr {
                 kind: ExprKind::Binary {
@@ -4634,6 +4732,41 @@ impl Parser {
                     self.pos = saved;
                 }
                 let operand = self.parse_expr(56)?;
+                if let ExprKind::Decl { kind, target } = operand.kind {
+                    if let ExprKind::List(items) = target.kind {
+                        let mapped: Vec<Expr> = items
+                            .into_iter()
+                            .map(|it| Expr {
+                                kind: ExprKind::Decl {
+                                    kind,
+                                    target: Box::new(it),
+                                },
+                                line,
+                            })
+                            .collect();
+                        return Ok(Expr {
+                            kind: ExprKind::Unary {
+                                op: UnOp::Ref,
+                                operand: Box::new(Expr {
+                                    kind: ExprKind::List(mapped),
+                                    line,
+                                }),
+                            },
+                            line,
+                        });
+                    }
+                    let rebuilt = Expr {
+                        kind: ExprKind::Decl { kind, target },
+                        line: operand.line,
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::Ref,
+                            operand: Box::new(rebuilt),
+                        },
+                        line,
+                    });
+                }
                 if let ExprKind::List(items) = operand.kind {
                     if items.iter().any(|it| {
                         matches!(
@@ -5768,7 +5901,7 @@ impl Parser {
                     }
                 }
                 // Parse and validate optional variable attributes like `my $x :shared` / `my $y :Attr(foo)`
-                let var_attrs = if self.at(&TokenKind::Colon) {
+                let var_attrs = if self.at(&TokenKind::Colon) || self.at(&TokenKind::ColonEq) {
                     let mut _dummy_proto = None;
                     let (_, attrs) = self.parse_attrs(&mut _dummy_proto, false, None, false)?;
                     attrs
@@ -5930,7 +6063,7 @@ impl Parser {
                     }
                 } else {
                     proto = if self.at(&TokenKind::LParen) {
-                        self.maybe_parse_proto()
+                        self.maybe_parse_proto()?
                     } else {
                         None
                     };
@@ -6613,9 +6746,8 @@ impl Parser {
                     word.as_str(),
                     "any" | "all" | "none" | "first" | "reduce" | "async"
                 ) || self
-                    .sub_protos
-                    .get(&word)
-                    .map(|p| p.starts_with('&'))
+                    .lookup_sub_proto(&word)
+                    .map(|p| p.trim_start_matches([' ', '\t', ';']).starts_with('&'))
                     .unwrap_or(false);
                 if is_block_proto && self.at(&TokenKind::LBrace) {
                     let block = self.parse_block()?;
@@ -6708,8 +6840,26 @@ impl Parser {
                             line,
                         });
                     }
-                    if matches!(word.as_str(), "tie" | "read" | "sysread" | "open") {
-                        if let Some(err) = check_builtin_call_args(&word, &args, &self.current_file, line) {
+                    if matches!(
+                        word.as_str(),
+                        "tie"
+                            | "read"
+                            | "sysread"
+                            | "open"
+                            | "delete"
+                            | "exists"
+                            | "push"
+                            | "pop"
+                            | "shift"
+                            | "unshift"
+                            | "keys"
+                            | "values"
+                            | "each"
+                    ) && !self.is_declared_sub(&word)
+                    {
+                        if let Some(err) =
+                            check_builtin_call_args(&word, &args, &self.current_file, line)
+                        {
                             return Err(err);
                         }
                     }
@@ -6798,14 +6948,47 @@ impl Parser {
                         line,
                     });
                 }
+                if word == "join"
+                    && !self.is_declared_sub("join")
+                    && self.at(&TokenKind::Comma)
+                {
+                    return Err(format_not_enough_args_join_cold(&self.current_file, line));
+                }
+                if word == "dump"
+                    && !self.is_declared_sub("dump")
+                    && !self.at(&TokenKind::FatArrow)
+                {
+                    return Err(format!(
+                        "dump() must be written as CORE::dump() as of Perl 5.30 at {} line {}.",
+                        self.current_file, line
+                    ));
+                }
                 // Check known builtins or declared user subs called without parens: `push @a, 1`, `_print "ok\n"`
                 if !lex_indirect_on_pkg
                     && (is_unparen_list_op(&word) || self.is_declared_sub(&word))
                     && self.starts_list_arg()
                 {
                     let mut args = flatten_comma(self.parse_expr(11)?);
-                    if matches!(word.as_str(), "tie" | "read" | "sysread" | "open") {
-                        if let Some(err) = check_builtin_call_args(&word, &args, &self.current_file, line) {
+                    if matches!(
+                        word.as_str(),
+                        "tie"
+                            | "read"
+                            | "sysread"
+                            | "open"
+                            | "delete"
+                            | "exists"
+                            | "push"
+                            | "pop"
+                            | "shift"
+                            | "unshift"
+                            | "keys"
+                            | "values"
+                            | "each"
+                    ) && !self.is_declared_sub(&word)
+                    {
+                        if let Some(err) =
+                            check_builtin_call_args(&word, &args, &self.current_file, line)
+                        {
                             return Err(err);
                         }
                     }
@@ -6834,13 +7017,25 @@ impl Parser {
                     && self.starts_term()
                 {
                     let arg = self.parse_expr(45)?;
+                    let args = vec![arg];
+                    if matches!(
+                        word.as_str(),
+                        "delete" | "exists" | "pop" | "shift" | "keys" | "values" | "each"
+                    ) && !self.is_declared_sub(&word)
+                    {
+                        if let Some(err) =
+                            check_builtin_call_args(&word, &args, &self.current_file, line)
+                        {
+                            return Err(err);
+                        }
+                    }
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
                                 kind: ExprKind::Bareword(word),
                                 line,
                             }),
-                            args: vec![arg],
+                            args,
                             filehandle: None,
                         },
                         line,
@@ -8045,16 +8240,54 @@ impl Parser {
                 TokenKind::LBrace => "{ }".to_owned(),
                 TokenKind::Semi => "; ".to_owned(),
                 TokenKind::Ident(s) => s.clone(),
+                TokenKind::PlusEq => "+=".to_owned(),
+                TokenKind::MinusEq => "-=".to_owned(),
+                TokenKind::StarEq => "*=".to_owned(),
+                TokenKind::SlashEq => "/=".to_owned(),
+                TokenKind::PercentEq => "%=".to_owned(),
+                TokenKind::DotEq => ".=".to_owned(),
+                TokenKind::XEq => "x=".to_owned(),
+                TokenKind::AndAndEq => "&&=".to_owned(),
+                TokenKind::OrOrEq => "||=".to_owned(),
+                TokenKind::SlashSlashEq => "//=".to_owned(),
                 other => format!("{:?}", other),
             };
             let near_frag = if bad_next == "; " {
                 format!("({}; ", param_label)
+            } else if matches!(
+                self.peek().kind,
+                TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::StarEq
+                    | TokenKind::SlashEq
+                    | TokenKind::PercentEq
+                    | TokenKind::DotEq
+                    | TokenKind::XEq
+                    | TokenKind::AndAndEq
+                    | TokenKind::OrOrEq
+                    | TokenKind::SlashSlashEq
+            ) {
+                let tail = match &self.peek_at(1).kind {
+                    TokenKind::Int(i) => format!(" {}", i),
+                    TokenKind::Float(f) => format!(" {}", f),
+                    TokenKind::Ident(s) => format!(" {}", s),
+                    _ => String::new(),
+                };
+                format!("({} {}{}", param_label, bad_next, tail)
             } else {
                 format!("({} {}", param_label, bad_next)
             };
+            let suffix = if self.current_file.starts_with("(eval ") {
+                String::new()
+            } else {
+                format!(
+                    "\nExecution of {} aborted due to compilation errors.",
+                    self.current_file
+                )
+            };
             return Err(format!(
-                "Illegal operator following parameter in a subroutine signature at {} line {}, near \"{}\"\nsyntax error at {} line {}, near \"{}\"",
-                self.current_file, param_line, near_frag, self.current_file, param_line, near_frag
+                "Illegal operator following parameter in a subroutine signature at {} line {}, near \"{}\"\nsyntax error at {} line {}, near \"{}\"{}",
+                self.current_file, param_line, near_frag, self.current_file, param_line, near_frag, suffix
             ));
         }
 
@@ -8832,6 +9065,7 @@ impl Parser {
             feature_declared_refs: self.feature_declared_refs,
             feature_refaliasing: self.feature_refaliasing,
             feature_postderef_qq: self.feature_postderef_qq,
+            feature_bitwise: self.feature_bitwise,
             no_warn_declared_refs: self.no_warn_declared_refs,
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_illegalproto: self.no_warn_illegalproto,
@@ -8893,6 +9127,7 @@ impl Parser {
             feature_declared_refs: self.feature_declared_refs,
             feature_refaliasing: self.feature_refaliasing,
             feature_postderef_qq: self.feature_postderef_qq,
+            feature_bitwise: self.feature_bitwise,
             no_warn_declared_refs: self.no_warn_declared_refs,
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_illegalproto: self.no_warn_illegalproto,
@@ -9246,7 +9481,30 @@ impl Parser {
                         }
                     }
                 };
-                out.push((pic_nl, exprs));
+                if format_line_is_infinite_repeat_cold(pic) {
+                    out.push((
+                        pic_nl,
+                        vec![Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("die".to_owned()),
+                                    line: base_line,
+                                }),
+                                args: vec![Expr {
+                                    kind: ExprKind::Str(
+                                        "Repeated format line will never terminate (~~ and @#)"
+                                            .to_owned(),
+                                    ),
+                                    line: base_line,
+                                }],
+                                filehandle: None,
+                            },
+                            line: base_line,
+                        }],
+                    ));
+                } else {
+                    out.push((pic_nl, exprs));
+                }
             } else {
                 out.push((pic_nl, Vec::new()));
             }
@@ -10838,10 +11096,24 @@ fn validate_decl_var_names(
                 DeclKind::State => "state",
                 _ => unreachable!(),
             };
+            let suffix = if file.starts_with("(eval ") {
+                String::new()
+            } else {
+                format!("\nExecution of {} aborted due to compilation errors.", file)
+            };
             Err(format!(
-                "Can't use global {}{} in \"{}\" at {} line {}, near \"{} {}{}\"",
-                sig_ch, name, decl_kw, file, line, decl_kw, sig_ch, name
+                "Can't use global {}{} in \"{}\" at {} line {}, near \"{} {}{}\"{}",
+                sig_ch, name, decl_kw, file, line, decl_kw, sig_ch, name, suffix
             ))
+        }
+        ExprKind::Decl { kind: inner_kind, .. } => {
+            Err(format_redeclare_err_cold(kind, *inner_kind, file, line, false))
+        }
+        ExprKind::Ternary { .. } => {
+            Err(format_cant_declare_expr_err_cold("conditional expression", kind, file, line))
+        }
+        ExprKind::DoBlock(_) => {
+            Err(format_cant_declare_expr_err_cold("do block", kind, file, line))
         }
         ExprKind::Deref { sigil, .. } => {
             let deref_kind = match sigil {
@@ -10866,7 +11138,10 @@ fn validate_decl_var_names(
             validate_decl_var_names(kind, operand, file, line)
         }
         ExprKind::List(items) => {
-            for it in items {
+            for (idx, it) in items.iter().enumerate() {
+                if let ExprKind::Decl { kind: inner_kind, .. } = &it.kind {
+                    return Err(format_redeclare_err_cold(kind, *inner_kind, file, line, idx > 0));
+                }
                 validate_decl_var_names(kind, it, file, line)?;
             }
             Ok(())
@@ -11440,15 +11715,98 @@ fn is_unparen_unary_op(w: &str) -> bool {
 }
 
 fn format_line_has_fields(line: &str) -> bool {
+    line.bytes().any(|b| b == b'@' || b == b'^')
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_line_is_infinite_repeat_cold(line: &str) -> bool {
+    if !line.contains("~~") {
+        return false;
+    }
     let bytes = line.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
-        if (bytes[i] == b'@' || bytes[i] == b'^')
-            && matches!(bytes[i + 1], b'<' | b'>' | b'|' | b'#' | b'*' | b'0')
-        {
-            return true;
+    let mut has_at_num = false;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'^' {
+            return false;
+        }
+        if bytes[i] == b'@' {
+            let next = bytes.get(i + 1).copied();
+            if next == Some(b'#')
+                || (next == Some(b'0')
+                    && (bytes.get(i + 2) == Some(&b'#')
+                        || (bytes.get(i + 2) == Some(&b'.') && bytes.get(i + 3) == Some(&b'#'))))
+                || (next == Some(b'.') && bytes.get(i + 2) == Some(&b'#'))
+            {
+                has_at_num = true;
+            }
         }
     }
-    false
+    has_at_num
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_redeclare_err_cold(
+    outer: DeclKind,
+    inner: DeclKind,
+    file: &str,
+    line: u32,
+    after_comma: bool,
+) -> String {
+    let kw = |k: DeclKind| match k {
+        DeclKind::My => "my",
+        DeclKind::Our => "our",
+        DeclKind::State => "state",
+        DeclKind::Local => "local",
+    };
+    let near = if after_comma {
+        format!(", {}", kw(inner))
+    } else {
+        format!("({}", kw(inner))
+    };
+    let suffix = if file.starts_with("(eval ") {
+        String::new()
+    } else {
+        format!("\nExecution of {} aborted due to compilation errors.", file)
+    };
+    format!(
+        "Can't redeclare \"{}\" in \"{}\" at {} line {}, near \"{}\"{}",
+        kw(inner),
+        kw(outer),
+        file,
+        line,
+        near,
+        suffix
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_cant_declare_expr_err_cold(
+    what: &str,
+    outer: DeclKind,
+    file: &str,
+    line: u32,
+) -> String {
+    let kw = match outer {
+        DeclKind::My => "my",
+        DeclKind::Our => "our",
+        DeclKind::State => "state",
+        DeclKind::Local => "local",
+    };
+    let suffix = if file.starts_with("(eval ") {
+        String::new()
+    } else {
+        format!("\nExecution of {} aborted due to compilation errors.", file)
+    };
+    format!(
+        "Can't declare {} in \"{}\" at {} line {}, at EOF{}",
+        what, kw, file, line, suffix
+    )
 }
 
 fn flatten_comma_exprs(expr: Expr) -> Vec<Expr> {
@@ -12502,6 +12860,9 @@ fn parser_err_at_line_parts(prefix: &str, sig: char, name: &str, suffix: &str, f
 }
 
 fn check_assign_lhs_errors(lhs: &Expr, file: &str, line: u32) -> Option<String> {
+    if let Some(err) = check_refalias_or_translit_lhs_cold(lhs, false, file, line) {
+        return Some(err);
+    }
     match &lhs.kind {
         ExprKind::List(items) => {
             if items.len() == 1 {
@@ -12512,6 +12873,9 @@ fn check_assign_lhs_errors(lhs: &Expr, file: &str, line: u32) -> Option<String> 
                 }
             }
             for item in items {
+                if matches!(item.kind, ExprKind::Decl { kind: DeclKind::State, .. }) {
+                    return Some(format_state_list_init_err_cold(file, line));
+                }
                 if let ExprKind::Bareword(w) = &item.kind {
                     if w != "undef" {
                         return Some(parser_err_at_line("Can't modify constant item in list assignment", file, line));
@@ -12526,6 +12890,164 @@ fn check_assign_lhs_errors(lhs: &Expr, file: &str, line: u32) -> Option<String> 
             }
             None
         }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_refalias_or_translit_lhs_cold(
+    expr: &Expr,
+    in_list: bool,
+    file: &str,
+    line: u32,
+) -> Option<String> {
+    let assign_kind = if in_list { "list assignment" } else { "scalar assignment" };
+    match &expr.kind {
+        ExprKind::Translit { .. } => Some(parser_err_at_line(
+            &format!("Can't modify transliteration (tr///) in {}", assign_kind),
+            file,
+            line,
+        )),
+        ExprKind::Ternary { then_expr, else_expr, .. } => {
+            check_refalias_or_translit_lhs_cold(then_expr, in_list, file, line)
+                .or_else(|| check_refalias_or_translit_lhs_cold(else_expr, in_list, file, line))
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                if let Some(err) = check_refalias_or_translit_lhs_cold(it, true, file, line) {
+                    return Some(err);
+                }
+            }
+            None
+        }
+        ExprKind::Call { callee, args, .. } => {
+            if let ExprKind::Bareword(w) = &callee.kind {
+                if matches!(w.as_str(), "substr" | "vec") {
+                    if let Some(first) = args.first() {
+                        if matches!(
+                            first.kind,
+                            ExprKind::Var { sigil: VarSigil::Hash, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+                        ) {
+                            let suffix = if file.starts_with("(eval ") {
+                                String::new()
+                            } else {
+                                format!("\nExecution of {} aborted due to compilation errors.", file)
+                            };
+                            return Some(format!(
+                                "Can't modify hash dereference in {} at {} line {}, near \"3;\"{}",
+                                w, file, line, suffix
+                            ));
+                        }
+                    }
+                }
+            }
+            None
+        }
+        ExprKind::Unary { op: UnOp::Ref, operand } => match &operand.kind {
+            ExprKind::List(items) => {
+                for it in items {
+                    if let ExprKind::List(sub) = &it.kind {
+                        if sub.len() == 1 {
+                            let sub_inner = match &sub[0].kind {
+                                ExprKind::Decl { target, .. } => target.as_ref(),
+                                _ => &sub[0],
+                            };
+                            if matches!(sub_inner.kind, ExprKind::Var { sigil: VarSigil::Hash, .. }) {
+                                return Some(parser_err_at_line(
+                                    "Can't modify reference to parenthesized hash in list assignment",
+                                    file,
+                                    line,
+                                ));
+                            }
+                        }
+                    }
+                    let inner = match &it.kind {
+                        ExprKind::Decl { target, .. } => target.as_ref(),
+                        _ => it,
+                    };
+                    if matches!(inner.kind, ExprKind::Deref { sigil: VarSigil::Array, .. }) {
+                        return Some(parser_err_at_line(
+                            "Can't modify reference to array dereference in list assignment",
+                            file,
+                            line,
+                        ));
+                    }
+                    if matches!(inner.kind, ExprKind::Deref { sigil: VarSigil::Hash, .. }) {
+                        return Some(parser_err_at_line(
+                            "Can't modify reference to hash dereference in list assignment",
+                            file,
+                            line,
+                        ));
+                    }
+                    if items.len() == 1 {
+                        if let ExprKind::Decl { kind: DeclKind::Local, target } = &it.kind {
+                            if matches!(target.kind, ExprKind::Var { sigil: VarSigil::Array, .. }) {
+                                return Some(parser_err_at_line(
+                                    "Can't modify reference to localized parenthesized array in list assignment",
+                                    file,
+                                    line,
+                                ));
+                            }
+                        }
+                        if matches!(inner.kind, ExprKind::Var { sigil: VarSigil::Hash, .. }) {
+                            return Some(parser_err_at_line(
+                                "Can't modify reference to parenthesized hash in list assignment",
+                                file,
+                                line,
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+            ExprKind::DoBlock(_) => Some(parser_err_at_line(
+                &format!("Can't modify reference to do block in {}", assign_kind),
+                file,
+                line,
+            )),
+            ExprKind::Bareword(w) if w == "pos" => Some(parser_err_at_line(
+                &format!("Can't modify reference to match position in {}", assign_kind),
+                file,
+                line,
+            )),
+            ExprKind::Call { callee, .. }
+                if matches!(&callee.kind, ExprKind::Bareword(w) if w == "pos") =>
+            {
+                Some(parser_err_at_line(
+                    &format!("Can't modify reference to match position in {}", assign_kind),
+                    file,
+                    line,
+                ))
+            }
+            ExprKind::Bareword(w) if w == "glob" => Some(parser_err_at_line(
+                &format!("Can't modify reference to glob in {}", assign_kind),
+                file,
+                line,
+            )),
+            ExprKind::Call { callee, .. }
+                if matches!(&callee.kind, ExprKind::Bareword(w) if w == "glob") =>
+            {
+                Some(parser_err_at_line(
+                    &format!("Can't modify reference to glob in {}", assign_kind),
+                    file,
+                    line,
+                ))
+            }
+            ExprKind::Deref { sigil: VarSigil::Hash, .. } => Some(parser_err_at_line(
+                &format!("Can't modify reference to hash dereference in {}", assign_kind),
+                file,
+                line,
+            )),
+            ExprKind::Deref { sigil: VarSigil::Array, .. } => Some(parser_err_at_line(
+                &format!("Can't modify reference to array dereference in {}", assign_kind),
+                file,
+                line,
+            )),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -12707,6 +13229,187 @@ fn check_builtin_call_args(word: &str, args: &[Expr], file: &str, line: u32) -> 
             }
             None
         }
+        "delete" => {
+            if let Some(first) = args.first() {
+                let mut inner = first;
+                loop {
+                    inner = match &inner.kind {
+                        ExprKind::Decl { kind: DeclKind::Local, target } => target.as_ref(),
+                        ExprKind::Unary { op: UnOp::Pos, operand } => operand.as_ref(),
+                        ExprKind::List(items) if items.len() == 1 => &items[0],
+                        _ => break,
+                    };
+                }
+                if !matches!(
+                    inner.kind,
+                    ExprKind::Index { .. } | ExprKind::Slice { .. }
+                ) {
+                    return Some(format!(
+                        "delete argument is not a HASH or ARRAY element or slice at {} line {}.",
+                        file, line
+                    ));
+                }
+            }
+            None
+        }
+        "exists" => {
+            if let Some(first) = args.first() {
+                let mut inner = first;
+                loop {
+                    inner = match &inner.kind {
+                        ExprKind::Unary { op: UnOp::Pos, operand } => operand.as_ref(),
+                        ExprKind::List(items) if items.len() == 1 => &items[0],
+                        _ => break,
+                    };
+                }
+                let is_valid = matches!(
+                    inner.kind,
+                    ExprKind::Index { .. }
+                        | ExprKind::Var { sigil: VarSigil::Code, .. }
+                        | ExprKind::Deref { sigil: VarSigil::Code, .. }
+                ) || matches!(
+                    &inner.kind,
+                    ExprKind::Call { callee, .. }
+                        if matches!(
+                            callee.kind,
+                            ExprKind::Var { sigil: VarSigil::Code, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Code, .. }
+                        )
+                );
+                if !is_valid {
+                    return Some(format!(
+                        "exists argument is not a HASH or ARRAY element or a subroutine at {} line {}.",
+                        file, line
+                    ));
+                }
+            }
+            None
+        }
+        "push" | "pop" | "shift" | "unshift" => {
+            if let Some(first) = args.first() {
+                if let ExprKind::Bareword(w) = &first.kind {
+                    let suffix = if file.starts_with("(eval ") {
+                        String::new()
+                    } else {
+                        format!("\nExecution of {} aborted due to compilation errors.", file)
+                    };
+                    return Some(format!(
+                        "Type of arg 1 to {} must be array (not constant item) at {} line {}, near \"{};\"{}",
+                        word, file, line, w, suffix
+                    ));
+                }
+            }
+            None
+        }
+        "keys" | "values" | "each" => {
+            if let Some(first) = args.first() {
+                if let ExprKind::Bareword(w) = &first.kind {
+                    let suffix = if file.starts_with("(eval ") {
+                        String::new()
+                    } else {
+                        format!("\nExecution of {} aborted due to compilation errors.", file)
+                    };
+                    return Some(format!(
+                        "Type of arg 1 to {} must be hash or array (not constant item) at {} line {}, near \"{} ;\"{}",
+                        word, file, line, w, suffix
+                    ));
+                }
+            }
+            None
+        }
         _ => None,
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_lex_sub_pkg_err_cold(kind: DeclKind, name: &str, file: &str, line: u32) -> String {
+    let suffix = if file.starts_with("(eval ") {
+        String::new()
+    } else {
+        format!("\nExecution of {} aborted due to compilation errors.", file)
+    };
+    match kind {
+        DeclKind::Our => format!(
+            "No package name allowed for subroutine &{} in \"our\" at {} line {}, near \"our sub {}\"{}",
+            name, file, line, name, suffix
+        ),
+        DeclKind::My => format!(
+            "\"my\" subroutine &{} can't be in a package at {} line {}, near \"my sub {}\"{}",
+            name, file, line, name, suffix
+        ),
+        DeclKind::State => format!(
+            "\"state\" subroutine &{} can't be in a package at {} line {}, near \"state sub {}\"{}",
+            name, file, line, name, suffix
+        ),
+        DeclKind::Local => String::new(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_not_enough_args_join_cold(file: &str, line: u32) -> String {
+    let suffix = if file.starts_with("(eval ") {
+        String::new()
+    } else {
+        format!("\nExecution of {} aborted due to compilation errors.", file)
+    };
+    format!(
+        "Not enough arguments for join or string at {} line {}, near \"join,\"{}",
+        file, line, suffix
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn format_state_list_init_err_cold(file: &str, line: u32) -> String {
+    let suffix = if file.starts_with("(eval ") {
+        String::new()
+    } else {
+        format!("\nExecution of {} aborted due to compilation errors.", file)
+    };
+    format!(
+        "Initialization of state variables in list currently forbidden at {} line {}, near \");\"{}",
+        file, line, suffix
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn err_bitwise_assign_on_array_cold(
+    op: BinOp,
+    feature_bitwise: bool,
+    rhs: &Expr,
+    file: &str,
+    line: u32,
+) -> String {
+    let op_desc = match (op, feature_bitwise) {
+        (BinOp::BitAndAssign, true) => "numeric bitwise and (&)",
+        (BinOp::BitOrAssign, true) => "numeric bitwise or (|)",
+        (BinOp::BitXorAssign, true) => "numeric bitwise xor (^)",
+        (BinOp::BitAndAssign, false) => "bitwise and (&)",
+        (BinOp::BitOrAssign, false) => "bitwise or (|)",
+        (BinOp::BitXorAssign, false) => "bitwise xor (^)",
+        (BinOp::StrBitAndAssign, _) => "string bitwise and (&.)",
+        (BinOp::StrBitOrAssign, _) => "string bitwise or (|.)",
+        (BinOp::StrBitXorAssign, _) => "string bitwise xor (^.)",
+        _ => "bitwise assignment",
+    };
+    let near = match &rhs.kind {
+        ExprKind::Int(n) => format!("{};", n),
+        _ => ";".to_owned(),
+    };
+    let suffix = if file.starts_with("(eval ") {
+        String::new()
+    } else {
+        format!("\nExecution of {} aborted due to compilation errors.", file)
+    };
+    format!(
+        "Can't modify array dereference in {} at {} line {}, near \"{}\"{}",
+        op_desc, file, line, near, suffix
+    )
 }

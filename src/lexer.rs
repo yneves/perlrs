@@ -127,6 +127,7 @@ pub enum TokenKind {
 
     LineFile(String),
     FormatDecl(Box<(String, String)>),
+    ColonEq,
     Eof,
 }
 
@@ -1106,6 +1107,12 @@ impl Lexer {
                     }
                     self.expect_term = true;
                     TokenKind::DoubleColon
+                } else if self.peek() == Some('=')
+                    && !matches!(self.peek_at(1), Some('>' | '='))
+                {
+                    self.bump();
+                    self.expect_term = true;
+                    TokenKind::ColonEq
                 } else {
                     if expect
                         && matches!(
@@ -1235,16 +1242,20 @@ impl Lexer {
                 }
             }
             '*' => {
-                let after_postfix_sigil = matches!(
-                    self.tokens.last().map(|t| &t.kind),
+                let after_postfix_sigil = match self.tokens.last().map(|t| &t.kind) {
                     Some(
                         TokenKind::At
-                            | TokenKind::Percent
-                            | TokenKind::Dollar
-                            | TokenKind::Amp
-                            | TokenKind::Star
-                    )
-                );
+                        | TokenKind::Percent
+                        | TokenKind::Dollar
+                        | TokenKind::Amp,
+                    ) => true,
+                    Some(TokenKind::Star) => self
+                        .tokens
+                        .len()
+                        .checked_sub(2)
+                        .is_some_and(|i| matches!(self.tokens[i].kind, TokenKind::Arrow)),
+                    _ => false,
+                };
                 let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
                 let allow_unexpect_glob =
                     !expect && self.prev_allows_unexpect_sigil(had_ws, was_indirect_var);
@@ -1256,6 +1267,17 @@ impl Lexer {
                 if after_postfix_sigil {
                     self.expect_term = false;
                     TokenKind::Star
+                } else if expect
+                    && !after_arrow
+                    && matches!(self.peek(), Some(' ' | '\t'))
+                    && self.peek_after_ws_at(0) == Some('*')
+                {
+                    while matches!(self.peek(), Some(' ' | '\t')) {
+                        self.bump();
+                    }
+                    self.bump(); // second '*'
+                    self.expect_term = false;
+                    TokenKind::VarGlob("*".to_owned())
                 } else if self.peek() == Some('*') {
                     self.bump();
                     self.expect_term = !after_arrow;
@@ -1398,6 +1420,17 @@ impl Lexer {
                 {
                     self.expect_term = true;
                     TokenKind::Percent
+                } else if expect
+                    && !after_arrow
+                    && matches!(self.peek(), Some(' ' | '\t'))
+                    && self.peek_after_ws_at(0) == Some('%')
+                {
+                    while matches!(self.peek(), Some(' ' | '\t')) {
+                        self.bump();
+                    }
+                    self.bump(); // second '%'
+                    self.expect_term = false;
+                    TokenKind::VarHash("%".to_owned())
                 } else if (expect
                     && self
                         .peek()
@@ -1407,7 +1440,7 @@ impl Lexer {
                                     c,
                                     '!' | '+' | '-' | ':' | '^' | ';' | '_' | '?' | '@' | '"'
                                         | '/' | '\\' | ',' | '.' | '|' | '&' | '`' | '\'' | '<'
-                                        | '>' | '~' | '[' | ']' | '}' | '#'
+                                        | '>' | '~' | '[' | ']' | '}' | '#' | '%'
                                 )
                         })
                         .unwrap_or(false))
@@ -1913,6 +1946,26 @@ impl Lexer {
                 line,
             }));
         }
+        if expect {
+            if matches!(self.peek_at(2), Some(';' | '\n' | '\r') | None) {
+                return Err(format!(
+                    "Use of bare << to mean <<\"\" is forbidden at - line {}.",
+                    line
+                ));
+            }
+            if self.peek_at(2) == Some('~') {
+                let mut k = 3usize;
+                while matches!(self.peek_at(k), Some(' ' | '\t')) {
+                    k += 1;
+                }
+                if matches!(self.peek_at(k), Some(';' | '\n' | '\r') | None) {
+                    return Err(format!(
+                        "Use of bare << to mean <<\"\" is forbidden at - line {}.",
+                        line
+                    ));
+                }
+            }
+        }
         let last_kind = self.tokens.last().map(|t| &t.kind);
         let allow_unexpect_heredoc = !expect
             && ((matches!(last_kind, Some(TokenKind::Ident(_) | TokenKind::VarScalar(_)))
@@ -2034,7 +2087,20 @@ impl Lexer {
         let before_start = ls.max(self.pos.saturating_sub(10));
         let before: String = self.chars[before_start..self.pos].iter().collect();
         let col = self.pos - ls + 1;
-        let hex = if (self.utf8_mode && (code == 0 || code >= 0x80)) || code > 0xFF {
+        let hex = if other == '\u{10FFFE}' {
+            if let Some(seq_len) = self.try_ext_utf8_sentinel_len_cold() {
+                let hex_str: String = self.chars[self.pos + 3..self.pos + seq_len - 1]
+                    .iter()
+                    .collect();
+                if let Ok(cp) = u64::from_str_radix(&hex_str, 16) {
+                    format!("\\x{{{:x}}}", cp)
+                } else {
+                    format!("\\x{{{:x}}}", code)
+                }
+            } else {
+                format!("\\x{{{:x}}}", code)
+            }
+        } else if (self.utf8_mode && (code == 0 || code >= 0x80)) || code > 0xFF {
             format!("\\x{{{:x}}}", code)
         } else {
             format!("\\x{:02X}", code)
@@ -2681,7 +2747,7 @@ impl Lexer {
     #[cold]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
-    fn lex_format_decl(&mut self) -> Option<TokenKind> {
+    fn lex_format_decl(&mut self) -> Result<Option<TokenKind>, String> {
         let saved_pos = self.pos;
         let saved_line = self.line;
         while matches!(self.peek(), Some(' ') | Some('\t')) {
@@ -2715,6 +2781,7 @@ impl Lexer {
                 self.bump();
                 let mut body = String::new();
                 let mut nested_formats: usize = 0;
+                let mut terminated = false;
                 loop {
                     if self.pos >= self.chars.len() {
                         break;
@@ -2730,6 +2797,7 @@ impl Lexer {
                     }
                     if line_s == "." {
                         if nested_formats == 0 {
+                            terminated = true;
                             break;
                         }
                         nested_formats -= 1;
@@ -2752,14 +2820,20 @@ impl Lexer {
                     body.push_str(&line_s);
                     body.push('\n');
                 }
+                if !terminated {
+                    return Err(format!(
+                        "Format not terminated at - line {}, at end of line",
+                        saved_line
+                    ));
+                }
                 self.expect_term = true;
                 self.prev_word = None;
-                return Some(TokenKind::FormatDecl(Box::new((fmt_name, body))));
+                return Ok(Some(TokenKind::FormatDecl(Box::new((fmt_name, body)))));
             }
         }
         self.pos = saved_pos;
         self.line = saved_line;
-        None
+        Ok(None)
     }
 
     fn lex_word_or_quotelike(&mut self, expect: bool) -> Result<TokenKind, String> {
@@ -2853,7 +2927,7 @@ impl Lexer {
 
         // Classic Perl `format [NAME] = \n ... \n .`
         if word == "format" && !after_arrow && !after_sub {
-            if let Some(tok) = self.lex_format_decl() {
+            if let Some(tok) = self.lex_format_decl()? {
                 return Ok(tok);
             }
         }
@@ -3337,7 +3411,10 @@ impl Lexer {
                 out.push(ch);
             }
         }
-        Err(format!("Unterminated single-quoted string starting at line {}", start_line))
+        Err(format!(
+            "Can't find string terminator \"'\" anywhere before EOF at - line {}.",
+            start_line
+        ))
     }
 
     fn read_delimited_raw(
@@ -3406,10 +3483,17 @@ impl Lexer {
         if let Some(fh_err) = self.check_print_fh_comma_before_err_cold(start_line) {
             return Err(fh_err);
         }
-        Err(format!(
-            "Unterminated string starting at line {}",
-            start_line
-        ))
+        if close == '"' {
+            Err(format!(
+                "Can't find string terminator '\"' anywhere before EOF at - line {}.",
+                start_line
+            ))
+        } else {
+            Err(format!(
+                "Can't find string terminator \"{}\" anywhere before EOF at - line {}.",
+                close, start_line
+            ))
+        }
     }
 
     #[inline]
@@ -3535,10 +3619,9 @@ impl Lexer {
             }
             out.push(ch);
         }
-        let delim_str: String = delim.iter().collect();
         Err(format!(
-            "Can't find string terminator \"{}\" anywhere before EOF at - line {}.",
-            delim_str, start_line
+            "Can't find string terminator \"\u{FFFD}\" anywhere before EOF at - line {}.",
+            start_line
         ))
     }
 
@@ -5441,8 +5524,10 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
         "LATIN SMALL LETTER THORN" => '\u{00FE}',
         "LATIN CAPITAL LETTER SHARP S" => '\u{1E9E}',
         "LATIN SMALL LETTER Y WITH DIAERESIS" => '\u{00FF}',
+        "LATIN CAPITAL LETTER A WITH MACRON" => '\u{0100}',
         "LATIN CAPITAL LETTER Y WITH DIAERESIS" => '\u{0178}',
         "LATIN SMALL LETTER LONG S" => '\u{017F}',
+        "LATIN SMALL LETTER B WITH STROKE" => '\u{0180}',
         "LATIN CAPITAL LETTER I WITH DOT ABOVE" => '\u{0130}',
         "LATIN SMALL LETTER DOTLESS I" => '\u{0131}',
         "MODIFIER LETTER SMALL Y" => '\u{02B8}',
@@ -5452,7 +5537,14 @@ fn lookup_unicode_char_name(name: &str) -> Option<char> {
         "COMBINING TILDE" => '\u{0303}',
         "COMBINING DIAERESIS" => '\u{0308}',
         "COMBINING CEDILLA" => '\u{0327}',
+        "GREEK CAPITAL LETTER ALPHA" => '\u{0391}',
         "GREEK CAPITAL LETTER GAMMA" => '\u{0393}',
+        "GREEK CAPITAL LETTER PI" => '\u{03A0}',
+        "GREEK SMALL LETTER PI" => '\u{03C0}',
+        "HEBREW POINT RAFE" => '\u{05BF}',
+        "COFFIN" => '\u{26B0}',
+        "HIRAGANA LETTER SMALL A" => '\u{3041}',
+        "KATAKANA LETTER SMALL A" => '\u{30A1}',
         "GREEK CAPITAL LETTER SIGMA" => '\u{03A3}',
         "GREEK SMALL LETTER MU" => '\u{03BC}',
         "GREEK SMALL LETTER FINAL SIGMA" => '\u{03C2}',
@@ -6116,6 +6208,7 @@ fn check_interp_str_syntax(
                                 line
                             ));
                         }
+                        check_brace_codepoint_limit_cold(&chars[i + 3..end], 16, line)?;
                     }
                     'o' => {
                         if chars.get(i + 2) == Some(&'{') {
@@ -6129,6 +6222,7 @@ fn check_interp_str_syntax(
                                     line
                                 ));
                             }
+                            check_brace_codepoint_limit_cold(&chars[i + 3..end], 8, line)?;
                         } else {
                             return Err(format!(
                                 "Missing braces on \\o{{}} at - line {}, within string",
@@ -6364,7 +6458,10 @@ fn decode_one_tr_unit(chars: &[char], i: &mut usize, line: u32) -> Result<(char,
                 }
                 char::from_u32(val as u32).unwrap_or('\0')
             } else {
-                'o'
+                return Err(format!(
+                    "Missing braces on \\o{{}} at - line {}, within string\nExecution of - aborted due to compilation errors.",
+                    line
+                ));
             }
         }
         '0'..='7' => {
@@ -6391,7 +6488,10 @@ fn decode_one_tr_unit(chars: &[char], i: &mut usize, line: u32) -> Result<(char,
                     let trimmed = inner.trim();
                     *i = end + 1;
                     if trimmed.is_empty() {
-                        return Err(format!("Unknown charname '' at - line {}.", line));
+                        return Err(format!(
+                            "Unknown charname '' at - line {}, within string\nExecution of - aborted due to compilation errors.",
+                            line
+                        ));
                     }
                     if trimmed.eq_ignore_ascii_case("KATAKANA LETTER AINU P") {
                         return Err(format!(
@@ -6467,6 +6567,53 @@ fn normalize_and_validate_tr_spec(raw: &str, line: u32) -> Result<String, String
         }
     }
     Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_brace_codepoint_limit_cold(slice: &[char], radix: u32, line: u32) -> Result<(), String> {
+    let mut j = 0usize;
+    while j < slice.len() && slice[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    let mut val: u128 = 0;
+    let mut overflow = false;
+    let mut prev_underscore = false;
+    let mut saw_digit = false;
+    while j < slice.len() {
+        let c = slice[j];
+        if c == '_' {
+            if prev_underscore {
+                break;
+            }
+            prev_underscore = true;
+            j += 1;
+            continue;
+        }
+        if let Some(d) = c.to_digit(radix) {
+            saw_digit = true;
+            prev_underscore = false;
+            if let Some(next) = val
+                .checked_mul(radix as u128)
+                .and_then(|v| v.checked_add(d as u128))
+            {
+                val = next;
+            } else {
+                overflow = true;
+            }
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if saw_digit && (overflow || val > 0x7FFF_FFFF_FFFF_FFFFu128) {
+        return Err(format!(
+            "Use of code point 0x{:X} is not allowed; the permissible max is 0x7FFFFFFFFFFFFFFF at - line {}.",
+            val, line
+        ));
+    }
+    Ok(())
 }
 
 #[cold]
