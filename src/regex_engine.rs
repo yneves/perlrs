@@ -14327,12 +14327,365 @@ fn needs_pre_validation(pattern: &str) -> bool {
 }
 
 impl CompiledRegex {
+    /// Extract raw `(?{...})`, `(??{...})`, `(?(?{...})yes|no)`, and `(?(??{...})yes|no)` blocks
+    /// into `raw_blocks` and replace them with `\x01REEVAL:`, `\x01REPOST:`, and `\x01RECOND:`
+    /// sentinel placeholders while respecting classes, `\Q...\E`, escapes, `(?#...)`, and `/x`.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn extract_raw_code_evals(
+        pattern: &str,
+        flags: RegexFlags,
+    ) -> Result<(String, Vec<(String, bool, bool)>), String> {
+        let bytes = pattern.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut raw_blocks: Vec<(String, bool, bool)> = Vec::new();
+        let mut i = 0usize;
+        let mut in_class = false;
+        let mut class_first = false;
+        let mut in_quote = false;
+        let mut cur_x = flags.extended;
+        let mut x_stack: Vec<bool> = Vec::new();
+
+        while i < len {
+            let b = bytes[i];
+            if in_quote {
+                if b == b'\\' && bytes.get(i + 1) == Some(&b'E') {
+                    in_quote = false;
+                    out.push_str(r"\E");
+                    i += 2;
+                    continue;
+                }
+                let ch = pattern[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if in_class {
+                if b == b'\\' && i + 1 < len {
+                    let nx = bytes[i + 1];
+                    if nx == b'Q' {
+                        in_quote = true;
+                        out.push_str(r"\Q");
+                        i += 2;
+                        class_first = false;
+                        continue;
+                    }
+                    let ch = pattern[i + 1..].chars().next().unwrap();
+                    out.push('\\');
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
+                    class_first = false;
+                    continue;
+                }
+                if b == b'[' && bytes.get(i + 1) == Some(&b':') {
+                    if let Some(rel) = pattern[i + 2..].find(":]") {
+                        out.push_str(&pattern[i..i + 2 + rel + 2]);
+                        i += 2 + rel + 2;
+                        class_first = false;
+                        continue;
+                    }
+                }
+                if b == b']' && !class_first {
+                    in_class = false;
+                } else if !(b == b'^' && class_first && i > 0 && bytes[i - 1] == b'[') {
+                    class_first = false;
+                }
+                let ch = pattern[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if cur_x && b == b'#' {
+                let start = i;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                out.push_str(&pattern[start..i]);
+                continue;
+            }
+            if b == b'\\' && i + 1 < len {
+                let nx = bytes[i + 1];
+                if nx == b'Q' {
+                    in_quote = true;
+                    out.push_str(r"\Q");
+                    i += 2;
+                    continue;
+                }
+                if nx == b'c' && i + 2 < len {
+                    let ch = pattern[i + 2..].chars().next().unwrap();
+                    out.push_str(r"\c");
+                    out.push(ch);
+                    i += 2 + ch.len_utf8();
+                    continue;
+                }
+                let ch = pattern[i + 1..].chars().next().unwrap();
+                out.push('\\');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == b'[' {
+                in_class = true;
+                class_first = true;
+                out.push('[');
+                i += 1;
+                continue;
+            }
+            if b == b'(' && bytes.get(i + 1) == Some(&b'?') {
+                // Comment `(?#...)`
+                if bytes.get(i + 2) == Some(&b'#') {
+                    let start = i;
+                    let mut j = i + 3;
+                    while j < len {
+                        if bytes[j] == b'\\' && j + 1 < len {
+                            j += 1
+                                + pattern[j + 1..]
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.len_utf8())
+                                    .unwrap_or(0);
+                        } else if bytes[j] == b')' {
+                            j += 1;
+                            break;
+                        } else {
+                            j += pattern[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                        }
+                    }
+                    out.push_str(&pattern[start..j]);
+                    i = j;
+                    continue;
+                }
+                // Conditional code block `(?(?{...})yes|no)` or `(?(??{...})yes|no)`
+                if bytes.get(i + 2) == Some(&b'(')
+                    && bytes.get(i + 3) == Some(&b'?')
+                    && (bytes.get(i + 4) == Some(&b'{')
+                        || (bytes.get(i + 4) == Some(&b'?') && bytes.get(i + 5) == Some(&b'{')))
+                {
+                    let is_postponed = bytes.get(i + 4) == Some(&b'?');
+                    let open_brace = if is_postponed { i + 5 } else { i + 4 };
+                    let close_brace = crate::regex_vm::scan_mini_code_brace(pattern, open_brace)
+                        .ok_or_else(|| {
+                            "Sequence (?{...}) not terminated or not {}-balanced in regex"
+                                .to_owned()
+                        })?;
+                    let body = pattern[open_brace + 1..close_brace].to_owned();
+                    let idx = u32::try_from(raw_blocks.len())
+                        .map_err(|_| "Too many regex code blocks".to_owned())?;
+                    raw_blocks.push((body, is_postponed, true));
+                    out.push_str("(?(\x01RECOND:");
+                    out.push_str(&idx.to_string());
+                    out.push_str("\x01)");
+                    x_stack.push(cur_x);
+                    i = close_brace + 2;
+                    continue;
+                }
+                // Immediate `(?{...})`
+                if bytes.get(i + 2) == Some(&b'{') {
+                    let open_brace = i + 2;
+                    let close_brace = crate::regex_vm::scan_mini_code_brace(pattern, open_brace)
+                        .ok_or_else(|| {
+                            "Sequence (?{...}) not terminated or not {}-balanced in regex"
+                                .to_owned()
+                        })?;
+                    let body = pattern[open_brace + 1..close_brace].to_owned();
+                    let idx = u32::try_from(raw_blocks.len())
+                        .map_err(|_| "Too many regex code blocks".to_owned())?;
+                    raw_blocks.push((body, false, false));
+                    out.push_str("\x01REEVAL:");
+                    out.push_str(&idx.to_string());
+                    out.push('\x01');
+                    i = close_brace + 2;
+                    continue;
+                }
+                // Postponed `(??{...})`
+                if bytes.get(i + 2) == Some(&b'?') && bytes.get(i + 3) == Some(&b'{') {
+                    let open_brace = i + 3;
+                    let close_brace = crate::regex_vm::scan_mini_code_brace(pattern, open_brace)
+                        .ok_or_else(|| {
+                            "Sequence (??{...}) not terminated or not {}-balanced in regex"
+                                .to_owned()
+                        })?;
+                    let body = pattern[open_brace + 1..close_brace].to_owned();
+                    let idx = u32::try_from(raw_blocks.len())
+                        .map_err(|_| "Too many regex code blocks".to_owned())?;
+                    raw_blocks.push((body, true, false));
+                    out.push_str("\x01REPOST:");
+                    out.push_str(&idx.to_string());
+                    out.push('\x01');
+                    i = close_brace + 2;
+                    continue;
+                }
+                // Track inline `(?x)` / `(?-x)` / `(?x:...)` / `(?^...)` flag scope
+                let mut j = i + 2;
+                let mut new_x = cur_x;
+                let mut in_off = false;
+                if bytes.get(j) == Some(&b'^') {
+                    new_x = false;
+                    j += 1;
+                }
+                let mut ok_flags = false;
+                while j < len {
+                    let c = bytes[j];
+                    if c == b'-' && !in_off {
+                        in_off = true;
+                        j += 1;
+                    } else if matches!(
+                        c,
+                        b'i' | b'm'
+                            | b's'
+                            | b'x'
+                            | b'a'
+                            | b'd'
+                            | b'l'
+                            | b'u'
+                            | b'n'
+                            | b'p'
+                            | b'c'
+                            | b'g'
+                            | b'o'
+                    ) {
+                        if c == b'x' {
+                            new_x = !in_off;
+                        }
+                        j += 1;
+                    } else if c == b':' || c == b')' {
+                        ok_flags = true;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if ok_flags {
+                    out.push_str(&pattern[i..=j]);
+                    if bytes[j] == b':' {
+                        x_stack.push(cur_x);
+                    }
+                    cur_x = new_x;
+                    i = j + 1;
+                    continue;
+                }
+                x_stack.push(cur_x);
+                out.push('(');
+                i += 1;
+                continue;
+            }
+            if b == b'(' {
+                x_stack.push(cur_x);
+                out.push('(');
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                if let Some(prev_x) = x_stack.pop() {
+                    cur_x = prev_x;
+                }
+                out.push(')');
+                i += 1;
+                continue;
+            }
+            let ch = pattern[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        Ok((out, raw_blocks))
+    }
+
+    /// Compile a regex that may contain `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:` placeholders,
+    /// or raw `(?{...})` / `(??{...})` / `(?(?{...})yes|no)` / `(?(??{...})yes|no)` when
+    /// `allow_eval == true`. Always routes code-eval patterns directly through `MiniProg`.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn compile_with_eval(
+        pattern: &str,
+        mut flags: RegexFlags,
+        allow_eval: bool,
+    ) -> Result<Self, String> {
+        let has_sentinel = crate::regex_vm::has_code_eval_sentinel(pattern);
+        if !allow_eval && !has_sentinel {
+            return Self::compile(pattern, flags);
+        }
+        if !allow_eval
+            && (pattern.contains("(?{") || pattern.contains("(??{"))
+            && contains_active_code_eval(pattern, flags)
+        {
+            check_code_eval_syntax_error(pattern, flags)?;
+            return Err("Dynamic regex code execution (?{...}) is disabled".to_owned());
+        }
+
+        let (stripped_pat, has_inline_p) = if pattern.contains("(?") && pattern.contains('p') {
+            strip_inline_preserve_flag(pattern)
+        } else {
+            (std::borrow::Cow::Borrowed(pattern), false)
+        };
+        if has_inline_p {
+            flags.preserve_match = true;
+        }
+        let pat_str = stripped_pat.as_ref();
+
+        let (work_pat, raw_blocks) =
+            if allow_eval && (pat_str.contains("(?{") || pat_str.contains("(??{")) {
+                Self::extract_raw_code_evals(pat_str, flags)?
+            } else {
+                (pat_str.to_owned(), Vec::new())
+            };
+
+        let (normalized, perl_capture_names, _needs_fancy, _needs_perl_vm, _has_huge_quant) =
+            normalize_perl_regex(&work_pat, flags);
+        if let Some(msg) = normalized.strip_prefix("(?@PERL_ERR:") {
+            let clean = msg.strip_suffix(')').unwrap_or(msg);
+            return Err(clean.to_owned());
+        }
+        let mut mini = try_compile_mini(
+            &normalized,
+            (
+                flags.case_insensitive,
+                flags.multiline,
+                flags.singleline,
+                flags.extended,
+                flags.is_ascii_aa(),
+            ),
+            false,
+        )
+        .ok_or_else(|| format!("Failed to compile code-eval regex: {}", pattern))?;
+        mini.mark_code_eval(raw_blocks);
+        Ok(Self {
+            pattern: pattern.to_owned(),
+            flags,
+            backend: RegexBackend::Mini(Box::new(mini)),
+            capture_names: perl_capture_names,
+            literal_needle: None,
+            capture_locs: std::cell::RefCell::new(None),
+            deferred_user_props: None,
+        })
+    }
+
+    /// Compile a static pattern that may contain code-eval placeholders or raw `(?{...})` blocks.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn raw_compile_static_with_placeholders(
+        pattern: &str,
+        flags: RegexFlags,
+    ) -> Result<Self, String> {
+        Self::compile_with_eval(pattern, flags, true)
+    }
+
     /// Compile a static (compile-time literal) regex, permitting `(?{ ... })` code blocks
-    /// only when the entire pattern is a pure single balanced `(?{ ... })` wrapper.
+    /// only when the entire pattern is a pure single balanced `(?{ ... })` wrapper, or when
+    /// pre-compiled `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:` placeholders are supplied.
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn compile_static(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
+        if crate::regex_vm::has_code_eval_sentinel(pattern) {
+            return Self::compile_with_eval(pattern, flags, false);
+        }
         if let Some(code) = perlrs_frontend::parser::extract_pure_code_eval(pattern) {
             return Ok(Self {
                 pattern: pattern.to_owned(),
@@ -15341,6 +15694,55 @@ impl CompiledRegex {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn deferred_user_props(&self) -> &[String] {
         self.deferred_user_props.as_deref().unwrap_or(&[])
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn has_code_eval(&self) -> bool {
+        match &self.backend {
+            RegexBackend::Mini(prog) | RegexBackend::AnchoredGMini(prog) => prog.has_code_eval,
+            RegexBackend::CodeEval { .. } => true,
+            _ => false,
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn raw_code_blocks(&self) -> &[(String, bool, bool)] {
+        match &self.backend {
+            RegexBackend::Mini(prog) | RegexBackend::AnchoredGMini(prog) => &prog.raw_code_blocks,
+            _ => &[],
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn exec_mini_with_eval(
+        &self,
+        text: &str,
+        start_byte: usize,
+        hook: &mut dyn crate::regex_vm::ReEvalHook,
+    ) -> Result<(Option<crate::regex_vm::MiniMatch>, Option<String>), String> {
+        match &self.backend {
+            RegexBackend::Mini(prog) => {
+                prog.find_from_with_eval(text, start_byte, &self.capture_names, hook)
+            }
+            RegexBackend::AnchoredGMini(prog) => {
+                let (m_opt, err) =
+                    prog.find_from_with_eval(&text[start_byte..], 0, &self.capture_names, hook)?;
+                if let Some(mut m) = m_opt {
+                    m.full_span.0 += start_byte;
+                    m.full_span.1 += start_byte;
+                    for c in &mut m.captures {
+                        if let Some((s, e)) = c {
+                            *s += start_byte;
+                            *e += start_byte;
+                        }
+                    }
+                    Ok((Some(m), None))
+                } else {
+                    Ok((None, err))
+                }
+            }
+            _ => Err("exec_mini_with_eval called on non-MiniProg regex".to_owned()),
+        }
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -21373,5 +21775,156 @@ mod tests {
             format_re_debug_first_node(r"[\N{U+41}]", RegexFlags::default(), false).as_deref(),
             Some("EXACT <A>")
         );
+    }
+
+    #[test]
+    fn code_eval_compile_boundaries_and_execution() {
+        struct MockHook {
+            val: i32,
+            undo_log: Vec<(usize, i32)>,
+            unwound: Vec<usize>,
+            committed: Vec<usize>,
+            fail_with: Option<String>,
+            cond_result: bool,
+        }
+        impl crate::regex_vm::ReEvalHook for MockHook {
+            fn eval_block(
+                &mut self,
+                idx: u32,
+                is_postponed: bool,
+                is_cond: bool,
+                _text: &str,
+                cur_pos: usize,
+                _match_start: usize,
+                _captures: &[Option<(usize, usize)>],
+                _regmark: Option<&str>,
+            ) -> Result<crate::regex_vm::ReEvalStep, String> {
+                if let Some(msg) = &self.fail_with {
+                    return Err(msg.clone());
+                }
+                let mark = self.undo_log.len();
+                self.undo_log.push((mark, self.val));
+                if is_cond {
+                    return Ok(crate::regex_vm::ReEvalStep {
+                        truthy: self.cond_result,
+                        undo_mark: mark,
+                        postponed_token: None,
+                        new_reg_val_id: None,
+                    });
+                }
+                if is_postponed {
+                    return Ok(crate::regex_vm::ReEvalStep {
+                        truthy: true,
+                        undo_mark: mark,
+                        postponed_token: Some((idx as u64) + 100),
+                        new_reg_val_id: Some(cur_pos),
+                    });
+                }
+                self.val += 1;
+                Ok(crate::regex_vm::ReEvalStep {
+                    truthy: true,
+                    undo_mark: mark,
+                    postponed_token: None,
+                    new_reg_val_id: Some(self.val as usize),
+                })
+            }
+            fn match_postponed(
+                &mut self,
+                _token: u64,
+                text: &str,
+                cur_pos: usize,
+                _start_byte: usize,
+            ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
+                if text[cur_pos..].starts_with("XY") {
+                    Ok(Some((cur_pos + 2, vec![Some((cur_pos, cur_pos + 2))])))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn unwind_to(&mut self, undo_mark: usize) {
+                self.unwound.push(undo_mark);
+                if let Some((_, old)) = self.undo_log.get(undo_mark).copied() {
+                    self.val = old;
+                    self.undo_log.truncate(undo_mark);
+                }
+            }
+            fn commit_mark(&mut self, undo_mark: usize) {
+                self.committed.push(undo_mark);
+            }
+        }
+
+        // 1. Trust boundary: compile() MUST still reject raw (?{...}) and (??{...})
+        assert_eq!(
+            CompiledRegex::compile(r"a(?{ 1 })b", RegexFlags::default()).err().as_deref(),
+            Some("Dynamic regex code execution (?{...}) is disabled")
+        );
+        assert_eq!(
+            CompiledRegex::compile(r"a(??{ 'b' })", RegexFlags::default()).err().as_deref(),
+            Some("Dynamic regex code execution (?{...}) is disabled")
+        );
+        assert_eq!(
+            CompiledRegex::compile_with_eval(r"a(?{ 1 })b", RegexFlags::default(), false)
+                .err()
+                .as_deref(),
+            Some("Dynamic regex code execution (?{...}) is disabled")
+        );
+
+        // 2. compile_static accepts sentinel placeholders
+        let rx_sent = CompiledRegex::compile_static("a\x01REEVAL:0\x01b", RegexFlags::default())
+            .expect("compile_static should accept REEVAL sentinel");
+        assert!(rx_sent.has_code_eval());
+        assert!(!rx_sent.is_fast());
+        let mut h = MockHook {
+            val: 10,
+            undo_log: Vec::new(),
+            unwound: Vec::new(),
+            committed: Vec::new(),
+            fail_with: None,
+            cond_result: true,
+        };
+        let (m, err) = rx_sent.exec_mini_with_eval("ab", 0, &mut h).unwrap();
+        assert_eq!(err, None);
+        let m = m.unwrap();
+        assert_eq!(m.full_span, (0, 2));
+        assert_eq!(m.last_reg_val, Some(11));
+        assert_eq!(h.committed, vec![0]);
+
+        // 3. raw_compile_static_with_placeholders + nested braces/comments/quotes
+        let rx_raw = CompiledRegex::raw_compile_static_with_placeholders(
+            r#"a(?{ my $x = { k => "}\"" }; # comment with }
+$x })b"#,
+            RegexFlags::default(),
+        )
+        .unwrap();
+        assert!(rx_raw.has_code_eval());
+        assert!(!rx_raw.is_fast());
+        assert_eq!(rx_raw.raw_code_blocks().len(), 1);
+        assert_eq!(rx_raw.raw_code_blocks()[0].1, false);
+        assert_eq!(rx_raw.raw_code_blocks()[0].2, false);
+
+        // 4. Postponed (??{...}) + raw conditional (?(?{...})yes|no)
+        let rx_post = CompiledRegex::compile_with_eval(r"a(??{ 'XY' })z", RegexFlags::default(), true).unwrap();
+        let mut h2 = MockHook {
+            val: 0,
+            undo_log: Vec::new(),
+            unwound: Vec::new(),
+            committed: Vec::new(),
+            fail_with: None,
+            cond_result: false,
+        };
+        assert_eq!(rx_post.exec_mini_with_eval("aXYz", 0, &mut h2).unwrap().0.unwrap().full_span, (0, 4));
+        assert!(rx_post.exec_mini_with_eval("aABz", 0, &mut h2).unwrap().0.is_none());
+
+        // 5. Error aborts immediately without backtracking
+        let rx_alt = CompiledRegex::compile_with_eval(r"(?:a(?{ die })b|ac)", RegexFlags::default(), true).unwrap();
+        let mut h_err = MockHook {
+            val: 0,
+            undo_log: Vec::new(),
+            unwound: Vec::new(),
+            committed: Vec::new(),
+            fail_with: Some("boom".to_owned()),
+            cond_result: false,
+        };
+        assert_eq!(rx_alt.exec_mini_with_eval("ac", 0, &mut h_err).err().as_deref(), Some("boom"));
     }
 }

@@ -1965,6 +1965,8 @@ enum MiniInst {
     VerbThen,
     VerbSkip,
     VerbMark(u32),
+    CodeEval { idx: u32, is_postponed: bool },
+    CondCode { idx: u32, no_pc: usize },
     Match,
 }
 
@@ -1979,6 +1981,145 @@ pub struct MiniProg {
     can_memo_fail: bool,
     named_groups: Vec<(String, usize)>,
     mark_names: Vec<String>,
+    pub has_code_eval: bool,
+    pub raw_code_blocks: Vec<(String, bool, bool)>,
+}
+
+/// Detect cross-lane code-eval sentinel placeholders (`\x01REEVAL:`, `\x01REPOST:`, `\x01RECOND:`).
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn has_code_eval_sentinel(pat: &str) -> bool {
+    pat.as_bytes().contains(&0x01)
+        && (pat.contains("\x01REEVAL:")
+            || pat.contains("\x01REPOST:")
+            || pat.contains("\x01RECOND:"))
+}
+
+/// Parse `\x01REEVAL:<idx>\x01`, `\x01REPOST:<idx>\x01`, or `\x01RECOND:<idx>\x01` at byte offset `pos`.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn parse_code_sentinel_at(pat: &str, pos: usize) -> Option<(&'static str, u32, usize)> {
+    let rest = pat.get(pos..)?;
+    if !rest.starts_with('\x01') {
+        return None;
+    }
+    let (kind, after_prefix) = if let Some(r) = rest.strip_prefix("\x01REEVAL:") {
+        ("REEVAL", r)
+    } else if let Some(r) = rest.strip_prefix("\x01REPOST:") {
+        ("REPOST", r)
+    } else if let Some(r) = rest.strip_prefix("\x01RECOND:") {
+        ("RECOND", r)
+    } else {
+        return None;
+    };
+    let end_rel = after_prefix.find('\x01')?;
+    let digits = &after_prefix[..end_rel];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx = digits.parse::<u32>().ok()?;
+    let prefix_len = 1 + kind.len() + 1;
+    Some((kind, idx, pos + prefix_len + end_rel + 1))
+}
+
+/// Balance-scan a `{ ... }` code block starting at `open_brace` (`bytes[open_brace] == b'{'`),
+/// respecting nested braces, `# ... \n` comments, `'...'`, `"..."`, escapes, and `q`/`qr` quotes.
+/// Returns `Some(close_brace)` ONLY when balanced AND immediately followed by `')'`.
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub(crate) fn scan_mini_code_brace(pat: &str, open_brace: usize) -> Option<usize> {
+    let bytes = pat.as_bytes();
+    let len = bytes.len();
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = open_brace + 1;
+    while j < len && depth > 0 {
+        let c = bytes[j];
+        if c == b'\\' && j + 1 < len {
+            j += 2;
+            continue;
+        }
+        if c == b'#' && (j == open_brace + 1 || bytes[j - 1] != b'$') {
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            let quote = c;
+            j += 1;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == quote {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            continue;
+        }
+        if c == b'q'
+            && (j == open_brace + 1
+                || (!bytes[j - 1].is_ascii_alphanumeric() && bytes[j - 1] != b'_'))
+        {
+            let mut k = j + 1;
+            let is_qr = bytes.get(k) == Some(&b'r');
+            if is_qr {
+                k += 1;
+            }
+            if let Some(&delim) = bytes.get(k) {
+                if matches!(delim, b'(' | b'{' | b'[' | b'<' | b'/') {
+                    let close = match delim {
+                        b'(' => b')',
+                        b'{' => b'}',
+                        b'[' => b']',
+                        b'<' => b'>',
+                        _ => delim,
+                    };
+                    let paired = close != delim;
+                    k += 1;
+                    let mut qdepth = 1usize;
+                    while k < len && qdepth > 0 {
+                        if bytes[k] == b'\\' && k + 1 < len {
+                            k += 2;
+                            continue;
+                        }
+                        if paired && bytes[k] == delim {
+                            qdepth += 1;
+                        } else if bytes[k] == close {
+                            qdepth -= 1;
+                        }
+                        k += 1;
+                    }
+                    if qdepth == 0 {
+                        if is_qr {
+                            while k < len && bytes[k].is_ascii_alphabetic() {
+                                k += 1;
+                            }
+                        }
+                        j = k;
+                        continue;
+                    }
+                }
+            }
+        }
+        if c == b'{' {
+            depth += 1;
+        } else if c == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                if bytes.get(j + 1) == Some(&b')') {
+                    return Some(j);
+                }
+                return None;
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -2005,7 +2146,9 @@ fn shift_mini_pcs(insts: &mut [MiniInst], delta: usize) {
             MiniInst::Lookbehind(lb) => {
                 lb.end_pc += delta;
             }
-            MiniInst::CondCap { no_pc, .. } | MiniInst::CondRec { no_pc, .. } => {
+            MiniInst::CondCap { no_pc, .. }
+            | MiniInst::CondRec { no_pc, .. }
+            | MiniInst::CondCode { no_pc, .. } => {
                 *no_pc += delta;
             }
             MiniInst::CondAssert(ca) => {
@@ -2074,6 +2217,7 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
             | MiniInst::VerbThen
             | MiniInst::VerbSkip
             | MiniInst::VerbMark(_)
+            | MiniInst::CodeEval { is_postponed: false, .. }
             | MiniInst::Match => {
                 pc += 1;
             }
@@ -2216,6 +2360,7 @@ fn measure_mini_max_chars(insts: &[MiniInst], start: usize, end: usize) -> Optio
             | MiniInst::VerbThen
             | MiniInst::VerbSkip
             | MiniInst::VerbMark(_)
+            | MiniInst::CodeEval { is_postponed: false, .. }
             | MiniInst::Match => {
                 pc += 1;
             }
@@ -2308,6 +2453,7 @@ struct MiniCompiler<'a> {
     named_groups: Vec<(String, usize)>,
     has_branch_reset: bool,
     mark_names: Vec<String>,
+    raw_code_blocks: Vec<(String, bool, bool)>,
 }
 
 impl<'a> MiniCompiler<'a> {
@@ -2605,6 +2751,31 @@ impl<'a> MiniCompiler<'a> {
             b'[' => self.parse_class().map(|c| vec![MiniInst::Class(Box::new(c))]),
             b'\\' => self.parse_escape(),
             b'(' => self.parse_group(),
+            0x01 => {
+                if let Some((kind, idx, end)) = parse_code_sentinel_at(self.pat, self.pos) {
+                    match kind {
+                        "REEVAL" => {
+                            self.pos = end;
+                            return Some(vec![MiniInst::CodeEval {
+                                idx,
+                                is_postponed: false,
+                            }]);
+                        }
+                        "REPOST" => {
+                            self.pos = end;
+                            return Some(vec![MiniInst::CodeEval {
+                                idx,
+                                is_postponed: true,
+                            }]);
+                        }
+                        "RECOND" => return None,
+                        _ => {}
+                    }
+                }
+                let ch = self.pat[self.pos..].chars().next()?;
+                self.pos += ch.len_utf8();
+                Some(vec![MiniInst::Byte(ch as u8)])
+            }
             _ => {
                 let ch = self.pat[self.pos..].chars().next()?;
                 self.pos += ch.len_utf8();
@@ -3919,6 +4090,86 @@ impl<'a> MiniCompiler<'a> {
         if self.pos >= self.bytes.len() {
             return None;
         }
+        // Code-eval condition: `(?(\x01RECOND:<idx>\x01)yes|no)`
+        if self.bytes[self.pos] == 0x01 {
+            if let Some(("RECOND", idx, end)) = parse_code_sentinel_at(self.pat, self.pos) {
+                self.pos = end;
+                if self.bytes.get(self.pos) != Some(&b')') {
+                    return None;
+                }
+                self.pos += 1;
+                self.flag_stack.push(cur);
+                let mut yes_branch = self.parse_seq()?;
+                let mut no_branch = if self.bytes.get(self.pos) == Some(&b'|') {
+                    self.pos += 1;
+                    Some(self.parse_seq()?)
+                } else {
+                    None
+                };
+                self.flag_stack.pop();
+                if self.bytes.get(self.pos) != Some(&b')') {
+                    return None;
+                }
+                self.pos += 1;
+                let has_no = no_branch.is_some();
+                let no_pc = 1 + yes_branch.len() + if has_no { 1 } else { 0 };
+                shift_mini_pcs(&mut yes_branch, 1);
+                let mut out = Vec::new();
+                out.push(MiniInst::CondCode { idx, no_pc });
+                out.extend(yes_branch);
+                if let Some(ref mut nb) = no_branch {
+                    let after = no_pc + nb.len();
+                    out.push(MiniInst::Jump(after));
+                    shift_mini_pcs(nb, no_pc);
+                    out.extend(nb.drain(..));
+                }
+                return Some(out);
+            }
+        }
+        // Raw code-eval condition: `(?(?{...})yes|no)` or `(?(??{...})yes|no)`
+        if self.bytes[self.pos] == b'?'
+            && (self.bytes.get(self.pos + 1) == Some(&b'{')
+                || (self.bytes.get(self.pos + 1) == Some(&b'?')
+                    && self.bytes.get(self.pos + 2) == Some(&b'{')))
+        {
+            let is_postponed = self.bytes.get(self.pos + 1) == Some(&b'?');
+            let open_brace = if is_postponed {
+                self.pos + 2
+            } else {
+                self.pos + 1
+            };
+            let close_brace = scan_mini_code_brace(self.pat, open_brace)?;
+            let raw_code = self.pat[open_brace + 1..close_brace].to_owned();
+            let idx = u32::try_from(self.raw_code_blocks.len()).ok()?;
+            self.raw_code_blocks.push((raw_code, is_postponed, true));
+            self.pos = close_brace + 2; // past `})`
+            self.flag_stack.push(cur);
+            let mut yes_branch = self.parse_seq()?;
+            let mut no_branch = if self.bytes.get(self.pos) == Some(&b'|') {
+                self.pos += 1;
+                Some(self.parse_seq()?)
+            } else {
+                None
+            };
+            self.flag_stack.pop();
+            if self.bytes.get(self.pos) != Some(&b')') {
+                return None;
+            }
+            self.pos += 1;
+            let has_no = no_branch.is_some();
+            let no_pc = 1 + yes_branch.len() + if has_no { 1 } else { 0 };
+            shift_mini_pcs(&mut yes_branch, 1);
+            let mut out = Vec::new();
+            out.push(MiniInst::CondCode { idx, no_pc });
+            out.extend(yes_branch);
+            if let Some(ref mut nb) = no_branch {
+                let after = no_pc + nb.len();
+                out.push(MiniInst::Jump(after));
+                shift_mini_pcs(nb, no_pc);
+                out.extend(nb.drain(..));
+            }
+            return Some(out);
+        }
         // Assertion condition: `(?(?=...)...)`, `(?(?!...)...)`, `(?(?<=...)...)`, `(?(?<!...)...)`
         if self.bytes[self.pos] == b'?' {
             self.pos += 1;
@@ -4158,6 +4409,28 @@ impl<'a> MiniCompiler<'a> {
                 return None;
             }
             match self.bytes[self.pos] {
+                b'{' => {
+                    let close_brace = scan_mini_code_brace(self.pat, self.pos)?;
+                    let raw_code = self.pat[self.pos + 1..close_brace].to_owned();
+                    let idx = u32::try_from(self.raw_code_blocks.len()).ok()?;
+                    self.raw_code_blocks.push((raw_code, false, false));
+                    self.pos = close_brace + 2; // past `})`
+                    return Some(vec![MiniInst::CodeEval {
+                        idx,
+                        is_postponed: false,
+                    }]);
+                }
+                b'?' if self.bytes.get(self.pos + 1) == Some(&b'{') => {
+                    let close_brace = scan_mini_code_brace(self.pat, self.pos + 1)?;
+                    let raw_code = self.pat[self.pos + 2..close_brace].to_owned();
+                    let idx = u32::try_from(self.raw_code_blocks.len()).ok()?;
+                    self.raw_code_blocks.push((raw_code, true, false));
+                    self.pos = close_brace + 2; // past `})`
+                    return Some(vec![MiniInst::CodeEval {
+                        idx,
+                        is_postponed: true,
+                    }]);
+                }
                 b'@' if self.pat[self.pos..].starts_with("@DU)") => {
                     self.pos += 4;
                     return Some(vec![MiniInst::AssertDefaultUtf8]);
@@ -4510,6 +4783,7 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         named_groups: Vec::new(),
         has_branch_reset: false,
         mark_names: Vec::new(),
+        raw_code_blocks: Vec::new(),
     };
     let mut code = comp.parse_alt()?;
     comp.skip_x_ws();
@@ -4548,19 +4822,27 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         }
     }
 
-    let can_memo_fail = !code.iter().any(|inst| {
-        matches!(
-            inst,
-            MiniInst::Backref { .. }
-                | MiniInst::CondCap { .. }
-                | MiniInst::CondRec { .. }
-                | MiniInst::VerbPrune
-                | MiniInst::VerbCommit
-                | MiniInst::VerbThen
-                | MiniInst::VerbSkip
-                | MiniInst::VerbMark(_)
-        ) || matches!(inst, MiniInst::LoopStep(ls) if ls.max.is_some() || ls.min > 1)
-    });
+    let has_code_eval = !comp.raw_code_blocks.is_empty()
+        || code
+            .iter()
+            .any(|inst| matches!(inst, MiniInst::CodeEval { .. } | MiniInst::CondCode { .. }));
+
+    let can_memo_fail = !has_code_eval
+        && !code.iter().any(|inst| {
+            matches!(
+                inst,
+                MiniInst::Backref { .. }
+                    | MiniInst::CondCap { .. }
+                    | MiniInst::CondRec { .. }
+                    | MiniInst::VerbPrune
+                    | MiniInst::VerbCommit
+                    | MiniInst::VerbThen
+                    | MiniInst::VerbSkip
+                    | MiniInst::VerbMark(_)
+                    | MiniInst::CodeEval { .. }
+                    | MiniInst::CondCode { .. }
+            ) || matches!(inst, MiniInst::LoopStep(ls) if ls.max.is_some() || ls.min > 1)
+        });
 
     let anchored_g = matches!(code.first(), Some(MiniInst::AnchorG));
     let anchored_start = matches!(
@@ -4571,13 +4853,15 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         code,
         num_caps: comp.num_caps,
         num_loops: comp.num_loops,
-        is_linear,
+        is_linear: is_linear && !has_code_eval,
         anchored_g,
         anchored_start,
         has_branch_reset: comp.has_branch_reset,
         can_memo_fail,
         named_groups: comp.named_groups,
         mark_names: comp.mark_names,
+        has_code_eval,
+        raw_code_blocks: comp.raw_code_blocks,
     })
 }
 
@@ -4605,6 +4889,31 @@ struct MiniExecState {
     match_start: usize,
     last_closed_capture: Option<usize>,
     regmark: Option<u32>,
+    last_reg_val: Option<usize>,
+}
+
+struct EvalCtx<'a> {
+    hook: &'a mut dyn ReEvalHook,
+    depth: usize,
+    marks: Vec<usize>,
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn eval_ctx_mark_len(ctx: &Option<&mut EvalCtx<'_>>) -> usize {
+    ctx.as_ref().map(|c| c.marks.len()).unwrap_or(0)
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn unwind_eval_marks(ctx: &mut Option<&mut EvalCtx<'_>>, to_len: usize) {
+    if let Some(c) = ctx.as_deref_mut() {
+        if c.marks.len() > to_len {
+            let m = c.marks[to_len];
+            c.marks.truncate(to_len);
+            c.hook.unwind_to(m);
+        }
+    }
 }
 
 enum MiniOutcome {
@@ -4615,6 +4924,7 @@ enum MiniOutcome {
     Commit,
     Skip(usize),
     Then,
+    Error(String),
 }
 
 #[cold]
@@ -5615,6 +5925,17 @@ impl MiniProg {
             match_start,
             last_closed_capture: None,
             regmark: None,
+            last_reg_val: None,
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn mark_code_eval(&mut self, raw_code_blocks: Vec<(String, bool, bool)>) {
+        self.has_code_eval = true;
+        self.is_linear = false;
+        self.can_memo_fail = false;
+        if !raw_code_blocks.is_empty() {
+            self.raw_code_blocks = raw_code_blocks;
         }
     }
 
@@ -5659,12 +5980,16 @@ impl MiniProg {
                 None,
                 0,
                 0,
+                None,
             ) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
                     return (
                         Some(self.build_result(text, state.match_start, end_pos, &state, capture_names)),
                         None,
                     );
+                }
+                MiniOutcome::Error(msg) => {
+                    return (None, Some(msg));
                 }
                 _ => {
                     return (
@@ -5691,12 +6016,16 @@ impl MiniProg {
                 None,
                 0,
                 0,
+                None,
             ) {
                 MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
                     return (
                         Some(self.build_result(text, state.match_start, end_pos, &state, capture_names)),
                         None,
                     );
+                }
+                MiniOutcome::Error(msg) => {
+                    return (None, Some(msg));
                 }
                 MiniOutcome::Commit => {
                     break;
@@ -5726,6 +6055,151 @@ impl MiniProg {
             None,
             last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
         )
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn find_from_with_eval(
+        &self,
+        text: &str,
+        start_byte: usize,
+        capture_names: &[Option<String>],
+        hook: &mut dyn ReEvalHook,
+    ) -> Result<(Option<MiniMatch>, Option<String>), String> {
+        let mut steps = 0usize;
+        let mut fail_memo: FxHashSet<(u32, u32, u64)> = FxHashSet::default();
+        let mut last_failed_mark: Option<u32> = None;
+        let mut eval_ctx = EvalCtx {
+            hook,
+            depth: 0,
+            marks: Vec::new(),
+        };
+        if self.anchored_g || self.anchored_start {
+            let try_pos = if self.anchored_g {
+                start_byte
+            } else if start_byte == 0 {
+                0
+            } else {
+                return Ok((None, None));
+            };
+            let mut state = self.new_state(try_pos);
+            match self.exec_at(
+                text,
+                0,
+                try_pos,
+                start_byte,
+                &mut state,
+                &mut steps,
+                &mut fail_memo,
+                &mut last_failed_mark,
+                None,
+                0,
+                0,
+                Some(&mut eval_ctx),
+            ) {
+                MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
+                    for m in eval_ctx.marks.drain(..) {
+                        eval_ctx.hook.commit_mark(m);
+                    }
+                    return Ok((
+                        Some(self.build_result(text, state.match_start, end_pos, &state, capture_names)),
+                        None,
+                    ));
+                }
+                MiniOutcome::Error(msg) => {
+                    if let Some(&m) = eval_ctx.marks.first() {
+                        eval_ctx.hook.unwind_to(m);
+                        eval_ctx.marks.clear();
+                    }
+                    return Err(msg);
+                }
+                _ => {
+                    if let Some(&m) = eval_ctx.marks.first() {
+                        eval_ctx.hook.unwind_to(m);
+                        eval_ctx.marks.clear();
+                    }
+                    return Ok((
+                        None,
+                        last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+                    ));
+                }
+            }
+        }
+
+        let hay = text.as_bytes();
+        let mut pos = start_byte;
+        while pos <= hay.len() {
+            let mut state = self.new_state(pos);
+            match self.exec_at(
+                text,
+                0,
+                pos,
+                start_byte,
+                &mut state,
+                &mut steps,
+                &mut fail_memo,
+                &mut last_failed_mark,
+                None,
+                0,
+                0,
+                Some(&mut eval_ctx),
+            ) {
+                MiniOutcome::Matched(end_pos) | MiniOutcome::Accepted(end_pos) => {
+                    for m in eval_ctx.marks.drain(..) {
+                        eval_ctx.hook.commit_mark(m);
+                    }
+                    return Ok((
+                        Some(self.build_result(text, state.match_start, end_pos, &state, capture_names)),
+                        None,
+                    ));
+                }
+                MiniOutcome::Error(msg) => {
+                    if let Some(&m) = eval_ctx.marks.first() {
+                        eval_ctx.hook.unwind_to(m);
+                        eval_ctx.marks.clear();
+                    }
+                    return Err(msg);
+                }
+                MiniOutcome::Commit => {
+                    if let Some(&m) = eval_ctx.marks.first() {
+                        eval_ctx.hook.unwind_to(m);
+                        eval_ctx.marks.clear();
+                    }
+                    break;
+                }
+                MiniOutcome::Skip(skip_to) => {
+                    if let Some(&m) = eval_ctx.marks.first() {
+                        eval_ctx.hook.unwind_to(m);
+                        eval_ctx.marks.clear();
+                    }
+                    if steps >= 1_000_000 || pos == hay.len() {
+                        break;
+                    }
+                    let next_step = pos
+                        + decode_perl_cp_at(text, hay, pos).map(|(_, l)| l).unwrap_or(1);
+                    pos = if skip_to > pos && skip_to <= hay.len() && text.is_char_boundary(skip_to)
+                    {
+                        skip_to
+                    } else {
+                        next_step
+                    };
+                    continue;
+                }
+                MiniOutcome::Backtrack | MiniOutcome::Prune | MiniOutcome::Then => {
+                    if let Some(&m) = eval_ctx.marks.first() {
+                        eval_ctx.hook.unwind_to(m);
+                        eval_ctx.marks.clear();
+                    }
+                }
+            }
+            if steps >= 1_000_000 || pos == hay.len() {
+                break;
+            }
+            pos += decode_perl_cp_at(text, hay, pos).map(|(_, l)| l).unwrap_or(1);
+        }
+        Ok((
+            None,
+            last_failed_mark.and_then(|idx| self.mark_names.get(idx as usize).cloned()),
+        ))
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -5763,7 +6237,7 @@ impl MiniProg {
             regmark: state
                 .regmark
                 .and_then(|idx| self.mark_names.get(idx as usize).cloned()),
-            last_reg_val: None,
+            last_reg_val: state.last_reg_val,
         }
     }
 
@@ -5795,6 +6269,7 @@ impl MiniProg {
         exact_end: Option<usize>,
         depth: usize,
         base_call_depth: usize,
+        mut eval_ctx: Option<&mut EvalCtx<'_>>,
     ) -> MiniOutcome {
         if depth > 1536 {
             return MiniOutcome::Backtrack;
@@ -5844,6 +6319,7 @@ impl MiniProg {
                         None
                     };
                     let saved = state.clone();
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
                     match self.exec_at(
                         text,
                         *a,
@@ -5856,8 +6332,10 @@ impl MiniProg {
                         exact_end,
                         depth + 1,
                         base_call_depth,
+                        eval_ctx.as_deref_mut(),
                     ) {
                         MiniOutcome::Backtrack => {
+                            unwind_eval_marks(&mut eval_ctx, pre_marks);
                             *state = saved;
                             let res = self.exec_at(
                                 text,
@@ -5871,6 +6349,7 @@ impl MiniProg {
                                 exact_end,
                                 depth + 1,
                                 base_call_depth,
+                                eval_ctx.as_deref_mut(),
                             );
                             if matches!(res, MiniOutcome::Backtrack) {
                                 if let Some(k) = memo_key {
@@ -5896,6 +6375,7 @@ impl MiniProg {
                         None
                     };
                     let saved = state.clone();
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
                     match self.exec_at(
                         text,
                         *a,
@@ -5908,8 +6388,10 @@ impl MiniProg {
                         exact_end,
                         depth + 1,
                         base_call_depth,
+                        eval_ctx.as_deref_mut(),
                     ) {
                         MiniOutcome::Backtrack | MiniOutcome::Then => {
+                            unwind_eval_marks(&mut eval_ctx, pre_marks);
                             *state = saved;
                             let res = self.exec_at(
                                 text,
@@ -5923,6 +6405,7 @@ impl MiniProg {
                                 exact_end,
                                 depth + 1,
                                 base_call_depth,
+                                eval_ctx.as_deref_mut(),
                             );
                             if matches!(res, MiniOutcome::Backtrack) {
                                 if let Some(k) = memo_key {
@@ -6084,6 +6567,7 @@ impl MiniProg {
                         None
                     };
                     let saved = state.clone();
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
                     if *lazy {
                         if count == 0 {
                             if let Some((lo, hi)) = *clear_caps {
@@ -6105,8 +6589,10 @@ impl MiniProg {
                             exact_end,
                             depth + 1,
                             base_call_depth,
+                            eval_ctx.as_deref_mut(),
                         ) {
                             MiniOutcome::Backtrack => {
+                                unwind_eval_marks(&mut eval_ctx, pre_marks);
                                 *state = saved;
                                 state.loop_counts[*slot] = count + 1;
                                 state.loop_pos[*slot] = pos;
@@ -6122,6 +6608,7 @@ impl MiniProg {
                                     exact_end,
                                     depth + 1,
                                     base_call_depth,
+                                    eval_ctx.as_deref_mut(),
                                 );
                                 if matches!(res, MiniOutcome::Backtrack) {
                                     if let Some(k) = memo_key {
@@ -6149,8 +6636,10 @@ impl MiniProg {
                             exact_end,
                             depth + 1,
                             base_call_depth,
+                            eval_ctx.as_deref_mut(),
                         ) {
                             MiniOutcome::Backtrack => {
+                                unwind_eval_marks(&mut eval_ctx, pre_marks);
                                 *state = saved;
                                 if count == 0 {
                                     if let Some((lo, hi)) = *clear_caps {
@@ -6172,6 +6661,7 @@ impl MiniProg {
                                     exact_end,
                                     depth + 1,
                                     base_call_depth,
+                                    eval_ctx.as_deref_mut(),
                                 );
                                 if matches!(res, MiniOutcome::Backtrack) {
                                     if let Some(k) = memo_key {
@@ -6436,34 +6926,40 @@ impl MiniProg {
                     let mut sub_memo = FxHashSet::default();
                     let mut scratch_mark: Option<u32> = None;
                     let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
-                    let matched = matches!(
-                        self.exec_at(
-                            text,
-                            pc + 1,
-                            pos,
-                            g_pos,
-                            &mut tmp,
-                            steps,
-                            &mut sub_memo,
-                            mark_slot,
-                            None,
-                            depth + 1,
-                            sub_base,
-                        ),
-                        MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)
-                    );
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
+                    let matched = match self.exec_at(
+                        text,
+                        pc + 1,
+                        pos,
+                        g_pos,
+                        &mut tmp,
+                        steps,
+                        &mut sub_memo,
+                        mark_slot,
+                        None,
+                        depth + 1,
+                        sub_base,
+                        eval_ctx.as_deref_mut(),
+                    ) {
+                        MiniOutcome::Error(e) => return MiniOutcome::Error(e),
+                        MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => true,
+                        _ => false,
+                    };
                     if *neg {
                         if matched {
+                            unwind_eval_marks(&mut eval_ctx, pre_marks);
                             return MiniOutcome::Backtrack;
                         }
                     } else {
                         if !matched {
+                            unwind_eval_marks(&mut eval_ctx, pre_marks);
                             return MiniOutcome::Backtrack;
                         }
                         state.caps = tmp.caps;
                         state.pending = tmp.pending;
                         state.last_closed_capture = tmp.last_closed_capture;
                         state.regmark = tmp.regmark;
+                        state.last_reg_val = tmp.last_reg_val;
                     }
                     pc = *end_pc + 1;
                 }
@@ -6475,6 +6971,7 @@ impl MiniProg {
                         end_pc,
                     } = lb.as_ref();
                     let mut matched = false;
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
                     if pos >= *min_len {
                         let min_start = match *max_len {
                             Some(mx) => pos.saturating_sub(mx),
@@ -6489,36 +6986,42 @@ impl MiniProg {
                                 let mut tmp = state.clone();
                                 let sub_base = tmp.call_stack.len();
                                 let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
-                                if matches!(
-                                    self.exec_at(
-                                        text,
-                                        pc + 1,
-                                        cand,
-                                        g_pos,
-                                        &mut tmp,
-                                        steps,
-                                        &mut sub_memo,
-                                        mark_slot,
-                                        Some(pos),
-                                        depth + 1,
-                                        sub_base,
-                                    ),
-                                    MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)
+                                match self.exec_at(
+                                    text,
+                                    pc + 1,
+                                    cand,
+                                    g_pos,
+                                    &mut tmp,
+                                    steps,
+                                    &mut sub_memo,
+                                    mark_slot,
+                                    Some(pos),
+                                    depth + 1,
+                                    sub_base,
+                                    eval_ctx.as_deref_mut(),
                                 ) {
-                                    matched = true;
-                                    if !*neg {
-                                        state.caps = tmp.caps;
-                                        state.pending = tmp.pending;
-                                        state.last_closed_capture = tmp.last_closed_capture;
-                                        state.regmark = tmp.regmark;
+                                    MiniOutcome::Error(e) => return MiniOutcome::Error(e),
+                                    MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
+                                        matched = true;
+                                        if !*neg {
+                                            state.caps = tmp.caps;
+                                            state.pending = tmp.pending;
+                                            state.last_closed_capture = tmp.last_closed_capture;
+                                            state.regmark = tmp.regmark;
+                                            state.last_reg_val = tmp.last_reg_val;
+                                        }
+                                        break;
                                     }
-                                    break;
+                                    _ => {
+                                        unwind_eval_marks(&mut eval_ctx, pre_marks);
+                                    }
                                 }
                             }
                             cand += 1;
                         }
                     }
                     if matched == *neg {
+                        unwind_eval_marks(&mut eval_ctx, pre_marks);
                         return MiniOutcome::Backtrack;
                     }
                     pc = *end_pc + 1;
@@ -6538,6 +7041,7 @@ impl MiniProg {
                         None,
                         depth + 1,
                         sub_base,
+                        eval_ctx.as_deref_mut(),
                     ) {
                         MiniOutcome::Matched(new_pos) | MiniOutcome::Accepted(new_pos) => {
                             pos = new_pos;
@@ -6580,6 +7084,7 @@ impl MiniProg {
                     let mut cond_ok = false;
                     let mut sub_memo = FxHashSet::default();
                     let mut scratch_mark: Option<u32> = None;
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
                     if *is_lookbehind {
                         if pos >= *lb_min {
                             let min_start = match *lb_max {
@@ -6593,30 +7098,35 @@ impl MiniProg {
                                     let mut tmp = state.clone();
                                     let sub_base = tmp.call_stack.len();
                                     let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
-                                    if matches!(
-                                        self.exec_at(
-                                            text,
-                                            pc + 1,
-                                            cand,
-                                            g_pos,
-                                            &mut tmp,
-                                            steps,
-                                            &mut sub_memo,
-                                            mark_slot,
-                                            Some(pos),
-                                            depth + 1,
-                                            sub_base,
-                                        ),
-                                        MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)
+                                    match self.exec_at(
+                                        text,
+                                        pc + 1,
+                                        cand,
+                                        g_pos,
+                                        &mut tmp,
+                                        steps,
+                                        &mut sub_memo,
+                                        mark_slot,
+                                        Some(pos),
+                                        depth + 1,
+                                        sub_base,
+                                        eval_ctx.as_deref_mut(),
                                     ) {
-                                        cond_ok = true;
-                                        if !*neg {
-                                            state.caps = tmp.caps;
-                                            state.pending = tmp.pending;
-                                            state.last_closed_capture = tmp.last_closed_capture;
-                                            state.regmark = tmp.regmark;
+                                        MiniOutcome::Error(e) => return MiniOutcome::Error(e),
+                                        MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
+                                            cond_ok = true;
+                                            if !*neg {
+                                                state.caps = tmp.caps;
+                                                state.pending = tmp.pending;
+                                                state.last_closed_capture = tmp.last_closed_capture;
+                                                state.regmark = tmp.regmark;
+                                                state.last_reg_val = tmp.last_reg_val;
+                                            }
+                                            break;
                                         }
-                                        break;
+                                        _ => {
+                                            unwind_eval_marks(&mut eval_ctx, pre_marks);
+                                        }
                                     }
                                 }
                                 cand += 1;
@@ -6626,28 +7136,33 @@ impl MiniProg {
                         let mut tmp = state.clone();
                         let sub_base = tmp.call_stack.len();
                         let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
-                        if matches!(
-                            self.exec_at(
-                                text,
-                                pc + 1,
-                                pos,
-                                g_pos,
-                                &mut tmp,
-                                steps,
-                                &mut sub_memo,
-                                mark_slot,
-                                None,
-                                depth + 1,
-                                sub_base,
-                            ),
-                            MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)
+                        match self.exec_at(
+                            text,
+                            pc + 1,
+                            pos,
+                            g_pos,
+                            &mut tmp,
+                            steps,
+                            &mut sub_memo,
+                            mark_slot,
+                            None,
+                            depth + 1,
+                            sub_base,
+                            eval_ctx.as_deref_mut(),
                         ) {
-                            cond_ok = true;
-                            if !*neg {
-                                state.caps = tmp.caps;
-                                state.pending = tmp.pending;
-                                state.last_closed_capture = tmp.last_closed_capture;
-                                state.regmark = tmp.regmark;
+                            MiniOutcome::Error(e) => return MiniOutcome::Error(e),
+                            MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
+                                cond_ok = true;
+                                if !*neg {
+                                    state.caps = tmp.caps;
+                                    state.pending = tmp.pending;
+                                    state.last_closed_capture = tmp.last_closed_capture;
+                                    state.regmark = tmp.regmark;
+                                    state.last_reg_val = tmp.last_reg_val;
+                                }
+                            }
+                            _ => {
+                                unwind_eval_marks(&mut eval_ctx, pre_marks);
                             }
                         }
                     }
@@ -6655,8 +7170,210 @@ impl MiniProg {
                     if branch_yes {
                         pc = *cond_end_pc + 1;
                     } else {
+                        if cond_ok && *neg {
+                            unwind_eval_marks(&mut eval_ctx, pre_marks);
+                        }
                         pc = *no_pc;
                     }
+                }
+                MiniInst::CodeEval { idx, is_postponed } => {
+                    let Some(ctx) = eval_ctx.as_deref_mut() else {
+                        return MiniOutcome::Error(
+                            "Dynamic regex code execution (?{...}) requires eval hook".to_owned(),
+                        );
+                    };
+                    ctx.depth += 1;
+                    if ctx.depth > 64 {
+                        ctx.depth -= 1;
+                        return MiniOutcome::Error(
+                            "Dynamic regex recursion depth exceeded (max 64)".to_owned(),
+                        );
+                    }
+                    let cap_end = (self.num_caps + 1).min(state.caps.len());
+                    let regmark_str = state
+                        .regmark
+                        .and_then(|id| self.mark_names.get(id as usize).map(|s| s.as_str()));
+                    let step = match ctx.hook.eval_block(
+                        *idx,
+                        *is_postponed,
+                        false,
+                        text,
+                        pos,
+                        state.match_start,
+                        &state.caps[1..cap_end],
+                        regmark_str,
+                    ) {
+                        Ok(s) => {
+                            ctx.depth -= 1;
+                            s
+                        }
+                        Err(e) => {
+                            ctx.depth -= 1;
+                            return MiniOutcome::Error(e);
+                        }
+                    };
+                    let mark_len = ctx.marks.len();
+                    ctx.marks.push(step.undo_mark);
+                    let prev_reg_val = state.last_reg_val;
+                    if let Some(id) = step.new_reg_val_id {
+                        state.last_reg_val = Some(id);
+                    }
+                    if *is_postponed {
+                        if let Some(tok) = step.postponed_token {
+                            ctx.depth += 1;
+                            if ctx.depth > 64 {
+                                ctx.depth -= 1;
+                                state.last_reg_val = prev_reg_val;
+                                unwind_eval_marks(&mut Some(&mut *ctx), mark_len);
+                                return MiniOutcome::Error(
+                                    "Dynamic regex recursion depth exceeded (max 64)".to_owned(),
+                                );
+                            }
+                            let post_res = ctx.hook.match_postponed(tok, text, pos, g_pos);
+                            ctx.depth -= 1;
+                            match post_res {
+                                Ok(Some((end_pos, sub_caps))) => {
+                                    let saved_caps = state.caps.clone();
+                                    let saved_last_closed = state.last_closed_capture;
+                                    for (i, c) in sub_caps.into_iter().enumerate() {
+                                        if let Some(sp) = c {
+                                            if i + 1 < state.caps.len() {
+                                                state.caps[i + 1] = Some(sp);
+                                                state.last_closed_capture = Some(i);
+                                            }
+                                        }
+                                    }
+                                    let res = self.exec_at(
+                                        text,
+                                        pc + 1,
+                                        end_pos,
+                                        g_pos,
+                                        state,
+                                        steps,
+                                        fail_memo,
+                                        last_failed_mark,
+                                        exact_end,
+                                        depth + 1,
+                                        base_call_depth,
+                                        Some(&mut *ctx),
+                                    );
+                                    if !matches!(
+                                        res,
+                                        MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)
+                                    ) {
+                                        state.caps = saved_caps;
+                                        state.last_closed_capture = saved_last_closed;
+                                        state.last_reg_val = prev_reg_val;
+                                        unwind_eval_marks(&mut Some(&mut *ctx), mark_len);
+                                    }
+                                    return res;
+                                }
+                                Ok(None) => {
+                                    state.last_reg_val = prev_reg_val;
+                                    unwind_eval_marks(&mut Some(&mut *ctx), mark_len);
+                                    return MiniOutcome::Backtrack;
+                                }
+                                Err(e) => {
+                                    state.last_reg_val = prev_reg_val;
+                                    unwind_eval_marks(&mut Some(&mut *ctx), mark_len);
+                                    return MiniOutcome::Error(e);
+                                }
+                            }
+                        } else if !step.truthy {
+                            state.last_reg_val = prev_reg_val;
+                            unwind_eval_marks(&mut Some(&mut *ctx), mark_len);
+                            return MiniOutcome::Backtrack;
+                        }
+                    }
+                    let res = self.exec_at(
+                        text,
+                        pc + 1,
+                        pos,
+                        g_pos,
+                        state,
+                        steps,
+                        fail_memo,
+                        last_failed_mark,
+                        exact_end,
+                        depth + 1,
+                        base_call_depth,
+                        Some(&mut *ctx),
+                    );
+                    if !matches!(res, MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)) {
+                        unwind_eval_marks(&mut Some(&mut *ctx), mark_len);
+                        state.last_reg_val = prev_reg_val;
+                    }
+                    return res;
+                }
+                MiniInst::CondCode { idx, no_pc } => {
+                    let Some(ctx) = eval_ctx.as_deref_mut() else {
+                        return MiniOutcome::Error(
+                            "Dynamic regex code execution (?{...}) requires eval hook".to_owned(),
+                        );
+                    };
+                    ctx.depth += 1;
+                    if ctx.depth > 64 {
+                        ctx.depth -= 1;
+                        return MiniOutcome::Error(
+                            "Dynamic regex recursion depth exceeded (max 64)".to_owned(),
+                        );
+                    }
+                    let is_postponed = self
+                        .raw_code_blocks
+                        .get(*idx as usize)
+                        .map(|b| b.1)
+                        .unwrap_or(false);
+                    let cap_end = (self.num_caps + 1).min(state.caps.len());
+                    let regmark_str = state
+                        .regmark
+                        .and_then(|id| self.mark_names.get(id as usize).map(|s| s.as_str()));
+                    let step = match ctx.hook.eval_block(
+                        *idx,
+                        is_postponed,
+                        true,
+                        text,
+                        pos,
+                        state.match_start,
+                        &state.caps[1..cap_end],
+                        regmark_str,
+                    ) {
+                        Ok(s) => {
+                            ctx.depth -= 1;
+                            s
+                        }
+                        Err(e) => {
+                            ctx.depth -= 1;
+                            return MiniOutcome::Error(e);
+                        }
+                    };
+                    let mark_len = ctx.marks.len();
+                    ctx.marks.push(step.undo_mark);
+                    let prev_reg_val = state.last_reg_val;
+                    if let Some(id) = step.new_reg_val_id {
+                        state.last_reg_val = Some(id);
+                    }
+                    // Perl 5 semantics: if condition was truthy and `yes` branch fails,
+                    // do NOT fall into the `no` branch.
+                    let target_pc = if step.truthy { pc + 1 } else { *no_pc };
+                    let res = self.exec_at(
+                        text,
+                        target_pc,
+                        pos,
+                        g_pos,
+                        state,
+                        steps,
+                        fail_memo,
+                        last_failed_mark,
+                        exact_end,
+                        depth + 1,
+                        base_call_depth,
+                        Some(&mut *ctx),
+                    );
+                    if !matches!(res, MiniOutcome::Matched(_) | MiniOutcome::Accepted(_)) {
+                        unwind_eval_marks(&mut Some(&mut *ctx), mark_len);
+                        state.last_reg_val = prev_reg_val;
+                    }
+                    return res;
                 }
                 MiniInst::VerbMark(idx) => {
                     state.regmark = Some(*idx);
@@ -6702,6 +7419,7 @@ impl MiniProg {
                         exact_end,
                         depth + 1,
                         base_call_depth,
+                        eval_ctx.as_deref_mut(),
                     ) {
                         MiniOutcome::Backtrack => return MiniOutcome::Prune,
                         other => return other,
@@ -6720,6 +7438,7 @@ impl MiniProg {
                         exact_end,
                         depth + 1,
                         base_call_depth,
+                        eval_ctx.as_deref_mut(),
                     ) {
                         MiniOutcome::Backtrack => return MiniOutcome::Commit,
                         other => return other,
@@ -6738,6 +7457,7 @@ impl MiniProg {
                         exact_end,
                         depth + 1,
                         base_call_depth,
+                        eval_ctx.as_deref_mut(),
                     ) {
                         MiniOutcome::Backtrack => return MiniOutcome::Then,
                         other => return other,
@@ -6757,6 +7477,7 @@ impl MiniProg {
                         exact_end,
                         depth + 1,
                         base_call_depth,
+                        eval_ctx.as_deref_mut(),
                     ) {
                         MiniOutcome::Backtrack => return MiniOutcome::Skip(skip_pos),
                         other => return other,
@@ -7928,6 +8649,22 @@ pub fn normalize_perl_regex(
             }
             out.push_str(&pattern[start..i]);
             continue;
+        }
+
+        // Preserve cross-lane code-eval sentinel placeholders verbatim (no /i case-folding or escaping).
+        if bytes[i] == 0x01 {
+            if let Some((_kind, _idx, end)) = parse_code_sentinel_at(pattern, i) {
+                needs_fancy = true;
+                needs_perl_vm = true;
+                last_closed_cap = false;
+                last_closed_had_opt_cap = false;
+                last_was_quant = false;
+                last_was_keep = false;
+                last_atom_start = out.len();
+                out.push_str(&pattern[i..end]);
+                i = end;
+                continue;
+            }
         }
 
         if bytes[i] == b'[' {
@@ -13713,6 +14450,176 @@ mod uniprop_tests {
         let m = m.unwrap();
         assert_eq!(m.regmark.as_deref(), Some("s2"));
         assert_eq!(m.last_closed_capture, Some(0));
+    }
+
+    #[test]
+    fn test_mini_code_eval_cond_code_and_backtrack_unwind() {
+        #[derive(Default)]
+        struct TestHook {
+            events: Vec<String>,
+            undo_marks: Vec<usize>,
+            unwound: Vec<usize>,
+            committed: Vec<usize>,
+            cond_answers: Vec<bool>,
+            err_on_idx: Option<u32>,
+            postponed_err: Option<String>,
+            next_val_id: usize,
+            seen_caps: Vec<Vec<Option<(usize, usize)>>>,
+            seen_marks: Vec<Option<String>>,
+        }
+        impl ReEvalHook for TestHook {
+            fn eval_block(
+                &mut self,
+                idx: u32,
+                is_postponed: bool,
+                is_cond: bool,
+                _text: &str,
+                cur_pos: usize,
+                _match_start: usize,
+                captures: &[Option<(usize, usize)>],
+                regmark: Option<&str>,
+            ) -> Result<ReEvalStep, String> {
+                self.seen_caps.push(captures.to_vec());
+                self.seen_marks.push(regmark.map(|s| s.to_owned()));
+                self.events.push(format!("eval:{idx}:post={is_postponed}:cond={is_cond}:pos={cur_pos}"));
+                if self.err_on_idx == Some(idx) {
+                    return Err(format!("die at {idx}"));
+                }
+                let mark = self.undo_marks.len();
+                self.undo_marks.push(mark);
+                if is_cond {
+                    let truthy = if self.cond_answers.is_empty() {
+                        true
+                    } else {
+                        self.cond_answers.remove(0)
+                    };
+                    return Ok(ReEvalStep {
+                        truthy,
+                        undo_mark: mark,
+                        postponed_token: None,
+                        new_reg_val_id: None,
+                    });
+                }
+                self.next_val_id += 1;
+                Ok(ReEvalStep {
+                    truthy: true,
+                    undo_mark: mark,
+                    postponed_token: if is_postponed { Some(42) } else { None },
+                    new_reg_val_id: Some(self.next_val_id),
+                })
+            }
+            fn match_postponed(
+                &mut self,
+                token: u64,
+                text: &str,
+                cur_pos: usize,
+                _start_byte: usize,
+            ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
+                self.events.push(format!("post:{token}:pos={cur_pos}"));
+                if let Some(e) = &self.postponed_err {
+                    return Err(e.clone());
+                }
+                if text[cur_pos..].starts_with("bc") {
+                    Ok(Some((cur_pos + 2, vec![Some((cur_pos, cur_pos + 2))])))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn unwind_to(&mut self, undo_mark: usize) {
+                self.unwound.push(undo_mark);
+                self.undo_marks.truncate(undo_mark);
+            }
+            fn commit_mark(&mut self, undo_mark: usize) {
+                self.committed.push(undo_mark);
+            }
+        }
+
+        // 1. CodeEval sets last_reg_val, passes captures & regmark, and fails closed without hook
+        let prog = try_compile_mini("(*MARK:mk)(a)\x01REEVAL:0\x01b", (false, false, false, false, false), true)
+            .expect("compile REEVAL");
+        assert!(prog.has_code_eval);
+        assert!(!prog.is_linear);
+        assert!(!prog.can_memo_fail);
+        assert!(prog.find_from("ab", 0, &[]).is_none());
+        let mut h = TestHook::default();
+        let (m, err) = prog.find_from_with_eval("ab", 0, &[], &mut h).unwrap();
+        assert_eq!(err, None);
+        let m = m.unwrap();
+        assert_eq!(m.full_span, (0, 2));
+        assert_eq!(m.last_reg_val, Some(1));
+        assert_eq!(h.seen_caps[0], vec![Some((0, 1))]);
+        assert_eq!(h.seen_marks[0].as_deref(), Some("mk"));
+        assert_eq!(h.committed, vec![0]);
+
+        // 2. Backtracking unwinds undo_mark and restores previous last_reg_val
+        let prog_bt = try_compile_mini("(?:a\x01REEVAL:0\x01x|a\x01REEVAL:1\x01b)", (false, false, false, false, false), true)
+            .unwrap();
+        let mut h_bt = TestHook::default();
+        let (m, _) = prog_bt.find_from_with_eval("ab", 0, &[], &mut h_bt).unwrap();
+        let m = m.unwrap();
+        assert_eq!(m.full_span, (0, 2));
+        assert_eq!(m.last_reg_val, Some(2));
+        assert_eq!(h_bt.unwound, vec![0]);
+
+        // 3. Negative lookahead unwinds code eval when inner matches
+        let prog_nla = try_compile_mini("(?!(a)\x01REEVAL:0\x01)ab|ab", (false, false, false, false, false), false)
+            .unwrap();
+        let mut h_nla = TestHook::default();
+        let (m, _) = prog_nla.find_from_with_eval("ab", 0, &[], &mut h_nla).unwrap();
+        assert_eq!(m.unwrap().full_span, (0, 2));
+        assert_eq!(h_nla.unwound, vec![0]);
+
+        // 4. CondCode: truthy -> yes branch; truthy with failing yes does NOT fall into no branch!
+        let prog_cond = try_compile_mini("(?(\x01RECOND:0\x01)yes|no)", (false, false, false, false, false), false)
+            .unwrap();
+        let mut h_y = TestHook { cond_answers: vec![true], ..Default::default() };
+        assert_eq!(prog_cond.find_from_with_eval("yes", 0, &[], &mut h_y).unwrap().0.unwrap().full_span, (0, 3));
+        let mut h_n = TestHook { cond_answers: vec![false], ..Default::default() };
+        assert_eq!(prog_cond.find_from_with_eval("no", 0, &[], &mut h_n).unwrap().0.unwrap().full_span, (0, 2));
+        let mut h_no_fall = TestHook { cond_answers: vec![true, true], ..Default::default() };
+        assert!(prog_cond.find_from_with_eval("no", 0, &[], &mut h_no_fall).unwrap().0.is_none());
+        assert!(!h_no_fall.unwound.is_empty());
+
+        // 5. Postponed REPOST advances position and unwinds on failure
+        let prog_post = try_compile_mini("a\x01REPOST:0\x01d", (false, false, false, false, false), false)
+            .unwrap();
+        let mut h_p = TestHook::default();
+        assert_eq!(prog_post.find_from_with_eval("abcd", 0, &[], &mut h_p).unwrap().0.unwrap().full_span, (0, 4));
+        let mut h_pf = TestHook::default();
+        assert!(prog_post.find_from_with_eval("abcx", 0, &[], &mut h_pf).unwrap().0.is_none());
+        assert_eq!(h_pf.unwound, vec![0]);
+
+        // 6. Err aborts entire search immediately (eval_block and match_postponed)
+        let mut h_err = TestHook { err_on_idx: Some(0), ..Default::default() };
+        assert_eq!(prog_bt.find_from_with_eval("ab", 0, &[], &mut h_err).err().as_deref(), Some("die at 0"));
+        assert_eq!(h_err.events.len(), 1);
+        let mut h_perr = TestHook { postponed_err: Some("post boom".to_owned()), ..Default::default() };
+        assert_eq!(prog_post.find_from_with_eval("abcd", 0, &[], &mut h_perr).err().as_deref(), Some("post boom"));
+
+        // 7. Raw (?{...}), (??{...}), (?(?{...})yes|no), (?(??{...})yes|no) populate raw_code_blocks
+        let prog_raw = try_compile_mini(
+            r#"(?{ { a => 1 } # }
+})(?(?{ 1 })x|y)(??{ "bc" })"#,
+            (false, false, false, false, false),
+            true,
+        )
+        .unwrap();
+        assert!(prog_raw.has_code_eval);
+        assert!(!prog_raw.is_linear);
+        assert_eq!(prog_raw.raw_code_blocks.len(), 3);
+        assert_eq!(prog_raw.raw_code_blocks[0].1, false);
+        assert_eq!(prog_raw.raw_code_blocks[0].2, false);
+        assert_eq!(prog_raw.raw_code_blocks[1].1, false);
+        assert_eq!(prog_raw.raw_code_blocks[1].2, true);
+        assert_eq!(prog_raw.raw_code_blocks[2].1, true);
+        assert_eq!(prog_raw.raw_code_blocks[2].2, false);
+
+        // 8. 65 sibling (?{...}) blocks succeed (depth decrements per return)
+        let siblings = "\x01REEVAL:0\x01".repeat(65);
+        let prog_sib = try_compile_mini(&siblings, (false, false, false, false, false), false).unwrap();
+        let mut h_sib = TestHook::default();
+        assert!(prog_sib.find_from_with_eval("", 0, &[], &mut h_sib).unwrap().0.is_some());
+        assert_eq!(h_sib.events.len(), 65);
     }
 }
 
