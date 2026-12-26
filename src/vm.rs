@@ -858,8 +858,8 @@ pub struct TiedMap {
 }
 
 impl TiedMap {
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(always)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -2397,6 +2397,14 @@ impl Vm {
         err
     }
 
+    #[inline(always)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+    fn has_live_h_glob(&self) -> bool {
+        self.interner
+            .get("^H")
+            .is_some_and(|s| self.stashes.contains_key(&(SymId::MAIN, s)))
+    }
+
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     fn install_compiled_program(
@@ -2440,19 +2448,19 @@ impl Vm {
             self.subs.reserve(new_subs.len());
             self.subs.extend(new_subs);
         }
-        let has_live_hints = !self.hint_snapshots.is_empty()
-            || self.interner.get("^H").is_some_and(|s| self.stashes.contains_key(&(SymId::MAIN, s)));
+        let has_live_hints = !self.hint_snapshots.is_empty() || self.has_live_h_glob();
         let has_cold = !compiled.utf8_const_strs.is_empty()
             || !compiled.typed_my_classes.is_empty()
             || !compiled.typed_field_checks.is_empty()
             || compiled.data_section.is_some()
             || !compiled.begin_ids.is_empty()
             || compiled.num_hint_slots > 1
-            || compiled.hint_events.len() > 1
             || (compiled.num_hint_slots > 0 && has_live_hints)
-            || !compiled.mentioned_globals.is_empty()
             || (run_check_init && (!compiled.check_ids.is_empty() || !compiled.init_ids.is_empty()));
         if !has_cold {
+            for sub in &mut self.subs[offset as usize..] {
+                sub.hint_ranges.clear();
+            }
             if run_check_init || !is_main {
                 for &eid in &compiled.end_ids {
                     self.end_ids.push(eid + offset);
@@ -2463,6 +2471,28 @@ impl Vm {
                     self.declare_perl_sub_stub(spkg, sname);
                 } else {
                     self.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                }
+            }
+            if !compiled.mentioned_globals.is_empty() {
+                if run_check_init {
+                    for (gpkg, gname) in compiled.mentioned_globals {
+                        if gpkg != SymId::MAIN {
+                            if gname == SymId::EMPTY {
+                                self.get_or_create_glob(gpkg, gname);
+                            } else {
+                                let s = self.interner.resolve(gname);
+                                if !s.is_empty() && !s.starts_with("__perlrs_") {
+                                    self.get_or_create_glob(gpkg, gname);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (gpkg, gname) in compiled.mentioned_globals {
+                        if gpkg != SymId::MAIN && gname == SymId::EMPTY {
+                            self.get_or_create_glob(gpkg, gname);
+                        }
+                    }
                 }
             }
             return Ok((offset, compiled.main_id + offset));
@@ -2523,16 +2553,6 @@ impl Vm {
         if check_typed {
             self.validate_typed_my_classes_at(&compiled.typed_my_classes, Some(0), pkg, &file_only_sub_counts)?;
         }
-        let hint_base = self.hint_snapshots.len() as u32;
-        self.hint_snapshots.resize_with(
-            self.hint_snapshots.len() + compiled.num_hint_slots as usize,
-            || (0, Vec::new()),
-        );
-        for sub in &mut self.subs[offset as usize..] {
-            for (_, slot) in &mut sub.hint_ranges {
-                *slot += hint_base;
-            }
-        }
         if run_check_init || !is_main {
             for &eid in &compiled.end_ids {
                 self.end_ids.push(eid + offset);
@@ -2542,22 +2562,47 @@ impl Vm {
         let mut skip_init_phase = false;
         let mut abort_remaining_begins = false;
         let num_begins = compiled.begin_ids.len();
-        if num_begins > 0 || !compiled.hint_events.is_empty() {
+        let has_live_hints = !self.hint_snapshots.is_empty() || self.has_live_h_glob();
+        if num_begins > 0 || (compiled.num_hint_slots > 0 && has_live_hints) {
+            let hint_base = self.hint_snapshots.len() as u32;
+            self.hint_snapshots.resize_with(
+                self.hint_snapshots.len() + compiled.num_hint_slots as usize,
+                || (0, Vec::new()),
+            );
+            for sub in &mut self.subs[offset as usize..] {
+                for (_, slot) in &mut sub.hint_ranges {
+                    *slot += hint_base;
+                }
+            }
             let mut scope_stack: Vec<(i64, Vec<(String, Value)>)> = Vec::new();
             let mut ran_begins = false;
             for ev in compiled.hint_events {
                 match ev {
                     crate::bytecode::CompileHintEvent::PushScope => {
-                        scope_stack.push(self.snapshot_live_hints());
+                        if self.has_live_h_glob() {
+                            scope_stack.push(self.snapshot_live_hints());
+                        } else {
+                            scope_stack.push((0, Vec::new()));
+                        }
                     }
                     crate::bytecode::CompileHintEvent::PopScope => {
                         if let Some(saved) = scope_stack.pop() {
-                            self.restore_and_release_live_hints(saved);
+                            if saved.0 != 0 || !saved.1.is_empty() || self.has_live_h_glob() {
+                                self.restore_and_release_live_hints(saved);
+                            }
                         }
                     }
                     crate::bytecode::CompileHintEvent::Snapshot(slot) => {
-                        let snap = self.snapshot_live_hints();
-                        self.set_hint_snapshot((hint_base + slot) as usize, snap);
+                        let idx = (hint_base + slot) as usize;
+                        if self.has_live_h_glob()
+                            || self
+                                .hint_snapshots
+                                .get(idx)
+                                .is_some_and(|(b, e)| *b != 0 || !e.is_empty())
+                        {
+                            let snap = self.snapshot_live_hints();
+                            self.set_hint_snapshot(idx, snap);
+                        }
                     }
                     crate::bytecode::CompileHintEvent::RunBegin(i) => {
                         if is_main && !ran_begins {
@@ -2686,10 +2731,16 @@ impl Vm {
                 }
             }
             for saved in scope_stack {
-                self.release_hint_snapshot(saved);
+                if !saved.1.is_empty() {
+                    self.release_hint_snapshot(saved);
+                }
             }
-            if is_main {
+            if is_main && self.has_live_h_glob() {
                 self.clear_live_hints_only();
+            }
+        } else {
+            for sub in &mut self.subs[offset as usize..] {
+                sub.hint_ranges.clear();
             }
         }
         if let (Some(source), Some(data)) = (source_for_data, data_section) {
@@ -2739,15 +2790,17 @@ impl Vm {
                     }
                 }
             }
-            self.run_check_init_phases_cold(
-                compiled.check_ids,
-                compiled.init_ids,
-                offset,
-                file_name,
-                is_main,
-                &mut pending_phase_abort,
-                &mut skip_init_phase,
-            )?;
+            if !compiled.check_ids.is_empty() || !compiled.init_ids.is_empty() {
+                self.run_check_init_phases_cold(
+                    compiled.check_ids,
+                    compiled.init_ids,
+                    offset,
+                    file_name,
+                    is_main,
+                    &mut pending_phase_abort,
+                    &mut skip_init_phase,
+                )?;
+            }
         } else {
             for (gpkg, gname) in compiled.mentioned_globals {
                 if gpkg != SymId::MAIN && gname == SymId::EMPTY {
@@ -4102,7 +4155,7 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn set_perl_sub_at(&mut self, pkg: SymId, name: SymId, func_id: u32, line: u32) {
         let proto_stub_str = self.subs.get(func_id as usize).and_then(|s| {
             if s.ops.len() == 1
@@ -4129,9 +4182,12 @@ impl Vm {
             return;
         }
         if let Some(&gid) = self.stashes.get(&(pkg, name)) {
-            self.warn_perl_redefine_if_needed(pkg, name, func_id, line);
             if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                let has_old_code = g.code.is_some();
                 let (gp, gn) = (g.package, g.name);
+                if has_old_code {
+                    self.warn_perl_redefine_if_needed(pkg, name, func_id, line);
+                }
                 if gn != SymId::EMPTY && (gp != pkg || gn != name) {
                     if let Some(sub) = self.subs.get_mut(func_id as usize) {
                         sub.default_package = gp;
@@ -4142,12 +4198,12 @@ impl Vm {
         }
         if self.subs.get(func_id as usize).map(|s| s.is_const_sub).unwrap_or(false) {
             self.const_subs.insert((pkg, name));
-        } else {
+        } else if !self.const_subs.is_empty() {
             self.const_subs.remove(&(pkg, name));
         }
         if let Some(proto) = self.subs.get(func_id as usize).and_then(|s| s.proto.as_ref()) {
             self.sub_proto_cache.insert((pkg, name), proto.clone());
-        } else {
+        } else if !self.sub_proto_cache.is_empty() {
             self.sub_proto_cache.remove(&(pkg, name));
         }
         let cid = self.heap.alloc(HeapObj::Closure {
@@ -5683,7 +5739,7 @@ impl Vm {
         self.ensure_global_scalar_cell(pkg, short)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn set_sub_val(&mut self, pkg: SymId, name: SymId, code: Value) {
         if name == SymId::DESTROY || name == SymId::AUTOLOAD {
             self.heap.has_any_destroy = true;
@@ -6893,8 +6949,32 @@ impl Vm {
         self.linear_isa(pkg)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn linear_isa(&mut self, pkg: SymId) -> Vec<SymId> {
+        if self.stash_alias_groups.is_empty() && self.interner.resolve(pkg) != "IO::File" {
+            let pkg_has_isa = self.stashes.get(&(pkg, SymId::ISA)).is_some_and(|&gid| {
+                matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.array.is_some())
+            });
+            if !pkg_has_isa {
+                let univ_has_isa = self.stashes.get(&(SymId::UNIVERSAL, SymId::ISA)).is_some_and(|&gid| {
+                    matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.array.is_some())
+                });
+                if !univ_has_isa {
+                    return if pkg == SymId::UNIVERSAL {
+                        vec![SymId::UNIVERSAL]
+                    } else {
+                        vec![pkg, SymId::UNIVERSAL]
+                    };
+                }
+            }
+        }
+        self.linear_isa_cold(pkg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn linear_isa_cold(&mut self, pkg: SymId) -> Vec<SymId> {
         if self.mro_c3_pkgs.contains(&pkg) {
             let mut visiting = FxHashSet::default();
             if let Some(mut order) = self.c3_mro_no_univ(pkg, &mut visiting) {
@@ -7677,10 +7757,43 @@ impl Vm {
         self.exec_func(func_id, args, upvalues, ctx)
     }
 
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+    pub fn drain_destroys(&mut self) {
+        if self.destroy_depth >= 64 {
+            return;
+        }
+        if !self.tied_scalars.is_empty()
+            || !self.tied_arrays.is_empty()
+            || !self.tied_hashes.is_empty()
+        {
+            self.drain_destroys_cold();
+            return;
+        }
+        if self.heap.pending_destroys.is_empty() {
+            return;
+        }
+        if !self.heap.has_any_destroy {
+            while !self.heap.pending_destroys.is_empty() {
+                let batch = std::mem::take(&mut self.heap.pending_destroys);
+                for pending in batch {
+                    if pending.cyclic {
+                        self.heap.finish_destroy(pending);
+                    } else {
+                        self.heap.stats.destroys_run += 1;
+                        self.heap.release_id(pending.id);
+                    }
+                }
+            }
+            return;
+        }
+        self.drain_destroys_cold();
+    }
+
     #[cold]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
-    pub fn drain_destroys(&mut self) {
+    fn drain_destroys_cold(&mut self) {
         if self.destroy_depth >= 64 {
             return;
         }
@@ -9534,6 +9647,11 @@ impl Vm {
                 } else {
                     (None, None, None, None, None)
                 };
+                if co.is_some()
+                    && dst_info.is_some_and(|(_, dn)| dn == SymId::DESTROY || dn == SymId::AUTOLOAD)
+                {
+                    self.heap.has_any_destroy = true;
+                }
                 if io.is_some() { if let Some(id) = old.0 { self.heap.release_id(id); } }
                 if sc.is_some() { if let Some(id) = old.1 { self.heap.release_id(id); } }
                 if ar.is_some() { if let Some(id) = old.2 { self.heap.release_id(id); } }
@@ -9757,6 +9875,9 @@ impl Vm {
             for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
             for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
             self.heap.retain_id(src_gid);
+            if name == SymId::DESTROY || name == SymId::AUTOLOAD {
+                self.heap.has_any_destroy = true;
+            }
             if let Some(old_gid) = self.stashes.insert((pkg, name), src_gid) {
                 self.heap.release_id(old_gid);
             }
@@ -9900,6 +10021,9 @@ impl Vm {
                         }
                     }
                     self.heap.retain_id(target);
+                    if name == SymId::DESTROY || name == SymId::AUTOLOAD {
+                        self.heap.has_any_destroy = true;
+                    }
                     if let Some(old_gid) = self.stashes.insert((pkg, name), target) {
                         self.heap.release_id(old_gid);
                     }
@@ -10195,6 +10319,9 @@ impl Vm {
                 }
                 Some(HeapObj::Glob(_)) => {
                     self.heap.retain_id(id);
+                    if sym == SymId::DESTROY || sym == SymId::AUTOLOAD {
+                        self.heap.has_any_destroy = true;
+                    }
                     if let Some(old_gid) = self.stashes.insert((stash_pkg, sym), id) {
                         self.heap.release_id(old_gid);
                     }
@@ -26740,14 +26867,16 @@ impl Vm {
             None
         };
         let subs_before = self.subs.len();
-        let saved_live_hints = {
+        let saved_live_hints = if !self.hint_snapshots.is_empty() || self.has_live_h_glob() {
             let s = self.snapshot_live_hints();
             if let Some(slot) = self.frame_hint_slot(fidx) {
                 self.apply_hint_snapshot_to_live(slot);
             } else {
                 self.clear_live_hints_only();
             }
-            s
+            Some(s)
+        } else {
+            None
         };
         let mut code = code;
         if !src_is_utf8
@@ -26768,7 +26897,11 @@ impl Vm {
         let compile_res =
             self.compile_eval_str_with_env_utf8_ctx(&code, pkg, &env_names, eval_utf8, eff_ctx);
         self.eval_begin_upvals = prev_eval_upvals;
-        self.restore_and_release_live_hints(saved_live_hints);
+        if let Some(saved) = saved_live_hints {
+            self.restore_and_release_live_hints(saved);
+        } else if self.has_live_h_glob() {
+            self.clear_live_hints_only();
+        }
         match compile_res {
             Ok(eval_fid) => {
                 if let Some(ref ename) = eval_debug_name {
@@ -34354,7 +34487,8 @@ pub fn fast_num_to_val(n: f64) -> Value {
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn fast_val_as_i48(v: Value, heap: &Heap) -> Option<i64> {
     if let Some(i) = v.as_inline_int() {
         return Some(i);
