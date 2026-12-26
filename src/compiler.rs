@@ -18068,6 +18068,29 @@ impl<'a> Compiler<'a> {
             ExprKind::Unary { op: UnOp::Ref, operand } => {
                 self.compile_assign_refalias_cold(operand, rhs, ctx, dst, line)?;
             }
+            ExprKind::Var { sigil: VarSigil::Scalar, name }
+                if !self.cur().bytes_mode
+                    && !self.has_tie
+                    && !self.has_concat_overload
+                    && matches!(
+                        &rhs.kind,
+                        ExprKind::Binary { op: BinOp::Concat, lhs: rlhs, rhs: rrhs }
+                            if matches!(&rlhs.kind, ExprKind::Var { sigil: VarSigil::Scalar, name: rname } if rname == name)
+                                && !expr_mentions_scalar(rrhs, name)
+                    )
+                    && matches!(self.resolve_var_target(VarSigil::Scalar, name), VarResolution::Local(_, false)) =>
+            {
+                let ExprKind::Binary { rhs: rrhs, .. } = &rhs.kind else { unreachable!() };
+                let VarResolution::Local(lr, false) = self.resolve_var_target(VarSigil::Scalar, name) else { unreachable!() };
+                let (b, b_is_temp) = self.eval_scalar_or_local(rrhs)?;
+                self.cur().sub.emit(Op::Concat { dst: lr, a: lr, b }, line);
+                if ctx != Context::Void && dst != lr {
+                    self.cur().sub.emit(Op::Move { dst, src: lr }, line);
+                }
+                if b_is_temp {
+                    self.cur().free_to(b);
+                }
+            }
             _ if self.expr_is_callable_lvalue_lhs(lhs) => {
                 self.compile_lvalue_scalar_assign(lhs, rhs, dst, line)?;
             }
@@ -34884,6 +34907,100 @@ mod re_code_tests {
         assert!(
             !main.ops.iter().any(|op| matches!(op, Op::NewCell { .. })),
             "did not expect NewCell allocation for unwrapped wide utf8-mark literal"
+        );
+    }
+
+    #[test]
+    fn self_concat_assign_emits_inplace_concat() {
+        let var = |n: &str| Expr {
+            kind: ExprKind::Var { sigil: VarSigil::Scalar, name: n.to_owned() },
+            line: 1,
+        };
+        let mk_self_concat = |rrhs: Expr| {
+            let assign = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Assign,
+                    lhs: Box::new(var("y")),
+                    rhs: Box::new(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Concat,
+                            lhs: Box::new(var("y")),
+                            rhs: Box::new(rrhs),
+                        },
+                        line: 1,
+                    }),
+                },
+                line: 1,
+            };
+            mk_program(vec![
+                Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Assign,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(var("y")) },
+                                line: 1,
+                            }),
+                            rhs: Box::new(Expr { kind: ExprKind::Str("".to_owned()), line: 1 }),
+                        },
+                        line: 1,
+                    }),
+                    line: 1,
+                },
+                Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Assign,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(var("c")) },
+                                line: 1,
+                            }),
+                            rhs: Box::new(Expr { kind: ExprKind::Int(65), line: 1 }),
+                        },
+                        line: 1,
+                    }),
+                    line: 1,
+                },
+                Stmt { kind: StmtKind::Expr(assign), line: 1 },
+            ])
+        };
+
+        let chr_call = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr { kind: ExprKind::Bareword("chr".to_owned()), line: 1 }),
+                args: vec![var("c")],
+                filehandle: None,
+            },
+            line: 1,
+        };
+        let mut interner = Interner::new();
+        let compiled = Compiler::new(&mut interner, "test.pl")
+            .compile_program(&mk_self_concat(chr_call), SymId::MAIN)
+            .expect("compile ok");
+        let main = &compiled.subs[compiled.main_id as usize];
+        assert!(
+            main.ops.iter().any(|op| matches!(op, Op::Concat { dst, a, b } if dst == a && dst != b)),
+            "expected in-place Op::Concat {{ dst == a }} for $y = $y . chr($c), got {:?}",
+            main.ops
+        );
+
+        let mutating_rhs = Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::Assign,
+                lhs: Box::new(var("y")),
+                rhs: Box::new(Expr { kind: ExprKind::Str("x".to_owned()), line: 1 }),
+            },
+            line: 1,
+        };
+        let mut interner2 = Interner::new();
+        let compiled2 = Compiler::new(&mut interner2, "test.pl")
+            .compile_program(&mk_self_concat(mutating_rhs), SymId::MAIN)
+            .expect("compile ok");
+        let main2 = &compiled2.subs[compiled2.main_id as usize];
+        assert!(
+            main2.ops.iter().any(|op| matches!(op, Op::Concat { dst, a, .. } if dst != a)),
+            "did not expect in-place Op::Concat when rhs mutates $y, got {:?}",
+            main2.ops
         );
     }
 }
