@@ -78,6 +78,10 @@ pub struct Parser {
     no_warn_refaliasing: bool,
     no_warn_illegalproto: bool,
     no_warn_smartmatch: bool,
+    warn_redefine_on: bool,
+    no_warn_redefine: bool,
+    has_line_file_directive: bool,
+    defined_formats: FxHashSet<String>,
     declared_packages: FxHashSet<String>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
     typed_var_types: FxHashMap<String, (String, usize)>,
@@ -230,6 +234,10 @@ impl Parser {
             no_warn_refaliasing: false,
             no_warn_illegalproto: false,
             no_warn_smartmatch: false,
+            warn_redefine_on: false,
+            no_warn_redefine: false,
+            has_line_file_directive: false,
+            defined_formats: FxHashSet::default(),
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
             typed_var_types: FxHashMap::default(),
@@ -365,6 +373,10 @@ impl Parser {
             no_warn_refaliasing: false,
             no_warn_illegalproto: false,
             no_warn_smartmatch: false,
+            warn_redefine_on: false,
+            no_warn_redefine: false,
+            has_line_file_directive: false,
+            defined_formats: FxHashSet::default(),
             declared_packages: FxHashSet::default(),
             typed_my_classes: Vec::new(),
             typed_var_types: FxHashMap::default(),
@@ -737,6 +749,8 @@ impl Parser {
         let saved_no_warn_refaliasing = self.no_warn_refaliasing;
         let saved_no_warn_illegalproto = self.no_warn_illegalproto;
         let saved_no_warn_smartmatch = self.no_warn_smartmatch;
+        let saved_warn_redefine_on = self.warn_redefine_on;
+        let saved_no_warn_redefine = self.no_warn_redefine;
         let res = (|| {
             self.expect(&TokenKind::LBrace, "'{'")?;
             if self.at(&TokenKind::RBracket) {
@@ -774,6 +788,8 @@ impl Parser {
         self.no_warn_refaliasing = saved_no_warn_refaliasing;
         self.no_warn_illegalproto = saved_no_warn_illegalproto;
         self.no_warn_smartmatch = saved_no_warn_smartmatch;
+        self.warn_redefine_on = saved_warn_redefine_on;
+        self.no_warn_redefine = saved_no_warn_redefine;
         self.block_depth -= 1;
         res
     }
@@ -832,9 +848,6 @@ impl Parser {
             && matches!(self.peek_at(1).kind, TokenKind::LParen)
         {
             self.bump();
-            if !self.no_warn_smartmatch {
-                self.push_experimental_warning("given is experimental", line);
-            }
             self.expect(&TokenKind::LParen, "'('")?;
             let topic = self.parse_expr(0)?;
             self.expect(&TokenKind::RParen, "')'")?;
@@ -903,6 +916,18 @@ impl Parser {
         if let TokenKind::FormatDecl(fb) = self.peek().kind.clone() {
             let (name, body) = *fb;
             self.bump();
+            let fq_fmt = if name.contains("::") {
+                name.clone()
+            } else {
+                format!("{}::{}", self.current_package, name)
+            };
+            if !self.defined_formats.insert(fq_fmt) {
+                if self.warn_redefine_on {
+                    self.push_experimental_warning(&format!("Format {} redefined", name), line);
+                } else if !self.no_warn_redefine {
+                    self.push_format_redefine_if_w_cold(&name, line);
+                }
+            }
             let lines = self.parse_format_body(&body, line)?;
             return Ok(Stmt {
                 kind: StmtKind::FormatDef { name, lines },
@@ -1565,6 +1590,7 @@ impl Parser {
         if let TokenKind::LineFile(fname) = self.peek().kind.clone() {
             self.bump();
             self.current_file = fname.clone();
+            self.has_line_file_directive = true;
             return Ok(Stmt {
                 kind: StmtKind::SetFile(fname),
                 line,
@@ -2333,6 +2359,27 @@ impl Parser {
             user_body
         };
         patch_trailing_empty_label_sub_body_cold(&mut body);
+        if self.has_line_file_directive && !body.is_empty() {
+            let is_const_lit = proto.as_deref() == Some("")
+                && body.len() == 1
+                && matches!(
+                    &body[0].kind,
+                    StmtKind::Expr(e)
+                        if matches!(
+                            e.kind,
+                            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_)
+                        )
+                );
+            if !is_const_lit {
+                body.insert(
+                    0,
+                    Stmt {
+                        kind: StmtKind::SetFile(self.current_file.clone()),
+                        line,
+                    },
+                );
+            }
+        }
         let stmt = Stmt {
             kind: StmtKind::SubDef {
                 name: emit_name,
@@ -3193,7 +3240,13 @@ impl Parser {
                                 self.no_warn_smartmatch = negated;
                                 if n == "all" {
                                     self.no_warn_illegalproto = negated;
+                                    self.warn_redefine_on = !negated;
+                                    self.no_warn_redefine = negated;
                                 }
+                            }
+                            "redefine" => {
+                                self.warn_redefine_on = !negated;
+                                self.no_warn_redefine = negated;
                             }
                             "experimental::declared_refs" => {
                                 self.no_warn_declared_refs = negated;
@@ -3216,6 +3269,11 @@ impl Parser {
                 self.no_warn_refaliasing = true;
                 self.no_warn_illegalproto = true;
                 self.no_warn_smartmatch = true;
+                self.warn_redefine_on = false;
+                self.no_warn_redefine = true;
+            } else {
+                self.warn_redefine_on = true;
+                self.no_warn_redefine = false;
             }
         }
         if let Some(ref ver) = version {
@@ -3676,14 +3734,23 @@ impl Parser {
                 ))
             {
                 let args = self.parse_paren_args()?;
-                lhs = Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(lhs),
-                        args,
-                        filehandle: None,
-                    },
-                    line,
-                };
+                if !args.is_empty()
+                    && matches!(
+                        &lhs.kind,
+                        ExprKind::Var { sigil: VarSigil::Code, name } if name == "CORE::__SUB__"
+                    )
+                {
+                    lhs = self.build_core_sub_call_with_args_cold(args, line);
+                } else {
+                    lhs = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(lhs),
+                            args,
+                            filehandle: None,
+                        },
+                        line,
+                    };
+                }
                 continue;
             }
 
@@ -6311,7 +6378,7 @@ impl Parser {
                 } else {
                     Vec::new()
                 };
-                // Handle subscripting right after `local $h{k}`, `local $a[0]`, or `local %a[1,2]`
+                // Handle subscripting right after `local $h{k}`, `local $a[0]`, `local @a[1,2]`, or `local %a[1,2]`
                 let mut t = target;
                 loop {
                     if self.at(&TokenKind::LBracket) {
@@ -6323,13 +6390,19 @@ impl Parser {
                             ExprKind::Var { sigil: VarSigil::Hash, .. }
                                 | ExprKind::Deref { sigil: VarSigil::Hash, .. }
                         );
-                        t = if is_kv {
+                        let is_slice = is_kv
+                            || matches!(
+                                t.kind,
+                                ExprKind::Var { sigil: VarSigil::Array, .. }
+                                    | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                            );
+                        t = if is_slice {
                             Expr {
                                 kind: ExprKind::Slice {
                                     target: Box::new(t),
                                     indices: Box::new(idx),
                                     is_hash: false,
-                                    is_kv: true,
+                                    is_kv,
                                 },
                                 line,
                             }
@@ -6362,13 +6435,13 @@ impl Parser {
                             ExprKind::Var { sigil: VarSigil::Hash, .. }
                                 | ExprKind::Deref { sigil: VarSigil::Hash, .. }
                         );
-                        t = if is_kv {
+                        t = if is_slice {
                             Expr {
                                 kind: ExprKind::Slice {
                                     target: Box::new(t),
                                     indices: Box::new(key),
                                     is_hash: true,
-                                    is_kv: true,
+                                    is_kv,
                                 },
                                 line,
                             }
@@ -7598,6 +7671,25 @@ impl Parser {
                             line,
                         });
                     }
+                    if trailing_args.is_empty()
+                        && matches!(
+                            block.last().map(|s| &s.kind),
+                            Some(StmtKind::Labeled { .. } | StmtKind::Empty)
+                        )
+                    {
+                        return Ok(Expr {
+                            kind: ExprKind::MethodCall {
+                                invocant: Box::new(Expr {
+                                    kind: ExprKind::DoBlock(block),
+                                    line,
+                                }),
+                                method: MethodName::Static(method_name),
+                                args: Vec::new(),
+                                super_call,
+                            },
+                            line,
+                        });
+                    }
                     let id = self.tmp_counter;
                     self.tmp_counter += 1;
                     let inv_name = format!("__perlrs_ind_inv_{}", id);
@@ -7623,22 +7715,10 @@ impl Parser {
                                     kind: ExprKind::Decl {
                                         kind: DeclKind::My,
                                         target: Box::new(Expr {
-                                            kind: ExprKind::List(vec![
-                                                Expr {
-                                                    kind: ExprKind::Var {
-                                                        sigil: VarSigil::Scalar,
-                                                        name: inv_name.clone(),
-                                                    },
-                                                    line,
-                                                },
-                                                Expr {
-                                                    kind: ExprKind::Var {
-                                                        sigil: VarSigil::Array,
-                                                        name: args_name.clone(),
-                                                    },
-                                                    line,
-                                                },
-                                            ]),
+                                            kind: ExprKind::Var {
+                                                sigil: VarSigil::Array,
+                                                name: args_name.clone(),
+                                            },
                                             line,
                                         }),
                                     },
@@ -7646,6 +7726,61 @@ impl Parser {
                                 }),
                                 rhs: Box::new(Expr {
                                     kind: ExprKind::List(rhs_items),
+                                    line,
+                                }),
+                            },
+                            line,
+                        }),
+                        line,
+                    };
+                    let inv_stmt = Stmt {
+                        kind: StmtKind::Expr(Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Assign,
+                                lhs: Box::new(Expr {
+                                    kind: ExprKind::Decl {
+                                        kind: DeclKind::My,
+                                        target: Box::new(Expr {
+                                            kind: ExprKind::Var {
+                                                sigil: VarSigil::Scalar,
+                                                name: inv_name.clone(),
+                                            },
+                                            line,
+                                        }),
+                                    },
+                                    line,
+                                }),
+                                rhs: Box::new(Expr {
+                                    kind: ExprKind::Ternary {
+                                        cond: Box::new(Expr {
+                                            kind: ExprKind::Var {
+                                                sigil: VarSigil::Array,
+                                                name: args_name.clone(),
+                                            },
+                                            line,
+                                        }),
+                                        then_expr: Box::new(Expr {
+                                            kind: ExprKind::Call {
+                                                callee: Box::new(Expr {
+                                                    kind: ExprKind::Bareword("shift".to_owned()),
+                                                    line,
+                                                }),
+                                                args: vec![Expr {
+                                                    kind: ExprKind::Var {
+                                                        sigil: VarSigil::Array,
+                                                        name: args_name.clone(),
+                                                    },
+                                                    line,
+                                                }],
+                                                filehandle: None,
+                                            },
+                                            line,
+                                        }),
+                                        else_expr: Box::new(Expr {
+                                            kind: ExprKind::Str(String::new()),
+                                            line,
+                                        }),
+                                    },
                                     line,
                                 }),
                             },
@@ -7678,7 +7813,7 @@ impl Parser {
                         line,
                     };
                     return Ok(Expr {
-                        kind: ExprKind::DoBlock(vec![assign_stmt, call_stmt]),
+                        kind: ExprKind::DoBlock(vec![assign_stmt, inv_stmt, call_stmt]),
                         line,
                     });
                 }
@@ -9584,6 +9719,10 @@ impl Parser {
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_illegalproto: self.no_warn_illegalproto,
             no_warn_smartmatch: self.no_warn_smartmatch,
+            warn_redefine_on: self.warn_redefine_on,
+            no_warn_redefine: self.no_warn_redefine,
+            has_line_file_directive: self.has_line_file_directive,
+            defined_formats: FxHashSet::default(),
             declared_packages: self.declared_packages.clone(),
             typed_my_classes: Vec::new(),
             typed_var_types: FxHashMap::default(),
@@ -9654,6 +9793,10 @@ impl Parser {
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_illegalproto: self.no_warn_illegalproto,
             no_warn_smartmatch: self.no_warn_smartmatch,
+            warn_redefine_on: self.warn_redefine_on,
+            no_warn_redefine: self.no_warn_redefine,
+            has_line_file_directive: self.has_line_file_directive,
+            defined_formats: FxHashSet::default(),
             declared_packages: self.declared_packages.clone(),
             typed_my_classes: Vec::new(),
             typed_var_types: FxHashMap::default(),
@@ -11036,6 +11179,127 @@ impl Parser {
             },
             line,
         });
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn push_format_redefine_if_w_cold(&mut self, name: &str, line: u32) {
+        let warn_stmt = Stmt {
+            kind: StmtKind::If {
+                cond: Box::new(Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Scalar,
+                        name: "\x17".to_owned(),
+                    },
+                    line,
+                }),
+                then_block: vec![Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("warn".to_owned()),
+                                line,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str(format!("Format {} redefined", name)),
+                                line,
+                            }],
+                            filehandle: None,
+                        },
+                        line,
+                    }),
+                    line,
+                }],
+                elsifs: Vec::new(),
+                else_block: None,
+            },
+            line,
+        };
+        self.pending_begin_stmts.push(Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body: vec![warn_stmt],
+            },
+            line,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn build_core_sub_call_with_args_cold(&mut self, args: Vec<Expr>, line: u32) -> Expr {
+        let id = self.tmp_counter;
+        self.tmp_counter += 1;
+        let args_name = format!("__perlrs_csub_args_{}", id);
+        let assign_stmt = Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Assign,
+                    lhs: Box::new(Expr {
+                        kind: ExprKind::Decl {
+                            kind: DeclKind::My,
+                            target: Box::new(Expr {
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Array,
+                                    name: args_name.clone(),
+                                },
+                                line,
+                            }),
+                        },
+                        line,
+                    }),
+                    rhs: Box::new(Expr {
+                        kind: ExprKind::List(args),
+                        line,
+                    }),
+                },
+                line,
+            }),
+            line,
+        };
+        let check_stmt = Stmt {
+            kind: StmtKind::If {
+                cond: Box::new(Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Array,
+                        name: args_name,
+                    },
+                    line,
+                }),
+                then_block: vec![Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("die".to_owned()),
+                                line,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str("Too many arguments for __SUB__".to_owned()),
+                                line,
+                            }],
+                            filehandle: None,
+                        },
+                        line,
+                    }),
+                    line,
+                }],
+                elsifs: Vec::new(),
+                else_block: None,
+            },
+            line,
+        };
+        let ret_stmt = Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Bareword("CORE::__SUB__".to_owned()),
+                line,
+            }),
+            line,
+        };
+        Expr {
+            kind: ExprKind::DoBlock(vec![assign_stmt, check_stmt, ret_stmt]),
+            line,
+        }
     }
 
     #[cold]

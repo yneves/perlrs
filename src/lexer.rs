@@ -3040,8 +3040,19 @@ impl Lexer {
             }
         }
 
-        // Capture __DATA__ / __END__
-        if word == "__DATA__" || word == "__END__" {
+        // Capture __DATA__ / __END__ / CORE::__DATA__ / CORE::__END__
+        let is_data_end_kw = !after_arrow
+            && !after_sub
+            && (word == "CORE::__DATA__"
+                || word == "CORE::__END__"
+                || ((word == "__DATA__" || word == "__END__") && {
+                    let mut p = self.pos;
+                    while matches!(self.chars.get(p), Some(' ' | '\t')) {
+                        p += 1;
+                    }
+                    !(self.chars.get(p) == Some(&'=') && self.chars.get(p + 1) == Some(&'>'))
+                }));
+        if is_data_end_kw {
             while let Some(c) = self.bump() {
                 if c == '\n' {
                     break;
@@ -4690,7 +4701,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 }
                 'e' => lit.push('\x1b'),
                 '0'..='7' => {
-                    if in_regex && chars[i] != '0' {
+                    if in_regex {
                         lit.push('\\');
                         lit.push(chars[i]);
                     } else {
@@ -4730,7 +4741,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                                 }
                             } else if let Some(ch) = lookup_unicode_char_name(trimmed) {
                                 if in_regex {
-                                    lit.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                    lit.push_str(&format!("\\N{{U+{:02X}}}", ch as u32));
                                 } else {
                                     lit.push(ch);
                                 }
@@ -4747,7 +4758,9 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     }
                 }
                 'o' => {
-                    if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    if in_regex {
+                        lit.push_str("\\o");
+                    } else if i + 1 < chars.len() && chars[i + 1] == '{' {
                         let start = i + 2;
                         let mut end = start;
                         while end < chars.len() && chars[end] != '}' {
@@ -4784,9 +4797,6 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         }
                         i = end;
                     } else {
-                        if in_regex {
-                            lit.push('\\');
-                        }
                         lit.push('o');
                     }
                 }
