@@ -131,17 +131,51 @@ fn des_key_schedule(key64: u64) -> [u64; 16] {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn perl_first_bytes<const N: usize>(s: &str) -> ([u8; N], usize) {
+    let mut out = [0u8; N];
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(N);
+        out[..n].copy_from_slice(&bytes[..n]);
+        return (out, n);
+    }
+    let mut n = 0usize;
+    for c in s.chars() {
+        if n >= N {
+            break;
+        }
+        let u = c as u32;
+        if u <= 0xFF {
+            out[n] = u as u8;
+            n += 1;
+        } else {
+            let mut buf = [0u8; 4];
+            for &b in c.encode_utf8(&mut buf).as_bytes() {
+                if n >= N {
+                    break;
+                }
+                out[n] = b;
+                n += 1;
+            }
+        }
+    }
+    (out, n)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_crypt(plaintext: &str, salt: &str) -> String {
-    let sb = salt.as_bytes();
-    let s0 = sb.first().copied().unwrap_or(b'.');
-    let s1 = sb.get(1).copied().unwrap_or(b'.');
+    let (sb, slen) = perl_first_bytes::<2>(salt);
+    let s0 = if slen >= 1 { sb[0] } else { b'.' };
+    let s1 = if slen >= 2 { sb[1] } else { b'.' };
     let salt_bits: u32 = crypt_a64_val(s0) | (crypt_a64_val(s1) << 6);
 
     // Pack first 8 bytes of plaintext (low 7 bits of each byte, MSB-aligned in each octet)
-    let pb = plaintext.as_bytes();
+    let (pb, plen) = perl_first_bytes::<8>(plaintext);
     let mut key64 = 0u64;
     for i in 0..8 {
-        let b = pb.get(i).copied().unwrap_or(0);
+        let b = if i < plen { pb[i] } else { 0 };
         key64 |= ((b & 0x7F) as u64) << (57 - i * 8);
     }
     let subkeys = des_key_schedule(key64);
@@ -1488,7 +1522,7 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                             rendered.push_str(&" ".repeat(width));
                         } else {
                             any_nonblank_field = true;
-                            let num = parse_perl_num_prefix(raw_val.trim());
+                            let num = parse_perl_num_prefix(&raw_val);
                             let formatted = format_perl_numeric(num, width, dot_pos, zero_pad);
                             rendered.push_str(&formatted);
                         }
@@ -1550,7 +1584,7 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                             for _ in 0..pad {
                                 rendered.push(' ');
                             }
-                            pad
+                            0
                         } else {
                             let mut cell: Vec<char> = Vec::with_capacity(total_width);
                             let clipped: Vec<char> = raw_val.chars().take(total_width).collect();
@@ -1570,7 +1604,11 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
                             0
                         }
                     } else {
-                        let display_val: String = raw_val.chars().take(total_width).collect();
+                        let display_val: String = if is_fill {
+                            raw_val
+                        } else {
+                            raw_val.chars().take(total_width).collect()
+                        };
                         let len = display_val.chars().count();
                         let pad = total_width.saturating_sub(len);
                         match align {
@@ -1640,14 +1678,57 @@ pub fn format_picture(picture: &str, values: &mut [String]) -> String {
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_perl_num_prefix(s: &str) -> f64 {
-    if let Ok(v) = s.parse::<f64>() {
-        return v;
+    let mut bytes = s.as_bytes();
+    while let Some(&b) = bytes.first() {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
     }
-    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return 0.0;
+    }
     let mut i = 0usize;
-    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+    let neg = if bytes[i] == b'-' {
         i += 1;
+        true
+    } else if bytes[i] == b'+' {
+        i += 1;
+        false
+    } else {
+        false
+    };
+    let rest = &bytes[i..];
+    if rest.len() >= 3 {
+        if rest[..3].eq_ignore_ascii_case(b"inf") {
+            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        }
+        if rest[..3].eq_ignore_ascii_case(b"nan") {
+            return f64::NAN;
+        }
     }
+    if rest.len() >= 4
+        && (rest[..4].eq_ignore_ascii_case(b"qnan") || rest[..4].eq_ignore_ascii_case(b"snan"))
+    {
+        return f64::NAN;
+    }
+    if let Some(tail) = rest.strip_prefix(b"1.#").or_else(|| rest.strip_prefix(b"1#")) {
+        if tail.len() >= 3 {
+            if tail[..3].eq_ignore_ascii_case(b"inf") {
+                return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+            }
+            if tail[..3].eq_ignore_ascii_case(b"ind") || tail[..3].eq_ignore_ascii_case(b"nan") {
+                return f64::NAN;
+            }
+        }
+        if tail.len() >= 4
+            && (tail[..4].eq_ignore_ascii_case(b"qnan") || tail[..4].eq_ignore_ascii_case(b"snan"))
+        {
+            return f64::NAN;
+        }
+    }
+    let start = i;
     let mut has_digit = false;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
         has_digit = true;
@@ -1660,29 +1741,41 @@ fn parse_perl_num_prefix(s: &str) -> f64 {
             i += 1;
         }
     }
-    if has_digit && i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        let exp_start = i;
-        i += 1;
-        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-            i += 1;
-        }
-        let mut exp_digits = false;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            exp_digits = true;
-            i += 1;
-        }
-        if !exp_digits {
-            i = exp_start;
-        }
-    }
     if !has_digit {
         return 0.0;
     }
-    s[..i].parse::<f64>().unwrap_or(0.0)
+    let mut end = i;
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            end = j;
+        }
+    }
+    let num_str = unsafe { std::str::from_utf8_unchecked(&bytes[start..end]) };
+    let val = num_str.parse::<f64>().unwrap_or(0.0);
+    if neg { -val } else { val }
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_perl_numeric(num: f64, width: usize, dot_pos: Option<usize>, zero_pad: bool) -> String {
+    if num.is_nan() {
+        if width <= 3 {
+            return "nan"[..width].to_owned();
+        }
+        let mut out = String::with_capacity(width);
+        for _ in 0..(width - 3) {
+            out.push(' ');
+        }
+        out.push_str("nan");
+        return out;
+    }
     if !num.is_finite() || num.abs() >= 1e30 {
         return "#".repeat(width);
     }
@@ -1762,15 +1855,16 @@ fn take_fill_chunk_and_advance(slot: &mut String, width: usize) -> (String, bool
         *slot = String::new();
         return (chunk, false);
     }
-    // Search backward from width for whitespace or '-' break
+    // Search backward from width for whitespace or '-' break.
+    // Perl 5 allows a break character '-' at `chars[width]` itself (extending the chunk by 1 char).
     let mut break_idx = None;
-    for idx in (1..=width).rev() {
-        if matches!(chars[idx], ' ' | '\t' | '\n' | '\r') {
+    for idx in (0..=width).rev() {
+        if idx > 0 && matches!(chars[idx], ' ' | '\t' | '\n' | '\r') {
             break_idx = Some((idx, idx + 1));
             break;
         }
-        if chars[idx - 1] == '-' {
-            break_idx = Some((idx, idx));
+        if chars[idx] == '-' {
+            break_idx = Some((idx + 1, idx + 1));
             break;
         }
     }

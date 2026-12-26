@@ -320,8 +320,19 @@ impl Value {
                 Some(HeapObj::BigInt(i)) => *i as f64,
                 Some(HeapObj::ScalarCell(inner)) => inner.to_f64(heap),
                 Some(HeapObj::Ref(t)) => t.0 as f64 + (0x1000_0000 as f64),
-                Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as f64 + (0x1000_0000 as f64),
-                Some(HeapObj::Regex(_)) | Some(HeapObj::Glob(_)) => 0.0,
+                Some(HeapObj::WeakRef(t, gen)) => {
+                    if heap.is_alive_gen(*t, *gen) {
+                        t.0 as f64 + (0x1000_0000 as f64)
+                    } else {
+                        0.0
+                    }
+                }
+                Some(
+                    HeapObj::Regex(_)
+                    | HeapObj::Glob(_)
+                    | HeapObj::LvalueElem { .. }
+                    | HeapObj::LvalueSubstr { .. },
+                ) => 0.0,
                 // References numify to their address/id in Perl 5
                 Some(_) => id.0 as f64 + (0x1000_0000 as f64),
             };
@@ -350,11 +361,30 @@ impl Value {
                 None => 0,
                 Some(HeapObj::Str(s)) => perl_str_to_i64(s),
                 Some(HeapObj::DualVar { iv, num, .. }) => iv.unwrap_or_else(|| float_to_i64(*num)),
-                Some(HeapObj::BigInt(i)) => *i as i64,
+                Some(HeapObj::BigInt(i)) => {
+                    if *i < i64::MIN as i128 {
+                        i64::MIN
+                    } else if *i > u64::MAX as i128 {
+                        -1
+                    } else {
+                        *i as i64
+                    }
+                }
                 Some(HeapObj::ScalarCell(inner)) => inner.to_i64(heap),
                 Some(HeapObj::Ref(t)) => t.0 as i64 + 0x1000_0000,
-                Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => t.0 as i64 + 0x1000_0000,
-                Some(HeapObj::Regex(_)) | Some(HeapObj::Glob(_)) => 0,
+                Some(HeapObj::WeakRef(t, gen)) => {
+                    if heap.is_alive_gen(*t, *gen) {
+                        t.0 as i64 + 0x1000_0000
+                    } else {
+                        0
+                    }
+                }
+                Some(
+                    HeapObj::Regex(_)
+                    | HeapObj::Glob(_)
+                    | HeapObj::LvalueElem { .. }
+                    | HeapObj::LvalueSubstr { .. },
+                ) => 0,
                 Some(_) => id.0 as i64 + 0x1000_0000,
             };
         }
@@ -397,8 +427,19 @@ impl Value {
                 }
                 Some(HeapObj::ScalarCell(inner)) => inner.to_u64(heap),
                 Some(HeapObj::Ref(t)) => (t.0 as u64).wrapping_add(0x1000_0000),
-                Some(HeapObj::WeakRef(t, gen)) if heap.is_alive_gen(*t, *gen) => (t.0 as u64).wrapping_add(0x1000_0000),
-                Some(HeapObj::Regex(_)) | Some(HeapObj::Glob(_)) => 0,
+                Some(HeapObj::WeakRef(t, gen)) => {
+                    if heap.is_alive_gen(*t, *gen) {
+                        (t.0 as u64).wrapping_add(0x1000_0000)
+                    } else {
+                        0
+                    }
+                }
+                Some(
+                    HeapObj::Regex(_)
+                    | HeapObj::Glob(_)
+                    | HeapObj::LvalueElem { .. }
+                    | HeapObj::LvalueSubstr { .. },
+                ) => 0,
                 Some(_) => (id.0 as u64).wrapping_add(0x1000_0000),
             };
         }
@@ -544,6 +585,7 @@ impl Value {
                 Some(HeapObj::DualVar { iv: Some(i), .. }) => Some(*i),
                 Some(HeapObj::Str(s)) => parse_exact_i64_bytes(s.as_bytes()),
                 Some(HeapObj::ScalarCell(inner)) => inner.as_exact_i64(heap),
+                Some(HeapObj::WeakRef(t, gen)) if !heap.is_alive_gen(*t, *gen) => Some(0),
                 _ => None,
             };
         }
@@ -568,6 +610,7 @@ impl Value {
                 Some(HeapObj::DualVar { iv: Some(i), .. }) => Some(*i as i128),
                 Some(HeapObj::Str(s)) => parse_exact_i128_bytes(s.as_bytes()),
                 Some(HeapObj::ScalarCell(inner)) => inner.as_exact_i128(heap),
+                Some(HeapObj::WeakRef(t, gen)) if !heap.is_alive_gen(*t, *gen) => Some(0),
                 _ => None,
             };
         }
@@ -576,8 +619,38 @@ impl Value {
 }
 
 #[inline]
+fn is_perl_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+#[inline]
+fn trim_start_perl_ws(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if is_perl_ascii_ws(first) {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+#[inline]
+fn trim_perl_ws(b: &[u8]) -> &[u8] {
+    let mut b = trim_start_perl_ws(b);
+    while let Some(&last) = b.last() {
+        if is_perl_ascii_ws(last) {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+#[inline]
 fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
-    let b = bytes.trim_ascii();
+    let b = trim_perl_ws(bytes);
     if b.is_empty() {
         return None;
     }
@@ -614,7 +687,7 @@ fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
 
 #[inline]
 fn parse_exact_i64_bytes(bytes: &[u8]) -> Option<i64> {
-    let b = bytes.trim_ascii();
+    let b = trim_perl_ws(bytes);
     if b.is_empty() {
         return None;
     }
@@ -665,36 +738,25 @@ impl Value {
 }
 
 #[inline]
-fn float_to_i64(f: f64) -> i64 {
+fn float_to_u64(f: f64) -> u64 {
     if f.is_nan() {
         0
-    } else if f >= i64::MAX as f64 {
-        i64::MAX
-    } else if f <= i64::MIN as f64 {
-        i64::MIN
-    } else {
-        f as i64
-    }
-}
-
-#[inline]
-fn float_to_u64(f: f64) -> u64 {
-    if !f.is_finite() {
-        return if f.is_sign_positive() && f.is_infinite() {
-            u64::MAX
-        } else {
-            0
-        };
-    }
-    if f >= 0.0 {
+    } else if f >= 0.0 {
         if f >= 18446744073709551616.0 {
             u64::MAX
         } else {
             f as u64
         }
+    } else if f <= i64::MIN as f64 {
+        i64::MIN as u64
     } else {
-        float_to_i64(f) as u64
+        (f as i64) as u64
     }
+}
+
+#[inline]
+fn float_to_i64(f: f64) -> i64 {
+    float_to_u64(f) as i64
 }
 
 /// Extract an exact integer prefix `(neg, unsigned_value)` when the string starts with
@@ -702,7 +764,7 @@ fn float_to_u64(f: f64) -> u64 {
 /// or `#` (which may denote floats, exponents, or `1#INF`/`1#IND`).
 #[inline]
 fn parse_perl_int_prefix(s: &str) -> Option<(bool, u64)> {
-    let bytes = s.trim_start().as_bytes();
+    let bytes = trim_start_perl_ws(s.as_bytes());
     if bytes.is_empty() {
         return Some((false, 0));
     }
@@ -747,21 +809,7 @@ fn parse_perl_int_prefix(s: &str) -> Option<(bool, u64)> {
 
 #[inline]
 fn perl_str_to_i64(s: &str) -> i64 {
-    if let Some((neg, u)) = parse_perl_int_prefix(s) {
-        if neg {
-            if u >= (i64::MIN as u64) {
-                return i64::MIN;
-            }
-            return (u as i64).wrapping_neg();
-        }
-        return u as i64;
-    }
-    let f = perl_str_to_f64(s);
-    if f.is_finite() {
-        float_to_i64(f)
-    } else {
-        0
-    }
+    perl_str_to_u64(s) as i64
 }
 
 #[inline]
@@ -774,6 +822,20 @@ fn perl_str_to_u64(s: &str) -> u64 {
             return (u as i64).wrapping_neg() as u64;
         }
         return u;
+    }
+    let bytes = trim_start_perl_ws(s.as_bytes());
+    if bytes.is_empty() {
+        return 0;
+    }
+    let (neg, rest) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else if bytes[0] == b'+' {
+        (false, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if parse_perl_special_f64_prefix(rest, neg).is_some() {
+        return 0;
     }
     float_to_u64(perl_str_to_f64(s))
 }
@@ -1000,7 +1062,7 @@ fn is_perl_special_f64_exact(rest: &[u8]) -> bool {
 /// Skips leading whitespace, parses optional sign, digits, decimal, and exponent.
 /// Special strings "inf", "infinity", "nan" are recognized case-insensitively.
 pub fn perl_str_to_f64(s: &str) -> f64 {
-    let bytes = s.trim_start().as_bytes();
+    let bytes = trim_start_perl_ws(s.as_bytes());
     if bytes.is_empty() {
         return 0.0;
     }
@@ -1056,7 +1118,7 @@ pub fn perl_str_to_f64(s: &str) -> f64 {
 
 /// Classic Perl `Scalar::Util::looks_like_number` semantics for strings.
 pub fn perl_looks_like_number(s: &str) -> bool {
-    let bytes = s.trim().as_bytes();
+    let bytes = trim_perl_ws(s.as_bytes());
     if bytes.is_empty() {
         return false;
     }
