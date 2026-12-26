@@ -17,7 +17,7 @@ use crate::bytecode::{warn_flags, Context, Op};
 use crate::gc::{GcId, GlobObj, HeapObj, IoInner, IoObj, PerlHash};
 use crate::intern::SymId;
 use crate::value::Value;
-use crate::vm::{NativeFn, Vm, VmResult};
+use crate::vm::{NativeFn, SubEntry, Vm, VmResult};
 
 static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1309,7 +1309,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                         } else {
                             eval { $code->(@args) };
                             $err = $@ if defined($@) && $@ ne '';
-                            $self->{res} = [];
+                            $self->{res} = [ undef ];
                         }
                     }
                     threads::_restore_state();
@@ -1348,11 +1348,13 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     $self->{joined} = 1;
                     $self->{state} = 'joined';
                     delete $THREADS{$self->{tid}};
-                    return if $self->{ctx} eq 'void';
-                    if ($self->{ctx} eq 'list') {
-                        return wantarray ? @{$self->{res}} : (@{$self->{res}} ? $self->{res}[-1] : undef);
+                    if (wantarray) {
+                        return @{$self->{res}};
                     }
-                    return wantarray ? @{$self->{res}} : $self->{res}[0];
+                    if ($self->{ctx} eq 'list') {
+                        return @{$self->{res}} ? $self->{res}[-1] : undef;
+                    }
+                    return $self->{res}[0];
                 }
 
                 sub _detach_impl {
@@ -5106,13 +5108,40 @@ fn warnings_noop(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Val
     Ok(Value::ONE)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn effective_caller_warnings_mask(vm: &Vm, depth: usize) -> u32 {
+    let mut mask = vm.caller_warnings_mask(depth);
+    if (mask & !warn_flags::SPECIAL_BITS) == 0 {
+        if let Some(idx) = vm.frames.len().checked_sub(1 + depth) {
+            let f = &vm.frames[idx];
+            if let Some(sub) = vm.subs.get(f.func_id as usize) {
+                if sub.is_eval
+                    && !sub.uses_warnings
+                    && (sub.warnings_mask & !warn_flags::SPECIAL_BITS) != 0
+                {
+                    let ip = (f.ip as usize).min(sub.ops.len());
+                    let had_explicit_set = sub.ops[..ip]
+                        .iter()
+                        .any(|op| matches!(op, Op::SetWarnings { .. }));
+                    if !had_explicit_set {
+                        mask |= sub.warnings_mask;
+                    }
+                }
+            }
+        }
+    }
+    mask
+}
+
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn warnings_enabled(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let cat = args
         .first()
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_else(|| "all".to_owned());
-    let mask = vm.caller_warnings_mask(0);
+    let mask = effective_caller_warnings_mask(vm, 0);
     if cat == "reserved" {
         let on = (mask & warn_flags::SYNTAX) != 0
             && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
@@ -5130,7 +5159,7 @@ fn warnings_enabled_at(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_else(|| "all".to_owned());
     let depth = args.get(1).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
-    let mask = vm.caller_warnings_mask(depth);
+    let mask = effective_caller_warnings_mask(vm, depth);
     if cat == "reserved" {
         let on = (mask & warn_flags::SYNTAX) != 0
             && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
@@ -8784,6 +8813,9 @@ fn threads_call_impl_with_prune(
     vm.heap.retain(callee);
     let res = vm.call_value(callee, args, ctx);
     vm.heap.release(callee);
+    if res.is_ok() && ctx == Context::List && impl_name == "_join_impl" {
+        vm.list_written = true;
+    }
     res
 }
 
@@ -9711,16 +9743,18 @@ fn overload_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
         let cat = args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
         let handler = args[i + 1];
         if let Some(bit) = overload_const_bit(&cat) {
-            h_bits |= bit | 0x0002_0000;
-            vm.heap.retain(handler);
-            let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                m.insert(cat, handler)
-            } else {
-                vm.heap.release(handler);
-                None
-            };
-            if let Some(ov) = old {
-                vm.heap.release(ov);
+            if handler.is_defined(&vm.heap) {
+                h_bits |= bit | 0x0002_0000;
+                vm.heap.retain(handler);
+                let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                    m.insert(cat, handler)
+                } else {
+                    vm.heap.release(handler);
+                    None
+                };
+                if let Some(ov) = old {
+                    vm.heap.release(ov);
+                }
             }
         }
         i += 2;
@@ -9831,8 +9865,27 @@ fn overload_method(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         return Ok(Value::UNDEF);
     };
     let mro = vm.linear_isa(pkg);
-    for cls in mro {
+    for &cls in &mro {
         if let Some(&h) = vm.overloads.get(&(cls, op.clone())) {
+            if h.as_heap()
+                .and_then(|id| vm.heap.get(id))
+                .is_some_and(|o| matches!(o, HeapObj::Closure { .. }))
+            {
+                vm.heap.retain(h);
+                return Ok(h);
+            }
+            if h.is_defined(&vm.heap) {
+                let mname = h.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                if !mname.is_empty() {
+                    let msym = vm.interner.intern(&mname);
+                    for &mcls in &mro {
+                        if let Some(cv) = vm.find_sub_in_pkg(mcls, msym) {
+                            vm.heap.retain(cv);
+                            return Ok(cv);
+                        }
+                    }
+                }
+            }
             vm.heap.retain(h);
             return Ok(h);
         }
@@ -10274,7 +10327,7 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                     .map(|(_, f, l)| (f, l))
                     .unwrap_or_else(|| ("-".to_owned(), 0))
             };
-            let wmask = vm.caller_warnings_mask(0);
+            let wmask = effective_caller_warnings_mask(vm, 0);
             let misc_warn_on = (wmask & warn_flags::MISC) != 0 && (wmask & warn_flags::MISC_OFF) == 0;
             let proto_warn_on = (wmask & warn_flags::PROTOTYPE_OFF) == 0;
 
@@ -10384,7 +10437,46 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                             });
                             if !negated {
                                 if !was_const {
-                                    if misc_warn_on {
+                                    let is_anon = match vm.heap.get(tid) {
+                                        Some(HeapObj::Closure { func_id, .. })
+                                            if (*func_id & 0x8000_0000) == 0 =>
+                                        {
+                                            vm.subs
+                                                .get(*func_id as usize)
+                                                .is_some_and(|s| s.name == SymId::EMPTY)
+                                        }
+                                        _ => false,
+                                    };
+                                    if is_anon {
+                                        vm.heap.retain(svref);
+                                        let saved_list = std::mem::take(&mut vm.list_buf);
+                                        let saved_lw = vm.list_written;
+                                        let res = vm.call_value(svref, Vec::new(), Context::List);
+                                        let items = std::mem::take(&mut vm.list_buf);
+                                        vm.list_buf = saved_list;
+                                        vm.list_written = saved_lw;
+                                        vm.heap.release(svref);
+                                        let rv = res?;
+                                        vm.heap.release(rv);
+                                        let entry = if items.len() == 1 {
+                                            SubEntry::Constant(items.into_iter().next().unwrap())
+                                        } else {
+                                            SubEntry::ConstantList(items)
+                                        };
+                                        let new_idx = vm.native_entries.len();
+                                        vm.native_entries.push(entry);
+                                        let new_fid = 0x8000_0000 | (new_idx as u32);
+                                        let mut old_upvals = Vec::new();
+                                        if let Some(HeapObj::Closure { func_id, upvalues, .. }) =
+                                            vm.heap.get_mut(tid)
+                                        {
+                                            *func_id = new_fid;
+                                            old_upvals = std::mem::take(upvalues);
+                                        }
+                                        for uid in old_upvals {
+                                            vm.heap.release_id(uid);
+                                        }
+                                    } else if misc_warn_on {
                                         vm.emit_runtime_warning(format!(
                                             "Useless use of attribute \"const\" at {} line {}.\n",
                                             file, line
@@ -10469,9 +10561,29 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                 let mut had_handler = false;
                 let bad: Vec<String> = if !home_pkg_str.is_empty() {
                     let start_pkg = vm.interner.intern(&home_pkg_str);
-                    if let Some(method) = attributes_find_mro_method(vm, start_pkg, &modify_name) {
+                    let mut dispatch_pkg = start_pkg;
+                    let mut method_opt = attributes_find_mro_method(vm, start_pkg, &modify_name);
+                    if method_opt.is_none() && reftype == "CODE" {
+                        if let Some(HeapObj::Closure { package, func_id, .. }) = vm.heap.get(tid) {
+                            let cv_pkg = if (*func_id & 0x8000_0000) == 0 && *func_id != u32::MAX {
+                                vm.subs
+                                    .get(*func_id as usize)
+                                    .map(|s| s.package)
+                                    .unwrap_or(*package)
+                            } else {
+                                *package
+                            };
+                            if cv_pkg != start_pkg {
+                                if let Some(m) = attributes_find_mro_method(vm, cv_pkg, &modify_name) {
+                                    dispatch_pkg = cv_pkg;
+                                    method_opt = Some(m);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(method) = method_opt {
                         had_handler = true;
-                        let pkg_val = vm.heap.alloc_str(home_pkg_str.clone());
+                        let pkg_val = vm.heap.alloc_str(vm.interner.resolve(dispatch_pkg).to_owned());
                         vm.heap.retain(svref);
                         vm.heap.retain(method);
                         let mut call_args = Vec::with_capacity(unhandled.len() + 2);
