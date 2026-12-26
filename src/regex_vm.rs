@@ -2166,7 +2166,7 @@ enum MiniInst {
     VerbPrune,
     VerbCommit,
     VerbThen,
-    VerbSkip,
+    VerbSkip(Option<u32>),
     VerbMark(u32),
     CodeEval { idx: u32, is_postponed: bool },
     CondCode { idx: u32, no_pc: usize },
@@ -2419,7 +2419,7 @@ fn measure_mini_len(insts: &[MiniInst], start: usize, end: usize) -> (usize, Opt
             | MiniInst::VerbPrune
             | MiniInst::VerbCommit
             | MiniInst::VerbThen
-            | MiniInst::VerbSkip
+            | MiniInst::VerbSkip(_)
             | MiniInst::VerbMark(_)
             | MiniInst::CodeEval { is_postponed: false, .. }
             | MiniInst::Match => {
@@ -2563,7 +2563,7 @@ fn measure_mini_max_chars(insts: &[MiniInst], start: usize, end: usize) -> Optio
             | MiniInst::VerbPrune
             | MiniInst::VerbCommit
             | MiniInst::VerbThen
-            | MiniInst::VerbSkip
+            | MiniInst::VerbSkip(_)
             | MiniInst::VerbMark(_)
             | MiniInst::CodeEval { is_postponed: false, .. }
             | MiniInst::Match => {
@@ -3109,8 +3109,12 @@ impl<'a> MiniCompiler<'a> {
                     })));
                 }
                 "punct" => {
+                    for c in 0u8..=127u8 {
+                        if c.is_ascii_punctuation() {
+                            sub_tbl[c as usize] = true;
+                        }
+                    }
                     atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::P, false));
-                    atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::S, false));
                 }
                 "space" => atoms.push(MiniClassAtom::Shorthand(b's')),
                 "upper" => atoms.push(MiniClassAtom::UnicodeProp(MiniPropKind::Uppercase, false)),
@@ -4039,7 +4043,7 @@ impl<'a> MiniCompiler<'a> {
                         };
                         if is_valid_posix_name(pname) {
                             if cur.perl_d && pname != "ascii"
-                                || (!cur.ascii_a && pname == "cntrl")
+                                || (!cur.ascii_a && matches!(pname, "cntrl" | "punct"))
                             {
                                 let pos_cls = self.build_posix_class(
                                     pname,
@@ -4634,7 +4638,8 @@ impl<'a> MiniCompiler<'a> {
                     out.push(MiniInst::VerbThen);
                 }
                 "SKIP" => {
-                    out.push(MiniInst::VerbSkip);
+                    let target = arg.map(|name| self.intern_mark(name));
+                    out.push(MiniInst::VerbSkip(target));
                 }
                 _ => return None,
             }
@@ -4781,7 +4786,7 @@ impl<'a> MiniCompiler<'a> {
                         if n == 0 {
                             return None;
                         }
-                        self.num_caps + n
+                        self.num_caps.checked_add(n)?
                     };
                     return Some(vec![MiniInst::SubCall {
                         group: g,
@@ -5081,7 +5086,7 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
                     | MiniInst::VerbPrune
                     | MiniInst::VerbCommit
                     | MiniInst::VerbThen
-                    | MiniInst::VerbSkip
+                    | MiniInst::VerbSkip(_)
                     | MiniInst::VerbMark(_)
                     | MiniInst::CodeEval { .. }
                     | MiniInst::CondCode { .. }
@@ -5133,6 +5138,7 @@ struct MiniExecState {
     match_start: usize,
     last_closed_capture: Option<usize>,
     regmark: Option<u32>,
+    mark_pos: Vec<(u32, usize)>,
     last_reg_val: Option<usize>,
 }
 
@@ -6257,6 +6263,7 @@ impl MiniProg {
             match_start,
             last_closed_capture: None,
             regmark: None,
+            mark_pos: Vec::new(),
             last_reg_val: None,
         }
     }
@@ -7354,6 +7361,7 @@ impl MiniProg {
                         state.pending = tmp.pending;
                         state.last_closed_capture = tmp.last_closed_capture;
                         state.regmark = tmp.regmark;
+                        state.mark_pos = tmp.mark_pos;
                         state.last_reg_val = tmp.last_reg_val;
                     }
                     pc = *end_pc + 1;
@@ -7404,6 +7412,7 @@ impl MiniProg {
                                             state.pending = tmp.pending;
                                             state.last_closed_capture = tmp.last_closed_capture;
                                             state.regmark = tmp.regmark;
+                                            state.mark_pos = tmp.mark_pos;
                                             state.last_reg_val = tmp.last_reg_val;
                                         }
                                         break;
@@ -7518,6 +7527,7 @@ impl MiniProg {
                                                 state.pending = tmp.pending;
                                                 state.last_closed_capture = tmp.last_closed_capture;
                                                 state.regmark = tmp.regmark;
+                                                state.mark_pos = tmp.mark_pos;
                                                 state.last_reg_val = tmp.last_reg_val;
                                             }
                                             break;
@@ -7557,6 +7567,7 @@ impl MiniProg {
                                     state.pending = tmp.pending;
                                     state.last_closed_capture = tmp.last_closed_capture;
                                     state.regmark = tmp.regmark;
+                                    state.mark_pos = tmp.mark_pos;
                                     state.last_reg_val = tmp.last_reg_val;
                                 }
                             }
@@ -7758,6 +7769,11 @@ impl MiniProg {
                 }
                 MiniInst::VerbMark(idx) => {
                     state.regmark = Some(*idx);
+                    if let Some(entry) = state.mark_pos.iter_mut().find(|(id, _)| *id == *idx) {
+                        entry.1 = pos;
+                    } else {
+                        state.mark_pos.push((*idx, pos));
+                    }
                     *last_failed_mark = Some(*idx);
                     pc += 1;
                 }
@@ -7808,8 +7824,17 @@ impl MiniProg {
                     bt_stack.push(MiniBtFrame::VerbThen);
                     pc += 1;
                 }
-                MiniInst::VerbSkip => {
-                    bt_stack.push(MiniBtFrame::VerbSkip { skip_pos: pos });
+                MiniInst::VerbSkip(target) => {
+                    match target {
+                        None => bt_stack.push(MiniBtFrame::VerbSkip { skip_pos: pos }),
+                        Some(mark_id) => {
+                            if let Some(&(_, mpos)) =
+                                state.mark_pos.iter().find(|(id, _)| id == mark_id)
+                            {
+                                bt_stack.push(MiniBtFrame::VerbSkip { skip_pos: mpos });
+                            }
+                        }
+                    }
                     pc += 1;
                 }
             }
@@ -8362,10 +8387,9 @@ fn emit_posix_unicode_class(name: &str, neg: bool, out: &mut String) -> bool {
             }
         }
         "punct" => {
+            // Perl 5.34 /u [:punct:]: ASCII punctuation (including $+<=>^`|~) U gc=P
+            body.push_str(r##"!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~"##);
             if let Some(m) = crate::unidata::lookup_gc_mask("p") {
-                append_gc_mask_body(m, &mut body);
-            }
-            if let Some(m) = crate::unidata::lookup_gc_mask("s") {
                 append_gc_mask_body(m, &mut body);
             }
         }
@@ -9020,8 +9044,13 @@ pub fn normalize_perl_regex(
                     b'p' | b'P' if bytes.get(i + 2) == Some(&b'{') => {
                         if let Some(close_brace) = scan_braced_prop_end(pattern, i + 2) {
                             let prop = &pattern[i + 3..close_brace];
+                            let eff_prop = if cur_i && is_titlecase_prop_name(prop) {
+                                "cased"
+                            } else {
+                                prop
+                            };
                             let before_len = out.len();
-                            if normalize_perl_uniprop(prop, next == b'P', true, &mut out) {
+                            if normalize_perl_uniprop(eff_prop, next == b'P', true, &mut out) {
                                 if out[before_len..].contains("__Perl") {
                                     needs_perl_vm = true;
                                 }
@@ -9074,7 +9103,9 @@ pub fn normalize_perl_regex(
                                     | CharsetMode::DefaultExplicit
                             ) {
                                 out.push_str(&pattern[i..end]);
-                            } else if cur_charset == CharsetMode::Default && name == "cntrl" {
+                            } else if cur_charset == CharsetMode::Default
+                                && (name == "cntrl" || name == "punct")
+                            {
                                 out.push_str(&pattern[i..end]);
                                 needs_perl_vm = true;
                             } else if emit_posix_unicode_class(name, neg, &mut out) {
@@ -9477,8 +9508,13 @@ pub fn normalize_perl_regex(
                     last_atom_start = out.len();
                     if let Some(close_brace) = scan_braced_prop_end(pattern, i + 2) {
                         let prop = &pattern[i + 3..close_brace];
+                        let eff_prop = if cur_i && is_titlecase_prop_name(prop) {
+                            "cased"
+                        } else {
+                            prop
+                        };
                         let before_len = out.len();
-                        if normalize_perl_uniprop(prop, next == b'P', false, &mut out) {
+                        if normalize_perl_uniprop(eff_prop, next == b'P', false, &mut out) {
                             if out[before_len..].contains("__Perl") {
                                 needs_perl_vm = true;
                             }
@@ -9640,6 +9676,9 @@ pub fn normalize_perl_regex(
                         i = after;
                         continue;
                     }
+                    return make_err("Sequence \\k... not terminated");
+                }
+                b'k' => {
                     return make_err("Sequence \\k... not terminated");
                 }
                 // Octal escape \0, \00, \000..
@@ -11960,6 +11999,27 @@ fn lookup_lb_prop_val(vc: &str) -> Option<u8> {
         "zwj" => Some(LB_ZWJ),
         _ => None,
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_titlecase_prop_name(raw: &str) -> bool {
+    let mut norm = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(c, ' ' | '\t' | '_' | '-') {
+            continue;
+        }
+        norm.push(c.to_ascii_lowercase());
+    }
+    let rest = norm
+        .strip_prefix("gc=")
+        .or_else(|| norm.strip_prefix("gc:"))
+        .or_else(|| norm.strip_prefix("generalcategory="))
+        .or_else(|| norm.strip_prefix("generalcategory:"))
+        .unwrap_or(&norm);
+    let key = rest.strip_prefix("is").unwrap_or(rest);
+    matches!(key, "lt" | "title" | "titlecase" | "titlecaseletter")
 }
 
 #[cold]

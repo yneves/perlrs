@@ -4590,11 +4590,30 @@ fn preprocess_perl_pattern(
                                     continue;
                                 }
                             } else if let Ok(Some(resolved)) = resolve_custom_charname_str(inner) {
+                                let after_pos = i + 3 + rel + 1;
+                                if resolved.chars().count() > 1
+                                    && class_start
+                                    && bytes.get(after_pos) == Some(&b']')
+                                    && out.ends_with('[')
+                                {
+                                    // Positive single-element class `[\N{MULTI}]` -> `(?:...)`
+                                    out.pop();
+                                    out.push_str("(?:");
+                                    for ch in resolved.chars() {
+                                        out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                                    }
+                                    out.push(')');
+                                    changed = true;
+                                    in_class = false;
+                                    class_start = false;
+                                    i = after_pos + 1;
+                                    continue;
+                                }
                                 for ch in resolved.chars() {
                                     out.push_str(&format!("\\x{{{:X}}}", ch as u32));
                                 }
                                 changed = true;
-                                i += 3 + rel + 1;
+                                i = after_pos;
                                 class_start = false;
                                 continue;
                             }
@@ -8313,6 +8332,26 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                                         "Using just the first character returned by \\N{} in character class",
                                     ),
                                 ));
+                            } else if let Ok(Some(resolved)) = resolve_custom_charname_str(inner.trim()) {
+                                if resolved.is_empty() {
+                                    out.push((
+                                        "regexp",
+                                        warn_here(
+                                            pattern,
+                                            i + 3 + rel + 1,
+                                            "Ignoring zero length \\N{} in character class",
+                                        ),
+                                    ));
+                                } else if resolved.chars().count() > 1 && regex_set_depth > 0 {
+                                    out.push((
+                                        "regexp",
+                                        warn_here(
+                                            pattern,
+                                            i + 3 + rel + 1,
+                                            "Using just the first character returned by \\N{} in character class",
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     } else if (next.is_ascii_alphabetic() || matches!(next, b'8' | b'9'))
@@ -8606,6 +8645,31 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
                 }
                 i = j;
                 continue;
+            }
+            // `(?&name){m,n}` when `(?<name>)` / `(?'name')` has an empty body
+            if bytes.get(i + 2) == Some(&b'&') {
+                if let Some(rel) = pattern[i + 3..].find(')') {
+                    let gname = &pattern[i + 3..i + 3 + rel];
+                    let after = i + 3 + rel + 1;
+                    if !gname.is_empty() && bytes.get(after) == Some(&b'{') {
+                        if let Some(qrel) = pattern[after + 1..].find('}') {
+                            let q = &pattern[after + 1..after + 1 + qrel];
+                            if !q.is_empty() && q.bytes().all(|c| c.is_ascii_digit() || c == b',') {
+                                let pat_angle = format!("(?<{}>)", gname);
+                                let pat_quote = format!("(?'{}')", gname);
+                                if pattern.contains(&pat_angle) || pattern.contains(&pat_quote) {
+                                    out.push((
+                                        "regexp",
+                                        format!(
+                                            "Quantifier unexpected on zero-length expression in regex m/{}/",
+                                            pattern
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // Lookaround `(?=...)` / `(?!...)` / `(?<=...)` / `(?<!...)` followed by `*` or `{...}`
             if matches!(bytes.get(i + 2), Some(b'=' | b'!'))
@@ -11282,14 +11346,27 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                                 i + 3 + rel + 1,
                             ));
                         }
-                        // Unicode property wildcard subpattern: `\p{prop=:subpat:}`
-                        if let Some(eq_idx) = inner.find('=') {
-                            let rhs = inner[eq_idx + 1..].trim();
-                            if rhs.len() >= 2 {
+                        // Unicode property wildcard subpattern: `\p{prop=:subpat:}` / `\p{prop:(...)}`
+                        if let Some(sep_idx) = inner.find(['=', ':']) {
+                            let sep = inner.as_bytes()[sep_idx];
+                            let rhs = inner[sep_idx + 1..].trim();
+                            if sep == b'=' && rhs.len() >= 2 {
                                 let d0 = rhs.as_bytes()[0];
                                 if d0 == b':' && rhs.as_bytes()[rhs.len() - 1] == b':' {
                                     validate_uniprop_wildcard_subpat(&rhs[1..rhs.len() - 1])?;
                                 }
+                            } else if sep == b':' && rhs.len() >= 2 && rhs.starts_with('(') && rhs.ends_with(')') {
+                                return Err(perl_re_err(
+                                    "No Unicode property value wildcard matches",
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                ));
+                            } else if sep == b':' && rhs == "]" {
+                                return Err(perl_re_err(
+                                    "Unicode property wildcard not terminated",
+                                    pattern,
+                                    i + 3 + rel + 1,
+                                ));
                             }
                         }
                         i += 3 + rel + 1;
@@ -11625,6 +11702,37 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                     last_was_keep = None;
                     continue;
                 }
+                b'k' if bytes.get(i + 2) == Some(&b'{') => {
+                    let Some(rel) = pattern[i + 3..].find('}') else {
+                        return Err(perl_re_err(r"Sequence \k{... not terminated", pattern, i + 3));
+                    };
+                    let name = &pattern[i + 3..i + 3 + rel];
+                    if name.is_empty()
+                        || !is_valid_group_name_start(name.as_bytes()[0])
+                        || !name.as_bytes()[1..].iter().all(|&c| is_valid_group_name_cont(c))
+                    {
+                        return Err(perl_re_err(
+                            "Group name must start with a non-digit word character",
+                            pattern,
+                            i + 3 + 1,
+                        ));
+                    }
+                    if !named_groups.contains(&name) {
+                        return Err(perl_re_err(
+                            "Reference to nonexistent named group",
+                            pattern,
+                            i + 3 + rel + 1,
+                        ));
+                    }
+                    i += 3 + rel + 1;
+                    can_quantify = true;
+                    just_quantified = false;
+                    last_was_keep = None;
+                    continue;
+                }
+                b'k' => {
+                    return Err(perl_re_err(r"Sequence \k... not terminated", pattern, i + 2));
+                }
                 b'1'..=b'9' => {
                     let mut j = i + 1;
                     while j < len && bytes[j].is_ascii_digit() {
@@ -11696,10 +11804,15 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
             }
             // Check lookbehind unbounded `*` / `+`
             if matches!(b, b'*' | b'+') {
-                if stack
-                    .iter()
-                    .any(|f| matches!(f.kind, OpenKind::Lookbehind { .. }))
-                {
+                let in_lb = matches!(
+                    stack
+                        .iter()
+                        .rev()
+                        .find(|f| matches!(f.kind, OpenKind::Lookbehind { .. } | OpenKind::Lookahead))
+                        .map(|f| f.kind),
+                    Some(OpenKind::Lookbehind { .. })
+                );
+                if in_lb {
                     return Err(format!(
                         "Lookbehind longer than 255 not implemented in regex m/{}/ at (eval) line 1.\n",
                         pattern
@@ -11769,9 +11882,17 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                             max_v = u64::MAX;
                         }
                         if max_v > 255
-                            && stack
-                                .iter()
-                                .any(|f| matches!(f.kind, OpenKind::Lookbehind { .. }))
+                            && matches!(
+                                stack
+                                    .iter()
+                                    .rev()
+                                    .find(|f| matches!(
+                                        f.kind,
+                                        OpenKind::Lookbehind { .. } | OpenKind::Lookahead
+                                    ))
+                                    .map(|f| f.kind),
+                                Some(OpenKind::Lookbehind { .. })
+                            )
                         {
                             return Err(format!(
                                 "Lookbehind longer than 255 not implemented in regex m/{}/ at (eval) line 1.\n",
@@ -12490,11 +12611,32 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                     }
                     b'+' | b'-' if bytes.get(i + 3).is_some_and(|c| c.is_ascii_digit()) => {
                         // Relative subpattern call `(?+1)` / `(?-1)`
+                        let is_plus = bytes[i + 2] == b'+';
                         let mut j = i + 3;
                         while j < len && bytes[j].is_ascii_digit() {
                             j += 1;
                         }
                         if bytes.get(j) == Some(&b')') {
+                            let num_str = &pattern[i + 3..j];
+                            let Ok(val) = num_str.parse::<i32>() else {
+                                return Err(perl_re_err("Invalid reference to group", pattern, j));
+                            };
+                            if is_plus {
+                                let cur = i32::try_from(open_caps_so_far).unwrap_or(i32::MAX);
+                                if cur.checked_add(val).is_none() {
+                                    return Err(perl_re_err(
+                                        "Invalid reference to group",
+                                        pattern,
+                                        j + 1,
+                                    ));
+                                }
+                            } else if val == 0 || (val as usize) > open_caps_so_far {
+                                return Err(perl_re_err(
+                                    "Reference to nonexistent group",
+                                    pattern,
+                                    j + 1,
+                                ));
+                            }
                             i = j + 1;
                             can_quantify = true;
                             just_quantified = false;
