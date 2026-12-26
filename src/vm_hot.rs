@@ -3207,6 +3207,12 @@ impl VmHotExt for Vm {
                             continue;
                         }
                     }
+                    Op::ListLen { dst } => {
+                        if !self.heap.has_any_destroy || self.list_buf.is_empty() {
+                            fast_list_len_hot(self, base, dst);
+                            continue;
+                        }
+                    }
                     Op::Return { src, has_val, from_list: false } => {
                         if self.frames[fidx].return_to_host
                             && !self.has_sig_handlers
@@ -6982,9 +6988,8 @@ fn apply_taint_to_reg_cold(vm: &mut Vm, base: usize, dst: Reg) {
     }
 }
 
-#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn alloc_concat_const_str_i64(heap: &mut Heap, affix: &[u8], n: i64, is_suffix: bool) -> Value {
     let mut buf = heap.take_scratch_str();
     {
@@ -12597,6 +12602,21 @@ fn fast_bless_hot(vm: &mut Vm, fidx: usize, base: usize, dst: Reg, ctx: Context)
         vm.heap.release(old);
     }
     true
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+fn fast_list_len_hot(vm: &mut Vm, base: usize, dst: Reg) {
+    let len = vm.list_buf.len() as i64;
+    let idx = base + dst as usize;
+    let old = vm.regs[idx];
+    vm.regs[idx] = Value::from_i48_unchecked(len);
+    if old.is_heap() {
+        vm.heap.release(old);
+    }
+    if !vm.heap.pending_destroys.is_empty() {
+        vm.drain_destroys();
+    }
 }
 
 #[inline(never)]

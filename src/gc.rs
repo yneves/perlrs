@@ -2533,7 +2533,7 @@ fn med_key_as_str(k: &MedKey) -> &str {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn unpack_med_key(k: MedKey) -> String {
     med_key_as_str(&k).to_owned()
 }
@@ -3334,7 +3334,7 @@ static HASH_PERTURB_MODE: AtomicU8 = AtomicU8::new(1);
 static HASH_RANDOM_SALT: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 const fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -3345,7 +3345,7 @@ const fn mix64(mut x: u64) -> u64 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn gen_hash_random_salt() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let c = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -3378,7 +3378,7 @@ fn gen_hash_random_salt() -> u64 {
 /// - `perturb_mode == 2`: deterministic permutation derived solely from `seed`
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn set_hash_seed_config(seed: u64, perturb_mode: u8) {
     let mode = if perturb_mode <= 2 { perturb_mode } else { 2 };
     HASH_SEED_VAL.store(seed, Ordering::Relaxed);
@@ -3408,7 +3408,7 @@ pub fn hash_seed_config() -> (u64, u8) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn ensure_hash_seed_config_cold() {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -3480,7 +3480,7 @@ fn active_iter_seed() -> Option<u64> {
 
 /// Bijective traversal over `0..n` (for power-of-two `n >= 1`) with zero allocations.
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn for_each_bucket_idx(n: usize, iter_seed: Option<u64>, mut f: impl FnMut(usize)) {
     match iter_seed {
         None => {
@@ -3506,7 +3506,7 @@ fn for_each_bucket_idx(n: usize, iter_seed: Option<u64>, mut f: impl FnMut(usize
 
 /// Bijective traversal over `0..len` for `PerlHash::Small` (`len <= 4`).
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn for_each_small_idx(len: usize, iter_seed: Option<u64>, mut f: impl FnMut(usize)) {
     if len <= 1 {
         if len == 1 {
@@ -4452,7 +4452,7 @@ impl PerlHash {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn entries_vec(&self) -> Vec<(String, Value)> {
         let iter_seed = active_iter_seed();
         match self {
@@ -6002,7 +6002,8 @@ impl Heap {
     }
 
     #[cold]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn release_id_slow(&mut self, id: GcId) {
         let mut stack_buf = [GcId(0); 64];
         let mut sp = 1usize;
@@ -6146,7 +6147,7 @@ impl Heap {
     }
 
     /// Finish destroying a blessed object after its `DESTROY` method has run.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn finish_destroy(&mut self, pending: PendingDestroy) {
         self.stats.destroys_run += 1;
         if pending.cyclic {
@@ -6174,8 +6175,8 @@ impl Heap {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn push_purple_root(&mut self, id: GcId) {
         if self.purple_roots.len() >= 256
             && self.purple_roots.len() > (self.stats.live_objects as usize).saturating_mul(2)
