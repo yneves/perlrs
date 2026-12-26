@@ -921,6 +921,42 @@ pub struct ConstDedup {
     pub strs: FxHashMap<String, u32>,
 }
 
+/// `Send` snapshot of a `CompiledSub` (dropping non-`Send` `Rc<CompiledRegex>` cache entries)
+/// for spawning isolated concurrent OS threads.
+#[derive(Clone)]
+pub struct CompiledSubSnapshot {
+    pub id: u32,
+    pub name: SymId,
+    pub package: SymId,
+    pub ops: Vec<Op>,
+    pub lines: Vec<u32>,
+    pub const_vals: Vec<Value>,
+    pub const_strs: Vec<String>,
+    pub const_str_vals: Vec<Value>,
+    pub regex_specs: Vec<(String, String)>,
+    pub sub_protos: Vec<u32>,
+    pub upvalues: Vec<UpvalDesc>,
+    pub eval_envs: Vec<Vec<EvalLocalDesc>>,
+    pub loop_table: Vec<LoopEntry>,
+    pub num_regs: u16,
+    pub is_eval: bool,
+    pub uses_match_vars: bool,
+    pub leaf_method: Option<Box<LeafMethod>>,
+    pub forward_method: Option<(SymId, bool)>,
+    pub is_const_sub: bool,
+    pub is_method: bool,
+    pub file: SymId,
+    pub file_ranges: Vec<(u32, String)>,
+    pub hint_ranges: Vec<(u32, u32)>,
+    pub proto: Option<String>,
+    pub uses_warnings: bool,
+    pub warnings_mask: u32,
+    pub uses_utf8: bool,
+    pub uses_bytes: bool,
+    pub default_package: SymId,
+    pub local_var_names: Option<Box<Vec<(Reg, String)>>>,
+}
+
 #[derive(Clone)]
 pub struct CompiledSub {
     pub id: u32,
@@ -944,6 +980,7 @@ pub struct CompiledSub {
     pub leaf_method: Option<Box<LeafMethod>>,
     pub forward_method: Option<(SymId, bool)>,
     pub is_const_sub: bool,
+    pub is_method: bool,
     pub file: SymId,
     pub file_ranges: Vec<(u32, String)>,
     pub hint_ranges: Vec<(u32, u32)>,
@@ -981,6 +1018,7 @@ impl CompiledSub {
             leaf_method: None,
             forward_method: None,
             is_const_sub: false,
+            is_method: false,
             file,
             file_ranges: Vec::new(),
             hint_ranges: Vec::new(),
@@ -991,6 +1029,89 @@ impl CompiledSub {
             uses_bytes: false,
             default_package: package,
             local_var_names: None,
+        }
+    }
+
+    /// Capture a `Send` snapshot of this compiled sub for spawning an isolated
+    /// concurrent OS thread (drops non-`Send` `Rc<CompiledRegex>` cache entries;
+    /// the child VM lazily recompiles from `regex_specs` on demand).
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn snapshot_cold(&self) -> CompiledSubSnapshot {
+        CompiledSubSnapshot {
+            id: self.id,
+            name: self.name,
+            package: self.package,
+            ops: self.ops.clone(),
+            lines: self.lines.clone(),
+            const_vals: self.const_vals.clone(),
+            const_strs: self.const_strs.clone(),
+            const_str_vals: self.const_str_vals.clone(),
+            regex_specs: self.regex_specs.clone(),
+            sub_protos: self.sub_protos.clone(),
+            upvalues: self.upvalues.clone(),
+            eval_envs: self.eval_envs.clone(),
+            loop_table: self.loop_table.clone(),
+            num_regs: self.num_regs,
+            is_eval: self.is_eval,
+            uses_match_vars: self.uses_match_vars,
+            leaf_method: self.leaf_method.clone(),
+            forward_method: self.forward_method,
+            is_const_sub: self.is_const_sub,
+            is_method: self.is_method,
+            file: self.file,
+            file_ranges: self.file_ranges.clone(),
+            hint_ranges: self.hint_ranges.clone(),
+            proto: self.proto.clone(),
+            uses_warnings: self.uses_warnings,
+            warnings_mask: self.warnings_mask,
+            uses_utf8: self.uses_utf8,
+            uses_bytes: self.uses_bytes,
+            default_package: self.default_package,
+            local_var_names: self.local_var_names.clone(),
+        }
+    }
+
+    /// Reconstruct a `CompiledSub` inside a child thread VM from a `Send` snapshot.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    pub fn from_snapshot_cold(snap: CompiledSubSnapshot) -> Self {
+        let regex_len = snap.regex_specs.len();
+        Self {
+            id: snap.id,
+            name: snap.name,
+            package: snap.package,
+            ops: snap.ops,
+            lines: snap.lines,
+            const_vals: snap.const_vals,
+            const_strs: snap.const_strs,
+            const_str_vals: snap.const_str_vals,
+            const_dedup: None,
+            regex_specs: snap.regex_specs,
+            regexes: vec![None; regex_len],
+            sub_protos: snap.sub_protos,
+            upvalues: snap.upvalues,
+            eval_envs: snap.eval_envs,
+            loop_table: snap.loop_table,
+            num_regs: snap.num_regs,
+            is_eval: snap.is_eval,
+            uses_match_vars: snap.uses_match_vars,
+            leaf_method: snap.leaf_method,
+            forward_method: snap.forward_method,
+            is_const_sub: snap.is_const_sub,
+            is_method: snap.is_method,
+            file: snap.file,
+            file_ranges: snap.file_ranges,
+            hint_ranges: snap.hint_ranges,
+            proto: snap.proto,
+            uses_warnings: snap.uses_warnings,
+            warnings_mask: snap.warnings_mask,
+            uses_utf8: snap.uses_utf8,
+            uses_bytes: snap.uses_bytes,
+            default_package: snap.default_package,
+            local_var_names: snap.local_var_names,
         }
     }
 
@@ -2386,6 +2507,29 @@ fn find_arg0_hash_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiled_sub_snapshot_is_send_and_preserves_metadata() {
+        fn assert_send<T: Send>() {}
+        assert_send::<CompiledSubSnapshot>();
+
+        let mut sub = CompiledSub::new(7, SymId::MAIN, SymId::MAIN, SymId::MAIN);
+        sub.is_method = true;
+        sub.is_const_sub = true;
+        sub.regex_specs.push(("^foo$".to_owned(), "i".to_owned()));
+        sub.regexes.push(None);
+        sub.proto = Some("$@".to_owned());
+
+        let snap = sub.snapshot_cold();
+        let restored = CompiledSub::from_snapshot_cold(snap);
+        assert_eq!(restored.id, 7);
+        assert!(restored.is_method);
+        assert!(restored.is_const_sub);
+        assert_eq!(restored.regex_specs.len(), 1);
+        assert_eq!(restored.regexes.len(), 1);
+        assert!(restored.regexes[0].is_none());
+        assert_eq!(restored.proto.as_deref(), Some("$@"));
+    }
 
     #[test]
     fn op_size_stays_compact() {
