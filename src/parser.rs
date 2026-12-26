@@ -6333,11 +6333,20 @@ impl Parser {
             }
             TokenKind::InterpStr(raw_parts) => {
                 self.bump();
-                let parts = self.convert_raw_interp(raw_parts, line)?;
-                Ok(Expr {
-                    kind: ExprKind::InterpStr(parts),
-                    line,
-                })
+                if raw_parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        RawInterpPart::Utf8Mark | RawInterpPart::CustomCharName(_)
+                    )
+                }) {
+                    self.build_interp_str_with_charnames_cold(raw_parts, line)
+                } else {
+                    let parts = self.convert_raw_interp(raw_parts, line)?;
+                    Ok(Expr {
+                        kind: ExprKind::InterpStr(parts),
+                        line,
+                    })
+                }
             }
             TokenKind::Qx(raw_parts) => self.parse_primary_qx(raw_parts, line),
             TokenKind::Regex(_)
@@ -10396,6 +10405,147 @@ impl Parser {
         Ok(expr)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn build_interp_str_with_charnames_cold(
+        &mut self,
+        raw_parts: Vec<RawInterpPart>,
+        base_line: u32,
+    ) -> Result<Expr, String> {
+        let mk_var = |name: String, line: u32| Expr {
+            kind: ExprKind::Var { sigil: VarSigil::Scalar, name },
+            line,
+        };
+        let mk_str = |s: String, line: u32| Expr { kind: ExprKind::Str(s), line };
+        let mk_call = |callee: Expr, args: Vec<Expr>, line: u32| Expr {
+            kind: ExprKind::Call { callee: Box::new(callee), args, filehandle: None },
+            line,
+        };
+        let mk_assign = |lhs: Expr, rhs: Expr, line: u32| Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Binary { op: BinOp::Assign, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+                line,
+            }),
+            line,
+        };
+        let mk_my = |target: Expr, line: u32| Expr {
+            kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(target) },
+            line,
+        };
+        let mk_upgrade = |v: Expr, line: u32| Stmt {
+            kind: StmtKind::Expr(mk_call(
+                Expr { kind: ExprKind::Bareword("utf8::upgrade".to_owned()), line },
+                vec![v],
+                line,
+            )),
+            line,
+        };
+
+        self.declared_subs.insert("utf8::upgrade".to_owned());
+        let mut out = Vec::with_capacity(raw_parts.len());
+        let mut cur_line = base_line;
+        for part in raw_parts {
+            match part {
+                RawInterpPart::Lit(s) => {
+                    cur_line = cur_line
+                        .saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
+                    out.push(InterpPart::Lit(s));
+                }
+                RawInterpPart::VarScalar(name) => out.push(InterpPart::Expr(mk_var(name, cur_line))),
+                RawInterpPart::VarArray(name) => out.push(InterpPart::Expr(Expr {
+                    kind: ExprKind::Var { sigil: VarSigil::Array, name },
+                    line: cur_line,
+                })),
+                RawInterpPart::ExprCode(code) => {
+                    let expr = self.parse_sub_expr_with_context(&code, cur_line)?;
+                    cur_line = cur_line
+                        .saturating_add(code.bytes().filter(|&b| b == b'\n').count() as u32);
+                    out.push(InterpPart::Expr(expr));
+                }
+                RawInterpPart::CaseMode(m) => out.push(InterpPart::CaseMode(m)),
+                RawInterpPart::Utf8Mark => {}
+                RawInterpPart::CustomCharName(name) => {
+                    let id = self.tmp_counter;
+                    self.tmp_counter += 1;
+                    let gname = format!("main::__perlrs_cname_v_{}", id);
+                    let cb_var = mk_var(format!("__perlrs_cname_cb_{}", id), cur_line);
+                    let gvar = mk_var(gname.clone(), cur_line);
+                    let hh_charnames = Expr {
+                        kind: ExprKind::Index {
+                            target: Box::new(Expr {
+                                kind: ExprKind::Var { sigil: VarSigil::Hash, name: "^H".to_owned() },
+                                line: cur_line,
+                            }),
+                            index: Box::new(mk_str("charnames".to_owned(), cur_line)),
+                            is_hash: true,
+                            is_arrow: false,
+                        },
+                        line: cur_line,
+                    };
+                    let ref_check = Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::StrEq,
+                            lhs: Box::new(mk_call(
+                                Expr { kind: ExprKind::Bareword("ref".to_owned()), line: cur_line },
+                                vec![cb_var.clone()],
+                                cur_line,
+                            )),
+                            rhs: Box::new(mk_str("CODE".to_owned(), cur_line)),
+                        },
+                        line: cur_line,
+                    };
+                    let resolved = Expr {
+                        kind: ExprKind::Ternary {
+                            cond: Box::new(ref_check),
+                            then_expr: Box::new(mk_call(
+                                cb_var.clone(),
+                                vec![mk_str(name.clone(), cur_line)],
+                                cur_line,
+                            )),
+                            else_expr: Box::new(mk_str(format!("N{{{}}}", name), cur_line)),
+                        },
+                        line: cur_line,
+                    };
+                    self.pending_begin_stmts.push(Stmt {
+                        kind: StmtKind::PhaseBlock {
+                            phase: "BEGIN".to_owned(),
+                            body: vec![
+                                mk_assign(mk_my(cb_var, cur_line), hh_charnames, cur_line),
+                                mk_assign(gvar.clone(), resolved, cur_line),
+                                mk_upgrade(gvar, cur_line),
+                            ],
+                        },
+                        line: cur_line,
+                    });
+                    out.push(InterpPart::Expr(mk_var(gname, cur_line)));
+                }
+            }
+        }
+        if self.in_locale {
+            self.strip_locale_fc_sentinel_cold(&mut out);
+        }
+        let inner = if out.len() == 1 {
+            match out.into_iter().next().unwrap() {
+                InterpPart::Lit(s) => mk_str(s, base_line),
+                other => Expr { kind: ExprKind::InterpStr(vec![other]), line: base_line },
+            }
+        } else {
+            Expr { kind: ExprKind::InterpStr(out), line: base_line }
+        };
+        let uid = self.tmp_counter;
+        self.tmp_counter += 1;
+        let uvar = mk_var(format!("__perlrs_u8_{}", uid), base_line);
+        Ok(Expr {
+            kind: ExprKind::DoBlock(vec![
+                mk_assign(mk_my(uvar.clone(), base_line), inner, base_line),
+                mk_upgrade(uvar.clone(), base_line),
+                Stmt { kind: StmtKind::Expr(uvar), line: base_line },
+            ]),
+            line: base_line,
+        })
+    }
+
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn convert_raw_interp(&self, raw_parts: Vec<RawInterpPart>, base_line: u32) -> Result<Vec<InterpPart>, String> {
         if self.feature_postderef_qq {
@@ -10429,6 +10579,10 @@ impl Parser {
                     out.push(InterpPart::Expr(expr));
                 }
                 RawInterpPart::CaseMode(m) => out.push(InterpPart::CaseMode(m)),
+                RawInterpPart::CustomCharName(name) => {
+                    out.push(InterpPart::Lit(format!("N{{{}}}", name)));
+                }
+                RawInterpPart::Utf8Mark => {}
             }
         }
         if self.in_locale {
@@ -10691,6 +10845,10 @@ impl Parser {
                     out.push(InterpPart::Expr(expr));
                 }
                 RawInterpPart::CaseMode(m) => out.push(InterpPart::CaseMode(m)),
+                RawInterpPart::CustomCharName(name) => {
+                    out.push(InterpPart::Lit(format!("N{{{}}}", name)));
+                }
+                RawInterpPart::Utf8Mark => {}
             }
         }
         Ok(out)
@@ -11304,6 +11462,13 @@ impl Parser {
                 }
                 RawInterpPart::CaseMode(m) => {
                     out.push(InterpPart::CaseMode(*m));
+                    i += 1;
+                }
+                RawInterpPart::CustomCharName(name) => {
+                    out.push(InterpPart::Lit(format!("N{{{}}}", name)));
+                    i += 1;
+                }
+                RawInterpPart::Utf8Mark => {
                     i += 1;
                 }
                 RawInterpPart::VarScalar(_) | RawInterpPart::ExprCode(_) => {
@@ -13705,6 +13870,10 @@ pub fn convert_raw_interp_regex(raw_parts: Vec<RawInterpPart>) -> Result<Vec<Int
                 }
             }
             RawInterpPart::CaseMode(m) => out.push(InterpPart::CaseMode(m)),
+            RawInterpPart::CustomCharName(name) => {
+                out.push(InterpPart::Lit(format!("N{{{}}}", name)));
+            }
+            RawInterpPart::Utf8Mark => {}
         }
     }
     Ok(out)

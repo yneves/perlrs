@@ -139,6 +139,8 @@ pub enum RawInterpPart {
     VarArray(String),
     ExprCode(String), // e.g. `$a[0]`, `$h{k}`, `$r->[0]`
     CaseMode(CaseMode),
+    CustomCharName(String), // \N{name} not in built-in Unicode table; resolve via $^H{charnames}
+    Utf8Mark,               // string contained a \N{...} escape and carries the UTF-8 flag
 }
 
 #[derive(Clone, Debug)]
@@ -5293,6 +5295,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
     let mut i = 0;
     let mut in_quote_or_case = false;
     let mut after_single_case = false;
+    let mut saw_charname = false;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -5415,6 +5418,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                                         lit.push_str(&format!("\\N{{{}}}", inner));
                                     } else {
                                         lit.push(char::from_u32(val).unwrap_or('\0'));
+                                        saw_charname = true;
                                     }
                                     i = end;
                                     i += 1;
@@ -5425,9 +5429,18 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                                     lit.push_str(&format!("\\N{{U+{:02X}}}", ch as u32));
                                 } else {
                                     lit.push(ch);
+                                    saw_charname = true;
                                 }
                                 i = end;
                                 i += 1;
+                                continue;
+                            } else if !in_regex && !trimmed.is_empty() {
+                                if !lit.is_empty() {
+                                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
+                                }
+                                parts.push(RawInterpPart::CustomCharName(trimmed.to_owned()));
+                                saw_charname = true;
+                                i = end + 1;
                                 continue;
                             }
                         }
@@ -6083,6 +6096,9 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
     }
     if parts.is_empty() {
         parts.push(RawInterpPart::Lit(String::new()));
+    }
+    if !in_regex && saw_charname {
+        parts.push(RawInterpPart::Utf8Mark);
     }
     parts
 }
