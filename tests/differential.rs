@@ -4106,3 +4106,58 @@ fn r13_parity_milestone_regression_tests() {
         "#,
     );
 }
+
+#[test]
+fn r14_parity_milestone_regression_tests() {
+    assert_matches_perl(
+        "r14_parity_milestone_regression_tests",
+        r#"
+            use strict;
+            use warnings;
+            use Scalar::Util qw(readonly);
+
+            # 1. Direct ++&CORE::vec on lexical scalar + readonly constant (caught in R13/R14)
+            my $lex_v = "\0\0";
+            ++&CORE::vec($lex_v, 0, 8);
+            BEGIN {
+                require constant;
+                constant->import(R14_RO_CONST => "immutable");
+            }
+            my $direct_ok = (ord($lex_v) == 1 && R14_RO_CONST eq "immutable" && readonly(R14_RO_CONST)) ? 1 : 0;
+
+            # 2. op/local.t #267 + op/gmagic.t 78/78: lazy tied foreach + obscured ternary autoviv
+            my ($f_cnt, $s_cnt) = (0, 0);
+            {
+                package R14TieHash;
+                sub TIEHASH { bless {}, shift }
+                sub FETCH   { ++$f_cnt; 42 }
+                sub STORE   { ++$s_cnt }
+            }
+            tie my %th, "R14TieHash";
+            for ($th{k}) { local $_ = 2; }
+            my $local_tie_ok = ($f_cnt == 0 && $s_cnt == 0) ? 1 : 0;
+
+            # 3. op/kvaslice.t & op/kvhslice.t 100%: bare ref inside grep over slice
+            my @ka = (\1, \2, \3);
+            my @kr = grep { ref eq "SCALAR" } @ka[0, 2];
+            my $kv_ok = (@kr == 2) ? 1 : 0;
+
+            # 4. op/goto.t #122: csh-style glob splitting literal tokens
+            my @gw = glob("alpha beta");
+            my $glob_ok = (join(",", @gw) eq "alpha,beta") ? 1 : 0;
+
+            # 5. op/coresubs.t 1098/1098: aliased CORE::defined arity
+            *r14_mydef = \&CORE::defined;
+            eval 'sub { r14_mydef(1, 2) }';
+            my $def_ok = ($@ =~ /Too many arguments for defined/) ? 1 : 0;
+
+            print join(" || ",
+                "DIR=$direct_ok",
+                "LTIE=$local_tie_ok",
+                "KV=$kv_ok",
+                "GLOB=$glob_ok",
+                "CSUB=$def_ok",
+            ), "\n";
+        "#,
+    );
+}
