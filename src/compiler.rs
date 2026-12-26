@@ -111,6 +111,7 @@ struct FuncCompiler {
     computed_gotos: Vec<(Reg, usize, u32, bool)>,
     preserve_cells_on_goto: bool,
     is_re_code: bool,
+    warn_undef_return: bool,
 }
 
 impl FuncCompiler {
@@ -165,6 +166,7 @@ impl FuncCompiler {
             computed_gotos: Vec::new(),
             preserve_cells_on_goto: false,
             is_re_code: false,
+            warn_undef_return: false,
         }
     }
 
@@ -645,6 +647,7 @@ pub struct Compiler<'a> {
     pending_closure_state_binds: Option<FxHashMap<usize, (String, String)>>,
     pending_closure_lexsub_binds: Option<FxHashMap<(SymId, SymId), String>>,
     pending_is_re_code: bool,
+    pending_warn_undef_return: bool,
     nested_format_impl_vars: FxHashMap<usize, String>,
     hoisted_lexsub_defs: FxHashSet<usize>,
     lexsub_decl_site: FxHashMap<(SymId, SymId), (usize, bool)>,
@@ -721,6 +724,7 @@ impl<'a> Compiler<'a> {
             pending_closure_state_binds: None,
             pending_closure_lexsub_binds: None,
             pending_is_re_code: false,
+            pending_warn_undef_return: false,
             nested_format_impl_vars: FxHashMap::default(),
             hoisted_lexsub_defs: FxHashSet::default(),
             lexsub_decl_site: FxHashMap::default(),
@@ -1780,7 +1784,7 @@ impl<'a> Compiler<'a> {
                     | "POSTMATCH"
             ))
             || (matches!(sigil, VarSigil::Array | VarSigil::Hash)
-                && matches!(name, "-" | "+" | "^CAPTURE"))
+                && matches!(name, "-" | "+" | "^CAPTURE" | "^CAPTURE_ALL"))
         {
             self.cur().sub.uses_match_vars = true;
         }
@@ -4438,6 +4442,7 @@ impl<'a> Compiler<'a> {
         let fid = self.alloc_sub(name, sub_pkg, true);
         self.cur().is_lvalue = is_lvalue;
         self.cur().is_re_code = std::mem::take(&mut self.pending_is_re_code);
+        self.cur().warn_undef_return = std::mem::take(&mut self.pending_warn_undef_return);
         if lex_pkg != sub_pkg {
             self.cur().package = lex_pkg;
             let l0 = body.first().map(|s| s.line).unwrap_or(0);
@@ -4556,6 +4561,7 @@ impl<'a> Compiler<'a> {
             let j_nonlist = self.cur().sub.emit(Op::JumpIfFalse { cond: wr, target: 0 }, eline);
             self.cur().sub.emit(Op::ClearList, eline);
             self.compile_stmt(branch_stmt, Context::List, dst)?;
+            self.emit_warn_undef_return_if_needed(dst, eline);
             self.cur().sub.emit(Op::DrainDestroys, eline);
             self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: true }, eline);
             let pc_nonlist = self.cur().sub.ops.len() as u32;
@@ -4568,6 +4574,7 @@ impl<'a> Compiler<'a> {
             let pc_scalar = self.cur().sub.ops.len() as u32;
             self.cur().sub.patch_jump(j_scalar, pc_scalar);
             self.compile_stmt(branch_stmt, Context::Scalar, dst)?;
+            self.emit_warn_undef_return_if_needed(dst, eline);
             self.cur().sub.emit(Op::DrainDestroys, eline);
             self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: false }, eline);
             if li + 1 < body.len() {
@@ -4691,6 +4698,9 @@ impl<'a> Compiler<'a> {
                     ExprKind::Binary { op: BinOp::Assign, lhs, .. } if is_list_like_lvalue(lhs)
                 )
         );
+        if last_rt_idx.is_some() {
+            self.emit_warn_undef_return_if_needed(dst, line);
+        }
         self.cur().sub.emit(Op::DrainDestroys, line);
         self.cur().sub.emit(
             Op::Return {
@@ -11816,6 +11826,13 @@ impl<'a> Compiler<'a> {
         line: u32,
     ) -> Result<(), String> {
         if let Some(parts) = &regex.interp_parts {
+            let tr = self.cur().alloc_reg();
+            if let Some(t) = target {
+                self.compile_expr(t, Context::Scalar, tr)?;
+            } else {
+                self.emit_load_scalar_var("_", tr, line);
+            }
+            self.emit_match_uninit_warn(tr, target, ctx != Context::List, line);
             let pr = self.cur().alloc_reg();
             if parts.len() == 1
                 && matches!(
@@ -11835,12 +11852,6 @@ impl<'a> Compiler<'a> {
             } else {
                 self.compile_regex_interp_parts(parts, pr, line)?;
             }
-            let tr = self.cur().alloc_reg();
-            if let Some(t) = target {
-                self.compile_expr(t, Context::Scalar, tr)?;
-            } else {
-                self.emit_load_scalar_var("_", tr, line);
-            }
             let fidx = self.cur().sub.add_const_str(regex.flags.clone());
             self.ensure_re_eval_outer_env();
             self.cur().sub.emit(
@@ -11854,7 +11865,7 @@ impl<'a> Compiler<'a> {
                 },
                 line,
             );
-            self.cur().free_to(pr);
+            self.cur().free_to(tr);
         } else {
             let ridx = self.cur().sub.add_regex_spec(regex.pattern.clone(), regex.flags.clone());
             let direct_local = match target.map(|e| &e.kind) {
@@ -11869,6 +11880,7 @@ impl<'a> Compiler<'a> {
                 _ => None,
             };
             if let Some(lr) = direct_local {
+                self.emit_match_uninit_warn(lr, target, ctx != Context::List, line);
                 self.cur().sub.emit(
                     Op::MatchRegex {
                         dst,
@@ -11886,6 +11898,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.emit_load_scalar_var("_", tr, line);
                 }
+                self.emit_match_uninit_warn(tr, target, ctx != Context::List, line);
                 self.cur().sub.emit(
                     Op::MatchRegex {
                         dst,
@@ -22393,6 +22406,77 @@ impl<'a> Compiler<'a> {
     /// blocks, and isolates compile-time `$^H` hint mutations (e.g., `use re 'eval'`).
     /// Returned `ReCodeSubDesc::func_id` values are program-relative indices into
     /// `CompiledProgram::subs` (NOT registered in `sub_protos`).
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn emit_uninit_warn_msg(&mut self, val_reg: Reg, msg: String, save_list: bool, line: u32) {
+        let def_r = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::IsDefined { dst: def_r, src: val_reg }, line);
+        let j_ok = self.cur().sub.emit(Op::JumpIfTrue { cond: def_r, target: 0 }, line);
+        let saved_r = if save_list {
+            let sr = self.cur().alloc_reg();
+            self.cur().sub.emit(Op::NewArrayFromList { dst: sr }, line);
+            Some(sr)
+        } else {
+            None
+        };
+        let midx = self.cur().sub.add_const_str(msg);
+        self.cur().sub.emit(Op::LoadStr { dst: def_r, idx: midx }, line);
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: def_r }, line);
+        self.cur().sub.emit(
+            Op::CallBuiltin {
+                dst: def_r,
+                id: BuiltinId::Warn as u16,
+                fh_reg: u16::MAX,
+                ctx: Context::Void,
+            },
+            line,
+        );
+        self.cur().sub.emit(Op::ClearList, line);
+        if let Some(sr) = saved_r {
+            self.cur().sub.emit(Op::ArrayToList { arr: sr }, line);
+            self.cur().sub.emit(Op::ClearReg { reg: sr }, line);
+        }
+        let after = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_ok, after);
+        self.cur().free_to(def_r);
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn emit_match_uninit_warn(
+        &mut self,
+        target_reg: Reg,
+        target_expr: Option<&Expr>,
+        save_list: bool,
+        line: u32,
+    ) {
+        if !self.cur().uses_warnings || (self.cur().warnings_mask & warn_flags::UNINITIALIZED) == 0 {
+            return;
+        }
+        let msg = match target_expr.map(|e| &e.kind) {
+            Some(ExprKind::Var { sigil: VarSigil::Scalar, name }) => {
+                format!("Use of uninitialized value ${name} in pattern match (m//)")
+            }
+            None => "Use of uninitialized value $_ in pattern match (m//)".to_owned(),
+            _ => "Use of uninitialized value in pattern match (m//)".to_owned(),
+        };
+        self.emit_uninit_warn_msg(target_reg, msg, save_list, line);
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn emit_warn_undef_return_if_needed(&mut self, val_reg: Reg, line: u32) {
+        if !self.cur().warn_undef_return
+            || !self.cur().uses_warnings
+            || (self.cur().warnings_mask & warn_flags::UNINITIALIZED) == 0
+        {
+            return;
+        }
+        self.emit_uninit_warn_msg(val_reg, "Use of uninitialized value".to_owned(), false, line);
+    }
+
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn compile_re_code_blocks(
@@ -22412,8 +22496,10 @@ impl<'a> Compiler<'a> {
             self.hint_events.push(crate::bytecode::CompileHintEvent::PushScope);
             self.hint_scope_stack.push(prev_hint_slot);
             self.pending_is_re_code = true;
+            self.pending_warn_undef_return = cb.is_postponed;
             let res = self.compile_sub_body(sub_name, pkg, &cb.stmts, true);
             self.pending_is_re_code = false;
+            self.pending_warn_undef_return = false;
             self.hint_events.push(crate::bytecode::CompileHintEvent::PopScope);
             if let Some(restored) = self.hint_scope_stack.pop() {
                 self.active_hint_slot = restored;
@@ -23344,6 +23430,13 @@ impl<'a> Compiler<'a> {
                     None
                 };
                 if let Some(parts) = &regex.interp_parts {
+                    let tr = self.cur().alloc_reg();
+                    if let Some(t) = target {
+                        self.compile_expr(t, Context::Scalar, tr)?;
+                    } else {
+                        self.emit_load_scalar_var("_", tr, line);
+                    }
+                    self.emit_match_uninit_warn(tr, target.as_deref(), ctx != Context::List, line);
                     let pr = self.cur().alloc_reg();
                     if parts.len() == 1 {
                         if let InterpPart::Expr(single) = &parts[0] {
@@ -23353,12 +23446,6 @@ impl<'a> Compiler<'a> {
                         }
                     } else {
                         self.compile_regex_interp_parts(parts, pr, line)?;
-                    }
-                    let tr = self.cur().alloc_reg();
-                    if let Some(t) = target {
-                        self.compile_expr(t, Context::Scalar, tr)?;
-                    } else {
-                        self.emit_load_scalar_var("_", tr, line);
                     }
                     let fidx = if let Some(descs) = code_descs {
                         self.cur().sub.add_dyn_re_code_spec(regex.flags.clone(), descs)
@@ -23377,7 +23464,7 @@ impl<'a> Compiler<'a> {
                         },
                         line,
                     );
-                    self.cur().free_to(pr);
+                    self.cur().free_to(tr);
                 } else {
                     let ridx = self.cur().sub.add_regex_spec(regex.pattern.clone(), regex.flags.clone());
                     if let Some(descs) = code_descs {
@@ -23395,6 +23482,7 @@ impl<'a> Compiler<'a> {
                         _ => None,
                     };
                     if let Some(lr) = direct_local {
+                        self.emit_match_uninit_warn(lr, target.as_deref(), ctx != Context::List, line);
                         self.cur().sub.emit(
                             Op::MatchRegex {
                                 dst,
@@ -23412,6 +23500,7 @@ impl<'a> Compiler<'a> {
                         } else {
                             self.emit_load_scalar_var("_", tr, line);
                         }
+                        self.emit_match_uninit_warn(tr, target.as_deref(), ctx != Context::List, line);
                         self.cur().sub.emit(
                             Op::MatchRegex {
                                 dst,
@@ -32027,8 +32116,12 @@ fn expr_refs_regex_capture(e: &Expr) -> bool {
                 )
         }
         ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Array, name } => {
+            matches!(name.as_str(), "+" | "-" | "^CAPTURE" | "^CAPTURE_ALL")
+        }
+        ExprKind::ArrayLastIdx(name) => {
             matches!(name.as_str(), "+" | "-" | "^CAPTURE")
         }
+        ExprKind::RefLastIdx(inner) => expr_refs_regex_capture(inner),
         ExprKind::InterpStr(parts) => parts.iter().any(|p| match p {
             InterpPart::Expr(sub) => expr_refs_regex_capture(sub),
             _ => false,
@@ -34490,5 +34583,81 @@ mod re_code_tests {
         };
         assert!(expr_mentions_array(&e, "a"));
         assert!(expr_mentions_hash(&e, "h"));
+    }
+
+    #[test]
+    fn match_uninit_and_capture_all_lowering() {
+        let cap_arr = Expr {
+            kind: ExprKind::Var { sigil: VarSigil::Hash, name: "^CAPTURE_ALL".to_owned() },
+            line: 1,
+        };
+        let cap_last = Expr {
+            kind: ExprKind::ArrayLastIdx("^CAPTURE".to_owned()),
+            line: 1,
+        };
+        assert!(expr_refs_regex_capture(&cap_arr));
+        assert!(expr_refs_regex_capture(&cap_last));
+
+        let cb = ReCodeBlock {
+            stmts: vec![Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "u2".to_owned() },
+                    line: 1,
+                }),
+                line: 1,
+            }],
+            is_postponed: true,
+            is_cond: false,
+            line: 1,
+            raw_code: "$u2".to_owned(),
+            from_literal: true,
+        };
+        let rx = RegexLit {
+            pattern: "\x01REPOST:0\x01".to_owned(),
+            interp_parts: None,
+            flags: String::new(),
+            code_blocks: vec![cb],
+        };
+        let m_expr = Expr {
+            kind: ExprKind::Match {
+                target: Some(Box::new(Expr {
+                    kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "u1".to_owned() },
+                    line: 1,
+                })),
+                regex: Box::new(rx),
+                negated: false,
+            },
+            line: 1,
+        };
+        let prog = mk_program(vec![
+            Stmt {
+                kind: StmtKind::Use {
+                    negated: false,
+                    module: "warnings".to_owned(),
+                    version: None,
+                    args: None,
+                },
+                line: 1,
+            },
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Var { sigil: VarSigil::Hash, name: "^CAPTURE_ALL".to_owned() },
+                    line: 1,
+                }),
+                line: 1,
+            },
+            Stmt { kind: StmtKind::Expr(m_expr), line: 1 },
+        ]);
+        let mut interner = Interner::new();
+        let compiler = Compiler::new(&mut interner, "test.pl");
+        let compiled = compiler.compile_program(&prog, SymId::MAIN).expect("compile ok");
+        let main = &compiled.subs[compiled.main_id as usize];
+        assert!(main.uses_match_vars);
+        assert!(main.ops.iter().any(|op| matches!(op, Op::IsDefined { .. })));
+        assert!(main.ops.iter().any(|op| matches!(op, Op::CallBuiltin { id, .. } if *id == BuiltinId::Warn as u16)));
+        let re_fid = main.re_code_subs.as_ref().expect("rcs")[0][0].func_id as usize;
+        let re_sub = &compiled.subs[re_fid];
+        assert!(re_sub.ops.iter().any(|op| matches!(op, Op::IsDefined { .. })));
+        assert!(re_sub.ops.iter().any(|op| matches!(op, Op::CallBuiltin { id, .. } if *id == BuiltinId::Warn as u16)));
     }
 }
