@@ -3145,7 +3145,12 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::CallBuiltin { dst, id, fh_reg: u16::MAX, ctx }
-                            if id == BuiltinId::Chomp as u16 && ctx != Context::List && list_buf.len() <= 1 && pos_map.is_empty() =>
+                            if id == BuiltinId::Chomp as u16
+                                && ctx != Context::List
+                                && list_buf.len() <= 1
+                                && pos_map.is_empty()
+                                && !has_tied_scalars
+                                && !has_overloads =>
                         {
                             if fast_chomp_builtin(heap, regs, list_buf, dst, irs_cell, nl_val, underscore_cell, ascii_str_cache) {
                                 continue;
