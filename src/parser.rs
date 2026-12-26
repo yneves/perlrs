@@ -648,7 +648,9 @@ impl Parser {
         Ok(stmts)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn looks_like_hashref_stmt(&self) -> bool {
         let Some(first) = self.tokens.get(self.pos + 1) else {
             return false;
@@ -1058,7 +1060,8 @@ impl Parser {
         Err(format!("syntax error at line {}, near \"...\"", line))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn parse_phase_block_stmt(&mut self, line: u32) -> Result<Stmt, String> {
         let phase = match self.bump().kind {
             TokenKind::Ident(s) => s,
@@ -1278,7 +1281,8 @@ impl Parser {
         })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn parse_primary_lt(&mut self, line: u32) -> Result<Expr, String> {
         self.bump();
         if self.eat(&TokenKind::Gt) {
@@ -1652,7 +1656,8 @@ impl Parser {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn parse_labeled_stmt(&mut self, name: String, line: u32) -> Result<Stmt, String> {
         self.bump(); // ident
         self.bump(); // :
@@ -2017,7 +2022,8 @@ impl Parser {
         })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn parse_while(&mut self, negated: bool) -> Result<Stmt, String> {
         let line = self.line();
         self.bump();
@@ -2310,7 +2316,8 @@ impl Parser {
         Ok((None, cattrs))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn parse_sub_def(&mut self, lex_kind: Option<DeclKind>) -> Result<Stmt, String> {
         let line = self.line();
         self.bump(); // sub
@@ -2996,7 +3003,8 @@ impl Parser {
         Ok(Some(proto))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn parse_package(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         self.bump(); // package
@@ -5269,6 +5277,24 @@ impl Parser {
                     line,
                 })
             }
+            TokenKind::Plus
+            | TokenKind::Bang
+            | TokenKind::Tilde
+            | TokenKind::TildeDot
+            | TokenKind::Backslash
+            | TokenKind::PlusPlus
+            | TokenKind::MinusMinus
+            | TokenKind::FileTest(_) => self.parse_prefix_cold(line),
+            TokenKind::Ident(ref w) if w == "not" => self.parse_prefix_cold(line),
+            _ => self.parse_primary(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_prefix_cold(&mut self, line: u32) -> Result<Expr, String> {
+        match self.peek().kind.clone() {
             TokenKind::Plus => {
                 self.bump();
                 let operand = self.parse_expr(56)?;
@@ -5595,61 +5621,14 @@ impl Parser {
                     Ok(acc)
                 }
             }
-            _ => self.parse_primary(),
+            _ => unreachable!(),
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
-    fn parse_primary(&mut self) -> Result<Expr, String> {
-        let line = self.line();
-        if let Some(vcs_err) = self.check_vcs_conflict_marker() {
-            return Err(vcs_err);
-        }
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn parse_primary_regex(&mut self, line: u32) -> Result<Expr, String> {
         match self.peek().kind.clone() {
-            TokenKind::Int(i) => {
-                self.bump();
-                Ok(Expr {
-                    kind: ExprKind::Int(i),
-                    line,
-                })
-            }
-            TokenKind::Float(f) => {
-                self.bump();
-                Ok(Expr {
-                    kind: ExprKind::Float(f),
-                    line,
-                })
-            }
-            TokenKind::Str(s) => {
-                self.bump();
-                Ok(Expr {
-                    kind: ExprKind::Str(s),
-                    line,
-                })
-            }
-            TokenKind::VStr(s) => {
-                self.bump();
-                Ok(Expr {
-                    kind: ExprKind::VStr(s),
-                    line,
-                })
-            }
-            TokenKind::InterpStr(raw_parts) => {
-                self.bump();
-                let parts = self.convert_raw_interp(raw_parts, line)?;
-                Ok(Expr {
-                    kind: ExprKind::InterpStr(parts),
-                    line,
-                })
-            }
-            TokenKind::Qw(words) => {
-                self.bump();
-                Ok(Expr {
-                    kind: ExprKind::Qw(words),
-                    line,
-                })
-            }
-            TokenKind::Qx(raw_parts) => self.parse_primary_qx(raw_parts, line),
             TokenKind::Regex(rt) => {
                 self.bump();
                 let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line)?;
@@ -5704,89 +5683,68 @@ impl Parser {
                     line,
                 })
             }
-            TokenKind::Diamond(inner) => {
-                self.bump();
-                if inner == "\x00DOUBLE_DIAMOND" {
-                    return Ok(Expr {
-                        kind: ExprKind::Readline(Some(Box::new(Expr {
-                            kind: ExprKind::Str("\x00DOUBLE_DIAMOND".to_owned()),
-                            line,
-                        }))),
-                        line,
-                    });
-                }
-                let trimmed = inner.trim();
-                if trimmed.is_empty() {
-                    Ok(Expr {
-                        kind: ExprKind::Readline(None),
-                        line,
-                    })
-                } else if trimmed.starts_with('$')
-                    && trimmed.len() >= 2
-                    && trimmed[1..]
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
-                {
-                    let fh = Parser::parse_expr_source(trimmed)?;
-                    Ok(Expr {
-                        kind: ExprKind::Readline(Some(Box::new(fh))),
-                        line,
-                    })
-                } else if trimmed
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
-                {
-                    Ok(Expr {
-                        kind: ExprKind::Readline(Some(Box::new(Expr {
-                            kind: ExprKind::Bareword(trimmed.to_owned()),
-                            line,
-                        }))),
-                        line,
-                    })
-                } else {
-                    Ok(Expr {
-                        kind: ExprKind::GlobLit(inner),
-                        line,
-                    })
-                }
-            }
-            TokenKind::Lt => self.parse_primary_lt(line),
-            TokenKind::VarScalar(name) => {
-                self.bump();
-                if ident_segment_too_long(&name, 251) {
-                    return Err(self.err_at_line("Identifier too long", line));
-                }
-                Ok(Expr {
-                    kind: ExprKind::Var {
-                        sigil: VarSigil::Scalar,
-                        name,
-                    },
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
+    fn parse_primary_diamond_io(&mut self, inner: String, line: u32) -> Result<Expr, String> {
+        self.bump();
+        if inner == "\x00DOUBLE_DIAMOND" {
+            return Ok(Expr {
+                kind: ExprKind::Readline(Some(Box::new(Expr {
+                    kind: ExprKind::Str("\x00DOUBLE_DIAMOND".to_owned()),
                     line,
-                })
-            }
-            TokenKind::VarArray(name) => {
-                self.bump();
-                if ident_segment_too_long(&name, 251) {
-                    return Err(self.err_at_line("Identifier too long", line));
-                }
-                Ok(Expr {
-                    kind: ExprKind::Var {
-                        sigil: VarSigil::Array,
-                        name,
-                    },
+                }))),
+                line,
+            });
+        }
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            Ok(Expr {
+                kind: ExprKind::Readline(None),
+                line,
+            })
+        } else if trimmed.starts_with('$')
+            && trimmed.len() >= 2
+            && trimmed[1..]
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        {
+            let fh = Parser::parse_expr_source(trimmed)?;
+            Ok(Expr {
+                kind: ExprKind::Readline(Some(Box::new(fh))),
+                line,
+            })
+        } else if trimmed
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        {
+            Ok(Expr {
+                kind: ExprKind::Readline(Some(Box::new(Expr {
+                    kind: ExprKind::Bareword(trimmed.to_owned()),
                     line,
-                })
-            }
-            TokenKind::VarHash(name) => {
+                }))),
+                line,
+            })
+        } else {
+            Ok(Expr {
+                kind: ExprKind::GlobLit(inner),
+                line,
+            })
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_primary_rare_cold(&mut self, line: u32) -> Result<Expr, String> {
+        match self.peek().kind.clone() {
+            TokenKind::Qw(words) => {
                 self.bump();
-                if ident_segment_too_long(&name, 251) {
-                    return Err(self.err_at_line("Identifier too long", line));
-                }
                 Ok(Expr {
-                    kind: ExprKind::Var {
-                        sigil: VarSigil::Hash,
-                        name,
-                    },
+                    kind: ExprKind::Qw(words),
                     line,
                 })
             }
@@ -5808,7 +5766,6 @@ impl Parser {
                     line,
                 })
             }
-            TokenKind::Amp => self.parse_primary_amp_cold(line),
             TokenKind::VarGlob(mut name) => {
                 self.bump();
                 if ident_segment_too_long(&name, 252) {
@@ -5906,9 +5863,6 @@ impl Parser {
                     Err(format!("Unexpected token {:?} at line {}", tok.kind, tok.line))
                 }
             }
-            TokenKind::ArrayLastIdx(name) => self.parse_primary_array_last_idx_cold(name, line),
-            // Dereference: `$$r`, `${$r}`, `@$r`, `@{$r}`, `%$r`, `%{$r}`
-            // Also extended caret variables: `${^TAINT}`, `$ {^XY}`, `@{^TEST}`, `%{^TEST}`
             TokenKind::Dollar => {
                 self.bump();
                 if let TokenKind::Ident(name) = self.peek().kind.clone() {
@@ -6045,6 +5999,389 @@ impl Parser {
                     line,
                 })
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
+    fn parse_word_readline_io(&mut self, line: u32) -> Result<Expr, String> {
+        if self.at(&TokenKind::LParen) {
+            let args = self.parse_paren_args()?;
+            let fh = args.into_iter().next().map(Box::new);
+            Ok(Expr {
+                kind: ExprKind::Readline(fh),
+                line,
+            })
+        } else if self.starts_term() {
+            let fh = self.parse_expr(45)?;
+            Ok(Expr {
+                kind: ExprKind::Readline(Some(Box::new(fh))),
+                line,
+            })
+        } else {
+            Ok(Expr {
+                kind: ExprKind::Readline(None),
+                line,
+            })
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_word_kw_cold(&mut self, word: &str, line: u32) -> Result<Expr, String> {
+        match word {
+            "do" => {
+                if self.at(&TokenKind::LBrace) {
+                    let body = self.parse_block()?;
+                    Ok(Expr {
+                        kind: ExprKind::DoBlock(body),
+                        line,
+                    })
+                } else {
+                    self.check_do_removed_sub_syntax_cold(line)?;
+                    let e = self.parse_expr(45)?;
+                    Ok(Expr {
+                        kind: ExprKind::DoFile(Box::new(e)),
+                        line,
+                    })
+                }
+            }
+            "eval" => {
+                if self.at(&TokenKind::LBrace) {
+                    let body = self.parse_block()?;
+                    Ok(Expr {
+                        kind: ExprKind::EvalBlock(body),
+                        line,
+                    })
+                } else {
+                    let raw_e = if self.at(&TokenKind::LParen) {
+                        let args = self.parse_paren_args()?;
+                        args.into_iter().next().unwrap_or(Expr {
+                            kind: ExprKind::Var {
+                                sigil: VarSigil::Scalar,
+                                name: "_".to_owned(),
+                            },
+                            line,
+                        })
+                    } else if self.starts_term() {
+                        self.parse_expr(45)?
+                    } else {
+                        Expr {
+                            kind: ExprKind::Var {
+                                sigil: VarSigil::Scalar,
+                                name: "_".to_owned(),
+                            },
+                            line,
+                        }
+                    };
+                    let e = if self.feature_signatures
+                        || self.feature_declared_refs
+                        || self.feature_refaliasing
+                        || self.feature_try
+                        || self.feature_postderef_qq
+                        || self.feature_fc
+                        || self.no_warn_illegalproto
+                        || !self.lex_subs.is_empty()
+                    {
+                        self.wrap_eval_with_features(raw_e, line)
+                    } else {
+                        raw_e
+                    };
+                    Ok(Expr {
+                        kind: ExprKind::EvalStr(Box::new(e)),
+                        line,
+                    })
+                }
+            }
+            "CORE::not" => {
+                let operand = if self.at(&TokenKind::LParen) {
+                    let args = self.parse_paren_args()?;
+                    if args.is_empty() {
+                        Expr {
+                            kind: ExprKind::List(Vec::new()),
+                            line,
+                        }
+                    } else if args.len() == 1 {
+                        args.into_iter().next().unwrap()
+                    } else {
+                        Expr {
+                            kind: ExprKind::List(args),
+                            line,
+                        }
+                    }
+                } else if self.starts_term() {
+                    self.parse_expr(45)?
+                } else {
+                    Expr {
+                        kind: ExprKind::List(Vec::new()),
+                        line,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::Not,
+                        operand: Box::new(operand),
+                    },
+                    line,
+                })
+            }
+            "CORE::fc" => {
+                let args = if self.at(&TokenKind::LParen) {
+                    self.parse_paren_args()?
+                } else if self.starts_term() {
+                    vec![self.parse_expr(45)?]
+                } else {
+                    Vec::new()
+                };
+                Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("fc".to_owned()),
+                            line,
+                        }),
+                        args,
+                        filehandle: None,
+                    },
+                    line,
+                })
+            }
+            "CORE::evalbytes" | "evalbytes" => {
+                let e = if self.at(&TokenKind::LParen) {
+                    let args = self.parse_paren_args()?;
+                    args.into_iter().next().unwrap_or(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    })
+                } else if self.starts_term() {
+                    self.parse_expr(45)?
+                } else {
+                    Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::EvalBytes(Box::new(e)),
+                    line,
+                })
+            }
+            "CORE::require" => {
+                let e = if self.at(&TokenKind::LParen) {
+                    let args = self.parse_paren_args()?;
+                    args.into_iter().next().unwrap_or(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    })
+                } else if self.starts_term() {
+                    self.parse_expr(45)?
+                } else {
+                    Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("CORE::require".to_owned()),
+                            line,
+                        }),
+                        args: vec![e],
+                        filehandle: None,
+                    },
+                    line,
+                })
+            }
+            "require" => {
+                self.has_non_pragma_import = true;
+                if let Some(ver_expr) = self.try_parse_require_version(line)? {
+                    return Ok(ver_expr);
+                }
+                if let Some(bw_expr) = self.try_parse_require_bareword_cold(line) {
+                    return Ok(bw_expr);
+                }
+                let e = if self.starts_term() {
+                    self.parse_expr(45)?
+                } else {
+                    Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "_".to_owned(),
+                        },
+                        line,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::Require(Box::new(e)),
+                    line,
+                })
+            }
+            "return" => {
+                if self.starts_list_arg() {
+                    let e = self.parse_expr(11)?;
+                    Ok(Expr {
+                        kind: ExprKind::Return(Some(Box::new(e))),
+                        line,
+                    })
+                } else {
+                    Ok(Expr {
+                        kind: ExprKind::Return(None),
+                        line,
+                    })
+                }
+            }
+            "last" | "next" | "redo" => {
+                let label = if let TokenKind::Ident(ref s) = self.peek().kind {
+                    if !matches!(s.as_str(), "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor") {
+                        Some(match self.bump().kind {
+                            TokenKind::Ident(l) => l,
+                            _ => unreachable!(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok(Expr {
+                    kind: match word {
+                        "last" => ExprKind::Last(label),
+                        "next" => ExprKind::Next(label),
+                        _ => ExprKind::Redo(label),
+                    },
+                    line,
+                })
+            }
+            "continue" => Ok(Expr {
+                kind: ExprKind::DoBlock(vec![Stmt {
+                    kind: StmtKind::ContinueWhen,
+                    line,
+                }]),
+                line,
+            }),
+            "break" => Ok(Expr {
+                kind: ExprKind::DoBlock(vec![Stmt {
+                    kind: StmtKind::Break,
+                    line,
+                }]),
+                line,
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        let line = self.line();
+        if let Some(vcs_err) = self.check_vcs_conflict_marker() {
+            return Err(vcs_err);
+        }
+        match self.peek().kind.clone() {
+            TokenKind::Int(i) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Int(i),
+                    line,
+                })
+            }
+            TokenKind::Float(f) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Float(f),
+                    line,
+                })
+            }
+            TokenKind::Str(s) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Str(s),
+                    line,
+                })
+            }
+            TokenKind::VStr(s) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::VStr(s),
+                    line,
+                })
+            }
+            TokenKind::InterpStr(raw_parts) => {
+                self.bump();
+                let parts = self.convert_raw_interp(raw_parts, line)?;
+                Ok(Expr {
+                    kind: ExprKind::InterpStr(parts),
+                    line,
+                })
+            }
+            TokenKind::Qx(raw_parts) => self.parse_primary_qx(raw_parts, line),
+            TokenKind::Regex(_)
+            | TokenKind::Qr(_)
+            | TokenKind::Subst(_)
+            | TokenKind::Translit(_) => self.parse_primary_regex(line),
+            TokenKind::Diamond(inner) => self.parse_primary_diamond_io(inner, line),
+            TokenKind::Lt => self.parse_primary_lt(line),
+            TokenKind::VarScalar(name) => {
+                self.bump();
+                if ident_segment_too_long(&name, 251) {
+                    return Err(self.err_at_line("Identifier too long", line));
+                }
+                Ok(Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Scalar,
+                        name,
+                    },
+                    line,
+                })
+            }
+            TokenKind::VarArray(name) => {
+                self.bump();
+                if ident_segment_too_long(&name, 251) {
+                    return Err(self.err_at_line("Identifier too long", line));
+                }
+                Ok(Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Array,
+                        name,
+                    },
+                    line,
+                })
+            }
+            TokenKind::VarHash(name) => {
+                self.bump();
+                if ident_segment_too_long(&name, 251) {
+                    return Err(self.err_at_line("Identifier too long", line));
+                }
+                Ok(Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Hash,
+                        name,
+                    },
+                    line,
+                })
+            }
+            TokenKind::Amp => self.parse_primary_amp_cold(line),
+            TokenKind::ArrayLastIdx(name) => self.parse_primary_array_last_idx_cold(name, line),
+            TokenKind::Qw(_)
+            | TokenKind::VarCode(_)
+            | TokenKind::VarGlob(_)
+            | TokenKind::Star
+            | TokenKind::Dollar
+            | TokenKind::At
+            | TokenKind::Percent => self.parse_primary_rare_cold(line),
             // Grouped expr or list: `(a, b, c)` or `()`
             TokenKind::LParen => {
                 self.bump();
@@ -6449,6 +6786,7 @@ impl Parser {
             _ => return self.parse_word_decl_cold(word, line),
         };
         #[inline]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
         fn simple_decl_var(kind: DeclKind, tok: &TokenKind) -> Option<(VarSigil, &str)> {
             let (sigil, name) = match tok {
                 TokenKind::VarScalar(n) => (VarSigil::Scalar, n.as_str()),
@@ -6888,7 +7226,9 @@ impl Parser {
         })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_word_anon_sub_cold(&mut self, line: u32) -> Result<Expr, String> {
         let mut proto: Option<String> = None;
         let mut sig_opt: Option<Vec<SigParam>> = None;
@@ -7064,7 +7404,9 @@ impl Parser {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_word_map_grep_cold(&mut self, is_map: bool, line: u32) -> Result<Expr, String> {
         let is_hashref_followed_by_comma = if self.at(&TokenKind::LBrace) {
             let mut d = 0usize;
@@ -7371,290 +7713,22 @@ impl Parser {
             }),
             "my" | "our" | "state" | "local" => self.parse_word_decl(&word, line),
             "sub" => self.parse_word_anon_sub_cold(line),
-            "do" => {
-                if self.at(&TokenKind::LBrace) {
-                    let body = self.parse_block()?;
-                    Ok(Expr {
-                        kind: ExprKind::DoBlock(body),
-                        line,
-                    })
-                } else {
-                    self.check_do_removed_sub_syntax_cold(line)?;
-                    let e = self.parse_expr(45)?;
-                    Ok(Expr {
-                        kind: ExprKind::DoFile(Box::new(e)),
-                        line,
-                    })
-                }
-            }
-            "eval" => {
-                if self.at(&TokenKind::LBrace) {
-                    let body = self.parse_block()?;
-                    Ok(Expr {
-                        kind: ExprKind::EvalBlock(body),
-                        line,
-                    })
-                } else {
-                    let raw_e = if self.at(&TokenKind::LParen) {
-                        let args = self.parse_paren_args()?;
-                        args.into_iter().next().unwrap_or(Expr {
-                            kind: ExprKind::Var {
-                                sigil: VarSigil::Scalar,
-                                name: "_".to_owned(),
-                            },
-                            line,
-                        })
-                    } else if self.starts_term() {
-                        self.parse_expr(45)?
-                    } else {
-                        Expr {
-                            kind: ExprKind::Var {
-                                sigil: VarSigil::Scalar,
-                                name: "_".to_owned(),
-                            },
-                            line,
-                        }
-                    };
-                    let e = if self.feature_signatures
-                        || self.feature_declared_refs
-                        || self.feature_refaliasing
-                        || self.feature_try
-                        || self.feature_postderef_qq
-                        || self.feature_fc
-                        || self.no_warn_illegalproto
-                        || !self.lex_subs.is_empty()
-                    {
-                        self.wrap_eval_with_features(raw_e, line)
-                    } else {
-                        raw_e
-                    };
-                    Ok(Expr {
-                        kind: ExprKind::EvalStr(Box::new(e)),
-                        line,
-                    })
-                }
-            }
-            "CORE::not" => {
-                let operand = if self.at(&TokenKind::LParen) {
-                    let args = self.parse_paren_args()?;
-                    if args.is_empty() {
-                        Expr {
-                            kind: ExprKind::List(Vec::new()),
-                            line,
-                        }
-                    } else if args.len() == 1 {
-                        args.into_iter().next().unwrap()
-                    } else {
-                        Expr {
-                            kind: ExprKind::List(args),
-                            line,
-                        }
-                    }
-                } else if self.starts_term() {
-                    self.parse_expr(45)?
-                } else {
-                    Expr {
-                        kind: ExprKind::List(Vec::new()),
-                        line,
-                    }
-                };
-                Ok(Expr {
-                    kind: ExprKind::Unary {
-                        op: UnOp::Not,
-                        operand: Box::new(operand),
-                    },
-                    line,
-                })
-            }
-            "CORE::fc" => {
-                let args = if self.at(&TokenKind::LParen) {
-                    self.parse_paren_args()?
-                } else if self.starts_term() {
-                    vec![self.parse_expr(45)?]
-                } else {
-                    Vec::new()
-                };
-                Ok(Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(Expr {
-                            kind: ExprKind::Bareword("fc".to_owned()),
-                            line,
-                        }),
-                        args,
-                        filehandle: None,
-                    },
-                    line,
-                })
-            }
-            "CORE::evalbytes" => {
-                let e = if self.at(&TokenKind::LParen) {
-                    let args = self.parse_paren_args()?;
-                    args.into_iter().next().unwrap_or(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name: "_".to_owned(),
-                        },
-                        line,
-                    })
-                } else if self.starts_term() {
-                    self.parse_expr(45)?
-                } else {
-                    Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name: "_".to_owned(),
-                        },
-                        line,
-                    }
-                };
-                Ok(Expr {
-                    kind: ExprKind::EvalBytes(Box::new(e)),
-                    line,
-                })
-            }
-            "evalbytes" if self.feature_evalbytes => {
-                let e = if self.at(&TokenKind::LParen) {
-                    let args = self.parse_paren_args()?;
-                    args.into_iter().next().unwrap_or(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name: "_".to_owned(),
-                        },
-                        line,
-                    })
-                } else if self.starts_term() {
-                    self.parse_expr(45)?
-                } else {
-                    Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name: "_".to_owned(),
-                        },
-                        line,
-                    }
-                };
-                Ok(Expr {
-                    kind: ExprKind::EvalBytes(Box::new(e)),
-                    line,
-                })
-            }
+            "do"
+            | "eval"
+            | "CORE::not"
+            | "CORE::fc"
+            | "CORE::evalbytes"
+            | "CORE::require"
+            | "require"
+            | "return"
+            | "last"
+            | "next"
+            | "redo" => self.parse_word_kw_cold(&word, line),
+            "evalbytes" if self.feature_evalbytes => self.parse_word_kw_cold(&word, line),
             "evalbytes" if !self.declared_subs.contains("evalbytes") && !self.at(&TokenKind::LParen) && !self.at(&TokenKind::FatArrow) && self.starts_term() => {
                 Err(format!("syntax error at line {} near \"evalbytes ...\"", line))
             }
-            "CORE::require" => {
-                let e = if self.at(&TokenKind::LParen) {
-                    let args = self.parse_paren_args()?;
-                    args.into_iter().next().unwrap_or(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name: "_".to_owned(),
-                        },
-                        line,
-                    })
-                } else if self.starts_term() {
-                    self.parse_expr(45)?
-                } else {
-                    Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name: "_".to_owned(),
-                        },
-                        line,
-                    }
-                };
-                Ok(Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(Expr {
-                            kind: ExprKind::Bareword("CORE::require".to_owned()),
-                            line,
-                        }),
-                        args: vec![e],
-                        filehandle: None,
-                    },
-                    line,
-                })
-            }
-            "require" => {
-                self.has_non_pragma_import = true;
-                if let Some(ver_expr) = self.try_parse_require_version(line)? {
-                    return Ok(ver_expr);
-                }
-                if let Some(bw_expr) = self.try_parse_require_bareword_cold(line) {
-                    return Ok(bw_expr);
-                }
-                let e = if self.starts_term() {
-                    self.parse_expr(45)?
-                } else {
-                    Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name: "_".to_owned(),
-                        },
-                        line,
-                    }
-                };
-                Ok(Expr {
-                    kind: ExprKind::Require(Box::new(e)),
-                    line,
-                })
-            }
-            "return" => {
-                if self.starts_list_arg() {
-                    let e = self.parse_expr(11)?;
-                    Ok(Expr {
-                        kind: ExprKind::Return(Some(Box::new(e))),
-                        line,
-                    })
-                } else {
-                    Ok(Expr {
-                        kind: ExprKind::Return(None),
-                        line,
-                    })
-                }
-            }
-            "readline" => {
-                if self.at(&TokenKind::LParen) {
-                    let args = self.parse_paren_args()?;
-                    let fh = args.into_iter().next().map(Box::new);
-                    Ok(Expr {
-                        kind: ExprKind::Readline(fh),
-                        line,
-                    })
-                } else if self.starts_term() {
-                    let fh = self.parse_expr(45)?;
-                    Ok(Expr {
-                        kind: ExprKind::Readline(Some(Box::new(fh))),
-                        line,
-                    })
-                } else {
-                    Ok(Expr {
-                        kind: ExprKind::Readline(None),
-                        line,
-                    })
-                }
-            }
-            "last" | "next" | "redo" => {
-                let label = if let TokenKind::Ident(ref s) = self.peek().kind {
-                    if !matches!(s.as_str(), "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor") {
-                        Some(match self.bump().kind {
-                            TokenKind::Ident(l) => l,
-                            _ => unreachable!(),
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                Ok(Expr {
-                    kind: match word.as_str() {
-                        "last" => ExprKind::Last(label),
-                        "next" => ExprKind::Next(label),
-                        _ => ExprKind::Redo(label),
-                    },
-                    line,
-                })
-            }
+            "readline" => self.parse_word_readline_io(line),
             "goto" => self.parse_word_goto_cold(line),
             "map" | "grep" => self.parse_word_map_grep_cold(word == "map", line),
             "continue"
@@ -7663,13 +7737,7 @@ impl Parser {
                     && !self.at(&TokenKind::LBrace)
                     && !self.is_declared_sub("continue") =>
             {
-                Ok(Expr {
-                    kind: ExprKind::DoBlock(vec![Stmt {
-                        kind: StmtKind::ContinueWhen,
-                        line,
-                    }]),
-                    line,
-                })
+                self.parse_word_kw_cold("continue", line)
             }
             "break"
                 if !self.at(&TokenKind::LParen)
@@ -7677,13 +7745,7 @@ impl Parser {
                     && !self.at(&TokenKind::LBrace)
                     && !self.is_declared_sub("break") =>
             {
-                Ok(Expr {
-                    kind: ExprKind::DoBlock(vec![Stmt {
-                        kind: StmtKind::Break,
-                        line,
-                    }]),
-                    line,
-                })
+                self.parse_word_kw_cold("break", line)
             }
             "sort" => self.parse_word_sort_cold(line),
             "print" | "say" | "printf" => {
@@ -10249,7 +10311,8 @@ impl Parser {
         Ok(stmts)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn parse_sub_expr_with_context(&self, code: &str, base_line: u32) -> Result<Expr, String> {
         let (mut tokens, data_section) = Lexer::new(code).tokenize_all()?;
         let delta = base_line.saturating_sub(1);
@@ -10703,7 +10766,8 @@ impl Parser {
         Ok(out)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn make_regex_lit(
         &self,
         pattern: String,
@@ -10758,7 +10822,8 @@ impl Parser {
         })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn make_subst_lit(
         &self,
         pattern: String,
@@ -13732,7 +13797,8 @@ pub fn extract_alt_code_eval(pattern: &str) -> Option<Vec<(String, Option<String
     Some(out)
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn has_var_interp(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -13816,7 +13882,8 @@ pub fn has_var_interp(s: &str) -> bool {
     false
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn has_var_interp_str(s: &str) -> bool {
     if has_var_interp(s) {
         return true;
