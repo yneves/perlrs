@@ -282,13 +282,81 @@ pub fn resolve_io_id_ext(vm: &Vm, v: Value) -> Option<GcId> {
     if let Some(id) = vm.resolve_io_id(v) {
         return Some(id);
     }
+    if let Some((b, l)) = v.as_small_str() {
+        let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        if let Some(id) = resolve_io_from_glob_name_scalar_cold(vm, name) {
+            return Some(id);
+        }
+    }
     let gid = v.as_ref_target(&vm.heap).or_else(|| v.as_heap())?;
     match vm.heap.get(gid)? {
         HeapObj::Io(_) => Some(gid),
-        HeapObj::Glob(g) => g.io,
+        HeapObj::Glob(g) => g.io.or_else(|| {
+            let sc_id = g.scalar?;
+            resolve_io_from_scalar_cell_cold(vm, sc_id)
+        }),
         HeapObj::ScalarCell(inner) => resolve_io_id_ext(vm, *inner),
+        HeapObj::Str(name) => resolve_io_from_glob_name_scalar_cold(vm, name),
         _ => None,
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn resolve_io_from_scalar_cell_cold(vm: &Vm, sc_id: GcId) -> Option<GcId> {
+    match vm.heap.get(sc_id)? {
+        HeapObj::Glob(g2) => g2.io,
+        HeapObj::Io(_) => Some(sc_id),
+        HeapObj::ScalarCell(inner) => {
+            let tid = inner.as_ref_target(&vm.heap).or_else(|| inner.as_heap())?;
+            match vm.heap.get(tid)? {
+                HeapObj::Io(_) => Some(tid),
+                HeapObj::Glob(g2) => g2.io,
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn resolve_io_from_glob_name_scalar_cold(vm: &Vm, raw: &str) -> Option<GcId> {
+    let clean = raw.strip_prefix('*').unwrap_or(raw);
+    if clean.is_empty() {
+        return None;
+    }
+    let (pkg_opt, sym) = if let Some((p, s)) = clean.rsplit_once("::") {
+        let psym = if p.is_empty() {
+            SymId::MAIN
+        } else {
+            vm.interner.get(p)?
+        };
+        (Some(psym), vm.interner.get(s)?)
+    } else {
+        (None, vm.interner.get(clean)?)
+    };
+    let pkgs: [SymId; 2] = match pkg_opt {
+        Some(p) => [p, p],
+        None => [vm.current_package(), SymId::MAIN],
+    };
+    for p in pkgs {
+        if let Some(&gid) = vm.stashes.get(&(p, sym)) {
+            if let Some(HeapObj::Glob(g)) = vm.heap.get(gid) {
+                if let Some(io_id) = g.io {
+                    return Some(io_id);
+                }
+                if let Some(sc_id) = g.scalar {
+                    if let Some(io_id) = resolve_io_from_scalar_cell_cold(vm, sc_id) {
+                        return Some(io_id);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cold]
@@ -523,11 +591,6 @@ fn read_lvalue_arg_maybe_tied(vm: &mut Vm, arg: Value) -> VmResult<(Value, bool)
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn store_lvalue_arg_maybe_tied(vm: &mut Vm, dst: Value, val: Value) -> VmResult<()> {
-    if let Some(target) = dst.as_ref_target(&vm.heap) {
-        if matches!(vm.heap.get(target), Some(HeapObj::ScalarCell(_))) {
-            return vm.write_cell_maybe_tied(target, val);
-        }
-    }
     if let Some(id) = dst.as_heap() {
         match vm.heap.get(id) {
             Some(HeapObj::ScalarCell(_)) => return vm.write_cell_maybe_tied(id, val),
@@ -535,6 +598,11 @@ fn store_lvalue_arg_maybe_tied(vm: &mut Vm, dst: Value, val: Value) -> VmResult<
                 return vm.write_lvalue_target(dst, val);
             }
             _ => {}
+        }
+    }
+    if let Some(target) = dst.as_ref_target(&vm.heap) {
+        if matches!(vm.heap.get(target), Some(HeapObj::ScalarCell(_))) {
+            return vm.write_cell_maybe_tied(target, val);
         }
     }
     Ok(())
@@ -1905,10 +1973,22 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Select => {
+            if args.len() == 2 || args.len() == 3 {
+                return Err(vm.err_at("Not enough arguments for select system call"));
+            }
+            if args.len() >= 5 {
+                return Err(vm.err_at("Too many arguments for select system call"));
+            }
             if args.len() == 4 {
                 return builtin_select4(vm, &args, ctx);
             }
-            let out = vm.exec_select1(args.first().copied());
+            let arg0 = if let Some(&a0) = args.first() {
+                autovivify_fh_cell_if_undef(vm, a0);
+                Some(a0.deref_cell(&vm.heap))
+            } else {
+                None
+            };
+            let out = vm.exec_select1(arg0);
             if !args.is_empty() {
                 vivify_selected_glob_io(vm);
             }
@@ -3952,11 +4032,33 @@ fn call_builtin_rest(
         }
         BuiltinId::Exists | BuiltinId::Delete => Ok(Value::UNDEF),
         BuiltinId::Abs => {
-            let n = args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap).abs();
+            let v = args
+                .first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                if let Some(res) = vm.call_unary_overload(v, "abs") {
+                    return res;
+                }
+                let n = vm.overload_to_f64(v)?.abs();
+                return Ok(vm.num_to_value(n));
+            }
+            let n = v.to_f64(&vm.heap).abs();
             Ok(vm.num_to_value(n))
         }
         BuiltinId::Int => {
-            let n = args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap).trunc();
+            let v = args
+                .first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                if let Some(res) = vm.call_unary_overload(v, "int") {
+                    return res;
+                }
+                let n = vm.overload_to_f64(v)?.trunc();
+                return Ok(vm.num_to_value(n));
+            }
+            let n = v.to_f64(&vm.heap).trunc();
             if !n.is_finite() {
                 Ok(Value::from_f64(n))
             } else if n >= (i64::MIN as f64) && n < (i64::MAX as f64) {
@@ -3968,11 +4070,20 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Sqrt => {
-            let n = args
+            let v = args
                 .first()
                 .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
-                .to_f64(&vm.heap);
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                if let Some(res) = vm.call_unary_overload(v, "sqrt") {
+                    return res;
+                }
+            }
+            let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                vm.overload_to_f64(v)?
+            } else {
+                v.to_f64(&vm.heap)
+            };
             if n < 0.0 {
                 return Err(format!(
                     "Can't take sqrt of {} at {} line {}.\n",
@@ -3983,38 +4094,65 @@ fn call_builtin_rest(
             }
             Ok(Value::from_f64(n.sqrt()))
         }
-        BuiltinId::Sin => Ok(Value::from_f64(
-            args.first()
+        BuiltinId::Sin => {
+            let v = args
+                .first()
                 .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
-                .to_f64(&vm.heap)
-                .sin(),
-        )),
-        BuiltinId::Cos => Ok(Value::from_f64(
-            args.first()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                if let Some(res) = vm.call_unary_overload(v, "sin") {
+                    return res;
+                }
+                return Ok(Value::from_f64(vm.overload_to_f64(v)?.sin()));
+            }
+            Ok(Value::from_f64(v.to_f64(&vm.heap).sin()))
+        }
+        BuiltinId::Cos => {
+            let v = args
+                .first()
                 .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
-                .to_f64(&vm.heap)
-                .cos(),
-        )),
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                if let Some(res) = vm.call_unary_overload(v, "cos") {
+                    return res;
+                }
+                return Ok(Value::from_f64(vm.overload_to_f64(v)?.cos()));
+            }
+            Ok(Value::from_f64(v.to_f64(&vm.heap).cos()))
+        }
         BuiltinId::Atan2 => {
             let y = args.first().copied().unwrap_or(Value::ZERO).to_f64(&vm.heap);
             let x = args.get(1).copied().unwrap_or(Value::ZERO).to_f64(&vm.heap);
             Ok(Value::from_f64(y.atan2(x)))
         }
-        BuiltinId::Exp => Ok(Value::from_f64(
-            args.first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
-                .to_f64(&vm.heap)
-                .exp(),
-        )),
-        BuiltinId::Log => {
-            let n = args
+        BuiltinId::Exp => {
+            let v = args
                 .first()
                 .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
-                .to_f64(&vm.heap);
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                if let Some(res) = vm.call_unary_overload(v, "exp") {
+                    return res;
+                }
+                return Ok(Value::from_f64(vm.overload_to_f64(v)?.exp()));
+            }
+            Ok(Value::from_f64(v.to_f64(&vm.heap).exp()))
+        }
+        BuiltinId::Log => {
+            let v = args
+                .first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                if let Some(res) = vm.call_unary_overload(v, "log") {
+                    return res;
+                }
+            }
+            let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                vm.overload_to_f64(v)?
+            } else {
+                v.to_f64(&vm.heap)
+            };
             if n <= 0.0 {
                 return Err(format!(
                     "Can't take log of {} at {} line {}.\n",
@@ -4154,25 +4292,23 @@ fn call_builtin_rest(
         }
         BuiltinId::Warn => {
             let mut m = String::new();
-            for a in args {
-                m.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
+            if args.is_empty() {
+                let prev = vm.get_global_scalar_str(SymId::MAIN, SymId::EVAL_ERR);
+                if prev.is_empty() {
+                    m.push_str("Warning: something's wrong");
+                } else {
+                    m.push_str(&prev);
+                    m.push_str("\t...caught");
+                }
+            } else {
+                for a in args {
+                    m.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
+                }
             }
             if !m.ends_with('\n') {
                 m.push_str(&format!(" at {} line {}.\n", vm.current_file(), vm.current_line()));
             }
-            if let Some(err_io) = vm.get_std_io(SymId::STDERR) {
-                if let Some(&tie_obj) = vm.tied_handles.get(&err_io) {
-                    let sv = vm.heap.alloc_str(m);
-                    let res = call_tied_method_opt(vm, tie_obj, SymId::PRINT_METHOD, &[sv], Context::Scalar);
-                    vm.heap.release(sv);
-                    if let Some(r) = res {
-                        let v = r?;
-                        vm.heap.release(v);
-                    }
-                    return Ok(Value::ONE);
-                }
-            }
-            vm.write_stderr(m.as_bytes())?;
+            vm.emit_runtime_warning(m)?;
             Ok(Value::ONE)
         }
         BuiltinId::Exit => {
@@ -4630,14 +4766,14 @@ fn call_builtin_rest(
                     if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                         if matches!(io.inner, IoInner::Closed) {
                             set_os_errno(vm, 9);
-                            return Ok(Value::FALSE);
+                            return Ok(Value::UNDEF);
                         }
                         io.inner = IoInner::Closed;
                         return Ok(Value::ONE);
                     }
                 }
                 set_os_errno(vm, 9);
-                return Ok(Value::FALSE);
+                return Ok(Value::UNDEF);
             }
             Ok(Value::ONE)
         }
@@ -4679,9 +4815,7 @@ fn call_builtin_rest(
                 }
             }
         }
-        BuiltinId::Pos => {
-            Ok(Value::from_i48_unchecked(vm.last_match_pos as i64))
-        }
+        BuiltinId::Pos => builtin_pos_cold(vm, &args),
         BuiltinId::Vec => builtin_vec(vm, &args),
         BuiltinId::Tie => builtin_tie(vm, &args),
         BuiltinId::Untie => builtin_untie(vm, &args),
@@ -5319,7 +5453,13 @@ fn resolve_tie_target(vm: &mut Vm, v: Value, create_handle_io: bool) -> Option<T
         }
         return None;
     }
-    let id = v.as_ref_target(&vm.heap).or_else(|| v.as_heap())?;
+    let raw_id = v.as_heap()?;
+    let id = match vm.heap.get(raw_id)? {
+        HeapObj::ScalarCell(_) => raw_id,
+        HeapObj::Ref(tid) => *tid,
+        HeapObj::WeakRef(tid, gen) if vm.heap.is_alive_gen(*tid, *gen) => *tid,
+        _ => raw_id,
+    };
     match vm.heap.get(id)? {
         HeapObj::ScalarCell(inner) => {
             let inner = *inner;
@@ -5362,6 +5502,27 @@ fn resolve_tie_target(vm: &mut Vm, v: Value, create_handle_io: bool) -> Option<T
         }
         _ => None,
     }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_builtin_ref_context(vm: &Vm) -> bool {
+    use crate::bytecode::Op;
+    let Some(frame) = vm.frames.last() else {
+        return false;
+    };
+    let Some(sub) = vm.subs.get(frame.func_id as usize) else {
+        return false;
+    };
+    let call_ip = frame.ip.saturating_sub(1);
+    let Some(Op::CallBuiltin { dst, .. }) = sub.ops.get(call_ip).copied() else {
+        return false;
+    };
+    matches!(
+        sub.ops.get(frame.ip).copied(),
+        Some(Op::MakeScalarRef { src, .. } | Op::MakeRef { src, .. }) if src == dst
+    )
 }
 
 #[cold]
@@ -5485,28 +5646,45 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.heap.release(obj);
         return Err(vm.err_at("Self-ties of arrays and hashes are not supported"));
     }
+    let stored = if obj
+        .as_heap()
+        .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))))
+    {
+        obj
+    } else {
+        let cid = vm.heap.alloc_cell(obj);
+        vm.heap.release(obj);
+        Value::from_heap(cid)
+    };
     match target {
-        TieTarget::Scalar(cid) => vm.set_tied_scalar(cid, obj),
+        TieTarget::Scalar(cid) => vm.set_tied_scalar(cid, stored),
         TieTarget::Array(aid) => {
-            vm.heap.retain(obj);
-            if let Some(old) = vm.tied_arrays.insert_live(aid, obj, &vm.heap) {
+            vm.heap.retain(stored);
+            if let Some(old) = vm.tied_arrays.insert_live(aid, stored, &vm.heap) {
                 vm.heap.release(old);
             }
         }
         TieTarget::Hash(hid) => {
-            vm.heap.retain(obj);
-            if let Some(old) = vm.tied_hashes.insert_live(hid, obj, &vm.heap) {
+            vm.heap.retain(stored);
+            if let Some(old) = vm.tied_hashes.insert_live(hid, stored, &vm.heap) {
                 vm.heap.release(old);
             }
         }
         TieTarget::Handle(io_id) => {
-            vm.heap.retain(obj);
-            if let Some(old) = vm.tied_handles.insert(io_id, obj) {
+            vm.heap.retain(stored);
+            if let Some(old) = vm.tied_handles.insert(io_id, stored) {
                 vm.heap.release(old);
             }
         }
     }
-    Ok(obj)
+    if is_builtin_ref_context(vm) {
+        Ok(stored)
+    } else {
+        let ret = stored.deref_cell(&vm.heap);
+        vm.heap.retain(ret);
+        vm.heap.release(stored);
+        Ok(ret)
+    }
 }
 
 #[cold]
@@ -5589,11 +5767,16 @@ fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         TieTarget::Handle(io_id) => vm.tied_handles.get(&io_id).copied(),
     };
     if let Some(obj) = obj_opt {
-        if is_builtin_bool_context(vm, true) && (vm.overloads.is_empty() || !vm.is_overloaded(obj)) {
-            return Ok(Value::ONE);
+        if is_builtin_ref_context(vm) {
+            vm.heap.retain(obj);
+            return Ok(obj);
         }
-        vm.heap.retain(obj);
-        Ok(obj)
+        let eff = obj.deref_cell(&vm.heap);
+        if is_builtin_bool_context(vm, true) && (vm.overloads.is_empty() || !vm.is_overloaded(eff)) {
+            return Ok(if eff.is_truthy(&vm.heap) { Value::ONE } else { Value::FALSE });
+        }
+        vm.heap.retain(eff);
+        Ok(eff)
     } else {
         Ok(Value::UNDEF)
     }
@@ -6522,6 +6705,9 @@ fn builtin_bind(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if args[0].deref_cell(&vm.heap).is_undef() {
+            return Err(vm.err_at("Bad symbol for filehandle"));
+        }
         let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
             set_os_errno(vm, 9);
             return Ok(Value::UNDEF);
@@ -6609,6 +6795,9 @@ fn builtin_listen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if args[0].deref_cell(&vm.heap).is_undef() {
+            return Err(vm.err_at("Bad symbol for filehandle"));
+        }
         let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
             set_os_errno(vm, 9);
             return Ok(Value::UNDEF);
@@ -6645,6 +6834,12 @@ fn builtin_accept(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        autovivify_fh_cell_if_undef(vm, args[0]);
+        if args[1].deref_cell(&vm.heap).is_undef()
+            && (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::STRICT_REFS) != 0
+        {
+            return Err(vm.err_at("Can't use an undefined value as a symbol reference"));
+        }
         let Some(srv_id) = resolve_io_id_ext(vm, args[1]) else {
             set_os_errno(vm, 9);
             return Ok(Value::UNDEF);
@@ -6718,6 +6913,9 @@ fn builtin_connect(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if args[0].deref_cell(&vm.heap).is_undef() {
+            return Err(vm.err_at("Bad symbol for filehandle"));
+        }
         let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
             set_os_errno(vm, 9);
             return Ok(Value::UNDEF);
@@ -6944,6 +7142,9 @@ fn builtin_shutdown(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if args[0].deref_cell(&vm.heap).is_undef() {
+            return Err(vm.err_at("Bad symbol for filehandle"));
+        }
         let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
             set_os_errno(vm, 9);
             return Ok(Value::UNDEF);
@@ -7207,8 +7408,42 @@ pub fn perl_vec_set(s: &mut String, off: usize, bits: usize, val: u64) {
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
-    if args.len() < 2 {
+    if args.is_empty() {
         return Ok(Value::ZERO);
+    }
+    if args.len() == 1 {
+        let fh_name = if let Some(HeapObj::Glob(g)) = args[0]
+            .as_ref_target(&vm.heap)
+            .or_else(|| args[0].as_heap())
+            .and_then(|id| vm.heap.get(id))
+        {
+            if g.name == SymId::EMPTY {
+                String::new()
+            } else if g.package == SymId::MAIN {
+                vm.interner.resolve(g.name).to_owned()
+            } else {
+                format!(
+                    "{}::{}",
+                    vm.interner.resolve(g.package),
+                    vm.interner.resolve(g.name)
+                )
+            }
+        } else {
+            args[0].to_perl_string(&vm.heap, &vm.interner).into_owned()
+        };
+        if fh_name.is_empty() {
+            return Ok(Value::UNDEF);
+        }
+        let (pkg, sym) = split_pkg_sym(vm, &fh_name);
+        let spec_v = vm.get_global_scalar(pkg, sym);
+        if !spec_v.is_defined(&vm.heap) {
+            set_os_errno(vm, 2);
+            return Ok(Value::UNDEF);
+        }
+        vm.heap.retain(spec_v);
+        let res = builtin_open(vm, &[args[0], spec_v]);
+        vm.heap.release(spec_v);
+        return res;
     }
     if args[0].is_undef()
         || args[0].as_heap().is_some_and(|id| {
@@ -8037,8 +8272,21 @@ fn count_tied_inner_refs(vm: &Vm, obj: Value) -> usize {
         return 0;
     };
     let mut extra = vm.heap.rc_of(obj_id).saturating_sub(1);
-    if let Some(HeapObj::Ref(tid)) = vm.heap.get(obj_id) {
-        extra = extra.saturating_add(vm.heap.rc_of(*tid).saturating_sub(1));
+    let inner_id = match vm.heap.get(obj_id) {
+        Some(HeapObj::ScalarCell(inner)) => {
+            if let Some(iid) = inner.as_heap() {
+                extra = extra.saturating_add(vm.heap.rc_of(iid).saturating_sub(1));
+                Some(iid)
+            } else {
+                None
+            }
+        }
+        _ => Some(obj_id),
+    };
+    if let Some(iid) = inner_id {
+        if let Some(HeapObj::Ref(tid)) = vm.heap.get(iid) {
+            extra = extra.saturating_add(vm.heap.rc_of(*tid).saturating_sub(1));
+        }
     }
     extra as usize
 }
@@ -13550,11 +13798,30 @@ fn perl_unpack_slice(
                         fsum += v.to_f64(&vm.heap);
                         vm.heap.release(v);
                     }
-                    if csum_bits > 0 && csum_bits < 64 {
-                        let m = (1u64 << csum_bits) as f64;
+                    if csum_bits > 0 && csum_bits <= 1023 {
+                        let m = 2.0_f64.powi(csum_bits as i32);
                         fsum -= (fsum / m).floor() * m;
+                        if fsum >= m || fsum < 0.0 {
+                            fsum = 0.0;
+                        }
                     }
                     out.push(Value::from_f64(fsum));
+                } else if csum_bits > 64 {
+                    let mut fsum = 0.0_f64;
+                    for v in sub_out {
+                        fsum += v.to_f64(&vm.heap);
+                        vm.heap.release(v);
+                    }
+                    if csum_bits <= 1023 {
+                        let m = 2.0_f64.powi(csum_bits as i32);
+                        fsum -= (fsum / m).floor() * m;
+                        if fsum >= m || fsum < 0.0 {
+                            fsum = 0.0;
+                        }
+                    } else if fsum < 0.0 {
+                        fsum = 0.0;
+                    }
+                    out.push(vm.num_to_value(fsum));
                 } else {
                     let mut sum: u128 = 0;
                     for v in sub_out {
@@ -13562,7 +13829,7 @@ fn perl_unpack_slice(
                         sum = sum.wrapping_add(n as u128);
                         vm.heap.release(v);
                     }
-                    let masked = if csum_bits == 0 || csum_bits >= 64 {
+                    let masked = if csum_bits == 0 || csum_bits == 64 {
                         sum as u64 as i128
                     } else {
                         (sum & ((1u128 << csum_bits) - 1)) as i128
@@ -15071,8 +15338,13 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&pic_v) = args.first() else {
         return Ok(Value::ONE);
     };
+    let in_bytes = is_cur_bytes_mode(vm);
     let any_tainted = vm.taint_mode != 0 && args.iter().any(|&a| vm.is_value_tainted(a));
-    let (pic, pic_is_utf8, _) = formline_fetch_field(vm, Some(pic_v))?;
+    let (mut pic, mut pic_is_utf8, _) = formline_fetch_field(vm, Some(pic_v))?;
+    if in_bytes && (pic_is_utf8 || pic.chars().any(|c| (c as u32) > 0xFF)) {
+        pic = raw_bytes_to_perl_str(pic.as_bytes());
+        pic_is_utf8 = false;
+    }
     let val_args = &args[1..];
     let mut out = String::new();
     let mut any_utf8 = pic_is_utf8;
@@ -16244,6 +16516,115 @@ fn core_sub_op_desc(kw: &str) -> &str {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn autovivify_fh_cell_if_undef(vm: &mut Vm, fh_arg: Value) {
+    let Some(id) = fh_arg.as_heap() else {
+        return;
+    };
+    match vm.heap.get(id) {
+        Some(HeapObj::ScalarCell(inner)) if inner.is_undef() => {
+            let mut io = IoObj::from_in_memory_read(Vec::new());
+            io.inner = IoInner::Closed;
+            let io_id = vm.heap.alloc_io(io);
+            let rv = alloc_anon_glob_ref(vm, io_id);
+            vm.heap.cell_set(id, rv);
+            vm.heap.release(rv);
+            vm.heap.release_id(io_id);
+        }
+        Some(HeapObj::LvalueElem { .. }) => {
+            let cur = read_lvalue_slot(vm, fh_arg);
+            if cur.is_undef() {
+                let mut io = IoObj::from_in_memory_read(Vec::new());
+                io.inner = IoInner::Closed;
+                let io_id = vm.heap.alloc_io(io);
+                let rv = alloc_anon_glob_ref(vm, io_id);
+                write_lvalue_slot(vm, fh_arg, rv);
+                vm.heap.release(rv);
+                vm.heap.release_id(io_id);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn builtin_pos_val_sig(vm: &Vm, v: Value) -> u64 {
+    if let Some(id) = v.as_heap() {
+        let slen = match vm.heap.get(id) {
+            Some(HeapObj::Str(s)) => s.len(),
+            _ => 0,
+        };
+        let g = vm.heap.slot_gen(id) as u64;
+        ((g & 0xFFFF_FFFF) << 32) ^ (id.0 as u64) ^ ((slen as u64) << 48)
+    } else {
+        v.0
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn builtin_pos_cold(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
+    let cid = if let Some(&a0) = args.first() {
+        if let Some(id) = a0.as_heap() {
+            match vm.heap.get(id) {
+                Some(HeapObj::ScalarCell(_)) => id,
+                Some(HeapObj::Glob(g)) => g.scalar.unwrap_or(vm.underscore_cell),
+                Some(HeapObj::Ref(tid)) => match vm.heap.get(*tid) {
+                    Some(HeapObj::ScalarCell(_)) => *tid,
+                    Some(HeapObj::Glob(g)) => g.scalar.unwrap_or(vm.underscore_cell),
+                    _ => vm.underscore_cell,
+                },
+                _ => vm.underscore_cell,
+            }
+        } else {
+            vm.underscore_cell
+        }
+    } else {
+        vm.underscore_cell
+    };
+    if vm.frames.last().is_some_and(|f| f.expect_lvalue) {
+        vm.heap.retain_id(cid);
+        let key = Value::from_small_str("\x00POS").unwrap();
+        let lv_id = vm.heap.alloc(HeapObj::LvalueElem {
+            container: cid,
+            key,
+            is_hash: false,
+        });
+        let rv = vm.heap.alloc_ref(lv_id);
+        vm.heap.release_id(lv_id);
+        vm.has_lvalue_substr = true;
+        return Ok(rv);
+    }
+    let pkey = crate::vm::PosKey::Cell(cid, vm.heap.slot_gen(cid));
+    let cur = vm.heap.cell_get(cid);
+    let sig = builtin_pos_val_sig(vm, cur);
+    if let Some((bp, saved_sig)) = vm.pos_map.get_copied(&pkey) {
+        if saved_sig == sig {
+            let known_ascii = cur.as_heap().and_then(|sid| vm.heap.str_is_ascii(sid));
+            let is_ref_val = cur.as_heap().is_some_and(|id| {
+                matches!(vm.heap.get(id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _)))
+            });
+            if is_cur_bytes_mode(vm) || known_ascii == Some(true) || is_ref_val {
+                return Ok(Value::from_i48_unchecked(bp as i64));
+            }
+            let s = cur.to_perl_string(&vm.heap, &vm.interner);
+            let clamped = bp.min(s.len());
+            let mut safe = clamped;
+            while safe > 0 && !s.is_char_boundary(safe) {
+                safe -= 1;
+            }
+            let cp = s[..safe].chars().count();
+            return Ok(Value::from_i48_unchecked(cp as i64));
+        }
+    }
+    Ok(Value::UNDEF)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn check_core_sub_proto(vm: &Vm, kw: &str, proto: &str, args: &[Value]) -> VmResult<()> {
     let desc = core_sub_op_desc(kw);
     let p = if proto == "$_" { "$;$" } else { proto };
@@ -16253,6 +16634,7 @@ fn check_core_sub_proto(vm: &Vm, kw: &str, proto: &str, args: &[Value]) -> VmRes
     let mut max_args: Option<usize> = Some(0);
     let mut in_opt = false;
     let mut slot_idx = 0usize;
+    let mut ref_checks: Vec<(usize, &[u8])> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b';' => {
@@ -16299,40 +16681,7 @@ fn check_core_sub_proto(vm: &Vm, kw: &str, proto: &str, args: &[Value]) -> VmRes
                 } else {
                     (&[][..], bytes.len())
                 };
-                if let Some(&av) = args.get(slot_idx) {
-                    let eff = av.deref_cell(&vm.heap);
-                    let ok = if let Some(tid) = eff.as_ref_target(&vm.heap) {
-                        match vm.heap.get(tid) {
-                            Some(HeapObj::Array(_)) => allowed.contains(&b'@'),
-                            Some(HeapObj::Hash(_)) => allowed.contains(&b'%'),
-                            Some(HeapObj::Closure { .. }) => allowed.contains(&b'&'),
-                            Some(HeapObj::Glob(_)) => allowed.contains(&b'*'),
-                            Some(HeapObj::ScalarCell(_) | HeapObj::Str(_) | HeapObj::Ref(_) | HeapObj::WeakRef(_, _) | HeapObj::DualVar { .. } | HeapObj::BigInt(_) | HeapObj::Regex(_)) => {
-                                allowed.contains(&b'$')
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    };
-                    if !ok {
-                        let expected = match allowed {
-                            b"@" => "array",
-                            b"%" => "hash",
-                            b"$" => "scalar",
-                            b"&" => "code",
-                            b"*" => "glob",
-                            b"%@" | b"@%" => "hash or array",
-                            _ => "reference",
-                        };
-                        return Err(vm.err_at(&format!(
-                            "Type of arg {} to &CORE::{} must be {} reference",
-                            slot_idx + 1,
-                            kw,
-                            expected
-                        )));
-                    }
-                }
+                ref_checks.push((slot_idx, allowed));
                 slot_idx += 1;
                 i = next_i;
             }
@@ -16349,24 +16698,538 @@ fn check_core_sub_proto(vm: &Vm, kw: &str, proto: &str, args: &[Value]) -> VmRes
             return Err(vm.err_at(&format!("Too many arguments for {}", desc)));
         }
     }
+    for (s_idx, allowed) in ref_checks {
+        if let Some(&av) = args.get(s_idx) {
+            let eff = av.deref_cell(&vm.heap);
+            let ok = if let Some(tid) = eff.as_blessable_or_target(&vm.heap) {
+                match vm.heap.get(tid) {
+                    Some(HeapObj::Array(_)) => allowed.contains(&b'@'),
+                    Some(HeapObj::Hash(_)) => allowed.contains(&b'%'),
+                    Some(HeapObj::Closure { .. }) => allowed.contains(&b'&'),
+                    Some(HeapObj::Glob(_)) => allowed.contains(&b'*'),
+                    Some(HeapObj::Io(_)) => false,
+                    Some(
+                        HeapObj::ScalarCell(_)
+                        | HeapObj::Str(_)
+                        | HeapObj::Ref(_)
+                        | HeapObj::WeakRef(_, _)
+                        | HeapObj::DualVar { .. }
+                        | HeapObj::BigInt(_)
+                        | HeapObj::Regex(_)
+                        | HeapObj::LvalueElem { .. }
+                        | HeapObj::LvalueSubstr { .. },
+                    ) => allowed.contains(&b'$'),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !ok {
+                let msg = match allowed {
+                    b"@" => format!("Type of arg {} to &CORE::{} must be array reference", s_idx + 1, kw),
+                    b"%" => format!("Type of arg {} to &CORE::{} must be hash reference", s_idx + 1, kw),
+                    b"$" | b"$*" => format!("Type of arg {} to &CORE::{} must be scalar reference", s_idx + 1, kw),
+                    b"&" => format!("Type of arg {} to &CORE::{} must be code reference", s_idx + 1, kw),
+                    b"*" => format!("Type of arg {} to &CORE::{} must be glob reference", s_idx + 1, kw),
+                    b"%@" | b"@%" => format!("Type of arg {} to &CORE::{} must be hash or array reference", s_idx + 1, kw),
+                    other => {
+                        let s = std::str::from_utf8(other).unwrap_or("");
+                        format!("Type of arg {} to &CORE::{} must be reference to one of [{}]", s_idx + 1, kw, s)
+                    }
+                };
+                return Err(vm.err_at(&msg));
+            }
+        }
+    }
     Ok(())
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn core_sub_current_sub(vm: &mut Vm) -> Value {
+    let Some(mut target_fidx) = vm.frames.len().checked_sub(1) else {
+        return Value::UNDEF;
+    };
+    loop {
+        let fid = vm.frames[target_fidx].func_id;
+        let sn = vm.interner.resolve(vm.subs[fid as usize].name);
+        if (sn == "__sort__" || sn == "__eval__" || sn == "__grep__" || sn == "__map__") && target_fidx > 0 {
+            target_fidx -= 1;
+            continue;
+        }
+        break;
+    }
+    let cur_fid = vm.frames[target_fidx].func_id;
+    let sname_sym = vm.subs[cur_fid as usize].name;
+    let sname = vm.interner.resolve(sname_sym);
+    if cur_fid == 0 || sname == "main" {
+        return Value::UNDEF;
+    }
+    if let Some(cid) = vm.frames[target_fidx].callee_id {
+        if matches!(vm.heap.get(cid), Some(HeapObj::Closure { func_id, .. }) if *func_id == cur_fid) {
+            vm.heap.retain_id(cid);
+            return Value::from_heap(cid);
+        }
+    }
+    let pkg = vm.subs[cur_fid as usize].package;
+    if sname != "__anon__" && sname != "BEGIN" && sname != "UNITCHECK" {
+        if let Some(ev) = vm.find_sub_in_pkg(pkg, sname_sym).filter(|v| {
+            v.as_heap().is_some_and(|cid| {
+                matches!(vm.heap.get(cid), Some(HeapObj::Closure { func_id, .. }) if *func_id == cur_fid)
+            })
+        }) {
+            vm.heap.retain(ev);
+            return ev;
+        }
+    }
+    let upvalues = vm.frames[target_fidx].upvalues.clone();
+    for &u in &upvalues {
+        vm.heap.retain_id(u);
+    }
+    let cid = vm.heap.alloc(HeapObj::Closure {
+        func_id: cur_fid,
+        upvalues,
+        package: vm.frames[target_fidx].package,
+    });
+    Value::from_heap(cid)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn core_sub_caller(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
+    let has_expr = !args.is_empty();
+    let depth = args.first().map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
+    let mut entries: Vec<(String, String, u32, String, bool, Context, Option<String>, Option<String>, Option<u32>)> = Vec::new();
+    let mut ti = 0usize;
+    for fi in 1..vm.frames.len() {
+        while ti < vm.try_stack.len() && vm.try_stack[ti].frame_depth == fi {
+            let tf = &vm.try_stack[ti];
+            if tf.dst_reg == u16::MAX {
+                ti += 1;
+                continue;
+            }
+            let pf = &vm.frames[fi - 1];
+            let psub = &vm.subs[pf.func_id as usize];
+            let pkg = vm.interner.resolve(pf.package).to_owned();
+            let mut file = vm.interner.resolve(psub.file).to_owned();
+            for (pc, fname) in &psub.file_ranges {
+                if (*pc as usize) <= tf.push_ip {
+                    file = fname.clone();
+                } else {
+                    break;
+                }
+            }
+            let hslot = psub
+                .hint_ranges
+                .iter()
+                .rev()
+                .find(|&&(pc, _)| (pc as usize) <= tf.push_ip)
+                .map(|&(_, sl)| sl);
+            entries.push((pkg, file, tf.line, "(eval)".to_owned(), false, tf.eval_ctx, None, None, hslot));
+            ti += 1;
+        }
+        let callee = &vm.frames[fi];
+        let caller = &vm.frames[fi - 1];
+        let caller_sub = &vm.subs[caller.func_id as usize];
+        let caller_ip = caller.ip.saturating_sub(1);
+        let line = caller_sub.lines.get(caller_ip).copied().unwrap_or(0);
+        let mut file = vm.interner.resolve(caller_sub.file).to_owned();
+        for (pc, fname) in &caller_sub.file_ranges {
+            if (*pc as usize) <= caller_ip {
+                file = fname.clone();
+            } else {
+                break;
+            }
+        }
+        let pkg = vm.interner.resolve(caller.package).to_owned();
+        let callee_sub = &vm.subs[callee.func_id as usize];
+        let sub_raw = vm.interner.resolve(callee_sub.name);
+        let (sub_name, has_args, eval_text, is_req) = if callee.eval_text.is_some() {
+            ("(eval)".to_owned(), false, callee.eval_text.clone(), None)
+        } else if sub_raw == "__eval__" {
+            ("(eval)".to_owned(), false, None, None)
+        } else {
+            let spkg = vm.interner.resolve(callee_sub.package);
+            let full = if sub_raw == "__anon__" {
+                format!("{}::__ANON__", spkg)
+            } else if let Some(rest) = sub_raw.strip_prefix("__perlrs_lexsub_") {
+                if let Some((_, tail)) = rest.split_once("::") {
+                    format!("{}::{}", spkg, tail)
+                } else {
+                    format!("{}::{}", spkg, sub_raw)
+                }
+            } else {
+                format!("{}::{}", spkg, sub_raw)
+            };
+            (full, true, None, None)
+        };
+        let hslot = caller_sub
+            .hint_ranges
+            .iter()
+            .rev()
+            .find(|&&(pc, _)| (pc as usize) <= caller_ip)
+            .map(|&(_, sl)| sl);
+        entries.push((pkg, file, line, sub_name, has_args, callee.call_ctx, eval_text, is_req, hslot));
+    }
+    let idx = match entries.len().checked_sub(1 + depth) {
+        Some(i) => i,
+        None => {
+            if ctx == Context::List {
+                for old in vm.list_buf.drain(..) {
+                    vm.heap.release(old);
+                }
+                vm.list_written = true;
+            }
+            return Ok(Value::UNDEF);
+        }
+    };
+    let (pkg, file, line, sub_name, has_args, want, eval_text, is_req, hslot) = entries.swap_remove(idx);
+    if ctx != Context::List {
+        return Ok(vm.heap.alloc_str(pkg));
+    }
+    for old in vm.list_buf.drain(..) {
+        vm.heap.release(old);
+    }
+    let pv = vm.heap.alloc_str(pkg);
+    let fv = vm.heap.alloc_str(file);
+    let lv = Value::from_i48_unchecked(line as i64);
+    let sv = vm.heap.alloc_str(sub_name);
+    let hv = if has_args { Value::ONE } else { Value::FALSE };
+    let wv = match want {
+        Context::List => Value::ONE,
+        Context::Scalar => Value::FALSE,
+        Context::Void => Value::UNDEF,
+    };
+    let ev = match eval_text {
+        Some(s) => vm.heap.alloc_str(s),
+        None => Value::UNDEF,
+    };
+    let rv = match is_req {
+        Some(s) if !s.is_empty() => Value::ONE,
+        Some(_) => Value::FALSE,
+        None => Value::UNDEF,
+    };
+    vm.list_buf.extend_from_slice(&[pv, fv, lv, sv, hv, wv, ev, rv]);
+    if has_expr {
+        let (h_bits, h_ref) = if let Some((bits, h_entries)) = hslot.and_then(|s| vm.hint_snapshots.get(s as usize)).cloned() {
+            let mut map = crate::gc::PerlHash::new();
+            for (k, v) in h_entries {
+                vm.heap.retain(v);
+                map.insert(k, v);
+            }
+            (bits, vm.heap.alloc_hash_ref(map))
+        } else {
+            (0i64, Value::UNDEF)
+        };
+        let bv = Value::from_i64(h_bits, &mut vm.heap);
+        let bitmask_v = vm.heap.alloc_str(String::new());
+        vm.list_buf.extend_from_slice(&[bv, bitmask_v, h_ref]);
+        vm.list_written = true;
+        Ok(Value::from_i48_unchecked(11))
+    } else {
+        vm.list_written = true;
+        Ok(Value::from_i48_unchecked(8))
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
+    let raw_v = args
+        .first()
+        .copied()
+        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+    let s = raw_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    if s.chars().any(|c| (c as u32) > 0xFF) {
+        let err = vm.err_at("Wide character in evalbytes");
+        let ev = vm.heap.alloc_str(err);
+        vm.heap.cell_set(vm.eval_err_cell, ev);
+        vm.heap.release(ev);
+        if ctx == Context::List {
+            for old in vm.list_buf.drain(..) {
+                vm.heap.release(old);
+            }
+            vm.list_written = true;
+        }
+        return Ok(Value::UNDEF);
+    }
+    let raw_bytes = perl_str_to_raw_bytes(&s, false);
+    let code = match String::from_utf8(raw_bytes.clone()) {
+        Ok(utf8_s) => utf8_s,
+        Err(_) => raw_bytes_to_perl_str(&raw_bytes),
+    };
+    let val = vm.eval_str_standalone(&code, ctx);
+    Ok(val)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value> {
+    let io_id_opt = if let Some(&fh) = args.first() {
+        resolve_io_id_ext(vm, fh)
+    } else {
+        vm.get_std_io(SymId::ARGV)
+    };
+    let Some(io_id) = io_id_opt else {
+        if ctx == Context::List {
+            for old in vm.list_buf.drain(..) {
+                vm.heap.release(old);
+            }
+            vm.list_written = true;
+        }
+        return Ok(Value::UNDEF);
+    };
+    if let Some(&tie_obj) = vm.tied_handles.get(&io_id) {
+        if ctx == Context::List {
+            for old in vm.list_buf.drain(..) {
+                vm.heap.release(old);
+            }
+            vm.list_written = false;
+            let v = match call_tied_method_opt(vm, tie_obj, SymId::READLINE_METHOD, &[], Context::List) {
+                Some(res) => res?,
+                None => Value::UNDEF,
+            };
+            if !vm.list_written {
+                vm.list_buf.push(v);
+                vm.list_written = true;
+            } else {
+                vm.heap.release(v);
+            }
+            return Ok(Value::from_i48_unchecked(vm.list_buf.len() as i64));
+        }
+        return match call_tied_method_opt(vm, tie_obj, SymId::READLINE_METHOD, &[], Context::Scalar) {
+            Some(res) => res,
+            None => Ok(Value::UNDEF),
+        };
+    }
+    let irs_v = vm.get_global_scalar(SymId::MAIN, SymId::IRS);
+    let irs_opt = if irs_v.is_defined(&vm.heap) {
+        Some(irs_v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+    } else {
+        None
+    };
+    let is_utf8 = matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer);
+    if ctx == Context::List {
+        let mut lines = Vec::new();
+        loop {
+            let rec = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+                io.read_record(irs_opt.as_deref()).ok().flatten()
+            } else {
+                None
+            };
+            match rec {
+                Some(line) => lines.push(line),
+                None => break,
+            }
+        }
+        for old in vm.list_buf.drain(..) {
+            vm.heap.release(old);
+        }
+        let n = lines.len() as i64;
+        for line in lines {
+            let sv = vm.heap.alloc_str(line);
+            if is_utf8 {
+                crate::stdlib::mark_utf8_str_val(vm, sv);
+            }
+            let sv = taint_fresh_str(vm, sv);
+            vm.list_buf.push(sv);
+        }
+        vm.list_written = true;
+        Ok(Value::from_i48_unchecked(n))
+    } else {
+        let rec = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+            io.read_record(irs_opt.as_deref()).ok().flatten()
+        } else {
+            None
+        };
+        match rec {
+            Some(line) => {
+                let sv = vm.heap.alloc_str(line);
+                if is_utf8 {
+                    crate::stdlib::mark_utf8_str_val(vm, sv);
+                }
+                Ok(taint_fresh_str(vm, sv))
+            }
+            None => Ok(Value::UNDEF),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> Value {
+    if let Some(&a0) = args.first() {
+        let eff = a0.deref_cell(&vm.heap);
+        if let Some(tid) = eff.as_blessable_or_target(&vm.heap) {
+            match vm.heap.get(tid) {
+                Some(HeapObj::ScalarCell(_)) => {
+                    vm.heap.cell_set(tid, Value::UNDEF);
+                }
+                Some(HeapObj::Array(_)) => {
+                    if let Some(HeapObj::Array(a)) = vm.heap.get_mut(tid) {
+                        let old = std::mem::take(a);
+                        for v in old {
+                            vm.heap.release(v);
+                        }
+                    }
+                }
+                Some(HeapObj::Hash(_)) => {
+                    let old_vals: Vec<Value> = if let Some(HeapObj::Hash(h)) = vm.heap.get_mut(tid) {
+                        std::mem::take(h).into_values_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    for v in old_vals {
+                        vm.heap.release(v);
+                    }
+                }
+                Some(HeapObj::Closure { .. }) => {
+                    let target_val = Value::from_heap(tid);
+                    let mut matching_globs: Vec<(SymId, SymId, GcId)> = Vec::new();
+                    for (&(gp, gn), &gid) in &vm.stashes {
+                        if let Some(HeapObj::Glob(g)) = vm.heap.get(gid) {
+                            if g.code == Some(target_val) {
+                                matching_globs.push((gp, gn, gid));
+                            }
+                        }
+                    }
+                    for (gp, gn, gid) in matching_globs {
+                        let old_code = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(gid) {
+                            g.code.take()
+                        } else {
+                            None
+                        };
+                        if let Some(oc) = old_code {
+                            vm.heap.release(oc);
+                        }
+                        vm.sub_proto_cache.remove(&(gp, gn));
+                    }
+                }
+                Some(HeapObj::Glob(_)) => {
+                    let (old_s, old_a, old_h, old_c, old_i, old_f) =
+                        if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(tid) {
+                            (
+                                g.scalar.take(),
+                                g.array.take(),
+                                g.hash.take(),
+                                g.code.take(),
+                                g.io.take(),
+                                g.format.take(),
+                            )
+                        } else {
+                            (None, None, None, None, None, None)
+                        };
+                    if let Some(id) = old_s { vm.heap.release_id(id); }
+                    if let Some(id) = old_a { vm.heap.release_id(id); }
+                    if let Some(id) = old_h { vm.heap.release_id(id); }
+                    if let Some(v) = old_c { vm.heap.release(v); }
+                    if let Some(id) = old_i { vm.heap.release_id(id); }
+                    if let Some(id) = old_f { vm.heap.release_id(id); }
+                }
+                _ => {}
+            }
+        }
+    }
+    Value::UNDEF
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn is_core_list_builtin(bid: BuiltinId, arg_len: usize) -> bool {
+    matches!(
+        bid,
+        BuiltinId::Split
+            | BuiltinId::Reverse
+            | BuiltinId::Keys
+            | BuiltinId::Values
+            | BuiltinId::Each
+            | BuiltinId::Splice
+            | BuiltinId::Unpack
+            | BuiltinId::Stat
+            | BuiltinId::Lstat
+            | BuiltinId::Readdir
+            | BuiltinId::Glob
+            | BuiltinId::Localtime
+            | BuiltinId::Gmtime
+            | BuiltinId::Caller
+            | BuiltinId::Times
+            | BuiltinId::Readpipe
+            | BuiltinId::Getpwent
+            | BuiltinId::Getpwnam
+            | BuiltinId::Getpwuid
+            | BuiltinId::Getgrent
+            | BuiltinId::Getgrnam
+            | BuiltinId::Getgrgid
+            | BuiltinId::Gethostent
+            | BuiltinId::Gethostbyname
+            | BuiltinId::Gethostbyaddr
+            | BuiltinId::Getnetent
+            | BuiltinId::Getnetbyname
+            | BuiltinId::Getnetbyaddr
+            | BuiltinId::Getprotoent
+            | BuiltinId::Getprotobyname
+            | BuiltinId::Getprotobynumber
+            | BuiltinId::Getservent
+            | BuiltinId::Getservbyname
+            | BuiltinId::Getservbyport
+    ) || (bid == BuiltinId::Select && arg_len == 4)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    if let Some(Some(proto)) = core_keyword_proto(kw) {
+    if matches!(
+        kw,
+        "chdir"
+            | "chomp"
+            | "chop"
+            | "defined"
+            | "delete"
+            | "eof"
+            | "exec"
+            | "exists"
+            | "lstat"
+            | "split"
+            | "stat"
+            | "system"
+            | "truncate"
+            | "unlink"
+    ) {
+        return Err(vm.err_at(&format!("&CORE::{} cannot be called directly", kw)));
+    }
+    let proto_opt = core_keyword_proto(kw).flatten();
+    if let Some(proto) = proto_opt {
         check_core_sub_proto(vm, kw, proto, &args)?;
+        if proto.starts_with('_') && args.is_empty() {
+            let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+            vm.heap.retain(u);
+            args.push(u);
+        } else if proto == "$_" && args.len() == 1 {
+            let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+            vm.heap.retain(u);
+            args.push(u);
+        }
     }
     match kw {
-        "wantarray" => {
-            return match ctx {
-                Context::List => Ok(Value::ONE),
-                Context::Scalar => Ok(vm.heap.alloc_str(String::new())),
-                Context::Void => Ok(Value::UNDEF),
-            };
+        "__FILE__" => return Ok(vm.heap.alloc_str(vm.current_file().to_owned())),
+        "__LINE__" => return Ok(Value::from_i48_unchecked(vm.current_line() as i64)),
+        "__PACKAGE__" => {
+            let p = vm.interner.resolve(vm.current_package()).to_owned();
+            return Ok(vm.heap.alloc_str(p));
         }
+        "__SUB__" => return Ok(core_sub_current_sub(vm)),
+        "break" => return Err(vm.err_at("Can't \"break\" outside a given block")),
+        "continue" => return Err(vm.err_at("Can't \"continue\" outside a when block")),
+        "caller" => return core_sub_caller(vm, &args, ctx),
+        "evalbytes" => return core_sub_evalbytes(vm, &args, ctx),
+        "readline" => return core_sub_readline(vm, &args, ctx),
         "scalar" => {
             let v = args.first().copied().unwrap_or(Value::UNDEF);
             vm.heap.retain(v);
@@ -16379,49 +17242,18 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
                 .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             return Ok(Value::from_bool(!v.is_truthy(&vm.heap)));
         }
-        "defined" => {
-            let v = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            return Ok(Value::from_bool(v.is_defined(&vm.heap)));
-        }
-        "undef" => {
-            if let Some(&a0) = args.first() {
-                if let Some(tid) = a0.deref_cell(&vm.heap).as_ref_target(&vm.heap) {
-                    match vm.heap.get(tid) {
-                        Some(HeapObj::ScalarCell(_)) => {
-                            vm.heap.cell_set(tid, Value::UNDEF);
-                        }
-                        Some(HeapObj::Array(_)) => {
-                            if let Some(HeapObj::Array(a)) = vm.heap.get_mut(tid) {
-                                let old = std::mem::take(a);
-                                for v in old {
-                                    vm.heap.release(v);
-                                }
-                            }
-                        }
-                        Some(HeapObj::Hash(_)) => {
-                            let old_vals: Vec<Value> = if let Some(HeapObj::Hash(h)) = vm.heap.get_mut(tid) {
-                                std::mem::take(h).into_values_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            for v in old_vals {
-                                vm.heap.release(v);
-                            }
-                        }
-                        _ => {}
-                    }
+        "undef" => return Ok(core_sub_undef(vm, &args)),
+        "lock" => {
+            let v = args.first().copied().unwrap_or(Value::UNDEF);
+            let eff = v.deref_cell(&vm.heap);
+            if let Some(tid) = eff.as_ref_target(&vm.heap) {
+                if matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_) | HeapObj::Glob(_))) {
+                    vm.heap.retain_id(tid);
+                    return Ok(Value::from_heap(tid));
                 }
             }
-            return Ok(Value::UNDEF);
-        }
-        "__FILE__" => return Ok(vm.heap.alloc_str(vm.current_file().to_owned())),
-        "__LINE__" => return Ok(Value::from_i48_unchecked(vm.current_line() as i64)),
-        "__PACKAGE__" => {
-            let p = vm.interner.resolve(vm.current_package()).to_owned();
-            return Ok(vm.heap.alloc_str(p));
+            vm.heap.retain(eff);
+            return Ok(eff);
         }
         "pos" => {
             let target = args
@@ -16429,7 +17261,24 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
                 .and_then(|v| v.deref_cell(&vm.heap).as_ref_target(&vm.heap))
                 .map(Value::from_heap)
                 .unwrap_or_else(|| Value::from_heap(vm.underscore_cell));
-            return call_builtin(vm, BuiltinId::Pos, vec![target], None, ctx);
+            return builtin_pos_cold(vm, &[target]);
+        }
+        "keys" if vm.frames.last().is_some_and(|f| f.expect_lvalue) => {
+            if let Some(tid) = args.first().and_then(|v| v.deref_cell(&vm.heap).as_ref_target(&vm.heap)) {
+                if matches!(vm.heap.get(tid), Some(HeapObj::Hash(_))) {
+                    vm.heap.retain_id(tid);
+                    let key = Value::from_small_str("\x00KEYS").unwrap();
+                    let lv_id = vm.heap.alloc(HeapObj::LvalueElem {
+                        container: tid,
+                        key,
+                        is_hash: false,
+                    });
+                    let rv = vm.heap.alloc_ref(lv_id);
+                    vm.heap.release_id(lv_id);
+                    vm.has_lvalue_substr = true;
+                    return Ok(rv);
+                }
+            }
         }
         "push" | "pop" | "shift" | "unshift" | "splice" | "keys" | "values" | "each" => {
             if let Some(first) = args.first_mut() {
@@ -16438,30 +17287,42 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
                 }
             }
         }
+        "read" | "sysread" | "recv" => {
+            if let Some(second) = args.get_mut(1) {
+                if let Some(tid) = second.deref_cell(&vm.heap).as_ref_target(&vm.heap) {
+                    *second = Value::from_heap(tid);
+                }
+            }
+        }
         _ => {}
     }
     let bid = match kw {
         "abs" => BuiltinId::Abs,
+        "accept" => BuiltinId::Accept,
+        "alarm" => BuiltinId::Alarm,
         "atan2" => BuiltinId::Atan2,
+        "bind" => BuiltinId::Bind,
         "binmode" => BuiltinId::Binmode,
         "bless" => BuiltinId::Bless,
-        "caller" => BuiltinId::Caller,
-        "chdir" => BuiltinId::Chdir,
         "chmod" => BuiltinId::Chmod,
-        "chomp" => BuiltinId::Chomp,
-        "chop" => BuiltinId::Chop,
         "chown" => BuiltinId::Chown,
         "chr" => BuiltinId::Chr,
         "chroot" => BuiltinId::Chroot,
         "close" => BuiltinId::Close,
         "closedir" => BuiltinId::Closedir,
+        "connect" => BuiltinId::Connect,
         "cos" => BuiltinId::Cos,
         "crypt" => BuiltinId::Crypt,
         "dbmclose" => BuiltinId::Dbmclose,
         "dbmopen" => BuiltinId::Dbmopen,
         "die" => BuiltinId::Die,
         "each" => BuiltinId::Each,
-        "eof" => BuiltinId::Eof,
+        "endgrent" => BuiltinId::Endgrent,
+        "endhostent" => BuiltinId::Endhostent,
+        "endnetent" => BuiltinId::Endnetent,
+        "endprotoent" => BuiltinId::Endprotoent,
+        "endpwent" => BuiltinId::Endpwent,
+        "endservent" => BuiltinId::Endservent,
         "exit" => BuiltinId::Exit,
         "exp" => BuiltinId::Exp,
         "fc" => BuiltinId::Fc,
@@ -16511,9 +17372,7 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
         "link" => BuiltinId::Link,
         "listen" => BuiltinId::Listen,
         "localtime" => BuiltinId::Localtime,
-        "lock" => BuiltinId::Lock,
         "log" => BuiltinId::Log,
-        "lstat" => BuiltinId::Lstat,
         "mkdir" => BuiltinId::Mkdir,
         "msgctl" => BuiltinId::Msgctl,
         "msgget" => BuiltinId::Msgget,
@@ -16572,7 +17431,6 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
         "sprintf" => BuiltinId::Sprintf,
         "sqrt" => BuiltinId::Sqrt,
         "srand" => BuiltinId::Srand,
-        "stat" => BuiltinId::Stat,
         "study" => BuiltinId::Study,
         "substr" => BuiltinId::Substr,
         "symlink" => BuiltinId::Symlink,
@@ -16587,11 +17445,9 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
         "tied" => BuiltinId::Tied,
         "time" => BuiltinId::Time,
         "times" => BuiltinId::Times,
-        "truncate" => BuiltinId::Truncate,
         "uc" => BuiltinId::Uc,
         "ucfirst" => BuiltinId::Ucfirst,
         "umask" => BuiltinId::Umask,
-        "unlink" => BuiltinId::Unlink,
         "unpack" => BuiltinId::Unpack,
         "unshift" => BuiltinId::Unshift,
         "untie" => BuiltinId::Untie,
@@ -16600,18 +17456,9 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
         "vec" => BuiltinId::Vec,
         "wait" => BuiltinId::Wait,
         "waitpid" => BuiltinId::Waitpid,
+        "wantarray" => BuiltinId::Wantarray,
         "warn" => BuiltinId::Warn,
         "write" => BuiltinId::Write,
-        "alarm" => BuiltinId::Alarm,
-        "accept" => BuiltinId::Accept,
-        "bind" => BuiltinId::Bind,
-        "connect" => BuiltinId::Connect,
-        "endgrent" => BuiltinId::Endgrent,
-        "endhostent" => BuiltinId::Endhostent,
-        "endnetent" => BuiltinId::Endnetent,
-        "endprotoent" => BuiltinId::Endprotoent,
-        "endpwent" => BuiltinId::Endpwent,
-        "endservent" => BuiltinId::Endservent,
         _ => {
             return Err(vm.err_at(&format!(
                 "Undefined subroutine &CORE::{} called",
@@ -16619,16 +17466,22 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
             )));
         }
     };
-    call_builtin(vm, bid, args, None, ctx)
+    let arg_len = args.len();
+    let res = call_builtin(vm, bid, args, None, ctx)?;
+    if ctx == Context::List && is_core_list_builtin(bid, arg_len) {
+        vm.list_written = true;
+    }
+    Ok(res)
 }
 
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn builtin_prototype(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
-    let Some(&arg) = args.first() else {
-        return Ok(Value::UNDEF);
-    };
+    let arg = args
+        .first()
+        .copied()
+        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
     let is_ref_or_code = arg.as_ref_target(&vm.heap).is_some()
         || arg
             .as_heap()
@@ -16960,6 +17813,15 @@ fn validate_pipe_fh_arg(vm: &Vm, a: Value) -> VmResult<()> {
         match vm.heap.get(id) {
             Some(HeapObj::Str(s)) if s.is_empty() => {
                 return Err(vm.err_at("Bad symbol for filehandle"));
+            }
+            Some(HeapObj::LvalueElem { container, key, is_hash: false }) if key.is_undef() => {
+                if matches!(
+                    vm.heap.get(*container),
+                    Some(HeapObj::ScalarCell(inner)) if inner.is_undef()
+                ) && vm.heap.rc_of(*container) <= 2
+                {
+                    return Err(vm.err_at("Bad symbol for filehandle"));
+                }
             }
             Some(HeapObj::Ref(tid)) => {
                 if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(*tid) {
@@ -17454,5 +18316,133 @@ fn build_perl_command(cmd: &str) -> Command {
         let mut c = Command::new(prog);
         c.args(parts);
         c
+    }
+}
+
+#[cfg(test)]
+mod coreamp_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn non_ampable_core_subs_report_cannot_be_called_directly() {
+        let mut vm = Vm::new();
+        for kw in [
+            "chdir", "chomp", "chop", "defined", "delete", "eof", "exec", "exists", "lstat",
+            "split", "stat", "system", "truncate", "unlink",
+        ] {
+            let err = dispatch_core_sub(&mut vm, kw, vec![], Context::Scalar).unwrap_err();
+            assert!(
+                err.contains(&format!("&CORE::{} cannot be called directly", kw)),
+                "unexpected error for {}: {}",
+                kw,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn core_sub_proto_arity_before_type_and_exact_messages() {
+        let mut vm = Vm::new();
+        // Arity checked BEFORE arg type (e.g., read with 5 scalar args -> Too many arguments, not Type of arg 2)
+        let e1 = dispatch_core_sub(
+            &mut vm,
+            "read",
+            vec![Value::ONE, Value::ONE, Value::ONE, Value::ONE, Value::ONE],
+            Context::Scalar,
+        )
+        .unwrap_err();
+        assert!(e1.starts_with("Too many arguments for read at "), "got: {}", e1);
+
+        let e2 = dispatch_core_sub(&mut vm, "read", vec![Value::ONE, Value::ONE], Context::Scalar)
+            .unwrap_err();
+        assert!(e2.starts_with("Not enough arguments for read at "), "got: {}", e2);
+
+        let e3 = dispatch_core_sub(
+            &mut vm,
+            "read",
+            vec![Value::ONE, Value::ONE, Value::ONE, Value::ONE],
+            Context::Scalar,
+        )
+        .unwrap_err();
+        assert!(
+            e3.starts_with("Type of arg 2 to &CORE::read must be scalar reference at "),
+            "got: {}",
+            e3
+        );
+
+        let e4 = dispatch_core_sub(&mut vm, "tie", vec![Value::ONE, Value::ONE], Context::Scalar)
+            .unwrap_err();
+        assert!(
+            e4.starts_with("Type of arg 1 to &CORE::tie must be reference to one of [$@%*] at "),
+            "got: {}",
+            e4
+        );
+
+        let e5 = dispatch_core_sub(&mut vm, "undef", vec![Value::ONE, Value::ONE], Context::Scalar)
+            .unwrap_err();
+        assert!(
+            e5.starts_with("Too many arguments for undef operator at "),
+            "got: {}",
+            e5
+        );
+
+        let e6 = dispatch_core_sub(&mut vm, "pos", vec![Value::ONE], Context::Scalar).unwrap_err();
+        assert!(
+            e6.starts_with("Type of arg 1 to &CORE::pos must be scalar reference at "),
+            "got: {}",
+            e6
+        );
+
+        let e7 = dispatch_core_sub(&mut vm, "keys", vec![Value::ONE], Context::Scalar).unwrap_err();
+        assert!(
+            e7.starts_with("Type of arg 1 to &CORE::keys must be hash or array reference at "),
+            "got: {}",
+            e7
+        );
+
+        let e8 = dispatch_core_sub(&mut vm, "select", vec![Value::ONE, Value::ONE], Context::Scalar)
+            .unwrap_err();
+        assert!(
+            e8.starts_with("Not enough arguments for select system call at "),
+            "got: {}",
+            e8
+        );
+
+        let e9 = dispatch_core_sub(
+            &mut vm,
+            "select",
+            vec![Value::ONE, Value::ONE, Value::ONE, Value::ONE, Value::ONE],
+            Context::Scalar,
+        )
+        .unwrap_err();
+        assert!(
+            e9.starts_with("Too many arguments for select system call at "),
+            "got: {}",
+            e9
+        );
+    }
+
+    #[test]
+    fn core_sub_implied_underscore_and_list_context() {
+        let mut vm = Vm::new();
+        let neg = Value::from_i48_unchecked(-5);
+        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, neg);
+        let r = dispatch_core_sub(&mut vm, "abs", vec![], Context::Scalar).unwrap();
+        assert_eq!(r.to_i64(&vm.heap), 5);
+
+        let sv = vm.heap.alloc_str("abcd".to_owned());
+        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, sv);
+        vm.heap.release(sv);
+        let fmt = vm.heap.alloc_str("H*".to_owned());
+        let ur = dispatch_core_sub(&mut vm, "unpack", vec![fmt], Context::Scalar).unwrap();
+        assert_eq!(ur.to_perl_string(&vm.heap, &vm.interner), "61626364");
+        vm.heap.release(fmt);
+        vm.heap.release(ur);
+
+        // closedir returns undef on unknown handle
+        let foo = vm.heap.alloc_str("foo".to_owned());
+        let cr = dispatch_core_sub(&mut vm, "closedir", vec![foo], Context::Scalar).unwrap();
+        assert!(cr.is_undef());
+        vm.heap.release(foo);
     }
 }
