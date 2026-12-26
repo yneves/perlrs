@@ -16448,10 +16448,216 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                     mk_assign(format!("main::__perlrs_ovq_{}", snap_id), mk_hh("q")),
                     mk_assign(format!("main::__perlrs_ovi_{}", snap_id), mk_hh("integer")),
                     mk_assign(format!("main::__perlrs_ovf_{}", snap_id), mk_hh("float")),
+                    mk_assign(format!("main::__perlrs_ovb_{}", snap_id), mk_hh("binary")),
+                    mk_assign(format!("main::__perlrs_ovqr_{}", snap_id), mk_hh("qr")),
                 ],
             },
             line,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn ov_var(name: String, line: u32) -> Expr {
+        Expr { kind: ExprKind::Var { sigil: VarSigil::Scalar, name }, line }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn ov_str(s: String, line: u32) -> Expr {
+        Expr { kind: ExprKind::Str(s), line }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn ov_bin(op: BinOp, lhs: Expr, rhs: Expr, line: u32) -> Expr {
+        Expr { kind: ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }, line }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn ov_call(name: &str, args: Vec<Expr>, line: u32) -> Expr {
+        Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr { kind: ExprKind::Bareword(name.to_owned()), line }),
+                args,
+                filehandle: None,
+            },
+            line,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn make_ov_active_cond(snap_id: usize, bit: i64, slot_suffix: &str, line: u32) -> Expr {
+        let h_var = ov_var(format!("main::__perlrs_ovh_{}", snap_id), line);
+        let cb_var = ov_var(format!("main::__perlrs_ov{}_{}", slot_suffix, snap_id), line);
+        let bit_check = ov_bin(BinOp::BitAnd, h_var, Expr { kind: ExprKind::Int(bit), line }, line);
+        let ref_check = ov_bin(BinOp::StrEq, ov_call("ref", vec![cb_var], line), ov_str("CODE".to_owned(), line), line);
+        ov_bin(BinOp::And, bit_check, ref_check, line)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn split_re_placeholders(s: &str) -> Vec<(&str, bool)> {
+        let mut out = Vec::new();
+        let bytes = s.as_bytes();
+        let mut cursor = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == 0x01 {
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == 0x01) {
+                    let end = i + 1 + rel_end;
+                    let tag = &s[i + 1..end];
+                    let num_part = tag
+                        .strip_prefix("REEVAL:")
+                        .or_else(|| tag.strip_prefix("REPOST:"))
+                        .or_else(|| tag.strip_prefix("RECOND:"));
+                    if num_part.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        let is_cond = tag.starts_with("RECOND:");
+                        let ph_start = if is_cond && i > cursor && bytes[i - 1] == b'(' {
+                            i - 1
+                        } else {
+                            i
+                        };
+                        let ph_end = if is_cond && bytes.get(end + 1) == Some(&b')') {
+                            end + 2
+                        } else {
+                            end + 1
+                        };
+                        if ph_start > cursor {
+                            out.push((&s[cursor..ph_start], false));
+                        }
+                        out.push((&s[ph_start..ph_end], true));
+                        cursor = ph_end;
+                        i = ph_end;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if cursor < s.len() {
+            out.push((&s[cursor..], false));
+        }
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn emit_qr_const_begin(
+        snap_id: usize,
+        next_site: &mut usize,
+        raw: &str,
+        line: u32,
+        pending: &mut Vec<Stmt>,
+    ) -> Expr {
+        let site = *next_site;
+        *next_site += 1;
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in raw.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= line as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        let gname = format!("main::__perlrs_ovc_{}_{}_{:x}", snap_id, site, h);
+        let cooked = Expr {
+            kind: ExprKind::Str(raw.to_owned()),
+            line,
+        };
+        let val_expr = wrap_const_expr(snap_id, 0x10000, "qr", raw.to_owned(), cooked, "qq", line);
+        let gvar = Expr {
+            kind: ExprKind::Var {
+                sigil: VarSigil::Scalar,
+                name: gname,
+            },
+            line,
+        };
+        pending.push(Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body: vec![Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Assign,
+                            lhs: Box::new(gvar.clone()),
+                            rhs: Box::new(val_expr),
+                        },
+                        line,
+                    }),
+                    line,
+                }],
+            },
+            line,
+        });
+        gvar
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn rewrite_re_lit_segments(
+        pattern: &str,
+        interp_parts: &mut Option<Vec<InterpPart>>,
+        snap_id: usize,
+        next_snap: &mut usize,
+        next_site: &mut usize,
+        pending: &mut Vec<Stmt>,
+        line: u32,
+    ) -> bool {
+        let mut changed = false;
+        let mut push_wrapped_lit = |dst: &mut Vec<InterpPart>,
+                                    s: &str,
+                                    next_site: &mut usize,
+                                    pending: &mut Vec<Stmt>| {
+            for (seg, is_ph) in split_re_placeholders(s) {
+                if seg.is_empty() {
+                    continue;
+                }
+                if is_ph {
+                    dst.push(InterpPart::Lit(seg.to_owned()));
+                } else {
+                    changed = true;
+                    dst.push(InterpPart::Expr(emit_qr_const_begin(
+                        snap_id,
+                        next_site,
+                        seg,
+                        line,
+                        pending,
+                    )));
+                }
+            }
+        };
+        if let Some(parts) = interp_parts.take() {
+            let mut out = Vec::with_capacity(parts.len());
+            for p in parts {
+                match p {
+                    InterpPart::Lit(s) => push_wrapped_lit(&mut out, &s, next_site, pending),
+                    InterpPart::Expr(mut ex) => {
+                        rewrite_expr(&mut ex, snap_id, next_snap, next_site, pending);
+                        out.push(InterpPart::Expr(ex));
+                    }
+                    InterpPart::CaseMode(m) => out.push(InterpPart::CaseMode(m)),
+                }
+            }
+            *interp_parts = Some(out);
+        } else if !pattern.is_empty() {
+            let mut out = Vec::new();
+            push_wrapped_lit(&mut out, pattern, next_site, pending);
+            if changed {
+                *interp_parts = Some(out);
+            }
+        }
+        changed
     }
 
     #[cold]
@@ -16551,7 +16757,13 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-    fn rewrite_expr(e: &mut Expr, snap_id: usize, next_snap: &mut usize) {
+    fn rewrite_expr(
+        e: &mut Expr,
+        snap_id: usize,
+        next_snap: &mut usize,
+        next_site: &mut usize,
+        pending: &mut Vec<Stmt>,
+    ) {
         let line = e.line;
         match &mut e.kind {
             ExprKind::Str(s) => {
@@ -16581,8 +16793,8 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 *e = wrap_const_expr(snap_id, 0x2000, "f", raw, cooked, "", line);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                rewrite_expr(lhs, snap_id, next_snap);
-                rewrite_expr(rhs, snap_id, next_snap);
+                rewrite_expr(lhs, snap_id, next_snap, next_site, pending);
+                rewrite_expr(rhs, snap_id, next_snap, next_site, pending);
             }
             ExprKind::Unary { operand, .. }
             | ExprKind::Deref { operand, .. }
@@ -16591,86 +16803,240 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
             | ExprKind::RefLastIdx(operand)
             | ExprKind::Qx(operand)
             | ExprKind::DoFile(operand)
-            | ExprKind::EvalStr(operand)
             | ExprKind::EvalBytes(operand)
             | ExprKind::GotoSub(operand)
             | ExprKind::Require(operand)
             | ExprKind::Readline(Some(operand))
-            | ExprKind::Return(Some(operand)) => rewrite_expr(operand, snap_id, next_snap),
+            | ExprKind::Return(Some(operand)) => {
+                rewrite_expr(operand, snap_id, next_snap, next_site, pending)
+            }
+            ExprKind::EvalStr(operand) => {
+                rewrite_expr(operand, snap_id, next_snap, next_site, pending);
+                let inner = std::mem::replace(operand.as_mut(), Expr { kind: ExprKind::Undef, line });
+                let tmp = ov_var("__perlrs_ove".to_owned(), line);
+                let decl = Stmt {
+                    kind: StmtKind::Expr(ov_bin(
+                        BinOp::Assign,
+                        Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(tmp.clone()) }, line },
+                        inner,
+                        line,
+                    )),
+                    line,
+                };
+                let prefix = format!(
+                    "BEGIN {{ $^H |= $main::__perlrs_ovh_{0}; $^H{{qr}} = $main::__perlrs_ovqr_{0}; }} ",
+                    snap_id
+                );
+                let cond = ov_bin(
+                    BinOp::And,
+                    ov_call("defined", vec![tmp.clone()], line),
+                    make_ov_active_cond(snap_id, 0x10000, "qr", line),
+                    line,
+                );
+                let sel = Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Ternary {
+                            cond: Box::new(cond),
+                            then_expr: Box::new(ov_bin(BinOp::Concat, ov_str(prefix, line), tmp.clone(), line)),
+                            else_expr: Box::new(tmp),
+                        },
+                        line,
+                    }),
+                    line,
+                };
+                *operand.as_mut() = Expr { kind: ExprKind::DoBlock(vec![decl, sel]), line };
+            }
             ExprKind::Ternary { cond, then_expr, else_expr } => {
-                rewrite_expr(cond, snap_id, next_snap);
-                rewrite_expr(then_expr, snap_id, next_snap);
-                rewrite_expr(else_expr, snap_id, next_snap);
+                rewrite_expr(cond, snap_id, next_snap, next_site, pending);
+                rewrite_expr(then_expr, snap_id, next_snap, next_site, pending);
+                rewrite_expr(else_expr, snap_id, next_snap, next_site, pending);
             }
             ExprKind::TernaryChain { branches, else_expr } => {
                 for (c, t, _) in branches {
-                    rewrite_expr(c, snap_id, next_snap);
-                    rewrite_expr(t, snap_id, next_snap);
+                    rewrite_expr(c, snap_id, next_snap, next_site, pending);
+                    rewrite_expr(t, snap_id, next_snap, next_site, pending);
                 }
-                rewrite_expr(else_expr, snap_id, next_snap);
+                rewrite_expr(else_expr, snap_id, next_snap, next_site, pending);
             }
             ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
                 for x in xs {
-                    rewrite_expr(x, snap_id, next_snap);
+                    rewrite_expr(x, snap_id, next_snap, next_site, pending);
                 }
             }
             ExprKind::Index { target, index, .. } => {
-                rewrite_expr(target, snap_id, next_snap);
-                rewrite_expr(index, snap_id, next_snap);
+                rewrite_expr(target, snap_id, next_snap, next_site, pending);
+                rewrite_expr(index, snap_id, next_snap, next_site, pending);
             }
             ExprKind::Slice { target, indices, .. } => {
-                rewrite_expr(target, snap_id, next_snap);
-                rewrite_expr(indices, snap_id, next_snap);
+                rewrite_expr(target, snap_id, next_snap, next_site, pending);
+                rewrite_expr(indices, snap_id, next_snap, next_site, pending);
             }
             ExprKind::Call { callee, args, filehandle } => {
-                rewrite_expr(callee, snap_id, next_snap);
+                rewrite_expr(callee, snap_id, next_snap, next_site, pending);
                 if let Some(fh) = filehandle {
-                    rewrite_expr(fh, snap_id, next_snap);
+                    rewrite_expr(fh, snap_id, next_snap, next_site, pending);
                 }
                 for a in args {
-                    rewrite_expr(a, snap_id, next_snap);
+                    rewrite_expr(a, snap_id, next_snap, next_site, pending);
                 }
             }
             ExprKind::MethodCall { invocant, method, args, .. } => {
-                rewrite_expr(invocant, snap_id, next_snap);
+                rewrite_expr(invocant, snap_id, next_snap, next_site, pending);
                 if let MethodName::Dynamic(m) = method {
-                    rewrite_expr(m, snap_id, next_snap);
+                    rewrite_expr(m, snap_id, next_snap, next_site, pending);
                 }
                 for a in args {
-                    rewrite_expr(a, snap_id, next_snap);
+                    rewrite_expr(a, snap_id, next_snap, next_site, pending);
                 }
             }
             ExprKind::DoBlock(ss) | ExprKind::EvalBlock(ss) | ExprKind::AnonSub { body: ss, .. } => {
-                rewrite_stmts(ss, Some(snap_id), next_snap);
+                rewrite_stmts(ss, Some(snap_id), next_snap, next_site);
             }
             ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
                 match block_or_expr {
-                    BlockOrExpr::Block(ss) => rewrite_stmts(ss, Some(snap_id), next_snap),
-                    BlockOrExpr::Expr(ex) => rewrite_expr(ex, snap_id, next_snap),
+                    BlockOrExpr::Block(ss) => rewrite_stmts(ss, Some(snap_id), next_snap, next_site),
+                    BlockOrExpr::Expr(ex) => rewrite_expr(ex, snap_id, next_snap, next_site, pending),
                 }
                 for x in list {
-                    rewrite_expr(x, snap_id, next_snap);
+                    rewrite_expr(x, snap_id, next_snap, next_site, pending);
                 }
             }
             ExprKind::Sort { cmp, list } => {
                 if let Some(SortCmp::Block(ss)) = cmp {
-                    rewrite_stmts(ss, Some(snap_id), next_snap);
+                    rewrite_stmts(ss, Some(snap_id), next_snap, next_site);
                 }
                 for x in list {
-                    rewrite_expr(x, snap_id, next_snap);
+                    rewrite_expr(x, snap_id, next_snap, next_site, pending);
                 }
             }
-            ExprKind::Match { target, .. }
-            | ExprKind::Subst { target, .. }
-            | ExprKind::Translit { target, .. } => {
+            ExprKind::Qr(regex) => {
+                let single_const = regex.code_blocks.is_empty()
+                    && regex.interp_parts.is_none()
+                    && !regex.pattern.is_empty()
+                    && !regex.pattern.contains('\x01');
+                if single_const {
+                    let (raw, flags) = (regex.pattern.clone(), regex.flags.clone());
+                    let orig_qr = std::mem::replace(e, Expr { kind: ExprKind::Undef, line });
+                    let ov_val = emit_qr_const_begin(snap_id, next_site, &raw, line, pending);
+                    let tmp = ov_var("__perlrs_ovq".to_owned(), line);
+                    let decl = Stmt {
+                        kind: StmtKind::Expr(ov_bin(
+                            BinOp::Assign,
+                            Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(tmp.clone()) }, line },
+                            ov_call("overload::_resolve_qr", vec![ov_val], line),
+                            line,
+                        )),
+                        line,
+                    };
+                    let qr_dyn = Expr {
+                        kind: ExprKind::Qr(Box::new(RegexLit {
+                            pattern: String::new(),
+                            interp_parts: Some(vec![InterpPart::Expr(tmp.clone())]),
+                            flags: flags.clone(),
+                            code_blocks: Vec::new(),
+                        })),
+                        line,
+                    };
+                    let then_body = if flags.is_empty() {
+                        Expr {
+                            kind: ExprKind::Ternary {
+                                cond: Box::new(ov_bin(
+                                    BinOp::StrEq,
+                                    ov_call("ref", vec![tmp.clone()], line),
+                                    ov_str("Regexp".to_owned(), line),
+                                    line,
+                                )),
+                                then_expr: Box::new(tmp),
+                                else_expr: Box::new(qr_dyn),
+                            },
+                            line,
+                        }
+                    } else {
+                        qr_dyn
+                    };
+                    *e = Expr {
+                        kind: ExprKind::Ternary {
+                            cond: Box::new(make_ov_active_cond(snap_id, 0x10000, "qr", line)),
+                            then_expr: Box::new(Expr { kind: ExprKind::DoBlock(vec![decl, Stmt { kind: StmtKind::Expr(then_body), line }]), line }),
+                            else_expr: Box::new(orig_qr),
+                        },
+                        line,
+                    };
+                } else {
+                    rewrite_re_lit_segments(&regex.pattern, &mut regex.interp_parts, snap_id, next_snap, next_site, pending, line);
+                }
+            }
+            ExprKind::Match { target, regex, negated } => {
                 if let Some(t) = target {
-                    rewrite_expr(t, snap_id, next_snap);
+                    rewrite_expr(t, snap_id, next_snap, next_site, pending);
+                }
+                let single_const = regex.code_blocks.is_empty()
+                    && regex.interp_parts.is_none()
+                    && !regex.pattern.is_empty()
+                    && !regex.pattern.contains('\x01');
+                if single_const {
+                    let (is_neg, raw, flags, dyn_target) = (*negated, regex.pattern.clone(), regex.flags.clone(), target.clone());
+                    let orig_expr = std::mem::replace(e, Expr { kind: ExprKind::Undef, line });
+                    let ov_val = emit_qr_const_begin(snap_id, next_site, &raw, line, pending);
+                    let resolved = ov_call("overload::_resolve_qr", vec![ov_val], line);
+                    let dyn_expr = Expr {
+                        kind: ExprKind::Match {
+                            target: dyn_target,
+                            regex: Box::new(RegexLit {
+                                pattern: String::new(),
+                                interp_parts: Some(vec![InterpPart::Expr(resolved)]),
+                                flags,
+                                code_blocks: Vec::new(),
+                            }),
+                            negated: is_neg,
+                        },
+                        line,
+                    };
+                    *e = Expr {
+                        kind: ExprKind::Ternary {
+                            cond: Box::new(make_ov_active_cond(snap_id, 0x10000, "qr", line)),
+                            then_expr: Box::new(dyn_expr),
+                            else_expr: Box::new(orig_expr),
+                        },
+                        line,
+                    };
+                } else {
+                    rewrite_re_lit_segments(&regex.pattern, &mut regex.interp_parts, snap_id, next_snap, next_site, pending, line);
+                }
+            }
+            ExprKind::Subst { target, subst, .. } => {
+                if let Some(t) = target {
+                    rewrite_expr(t, snap_id, next_snap, next_site, pending);
+                }
+                rewrite_re_lit_segments(
+                    &subst.pattern,
+                    &mut subst.pattern_interp,
+                    snap_id,
+                    next_snap,
+                    next_site,
+                    pending,
+                    line,
+                );
+                if let Some(rparts) = &mut subst.replace_interp {
+                    for p in rparts {
+                        if let InterpPart::Expr(ex) = p {
+                            rewrite_expr(ex, snap_id, next_snap, next_site, pending);
+                        }
+                    }
+                }
+                if let Some(reval) = &mut subst.replace_eval {
+                    rewrite_expr(reval, snap_id, next_snap, next_site, pending);
+                }
+            }
+            ExprKind::Translit { target, .. } => {
+                if let Some(t) = target {
+                    rewrite_expr(t, snap_id, next_snap, next_site, pending);
                 }
             }
             ExprKind::InterpStr(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(ex) = p {
-                        rewrite_expr(ex, snap_id, next_snap);
+                        rewrite_expr(ex, snap_id, next_snap, next_site, pending);
                     }
                 }
             }
@@ -16681,7 +17047,12 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-    fn rewrite_stmts(stmts: &mut Vec<Stmt>, initial_snap: Option<usize>, next_snap: &mut usize) {
+    fn rewrite_stmts(
+        stmts: &mut Vec<Stmt>,
+        initial_snap: Option<usize>,
+        next_snap: &mut usize,
+        next_site: &mut usize,
+    ) {
         let mut cur_snap = initial_snap;
         let mut i = 0;
         while i < stmts.len() {
@@ -16703,6 +17074,7 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 i += 1;
                 continue;
             }
+            let mut pending: Vec<Stmt> = Vec::new();
             match &mut stmts[i].kind {
                 StmtKind::Use { .. }
                 | StmtKind::Package { block: None, .. }
@@ -16713,15 +17085,15 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 | StmtKind::Break
                 | StmtKind::ContinueWhen => {}
                 StmtKind::Package { block: Some(b), .. } | StmtKind::Block(b) => {
-                    rewrite_stmts(b, cur_snap, next_snap);
+                    rewrite_stmts(b, cur_snap, next_snap, next_site);
                 }
                 StmtKind::BlockContinue { body, continue_block } => {
-                    rewrite_stmts(body, cur_snap, next_snap);
-                    rewrite_stmts(continue_block, cur_snap, next_snap);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(continue_block, cur_snap, next_snap, next_site);
                 }
                 StmtKind::Expr(e) => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(e, sid, next_snap);
+                        rewrite_expr(e, sid, next_snap, next_site, &mut pending);
                     }
                 }
                 StmtKind::Labeled { stmt, .. } => {
@@ -16729,97 +17101,105 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                         stmt.as_mut(),
                         Stmt { kind: StmtKind::Empty, line: 0 },
                     )];
-                    rewrite_stmts(&mut tmp, cur_snap, next_snap);
-                    *stmt.as_mut() = tmp.remove(0);
+                    rewrite_stmts(&mut tmp, cur_snap, next_snap, next_site);
+                    *stmt.as_mut() = tmp.pop().unwrap_or(Stmt { kind: StmtKind::Empty, line: 0 });
+                    pending.extend(tmp);
                 }
                 StmtKind::If { cond, then_block, elsifs, else_block }
                 | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(cond, sid, next_snap);
+                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending);
                     }
-                    rewrite_stmts(then_block, cur_snap, next_snap);
+                    rewrite_stmts(then_block, cur_snap, next_snap, next_site);
                     for (c, b) in elsifs {
                         if let Some(sid) = cur_snap {
-                            rewrite_expr(c, sid, next_snap);
+                            rewrite_expr(c, sid, next_snap, next_site, &mut pending);
                         }
-                        rewrite_stmts(b, cur_snap, next_snap);
+                        rewrite_stmts(b, cur_snap, next_snap, next_site);
                     }
                     if let Some(eb) = else_block {
-                        rewrite_stmts(eb, cur_snap, next_snap);
+                        rewrite_stmts(eb, cur_snap, next_snap, next_site);
                     }
                 }
                 StmtKind::While { cond, body, continue_block, .. } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(cond, sid, next_snap);
+                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending);
                     }
-                    rewrite_stmts(body, cur_snap, next_snap);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site);
                     if let Some(cb) = continue_block {
-                        rewrite_stmts(cb, cur_snap, next_snap);
+                        rewrite_stmts(cb, cur_snap, next_snap, next_site);
                     }
                 }
                 StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
                     if let Some(sid) = cur_snap {
                         if let Some(x) = init {
-                            rewrite_expr(x, sid, next_snap);
+                            rewrite_expr(x, sid, next_snap, next_site, &mut pending);
                         }
                         if let Some(x) = cond {
-                            rewrite_expr(x, sid, next_snap);
+                            rewrite_expr(x, sid, next_snap, next_site, &mut pending);
                         }
                         if let Some(x) = step {
-                            rewrite_expr(x, sid, next_snap);
+                            rewrite_expr(x, sid, next_snap, next_site, &mut pending);
                         }
                     }
-                    rewrite_stmts(body, cur_snap, next_snap);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site);
                     if let Some(cb) = continue_block {
-                        rewrite_stmts(cb, cur_snap, next_snap);
+                        rewrite_stmts(cb, cur_snap, next_snap, next_site);
                     }
                 }
                 StmtKind::Foreach { list, body, continue_block, .. } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(list, sid, next_snap);
+                        rewrite_expr(list, sid, next_snap, next_site, &mut pending);
                     }
-                    rewrite_stmts(body, cur_snap, next_snap);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site);
                     if let Some(cb) = continue_block {
-                        rewrite_stmts(cb, cur_snap, next_snap);
+                        rewrite_stmts(cb, cur_snap, next_snap, next_site);
                     }
                 }
                 StmtKind::SubDef { body, .. }
                 | StmtKind::PhaseBlock { body, .. }
                 | StmtKind::Default { body } => {
-                    rewrite_stmts(body, cur_snap, next_snap);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site);
                 }
                 StmtKind::Given { topic, body } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(topic, sid, next_snap);
+                        rewrite_expr(topic, sid, next_snap, next_site, &mut pending);
                     }
-                    rewrite_stmts(body, cur_snap, next_snap);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site);
                 }
                 StmtKind::When { cond, body } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(cond, sid, next_snap);
+                        rewrite_expr(cond, sid, next_snap, next_site, &mut pending);
                     }
-                    rewrite_stmts(body, cur_snap, next_snap);
+                    rewrite_stmts(body, cur_snap, next_snap, next_site);
                 }
                 StmtKind::TryCatch { try_body, catch_body, .. } => {
-                    rewrite_stmts(try_body, cur_snap, next_snap);
-                    rewrite_stmts(catch_body, cur_snap, next_snap);
+                    rewrite_stmts(try_body, cur_snap, next_snap, next_site);
+                    rewrite_stmts(catch_body, cur_snap, next_snap, next_site);
                 }
                 StmtKind::Modifier { stmt, expr, .. } => {
                     if let Some(sid) = cur_snap {
-                        rewrite_expr(expr, sid, next_snap);
+                        rewrite_expr(expr, sid, next_snap, next_site, &mut pending);
                     }
                     let mut tmp = vec![std::mem::replace(
                         stmt.as_mut(),
                         Stmt { kind: StmtKind::Empty, line: 0 },
                     )];
-                    rewrite_stmts(&mut tmp, cur_snap, next_snap);
-                    *stmt.as_mut() = tmp.remove(0);
+                    rewrite_stmts(&mut tmp, cur_snap, next_snap, next_site);
+                    *stmt.as_mut() = tmp.pop().unwrap_or(Stmt { kind: StmtKind::Empty, line: 0 });
+                    pending.extend(tmp);
                 }
+            }
+            if !pending.is_empty() {
+                let n = pending.len();
+                stmts.splice(i..i, pending);
+                i += n;
             }
             i += 1;
         }
     }
 
     let mut next_snap = 0usize;
-    rewrite_stmts(stmts, None, &mut next_snap);
+    let mut next_site = 0usize;
+    rewrite_stmts(stmts, None, &mut next_snap, &mut next_site);
 }
