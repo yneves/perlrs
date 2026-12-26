@@ -79,10 +79,12 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn parse(args: &[String]) -> Result<Self, String> {
         Self::parse_inner(args, None, false, None, false)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_inner(
         args: &[String],
         initial_irs: Option<Option<String>>,
@@ -343,10 +345,12 @@ impl RunConfig {
         Ok(())
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn build_source(&mut self) -> Result<(String, String), String> {
         self.build_source_with_stdin(None)
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn build_source_with_stdin(
         &mut self,
         stdin_override: Option<&[u8]>,
@@ -1416,6 +1420,7 @@ fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> 
 }
 
 #[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
     // 1. PERL5OPT (ignored when -T or -t taint mode is active on CLI;
     //    processed before PERL_UNICODE so PERL5OPT -C overrides PERL_UNICODE)
@@ -1848,6 +1853,7 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
     format_check_error(err, file_name)
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     crate::stdlib::ensure_hooks();
     crate::stdlib::install_io_file_autoload(vm);
@@ -2612,6 +2618,7 @@ pub fn execute_captured(
     }
 }
 
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 pub fn execute_cli(args: &[String]) -> i32 {
     stdlib::ensure_hooks();
     let mut cfg = match RunConfig::parse(args) {

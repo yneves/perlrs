@@ -12,6 +12,48 @@ use crate::regex_engine::{CompiledRegex, RegexBackend};
 use crate::value::{Value, INT48_MAX, INT48_MIN};
 use crate::vm::*;
 
+#[inline(always)]
+fn parse_small_str_i48(v: Value) -> Option<i64> {
+    let (b, l) = v.as_small_str()?;
+    if l == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let neg = if b[0] == b'-' {
+        if l == 1 {
+            return None;
+        }
+        i = 1;
+        true
+    } else {
+        false
+    };
+    let mut acc: i64 = 0;
+    while i < l {
+        let d = unsafe { *b.get_unchecked(i) }.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + d as i64;
+        i += 1;
+    }
+    Some(if neg { -acc } else { acc })
+}
+
+#[inline(always)]
+fn fast_val_as_i48_hot(v: Value, heap: &Heap) -> Option<i64> {
+    if let Some(i) = v.as_inline_int() {
+        return Some(i);
+    }
+    if v.is_small_str() {
+        return parse_small_str_i48(v);
+    }
+    if v.is_undef() || v.is_false_singleton() {
+        return Some(0);
+    }
+    fast_val_as_i48(v, heap)
+}
+
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
 pub fn run_loop_inner_hot(vm: &mut Vm, stop_depth: usize) -> VmResult<Value> {
     vm.run_loop_inner_impl(stop_depth)
@@ -799,7 +841,7 @@ impl VmHotExt for Vm {
                                 if old.is_heap() { heap.release(old); }
                                 continue;
                             } else if !va.is_undef() && !vb.is_undef() {
-                                if let (Some(ia), Some(ib)) = (fast_val_as_i48(va, heap), fast_val_as_i48(vb, heap)) {
+                                if let (Some(ia), Some(ib)) = (fast_val_as_i48_hot(va, heap), fast_val_as_i48_hot(vb, heap)) {
                                     if let Some(p) = ia.checked_mul(ib) {
                                         if (INT48_MIN..=INT48_MAX).contains(&p) {
                                             let slot = &mut regs[dst as usize];
@@ -837,8 +879,8 @@ impl VmHotExt for Vm {
                                 continue;
                             } else if !va.is_undef() && !vb.is_undef() {
                                 if let (Some(ia), Some(ib)) = (
-                                    fast_val_as_i48(va, heap),
-                                    fast_val_as_i48(vb, heap),
+                                    fast_val_as_i48_hot(va, heap),
+                                    fast_val_as_i48_hot(vb, heap),
                                 ) {
                                     let s = ia + ib;
                                     if (INT48_MIN..=INT48_MAX).contains(&s) {
@@ -1272,18 +1314,48 @@ impl VmHotExt for Vm {
                                 }
                             }
                             if let Some(cid) = hit_cid {
-                                // Fast peek: fuse `$GLOBAL_ARR[const]` (2-op ArrayGetImm or 3-op LoadConst+IndexGet -> 1 direct load, zero container rc traffic!)
+                                // Fast peek: fuse `$GLOBAL_ARR[const]` (2-op ArrayGetImm inline, or 3-op LoadConst+IndexGet -> 1 direct load, zero container rc traffic!)
                                 if sigil == GlobalSigil::Array
                                     && ip < ops_len
                                     && !has_tied_containers
                                     && !has_overloads
                                     && !has_lvalue_substr
-                                    && matches!(ops[ip], Op::ArrayGetImm { .. } | Op::LoadConst { .. })
                                 {
-                                    let adv = try_get_global_arr_const_idx(ops, ip, ops_len, dst, cid, &sub.const_vals, heap, regs);
-                                    if adv != 0 {
-                                        ip += adv;
-                                        continue;
+                                    match unsafe { *ops.get_unchecked(ip) } {
+                                        Op::ArrayGetImm { dst: out_r, target: it, idx } => {
+                                            if it == dst
+                                                && (out_r == dst
+                                                    || !matches!(ops.get(ip + 1), Some(Op::ArrayGetImm { target: t2, .. }) if *t2 == dst))
+                                            {
+                                                if let Some(HeapObj::Array(arr)) = heap.get(cid) {
+                                                    let rv = arr.get(idx as usize).copied().unwrap_or(Value::UNDEF);
+                                                    let is_lv = rv.as_heap().is_some_and(|rid| {
+                                                        matches!(heap.get(rid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. }))
+                                                    });
+                                                    if !is_lv {
+                                                        if rv.is_heap() {
+                                                            heap.retain(rv);
+                                                        }
+                                                        let slot = &mut regs[out_r as usize];
+                                                        let old_out = *slot;
+                                                        *slot = rv;
+                                                        if old_out.is_heap() {
+                                                            heap.release(old_out);
+                                                        }
+                                                        ip += 1;
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Op::LoadConst { .. } => {
+                                            let adv = try_get_global_arr_const_idx(ops, ip, ops_len, dst, cid, &sub.const_vals, heap, regs);
+                                            if adv != 0 {
+                                                ip += adv;
+                                                continue;
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 let cv = Value::from_heap(cid);
@@ -1333,7 +1405,7 @@ impl VmHotExt for Vm {
                                     ip = target as usize;
                                 }
                                 continue;
-                            } else if let (Some(ia), Some(ib)) = (fast_val_as_i48(va, heap), fast_val_as_i48(vb, heap)) {
+                            } else if let (Some(ia), Some(ib)) = (fast_val_as_i48_hot(va, heap), fast_val_as_i48_hot(vb, heap)) {
                                 if (va.is_undef() || vb.is_undef())
                                     && (cmp == 4 || cmp == 5)
                                     && ((frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on)
@@ -1502,6 +1574,7 @@ impl VmHotExt for Vm {
                                 let mut rl_ctx = FastReadlineCtx {
                                     hot_cells: [irs_cell, underscore_cell, lineno_cell],
                                     container_ic4,
+                                    scalar_ic4,
                                     ascii_str_cache,
                                     pos_map_empty: pos_map.is_empty(),
                                     has_tied_containers,
@@ -1513,6 +1586,14 @@ impl VmHotExt for Vm {
                                         && !has_tied_containers
                                         && pos_map.is_empty()
                                         && last_captures.len == 0,
+                                    allow_na_batch: !has_tied_scalars
+                                        && !has_tied_containers
+                                        && !has_overloads
+                                        && !has_lvalue_substr
+                                        && pos_map.is_empty()
+                                        && !has_sig_handlers
+                                        && self.taint_mode == 0
+                                        && readonly_ids.is_empty(),
                                 };
                                 if let Some(next_ip) = fast_readline_argv_op(
                                     dst,
@@ -2656,7 +2737,7 @@ impl VmHotExt for Vm {
                                     4 => fa > fb,
                                     _ => fa >= fb,
                                 })
-                            } else if let Some((ia, ib)) = fast_val_as_i48(va, heap).zip(fast_val_as_i48(vb, heap)) {
+                            } else if let Some((ia, ib)) = fast_val_as_i48_hot(va, heap).zip(fast_val_as_i48_hot(vb, heap)) {
                                 if cmp_kind <= 1
                                     && (va.is_undef() || vb.is_undef())
                                     && ((frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on)
@@ -4445,10 +4526,7 @@ fn fast_call_method_leaf(
     method: SymId,
 ) -> bool {
     let inv = regs[invocant as usize];
-    let Some(tid) = inv.as_blessable_or_target(heap) else {
-        return false;
-    };
-    let Some(pkg) = heap.blessed(tid) else {
+    let Some((tid, pkg)) = heap.resolve_blessed_id_and_pkg(inv) else {
         return false;
     };
     let slot_idx = ((pkg.0.wrapping_mul(31) ^ method.0) & 15) as usize;
@@ -4477,7 +4555,7 @@ fn fast_call_method_leaf(
         None
     };
     let executed = if leaf.len == 1 {
-        match (leaf.ops[0], heap.get_mut(tid)) {
+        match (leaf.ops[0], heap.get_container_mut_fast(tid)) {
             (LeafOp::HashInc { key, delta, is_post }, Some(HeapObj::Hash(m))) => {
                 let old_v = m.try_inc_int(key, None, delta as i64);
                 if !old_v.is_undef() {
@@ -4504,6 +4582,57 @@ fn fast_call_method_leaf(
             }
             (LeafOp::HashGet { key }, Some(HeapObj::Hash(m))) => {
                 Some(m.get_by_val(key, "").unwrap_or(Value::UNDEF))
+            }
+            (LeafOp::ArrayInc { idx, delta, is_post }, Some(HeapObj::Array(arr))) => {
+                let ui = idx as usize;
+                if ui < arr.len() {
+                    let old = unsafe { *arr.get_unchecked(ui) };
+                    if let Some(old_i) = old.as_inline_int() {
+                        let nxt_i = old_i + delta as i64;
+                        if (INT48_MIN..=INT48_MAX).contains(&nxt_i) {
+                            let nxt = Value::from_i48_unchecked(nxt_i);
+                            unsafe { *arr.get_unchecked_mut(ui) = nxt; }
+                            Some(if is_post { old } else { nxt })
+                        } else {
+                            None
+                        }
+                    } else if old.is_undef() {
+                        let nxt = Value::from_i48_unchecked(delta as i64);
+                        unsafe { *arr.get_unchecked_mut(ui) = nxt; }
+                        Some(if is_post { Value::ZERO } else { nxt })
+                    } else {
+                        None
+                    }
+                } else {
+                    exec_leaf_method_general(heap, tid, leaf, arg0_int)
+                }
+            }
+            (LeafOp::ArrayAddArg { idx }, Some(HeapObj::Array(arr))) => {
+                if let Some(delta) = arg0_int {
+                    let ui = idx as usize;
+                    if ui < arr.len() {
+                        let old = unsafe { *arr.get_unchecked(ui) };
+                        if let Some(old_i) = old.as_inline_int() {
+                            let nxt_i = old_i + delta;
+                            if (INT48_MIN..=INT48_MAX).contains(&nxt_i) {
+                                let nxt = Value::from_i48_unchecked(nxt_i);
+                                unsafe { *arr.get_unchecked_mut(ui) = nxt; }
+                                Some(nxt)
+                            } else {
+                                None
+                            }
+                        } else {
+                            exec_leaf_method_general(heap, tid, leaf, arg0_int)
+                        }
+                    } else {
+                        exec_leaf_method_general(heap, tid, leaf, arg0_int)
+                    }
+                } else {
+                    None
+                }
+            }
+            (LeafOp::ArrayGet { idx }, Some(HeapObj::Array(arr))) => {
+                Some(arr.get(idx as usize).copied().unwrap_or(Value::UNDEF))
             }
             _ => exec_leaf_method_general(heap, tid, leaf, arg0_int),
         }
@@ -4619,7 +4748,7 @@ fn try_load_global_inc_store(
     ) = (ops[ip], ops[ip + 1])
     {
         if reg == dst && sp == pkg && sn == name && src == dst {
-            if let Some(HeapObj::ScalarCell(ref mut inner)) = heap.get_mut(cid) {
+            if let Some(HeapObj::ScalarCell(ref mut inner)) = heap.get_container_mut_fast(cid) {
                 if let Some(i) = inner.as_inline_int() {
                     if i < INT48_MAX {
                         let nv = Value::from_i48_unchecked(i + 1);
@@ -7648,24 +7777,15 @@ fn write_split_tok(
             }
             vec[idx] = unsafe { Value::from_small_bytes_unchecked(tok_bytes) };
         } else {
-            let mut reused = false;
             if let Some(oid) = old.as_heap() {
-                if heap.rc_of(oid) == 1 {
-                    if let Some(HeapObj::Str(ref mut s)) = heap.get_mut(oid) {
-                        let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                        s.clear();
-                        s.push_str(tok);
-                        reused = true;
-                    }
+                if heap.reuse_ascii_str_slot(oid, tok_bytes) {
+                    *out_idx = idx + 1;
+                    return;
                 }
+                heap.release(old);
             }
-            if !reused {
-                if old.is_heap() {
-                    heap.release(old);
-                }
-                let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                vec[idx] = heap.alloc_str_slice(tok);
-            }
+            let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
+            vec[idx] = heap.alloc_str_slice(tok);
         }
     } else if tlen <= 6 {
         vec.push(unsafe { Value::from_small_bytes_unchecked(tok_bytes) });
@@ -7680,6 +7800,7 @@ fn write_split_tok(
 struct FastReadlineCtx<'a> {
     hot_cells: [GcId; 3],
     container_ic4: &'a [(GlobalSigil, SymId, SymId, GcId); 4],
+    scalar_ic4: &'a [(SymId, SymId, GcId); 4],
     ascii_str_cache: &'a mut Option<(GcId, u32, usize)>,
     pos_map_empty: bool,
     has_tied_containers: bool,
@@ -7687,6 +7808,507 @@ struct FastReadlineCtx<'a> {
     cached_split_arr: &'a mut Option<GcId>,
     taint_sym: Option<SymId>,
     allow_lit_match: bool,
+    allow_na_batch: bool,
+}
+
+#[derive(Copy, Clone)]
+enum NaCond<'a> {
+    Always,
+    NumCmp { field: usize, cmp: u8, rhs: i64 },
+    StrEq { field: usize, lit: &'a [u8], is_ne: bool },
+}
+
+#[derive(Copy, Clone)]
+enum NaAction {
+    AddField { target: GcId, field: usize, mul: i64 },
+    IncScalar { target: GcId },
+}
+
+#[inline(always)]
+fn parse_ascii_i48_bytes(bytes: &[u8]) -> Option<i64> {
+    let len = bytes.len();
+    if len == 0 || len > 14 {
+        return None;
+    }
+    let mut i = 0usize;
+    let neg = if unsafe { *bytes.get_unchecked(0) } == b'-' {
+        if len == 1 {
+            return None;
+        }
+        i = 1;
+        true
+    } else {
+        false
+    };
+    let mut acc: i64 = 0;
+    while i < len {
+        let d = unsafe { *bytes.get_unchecked(i) }.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + d as i64;
+        i += 1;
+    }
+    Some(if neg { -acc } else { acc })
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
+#[allow(clippy::too_many_arguments)]
+fn try_na_batch_agg_io(
+    io_id: GcId,
+    read_ip: usize,
+    split_next_ip: usize,
+    r_arr: Reg,
+    arr_pkg: SymId,
+    arr_name: SymId,
+    sep_byte_opt: Option<u8>,
+    sub: &CompiledSub,
+    heap: &mut Heap,
+    hot_cells: [GcId; 3],
+    scalar_ic4: &[(SymId, SymId, GcId); 4],
+) {
+    if sep_byte_opt == Some(b'\n') {
+        return;
+    }
+    let ops = sub.ops.as_slice();
+    let ops_len = ops.len();
+    let mut p = split_next_ip;
+    if let Some(&Op::ArrayLen { arr, .. }) = ops.get(p) {
+        if arr == r_arr {
+            p += 1;
+        }
+    }
+    let leads_to_read = |tgt: usize| -> bool {
+        tgt == read_ip
+            || matches!(ops.get(tgt), Some(&Op::Jump { target }) if target as usize == read_ip)
+    };
+    let mut max_field = 0usize;
+    // 1. Optional guard condition on `$F[k]`
+    let cond = if p + 4 <= ops_len {
+        if let (
+            Op::GetGlobalContainer { dst: ra, sigil: GlobalSigil::Array, pkg: ap, name: an },
+            Op::ArrayGetImm { dst: rf, target: at, idx: fidx },
+            Op::LoadConst { dst: rc, idx: cidx },
+            Op::JumpUnlessNumCmp { cmp, a, b, target: skip_ip },
+        ) = (ops[p], ops[p + 1], ops[p + 2], ops[p + 3])
+        {
+            if ap == arr_pkg && an == arr_name && at == ra && leads_to_read(skip_ip as usize) {
+                if let Some(rhs) = sub.const_vals.get(cidx as usize).and_then(|v| v.as_inline_int()) {
+                    let norm_cmp = if a == rf && b == rc {
+                        Some(cmp)
+                    } else if a == rc && b == rf {
+                        Some(match cmp {
+                            0 => 2,
+                            1 => 3,
+                            2 => 0,
+                            3 => 1,
+                            other => other,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(c) = norm_cmp {
+                        let f = fidx as usize;
+                        if f >= 16 {
+                            return;
+                        }
+                        max_field = max_field.max(f);
+                        p += 4;
+                        NaCond::NumCmp { field: f, cmp: c, rhs }
+                    } else {
+                        NaCond::Always
+                    }
+                } else {
+                    NaCond::Always
+                }
+            } else {
+                NaCond::Always
+            }
+        } else if p + 5 <= ops_len {
+            if let (
+                Op::GetGlobalContainer { dst: ra, sigil: GlobalSigil::Array, pkg: ap, name: an },
+                Op::ArrayGetImm { dst: rf, target: at, idx: fidx },
+                Op::LoadStr { dst: rs, idx: sidx },
+                Op::StrEq { dst: req, a, b } | Op::StrNe { dst: req, a, b },
+                Op::JumpIfFalse { cond: jc, target: skip_ip },
+            ) = (ops[p], ops[p + 1], ops[p + 2], ops[p + 3], ops[p + 4])
+            {
+                let is_ne = matches!(ops[p + 3], Op::StrNe { .. });
+                if ap == arr_pkg
+                    && an == arr_name
+                    && at == ra
+                    && jc == req
+                    && ((a == rf && b == rs) || (a == rs && b == rf))
+                    && leads_to_read(skip_ip as usize)
+                {
+                    if let Some(s) = sub.const_strs.get(sidx as usize) {
+                        let f = fidx as usize;
+                        if f >= 16 {
+                            return;
+                        }
+                        max_field = max_field.max(f);
+                        p += 5;
+                        NaCond::StrEq { field: f, lit: s.as_bytes(), is_ne }
+                    } else {
+                        NaCond::Always
+                    }
+                } else {
+                    NaCond::Always
+                }
+            } else {
+                NaCond::Always
+            }
+        } else {
+            NaCond::Always
+        }
+    } else {
+        NaCond::Always
+    };
+
+    let lookup_scalar_ic = |pkg: SymId, name: SymId| -> Result<Option<GcId>, ()> {
+        if name == SymId::WARNING_FLAG {
+            return Err(());
+        }
+        for e in scalar_ic4 {
+            if e.0 == pkg && e.1 == name {
+                let cid = e.2;
+                if cid == hot_cells[0] || cid == hot_cells[1] || cid == hot_cells[2] {
+                    return Err(());
+                }
+                return Ok(Some(cid));
+            }
+        }
+        Ok(None)
+    };
+
+    // 2. Parse 1..=2 scalar update actions up to the back-edge Jump
+    let mut actions = [NaAction::IncScalar { target: GcId(u32::MAX) }; 2];
+    let mut n_actions = 0usize;
+    while p < ops_len {
+        if let Op::Jump { target } = ops[p] {
+            if leads_to_read(target as usize) {
+                break;
+            }
+            return;
+        }
+        if n_actions >= 2 {
+            return;
+        }
+        // Form A: `$s += $F[k] * mul` (7 ops)
+        if p + 7 <= ops_len {
+            if let (
+                Op::GetGlobalContainer { dst: ra, sigil: GlobalSigil::Array, pkg: ap, name: an },
+                Op::ArrayGetImm { dst: rf, target: at, idx: fidx },
+                Op::LoadConst { dst: rk, idx: kidx },
+                Op::Mul { dst: rp, a: ma, b: mb },
+                Op::LoadGlobal { dst: rs, sigil: GlobalSigil::Scalar, pkg: sp, name: sn },
+                Op::AddNoWarnLhs { dst: rsum, a: aa, b: ab } | Op::Add { dst: rsum, a: aa, b: ab },
+                Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg: stp, name: stn, src: sts },
+            ) = (ops[p], ops[p + 1], ops[p + 2], ops[p + 3], ops[p + 4], ops[p + 5], ops[p + 6])
+            {
+                if ap == arr_pkg
+                    && an == arr_name
+                    && at == ra
+                    && ((ma == rf && mb == rk) || (ma == rk && mb == rf))
+                    && ((aa == rs && ab == rp) || (aa == rp && ab == rs))
+                    && stp == sp
+                    && stn == sn
+                    && sts == rsum
+                {
+                    let Some(mul) = sub.const_vals.get(kidx as usize).and_then(|v| v.as_inline_int()) else {
+                        return;
+                    };
+                    let Ok(cid_opt) = lookup_scalar_ic(sp, sn) else {
+                        return;
+                    };
+                    let f = fidx as usize;
+                    if f >= 16 {
+                        return;
+                    }
+                    max_field = max_field.max(f);
+                    actions[n_actions] = NaAction::AddField {
+                        target: cid_opt.unwrap_or(GcId(u32::MAX)),
+                        field: f,
+                        mul,
+                    };
+                    n_actions += 1;
+                    p += 7;
+                    continue;
+                }
+            }
+        }
+        // Form B: `$s += $F[k]` (5 ops)
+        if p + 5 <= ops_len {
+            if let (
+                Op::GetGlobalContainer { dst: ra, sigil: GlobalSigil::Array, pkg: ap, name: an },
+                Op::ArrayGetImm { dst: rf, target: at, idx: fidx },
+                Op::LoadGlobal { dst: rs, sigil: GlobalSigil::Scalar, pkg: sp, name: sn },
+                Op::AddNoWarnLhs { dst: rsum, a: aa, b: ab } | Op::Add { dst: rsum, a: aa, b: ab },
+                Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg: stp, name: stn, src: sts },
+            ) = (ops[p], ops[p + 1], ops[p + 2], ops[p + 3], ops[p + 4])
+            {
+                if ap == arr_pkg
+                    && an == arr_name
+                    && at == ra
+                    && ((aa == rs && ab == rf) || (aa == rf && ab == rs))
+                    && stp == sp
+                    && stn == sn
+                    && sts == rsum
+                {
+                    let Ok(cid_opt) = lookup_scalar_ic(sp, sn) else {
+                        return;
+                    };
+                    let f = fidx as usize;
+                    if f >= 16 {
+                        return;
+                    }
+                    max_field = max_field.max(f);
+                    actions[n_actions] = NaAction::AddField {
+                        target: cid_opt.unwrap_or(GcId(u32::MAX)),
+                        field: f,
+                        mul: 1,
+                    };
+                    n_actions += 1;
+                    p += 5;
+                    continue;
+                }
+            }
+        }
+        // Form C: `$c++` (3 ops)
+        if p + 3 <= ops_len {
+            if let (
+                Op::LoadGlobal { dst: rc, sigil: GlobalSigil::Scalar, pkg: sp, name: sn },
+                Op::Inc { reg: ri },
+                Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg: stp, name: stn, src: sts },
+            ) = (ops[p], ops[p + 1], ops[p + 2])
+            {
+                if ri == rc && stp == sp && stn == sn && sts == rc {
+                    let Ok(cid_opt) = lookup_scalar_ic(sp, sn) else {
+                        return;
+                    };
+                    actions[n_actions] = NaAction::IncScalar {
+                        target: cid_opt.unwrap_or(GcId(u32::MAX)),
+                    };
+                    n_actions += 1;
+                    p += 3;
+                    continue;
+                }
+            }
+        }
+        return;
+    }
+    if n_actions == 0 || p >= ops_len {
+        return;
+    }
+    // Check if all target scalars are warm inline ints; if not, still allow skipping non-matching lines when guarded!
+    let t0 = match actions[0] {
+        NaAction::AddField { target, .. } | NaAction::IncScalar { target } => target,
+    };
+    let t1 = if n_actions == 2 {
+        match actions[1] {
+            NaAction::AddField { target, .. } | NaAction::IncScalar { target } => target,
+        }
+    } else {
+        GcId(u32::MAX)
+    };
+    let (targets_warm, mut acc0, mut acc1) = if t0 != GcId(u32::MAX) {
+        if let Some(v0) = heap.cell_get(t0).as_inline_int() {
+            if n_actions == 2 {
+                if t1 != GcId(u32::MAX) && t1 != t0 {
+                    if let Some(v1) = heap.cell_get(t1).as_inline_int() {
+                        (true, v0, v1)
+                    } else {
+                        (false, 0, 0)
+                    }
+                } else {
+                    (false, 0, 0)
+                }
+            } else {
+                (true, v0, 0)
+            }
+        } else {
+            (false, 0, 0)
+        }
+    } else {
+        (false, 0, 0)
+    };
+    if !targets_warm && matches!(cond, NaCond::Always) {
+        return;
+    }
+
+    // 3. Tight zero-alloc, zero-copy buffered scan over `io.raw_buf`!
+    // Always leaves the last line of the current chunk for the regular 1-line path
+    // so $_, @F, and $. have exact state on EOF / chunk boundaries.
+    let mut lines_done: u64 = 0;
+    let mut final_lineno: u64 = 0;
+    if let Some(HeapObj::Io(io)) = heap.get_container_mut_fast(io_id) {
+        if io.raw_pos >= io.raw_buf.len() {
+            if io.is_eof_reached {
+                return;
+            }
+            if !matches!(io.fill_raw_buf(), Ok(n) if n > 0) {
+                return;
+            }
+        }
+        let raw_is_ascii = io.raw_is_ascii;
+        let buf_all = io.raw_buf.as_slice();
+        let buf_len = buf_all.len();
+        let mut pos = io.raw_pos;
+        let mut fields: [&[u8]; 16] = [&[]; 16];
+        let need_fields = max_field + 1;
+
+        loop {
+            let rem = &buf_all[pos..buf_len];
+            let Some(nl_rel) = memchr::memchr(b'\n', rem) else {
+                break;
+            };
+            let line_len = nl_rel + 1;
+            // Keep at least 1 trailing line in the chunk for the normal path (also covers EOF!).
+            if line_len >= rem.len() {
+                break;
+            }
+            let line = &rem[..line_len];
+            if !raw_is_ascii && !line.is_ascii() {
+                break;
+            }
+            // Project fields 0..=max_field directly as byte slices
+            let mut nf = 0usize;
+            if let Some(sb) = sep_byte_opt {
+                let mut start = 0usize;
+                while nf < need_fields {
+                    let mut q = start;
+                    while q < line_len && unsafe { *line.get_unchecked(q) } != sb {
+                        q += 1;
+                    }
+                    fields[nf] = &line[start..q];
+                    nf += 1;
+                    if q >= line_len {
+                        break;
+                    }
+                    start = q + 1;
+                }
+            } else {
+                let mut i = 0usize;
+                while i < line_len && nf < need_fields {
+                    while i < line_len && is_perl_ws_inline(unsafe { *line.get_unchecked(i) }) {
+                        i += 1;
+                    }
+                    if i >= line_len {
+                        break;
+                    }
+                    let st = i;
+                    while i < line_len && !is_perl_ws_inline(unsafe { *line.get_unchecked(i) }) {
+                        i += 1;
+                    }
+                    fields[nf] = &line[st..i];
+                    nf += 1;
+                }
+            }
+            if nf < need_fields {
+                break;
+            }
+            // Evaluate optional guard
+            let pass = match cond {
+                NaCond::Always => true,
+                NaCond::NumCmp { field, cmp, rhs } => {
+                    let Some(lhs) = parse_ascii_i48_bytes(fields[field]) else {
+                        break;
+                    };
+                    match cmp {
+                        0 => lhs < rhs,
+                        1 => lhs <= rhs,
+                        2 => lhs > rhs,
+                        3 => lhs >= rhs,
+                        4 => lhs == rhs,
+                        _ => lhs != rhs,
+                    }
+                }
+                NaCond::StrEq { field, lit, is_ne } => (fields[field] == lit) ^ is_ne,
+            };
+            if pass {
+                if !targets_warm {
+                    break;
+                }
+                let nxt0 = match actions[0] {
+                    NaAction::AddField { field, mul, .. } => {
+                        let Some(fv) = parse_ascii_i48_bytes(fields[field]) else {
+                            break;
+                        };
+                        let Some(prod) = fv.checked_mul(mul) else {
+                            break;
+                        };
+                        let Some(sum) = acc0.checked_add(prod) else {
+                            break;
+                        };
+                        if !(INT48_MIN..=INT48_MAX).contains(&sum) {
+                            break;
+                        }
+                        sum
+                    }
+                    NaAction::IncScalar { .. } => {
+                        if acc0 >= INT48_MAX {
+                            break;
+                        }
+                        acc0 + 1
+                    }
+                };
+                if n_actions == 2 {
+                    let nxt1 = match actions[1] {
+                        NaAction::AddField { field, mul, .. } => {
+                            let Some(fv) = parse_ascii_i48_bytes(fields[field]) else {
+                                break;
+                            };
+                            let Some(prod) = fv.checked_mul(mul) else {
+                                break;
+                            };
+                            let Some(sum) = acc1.checked_add(prod) else {
+                                break;
+                            };
+                            if !(INT48_MIN..=INT48_MAX).contains(&sum) {
+                                break;
+                            }
+                            sum
+                        }
+                        NaAction::IncScalar { .. } => {
+                            if acc1 >= INT48_MAX {
+                                break;
+                            }
+                            acc1 + 1
+                        }
+                    };
+                    acc1 = nxt1;
+                }
+                acc0 = nxt0;
+            }
+            pos += line_len;
+            lines_done += 1;
+        }
+        if lines_done > 0 {
+            io.raw_pos = pos;
+            io.lineno += lines_done;
+            final_lineno = io.lineno;
+        }
+    }
+    if lines_done > 0 {
+        if let Some(HeapObj::ScalarCell(ref mut lv)) = heap.get_container_mut_fast(hot_cells[2]) {
+            let old_lv = *lv;
+            *lv = Value::from_i48_unchecked(final_lineno as i64);
+            if old_lv.is_heap() {
+                heap.release(old_lv);
+            }
+        }
+        if targets_warm {
+            if let Some(HeapObj::ScalarCell(ref mut v0)) = heap.get_container_mut_fast(t0) {
+                *v0 = Value::from_i48_unchecked(acc0);
+            }
+            if n_actions == 2 {
+                if let Some(HeapObj::ScalarCell(ref mut v1)) = heap.get_container_mut_fast(t1) {
+                    *v1 = Value::from_i48_unchecked(acc1);
+                }
+            }
+        }
+    }
 }
 
 #[inline(never)]
@@ -7800,6 +8422,21 @@ fn fast_readline_argv_op(
                     }
                 });
                 if let Some(arr_id) = arr_id_opt {
+                    if ctx.allow_na_batch && ip >= 1 {
+                        try_na_batch_agg_io(
+                            io_id,
+                            ip - 1,
+                            split_next_ip,
+                            r_arr,
+                            arr_pkg,
+                            arr_name,
+                            sep_byte_opt,
+                            sub,
+                            heap,
+                            ctx.hot_cells,
+                            ctx.scalar_ic4,
+                        );
+                    }
                     if ascii_str_cache.is_some() {
                         *ascii_str_cache = None;
                     }
@@ -7842,61 +8479,46 @@ fn fast_readline_argv_op(
                     }
                     if let Some((line_len, lineno)) = raw_line_info {
                         let bytes = unsafe { std::slice::from_raw_parts(scratch_ptr, line_len) };
-                        let line_str = unsafe { std::str::from_utf8_unchecked(bytes) };
                         let dst_val = regs[dst as usize];
-                        let mut reused_rc2 = false;
-                        let reusable_id = dst_val.as_heap().filter(|&id| {
-                            if !matches!(heap.get(id), Some(HeapObj::Str(_))) {
-                                return false;
-                            }
-                            let rc = heap.rc_of(id);
-                            if rc == 1 {
-                                true
-                            } else if rc == 2 && heap.cell_get(underscore_cell) == dst_val {
-                                reused_rc2 = true;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        if let Some(sid) = reusable_id {
-                            if let Some(HeapObj::Str(ref mut s)) = heap.get_mut(sid) {
-                                s.clear();
-                                s.push_str(line_str);
-                            }
-                            if !reused_rc2 {
-                                heap.cell_set(underscore_cell, dst_val);
-                            }
-                        } else {
-                            let u_val = heap.cell_get(underscore_cell);
-                            let u_reusable = u_val.as_heap().filter(|&id| {
+                        let fast_reused = dst_val
+                            .as_heap()
+                            .is_some_and(|sid| heap.reuse_underscore_ascii_fast(sid, underscore_cell, bytes));
+                        if !fast_reused {
+                            let line_str = unsafe { std::str::from_utf8_unchecked(bytes) };
+                            let reusable_id = dst_val.as_heap().filter(|&id| {
                                 matches!(heap.get(id), Some(HeapObj::Str(_))) && heap.rc_of(id) == 1
                             });
-                            if let Some(uid) = u_reusable {
-                                if let Some(HeapObj::Str(ref mut s)) = heap.get_mut(uid) {
-                                    s.clear();
-                                    s.push_str(line_str);
-                                }
-                                heap.retain(u_val);
-                                let slot = &mut regs[dst as usize];
-                                let old = *slot;
-                                *slot = u_val;
-                                if old.is_heap() { heap.release(old); }
+                            if let Some(sid) = reusable_id {
+                                heap.reuse_ascii_str_slot(sid, bytes);
+                                heap.cell_set(underscore_cell, dst_val);
                             } else {
-                                let v = heap.alloc_str_val(line_str);
-                                let slot = &mut regs[dst as usize];
-                                let old = *slot;
-                                *slot = v;
-                                if old.is_heap() { heap.release(old); }
-                                heap.cell_set(underscore_cell, v);
+                                let u_val = heap.cell_get(underscore_cell);
+                                let u_reusable = u_val.as_heap().filter(|&id| {
+                                    matches!(heap.get(id), Some(HeapObj::Str(_))) && heap.rc_of(id) == 1
+                                });
+                                if let Some(uid) = u_reusable {
+                                    heap.reuse_ascii_str_slot(uid, bytes);
+                                    heap.retain(u_val);
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = u_val;
+                                    if old.is_heap() { heap.release(old); }
+                                } else {
+                                    let v = heap.alloc_str_val(line_str);
+                                    let slot = &mut regs[dst as usize];
+                                    let old = *slot;
+                                    *slot = v;
+                                    if old.is_heap() { heap.release(old); }
+                                    heap.cell_set(underscore_cell, v);
+                                }
                             }
                         }
-                        if let Some(HeapObj::ScalarCell(ref mut lv)) = heap.get_mut(lineno_cell) {
+                        if let Some(HeapObj::ScalarCell(ref mut lv)) = heap.get_container_mut_fast(lineno_cell) {
                             let old_lv = *lv;
                             *lv = Value::from_i48_unchecked(lineno as i64);
                             if old_lv.is_heap() { heap.release(old_lv); }
                         }
-                        let mut vec = if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
+                        let mut vec = if let Some(HeapObj::Array(a)) = heap.get_container_mut_fast(arr_id) {
                             std::mem::take(a)
                         } else {
                             return None;
@@ -7925,37 +8547,7 @@ fn fast_readline_argv_op(
                                     }
                                     break;
                                 }
-                                let tlen = tok_bytes.len();
-                                if out_idx < prev_len {
-                                    let old = vec[out_idx];
-                                    if tlen <= 6 {
-                                        if old.is_heap() { heap.release(old); }
-                                        vec[out_idx] = unsafe { Value::from_small_bytes_unchecked(tok_bytes) };
-                                    } else {
-                                        let mut reused = false;
-                                        if let Some(oid) = old.as_heap() {
-                                            if heap.rc_of(oid) == 1 {
-                                                if let Some(HeapObj::Str(ref mut s)) = heap.get_mut(oid) {
-                                                    let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                                                    s.clear();
-                                                    s.push_str(tok);
-                                                    reused = true;
-                                                }
-                                            }
-                                        }
-                                        if !reused {
-                                            if old.is_heap() { heap.release(old); }
-                                            let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                                            vec[out_idx] = heap.alloc_str_val(tok);
-                                        }
-                                    }
-                                } else if tlen <= 6 {
-                                    vec.push(unsafe { Value::from_small_bytes_unchecked(tok_bytes) });
-                                } else {
-                                    let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                                    vec.push(heap.alloc_str_val(tok));
-                                }
-                                out_idx += 1;
+                                write_split_tok(heap, &mut vec, &mut out_idx, prev_len, tok_bytes);
                                 if at_end {
                                     break;
                                 }
@@ -7982,18 +8574,22 @@ fn fast_readline_argv_op(
                             }
                             vec.truncate(out_idx);
                         }
-                        if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
+                        if let Some(HeapObj::Array(a)) = heap.get_container_mut_fast(arr_id) {
                             *a = vec;
                         }
                         let rd = &mut regs[r_def as usize];
-                        let old_rd = *rd;
-                        *rd = Value::ONE;
-                        if old_rd.is_heap() { heap.release(old_rd); }
+                        if *rd != Value::ONE {
+                            let old_rd = *rd;
+                            *rd = Value::ONE;
+                            if old_rd.is_heap() { heap.release(old_rd); }
+                        }
                         if r_sr != r_def && r_sr != dst {
                             let rs = &mut regs[r_sr as usize];
-                            let old_rs = *rs;
-                            *rs = Value::UNDEF;
-                            if old_rs.is_heap() { heap.release(old_rs); }
+                            if !rs.is_undef() {
+                                let old_rs = *rs;
+                                *rs = Value::UNDEF;
+                                if old_rs.is_heap() { heap.release(old_rs); }
+                            }
                         }
                         if let Some(&Op::ArrayLen { dst: al_dst, arr: al_arr }) = ops.get(split_next_ip) {
                             if al_arr == r_arr {

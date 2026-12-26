@@ -232,6 +232,7 @@ pub struct Interner {
 }
 
 impl Default for Interner {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn default() -> Self {
         Self::new()
     }
@@ -247,6 +248,7 @@ impl Interner {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn intern(&mut self, s: &str) -> SymId {
         if let Some(id) = lookup_builtin_sym(s) {
             return id;
@@ -262,6 +264,7 @@ impl Interner {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn get(&self, s: &str) -> Option<SymId> {
         if let Some(id) = lookup_builtin_sym(s) {
             return Some(id);
@@ -270,6 +273,7 @@ impl Interner {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn resolve(&self, id: SymId) -> &str {
         let idx = id.0 as usize;
         if idx < BUILTIN_NAMES_LEN {
