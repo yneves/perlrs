@@ -75,7 +75,9 @@ pub mod warn_flags {
     pub const DIGIT: u32 = 1 << 26;
     pub const REGEX_SETS_OFF: u32 = 1 << 27;
     pub const UNIPROP_WILDCARDS_OFF: u32 = 1 << 28;
-    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF | TRY_OFF | STRICT_REFS | UTF8_OFF | REGEX_SETS_OFF | UNIPROP_WILDCARDS_OFF;
+    pub const IMPRECISION: u32 = 1 << 29;
+    pub const IMPRECISION_OFF: u32 = 1 << 30;
+    pub const SPECIAL_BITS: u32 = TAINT_OFF | UNICODE_STRINGS | MISC_OFF | LOCALE | REDEFINE_OFF | PROTOTYPE_OFF | CONST_ATTR_OFF | TRY_OFF | STRICT_REFS | UTF8_OFF | REGEX_SETS_OFF | UNIPROP_WILDCARDS_OFF | IMPRECISION_OFF;
     pub const ALL: u32 = 0xFFFF_FFFF & !SPECIAL_BITS;
 
     #[cold]
@@ -100,6 +102,7 @@ pub mod warn_flags {
             "regexp" => REGEXP,
             "ambiguous" => AMBIGUOUS,
             "digit" => DIGIT,
+            "imprecision" => IMPRECISION,
             "utf8" | "non_unicode" | "surrogate" | "nonchar" => UTF8,
             "experimental" => CONST_ATTR_OFF | TRY_OFF | REGEX_SETS_OFF | UNIPROP_WILDCARDS_OFF,
             "experimental::const_attr" => CONST_ATTR_OFF,
