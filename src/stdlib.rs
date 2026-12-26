@@ -13320,6 +13320,8 @@ enum RetNode {
         pattern: String,
         flags: RegexFlags,
         blessed: Option<String>,
+        has_code_eval: bool,
+        code_closures: Vec<(usize, bool, bool)>,
     },
     Glob {
         pkg_name: String,
@@ -13913,11 +13915,27 @@ fn serialize_ret_gc_id(
                 };
                 RetNode::WeakRef { target }
             }
-            HeapObj::Regex(re) => RetNode::Regex {
-                pattern: re.pattern.clone(),
-                flags: re.flags,
-                blessed,
-            },
+            HeapObj::Regex(re) => {
+                let code_closures = vm
+                    .heap
+                    .qr_code_closures
+                    .get(&id)
+                    .map(|list| {
+                        list.iter()
+                            .map(|&(cid, is_post, is_cond)| {
+                                (serialize_ret_gc_id(vm, cid, visited, nodes), is_post, is_cond)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                RetNode::Regex {
+                    pattern: re.pattern.clone(),
+                    flags: re.flags,
+                    blessed,
+                    has_code_eval: re.has_code_eval(),
+                    code_closures,
+                }
+            }
             HeapObj::Glob(g) => RetNode::Glob {
                 pkg_name: vm.interner.resolve(g.package).to_owned(),
                 name: vm.interner.resolve(g.name).to_owned(),
@@ -14206,9 +14224,15 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                 pattern,
                 flags,
                 blessed,
+                has_code_eval,
+                ..
             } => {
-                let compiled = CompiledRegex::compile(pattern, *flags)
-                    .unwrap_or_else(|_| CompiledRegex::compile("", RegexFlags::default()).unwrap());
+                let compiled = if *has_code_eval || crate::regex_vm::has_code_eval_sentinel(pattern) {
+                    CompiledRegex::compile_with_eval(pattern, *flags, true)
+                } else {
+                    CompiledRegex::compile(pattern, *flags)
+                }
+                .unwrap_or_else(|_| CompiledRegex::compile("", RegexFlags::default()).unwrap());
                 let id = vm.heap.alloc(HeapObj::Regex(Rc::new(compiled)));
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
@@ -14321,6 +14345,15 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                         *g = tgen;
                     }
                 }
+            }
+            RetNode::Regex { code_closures, .. } if !code_closures.is_empty() => {
+                let mut cls = Vec::with_capacity(code_closures.len());
+                for &(cidx, is_post, is_cond) in code_closures {
+                    let cid = node_ids[cidx];
+                    vm.heap.retain_id(cid);
+                    cls.push((cid, is_post, is_cond));
+                }
+                vm.heap.qr_code_closures.insert(id, cls);
             }
             RetNode::Closure { upvalues, .. } => {
                 let mut uvs = Vec::with_capacity(upvalues.len());
