@@ -127,6 +127,7 @@ impl VmHotExt for Vm {
                     || !self.readonly_hash_keys.is_empty()
                     || self.os_err_hash_id != GcId(u32::MAX);
                 let has_sig_handlers = self.has_sig_handlers;
+                let db_sub_active = self.db_sub_active;
                 let has_arg_lvalue_writer = self.has_arg_lvalue_writer;
                 let try_stack = &self.try_stack;
                 let sig_hash_id = self.sig_hash_id;
@@ -755,6 +756,7 @@ impl VmHotExt for Vm {
                         Op::CallMethod { dst, invocant, method, super_call: false, ctx } => {
                             if ctx != Context::List
                                 && !next_call_lvalue
+                                && !db_sub_active
                                 && method_ic16_epoch == isa_epoch
                                 && fast_call_method_leaf(
                                     heap,
@@ -2780,6 +2782,7 @@ impl VmHotExt for Vm {
                         Op::CallValue { dst, ctx, .. } | Op::CallNamed { dst, ctx, .. }
                             if !has_sig_handlers
                                 && !next_call_lvalue
+                                && !db_sub_active
                                 && frames.len() < MAX_CALL_DEPTH =>
                         {
                             let hit_opt = match cur_op {
@@ -3169,6 +3172,7 @@ fn vm_actually_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
                                     | Op::LoadConst { dst: d, .. }
                                     | Op::LoadUndef { dst: d }
                                     | Op::LoadStr { dst: d, .. }
+                                    | Op::LoadVStr { dst: d, .. }
                                     | Op::ClearReg { reg: d }
                                     if d == dst
                             ));
@@ -3532,7 +3536,9 @@ fn exec_outer_slow_dispatch_cold(
                 Err(e) => return Some(Err(e)),
             }
         }
-        Op::CallNamed { dst, name, pkg, ctx } if vm.deleted_call_bindings.is_empty() => {
+        Op::CallNamed { dst, name, pkg, ctx }
+            if !vm.db_sub_active && vm.deleted_call_bindings.is_empty() =>
+        {
             match exec_outer_call_named_cold(vm, fidx, ip, dst, name, pkg, ctx) {
                 Ok(true) => return None,
                 Ok(false) => {}
@@ -10429,6 +10435,7 @@ pub fn fast_load_args_to_array(
         | Op::LoadConst { dst: d, .. }
         | Op::LoadUndef { dst: d }
         | Op::LoadStr { dst: d, .. }
+        | Op::LoadVStr { dst: d, .. }
         | Op::ClearReg { reg: d } => d == dst,
         _ => false,
     };
