@@ -75,6 +75,7 @@ pub struct Parser {
     pending_after_stmts: Vec<Stmt>,
     lex_warnings: Vec<(u32, String)>,
     percent_hash_lines: Vec<u32>,
+    raw_sub_protos: FxHashMap<(u32, String), std::collections::VecDeque<String>>,
 }
 
 impl Parser {
@@ -193,6 +194,7 @@ impl Parser {
             pending_after_stmts: Vec::new(),
             lex_warnings,
             percent_hash_lines,
+            raw_sub_protos: FxHashMap::default(),
         };
         let mut has_format = false;
         let mut has_tie_or_overload = false;
@@ -213,6 +215,9 @@ impl Parser {
                 },
                 _ => {}
             }
+        }
+        if has_sub && src_ref.contains('(') {
+            parser.raw_sub_protos = collect_raw_sub_protos(src_ref);
         }
         let needs_phase_lexical_scan = has_phase || (has_use && has_sub);
         let mut stmts = Vec::new();
@@ -282,6 +287,7 @@ impl Parser {
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             percent_hash_lines: Vec::new(),
+            raw_sub_protos: FxHashMap::default(),
         };
         let expr = parser.parse_expr(0)?;
         if !parser.at(&TokenKind::Eof) {
@@ -1748,8 +1754,8 @@ impl Parser {
         proto: &mut Option<String>,
         fq_name_for_attrs: &str,
         line: u32,
-    ) -> Result<Option<Vec<SigParam>>, String> {
-        let (has_const_attr, _cattrs) = if self.at(&TokenKind::Colon) {
+    ) -> Result<(Option<Vec<SigParam>>, Vec<String>), String> {
+        let (has_const_attr, cattrs) = if self.at(&TokenKind::Colon) {
             self.parse_attrs(proto, true, Some(fq_name_for_attrs), true)?
         } else {
             (false, Vec::new())
@@ -1762,9 +1768,9 @@ impl Parser {
             if self.at(&TokenKind::Colon) {
                 return Err(self.err_at_line("Subroutine attributes must come before the signature", self.line()));
             }
-            return Ok(Some(sig));
+            return Ok((Some(sig), cattrs));
         }
-        Ok(None)
+        Ok((None, cattrs))
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
@@ -1798,20 +1804,33 @@ impl Parser {
         };
         let mut proto: Option<String> = None;
         let mut sig_opt: Option<Vec<SigParam>> = None;
+        let sub_cattrs: Vec<String>;
         if self.feature_signatures {
-            sig_opt = self.parse_sub_def_sig_header(&mut proto, &fq_name_for_attrs, line)?;
+            let (s, ca) = self.parse_sub_def_sig_header(&mut proto, &fq_name_for_attrs, line)?;
+            sig_opt = s;
+            sub_cattrs = ca;
         } else {
             proto = if self.at(&TokenKind::LParen) {
-                self.maybe_parse_proto()
+                let parsed = self.maybe_parse_proto();
+                if let Some(raw) = self
+                    .raw_sub_protos
+                    .get_mut(&(line, name.clone()))
+                    .and_then(|q| q.pop_front())
+                {
+                    Some(raw)
+                } else {
+                    parsed
+                }
             } else {
                 None
             };
             // Parse optional subroutine attributes like `:lvalue`, `:prototype($)`, `:const`
-            let (has_const_attr, _cattrs) = if self.at(&TokenKind::Colon) {
+            let (has_const_attr, cattrs) = if self.at(&TokenKind::Colon) {
                 self.parse_attrs(&mut proto, true, Some(&fq_name_for_attrs), false)?
             } else {
                 (false, Vec::new())
             };
+            sub_cattrs = cattrs;
             if has_const_attr {
                 return Err(self.err_at_line(":const is not permitted on named subroutines", line));
             }
@@ -1819,8 +1838,25 @@ impl Parser {
                 return Err(self.err_at_near("syntax error", self.line(), "("));
             }
         }
+        if !self.feature_signatures && !self.no_warn_illegalproto {
+            if let Some(ref p) = proto {
+                let clean_p = if p == "\x01lvalue" {
+                    None
+                } else if let Some(rest) = p.strip_prefix("\x01lvalue:") {
+                    Some(rest)
+                } else {
+                    Some(p.as_str())
+                };
+                if let Some(cp) = clean_p {
+                    self.maybe_push_extra_proto_warnings(&fq_name_for_attrs, cp, line);
+                }
+            }
+        }
         if self.eat(&TokenKind::Semi) || self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
             self.register_declared_sub(&name, proto.as_deref());
+            if !sub_cattrs.is_empty() {
+                self.queue_sub_attr_calls(&name, &sub_cattrs, line);
+            }
             return Ok(Stmt {
                 kind: StmtKind::SubDecl { name, proto },
                 line,
@@ -1831,6 +1867,9 @@ impl Parser {
         }
         let user_body = self.parse_block()?;
         self.register_declared_sub(&name, proto.as_deref());
+        if !sub_cattrs.is_empty() {
+            self.queue_sub_attr_calls(&name, &sub_cattrs, line);
+        }
         let body = if let Some(sig) = sig_opt {
             self.desugar_signature_body(&fq_name_for_attrs, sig, user_body, line)
         } else {
@@ -2002,7 +2041,7 @@ impl Parser {
             if is_sub
                 && !matches!(
                     attr_name.as_str(),
-                    "prototype" | "lvalue" | "method" | "const" | "locked" | "shared" | "unique"
+                    "prototype" | "lvalue" | "const" | "locked" | "unique"
                 )
             {
                 if let Some(pv) = param_opt {
@@ -2010,7 +2049,7 @@ impl Parser {
                 } else {
                     custom_attrs.push(attr_name);
                 }
-            } else if !is_sub && !matches!(attr_name.as_str(), "unique" | "locked") {
+            } else if !is_sub && attr_name != "unique" {
                 if let Some(pv) = param_opt {
                     custom_attrs.push(format!("{}({})", attr_name, pv));
                 } else {
@@ -3267,6 +3306,16 @@ impl Parser {
                     }
                     TokenKind::Subst(st) => {
                         self.bump();
+                        if !st.flags.contains('r') {
+                            if let Some(err) = check_binding_lhs_modifiable(
+                                &lhs,
+                                "substitution (s///)",
+                                &self.current_file,
+                                line,
+                            ) {
+                                return Err(err);
+                            }
+                        }
                         let lit = self.make_subst_lit(
                             st.pattern,
                             st.pattern_interp,
@@ -3287,6 +3336,20 @@ impl Parser {
                     }
                     TokenKind::Translit(tt) => {
                         self.bump();
+                        if !tt.flags.contains('r')
+                            && (!tt.replace.is_empty()
+                                || tt.flags.contains('d')
+                                || tt.flags.contains('s'))
+                        {
+                            if let Some(err) = check_binding_lhs_modifiable(
+                                &lhs,
+                                "transliteration (tr///)",
+                                &self.current_file,
+                                line,
+                            ) {
+                                return Err(err);
+                            }
+                        }
                         lhs = Expr {
                             kind: ExprKind::Translit {
                                 target: Some(Box::new(lhs)),
@@ -5399,10 +5462,10 @@ impl Parser {
                         return Err(self.err_at_line_parts("Can't declare exponentiation (**) in \"", &word, "\"", line));
                     }
                 }
-                if let Some(cls) = typed_decl_cls {
+                if let Some(ref cls) = typed_decl_cls {
                     match &target.kind {
                         ExprKind::Var { sigil: VarSigil::Scalar, name } => {
-                            self.typed_var_types.insert(name.clone(), (cls, self.begin_count));
+                            self.typed_var_types.insert(name.clone(), (cls.clone(), self.begin_count));
                         }
                         ExprKind::List(items) => {
                             for it in items {
@@ -5530,7 +5593,7 @@ impl Parser {
                     }
                 }
                 if !var_attrs.is_empty() && matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
-                    self.queue_var_attr_calls(&t, &var_attrs, line);
+                    self.queue_var_attr_calls(&t, &var_attrs, typed_decl_cls.as_deref(), line);
                 }
                 if is_decl_ref {
                     return Ok(build_declared_ref_expr(
@@ -5553,13 +5616,15 @@ impl Parser {
                 let mut proto: Option<String> = None;
                 let mut sig_opt: Option<Vec<SigParam>> = None;
                 let has_const_attr;
+                let anon_cattrs: Vec<String>;
                 if self.feature_signatures {
-                    let (hc, _cattrs) = if self.at(&TokenKind::Colon) {
+                    let (hc, cattrs) = if self.at(&TokenKind::Colon) {
                         self.parse_attrs(&mut proto, true, None, true)?
                     } else {
                         (false, Vec::new())
                     };
                     has_const_attr = hc;
+                    anon_cattrs = cattrs;
                     if self.at(&TokenKind::LParen) {
                         sig_opt = Some(self.parse_signature()?);
                         if self.at(&TokenKind::Colon) {
@@ -5574,12 +5639,13 @@ impl Parser {
                         None
                     };
                     // Parse optional subroutine attributes like `:lvalue`, `:prototype($)`, `:const`
-                    let (hc, _cattrs) = if self.at(&TokenKind::Colon) {
+                    let (hc, cattrs) = if self.at(&TokenKind::Colon) {
                         self.parse_attrs(&mut proto, true, None, false)?
                     } else {
                         (false, Vec::new())
                     };
                     has_const_attr = hc;
+                    anon_cattrs = cattrs;
                     if self.at(&TokenKind::LParen) {
                         return Err(self.err_at_near("syntax error", self.line(), "("));
                     }
@@ -5604,10 +5670,18 @@ impl Parser {
                     let inner = proto.unwrap_or_default();
                     proto = Some(format!("\x01const:{}", inner));
                 }
-                Ok(Expr {
+                let anon_expr = Expr {
                     kind: ExprKind::AnonSub { proto, body },
                     line,
-                })
+                };
+                let anon_builtin_attrs: Vec<String> = anon_cattrs
+                    .into_iter()
+                    .filter(|a| a == "method")
+                    .collect();
+                if !anon_builtin_attrs.is_empty() {
+                    return Ok(self.wrap_anon_sub_attrs(anon_expr, &anon_builtin_attrs, line));
+                }
+                Ok(anon_expr)
             }
             "do" => {
                 if self.at(&TokenKind::LBrace) {
@@ -5814,7 +5888,7 @@ impl Parser {
             }
             "last" | "next" | "redo" => {
                 let label = if let TokenKind::Ident(ref s) = self.peek().kind {
-                    if !matches!(s.as_str(), "if" | "unless" | "while" | "until" | "for" | "foreach" | "and" | "or" | "xor") {
+                    if !matches!(s.as_str(), "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor") {
                         Some(match self.bump().kind {
                             TokenKind::Ident(l) => l,
                             _ => unreachable!(),
@@ -6115,8 +6189,9 @@ impl Parser {
                         None
                     }
                 } else if let TokenKind::Ident(name) = self.peek().kind.clone() {
-                    // `sort by_num @list` (avoid treating `sort keys %h` as cmp sub `keys`)
-                    if !is_builtin_list_head(&name)
+                    // `sort by_num @list` (avoid treating `sort keys %h` or `sort CORE::reverse @list` as cmp sub)
+                    let base_name = name.strip_prefix("CORE::").unwrap_or(&name);
+                    if !is_builtin_list_head(base_name)
                         && !matches!(
                             self.peek_at(1).kind,
                             TokenKind::Comma
@@ -6304,6 +6379,7 @@ impl Parser {
                             return Err(err);
                         }
                     }
+                    self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
@@ -6365,13 +6441,15 @@ impl Parser {
                     .is_some_and(is_unary_proto_str);
                 if is_unary_proto && self.starts_term() {
                     let arg = self.parse_expr(45)?;
+                    let mut args = vec![arg];
+                    self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
                                 kind: ExprKind::Bareword(word),
                                 line,
                             }),
-                            args: vec![arg],
+                            args,
                             filehandle: None,
                         },
                         line,
@@ -6379,12 +6457,13 @@ impl Parser {
                 }
                 // Check known builtins or declared user subs called without parens: `push @a, 1`, `_print "ok\n"`
                 if (is_unparen_list_op(&word) || self.is_declared_sub(&word)) && self.starts_list_arg() {
-                    let args = flatten_comma(self.parse_expr(11)?);
+                    let mut args = flatten_comma(self.parse_expr(11)?);
                     if matches!(word.as_str(), "tie" | "read" | "sysread") {
                         if let Some(err) = check_builtin_call_args(&word, &args, &self.current_file, line) {
                             return Err(err);
                         }
                     }
+                    self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
@@ -8332,6 +8411,7 @@ impl Parser {
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             percent_hash_lines: Vec::new(),
+            raw_sub_protos: FxHashMap::default(),
         };
         let mut stmts = Vec::new();
         while !parser.at(&TokenKind::Eof) {
@@ -8390,6 +8470,7 @@ impl Parser {
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             percent_hash_lines: Vec::new(),
+            raw_sub_protos: FxHashMap::default(),
         };
         let expr = parser.parse_expr(0)?;
         if !parser.at(&TokenKind::Eof) {
@@ -9378,7 +9459,13 @@ impl Parser {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-    fn queue_var_attr_calls(&mut self, target: &Expr, attrs: &[String], line: u32) {
+    fn queue_var_attr_calls(
+        &mut self,
+        target: &Expr,
+        attrs: &[String],
+        typed_cls: Option<&str>,
+        line: u32,
+    ) {
         let mut vars: Vec<(VarSigil, String)> = Vec::new();
         collect_decl_target_vars(target, &mut vars);
         if vars.is_empty() {
@@ -9396,10 +9483,17 @@ impl Parser {
         });
         for (sigil, name) in vars {
             let mut call_args = Vec::with_capacity(2 + attrs.len());
-            call_args.push(Expr {
-                kind: ExprKind::Str(self.current_package.clone()),
-                line,
-            });
+            let pkg_expr = match typed_cls {
+                Some(cls) if cls != "__PACKAGE__" => Expr {
+                    kind: ExprKind::Str(cls.to_owned()),
+                    line,
+                },
+                _ => Expr {
+                    kind: ExprKind::SpecialConst(SpecialConst::Package),
+                    line,
+                },
+            };
+            call_args.push(pkg_expr);
             call_args.push(Expr {
                 kind: ExprKind::Unary {
                     op: UnOp::Ref,
@@ -9432,6 +9526,588 @@ impl Parser {
                 line,
             });
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn queue_sub_attr_calls(&mut self, sub_name: &str, attrs: &[String], line: u32) {
+        if attrs.is_empty() {
+            return;
+        }
+        let pkg_expr = if let Some(pos) = sub_name.rfind("::") {
+            let p = sub_name[..pos].trim_start_matches("::");
+            Expr {
+                kind: ExprKind::Str(if p.is_empty() { "main".to_owned() } else { p.to_owned() }),
+                line,
+            }
+        } else {
+            Expr {
+                kind: ExprKind::SpecialConst(SpecialConst::Package),
+                line,
+            }
+        };
+        let mut call_args = Vec::with_capacity(2 + attrs.len());
+        call_args.push(pkg_expr);
+        call_args.push(Expr {
+            kind: ExprKind::Unary {
+                op: UnOp::Ref,
+                operand: Box::new(Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Code,
+                        name: sub_name.to_owned(),
+                    },
+                    line,
+                }),
+            },
+            line,
+        });
+        for a in attrs {
+            call_args.push(Expr {
+                kind: ExprKind::Str(a.clone()),
+                line,
+            });
+        }
+        let body = vec![
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Require(Box::new(Expr {
+                        kind: ExprKind::Str("attributes.pm".to_owned()),
+                        line,
+                    })),
+                    line,
+                }),
+                line,
+            },
+            Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::MethodCall {
+                        invocant: Box::new(Expr {
+                            kind: ExprKind::Bareword("attributes".to_owned()),
+                            line,
+                        }),
+                        method: MethodName::Static("import".to_owned()),
+                        args: call_args,
+                        super_call: false,
+                    },
+                    line,
+                }),
+                line,
+            },
+        ];
+        self.pending_after_stmts.push(Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body,
+            },
+            line,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn wrap_anon_sub_attrs(&mut self, anon_expr: Expr, attrs: &[String], line: u32) -> Expr {
+        let tmp_id = self.tmp_counter;
+        self.tmp_counter += 1;
+        let tmp_name = format!("__attr_sub_{}", tmp_id);
+        let mut call_args = Vec::with_capacity(2 + attrs.len());
+        call_args.push(Expr {
+            kind: ExprKind::SpecialConst(SpecialConst::Package),
+            line,
+        });
+        call_args.push(Expr {
+            kind: ExprKind::Var {
+                sigil: VarSigil::Scalar,
+                name: tmp_name.clone(),
+            },
+            line,
+        });
+        for a in attrs {
+            call_args.push(Expr {
+                kind: ExprKind::Str(a.clone()),
+                line,
+            });
+        }
+        Expr {
+            kind: ExprKind::DoBlock(vec![
+                Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Assign,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Decl {
+                                    kind: DeclKind::My,
+                                    target: Box::new(Expr {
+                                        kind: ExprKind::Var {
+                                            sigil: VarSigil::Scalar,
+                                            name: tmp_name.clone(),
+                                        },
+                                        line,
+                                    }),
+                                },
+                                line,
+                            }),
+                            rhs: Box::new(anon_expr),
+                        },
+                        line,
+                    }),
+                    line,
+                },
+                Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Require(Box::new(Expr {
+                            kind: ExprKind::Str("attributes.pm".to_owned()),
+                            line,
+                        })),
+                        line,
+                    }),
+                    line,
+                },
+                Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::MethodCall {
+                            invocant: Box::new(Expr {
+                                kind: ExprKind::Bareword("attributes".to_owned()),
+                                line,
+                            }),
+                            method: MethodName::Static("import".to_owned()),
+                            args: call_args,
+                            super_call: false,
+                        },
+                        line,
+                    }),
+                    line,
+                },
+                Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: tmp_name,
+                        },
+                        line,
+                    }),
+                    line,
+                },
+            ]),
+            line,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn maybe_push_extra_proto_warnings(&mut self, fq_name: &str, proto: &str, line: u32) {
+        let bytes = proto.as_bytes();
+        if is_parser_signature_not_proto(proto) {
+            let mut i = 0usize;
+            let mut saw_slurpy: Option<char> = None;
+            let mut saw_underscore = false;
+            let mut warned_illegal = false;
+            let mut warned_after_slurpy = false;
+            let mut warned_after_underscore = false;
+            let mut warned_missing_bracket = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                let is_valid_char = matches!(b, b'$' | b'@' | b'%' | b'*' | b'&' | b';' | b'+' | b'_' | b'\\');
+                if let Some(sl) = saw_slurpy {
+                    if !is_valid_char {
+                        if !warned_illegal {
+                            warned_illegal = true;
+                            self.lex_warnings.push((
+                                line,
+                                format!("Illegal character in prototype for {} : {}", fq_name, proto),
+                            ));
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if !warned_after_slurpy {
+                        warned_after_slurpy = true;
+                        self.lex_warnings.push((
+                            line,
+                            format!("Prototype after '{}' for {} : {}", sl, fq_name, proto),
+                        ));
+                    }
+                    i += 1;
+                    continue;
+                }
+                if saw_underscore && !matches!(b, b';' | b'@' | b'%') {
+                    if !warned_after_underscore {
+                        warned_after_underscore = true;
+                        self.lex_warnings.push((
+                            line,
+                            format!("Illegal character after '_' in prototype for {} : {}", fq_name, proto),
+                        ));
+                    }
+                    if !is_valid_char && !warned_illegal {
+                        warned_illegal = true;
+                        self.lex_warnings.push((
+                            line,
+                            format!("Illegal character in prototype for {} : {}", fq_name, proto),
+                        ));
+                    }
+                    saw_underscore = false;
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'$' | b'*' | b'&' | b';' | b'+' => {
+                        saw_underscore = false;
+                        i += 1;
+                    }
+                    b'_' => {
+                        saw_underscore = true;
+                        i += 1;
+                    }
+                    b'@' | b'%' => {
+                        saw_slurpy = Some(b as char);
+                        saw_underscore = false;
+                        i += 1;
+                    }
+                    b'\\' => {
+                        saw_underscore = false;
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'[' {
+                            i += 1;
+                            let mut closed = false;
+                            while i < bytes.len() {
+                                if bytes[i] == b']' {
+                                    closed = true;
+                                    i += 1;
+                                    break;
+                                }
+                                if !matches!(bytes[i], b'$' | b'@' | b'%' | b'*' | b'&') && !warned_illegal {
+                                    warned_illegal = true;
+                                    self.lex_warnings.push((
+                                        line,
+                                        format!("Illegal character in prototype for {} : {}", fq_name, proto),
+                                    ));
+                                }
+                                i += 1;
+                            }
+                            if !closed && !warned_missing_bracket {
+                                warned_missing_bracket = true;
+                                self.lex_warnings.push((
+                                    line,
+                                    format!("Missing ']' in prototype for {} : {}", fq_name, proto),
+                                ));
+                            }
+                        } else if i < bytes.len() && matches!(bytes[i], b'$' | b'@' | b'%' | b'*' | b'&') {
+                            i += 1;
+                        } else if !warned_illegal {
+                            warned_illegal = true;
+                            self.lex_warnings.push((
+                                line,
+                                format!("Illegal character in prototype for {} : {}", fq_name, proto),
+                            ));
+                        }
+                    }
+                    b'[' => {
+                        saw_underscore = false;
+                        if !bytes[i + 1..].contains(&b']') {
+                            if !warned_missing_bracket {
+                                warned_missing_bracket = true;
+                                self.lex_warnings.push((
+                                    line,
+                                    format!("Missing ']' in prototype for {} : {}", fq_name, proto),
+                                ));
+                            }
+                        } else if !warned_illegal {
+                            warned_illegal = true;
+                            self.lex_warnings.push((
+                                line,
+                                format!("Illegal character in prototype for {} : {}", fq_name, proto),
+                            ));
+                        }
+                        i += 1;
+                    }
+                    _ => {
+                        saw_underscore = false;
+                        if !warned_illegal {
+                            warned_illegal = true;
+                            self.lex_warnings.push((
+                                line,
+                                format!("Illegal character in prototype for {} : {}", fq_name, proto),
+                            ));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            return;
+        }
+        let mut i = 0usize;
+        let mut saw_underscore = false;
+        let mut warned_illegal = false;
+        let mut warned_missing_bracket = false;
+        let mut warned_after_underscore = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if saw_underscore {
+                if !matches!(b, b';' | b'@' | b'%' | b'$' | b'*' | b'&' | b'+' | b'_' | b'\\') {
+                    if b == b']' {
+                        if !warned_after_underscore {
+                            warned_after_underscore = true;
+                            self.lex_warnings.push((
+                                line,
+                                format!("Illegal character after '_' in prototype for {} : {}", fq_name, proto),
+                            ));
+                        }
+                    } else if !warned_illegal {
+                        warned_illegal = true;
+                        self.lex_warnings.push((
+                            line,
+                            format!("Illegal character in prototype for {} : {}", fq_name, proto),
+                        ));
+                    }
+                }
+                saw_underscore = false;
+            }
+            match b {
+                b'_' => {
+                    saw_underscore = true;
+                    i += 1;
+                }
+                b'\\' => {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'[' {
+                        i += 1;
+                        let mut closed = false;
+                        while i < bytes.len() {
+                            if bytes[i] == b']' {
+                                closed = true;
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if !closed && !warned_missing_bracket {
+                            warned_missing_bracket = true;
+                            self.lex_warnings.push((
+                                line,
+                                format!("Missing ']' in prototype for {} : {}", fq_name, proto),
+                            ));
+                        }
+                    } else if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b'[' => {
+                    if !bytes[i + 1..].contains(&b']') && !warned_missing_bracket {
+                        warned_missing_bracket = true;
+                        self.lex_warnings.push((
+                            line,
+                            format!("Missing ']' in prototype for {} : {}", fq_name, proto),
+                        ));
+                    }
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn apply_known_proto_arg_checks(
+        &self,
+        word: &str,
+        args: &mut [Expr],
+        line: u32,
+    ) -> Result<(), String> {
+        let Some(proto) = self.lookup_sub_proto(word) else {
+            return Ok(());
+        };
+        if !proto.contains('*') && !proto.contains("\\[") {
+            return Ok(());
+        }
+        enum Slot {
+            Glob,
+            RefClass(String),
+            Other,
+            Slurpy,
+        }
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut min_required = 0usize;
+        let mut optional = false;
+        let bytes = proto.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            match b {
+                b';' => {
+                    optional = true;
+                    i += 1;
+                }
+                b'@' | b'%' => {
+                    slots.push(Slot::Slurpy);
+                    break;
+                }
+                b'*' => {
+                    if !optional {
+                        min_required += 1;
+                    }
+                    slots.push(Slot::Glob);
+                    i += 1;
+                }
+                b'\\' => {
+                    if !optional {
+                        min_required += 1;
+                    }
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'[' {
+                        i += 1;
+                        let start = i;
+                        while i < bytes.len() && bytes[i] != b']' {
+                            i += 1;
+                        }
+                        let cls = proto[start..i].to_owned();
+                        if i < bytes.len() && bytes[i] == b']' {
+                            i += 1;
+                        }
+                        slots.push(Slot::RefClass(cls));
+                    } else {
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                        slots.push(Slot::Other);
+                    }
+                }
+                b'$' | b'&' | b'+' | b'_' => {
+                    if !optional && b != b'_' {
+                        min_required += 1;
+                    }
+                    slots.push(Slot::Other);
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        let mut idx = 0usize;
+        for slot in &slots {
+            if idx >= args.len() {
+                break;
+            }
+            match slot {
+                Slot::Slurpy => break,
+                Slot::Other => {
+                    idx += 1;
+                }
+                Slot::Glob => {
+                    if matches!(args[idx].kind, ExprKind::Var { sigil: VarSigil::Glob, .. }) {
+                        let placeholder = Expr {
+                            kind: ExprKind::Undef,
+                            line,
+                        };
+                        let orig = std::mem::replace(&mut args[idx], placeholder);
+                        args[idx] = Expr {
+                            kind: ExprKind::Unary {
+                                op: UnOp::Ref,
+                                operand: Box::new(orig),
+                            },
+                            line,
+                        };
+                    }
+                    idx += 1;
+                }
+                Slot::RefClass(cls) => {
+                    let mut inner = &args[idx];
+                    loop {
+                        match &inner.kind {
+                            ExprKind::Unary { op: UnOp::Pos, operand } => inner = operand,
+                            ExprKind::List(xs) if xs.len() == 1 => inner = &xs[0],
+                            _ => break,
+                        }
+                    }
+                    let ok = cls.bytes().any(|c| match c {
+                        b'$' => matches!(
+                            &inner.kind,
+                            ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
+                                | ExprKind::Index { .. }
+                                | ExprKind::Decl { .. }
+                                | ExprKind::ArrayLastIdx(_)
+                                | ExprKind::Binary { op: BinOp::Assign, .. }
+                        ),
+                        b'@' => matches!(
+                            &inner.kind,
+                            ExprKind::Var { sigil: VarSigil::Array, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                                | ExprKind::Decl { .. }
+                        ),
+                        b'%' => matches!(
+                            &inner.kind,
+                            ExprKind::Var { sigil: VarSigil::Hash, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+                                | ExprKind::Decl { .. }
+                        ),
+                        b'&' => matches!(
+                            &inner.kind,
+                            ExprKind::Var { sigil: VarSigil::Code, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Code, .. }
+                                | ExprKind::AnonSub { .. }
+                        ),
+                        b'*' => matches!(
+                            &inner.kind,
+                            ExprKind::Var { sigil: VarSigil::Glob, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Glob, .. }
+                        ),
+                        _ => false,
+                    });
+                    if !ok {
+                        let fq = if word.contains("::") {
+                            word.to_owned()
+                        } else {
+                            format!("{}::{}", self.current_package, word)
+                        };
+                        let got = match &inner.kind {
+                            ExprKind::Var { sigil: VarSigil::Scalar, .. } => "scalar",
+                            ExprKind::Var { sigil: VarSigil::Array, .. } => "array",
+                            ExprKind::Var { sigil: VarSigil::Hash, .. } => "hash",
+                            ExprKind::Var { sigil: VarSigil::Code, .. } => "subroutine",
+                            ExprKind::Var { sigil: VarSigil::Glob, .. } => "glob",
+                            _ => "constant item",
+                        };
+                        let mut msg = format!(
+                            "Type of arg {} to {} must be one of [{}] (not {}) at {} line {}.\n",
+                            idx + 1,
+                            fq,
+                            cls,
+                            got,
+                            self.current_file,
+                            line
+                        );
+                        if args.len() < min_required {
+                            msg.push_str(&format!(
+                                "Not enough arguments for {} at {} line {}.\n",
+                                fq, self.current_file, line
+                            ));
+                        }
+                        return Err(msg);
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -11185,6 +11861,123 @@ fn is_unary_proto_str(proto: &str) -> bool {
         return !inner.is_empty() && inner.bytes().all(|b| matches!(b, b'$' | b'@' | b'%' | b'&' | b'*'));
     }
     false
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn collect_raw_sub_protos(src: &str) -> FxHashMap<(u32, String), std::collections::VecDeque<String>> {
+    let mut out: FxHashMap<(u32, String), std::collections::VecDeque<String>> = FxHashMap::default();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    let mut in_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line = line.saturating_add(1);
+            in_comment = false;
+            i += 1;
+            continue;
+        }
+        if in_comment {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            in_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b's'
+            && i + 3 < bytes.len()
+            && &bytes[i..i + 3] == b"sub"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes[i + 3].is_ascii_whitespace()
+        {
+            let sub_line = line;
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                if bytes[j] == b'\n' {
+                    line = line.saturating_add(1);
+                }
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'_'
+                    || bytes[j] == b':'
+                    || bytes[j] == b'\'')
+            {
+                j += 1;
+            }
+            if j > name_start {
+                let raw_name = &src[name_start..j];
+                let norm_name = if raw_name.contains('\'') {
+                    raw_name.trim_start_matches('\'').replace('\'', "::")
+                } else {
+                    raw_name.to_owned()
+                };
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    if bytes[j] == b'\n' {
+                        line = line.saturating_add(1);
+                    }
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    let pstart = j;
+                    let mut depth = 1usize;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'\n' => line = line.saturating_add(1),
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    out.entry((sub_line, norm_name))
+                                        .or_default()
+                                        .push_back(src[pstart..j].to_owned());
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_binding_lhs_modifiable(lhs: &Expr, op_desc: &str, file: &str, line: u32) -> Option<String> {
+    let what = match &lhs.kind {
+        ExprKind::Var { sigil: VarSigil::Array, .. }
+        | ExprKind::Deref { sigil: VarSigil::Array, .. } => "array dereference",
+        ExprKind::Var { sigil: VarSigil::Hash, .. }
+        | ExprKind::Deref { sigil: VarSigil::Hash, .. } => "hash dereference",
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::InterpStr(_)
+        | ExprKind::Qw(_)
+        | ExprKind::Undef => "constant item",
+        _ => return None,
+    };
+    Some(format!(
+        "Can't modify {} in {} at {} line {}.\n",
+        what, op_desc, file, line
+    ))
 }
 
 #[cold]
