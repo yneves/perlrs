@@ -13141,6 +13141,7 @@ impl SnapCompiledSub {
             const_dedup: self.const_dedup,
             regex_specs: self.regex_specs,
             regexes: vec![None; self.regexes_len],
+            re_code_subs: None,
             sub_protos: self.sub_protos,
             upvalues: self.upvalues,
             eval_envs: self.eval_envs,

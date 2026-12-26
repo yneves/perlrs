@@ -941,7 +941,6 @@ pub struct ConstDedup {
 
 /// `Send` snapshot of a `CompiledSub` (dropping non-`Send` `Rc<CompiledRegex>` cache entries)
 /// for spawning isolated concurrent OS threads.
-#[derive(Clone)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ReCodeSubDesc {
     pub func_id: u32,
@@ -949,6 +948,7 @@ pub struct ReCodeSubDesc {
     pub is_cond: bool,
 }
 
+#[derive(Clone)]
 pub struct CompiledSubSnapshot {
     pub id: u32,
     pub name: SymId,

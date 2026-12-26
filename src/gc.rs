@@ -7497,6 +7497,7 @@ impl Heap {
             utf8_cursor: (u32::MAX, 0, 0, 0),
             has_any_destroy: snap.has_any_destroy,
             pending_destroys: snap.pending_destroys,
+            qr_code_closures: FxHashMap::default(),
             stats,
         }
     }
