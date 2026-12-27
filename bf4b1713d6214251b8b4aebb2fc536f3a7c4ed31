@@ -1,0 +1,23 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-final-g1-g5",
+  "clearanceId": "clr-d108caf5b383",
+  "zones": [
+    "crates/perlrs-sys/src/sysops.rs",
+    "src/perlfunc_ext.rs",
+    "src/gc.rs",
+    "src/wasm.rs",
+    "src/regex_vm.rs",
+    "src/regex_engine.rs",
+    "src/vm.rs",
+    "src/builtins.rs",
+    "src/stdlib.rs",
+    "tests/security_parity.rs"
+  ],
+  "mapHash": "51deb629e3d40d930c4f877ff0522c71b773a17e4b2447721db8a191a279ae13",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T18:01:59.365Z"
+}
