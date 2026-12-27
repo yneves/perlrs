@@ -177,7 +177,7 @@ fn clear_bootstrap_io_file_autoload(vm: &mut Vm) {
                     let idx = (*func_id & 0x7FFF_FFFF) as usize;
                     matches!(
                         vm.native_entries.get(idx),
-                        Some(SubEntry::Native(f)) if (*f as usize) == (io_file_autoload as usize)
+                        Some(SubEntry::Native(f)) if (*f as *const () as usize) == (io_file_autoload as *const () as usize)
                     )
                 } else {
                     false
