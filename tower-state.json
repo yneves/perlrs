@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:28:57.077Z",
-  "seq": 215,
+  "updatedAt": "2026-12-27T14:29:03.684Z",
+  "seq": 216,
   "clearances": [
     {
       "id": "clr-bbe426e40b9e",
@@ -126,25 +126,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:38:06.561Z",
       "expiresAtMs": 1798382286561,
-      "missionId": null
-    },
-    {
-      "id": "clr-16eedc29d7cc",
-      "flightId": "sec-04",
-      "flightName": "sec-04",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "f85ce8ed6c12adc0a683b78dc258bd1e48073e87",
-      "zones": [
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:28:57.077Z",
-      "initialAcquiredAtMs": 1798381455481,
-      "renewCount": 1,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:33:57.077Z",
-      "expiresAtMs": 1798382037077,
       "missionId": null
     }
   ],
@@ -433,6 +414,17 @@
         "docs/security/MASTER_PLAN.md"
       ],
       "summary": "Flight land-sec-plan-r14 landed f85ce8ed touching zones [.spec/tasks.jsonl, docs/security/MASTER_PLAN.md]"
+    },
+    {
+      "id": "ntm-756124896c",
+      "ts": "2026-12-27T14:29:03.684Z",
+      "kind": "LANDED",
+      "flightId": "sec-04",
+      "headSha": "b2fa17dd46b54001e151cd554995ffc2b2f269c1",
+      "zones": [
+        "src/stdlib.rs"
+      ],
+      "summary": "Flight sec-04 landed b2fa17dd touching zones [src/stdlib.rs]"
     }
   ],
   "waiters": []
