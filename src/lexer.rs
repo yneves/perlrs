@@ -970,6 +970,15 @@ impl Lexer {
                 line: eof_line,
             });
         };
+        // Perl 5 treats literal ^D (\x04) and ^Z (\x1A) outside strings/delimiters as logical EOF.
+        if matches!(ch, '\x04' | '\x1a') {
+            self.pos = self.chars.len();
+            self.expect_term = false;
+            return Ok(Token {
+                kind: TokenKind::Eof,
+                line,
+            });
+        }
 
         let expect = self.expect_term;
         if self.tokens.len() >= 2
@@ -7282,10 +7291,17 @@ fn check_regex_pattern_syntax_cold(
     let chars: Vec<char> = check_pat.chars().collect();
     let mut i = 0usize;
     let mut in_class = false;
+    let mut in_quote = false;
     let mut x_mode = flags.contains('x');
     let mut paren_x_stack: Vec<bool> = Vec::new();
     while i < chars.len() {
-        if !in_class && chars[i] == '(' {
+        if !in_class && !in_quote && x_mode && chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_class && !in_quote && chars[i] == '(' {
             if chars.get(i + 1) == Some(&'?') {
                 if chars.get(i + 2) == Some(&'#') {
                     let mut j = i + 3;
@@ -7364,7 +7380,28 @@ fn check_regex_pattern_syntax_cold(
             continue;
         }
         if chars[i] == '\\' && i + 1 < chars.len() {
-            if chars[i + 1] == 'N' {
+            if chars[i + 1] == 'Q' {
+                in_quote = true;
+                i += 2;
+                continue;
+            }
+            if chars[i + 1] == 'E' {
+                in_quote = false;
+                i += 2;
+                continue;
+            }
+            if !in_quote && matches!(chars[i + 1], 'p' | 'P') && chars.get(i + 2) == Some(&'{') {
+                let mut end = i + 3;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                if end < chars.len() {
+                    check_unterminated_uniprop_wildcard_cold(&chars, i, end, rx_line)?;
+                    i = end + 1;
+                    continue;
+                }
+            }
+            if !in_quote && chars[i + 1] == 'N' {
                 if chars.get(i + 2) == Some(&'{') {
                     let mut end = i + 3;
                     while end < chars.len() && chars[end] != '}' {
@@ -7467,6 +7504,77 @@ fn check_regex_pattern_syntax_cold(
         return Err(format!(
             "Missing right curly or square bracket at - line {}, within pattern\nsyntax error at - line {}, at EOF\nExecution of - aborted due to compilation errors.",
             rx_line, rx_line
+        ));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_unterminated_uniprop_wildcard_cold(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    rx_line: u32,
+) -> Result<(), String> {
+    let inner: String = chars[start + 3..end].iter().collect();
+    if inner.contains(['$', '@', '\n']) {
+        return Ok(());
+    }
+    let Some((prop, rhs_raw)) = inner.split_once('=') else {
+        return Ok(());
+    };
+    let norm_prop: String = prop
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !matches!(
+        norm_prop.as_str(),
+        "nv"
+            | "numericvalue"
+            | "gc"
+            | "generalcategory"
+            | "sc"
+            | "script"
+            | "scx"
+            | "scriptextensions"
+            | "age"
+            | "blk"
+            | "block"
+            | "in"
+            | "nt"
+            | "numerictype"
+    ) {
+        return Ok(());
+    }
+    let rhs = rhs_raw.trim();
+    if !rhs.starts_with('\\') {
+        return Ok(());
+    }
+    let unterminated = if rhs == "\\" {
+        true
+    } else if let Some(d) = rhs.chars().nth(1) {
+        if d == '\\' {
+            rhs.len() < 4 || !rhs.ends_with("\\\\")
+        } else if !d.is_ascii_alphanumeric() && d != '_' {
+            let mut close = String::with_capacity(1 + d.len_utf8());
+            close.push('\\');
+            close.push(d);
+            rhs.len() < 2 * close.len() || !rhs.ends_with(&close)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if unterminated {
+        let before: String = chars[..=end].iter().collect();
+        let after: String = chars[end + 1..].iter().collect();
+        return Err(format!(
+            "Unicode property wildcard not terminated \"{}\" in regex; marked by <-- HERE in m/{} <-- HERE {}/ at - line {}.",
+            inner, before, after, rx_line
         ));
     }
     Ok(())
@@ -10186,5 +10294,47 @@ mod re_code_block_tests {
             .tokenize_all()
             .expect("nested regex in BEGIN inside (??{...}) must lex cleanly");
         assert!(toks.iter().any(|t| matches!(&t.kind, TokenKind::Regex(rx) if rx.pattern.contains(r#"BEGIN { "X" =~ /X/ }"#))));
+    }
+
+    #[test]
+    fn ctrl_d_and_ctrl_z_terminate_as_eof() {
+        for ch in ["\x04", "\x1a"] {
+            let src = format!("{ch}garbage");
+            let (toks, _) = Lexer::new(&src).tokenize_all().expect("EOF on ^D/^Z");
+            assert_eq!(toks.len(), 1);
+            assert_eq!(toks[0].kind, TokenKind::Eof);
+
+            let src2 = format!("1;{ch}bad syntax");
+            let (toks2, _) = Lexer::new(&src2).tokenize_all().expect("EOF mid-stream on ^D/^Z");
+            assert_eq!(toks2.len(), 3);
+            assert_eq!(toks2[2].kind, TokenKind::Eof);
+
+            // ^D/^Z remain usable as quote-like delimiters.
+            let src3 = format!("qr{ch}abc{ch}i");
+            let (toks3, _) = Lexer::new(&src3).tokenize_all().expect("^D/^Z delimiter");
+            assert!(matches!(&toks3[0].kind, TokenKind::Qr(rx) if rx.pattern == "abc" && rx.flags == "i"));
+        }
+    }
+
+    #[test]
+    fn unterminated_backslash_uniprop_wildcard_rejected_before_trailing_slash() {
+        let err = Lexer::new(r"qr/\p{nv=\\\}(?0)|\337ss|\337ss//")
+            .tokenize_all()
+            .unwrap_err();
+        assert!(
+            err.contains(r#"Unicode property wildcard not terminated "nv=\\\""#),
+            "got: {err}"
+        );
+        // Valid escaped-backslash wildcard and non-wildcard escapes must pass lexing.
+        for ok_src in [
+            r"qr/\p{nv=\\\\}/",
+            r"qr/\p{nv=\\\\\}/",
+            r"qr/\p{nv=\b5\b}/",
+            r"qr/\p{foo=\\}/",
+            r"qr/\Q\p{nv=\\\}\E/",
+            r"qr/\p{nv=$x}/",
+        ] {
+            assert!(Lexer::new(ok_src).tokenize_all().is_ok(), "unexpected error for {ok_src}");
+        }
     }
 }
