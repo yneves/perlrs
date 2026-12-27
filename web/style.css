@@ -113,6 +113,8 @@ html {
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 15.5px;
   line-height: 1.65;
+  overflow-y: scroll;
+  scrollbar-gutter: stable;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -265,7 +267,9 @@ summary:focus-visible {
   padding: 3px 0;
   min-height: 24px;
   font: inherit;
+  font-weight: 500;
   text-align: left;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -276,8 +280,8 @@ summary:focus-visible {
 
 .sb-nav-btn[aria-current="page"] {
   color: var(--ink);
-  font-weight: 700;
   text-decoration: none;
+  box-shadow: inset 0 -1.5px 0 var(--perl-navy);
 }
 
 .sb-status-dot {
@@ -544,6 +548,17 @@ hr.double {
   margin: 14px 0 20px;
 }
 
+.bench-table {
+  table-layout: fixed;
+  min-width: 680px;
+}
+
+.bench-table td:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;
@@ -637,19 +652,22 @@ tr:hover td {
 .ctrl-btn {
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
   font-size: 12px;
+  font-weight: 500;
   padding: 3px 2px;
   min-height: 26px;
   color: var(--link);
   background: none;
   border: 0;
+  border-bottom: 2px solid transparent;
   text-decoration: underline;
   text-underline-offset: 3px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
 .ctrl-btn.is-active {
   color: var(--ink);
-  font-weight: 700;
+  border-bottom-color: var(--perl-navy);
   text-decoration: none;
 }
 
@@ -657,13 +675,47 @@ tr:hover td {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  align-items: baseline;
-  gap: 8px 16px;
+  align-items: center;
+  gap: 6px 16px;
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
   font-size: 11.5px;
-  padding: 8px 0;
+  padding: 7px 0;
+  border-bottom: 1px dotted var(--rule);
+  min-height: 34px;
+}
+
+.chart-readout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 20ch;
+  align-items: center;
+  gap: 10px;
+  height: 30px;
+  line-height: 29px;
+  padding: 0 2px;
   border-bottom: 1px solid var(--rule);
-  min-height: 36px;
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  contain: layout style;
+}
+
+#cliff-readout {
+  grid-template-columns: minmax(0, 1fr) 36ch;
+}
+
+.chart-readout-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chart-readout-metric {
+  text-align: right;
+  white-space: nowrap;
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .legend-items {
@@ -684,11 +736,26 @@ tr:hover td {
   background: var(--canvas-bg);
   border-bottom: 1px solid var(--rule);
   position: relative;
+  contain: layout paint size;
+}
+
+.canvas-box-bench { height: 320px; }
+.canvas-box-cliff { height: 300px; }
+.canvas-box-gc { height: 250px; }
+
+#bench-suite-summary {
+  height: 24px;
+  line-height: 24px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  contain: layout style;
 }
 
 canvas {
   display: block;
   width: 100%;
+  height: 100%;
 }
 
 #bench-chart {
@@ -786,15 +853,34 @@ canvas {
 /* ── WASM Workbench (Ruled, Zero Double-Boxing) ─────────────────────────── */
 .wb-status-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px 16px;
-  padding: 8px 0;
+  height: 36px;
+  padding: 0;
   border-top: 1px solid var(--rule-strong);
   border-bottom: 1px dotted var(--rule);
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
   font-size: 12px;
+  contain: layout style;
+}
+
+#wasm-status-text,
+#wasm-size-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#wasm-status-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+#wasm-size-text {
+  flex: 0 0 auto;
+  text-align: right;
 }
 
 .wb-flags {
@@ -814,6 +900,7 @@ canvas {
   min-height: 28px;
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
   font-size: 11.5px;
+  font-weight: 500;
   border: 1px solid var(--rule);
   border-radius: 2px;
   color: var(--ink-sec);
@@ -830,7 +917,6 @@ canvas {
   background: var(--perl-navy-soft);
   border-color: var(--perl-navy);
   color: var(--ink);
-  font-weight: 600;
 }
 
 .flag-input {
@@ -846,12 +932,30 @@ canvas {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 12px;
+  height: 48px;
+  padding: 0 12px;
   background: var(--term-bg);
   color: var(--term-fg);
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
   font-size: 12px;
+  overflow: hidden;
+  contain: layout style;
+}
+
+.wb-cli > div {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+
+.wb-cli > div::-webkit-scrollbar {
+  display: none;
+}
+
+.wb-cli .btn {
+  flex-shrink: 0;
 }
 
 .wb-cli code {
@@ -922,16 +1026,19 @@ textarea.mono {
 
 .term-tabs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  height: 38px;
   border-bottom: 1px solid #263244;
   padding: 0 10px;
+  contain: layout style;
 }
 
 .tab-buttons {
   display: flex;
+  flex-shrink: 0;
 }
 
 .term-tab {
@@ -943,6 +1050,7 @@ textarea.mono {
   min-height: 34px;
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
   font-size: 11.5px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -971,19 +1079,25 @@ textarea.mono {
   font-size: 11px;
   color: var(--term-muted);
   padding: 4px 2px;
+  flex: 1 1 auto;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .term-pane {
   margin: 0;
   padding: 12px 14px;
-  min-height: 116px;
-  max-height: 380px;
+  height: 196px;
   overflow: auto;
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
   font-size: 12.2px;
   line-height: 1.48;
   white-space: pre;
   color: var(--term-fg);
+  contain: layout paint;
 }
 
 .term-pane.err-pane { color: var(--term-err); }
@@ -1110,6 +1224,36 @@ textarea.mono {
 }
 
 /* ── Responsive Breakpoints ─────────────────────────────────────────────── */
+@media (max-width: 1120px) {
+  #bench-suite-summary {
+    height: 36px;
+    line-height: 18px;
+    white-space: normal;
+  }
+  .term-tabs {
+    height: 82px;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    gap: 0;
+    padding: 0 8px;
+  }
+  .tab-buttons {
+    height: 36px;
+    align-items: center;
+  }
+  .term-metrics {
+    flex: 0 0 44px;
+    height: 44px;
+    line-height: 18px;
+    padding: 3px 4px;
+    font-size: 10.5px;
+    text-align: left;
+    white-space: normal;
+    border-top: 1px solid #263244;
+  }
+}
+
 @media (max-width: 860px) {
   .layout {
     grid-template-columns: 1fr;
@@ -1118,8 +1262,10 @@ textarea.mono {
     display: none;
   }
   .mobile-toc-bar {
+    position: relative;
+    z-index: 40;
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
     gap: 12px;
     background: var(--rail-bg);
@@ -1137,11 +1283,18 @@ textarea.mono {
     font-weight: 700;
     color: var(--ink);
     min-height: 28px;
+    line-height: 28px;
   }
   .mobile-toc-body {
-    margin-top: 10px;
-    padding-top: 10px;
-    border-top: 1px solid var(--rule);
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    z-index: 50;
+    background: var(--rail-bg);
+    padding: 12px 18px 14px;
+    border-bottom: 1px solid var(--rule);
+    box-shadow: 0 8px 20px rgba(12, 21, 36, 0.14);
     display: flex;
     flex-wrap: wrap;
     gap: 8px 14px;
@@ -1150,6 +1303,8 @@ textarea.mono {
     font-size: 12px;
     flex-shrink: 0;
     white-space: nowrap;
+    min-width: 11ch;
+    text-align: right;
   }
   .stage {
     padding: 24px 18px 48px;
@@ -1164,6 +1319,28 @@ textarea.mono {
   }
   .stat-cell:last-child {
     border-bottom: none;
+  }
+  #bench-suite-summary {
+    height: 36px;
+    line-height: 18px;
+    white-space: normal;
+  }
+  .chart-readout,
+  #cliff-readout {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    gap: 0;
+    height: 44px;
+    line-height: 20px;
+  }
+  .chart-readout-label,
+  .chart-readout-metric {
+    flex: 0 0 20px;
+    height: 20px;
+    line-height: 20px;
+    text-align: left;
   }
 }
 

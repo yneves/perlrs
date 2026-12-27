@@ -13,6 +13,8 @@ trap 'rm -rf "$SCAN_ROOT"' EXIT
 rsync -a \
   --exclude '.git' \
   --exclude 'target' \
+  --exclude 'target-*' \
+  --exclude 'node_modules' \
   --exclude '.perl5-tests' \
   --exclude 'research' \
   --exclude '*.wasm' \

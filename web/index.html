@@ -169,12 +169,12 @@
 
         <div class="legend-bar">
           <div class="legend-items">
-            <span><span class="swatch" style="background: var(--perl-navy);"></span><span id="bench-legend-main">perlrs speedup (log scale, &gt;1&times; faster)</span></span>
+            <span><span class="swatch" style="background: var(--perl-navy);"></span><span id="bench-legend-main">perlrs speedup (log scale)</span></span>
             <span><span class="swatch" style="background: var(--err);"></span>1.0&times; parity baseline</span>
           </div>
-          <span id="bench-readout" class="tabular muted-text">Hover or tap a bar to inspect</span>
         </div>
-        <div class="canvas-box">
+        <div id="bench-readout" class="chart-readout tabular" aria-live="polite" title="Hover or tap a bar to inspect"><span class="chart-readout-label">Hover or tap a bar to inspect</span><span class="chart-readout-metric"></span></div>
+        <div class="canvas-box canvas-box-bench">
           <canvas id="bench-chart" aria-label="Benchmark speedup and memory ratio bar chart"></canvas>
         </div>
 
@@ -191,7 +191,16 @@
         </div>
 
         <div class="table-wrap">
-          <table>
+          <table class="bench-table">
+            <colgroup>
+              <col style="width: 34%;" />
+              <col style="width: 11%;" />
+              <col style="width: 10%;" />
+              <col style="width: 11%;" />
+              <col style="width: 15%;" />
+              <col style="width: 11%;" />
+              <col style="width: 8%;" />
+            </colgroup>
             <thead>
               <tr>
                 <th>Workload</th>
@@ -225,9 +234,9 @@
             <span><span class="swatch" style="background: var(--ok);"></span>perl v5.34.1 survived (OK)</span>
             <span><span class="swatch" style="background: var(--err);"></span>perl timeout / OOM cap</span>
           </div>
-          <span id="cliff-readout" class="tabular muted-text">Hover or tap a stage to inspect</span>
         </div>
-        <div class="canvas-box">
+        <div id="cliff-readout" class="chart-readout tabular" aria-live="polite" title="Hover or tap a stage to inspect"><span class="chart-readout-label">Hover or tap a stage to inspect</span><span class="chart-readout-metric"></span></div>
+        <div class="canvas-box canvas-box-cliff">
           <canvas id="cliff-chart" aria-label="Boundary cliff survival comparison across 25 escalating workloads"></canvas>
         </div>
 
@@ -274,9 +283,9 @@ Quiet-NaN tag space (high 16 bits):
             <span><span class="swatch" style="background: var(--perl-navy);"></span>perlrs peak RSS (MB)</span>
             <span><span class="swatch" style="background: var(--err);"></span>perl v5.34.1 peak RSS (MB)</span>
           </div>
-          <span class="muted-text tabular">Lower is better · measured via /usr/bin/time -l</span>
+          <span class="muted-text tabular">Lower is better · /usr/bin/time -l</span>
         </div>
-        <div class="canvas-box">
+        <div class="canvas-box canvas-box-gc">
           <canvas id="gc-chart" aria-label="Peak RSS comparison on cyclic graph workloads"></canvas>
         </div>
 

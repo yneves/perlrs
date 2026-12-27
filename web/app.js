@@ -123,6 +123,8 @@ let activeSuite = 'core';
 let activeMetric = 'speedup';
 let benchHitRects = [];
 let cliffHitRects = [];
+let hoveredBenchIdx = -1;
+let hoveredCliffIdx = -1;
 let activeCategory = 'all';
 let worker = null;
 let reqSeq = 1;
@@ -252,6 +254,26 @@ function prepCanvas(canvas) {
   return { ctx, w, h };
 }
 
+function setReadout(elNode, label, metric = '') {
+  if (!elNode) return;
+  const labelNode = elNode.querySelector('.chart-readout-label');
+  const metricNode = elNode.querySelector('.chart-readout-metric');
+  const fullText = metric ? `${label}: ${metric}` : label;
+  elNode.title = fullText;
+  if (labelNode && metricNode) {
+    labelNode.textContent = label;
+    metricNode.textContent = metric;
+  } else {
+    elNode.textContent = fullText;
+  }
+}
+
+function fmtCompactCliffMetric(r) {
+  const pTime = r.perl_time_s !== null ? `${Number(r.perl_time_s).toFixed(2)}s` : '—';
+  const rTime = r.perlrs_time_s !== null ? `${Number(r.perlrs_time_s).toFixed(2)}s` : '—';
+  return `perl ${r.perl_status} (${pTime}) · rs ${r.perlrs_status} (${rTime})`;
+}
+
 // ── Benchmark Charts & Tables ──────────────────────────────────────────────
 function drawBenchChart() {
   if (!benchData || !benchCanvas) return;
@@ -308,15 +330,21 @@ function drawBenchChart() {
   const slotW = plotW / rows.length;
   const barW = Math.max(2, slotW - (rows.length > 35 ? 2 : 4));
   const yBase = padT + plotH;
+  const linkHover = cssVar('--link-hover', '#143261');
   benchHitRects = [];
 
   for (let i = 0; i < rows.length; i += 1) {
     const val = values[i];
     const x = padL + i * slotW + (slotW - barW) / 2;
     const yTop = padT + plotH * (1 - (Math.log10(val) - logMin) / (logMax - logMin));
-    ctx.fillStyle = val >= 1 ? navy : err;
+    const isHover = i === hoveredBenchIdx;
+    if (isHover) {
+      ctx.fillStyle = cssVar('--perl-navy-soft', '#d5e2f2');
+      ctx.fillRect(padL + i * slotW, padT, slotW, plotH);
+    }
+    ctx.fillStyle = val >= 1 ? (isHover ? linkHover : navy) : err;
     ctx.fillRect(x, yTop, barW, Math.max(2, yBase - yTop));
-    benchHitRects.push({ x: padL + i * slotW, w: slotW, row: rows[i], val, metricKey });
+    benchHitRects.push({ idx: i, x: padL + i * slotW, w: slotW, row: rows[i], val, metricKey });
   }
 
   // Axis caption
@@ -343,10 +371,12 @@ function renderBenchTable() {
   });
 
   if (benchSummaryEl) {
-    const rssPart = suite.has_rss && suite.geomean_rss_ratio ? ` · geomean RSS ${suite.geomean_rss_ratio.toFixed(3)}x lighter` : '';
-    benchSummaryEl.textContent =
-      `${suite.name}: ${suite.passed}/${suite.total} PASS · geomean ${suite.geomean_speedup.toFixed(3)}x ` +
-      `(min ${suite.min_speedup.toFixed(3)}x, max ${suite.max_speedup.toFixed(3)}x)${rssPart}`;
+    const rssPart = suite.has_rss && suite.geomean_rss_ratio ? ` · RSS ${suite.geomean_rss_ratio.toFixed(3)}x lighter` : '';
+    const summaryText =
+      `${suite.name}: ${suite.passed}/${suite.total} PASS · geo ${suite.geomean_speedup.toFixed(3)}x ` +
+      `(${suite.min_speedup.toFixed(2)}x–${suite.max_speedup.toFixed(2)}x)${rssPart}`;
+    benchSummaryEl.textContent = summaryText;
+    benchSummaryEl.title = summaryText;
   }
 
   const frag = document.createDocumentFragment();
@@ -425,6 +455,11 @@ function drawCliffChart() {
     const perlTime = Math.min(capS, r.perl_time_s ?? capS);
     const rsTime = Math.min(capS, r.perlrs_time_s ?? 0);
 
+    if (i === hoveredCliffIdx) {
+      ctx.fillStyle = cssVar('--perl-navy-soft', '#d5e2f2');
+      ctx.fillRect(padL + i * slotW, padT, slotW, plotH);
+    }
+
     // perl v5.34.1 bar
     ctx.fillStyle = r.perl_status === 'OK' ? ok : err;
     const hPerl = Math.max(3, (perlTime / capS) * plotH);
@@ -436,11 +471,11 @@ function drawCliffChart() {
     ctx.fillRect(xRs, padT + plotH - hRs, barW, hRs);
 
     // Stage number label
-    ctx.fillStyle = muted;
+    ctx.fillStyle = i === hoveredCliffIdx ? cssVar('--ink', '#162235') : muted;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.fillText(String(i + 1).padStart(2, '0'), cx, padT + plotH + 8);
-    cliffHitRects.push({ x: padL + i * slotW, w: slotW, row: r });
+    cliffHitRects.push({ idx: i, x: padL + i * slotW, w: slotW, row: r });
   }
 
   ctx.fillStyle = muted;
@@ -649,8 +684,10 @@ document.querySelectorAll('#bench-suite-btns .ctrl-btn').forEach((btn) => {
       document.querySelectorAll('#bench-metric-btns .ctrl-btn').forEach((b) => b.classList.toggle('is-active', b.dataset.metric === 'speedup'));
     }
     if (benchLegendMain) {
-      benchLegendMain.textContent = activeMetric === 'rss_ratio' ? 'peak RSS ratio (perl / perlrs, log scale)' : 'perlrs speedup (log scale, >1x faster)';
+      benchLegendMain.textContent = activeMetric === 'rss_ratio' ? 'peak RSS ratio (log scale)' : 'perlrs speedup (log scale)';
     }
+    hoveredBenchIdx = -1;
+    setReadout(benchReadout, 'Hover or tap a bar to inspect');
     drawBenchChart();
     renderBenchTable();
   });
@@ -666,8 +703,10 @@ document.querySelectorAll('#bench-metric-btns .ctrl-btn').forEach((btn) => {
     activeMetric = wanted;
     document.querySelectorAll('#bench-metric-btns .ctrl-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
     if (benchLegendMain) {
-      benchLegendMain.textContent = activeMetric === 'rss_ratio' ? 'peak RSS ratio (perl / perlrs, log scale)' : 'perlrs speedup (log scale, >1x faster)';
+      benchLegendMain.textContent = activeMetric === 'rss_ratio' ? 'peak RSS ratio (log scale)' : 'perlrs speedup (log scale)';
     }
+    hoveredBenchIdx = -1;
+    setReadout(benchReadout, 'Hover or tap a bar to inspect');
     drawBenchChart();
   });
 });
@@ -680,9 +719,24 @@ if (benchCanvas) {
     const rect = benchCanvas.getBoundingClientRect();
     const x = ev.clientX - rect.left;
     const hit = benchHitRects.find((h) => x >= h.x && x <= h.x + h.w);
-    if (hit && benchReadout) {
-      const unit = hit.metricKey === 'rss_ratio' ? 'x lighter RSS' : 'x faster';
-      benchReadout.textContent = `${hit.row.label}: ${hit.val.toFixed(3)}${unit}`;
+    if (hit) {
+      if (hoveredBenchIdx !== hit.idx) {
+        hoveredBenchIdx = hit.idx;
+        drawBenchChart();
+        const unit = hit.metricKey === 'rss_ratio' ? 'x lighter RSS' : 'x faster';
+        setReadout(benchReadout, hit.row.label, `${hit.val.toFixed(3)}${unit}`);
+      }
+    } else if (hoveredBenchIdx !== -1) {
+      hoveredBenchIdx = -1;
+      drawBenchChart();
+      setReadout(benchReadout, 'Hover or tap a bar to inspect');
+    }
+  });
+  benchCanvas.addEventListener('pointerleave', () => {
+    if (hoveredBenchIdx !== -1) {
+      hoveredBenchIdx = -1;
+      drawBenchChart();
+      setReadout(benchReadout, 'Hover or tap a bar to inspect');
     }
   });
 }
@@ -692,9 +746,23 @@ if (cliffCanvas) {
     const rect = cliffCanvas.getBoundingClientRect();
     const x = ev.clientX - rect.left;
     const hit = cliffHitRects.find((h) => x >= h.x && x <= h.x + h.w);
-    if (hit && cliffReadout) {
-      const r = hit.row;
-      cliffReadout.textContent = `${r.label}: perl=${r.perl_status} (${r.perl_time_s}s) · perlrs=${r.perlrs_status} (${r.perlrs_time_s}s)`;
+    if (hit) {
+      if (hoveredCliffIdx !== hit.idx) {
+        hoveredCliffIdx = hit.idx;
+        drawCliffChart();
+        setReadout(cliffReadout, hit.row.label, fmtCompactCliffMetric(hit.row));
+      }
+    } else if (hoveredCliffIdx !== -1) {
+      hoveredCliffIdx = -1;
+      drawCliffChart();
+      setReadout(cliffReadout, 'Hover or tap a stage to inspect');
+    }
+  });
+  cliffCanvas.addEventListener('pointerleave', () => {
+    if (hoveredCliffIdx !== -1) {
+      hoveredCliffIdx = -1;
+      drawCliffChart();
+      setReadout(cliffReadout, 'Hover or tap a stage to inspect');
     }
   });
 }
@@ -742,6 +810,7 @@ function spawnWorker() {
     }
     if (msg.type === 'error') {
       setWasmStatus('error', 'WASM: load error');
+      termMetricsEl.title = 'Failed to load perlrs.wasm';
       termMetricsEl.replaceChildren(el('span', { class: 'err-text', text: 'Failed to load perlrs.wasm' }));
       outStderrEl.textContent = msg.error;
       outStderrEl.classList.remove('dim');
@@ -853,6 +922,7 @@ async function runWorkbench() {
   const myRun = activeRunId;
   runBtn.disabled = true;
   stopBtn.disabled = false;
+  termMetricsEl.title = 'running in WASM...';
   termMetricsEl.textContent = 'running in WASM...';
 
   try {
@@ -872,6 +942,8 @@ async function runWorkbench() {
     outDisasmEl.classList.toggle('dim', !res.disasm);
 
     const st = res.stats || {};
+    const metricsSummary = `exit=${res.exit_code} \u00b7 ${res.elapsed_ms}ms \u00b7 allocs=${st.allocs ?? 0} \u00b7 frees=${st.frees ?? 0} \u00b7 cycles=${st.cycles_collected ?? 0} \u00b7 live=${st.live ?? 0}`;
+    termMetricsEl.title = metricsSummary;
     termMetricsEl.replaceChildren(
       el('span', { class: res.exit_code === 0 ? 'ok-text' : 'err-text', text: `exit=${res.exit_code}` }),
       ` \u00b7 ${res.elapsed_ms}ms \u00b7 allocs=${st.allocs ?? 0} \u00b7 frees=${st.frees ?? 0} \u00b7 cycles=${st.cycles_collected ?? 0} \u00b7 live=${st.live ?? 0}`
@@ -883,6 +955,7 @@ async function runWorkbench() {
     if (myRun !== activeRunId) return;
     outStderrEl.textContent = String(err);
     outStderrEl.classList.remove('dim');
+    termMetricsEl.title = 'aborted';
     termMetricsEl.replaceChildren(el('span', { class: 'err-text', text: 'aborted' }));
     stderrBadge.textContent = '1';
     stderrBadge.classList.add('err');
@@ -906,6 +979,7 @@ stopBtn.addEventListener('click', () => {
   spawnWorker();
   runBtn.disabled = false;
   stopBtn.disabled = true;
+  termMetricsEl.title = 'stopped';
   termMetricsEl.replaceChildren(el('span', { class: 'err-text', text: 'stopped' }));
   showToast('Worker terminated and respawned');
 });
