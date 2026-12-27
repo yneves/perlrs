@@ -3463,7 +3463,8 @@ fn wave2_round3_tz_nul_and_coderef_lvalue() {
             use warnings;
 
             # GAP-08: $ENV{TZ} with embedded NUL matches perl v5.34.1 without aborting
-            my $tz_nul = do { local $ENV{TZ} = "EST\0foo"; scalar localtime(0) };
+            # Use POSIX EST5 (unambiguous UTC-5 across macOS BSD, Linux glibc, and musl)
+            my $tz_nul = do { local $ENV{TZ} = "EST5\0foo"; scalar localtime(0) };
             my $tz_utc = do { local $ENV{TZ} = "UTC\0bar"; scalar localtime(0) };
 
             # GAP-06: coderef :lvalue subs returning substr/vec via &$code() and $code->()
@@ -3871,7 +3872,8 @@ fn wave2_round7_gap18_19_20_and_10lane_parity() {
             my $cr = crypt("foo\x80bar", "09");
             local $^A = "";
             formline('@###', 'NaN');
-            my $fm = $^A;
+            # x86_64 glibc strtod("NaN") yields negative quiet NaN (-nan); normalize sign bit
+            (my $fm = $^A) =~ s/-nan/ nan/i;
 
             print join(" || ",
                 "G18=$g18",
