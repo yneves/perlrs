@@ -10,7 +10,7 @@
 }
 
 ::view-transition {
-  background: #080b11;
+  background: #0c1524;
 }
 
 ::view-transition-group(root) {
@@ -53,27 +53,27 @@
   }
 }
 
-/* Warm Archival Paper Light & Midnight Dark Tokens with Perl Navy/Cobalt Accents */
+/* Classic Perl Slate-Blue Light & Deep Perl Navy Dark Tokens */
 :root,
 [data-theme="light"] {
-  --bg: #fcfbf8;
-  --rail-bg: #f3efe6;
-  --band-bg: #f4f1ea;
-  --band-hover: #eae5d9;
-  --rule: #d6cfc2;
-  --rule-strong: #1b2a44;
-  --ink: #1c1917;
-  --ink-sec: #3b3732;
-  --muted: #59534b;
+  --bg: #f3f6fa;
+  --rail-bg: #e3ebf3;
+  --band-bg: #e8eff6;
+  --band-hover: #dbe5f0;
+  --rule: #c2d0e0;
+  --rule-strong: #1f3961;
+  --ink: #162235;
+  --ink-sec: #2b3c54;
+  --muted: #4b5e78;
   --link: #1f4b8f;
-  --link-hover: #153466;
+  --link-hover: #143261;
   --perl-navy: #2b4c7e;
-  --perl-navy-soft: #dce6f3;
+  --perl-navy-soft: #d5e2f2;
   --perl-bar-alt: #8a97a8;
   --ok: #047857;
   --warn: #8a5300;
   --err: #991b1b;
-  --canvas-bg: #f5f2ea;
+  --canvas-bg: #eaf0f7;
   --term-bg: #111824;
   --term-fg: #e6edf5;
   --term-muted: #94a3b8;
@@ -81,25 +81,25 @@
 }
 
 [data-theme="dark"] {
-  --bg: #0b0f17;
-  --rail-bg: #0f141e;
-  --band-bg: #121a28;
-  --band-hover: #182336;
-  --rule: #243044;
-  --rule-strong: #d5e2f2;
-  --ink: #e6edf5;
-  --ink-sec: #cbd5e1;
-  --muted: #94a3b8;
-  --link: #6cb6ff;
-  --link-hover: #9bd0ff;
+  --bg: #0c1524;
+  --rail-bg: #111e33;
+  --band-bg: #162640;
+  --band-hover: #1e3354;
+  --rule: #284166;
+  --rule-strong: #c8dcf4;
+  --ink: #e8f0fa;
+  --ink-sec: #cbd9ec;
+  --muted: #93abc9;
+  --link: #7cc0ff;
+  --link-hover: #a8d6ff;
   --perl-navy: #60a5fa;
-  --perl-navy-soft: #172740;
+  --perl-navy-soft: #1b3154;
   --perl-bar-alt: #64748b;
   --ok: #34d399;
   --warn: #f59e0b;
   --err: #f87171;
-  --canvas-bg: #0f1522;
-  --term-bg: #070b12;
+  --canvas-bg: #101d31;
+  --term-bg: #08101c;
   --term-fg: #e6edf5;
   --term-muted: #94a3b8;
   --term-err: #fca5a5;
