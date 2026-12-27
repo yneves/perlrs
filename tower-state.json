@@ -1,36 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T16:48:21.359Z",
-  "seq": 360,
-  "clearances": [
-    {
-      "id": "clr-723eda2c2983",
-      "flightId": "land-r4-g9-g10-g11",
-      "flightName": "land-r4-g9-g10-g11",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/builtins.rs",
-        "src/cli.rs",
-        "src/perlfunc_ext.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:48:21.359Z",
-      "initialAcquiredAtMs": 1798390101359,
-      "renewCount": 0,
-      "ownerPid": 79657,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T16:53:21.359Z",
-      "expiresAtMs": 1798390401359,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T16:48:45.867Z",
+  "seq": 361,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -758,6 +731,23 @@
         "fbw/repo.map.fbw"
       ],
       "summary": "Flight land-fbw-map landed 7f54cd30 touching zones [fbw/repo.map.fbw]"
+    },
+    {
+      "id": "ntm-5e3ef82c6c",
+      "ts": "2026-12-27T16:48:45.867Z",
+      "kind": "LANDED",
+      "flightId": "land-r4-g9-g10-g11",
+      "headSha": "3fdc17ee0e24035c063eeb74447a0fe7f65ff4b6",
+      "zones": [
+        "crates/perlrs-sys/src/sysops.rs",
+        "src/builtins.rs",
+        "src/cli.rs",
+        "src/perlfunc_ext.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-r4-g9-g10-g11 landed 3fdc17ee touching zones [crates/perlrs-sys/src/sysops.rs, src/builtins.rs, src/cli.rs, src/perlfunc_ext.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
