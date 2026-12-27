@@ -1,0 +1,33 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-portability-23targets",
+  "clearanceId": "clr-0e752e3bd859",
+  "zones": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    "Cargo.toml",
+    "README.md",
+    "build.rs",
+    "crates/perlrs-compiler/Cargo.toml",
+    "crates/perlrs-core/Cargo.toml",
+    "crates/perlrs-frontend/Cargo.toml",
+    "crates/perlrs-regex-vm/Cargo.toml",
+    "crates/perlrs-sys/Cargo.toml",
+    "crates/perlrs-vm-hot/Cargo.toml",
+    "crates/perlrs-vm/Cargo.toml",
+    "docs/portability.md",
+    "scripts/check-targets.sh",
+    "src/compiler.rs",
+    "src/gc.rs",
+    "src/perlfunc_ext.rs",
+    "src/platform.rs",
+    "src/stdlib.rs",
+    "tests/portability.rs"
+  ],
+  "mapHash": "4ec8c41d5878bc46f32d477a3da92c063054d9f269d0bbcc3a4c2751443da2bb",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T17:02:39.335Z"
+}
