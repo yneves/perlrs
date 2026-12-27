@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T23:22:19.307Z",
-  "seq": 519,
-  "clearances": [],
+  "updatedAt": "2026-12-27T23:26:02.319Z",
+  "seq": 520,
+  "clearances": [
+    {
+      "id": "clr-62cbb82db88b",
+      "flightId": "sec-v2-r2-rx-seal",
+      "flightName": "sec-v2-r2-rx-seal",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T23:26:02.319Z",
+      "initialAcquiredAtMs": 1798413962319,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T23:31:02.319Z",
+      "expiresAtMs": 1798414262319,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
