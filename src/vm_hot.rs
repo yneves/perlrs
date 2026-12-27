@@ -124,7 +124,7 @@ impl VmHotExt for Vm {
                 let warn_flag_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
                 let next_call_lvalue = self.next_call_lvalue;
                 let has_deleted_bindings = !self.deleted_call_bindings.is_empty();
-                let has_qr_interp_closures = !self.qr_interp_closures.is_empty();
+                let has_qr_interp_closures = self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty());
                 let frames = &mut self.frames;
                 let regs_all = &mut self.regs;
                 let mut regs = &mut regs_all[frames[fidx].base_reg..];
@@ -169,7 +169,7 @@ impl VmHotExt for Vm {
                 let readonly_ids = &self.readonly_ids;
                 let has_lvalue_substr = self.has_lvalue_substr;
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
-                let has_hash_utf8_keys = !self.hash_utf8_keys.is_empty();
+                let has_hash_utf8_keys = self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty());
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
                 let has_named_captures = self.plus_hash_id != GcId(u32::MAX) || self.minus_hash_id != GcId(u32::MAX);
                 let has_stash_hashes = !self.stash_hashes.is_empty()
@@ -8079,9 +8079,110 @@ fn heap_hash_inc_concat2(
     vb: Value,
     delta: i64,
 ) -> Value {
-    let mut buf = [0u8; 64];
-    let ptr = buf.as_mut_ptr();
-    let slice = &mut buf[..];
+    const D2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+    if let (Some(na), Some(nb)) = (va.as_inline_int(), vb.as_inline_int()) {
+        if (0..100).contains(&na) && (0..100).contains(&nb) && sep.len() == 1 {
+            let Some(m) = heap.resolve_hash_mut(id) else {
+                return Value::UNDEF;
+            };
+            let mut raw = [0u8; 8];
+            let total = unsafe {
+                let p = raw.as_mut_ptr();
+                let la = if na < 10 {
+                    *p = b'0' + na as u8;
+                    1
+                } else {
+                    std::ptr::copy_nonoverlapping(D2.as_ptr().add((na as usize) * 2), p, 2);
+                    2
+                };
+                *p.add(la) = *sep.get_unchecked(0);
+                let off = la + 1;
+                let lb = if nb < 10 {
+                    *p.add(off) = b'0' + nb as u8;
+                    1
+                } else {
+                    std::ptr::copy_nonoverlapping(D2.as_ptr().add((nb as usize) * 2), p.add(off), 2);
+                    2
+                };
+                off + lb
+            };
+            let tb = ((crate::value::TAG_SSTR_TOP_BASE as u16) + (total as u16)).to_le_bytes();
+            raw[6] = tb[0];
+            raw[7] = tb[1];
+            return m.try_inc_small_key(Value(u64::from_le_bytes(raw)), delta);
+        }
+        if na >= 0 && nb >= 0 && sep.len() <= 4 {
+            if let (Ok(ua), Ok(ub)) = (usize::try_from(na), usize::try_from(nb)) {
+                if ua < 1_000_000 && ub < 1_000_000 {
+                    let Some(m) = heap.resolve_hash_mut(id) else {
+                        return Value::UNDEF;
+                    };
+                    let mut buf = std::mem::MaybeUninit::<[u8; 20]>::uninit();
+                    let ptr = buf.as_mut_ptr() as *mut u8;
+                    let total = unsafe {
+                        let la = write_usize_at_ptr(ua, ptr);
+                        if !sep.is_empty() {
+                            std::ptr::copy_nonoverlapping(sep.as_ptr(), ptr.add(la), sep.len());
+                        }
+                        let off = la + sep.len();
+                        let lb = write_usize_at_ptr(ub, ptr.add(off));
+                        off + lb
+                    };
+                    if total <= 6 {
+                        let mut raw = [0u8; 8];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(ptr, raw.as_mut_ptr(), total);
+                        }
+                        let tb = ((crate::value::TAG_SSTR_TOP_BASE as u16) + (total as u16)).to_le_bytes();
+                        raw[6] = tb[0];
+                        raw[7] = tb[1];
+                        return m.try_inc_small_key(Value(u64::from_le_bytes(raw)), delta);
+                    } else if total <= 15 {
+                        let mut mk = [0u64; 2];
+                        unsafe {
+                            let p = mk.as_mut_ptr() as *mut u8;
+                            *p = (total + 1) as u8;
+                            std::ptr::copy_nonoverlapping(ptr, p.add(1), total);
+                        }
+                        return m.try_inc_med_key(mk, delta);
+                    }
+                }
+            }
+        }
+    } else if sep.is_empty() {
+        if let (Some((pb, pl)), Some(nb)) = (va.as_small_str(), vb.as_inline_int()) {
+            if nb >= 0 {
+                if let Ok(un) = usize::try_from(nb) {
+                    if let Some(kv) = fmt_prefix_num_sstr(&pb[..pl], un) {
+                        let Some(m) = heap.resolve_hash_mut(id) else {
+                            return Value::UNDEF;
+                        };
+                        return m.try_inc_small_key(kv, delta);
+                    }
+                    if un < 10_000_000 {
+                        let dlen = decimal_len(un);
+                        let total = pl + dlen;
+                        if total <= 15 {
+                            let Some(m) = heap.resolve_hash_mut(id) else {
+                                return Value::UNDEF;
+                            };
+                            let mut mk = [0u64; 2];
+                            unsafe {
+                                let p = mk.as_mut_ptr() as *mut u8;
+                                *p = (total + 1) as u8;
+                                crate::gc::copy_short_bytes_le24(pb.as_ptr(), p.add(1), pl);
+                                write_usize_at_ptr(un, p.add(1 + pl));
+                            }
+                            return m.try_inc_med_key(mk, delta);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut buf = std::mem::MaybeUninit::<[u8; 64]>::uninit();
+    let ptr = buf.as_mut_ptr() as *mut u8;
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, 64) };
     let Some(la) = write_val_fast(va, heap, slice) else {
         return Value::UNDEF;
     };
@@ -10282,7 +10383,7 @@ fn regex_needs_default_utf8_flag(rx: &CompiledRegex, is_ascii: Option<bool>) -> 
         | RegexBackend::AsciiFast { .. }
         | RegexBackend::FastTrailingNl { .. } => {
             is_ascii != Some(true)
-                || rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4)
+                || !rx.pattern.is_ascii()
                 || (rx.pattern.contains('\\')
                     && (rx.pattern.contains("\\x") || rx.pattern.contains("\\N")))
         }
@@ -11769,7 +11870,8 @@ pub fn exec_match_scalar_borrowed_hot(
     let mut cap_spans_out: Vec<Option<(usize, usize)>> = Vec::new();
     let zw_retry = rx.flags.global
         && pos_info.is_some_and(|(k, sig)| pos_map.zero_width == Some((k, start, sig)));
-    if zw_retry {
+    let strict_g_zw = zw_retry && has_any_g && !has_floating_g;
+    if zw_retry && !strict_g_zw {
         handled = true;
         if let Some(m) = crate::vm::find_global_nonempty_retry_cold(rx, text, start, known_ascii) {
             let nc = m.captures.len();
@@ -11816,7 +11918,9 @@ pub fn exec_match_scalar_borrowed_hot(
             if handled {
                 match &spec.kind {
                     crate::regex_engine::AnchoredTokenKind::SkipWs => {
-                        last_captures.clear();
+                        if !strict_g_zw || pos > start {
+                            last_captures.clear();
+                        }
                         matched_span = Some((start, pos));
                     }
                     crate::regex_engine::AnchoredTokenKind::Literal {
@@ -12245,6 +12349,26 @@ pub fn exec_match_scalar_borrowed_hot(
             }
             named_out = m.named;
             matched_span = Some(m.full_span);
+        }
+    }
+
+    if strict_g_zw {
+        if let Some((s, e)) = matched_span {
+            if s == e || e <= start {
+                matched_span = None;
+                if let Some(m) = crate::vm::find_nonempty_at_cold(rx, text, start) {
+                    let nc = m.captures.len();
+                    last_captures.set_len(nc);
+                    for (i, c) in m.captures.iter().enumerate() {
+                        set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
+                    }
+                    if uses_match_vars {
+                        cap_spans_out = m.captures;
+                    }
+                    named_out = m.named;
+                    matched_span = Some(m.full_span);
+                }
+            }
         }
     }
 

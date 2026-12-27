@@ -989,7 +989,7 @@ pub struct Vm {
     pub caret_n_sym: SymId,
     pub caret_n_cell: GcId,
     pub last_paren_cell: GcId,
-    pub hash_utf8_keys: FxHashMap<(GcId, u32), FxHashSet<String>>,
+    pub hash_utf8_keys: Option<Box<FxHashMap<(GcId, u32), FxHashSet<String>>>>,
     pub a_cell: GcId,
     pub b_cell: GcId,
     pub irs_cell: GcId,
@@ -1039,7 +1039,7 @@ pub struct Vm {
     pub try_stack: Vec<TryFrame>,
     pub local_undo: Vec<LocalUndo>,
     pub local_marks: Vec<usize>,
-    pub defer_local_undo_depths: Vec<usize>,
+    pub defer_local_undo_depths: Option<Box<Vec<usize>>>,
     pub list_buf: Vec<Value>,
     pub list_written: bool,
     pub case_buf: Vec<(Option<CaseMode>, String)>,
@@ -1137,14 +1137,14 @@ pub struct Vm {
     pub pending_inplace: Vec<(GcId, String, String, Option<String>)>,
     pub sub_proto_cache: FxHashMap<(SymId, SymId), String>,
     pub require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>)>>>>,
-    pub utf8_regex_ids: FxHashSet<(GcId, u32)>,
-    pub eval_utf8_subs: FxHashSet<usize>,
+    pub utf8_regex_ids: Option<Box<FxHashSet<(GcId, u32)>>>,
+    pub eval_utf8_subs: Option<Box<FxHashSet<usize>>>,
     pub fh_var_labels: FxHashMap<(GcId, u32), String>,
     pub env_hash_id: GcId,
     pub db_sub_active: bool,
     pub last_read_fh_weak: Option<(GcId, u32)>,
     pub last_successful_regex: Option<Rc<CompiledRegex>>,
-    pub last_successful_re_code: Option<(String, Vec<(GcId, bool, bool)>)>,
+    pub last_successful_re_code: Option<Box<(String, Vec<(GcId, bool, bool)>)>>,
     pub last_dyn_match_site: Option<(usize, usize)>,
     pub pending_local_err: Option<String>,
     pub recent_compile_proto_warns: Option<Vec<String>>,
@@ -1155,7 +1155,7 @@ pub struct Vm {
     /// Merged `qr//` code-eval closures carried by interpolated pattern strings
     /// produced by `Op::Concat` / `Op::ConcatConst` / `Op::ConcatRange`.
     /// Keyed by `(GcId, generation)` so freed IDs never alias.
-    pub qr_interp_closures: FxHashMap<(GcId, u32), (Vec<(GcId, bool, bool)>, bool)>,
+    pub qr_interp_closures: Option<Box<FxHashMap<(GcId, u32), (Vec<(GcId, bool, bool)>, bool)>>>,
 }
 
 impl Default for Vm {
@@ -1191,7 +1191,7 @@ impl Vm {
             caret_n_sym: SymId::EMPTY,
             caret_n_cell: GcId(u32::MAX),
             last_paren_cell: GcId(u32::MAX),
-            hash_utf8_keys: FxHashMap::default(),
+            hash_utf8_keys: None,
             a_cell: GcId(u32::MAX),
             b_cell: GcId(u32::MAX),
             irs_cell: GcId(0),
@@ -1241,7 +1241,7 @@ impl Vm {
             try_stack: Vec::new(),
             local_undo: Vec::new(),
             local_marks: Vec::new(),
-            defer_local_undo_depths: Vec::new(),
+            defer_local_undo_depths: None,
             list_buf: Vec::new(),
             list_written: false,
             case_buf: Vec::new(),
@@ -1336,8 +1336,8 @@ impl Vm {
             pending_inplace: Vec::new(),
             sub_proto_cache: FxHashMap::default(),
             require_compile_hints: None,
-            utf8_regex_ids: FxHashSet::default(),
-            eval_utf8_subs: FxHashSet::default(),
+            utf8_regex_ids: None,
+            eval_utf8_subs: None,
             fh_var_labels: FxHashMap::default(),
             env_hash_id: GcId(u32::MAX),
             db_sub_active: false,
@@ -1351,7 +1351,7 @@ impl Vm {
             stub_sub_names: FxHashMap::default(),
             underscore_array_undef: false,
             rust_stdio_dirty: false,
-            qr_interp_closures: FxHashMap::default(),
+            qr_interp_closures: None,
         };
         vm.init_globals();
         vm
@@ -2428,8 +2428,9 @@ impl Vm {
             }
         };
         if utf8_mode {
+            let set = self.eval_utf8_subs.get_or_insert_with(Box::default);
             for sidx in subs_before_eval..self.subs.len() {
-                self.eval_utf8_subs.insert(sidx);
+                set.insert(sidx);
             }
         }
         if let Err(e) = self.validate_eval_sub_regexes_cold(subs_before_eval, &eval_name) {
@@ -8062,7 +8063,7 @@ impl Vm {
         if self.destroy_depth >= 64 {
             return;
         }
-        if !self.qr_interp_closures.is_empty() {
+        if self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()) {
             self.sweep_dead_qr_interp_closures();
         }
         if !self.tied_scalars.is_empty()
@@ -8098,7 +8099,7 @@ impl Vm {
         if self.destroy_depth >= 64 {
             return;
         }
-        if !self.qr_interp_closures.is_empty() {
+        if self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()) {
             self.sweep_dead_qr_interp_closures();
         }
         if !self.tied_scalars.is_empty()
@@ -8548,8 +8549,10 @@ impl Vm {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     #[inline(never)]
     pub fn restore_locals_to(&mut self, mark: usize) {
-        if !self.defer_local_undo_depths.is_empty()
-            && self.defer_local_undo_depths.last() == Some(&self.frames.len())
+        if self
+            .defer_local_undo_depths
+            .as_ref()
+            .is_some_and(|v| v.last() == Some(&self.frames.len()))
         {
             return;
         }
@@ -8858,7 +8861,9 @@ impl Vm {
                     }
                     let is_sig = id == self.sig_hash_id;
                     let sig_key = if is_sig { Some(key.clone()) } else { None };
-                    let remove_utf8_key = if old.is_none() && !self.hash_utf8_keys.is_empty() {
+                    let remove_utf8_key = if old.is_none()
+                        && self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty())
+                    {
                         Some(key.clone())
                     } else {
                         None
@@ -11003,12 +11008,12 @@ impl Vm {
                         self.reap_dead_temps_after_clear_regs_cold(fidx, base, start, count);
                     }
                 }
-                if !self.qr_interp_closures.is_empty() {
+                if self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()) {
                     self.sweep_dead_qr_interp_closures();
                 }
                 self.drain_destroys();
                 self.heap.maybe_collect_cycles();
-                if !self.qr_interp_closures.is_empty() {
+                if self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()) {
                     self.sweep_dead_qr_interp_closures();
                 }
                 if !self.heap.pending_destroys.is_empty() {
@@ -11770,7 +11775,11 @@ impl Vm {
                 if !utf8_keys.is_empty() {
                     if let Some(hid) = rv.as_ref_target(&self.heap) {
                         let gen = self.heap.gen_of(hid);
-                        let set = self.hash_utf8_keys.entry((hid, gen)).or_default();
+                        let set = self
+                            .hash_utf8_keys
+                            .get_or_insert_with(Box::default)
+                            .entry((hid, gen))
+                            .or_default();
                         for uk in utf8_keys {
                             set.insert(uk);
                         }
@@ -12114,7 +12123,8 @@ impl Vm {
                 let tgt = ov_opt.unwrap_or(v);
                 let mut out = String::new();
                 let mut qr_joined: Option<Value> = None;
-                let check_qr = !self.heap.qr_code_closures.is_empty() || !self.qr_interp_closures.is_empty();
+                let check_qr = !self.heap.qr_code_closures.is_empty()
+                    || self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty());
                 if let Some(id) = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap()) {
                     if let Some(tie_obj) = self.tied_arrays.get_live(id, &self.heap) {
                         let len = match self.call_tied_container_method(tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
@@ -12409,7 +12419,7 @@ impl Vm {
                             let key_is_flagged = maybe_latin1
                                 && kv.is_heap()
                                 && crate::stdlib::is_utf8_flagged(self, kv);
-                            let sync_key = if key_is_flagged || (maybe_latin1 && !self.hash_utf8_keys.is_empty()) {
+                            let sync_key = if key_is_flagged || (maybe_latin1 && self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty())) {
                                 Some((k.as_ref().to_owned(), key_is_flagged))
                             } else {
                                 None
@@ -13423,7 +13433,8 @@ impl Vm {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
                 if self.is_regex_interp_dst(self.frame_at(self.frames.len() - 1).func_id as usize, ip, dst)
-                    && ((!self.heap.qr_code_closures.is_empty() || !self.qr_interp_closures.is_empty())
+                    && ((!self.heap.qr_code_closures.is_empty()
+                        || self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()))
                         && self.any_val_has_qr_closures(&[va, vb])
                         || (!self.overloads.is_empty()
                             && (self.is_overloaded(va) || self.is_overloaded(vb))))
@@ -13494,7 +13505,8 @@ impl Vm {
                 let vb = self.reg_at(base + src as usize);
                 let (first_v, second_v) = if is_suffix { (vb, va) } else { (va, vb) };
                 if self.is_regex_interp_dst(fid, ip, dst)
-                    && ((!self.heap.qr_code_closures.is_empty() || !self.qr_interp_closures.is_empty())
+                    && ((!self.heap.qr_code_closures.is_empty()
+                        || self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()))
                         && self.any_val_has_qr_closures(&[first_v, second_v])
                         || (!self.overloads.is_empty()
                             && (self.is_overloaded(first_v) || self.is_overloaded(second_v))))
@@ -13690,7 +13702,8 @@ impl Vm {
                 let c = count as usize;
                 if !is_bytes
                     && self.is_regex_interp_dst(fid, ip, dst)
-                    && ((!self.heap.qr_code_closures.is_empty() || !self.qr_interp_closures.is_empty())
+                    && ((!self.heap.qr_code_closures.is_empty()
+                        || self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()))
                         && (0..c).any(|i| self.val_has_qr_closures(self.reg_at(base + s + i)))
                         || (!self.overloads.is_empty()
                             && (0..c).any(|i| self.is_overloaded(self.reg_at(base + s + i)))))
@@ -15305,13 +15318,16 @@ impl Vm {
                 let rx = self.get_or_compile_sub_regex(fid, rx_idx)?;
                 let pat_is_utf8 = rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4)
                     || (!rx.pattern.is_ascii()
-                        && (self.subs[fid].uses_utf8 || self.eval_utf8_subs.contains(&fid)));
+                        && (self.subs[fid].uses_utf8
+                            || self.eval_utf8_subs.as_ref().is_some_and(|s| s.contains(&fid))));
                 let id = self.heap.alloc(HeapObj::Regex(rx));
                 if self.subs[fid].re_code_subs.is_some() {
                     self.attach_qr_code_closures(id, rx_idx as usize, fidx);
                 }
                 if pat_is_utf8 {
-                    self.utf8_regex_ids.insert((id, self.heap.slot_gen(id)));
+                    self.utf8_regex_ids
+                        .get_or_insert_with(Box::default)
+                        .insert((id, self.heap.slot_gen(id)));
                 }
                 if self.current_frame_re_eval_hint() {
                     self.mark_qr_re_eval_trusted_cold(id);
@@ -15344,7 +15360,7 @@ impl Vm {
                 let pat_is_utf8 = self.regex_pat_is_utf8(&rx, Some(pv));
                 let pv_tainted = self.taint_mode != 0 && self.is_value_tainted(pv);
                 let id = self.heap.alloc(HeapObj::Regex(rx));
-                if !self.qr_interp_closures.is_empty()
+                if self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty())
                     && matches!(self.lookup_qr_interp_info(pv), Some(false))
                 {
                     self.copy_qr_interp_closures_to_qr(pv, id);
@@ -15352,14 +15368,16 @@ impl Vm {
                     if self.subs[fid].re_code_subs.is_some() {
                         self.attach_qr_code_closures(id, rx_idx, fidx);
                     }
-                } else if !self.qr_interp_closures.is_empty() {
+                } else if self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()) {
                     self.copy_qr_interp_closures_to_qr(pv, id);
                 }
                 if pv_tainted {
                     self.heap.set_tainted(id, true);
                 }
                 if pat_is_utf8 {
-                    self.utf8_regex_ids.insert((id, self.heap.slot_gen(id)));
+                    self.utf8_regex_ids
+                        .get_or_insert_with(Box::default)
+                        .insert((id, self.heap.slot_gen(id)));
                 }
                 if self.current_frame_re_eval_hint()
                     || self.is_qr_re_eval_trusted_cold(None, Some(pv))
@@ -15937,19 +15955,22 @@ impl Vm {
         if key_is_flagged {
             let gen = self.heap.gen_of(hid);
             self.hash_utf8_keys
+                .get_or_insert_with(Box::default)
                 .entry((hid, gen))
                 .or_default()
                 .insert(key_str.to_owned());
-        } else if !self.hash_utf8_keys.is_empty() {
-            let gen = self.heap.gen_of(hid);
-            let empty = if let Some(set) = self.hash_utf8_keys.get_mut(&(hid, gen)) {
-                set.remove(key_str);
-                set.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.hash_utf8_keys.remove(&(hid, gen));
+        } else if let Some(map) = self.hash_utf8_keys.as_mut() {
+            if !map.is_empty() {
+                let gen = self.heap.gen_of(hid);
+                let empty = if let Some(set) = map.get_mut(&(hid, gen)) {
+                    set.remove(key_str);
+                    set.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    map.remove(&(hid, gen));
+                }
             }
         }
     }
@@ -15967,44 +15988,52 @@ impl Vm {
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove_hash_utf8_key(&mut self, hid: GcId, key_str: &str) {
-        if self.hash_utf8_keys.is_empty() {
+        let Some(map) = self.hash_utf8_keys.as_mut() else {
+            return;
+        };
+        if map.is_empty() {
             return;
         }
         let gen = self.heap.gen_of(hid);
-        let empty = if let Some(set) = self.hash_utf8_keys.get_mut(&(hid, gen)) {
+        let empty = if let Some(set) = map.get_mut(&(hid, gen)) {
             set.remove(key_str);
             set.is_empty()
         } else {
             false
         };
         if empty {
-            self.hash_utf8_keys.remove(&(hid, gen));
+            map.remove(&(hid, gen));
         }
     }
 
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn clear_hash_utf8_keys(&mut self, hid: GcId) {
-        if self.hash_utf8_keys.is_empty() {
+        let Some(map) = self.hash_utf8_keys.as_mut() else {
+            return;
+        };
+        if map.is_empty() {
             return;
         }
         let gen = self.heap.gen_of(hid);
-        self.hash_utf8_keys.remove(&(hid, gen));
+        map.remove(&(hid, gen));
     }
 
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn alloc_hash_key_str(&mut self, hid: GcId, k: String) -> Value {
-        if !self.hash_utf8_keys.is_empty() {
-            let gen = self.heap.gen_of(hid);
-            if self.hash_utf8_keys.get(&(hid, gen)).is_some_and(|s| s.contains(&k)) {
-                let sid = self.heap.alloc(HeapObj::Str(k));
-                if let Some(slot) = self.heap.slot_mut(sid) {
-                    slot.header.ascii_state = 2;
+        if let Some(map) = self.hash_utf8_keys.as_ref() {
+            if !map.is_empty() {
+                let gen = self.heap.gen_of(hid);
+                if map.get(&(hid, gen)).is_some_and(|s| s.contains(&k)) {
+                    let sid = self.heap.alloc(HeapObj::Str(k));
+                    if let Some(slot) = self.heap.slot_mut(sid) {
+                        slot.header.ascii_state = 2;
+                    }
+                    let sv = Value::from_heap(sid);
+                    crate::stdlib::mark_utf8_str_val(self, sv);
+                    return sv;
                 }
-                let sv = Value::from_heap(sid);
-                crate::stdlib::mark_utf8_str_val(self, sv);
-                return sv;
             }
         }
         self.heap.alloc_str(k)
@@ -16347,9 +16376,11 @@ impl Vm {
         if self.match_default_is_utf8(rx, tv, pv) {
             return true;
         }
-        pv.is_none()
-            && !rx.pattern.is_ascii()
-            && (self.subs[fid].uses_utf8 || self.eval_utf8_subs.contains(&fid))
+        // Literal regexes compiled under `use utf8;` (without eval) do not
+        // currently set `subs[fid].uses_utf8`, so treat non-ASCII literal patterns
+        // (e.g. `ß`, UTF-8 bytes 0xC3 0x9F) as UTF-8 when no runtime `$pat` is passed.
+        let _ = fid;
+        pv.is_none() && !rx.pattern.is_ascii()
     }
 
     #[inline]
@@ -16366,7 +16397,10 @@ impl Vm {
                 .as_blessable_or_target(&self.heap)
                 .filter(|id| matches!(self.heap.get(*id), Some(HeapObj::Regex(_))))
             {
-                return self.utf8_regex_ids.contains(&(id, self.heap.slot_gen(id)));
+                return self
+                    .utf8_regex_ids
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&(id, self.heap.slot_gen(id))));
             }
             return crate::stdlib::is_utf8_flagged(self, v);
         }
@@ -19407,7 +19441,7 @@ impl Vm {
                 let key_is_flagged = maybe_latin1
                     && kv.is_heap()
                     && crate::stdlib::is_utf8_flagged(self, kv);
-                let sync_key = if key_is_flagged || (maybe_latin1 && !self.hash_utf8_keys.is_empty()) {
+                let sync_key = if key_is_flagged || (maybe_latin1 && self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty())) {
                     Some((k.as_ref().to_owned(), key_is_flagged))
                 } else {
                     None
@@ -32177,6 +32211,7 @@ impl Vm {
             return None;
         }
 
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn fmt_slice(rest: &str) -> String {
             if rest.len() > 14 {
                 let mut take = 11.min(rest.len());
@@ -32188,6 +32223,7 @@ impl Vm {
                 format!("{:<16}", format!("<{}>", rest))
             }
         }
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn push_line(out: &mut String, slice: &str, node: Option<usize>, indent: usize, msg: &str) {
             use std::fmt::Write;
             let s = fmt_slice(slice);
@@ -32197,6 +32233,7 @@ impl Vm {
             };
             let _ = writeln!(out, "{}|{}|  {}{}", s, n, " ".repeat(indent), msg);
         }
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn push_blank_line(out: &mut String, node: Option<usize>, indent: usize, msg: &str) {
             use std::fmt::Write;
             let n = match node {
@@ -32205,6 +32242,7 @@ impl Vm {
             };
             let _ = writeln!(out, "                |{}|  {}{}", n, " ".repeat(indent), msg);
         }
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn node_text_len(n: &Node) -> usize {
             match n {
                 Node::Code(s) => s.len(),
@@ -32216,6 +32254,7 @@ impl Vm {
                 Node::Exact(s) => s.len(),
             }
         }
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn fmt_node_label(
             n: &str,
             kind: &str,
@@ -32246,6 +32285,7 @@ impl Vm {
                 _ => format!("{} ({})", kind, start),
             }
         }
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn flush_tail(
             out: &mut String,
             slice: &str,
@@ -36066,7 +36106,7 @@ impl crate::regex_vm::ReEvalHook for NonEmptyRetryHook {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
-fn find_nonempty_at_cold(
+pub fn find_nonempty_at_cold(
     rx: &CompiledRegex,
     text: &str,
     pos: usize,
@@ -36103,6 +36143,14 @@ pub fn find_global_nonempty_retry_cold(
     start: usize,
     known_ascii: Option<bool>,
 ) -> Option<crate::regex_engine::MatchResult> {
+    let is_floating_g = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
+    if rx.has_g_anchor() && !is_floating_g {
+        return match rx.find_from_ascii(text, start, known_ascii) {
+            None => None,
+            Some(m) if m.full_span.1 > start => Some(m),
+            Some(_) => find_nonempty_at_cold(rx, text, start),
+        };
+    }
     if let Some(m) = find_nonempty_at_cold(rx, text, start) {
         return Some(m);
     }
@@ -36110,7 +36158,7 @@ pub fn find_global_nonempty_retry_cold(
         return None;
     }
     let step = text[start..].chars().next().map_or(1, |c| c.len_utf8());
-    if rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_)) {
+    if is_floating_g {
         rx.find_from_with_gpos_ascii(text, 0, start + step, known_ascii)
     } else {
         rx.find_from_ascii(text, start + step, known_ascii)
@@ -38194,7 +38242,11 @@ impl Vm {
         }
         if let Some(id) = v.as_heap() {
             let gen = self.heap.slot_gen(id);
-            if self.qr_interp_closures.contains_key(&(id, gen)) {
+            if self
+                .qr_interp_closures
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&(id, gen)))
+            {
                 return true;
             }
         }
@@ -38212,7 +38264,10 @@ impl Vm {
     pub(crate) fn lookup_qr_interp_info(&self, v: Value) -> Option<bool> {
         let id = v.as_heap()?;
         let gen = self.heap.slot_gen(id);
-        self.qr_interp_closures.get(&(id, gen)).map(|&(_, untrusted)| untrusted)
+        self.qr_interp_closures
+            .as_ref()
+            .and_then(|m| m.get(&(id, gen)))
+            .map(|&(_, untrusted)| untrusted)
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -38220,7 +38275,7 @@ impl Vm {
     fn copy_qr_interp_closures_to_qr(&mut self, pv: Value, dst_qr_id: GcId) {
         let Some(id) = pv.as_heap() else { return };
         let gen = self.heap.slot_gen(id);
-        let Some((list, untrusted)) = self.qr_interp_closures.get(&(id, gen)).cloned() else {
+        let Some((list, untrusted)) = self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned() else {
             return;
         };
         if untrusted || list.is_empty() {
@@ -38279,14 +38334,16 @@ impl Vm {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     #[inline(never)]
     fn sweep_dead_qr_interp_closures(&mut self) {
-        let dead: Vec<(GcId, u32)> = self
-            .qr_interp_closures
+        let Some(ref mut map) = self.qr_interp_closures else {
+            return;
+        };
+        let dead: Vec<(GcId, u32)> = map
             .keys()
             .copied()
             .filter(|&(id, gen)| !self.heap.is_alive_gen(id, gen))
             .collect();
         for k in dead {
-            if let Some((list, _)) = self.qr_interp_closures.remove(&k) {
+            if let Some((list, _)) = map.remove(&k) {
                 for (cid, _, _) in list {
                     self.heap.release_id(cid);
                 }
@@ -38406,7 +38463,7 @@ impl Vm {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     #[inline(never)]
     fn concat_with_qr_closures_cold(&mut self, vals: &[Value]) -> VmResult<Value> {
-        if self.qr_interp_closures.len() > 32 {
+        if self.qr_interp_closures.as_ref().is_some_and(|m| m.len() > 32) {
             self.sweep_dead_qr_interp_closures();
         }
         let mut out = String::new();
@@ -38444,7 +38501,7 @@ impl Vm {
             }
             let interp_entry = v.as_heap().and_then(|id| {
                 let gen = self.heap.slot_gen(id);
-                self.qr_interp_closures.get(&(id, gen)).cloned()
+                self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
             });
             if let Some((list, ent_untrusted)) = interp_entry {
                 untrusted |= ent_untrusted;
@@ -38482,7 +38539,7 @@ impl Vm {
                     self.mark_qr_re_eval_trusted_cold(id);
                 }
                 let gen = self.heap.slot_gen(id);
-                self.qr_interp_closures.insert((id, gen), (merged, untrusted));
+                self.qr_interp_closures.get_or_insert_with(Box::default).insert((id, gen), (merged, untrusted));
             } else {
                 for (cid, _, _) in merged {
                     self.heap.release_id(cid);
@@ -38656,7 +38713,9 @@ impl Vm {
                         .is_some_and(|id| vm.heap.qr_code_closures.contains_key(&id))
                         || cur_v.as_heap().is_some_and(|id| {
                             let gen = vm.heap.slot_gen(id);
-                            vm.qr_interp_closures.contains_key(&(id, gen))
+                            vm.qr_interp_closures
+                                .as_ref()
+                                .is_some_and(|m| m.contains_key(&(id, gen)))
                         });
                     if cur_is_qr {
                         out.push((cur_v, false));
@@ -38728,7 +38787,9 @@ impl Vm {
                     .is_some_and(|id| self.heap.qr_code_closures.contains_key(&id))
                     || v.as_heap().is_some_and(|id| {
                         let gen = self.heap.slot_gen(id);
-                        self.qr_interp_closures.contains_key(&(id, gen))
+                        self.qr_interp_closures
+                            .as_ref()
+                            .is_some_and(|m| m.contains_key(&(id, gen)))
                     }))
         });
         if !has_any_qr {
@@ -38809,7 +38870,7 @@ impl Vm {
             } else {
                 v.as_heap().and_then(|id| {
                     let gen = self.heap.slot_gen(id);
-                    self.qr_interp_closures.get(&(id, gen)).cloned()
+                    self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
                 })
             };
             if let Some((list, ent_untrusted)) = interp_entry {
@@ -38845,7 +38906,7 @@ impl Vm {
         }
         if let Some(id) = pv.as_heap() {
             let gen = self.heap.slot_gen(id);
-            if let Some((old_list, _)) = self.qr_interp_closures.insert((id, gen), (merged, untrusted)) {
+            if let Some((old_list, _)) = self.qr_interp_closures.get_or_insert_with(Box::default).insert((id, gen), (merged, untrusted)) {
                 for (cid, _, _) in old_list {
                     self.heap.release_id(cid);
                 }
@@ -38969,7 +39030,7 @@ impl Vm {
             } else {
                 v.as_heap().and_then(|id| {
                     let gen = self.heap.slot_gen(id);
-                    self.qr_interp_closures.get(&(id, gen)).cloned()
+                    self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
                 })
             };
             if let Some((list, ent_untrusted)) = interp_entry {
@@ -39002,7 +39063,7 @@ impl Vm {
         }
         if let Some(id) = pv.as_heap() {
             let gen = self.heap.slot_gen(id);
-            self.qr_interp_closures.insert((id, gen), (merged, untrusted));
+            self.qr_interp_closures.get_or_insert_with(Box::default).insert((id, gen), (merged, untrusted));
         } else {
             for (cid, _, _) in merged {
                 self.heap.release_id(cid);
@@ -39029,7 +39090,11 @@ impl Vm {
         if let Some(pv) = pat_val {
             if let Some(id) = pv.as_heap() {
                 let gen = self.heap.slot_gen(id);
-                if let Some((list, _)) = self.qr_interp_closures.get(&(id, gen)) {
+                if let Some((list, _)) = self
+                    .qr_interp_closures
+                    .as_ref()
+                    .and_then(|m| m.get(&(id, gen)))
+                {
                     return (list.clone(), Vec::new());
                 }
             }
@@ -39137,7 +39202,7 @@ impl Vm {
             && self
                 .last_successful_re_code
                 .as_ref()
-                .is_some_and(|(p, _)| p == &rx.pattern);
+                .is_some_and(|b| b.0 == rx.pattern);
         let allow_re_eval = self.current_frame_re_eval_hint()
             || self.is_qr_re_eval_trusted_cold(qr_id, pat_val)
             || reused_empty_re_code;
@@ -39722,15 +39787,18 @@ impl Vm {
     #[inline(never)]
     fn save_last_re_code_owned_cold(&mut self, pattern: &str, retained: Vec<(GcId, bool, bool)>) {
         if retained.is_empty() {
-            if let Some((_, old)) = self.last_successful_re_code.take() {
-                for (cid, _, _) in old {
+            if let Some(boxed) = self.last_successful_re_code.take() {
+                for (cid, _, _) in boxed.1 {
                     self.heap.release_id(cid);
                 }
             }
             return;
         }
-        if let Some((_, old)) = self.last_successful_re_code.replace((pattern.to_owned(), retained)) {
-            for (cid, _, _) in old {
+        if let Some(boxed) = self
+            .last_successful_re_code
+            .replace(Box::new((pattern.to_owned(), retained)))
+        {
+            for (cid, _, _) in boxed.1 {
                 self.heap.release_id(cid);
             }
         }
@@ -39758,7 +39826,7 @@ impl Vm {
             && self
                 .last_successful_re_code
                 .as_ref()
-                .is_some_and(|(p, _)| p == &rx.pattern);
+                .is_some_and(|b| b.0 == rx.pattern);
         let allow_re_eval = self.current_frame_re_eval_hint()
             || self.is_qr_re_eval_trusted_cold(qr_id, pat_val)
             || reused_empty_re_code;
@@ -41246,9 +41314,14 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
             }
         }
         let defer_depth = self.vm.frames.len();
-        self.vm.defer_local_undo_depths.push(defer_depth);
+        self.vm
+            .defer_local_undo_depths
+            .get_or_insert_with(Box::default)
+            .push(defer_depth);
         let ret = self.vm.call_value(Value::from_heap(cid), call_args, Context::Scalar);
-        self.vm.defer_local_undo_depths.pop();
+        if let Some(v) = self.vm.defer_local_undo_depths.as_mut() {
+            v.pop();
+        }
         match prev_u_pos {
             Some(v) => self.vm.pos_map.insert(u_pos_key, v),
             None => self.vm.pos_map.remove(&u_pos_key),
