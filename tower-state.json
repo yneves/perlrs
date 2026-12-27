@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:51:59.005Z",
-  "seq": 262,
-  "clearances": [
-    {
-      "id": "clr-43d5f6a35b07",
-      "flightId": "sec-08",
-      "flightName": "sec-08",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "e40b1b611bb1d8044bcff6d6abb6b80f4433862d",
-      "zones": [
-        "crates/perlrs-regex-vm/Cargo.toml",
-        "crates/perlrs-regex-vm/src/lib.rs",
-        "crates/perlrs-regex-vm/src/unidata.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:51:59.005Z",
-      "initialAcquiredAtMs": 1798381890522,
-      "renewCount": 3,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:56:59.005Z",
-      "expiresAtMs": 1798383419005,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T14:52:05.448Z",
+  "seq": 263,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -469,6 +445,21 @@
         "scripts/verify-formal.sh"
       ],
       "summary": "Flight sec-13 landed e3524be0 touching zones [proofs/kani/gc_hash_bounds.rs, proofs/kani/ipc_bounds.rs, proofs/kani/value_nanbox.rs, proofs/verus/gc_slot_invariants.rs, proofs/z3/jit_arm64_tv.py, scripts/verify-formal.sh]"
+    },
+    {
+      "id": "ntm-4d1b6574ca",
+      "ts": "2026-12-27T14:52:05.448Z",
+      "kind": "LANDED",
+      "flightId": "sec-08",
+      "headSha": "dcc345a1a42fadbe6aaf63f690317eec0194f7ed",
+      "zones": [
+        "crates/perlrs-regex-vm/Cargo.toml",
+        "crates/perlrs-regex-vm/src/lib.rs",
+        "crates/perlrs-regex-vm/src/unidata.rs",
+        "src/regex_engine.rs",
+        "src/regex_vm.rs"
+      ],
+      "summary": "Flight sec-08 landed dcc345a1 touching zones [crates/perlrs-regex-vm/Cargo.toml, crates/perlrs-regex-vm/src/lib.rs, crates/perlrs-regex-vm/src/unidata.rs, src/regex_engine.rs, src/regex_vm.rs]"
     }
   ],
   "waiters": []
