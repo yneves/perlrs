@@ -2062,7 +2062,7 @@ impl VmHotExt for Vm {
                         }
                         Op::MakeQr { dst, rx_idx } if !heap.has_any_destroy && sub.re_code_subs.is_none() => {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
-                                if !rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4) {
+                                if rx.pattern.is_ascii() {
                                     let id = heap.alloc(HeapObj::Regex(Rc::clone(rx)));
                                     let rv = heap.alloc_ref(id);
                                     heap.release_id(id);
@@ -2683,6 +2683,7 @@ impl VmHotExt for Vm {
                                 && !has_tied_scalars
                                 && !has_overloads
                                 && !has_stash_hashes
+                                && pos_map.is_empty()
                                 && fast_push_elem_by_val(regs, target, key, is_hash, list_buf, heap)
                             {
                                 continue;

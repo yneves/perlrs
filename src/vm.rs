@@ -1112,6 +1112,7 @@ pub struct Vm {
     pub sub_proto_cache: FxHashMap<(SymId, SymId), String>,
     pub require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>)>>>>,
     pub utf8_regex_ids: FxHashSet<(GcId, u32)>,
+    pub eval_utf8_subs: FxHashSet<usize>,
     pub fh_var_labels: FxHashMap<(GcId, u32), String>,
     pub env_hash_id: GcId,
     pub db_sub_active: bool,
@@ -1306,6 +1307,7 @@ impl Vm {
             sub_proto_cache: FxHashMap::default(),
             require_compile_hints: None,
             utf8_regex_ids: FxHashSet::default(),
+            eval_utf8_subs: FxHashSet::default(),
             fh_var_labels: FxHashMap::default(),
             env_hash_id: GcId(u32::MAX),
             db_sub_active: false,
@@ -2395,6 +2397,11 @@ impl Vm {
                 return Err(Self::format_eval_begin_err(e, &eval_name, &eval_begin_lines));
             }
         };
+        if utf8_mode {
+            for sidx in subs_before_eval..self.subs.len() {
+                self.eval_utf8_subs.insert(sidx);
+            }
+        }
         if let Err(e) = self.validate_eval_sub_regexes_cold(subs_before_eval, &eval_name) {
             return Err(e);
         }
@@ -11999,8 +12006,13 @@ impl Vm {
                                 .unwrap_or_default(),
                             _ => Vec::new(),
                         };
+                        let forward_lvalues = self.is_forwarding_lvalue_args_to_call_cold(fid, ip, arr);
                         for x in items {
-                            let dv = self.deref_lvalue_elem(x);
+                            let dv = if forward_lvalues {
+                                x
+                            } else {
+                                self.deref_lvalue_elem(x)
+                            };
                             self.heap.retain(dv);
                             self.list_buf.push(dv);
                         }
@@ -15005,7 +15017,7 @@ impl Vm {
                 if rx.has_code_eval() {
                     let text_s = text_owned
                         .unwrap_or_else(|| tv.to_perl_string(&self.heap, &self.interner).into_owned());
-                    let default_utf8 = self.match_default_is_utf8(&rx, tv, None);
+                    let default_utf8 = self.match_default_is_utf8_in_sub(fid, &rx, tv, None);
                     Self::set_default_match_is_utf8_hook(default_utf8);
                     let res = self.exec_match_with_eval_cold(
                         fidx,
@@ -15034,7 +15046,7 @@ impl Vm {
                     self.set_reg_owned(base, dst, res);
                     return Ok(());
                 }
-                let default_utf8 = self.match_default_is_utf8(&rx, tv, None);
+                let default_utf8 = self.match_default_is_utf8_in_sub(fid, &rx, tv, None);
                 Self::set_default_match_is_utf8_hook(default_utf8);
                 let res = if let Some(ref text) = text_owned {
                     self.exec_match(&rx, text, negated, ctx, pos_info)
@@ -15195,7 +15207,9 @@ impl Vm {
             }
             Op::MakeQr { dst, rx_idx } => {
                 let rx = self.get_or_compile_sub_regex(fid, rx_idx)?;
-                let pat_is_utf8 = rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4);
+                let pat_is_utf8 = rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4)
+                    || (!rx.pattern.is_ascii()
+                        && (self.subs[fid].uses_utf8 || self.eval_utf8_subs.contains(&fid)));
                 let id = self.heap.alloc(HeapObj::Regex(rx));
                 if self.subs[fid].re_code_subs.is_some() {
                     self.attach_qr_code_closures(id, rx_idx as usize, fidx);
@@ -15451,10 +15465,17 @@ impl Vm {
                 .map_err(|e| self.format_regex_compile_err(e));
         }
         if let Some(prop) = rx.deferred_user_props().first() {
-            let msg = format!(
-                "Can't find Unicode property definition \"{}\" in regex; marked by <-- HERE in m/{} <-- HERE / at (eval) line 1.\n",
-                prop, rx.pattern
-            );
+            let msg = if prop.contains("::") {
+                format!(
+                    "Unknown user-defined property name \\p{{{}}} at (eval) line 1.\n",
+                    prop
+                )
+            } else {
+                format!(
+                    "Can't find Unicode property definition \"{}\" in regex; marked by <-- HERE in m/{} <-- HERE / at (eval) line 1.\n",
+                    prop, rx.pattern
+                )
+            };
             return Err(self.format_regex_compile_err(msg));
         }
         Ok(Rc::clone(rx))
@@ -16056,6 +16077,34 @@ impl Vm {
         false
     }
 
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn regex_may_match_empty_hint(rx: &CompiledRegex) -> bool {
+        let pat = rx.pattern.as_bytes();
+        if pat.is_empty() {
+            return true;
+        }
+        for (i, &b) in pat.iter().enumerate() {
+            match b {
+                b'*' | b'?' | b'{' | b'^' | b'$' => return true,
+                b'|' if i == 0
+                    || i + 1 == pat.len()
+                    || matches!(pat[i - 1], b'(' | b'|')
+                    || matches!(pat[i + 1], b')' | b'|') =>
+                {
+                    return true;
+                }
+                b'\\' if i + 1 < pat.len()
+                    && matches!(pat[i + 1], b'b' | b'B' | b'G' | b'A' | b'z' | b'Z' | b'K') =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -16063,11 +16112,12 @@ impl Vm {
         let mut out = Vec::new();
         let has_floating_g = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
         let has_any_g = rx.has_g_anchor() || matches!(&rx.backend, RegexBackend::AnchoredGMini(_));
+        let known_ascii = Some(text.is_ascii());
         while start <= text.len() {
             let Some(m) = (if has_floating_g {
-                rx.find_from_with_gpos_ascii(text, 0, start, None)
+                rx.find_from_with_gpos_ascii(text, 0, start, known_ascii)
             } else {
-                rx.find_from_ascii(text, start, None)
+                rx.find_from_ascii(text, start, known_ascii)
             }) else {
                 break;
             };
@@ -16081,6 +16131,12 @@ impl Vm {
                 if end >= text.len() {
                     break;
                 }
+                if let Some(m2) = find_nonempty_at_cold(rx, text, end) {
+                    let end2 = m2.full_span.1;
+                    out.push(m2);
+                    start = end2;
+                    continue;
+                }
                 let advance_from = end.max(start);
                 if advance_from >= text.len() {
                     break;
@@ -16092,6 +16148,23 @@ impl Vm {
             }
         }
         out
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    fn match_default_is_utf8_in_sub(
+        &self,
+        fid: usize,
+        rx: &CompiledRegex,
+        tv: Value,
+        pv: Option<Value>,
+    ) -> bool {
+        if self.match_default_is_utf8(rx, tv, pv) {
+            return true;
+        }
+        pv.is_none()
+            && !rx.pattern.is_ascii()
+            && (self.subs[fid].uses_utf8 || self.eval_utf8_subs.contains(&fid))
     }
 
     #[inline]
@@ -16150,11 +16223,13 @@ impl Vm {
                 } else {
                     self.last_match_pos.min(text.len())
                 };
-                if start > 0 {
+                if start > 0 || rx.has_g_anchor() || Self::regex_may_match_empty_hint(rx) {
                     Self::find_all_from(rx, text, start)
                 } else {
                     rx.find_all(text)
                 }
+            } else if rx.has_g_anchor() || Self::regex_may_match_empty_hint(rx) {
+                Self::find_all_from(rx, text, 0)
             } else {
                 rx.find_all(text)
             };
@@ -31248,6 +31323,59 @@ impl Vm {
 
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    fn is_forwarding_lvalue_args_to_call_cold(&self, fid: usize, ip: usize, arr: Reg) -> bool {
+        let Some(sub) = self.subs.get(fid) else { return false };
+        let ops = &sub.ops;
+        let mut produced_by_args = false;
+        let scan_start = ip.saturating_sub(64);
+        for j in (scan_start..ip.saturating_sub(1)).rev() {
+            let op = ops[j];
+            if matches!(op, Op::NewArrayFromList { dst } if dst == arr)
+                || matches!(op, Op::LoadArgsArray { dst } if dst == arr)
+                || matches!(
+                    op,
+                    Op::GetGlobalContainer { dst, sigil: GlobalSigil::Array, pkg: SymId::MAIN, name: SymId::UNDERSCORE } if dst == arr
+                )
+            {
+                produced_by_args = true;
+                break;
+            }
+            if Self::op_writes_reg(&op, arr) {
+                return false;
+            }
+        }
+        if !produced_by_args {
+            return false;
+        }
+        let scan_end = (ip + 64).min(ops.len());
+        for &op in &ops[ip..scan_end] {
+            match op {
+                Op::CallNamed { .. }
+                | Op::CallValue { .. }
+                | Op::CallMethod { .. }
+                | Op::CallMethodDyn { .. } => return true,
+                Op::ClearList
+                | Op::AssignListToArray { .. }
+                | Op::AssignListToHash { .. }
+                | Op::NewArrayFromList { .. }
+                | Op::NewArrayRefFromList { .. }
+                | Op::NewHashRefFromList { .. }
+                | Op::ListBufGet { .. }
+                | Op::PopListRaw { .. }
+                | Op::CallBuiltin { .. }
+                | Op::Return { .. }
+                | Op::Jump { .. }
+                | Op::JumpIfTrue { .. }
+                | Op::JumpIfFalse { .. }
+                | Op::JumpIfDefined { .. } => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn is_forwarding_tied_args_to_call_cold(&self, fid: usize, ip: usize, arr: Reg) -> bool {
         let Some(sub) = self.subs.get(fid) else { return false };
         let next_is_call = matches!(
@@ -35500,6 +35628,38 @@ impl crate::regex_vm::ReEvalHook for NonEmptyRetryHook {
     fn commit_mark(&mut self, _undo_mark: usize) {}
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn find_nonempty_at_cold(
+    rx: &CompiledRegex,
+    text: &str,
+    pos: usize,
+) -> Option<crate::regex_engine::MatchResult> {
+    if rx.has_code_eval() || rx.pattern.contains('\x01') {
+        return None;
+    }
+    let mut retry_flags = rx.flags;
+    retry_flags.global = false;
+    let retry_pat = if rx.flags.extended {
+        format!("\\G(?:{}\n)(?(?{{}})|(?!))", rx.pattern)
+    } else {
+        format!("\\G(?:{})(?(?{{}})|(?!))", rx.pattern)
+    };
+    let retry_rx = CompiledRegex::compile_with_eval(&retry_pat, retry_flags, true).ok()?;
+    let mut hook = NonEmptyRetryHook { min_end: pos + 1 };
+    if let Ok((Some(mm), _)) = retry_rx.exec_mini_with_eval(text, pos, &mut hook) {
+        if mm.full_span.0 == pos && mm.full_span.1 > pos {
+            return Some(crate::regex_engine::MatchResult {
+                full_span: mm.full_span,
+                captures: mm.captures,
+                named: mm.named,
+            });
+        }
+    }
+    None
+}
+
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn find_global_nonempty_retry_cold(
@@ -35508,26 +35668,8 @@ pub fn find_global_nonempty_retry_cold(
     start: usize,
     known_ascii: Option<bool>,
 ) -> Option<crate::regex_engine::MatchResult> {
-    if !rx.has_code_eval() && !rx.pattern.contains('\x01') {
-        let mut retry_flags = rx.flags;
-        retry_flags.global = false;
-        let retry_pat = if rx.flags.extended {
-            format!("\\G(?:{}\n)(?(?{{}})|(?!))", rx.pattern)
-        } else {
-            format!("\\G(?:{})(?(?{{}})|(?!))", rx.pattern)
-        };
-        if let Ok(retry_rx) = CompiledRegex::compile_with_eval(&retry_pat, retry_flags, true) {
-            let mut hook = NonEmptyRetryHook { min_end: start + 1 };
-            if let Ok((Some(mm), _)) = retry_rx.exec_mini_with_eval(text, start, &mut hook) {
-                if mm.full_span.0 == start && mm.full_span.1 > start {
-                    return Some(crate::regex_engine::MatchResult {
-                        full_span: mm.full_span,
-                        captures: mm.captures,
-                        named: mm.named,
-                    });
-                }
-            }
-        }
+    if let Some(m) = find_nonempty_at_cold(rx, text, start) {
+        return Some(m);
     }
     if start >= text.len() {
         return None;
