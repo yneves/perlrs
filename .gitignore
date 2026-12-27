@@ -1,4 +1,5 @@
 /target
+/target-*
 /.perl5-tests
 .DS_Store
 examples/*/data/

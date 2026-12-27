@@ -77,7 +77,7 @@
     },
     {
       "id": "ADR-05",
-      "title": "7-Band Profile-Guided Mach-O Orderfile (macos.order)",
+      "title": "7-Band Profile-Guided Mach-O Orderfile (scripts/macos.order)",
       "rationale": "Packs hot interpreter and split/subst routines into bounded __text_boot (15 KB) and __text_hot (63 KB) sections for instruction-cache locality.",
       "rejectedAlternatives": [
         "Default linker object order",
@@ -97,7 +97,7 @@
     }
   ],
   "correspondenceRules": [
-    "Every ADR cites its primary source file in src/ or macos.order.",
+    "Every ADR cites its primary source file in src/ or scripts/macos.order.",
     "Every benchmark and binary-layout figure in web/ derives from scripts/export-web-benchmarks.py.",
     "Every WASM-supported one-liner in web/data/oneliners.json is verified by scripts/verify-wasm.sh."
   ],
@@ -133,7 +133,7 @@
     "src/jit.rs",
     "src/wasm.rs",
     "src/platform.rs",
-    "macos.order",
+    "scripts/macos.order",
     "web/worker.js",
     "web/data/oneliners.json",
     "web/data/benchmarks.json"

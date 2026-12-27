@@ -111,7 +111,7 @@
       "genus": "linker symbol ordering specification",
       "delimitingCharacteristic": "groups hot instruction pages into bounded __text_boot and __text_hot bands from profile-guided runs",
       "intensionalDefinition": "A linker symbol ordering specification that groups hot instruction pages into bounded __text_boot and __text_hot bands from profile-guided runs.",
-      "groundedPath": "macos.order"
+      "groundedPath": "scripts/macos.order"
     },
     {
       "id": "wasm-worker",
@@ -158,7 +158,7 @@
     "src/vm_hot.rs",
     "src/jit.rs",
     "src/regex_engine.rs",
-    "macos.order",
+    "scripts/macos.order",
     "web/worker.js",
     "scripts/parity.sh",
     "benchmarks/boundaries/run.sh"

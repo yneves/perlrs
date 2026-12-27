@@ -372,7 +372,7 @@ Quiet-NaN tag space (high 16 bits):
         </div>
 
         <h3>Measured Mach-O Release Layout (<code>commit 19cae7e</code>)</h3>
-        <p class="measure">A 7-band profile-guided orderfile (<code>macos.order</code>) packs cold compilation and regex parsing paths out of instruction-cache hot pages. Hard budgets keep <code>__text_boot &le; 16,384 B</code> and <code>__text_hot &le; 196,608 B</code>.</p>
+        <p class="measure">A 7-band profile-guided orderfile (<code>scripts/macos.order</code>) packs cold compilation and regex parsing paths out of instruction-cache hot pages. Hard budgets keep <code>__text_boot &le; 16,384 B</code> and <code>__text_hot &le; 196,608 B</code>.</p>
         <div class="table-wrap measure">
           <table>
             <thead>
@@ -512,7 +512,7 @@ Quiet-NaN tag space (high 16 bits):
           <div class="stat-cell">
             <div class="stat-lbl">Z3 ARM64 JIT Proofs</div>
             <div class="stat-val ok-text">23 / 23 UNSAT</div>
-            <div class="stat-desc">Unsigned BitVec translation validation in <code>proofs/jit_arm64_tv.py</code></div>
+            <div class="stat-desc">Unsigned BitVec translation validation in <code>proofs/z3/jit_arm64_tv.py</code></div>
           </div>
           <div class="stat-cell">
             <div class="stat-lbl">vm_hot.rs Unsafe Audit</div>
@@ -821,9 +821,8 @@ $ bash scripts/verify-iso.sh</pre>
               <tr><td><code>proofs/</code> &amp; <code>fuzz/</code></td><td class="dir-desc">Z3 SMT ARM64 JIT translation validation, Verus GC invariants, and <code>diff_perl5</code> libFuzzer target.</td></tr>
               <tr><td><code>research/</code></td><td class="dir-desc">Repeatable corpus redaction pipeline, structured CSV/JSON telemetry, empirical report, IMRaD paper, and zero-leak audit.</td></tr>
               <tr><td><code>docs/design/</code></td><td class="dir-desc">Interactive monograph design variations and subtraction manifest.</td></tr>
-              <tr><td><code>scripts/</code></td><td class="dir-desc"><code>parity.sh</code>, <code>build-wasm.sh</code>, <code>verify-wasm.sh</code>, <code>export-web-benchmarks.py</code>, <code>verify-iso.sh</code>, <code>verify-formal.sh</code>.</td></tr>
-              <tr><td><code>web/</code></td><td class="dir-desc">Static monograph site, <code>data/benchmarks.json</code>, <code>data/research.json</code>, Web Worker host, and compiled <code>pkg/perlrs.wasm</code>.</td></tr>
-              <tr><td><code>macos.order</code></td><td class="dir-desc">7-band profile-guided Mach-O linker orderfile.</td></tr>
+              <tr><td><code>scripts/</code></td><td class="dir-desc"><code>parity.sh</code>, <code>build-wasm.sh</code>, <code>verify-wasm.sh</code>, <code>verify-wasm/</code>, <code>export-web-benchmarks.py</code>, <code>verify-iso.sh</code>, <code>verify-formal.sh</code>, <code>macos.order</code>.</td></tr>
+              <tr><td><code>web/</code></td><td class="dir-desc">Static monograph site, <code>data/benchmarks.json</code>, <code>data/research.json</code>, <code>data/oneliners.json</code>, Web Worker host, and compiled <code>pkg/perlrs.wasm</code>.</td></tr>
             </tbody>
           </table>
         </div>

@@ -106,7 +106,7 @@ Documented failures in the official `517`-file `t/` sweep:
 - **Register bytecode VM (`src/bytecode.rs`, `src/compiler.rs`, `src/vm.rs`, `src/vm_hot.rs`):** Fixed-width `Op <= 16 B`, fused `ForIntStep` loops, `PerlHash::Small`, `MedKeyMap`, and `ArenaStrMap`.
 - **Three-tier regex engine (`src/regex_engine.rs`):** SIMD literal/fast-path matchers, linear-time `regex` engine, and `fancy-regex` fallback for backreferences/lookarounds.
 - **Optional macOS ARM64 loop JIT (`src/jit.rs`):** Enabled on macOS ARM64; all other targets (and `PERLRS_NO_JIT=1`) run the portable bytecode VM.
-- **Mach-O layout (`macos.order`):** 7-band PGO orderfile packing `__text_boot` (`15,152 B <= 16,384 B`) and `__text_hot` (`63,296 B <= 196,608 B`); stripped binary `4,664,080 B`, `dyld_fixups=14,054`.
+- **Mach-O layout (`scripts/macos.order`):** 7-band PGO orderfile packing `__text_boot` (`15,152 B <= 16,384 B`) and `__text_hot` (`63,296 B <= 196,608 B`); stripped binary `4,664,080 B`, `dyld_fixups=14,054`.
 - **WebAssembly runtime (`src/platform.rs`, `src/wasm.rs`, `web/`):** Zero-dependency `wasm32-unknown-unknown` binary (`1.93 MB` gzip) inside a Web Worker with an in-memory `STDIN`/`STDOUT`/`STDERR` sandbox.
 
 ## ISO Standards Compliance

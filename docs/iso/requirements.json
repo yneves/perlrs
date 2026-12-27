@@ -52,7 +52,7 @@
     {
       "id": "REQ-10",
       "statement": "When linking the macOS ARM64 release binary, the hot code sections MUST remain within __text_hot <= 196608 bytes and __text_boot <= 16384 bytes.",
-      "verification": "macos.order"
+      "verification": "scripts/macos.order"
     },
     {
       "id": "REQ-11",
@@ -103,7 +103,7 @@
     "scripts/verify-wasm.sh",
     "scripts/verify-iso.sh",
     "benchmarks/bench.sh",
-    "macos.order",
+    "scripts/macos.order",
     "web/app.js",
     "web/worker.js",
     "web/data/benchmarks.json"
