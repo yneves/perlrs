@@ -10767,7 +10767,11 @@ fn fast_match_regex_dyn_op(
                     }
                 }
             }
-            if !rx.flags.global
+            if matches!(
+                &rx.backend,
+                RegexBackend::FastTrailingNl { start_first_bytes: Some(_), .. }
+                    | RegexBackend::AsciiFast { start_first_bytes: Some(_), .. }
+            ) && !rx.flags.global
                 && !rx.flags.match_once
                 && !rx.flags.preserve_match
                 && !rx.flags.keep_pos
@@ -10844,7 +10848,11 @@ fn fast_match_regex_op(
     ascii_str_cache: &mut Option<(GcId, u32, usize)>,
     bytes_capture_locs: &mut Option<(usize, regex::bytes::CaptureLocations)>,
 ) -> Option<Value> {
-    if !rx.flags.global
+    if matches!(
+        &rx.backend,
+        RegexBackend::FastTrailingNl { start_first_bytes: Some(_), .. }
+            | RegexBackend::AsciiFast { start_first_bytes: Some(_), .. }
+    ) && !rx.flags.global
         && !rx.flags.match_once
         && !rx.flags.preserve_match
         && !rx.flags.keep_pos

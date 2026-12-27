@@ -3672,7 +3672,7 @@ impl Lexer {
                 if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
                     check_regex_pattern_syntax_cold(&pattern, &flags, m_line, open)?;
                 }
-                validate_regex_flags_cold(&flags, RegexFlagsOp::Match, m_line)?;
+                validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Match, m_line)?;
                 if open == '?' {
                     flags.push('?');
                 }
@@ -3696,7 +3696,7 @@ impl Lexer {
                 if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
                     check_regex_pattern_syntax_cold(&pattern, &flags, qr_line, open)?;
                 }
-                validate_regex_flags_cold(&flags, RegexFlagsOp::Qr, qr_line)?;
+                validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Qr, qr_line)?;
                 Ok(TokenKind::Qr(Box::new(RegexTok {
                     pattern,
                     interpolate,
@@ -3722,7 +3722,7 @@ impl Lexer {
                     (r, interpolate)
                 };
                 let flags = self.read_regex_flags();
-                validate_regex_flags_cold(&flags, RegexFlagsOp::Subst, s_line)?;
+                validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Subst, s_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
                         "Using !~ with s///r doesn't make sense at - line {}.",
@@ -3774,7 +3774,7 @@ impl Lexer {
                     self.check_tr_malformed_utf8_cold(replace_start, replace_end, tr_line)?;
                 }
                 let flags = self.read_regex_flags();
-                validate_regex_flags_cold(&flags, RegexFlagsOp::Translit, tr_line)?;
+                validate_regex_flags_cold(&flags, None, RegexFlagsOp::Translit, tr_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
                         "Using !~ with tr///r doesn't make sense at - line {}.",
@@ -4172,7 +4172,7 @@ impl Lexer {
             "m" => {
                 let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let flags = self.read_regex_flags();
-                validate_regex_flags_cold(&flags, RegexFlagsOp::Match, start_line)?;
+                validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Match, start_line)?;
                 Ok(TokenKind::Regex(Box::new(RegexTok {
                     pattern,
                     interpolate: true,
@@ -4183,7 +4183,7 @@ impl Lexer {
             "qr" => {
                 let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let flags = self.read_regex_flags();
-                validate_regex_flags_cold(&flags, RegexFlagsOp::Qr, start_line)?;
+                validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Qr, start_line)?;
                 Ok(TokenKind::Qr(Box::new(RegexTok {
                     pattern,
                     interpolate: true,
@@ -4195,7 +4195,7 @@ impl Lexer {
                 let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let replace = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let flags = self.read_regex_flags();
-                validate_regex_flags_cold(&flags, RegexFlagsOp::Subst, start_line)?;
+                validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Subst, start_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
                         "Using !~ with s///r doesn't make sense at - line {}.",
@@ -4214,7 +4214,7 @@ impl Lexer {
                 let raw_search = self.read_ext_delimited_body_cold(&delim, false, start_line)?;
                 let raw_replace = self.read_ext_delimited_body_cold(&delim, false, start_line)?;
                 let flags = self.read_regex_flags();
-                validate_regex_flags_cold(&flags, RegexFlagsOp::Translit, start_line)?;
+                validate_regex_flags_cold(&flags, None, RegexFlagsOp::Translit, start_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
                         "Using !~ with tr///r doesn't make sense at - line {}.",
@@ -4951,7 +4951,7 @@ impl Lexer {
         if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
             check_regex_pattern_syntax_cold(&pattern, &flags, rx_line, '/')?;
         }
-        validate_regex_flags_cold(&flags, RegexFlagsOp::Match, rx_line)?;
+        validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Match, rx_line)?;
         Ok((pattern, flags))
     }
 
@@ -7100,7 +7100,52 @@ enum RegexFlagsOp {
 #[cold]
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-fn validate_regex_flags_cold(flags: &str, op: RegexFlagsOp, line: u32) -> Result<(), String> {
+fn has_unterminated_regex_switch_cold(pattern: &str) -> bool {
+    if !pattern.contains("(?(") {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut stack: Vec<bool> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if bytes.get(i..i + 3) == Some(b"(?(") {
+                stack.push(true);  // outer switch `(?(`
+                stack.push(false); // inner condition `(`
+                i += 3;
+                continue;
+            }
+            stack.push(false);
+        } else if b == b')' {
+            stack.pop();
+        }
+        i += 1;
+    }
+    stack.into_iter().any(|is_sw| is_sw)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn validate_regex_flags_cold(flags: &str, pattern: Option<&str>, op: RegexFlagsOp, line: u32) -> Result<(), String> {
     if flags.is_empty() {
         return Ok(());
     }
@@ -7170,6 +7215,16 @@ fn validate_regex_flags_cold(flags: &str, op: RegexFlagsOp, line: u32) -> Result
     if errors.is_empty() {
         Ok(())
     } else {
+        if !is_tr {
+            if let Some(pat) = pattern {
+                if has_unterminated_regex_switch_cold(pat) {
+                    errors.push(format!(
+                        "Switch (?(condition)... not terminated in regex; marked by <-- HERE in m/{} <-- HERE / at - line {}.",
+                        pat, line
+                    ));
+                }
+            }
+        }
         Err(errors.join("\n"))
     }
 }
