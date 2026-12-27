@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T05:05:42.877Z",
-  "seq": 37,
-  "clearances": [
-    {
-      "id": "clr-4478658a27f5",
-      "flightId": "push-r8g",
-      "flightName": "push-r8g",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/lexer.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T05:05:42.877Z",
-      "initialAcquiredAtMs": 1798347942877,
-      "renewCount": 0,
-      "ownerPid": 60516,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T05:10:42.877Z",
-      "expiresAtMs": 1798348242877,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T05:05:53.243Z",
+  "seq": 38,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
