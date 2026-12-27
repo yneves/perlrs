@@ -1,0 +1,19 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-research-corpus",
+  "clearanceId": "clr-4385ad65c9ec",
+  "zones": [
+    ".gitignore",
+    "research/scripts",
+    "research/data",
+    "research/report.md",
+    "research/paper.md",
+    "research/REDACTION_AUDIT.md"
+  ],
+  "mapHash": "35fadf23584c329e1ab96ce57c52b871ac28f8420c7cee588f8087e6aebb646f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T14:09:44.975Z"
+}
