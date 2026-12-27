@@ -1,0 +1,5635 @@
+{
+  "total_commits": 324,
+  "total_insertions": 407415,
+  "total_deletions": 101350,
+  "net_loc_delta": 306065,
+  "by_type": {
+    "fix": 131,
+    "feat": 59,
+    "perf": 53,
+    "other": 28,
+    "chore": 17,
+    "test": 11,
+    "parity": 4,
+    "builtins": 4,
+    "compiler": 4,
+    "parser": 2,
+    "lexer": 2,
+    "gc": 2,
+    "cli": 2,
+    "frontend": 2,
+    "wip": 1,
+    "regex": 1,
+    "vm": 1
+  },
+  "by_subsystem_churn": {
+    "vm_compiler": 205684,
+    "regex": 65396,
+    "benchmarks_examples": 58568,
+    "builtins_stdlib": 57943,
+    "lexer_parser": 47153,
+    "build_pgo_ci": 32542,
+    "gc_value": 13606,
+    "cli_platform_wasm": 12066,
+    "tests_scripts": 10964,
+    "jit": 3155,
+    "other": 1268,
+    "docs_specs": 420
+  },
+  "by_subsystem_commits": {
+    "vm_compiler": 168,
+    "builtins_stdlib": 92,
+    "lexer_parser": 86,
+    "regex": 72,
+    "cli_platform_wasm": 61,
+    "gc_value": 46,
+    "tests_scripts": 44,
+    "build_pgo_ci": 33,
+    "other": 25,
+    "benchmarks_examples": 12,
+    "docs_specs": 12,
+    "jit": 12
+  },
+  "hourly_commits": {
+    "2026-12-23 14:00": 1,
+    "2026-12-23 19:00": 1,
+    "2026-12-23 20:00": 5,
+    "2026-12-24 11:00": 4,
+    "2026-12-24 13:00": 1,
+    "2026-12-24 14:00": 1,
+    "2026-12-24 16:00": 2,
+    "2026-12-24 17:00": 1,
+    "2026-12-24 20:00": 1,
+    "2026-12-24 23:00": 1,
+    "2026-12-25 01:00": 3,
+    "2026-12-25 02:00": 1,
+    "2026-12-25 03:00": 1,
+    "2026-12-25 04:00": 1,
+    "2026-12-25 05:00": 1,
+    "2026-12-25 06:00": 1,
+    "2026-12-25 07:00": 1,
+    "2026-12-25 08:00": 1,
+    "2026-12-25 10:00": 1,
+    "2026-12-25 12:00": 1,
+    "2026-12-25 14:00": 1,
+    "2026-12-25 16:00": 1,
+    "2026-12-25 18:00": 1,
+    "2026-12-25 19:00": 1,
+    "2026-12-25 20:00": 1,
+    "2026-12-26 00:00": 1,
+    "2026-12-26 03:00": 1,
+    "2026-12-26 04:00": 14,
+    "2026-12-26 06:00": 1,
+    "2026-12-26 07:00": 4,
+    "2026-12-26 08:00": 11,
+    "2026-12-26 09:00": 4,
+    "2026-12-26 10:00": 21,
+    "2026-12-26 11:00": 19,
+    "2026-12-26 12:00": 22,
+    "2026-12-26 13:00": 18,
+    "2026-12-26 14:00": 13,
+    "2026-12-26 15:00": 14,
+    "2026-12-26 16:00": 10,
+    "2026-12-26 17:00": 3,
+    "2026-12-26 18:00": 5,
+    "2026-12-26 19:00": 8,
+    "2026-12-26 20:00": 16,
+    "2026-12-26 21:00": 21,
+    "2026-12-26 22:00": 13,
+    "2026-12-26 23:00": 17,
+    "2026-12-27 00:00": 11,
+    "2026-12-27 01:00": 6,
+    "2026-12-27 02:00": 13,
+    "2026-12-27 03:00": 5,
+    "2026-12-27 04:00": 7,
+    "2026-12-27 05:00": 4,
+    "2026-12-27 06:00": 4,
+    "2026-12-27 12:00": 2,
+    "2026-12-27 13:00": 1
+  },
+  "commits": [
+    {
+      "hash": "991bc4f904",
+      "timestamp": "2026-12-23T11:25:09-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat: initial perlrs v0.1.0 classic Perl 5 runtime and CLI in Rust",
+      "type": "feat",
+      "scope": "",
+      "files_changed": 22,
+      "insertions": 19316,
+      "deletions": 0,
+      "subsystems": {
+        "other": 201,
+        "build_pgo_ci": 107,
+        "benchmarks_examples": 58,
+        "lexer_parser": 4654,
+        "builtins_stdlib": 3287,
+        "vm_compiler": 7493,
+        "cli_platform_wasm": 356,
+        "gc_value": 1748,
+        "regex": 517,
+        "tests_scripts": 895
+      },
+      "cumulative_net_loc": 19316,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "13d164c5cf",
+      "timestamp": "2026-12-23T16:46:56-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(perlrs): 2x+ faster & lighter Perl 5 runtime, cycle GC, JIT, parity harness, and Round 6 fixes",
+      "type": "feat",
+      "scope": "perlrs",
+      "files_changed": 23,
+      "insertions": 15662,
+      "deletions": 952,
+      "subsystems": {
+        "other": 2,
+        "build_pgo_ci": 2,
+        "docs_specs": 18,
+        "benchmarks_examples": 373,
+        "tests_scripts": 1471,
+        "lexer_parser": 641,
+        "builtins_stdlib": 224,
+        "vm_compiler": 9463,
+        "gc_value": 3695,
+        "jit": 448,
+        "regex": 277
+      },
+      "cumulative_net_loc": 34026,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "3657a1b732",
+      "timestamp": "2026-12-23T17:13:17-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(web): add wasm32 runtime, classic perldoc playground, 25 one-liners, and perlrs repo links",
+      "type": "feat",
+      "scope": "web",
+      "files_changed": 17,
+      "insertions": 2870,
+      "deletions": 48,
+      "subsystems": {
+        "build_pgo_ci": 3,
+        "docs_specs": 3,
+        "tests_scripts": 70,
+        "builtins_stdlib": 142,
+        "cli_platform_wasm": 2640,
+        "other": 5,
+        "vm_compiler": 55
+      },
+      "cumulative_net_loc": 36848,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "cabe5730b0",
+      "timestamp": "2026-12-23T17:18:43-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(web): resolve worker/wasm URLs cleanly, drop HEAD fetch, add favicon & OG tags",
+      "type": "chore",
+      "scope": "web",
+      "files_changed": 3,
+      "insertions": 18,
+      "deletions": 16,
+      "subsystems": {
+        "cli_platform_wasm": 34
+      },
+      "cumulative_net_loc": 36850,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "bcfa6a77e4",
+      "timestamp": "2026-12-23T17:26:26-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore: add MIT license, CI/release workflows, docs, and wasm verifier for v0.1.0",
+      "type": "chore",
+      "scope": "",
+      "files_changed": 11,
+      "insertions": 536,
+      "deletions": 7,
+      "subsystems": {
+        "docs_specs": 173,
+        "build_pgo_ci": 259,
+        "other": 21,
+        "tests_scripts": 90,
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 37379,
+      "primary_subsystem": "build_pgo_ci"
+    },
+    {
+      "hash": "7dfa51b9e8",
+      "timestamp": "2026-12-23T17:49:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(ci): use macos-15-intel for x86_64 macOS CI and release builds",
+      "type": "chore",
+      "scope": "ci",
+      "files_changed": 2,
+      "insertions": 3,
+      "deletions": 3,
+      "subsystems": {
+        "build_pgo_ci": 6
+      },
+      "cumulative_net_loc": 37379,
+      "primary_subsystem": "build_pgo_ci"
+    },
+    {
+      "hash": "ddcb170ac4",
+      "timestamp": "2026-12-23T17:55:44-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(differential): use core JSON::PP instead of CPAN JSON",
+      "type": "test",
+      "scope": "differential",
+      "files_changed": 1,
+      "insertions": 2,
+      "deletions": 2,
+      "subsystems": {
+        "tests_scripts": 4
+      },
+      "cumulative_net_loc": 37379,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "dcf7844a03",
+      "timestamp": "2026-12-24T08:00:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat: release perlrs v0.2.0 \u2014 M1 100%, 25/25 stress suite, C3 MRO, POSIX IPC & security hardening",
+      "type": "feat",
+      "scope": "",
+      "files_changed": 53,
+      "insertions": 38937,
+      "deletions": 5477,
+      "subsystems": {
+        "build_pgo_ci": 10,
+        "docs_specs": 58,
+        "benchmarks_examples": 40,
+        "tests_scripts": 4029,
+        "lexer_parser": 2292,
+        "builtins_stdlib": 5911,
+        "vm_compiler": 22338,
+        "cli_platform_wasm": 1407,
+        "gc_value": 1566,
+        "other": 99,
+        "jit": 11,
+        "regex": 6653
+      },
+      "cumulative_net_loc": 70839,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "2e57b4de2c",
+      "timestamp": "2026-12-24T08:14:51-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(release): switch aarch64-apple-darwin runner from macos-14 to macos-15",
+      "type": "chore",
+      "scope": "release",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 1,
+      "subsystems": {
+        "build_pgo_ci": 2
+      },
+      "cumulative_net_loc": 70839,
+      "primary_subsystem": "build_pgo_ci"
+    },
+    {
+      "hash": "9e0d4d251d",
+      "timestamp": "2026-12-24T08:39:43-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(web): apply lexicon-matrix PERLDOC cleanup and fix stale metrics/blurbs",
+      "type": "chore",
+      "scope": "web",
+      "files_changed": 3,
+      "insertions": 70,
+      "deletions": 67,
+      "subsystems": {
+        "cli_platform_wasm": 137
+      },
+      "cumulative_net_loc": 70842,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "efdebdf7e6",
+      "timestamp": "2026-12-24T08:45:42-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(release): cross-compile aarch64-apple-darwin on macos-15-intel",
+      "type": "chore",
+      "scope": "release",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 1,
+      "subsystems": {
+        "build_pgo_ci": 2
+      },
+      "cumulative_net_loc": 70842,
+      "primary_subsystem": "build_pgo_ci"
+    },
+    {
+      "hash": "7bf4c4054b",
+      "timestamp": "2026-12-24T10:36:14-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(bench,jit,gc): organize benchmarks/, add 20 classics & 20 boundary cliffs, ARM64 F64 JIT, and fix Bacon-Rajan GC UAF",
+      "type": "feat",
+      "scope": "bench,jit,gc",
+      "files_changed": 79,
+      "insertions": 4902,
+      "deletions": 708,
+      "subsystems": {
+        "docs_specs": 17,
+        "benchmarks_examples": 3220,
+        "other": 0,
+        "tests_scripts": 577,
+        "builtins_stdlib": 37,
+        "vm_compiler": 618,
+        "gc_value": 110,
+        "jit": 1013,
+        "lexer_parser": 18
+      },
+      "cumulative_net_loc": 75036,
+      "primary_subsystem": "benchmarks_examples"
+    },
+    {
+      "hash": "a03fbb12ca",
+      "timestamp": "2026-12-24T11:29:24-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(examples): add 5 zero-dependency Y2K Perl web apps and cross-runtime HTTP benchmark harness",
+      "type": "feat",
+      "scope": "examples",
+      "files_changed": 44,
+      "insertions": 20348,
+      "deletions": 0,
+      "subsystems": {
+        "benchmarks_examples": 20348
+      },
+      "cumulative_net_loc": 95384,
+      "primary_subsystem": "benchmarks_examples"
+    },
+    {
+      "hash": "c85bd33f56",
+      "timestamp": "2026-12-24T13:38:37-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Expand 125-workload benchmark suite, ARM64 Float/Int JIT, and GC/VM hardening",
+      "type": "other",
+      "scope": "",
+      "files_changed": 27,
+      "insertions": 5274,
+      "deletions": 548,
+      "subsystems": {
+        "build_pgo_ci": 4,
+        "docs_specs": 30,
+        "benchmarks_examples": 859,
+        "builtins_stdlib": 743,
+        "vm_compiler": 1626,
+        "gc_value": 204,
+        "jit": 1323,
+        "cli_platform_wasm": 91,
+        "regex": 462,
+        "tests_scripts": 480
+      },
+      "cumulative_net_loc": 100110,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "51e8557983",
+      "timestamp": "2026-12-24T13:44:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(release): prepare perlrs v0.3.0 (WASM, playground, changelog, release notes)",
+      "type": "chore",
+      "scope": "release",
+      "files_changed": 7,
+      "insertions": 72,
+      "deletions": 48,
+      "subsystems": {
+        "build_pgo_ci": 12,
+        "docs_specs": 19,
+        "cli_platform_wasm": 89
+      },
+      "cumulative_net_loc": 100134,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "730d5d77a4",
+      "timestamp": "2026-12-24T14:29:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm,regex,io,examples): turn around HTTP/1.1 SSR & lexer throughput and harden 5-runtime parity",
+      "type": "perf",
+      "scope": "vm,regex,io,examples",
+      "files_changed": 42,
+      "insertions": 7962,
+      "deletions": 2678,
+      "subsystems": {
+        "other": 1,
+        "benchmarks_examples": 9584,
+        "gc_value": 6,
+        "cli_platform_wasm": 369,
+        "regex": 573,
+        "vm_compiler": 47,
+        "tests_scripts": 60
+      },
+      "cumulative_net_loc": 105418,
+      "primary_subsystem": "benchmarks_examples"
+    },
+    {
+      "hash": "c6ce3a5e0c",
+      "timestamp": "2026-12-24T17:35:37-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(runtime,regex,examples): 100% perlfunc.pod (249/249), 100% re_tests (1440/1440), 100% examples VM/BuiltinId coverage, and 06-sysmon",
+      "type": "feat",
+      "scope": "runtime,regex,examples",
+      "files_changed": 30,
+      "insertions": 11391,
+      "deletions": 1128,
+      "subsystems": {
+        "build_pgo_ci": 6,
+        "docs_specs": 29,
+        "benchmarks_examples": 1094,
+        "tests_scripts": 498,
+        "lexer_parser": 458,
+        "builtins_stdlib": 3219,
+        "vm_compiler": 2567,
+        "gc_value": 14,
+        "other": 1,
+        "cli_platform_wasm": 30,
+        "regex": 4603
+      },
+      "cumulative_net_loc": 115681,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "4ca298609a",
+      "timestamp": "2026-12-24T20:22:33-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm,compiler,jit,regex): achieve zero-loss benchmarks across all 125 workloads vs perl v5.34.1",
+      "type": "perf",
+      "scope": "vm,compiler,jit,regex",
+      "files_changed": 17,
+      "insertions": 2369,
+      "deletions": 1757,
+      "subsystems": {
+        "build_pgo_ci": 8,
+        "docs_specs": 24,
+        "benchmarks_examples": 142,
+        "builtins_stdlib": 109,
+        "cli_platform_wasm": 93,
+        "vm_compiler": 2959,
+        "other": 339,
+        "jit": 180,
+        "lexer_parser": 261,
+        "regex": 11
+      },
+      "cumulative_net_loc": 116293,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "397855f428",
+      "timestamp": "2026-12-24T22:21:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(benchmarks,vm,gc): add 15 hardcore pure-Perl benchmarks, 50 one-liners, and eliminate GC/substr/sub-call cliffs",
+      "type": "feat",
+      "scope": "benchmarks,vm,gc",
+      "files_changed": 37,
+      "insertions": 8242,
+      "deletions": 787,
+      "subsystems": {
+        "docs_specs": 20,
+        "benchmarks_examples": 2748,
+        "tests_scripts": 32,
+        "lexer_parser": 1368,
+        "builtins_stdlib": 927,
+        "vm_compiler": 3349,
+        "cli_platform_wasm": 378,
+        "gc_value": 177,
+        "jit": 3,
+        "regex": 27
+      },
+      "cumulative_net_loc": 123748,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "7b545f26e7",
+      "timestamp": "2026-12-24T22:24:26-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(ci,docs): update CI WASM job label to 50 one-liners, changelog, and benchmark suite naming",
+      "type": "chore",
+      "scope": "ci,docs",
+      "files_changed": 6,
+      "insertions": 27,
+      "deletions": 14,
+      "subsystems": {
+        "build_pgo_ci": 10,
+        "docs_specs": 25,
+        "benchmarks_examples": 6
+      },
+      "cumulative_net_loc": 123761,
+      "primary_subsystem": "docs_specs"
+    },
+    {
+      "hash": "8918f465ba",
+      "timestamp": "2026-12-24T22:30:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(release): prepare perlrs v0.4.0 (hardcore suite, 50 one-liners, 100% perlfunc & re_tests, WASM)",
+      "type": "chore",
+      "scope": "release",
+      "files_changed": 11,
+      "insertions": 47,
+      "deletions": 29,
+      "subsystems": {
+        "build_pgo_ci": 20,
+        "docs_specs": 4,
+        "builtins_stdlib": 20,
+        "vm_compiler": 25,
+        "lexer_parser": 3,
+        "cli_platform_wasm": 4
+      },
+      "cumulative_net_loc": 123779,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "5b0970c541",
+      "timestamp": "2026-12-24T23:50:33-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Expand Perl 5 t/ parity to 189/517 active (0 crashes, 1440/1440 re_tests)",
+      "type": "other",
+      "scope": "",
+      "files_changed": 14,
+      "insertions": 1322,
+      "deletions": 187,
+      "subsystems": {
+        "build_pgo_ci": 6,
+        "builtins_stdlib": 268,
+        "vm_compiler": 980,
+        "cli_platform_wasm": 19,
+        "gc_value": 16,
+        "lexer_parser": 128,
+        "regex": 68,
+        "tests_scripts": 24
+      },
+      "cumulative_net_loc": 124914,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "f98f64d5a6",
+      "timestamp": "2026-12-25T00:17:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Push Perl 5 t/ parity past 206/517 active (+17 files, 313/517 non-fail)",
+      "type": "other",
+      "scope": "",
+      "files_changed": 8,
+      "insertions": 1293,
+      "deletions": 136,
+      "subsystems": {
+        "lexer_parser": 188,
+        "builtins_stdlib": 445,
+        "vm_compiler": 796,
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 126071,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "a93594cdb2",
+      "timestamp": "2026-12-25T01:05:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "parity: Round 2 -> 222/517 active PASS (+16), t/mro 71/73 (97.3%), 0 crashes",
+      "type": "parity",
+      "scope": "",
+      "files_changed": 14,
+      "insertions": 2033,
+      "deletions": 225,
+      "subsystems": {
+        "tests_scripts": 84,
+        "lexer_parser": 121,
+        "builtins_stdlib": 74,
+        "vm_compiler": 1819,
+        "cli_platform_wasm": 46,
+        "gc_value": 114
+      },
+      "cumulative_net_loc": 127879,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "21886a1191",
+      "timestamp": "2026-12-25T02:17:34-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "parity: Round 3 -> 234/517 active PASS (+12), t/mro 73/73 (100%), 50/50 --assert-2x, 15/15 hardcore faster",
+      "type": "parity",
+      "scope": "",
+      "files_changed": 15,
+      "insertions": 1836,
+      "deletions": 339,
+      "subsystems": {
+        "tests_scripts": 160,
+        "lexer_parser": 354,
+        "builtins_stdlib": 489,
+        "vm_compiler": 1035,
+        "gc_value": 55,
+        "cli_platform_wasm": 12,
+        "regex": 70
+      },
+      "cumulative_net_loc": 129376,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "d5b70d3bda",
+      "timestamp": "2026-12-25T03:30:57-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Round 4 parity & correctness push: 250/517 active t/ (+16), 0 crashes, 1 timeout",
+      "type": "other",
+      "scope": "",
+      "files_changed": 12,
+      "insertions": 1418,
+      "deletions": 307,
+      "subsystems": {
+        "tests_scripts": 81,
+        "builtins_stdlib": 177,
+        "vm_compiler": 1333,
+        "gc_value": 67,
+        "lexer_parser": 24,
+        "regex": 43,
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 130487,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "8ebd7b4b86",
+      "timestamp": "2026-12-25T04:53:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Round 5 parity & verifier-gap push: 267/517 active t/ (+17), 37 skip_all (-70), 0 crashes",
+      "type": "other",
+      "scope": "",
+      "files_changed": 19,
+      "insertions": 1625,
+      "deletions": 199,
+      "subsystems": {
+        "build_pgo_ci": 12,
+        "other": 21,
+        "tests_scripts": 73,
+        "lexer_parser": 192,
+        "builtins_stdlib": 303,
+        "vm_compiler": 1148,
+        "gc_value": 46,
+        "regex": 29,
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 131913,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "bb496407dd",
+      "timestamp": "2026-12-25T05:51:18-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Round 6 parity, verifier-gap closure & 25/25 stress RSS: 277/517 active t/, 0 crashes",
+      "type": "other",
+      "scope": "",
+      "files_changed": 24,
+      "insertions": 6049,
+      "deletions": 4934,
+      "subsystems": {
+        "build_pgo_ci": 51,
+        "other": 72,
+        "regex": 9654,
+        "builtins_stdlib": 145,
+        "vm_compiler": 853,
+        "cli_platform_wasm": 4,
+        "gc_value": 6,
+        "lexer_parser": 94,
+        "tests_scripts": 104
+      },
+      "cumulative_net_loc": 133028,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "02d07d2b89",
+      "timestamp": "2026-12-25T07:07:30-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "parity: Round 7 \u2014 close GAP-18..21 and reach 289/517 active Perl 5.34.1 t/ (+12, 0 regressions)",
+      "type": "parity",
+      "scope": "",
+      "files_changed": 11,
+      "insertions": 1823,
+      "deletions": 214,
+      "subsystems": {
+        "builtins_stdlib": 514,
+        "vm_compiler": 985,
+        "gc_value": 195,
+        "lexer_parser": 108,
+        "regex": 51,
+        "tests_scripts": 184,
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 134637,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "e8c43e89eb",
+      "timestamp": "2026-12-25T09:16:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(parity): Round 8 \u2014 302/517 active PASS (+13), 0 timeouts, 50/50 oneliners faster, close GAP-18..25",
+      "type": "feat",
+      "scope": "parity",
+      "files_changed": 12,
+      "insertions": 3191,
+      "deletions": 679,
+      "subsystems": {
+        "builtins_stdlib": 1370,
+        "vm_compiler": 1800,
+        "cli_platform_wasm": 148,
+        "lexer_parser": 71,
+        "regex": 337,
+        "tests_scripts": 144
+      },
+      "cumulative_net_loc": 137149,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "fd1d4361f4",
+      "timestamp": "2026-12-25T11:50:44-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(parity): Round 9 \u2014 311/517 active PASS (+9), 6/6 bench suites, close GAP-24..29",
+      "type": "feat",
+      "scope": "parity",
+      "files_changed": 14,
+      "insertions": 2552,
+      "deletions": 532,
+      "subsystems": {
+        "build_pgo_ci": 5,
+        "lexer_parser": 280,
+        "builtins_stdlib": 514,
+        "vm_compiler": 1830,
+        "gc_value": 180,
+        "jit": 9,
+        "regex": 122,
+        "tests_scripts": 144
+      },
+      "cumulative_net_loc": 139169,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "1e0b8cda37",
+      "timestamp": "2026-12-25T13:56:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(parity): Round 10 \u2014 323/517 active PASS (+12), 0 timeouts, 6/6 bench suites, close GAP-29..35",
+      "type": "feat",
+      "scope": "parity",
+      "files_changed": 14,
+      "insertions": 2766,
+      "deletions": 602,
+      "subsystems": {
+        "build_pgo_ci": 2,
+        "lexer_parser": 272,
+        "builtins_stdlib": 256,
+        "vm_compiler": 2522,
+        "cli_platform_wasm": 120,
+        "gc_value": 9,
+        "regex": 41,
+        "tests_scripts": 146
+      },
+      "cumulative_net_loc": 141333,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "84e793d8b1",
+      "timestamp": "2026-12-25T15:37:46-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Wave 2 Round 1: close GAP-36..40 and unlock 8 Perl 5.34.1 t/ files (331/517 active PASS)",
+      "type": "other",
+      "scope": "",
+      "files_changed": 11,
+      "insertions": 2560,
+      "deletions": 555,
+      "subsystems": {
+        "lexer_parser": 406,
+        "builtins_stdlib": 354,
+        "cli_platform_wasm": 47,
+        "vm_compiler": 2061,
+        "regex": 95,
+        "tests_scripts": 152
+      },
+      "cumulative_net_loc": 143338,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "1fd2235e2a",
+      "timestamp": "2026-12-25T16:07:32-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "wip: Wave 2 Round 2 foundation (GAP-01/05/06/07 + uni/caller, comp/fold, io/argv)",
+      "type": "wip",
+      "scope": "",
+      "files_changed": 10,
+      "insertions": 781,
+      "deletions": 124,
+      "subsystems": {
+        "builtins_stdlib": 53,
+        "vm_compiler": 666,
+        "gc_value": 19,
+        "lexer_parser": 84,
+        "cli_platform_wasm": 53,
+        "tests_scripts": 30
+      },
+      "cumulative_net_loc": 143995,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "a71021625b",
+      "timestamp": "2026-12-25T17:36:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Wave 2 Round 2: +10 t/ parity (341/517), 517-test adversarial suite, close GAP-01/03/05/06/07",
+      "type": "other",
+      "scope": "",
+      "files_changed": 534,
+      "insertions": 26967,
+      "deletions": 1538,
+      "subsystems": {
+        "build_pgo_ci": 4,
+        "benchmarks_examples": 20096,
+        "other": 4,
+        "tests_scripts": 88,
+        "builtins_stdlib": 3363,
+        "vm_compiler": 1977,
+        "cli_platform_wasm": 1003,
+        "gc_value": 122,
+        "lexer_parser": 872,
+        "regex": 976
+      },
+      "cumulative_net_loc": 169424,
+      "primary_subsystem": "benchmarks_examples"
+    },
+    {
+      "hash": "a668508392",
+      "timestamp": "2026-12-25T21:59:19-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(perlrs): Wave 2 Round 3 \u2014 364/517 parity (+23), 0 false skips, TZ NUL safety, RSS layout & heap tuning",
+      "type": "feat",
+      "scope": "perlrs",
+      "files_changed": 23,
+      "insertions": 21576,
+      "deletions": 5829,
+      "subsystems": {
+        "build_pgo_ci": 2,
+        "other": 122,
+        "lexer_parser": 4208,
+        "builtins_stdlib": 4185,
+        "vm_compiler": 11019,
+        "cli_platform_wasm": 432,
+        "gc_value": 111,
+        "jit": 11,
+        "regex": 7264,
+        "tests_scripts": 51
+      },
+      "cumulative_net_loc": 185171,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "d13f1ba07b",
+      "timestamp": "2026-12-26T00:53:21-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Wave 2 Round 4: 375/517 t/ parity (+11), SvREADONLY/lvalue/threads isolation, Mach-O RSS & regex_vm Unicode scripts",
+      "type": "other",
+      "scope": "",
+      "files_changed": 20,
+      "insertions": 12325,
+      "deletions": 1644,
+      "subsystems": {
+        "build_pgo_ci": 2,
+        "other": 2,
+        "regex": 4191,
+        "tests_scripts": 147,
+        "builtins_stdlib": 2210,
+        "vm_compiler": 4380,
+        "cli_platform_wasm": 358,
+        "gc_value": 401,
+        "lexer_parser": 2278
+      },
+      "cumulative_net_loc": 195852,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "fe5aad56ec",
+      "timestamp": "2026-12-26T01:12:44-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-base): restore regex Unicode tables (GAP-12), widen const pool to u32, fix GAP-13 & GAP-14",
+      "type": "fix",
+      "scope": "r5-base",
+      "files_changed": 11,
+      "insertions": 131,
+      "deletions": 91,
+      "subsystems": {
+        "build_pgo_ci": 2,
+        "other": 2,
+        "builtins_stdlib": 9,
+        "vm_compiler": 176,
+        "jit": 12,
+        "lexer_parser": 8,
+        "regex": 13
+      },
+      "cumulative_net_loc": 195892,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "cc3293fff7",
+      "timestamp": "2026-12-26T01:20:30-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(r5): add differential regression tests for GAP-12, GAP-13, and GAP-14",
+      "type": "test",
+      "scope": "r5",
+      "files_changed": 1,
+      "insertions": 50,
+      "deletions": 0,
+      "subsystems": {
+        "tests_scripts": 50
+      },
+      "cumulative_net_loc": 195942,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "91d9d46c08",
+      "timestamp": "2026-12-26T01:23:18-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane7): cli run/switches, switchd-78586, switchd, runenv, fresh_perl",
+      "type": "fix",
+      "scope": "r5-lane7",
+      "files_changed": 1,
+      "insertions": 206,
+      "deletions": 49,
+      "subsystems": {
+        "cli_platform_wasm": 255
+      },
+      "cumulative_net_loc": 196099,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "c58aea859f",
+      "timestamp": "2026-12-26T01:24:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane10): value/perlfunc_ext inc, 64bitint, form_scope, write, bop",
+      "type": "fix",
+      "scope": "r5-lane10",
+      "files_changed": 2,
+      "insertions": 117,
+      "deletions": 56,
+      "subsystems": {
+        "builtins_stdlib": 88,
+        "gc_value": 85
+      },
+      "cumulative_net_loc": 196160,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "84ebc63239",
+      "timestamp": "2026-12-26T01:26:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane1): lexer charnames, op/lex, uni/parser, uni/variables, op/lc",
+      "type": "fix",
+      "scope": "r5-lane1",
+      "files_changed": 1,
+      "insertions": 490,
+      "deletions": 23,
+      "subsystems": {
+        "lexer_parser": 513
+      },
+      "cumulative_net_loc": 196627,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "86f0cd30fc",
+      "timestamp": "2026-12-26T01:26:36-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane9): regex_engine regex_sets_compat, recompile, reg_mesg, utf8decode",
+      "type": "fix",
+      "scope": "r5-lane9",
+      "files_changed": 1,
+      "insertions": 1030,
+      "deletions": 122,
+      "subsystems": {
+        "regex": 1152
+      },
+      "cumulative_net_loc": 197535,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "bca9967396",
+      "timestamp": "2026-12-26T01:28:41-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane3): threads lexical isolation & ts_lock (GAP-04), Attribute::Handlers, Hash::Util",
+      "type": "fix",
+      "scope": "r5-lane3",
+      "files_changed": 1,
+      "insertions": 840,
+      "deletions": 84,
+      "subsystems": {
+        "builtins_stdlib": 924
+      },
+      "cumulative_net_loc": 198291,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "23f6077518",
+      "timestamp": "2026-12-26T01:29:47-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane2): builtins ver, io/utf8, io/open, filetest, split, pack",
+      "type": "fix",
+      "scope": "r5-lane2",
+      "files_changed": 1,
+      "insertions": 1021,
+      "deletions": 104,
+      "subsystems": {
+        "builtins_stdlib": 1125
+      },
+      "cumulative_net_loc": 199208,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "89a6da13b5",
+      "timestamp": "2026-12-26T01:29:58-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane5): parser signatures, postfixderef, comp/parser, decl-refs, proto",
+      "type": "fix",
+      "scope": "r5-lane5",
+      "files_changed": 1,
+      "insertions": 835,
+      "deletions": 116,
+      "subsystems": {
+        "lexer_parser": 951
+      },
+      "cumulative_net_loc": 199927,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "1e7c3b97c6",
+      "timestamp": "2026-12-26T01:30:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane4): compiler GAP-06 lvalue attrs, do.t, override.t, aassign, attrproto, blocks",
+      "type": "fix",
+      "scope": "r5-lane4",
+      "files_changed": 1,
+      "insertions": 626,
+      "deletions": 17,
+      "subsystems": {
+        "vm_compiler": 643
+      },
+      "cumulative_net_loc": 200536,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "0ed0c3bf02",
+      "timestamp": "2026-12-26T01:32:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane6): vm/gc GAP-06 lvalue tied/keys, inccode-tie, require, range, runlevel, switches",
+      "type": "fix",
+      "scope": "r5-lane6",
+      "files_changed": 2,
+      "insertions": 456,
+      "deletions": 29,
+      "subsystems": {
+        "gc_value": 54,
+        "vm_compiler": 431
+      },
+      "cumulative_net_loc": 200963,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "ab33c71c63",
+      "timestamp": "2026-12-26T01:34:52-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-polish): wire :shared variable attr and require version override dispatch",
+      "type": "fix",
+      "scope": "r5-polish",
+      "files_changed": 1,
+      "insertions": 32,
+      "deletions": 2,
+      "subsystems": {
+        "lexer_parser": 34
+      },
+      "cumulative_net_loc": 200993,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "50edbc5194",
+      "timestamp": "2026-12-26T01:34:34-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-lane8): regex_vm uniprops, UAX29/14 boundaries, and /a flag",
+      "type": "fix",
+      "scope": "r5-lane8",
+      "files_changed": 1,
+      "insertions": 2303,
+      "deletions": 201,
+      "subsystems": {
+        "regex": 2504
+      },
+      "cumulative_net_loc": 203095,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "13755f653f",
+      "timestamp": "2026-12-26T01:49:52-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5-polish): v-string require override dualvar, ts_lock unshared croak, R5 differential test",
+      "type": "fix",
+      "scope": "r5-polish",
+      "files_changed": 3,
+      "insertions": 83,
+      "deletions": 1,
+      "subsystems": {
+        "lexer_parser": 10,
+        "builtins_stdlib": 10,
+        "tests_scripts": 64
+      },
+      "cumulative_net_loc": 203177,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "10b5003d47",
+      "timestamp": "2026-12-26T03:53:16-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r5): native Perl 5.34.1 Unicode 13.0 unidata tables (__TEXT,__const_uni) & Mach-O RSS layout",
+      "type": "feat",
+      "scope": "r5",
+      "files_changed": 14,
+      "insertions": 6230,
+      "deletions": 3830,
+      "subsystems": {
+        "build_pgo_ci": 2,
+        "other": 2,
+        "regex": 2903,
+        "builtins_stdlib": 261,
+        "vm_compiler": 4850,
+        "jit": 2,
+        "lexer_parser": 2029,
+        "tests_scripts": 11
+      },
+      "cumulative_net_loc": 205577,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "0ea573abd1",
+      "timestamp": "2026-12-26T04:06:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5): resolve 7 parity regressions (chdir/chr/hash/numconvert/reset/reg_fold/lex_utf8) and 1440/1440 re_tests",
+      "type": "fix",
+      "scope": "r5",
+      "files_changed": 6,
+      "insertions": 102,
+      "deletions": 5,
+      "subsystems": {
+        "builtins_stdlib": 22,
+        "vm_compiler": 75,
+        "regex": 10,
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 205674,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "d83e6b1b77",
+      "timestamp": "2026-12-26T04:19:26-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(r5): isolate cold helpers and align preprocess_perl_pattern in __text_regex for 25/25 Stress RSS",
+      "type": "perf",
+      "scope": "r5",
+      "files_changed": 3,
+      "insertions": 59,
+      "deletions": 28,
+      "subsystems": {
+        "vm_compiler": 52,
+        "regex": 35
+      },
+      "cumulative_net_loc": 205705,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "4d0f8a595f",
+      "timestamp": "2026-12-26T04:26:38-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r5): restore -T taint check on write open() for 517/517 adversarial parity",
+      "type": "fix",
+      "scope": "r5",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 1,
+      "subsystems": {
+        "builtins_stdlib": 2
+      },
+      "cumulative_net_loc": 205705,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "98564fdeaf",
+      "timestamp": "2026-12-26T04:34:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(wasm): rebuild web/pkg/perlrs.wasm for Wave 2 Round 5",
+      "type": "chore",
+      "scope": "wasm",
+      "files_changed": 1,
+      "insertions": 0,
+      "deletions": 0,
+      "subsystems": {
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 205705,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "6cf78ffb75",
+      "timestamp": "2026-12-26T05:00:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R6 Lane 1 (lexer): fix GAP-15 stmt blocks, op/lex.t 36/36, Perl 5.34.1 XID tables, raw attr params, regex $| anchor",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 840,
+      "deletions": 47,
+      "subsystems": {
+        "lexer_parser": 887
+      },
+      "cumulative_net_loc": 206498,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "ec9a08be78",
+      "timestamp": "2026-12-26T05:00:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r6-lane7): cli BEGIN/CHECK/INIT abort footers, PERL5DB CopLINE=0 warn, No DB::DB check, env shebang",
+      "type": "fix",
+      "scope": "r6-lane7",
+      "files_changed": 1,
+      "insertions": 341,
+      "deletions": 19,
+      "subsystems": {
+        "cli_platform_wasm": 360
+      },
+      "cumulative_net_loc": 206820,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "79b0d198ae",
+      "timestamp": "2026-12-26T05:00:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "regex_engine: GAP-17 Is_*=val uniprops, wildcard (?aa)/(?-s), false POSIX ranges, tr///c complement indexing",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 184,
+      "deletions": 39,
+      "subsystems": {
+        "regex": 223
+      },
+      "cumulative_net_loc": 206965,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "a393d9fc8d",
+      "timestamp": "2026-12-26T05:00:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(value,perlfunc_ext): regex-cell ref stringification, DualVar exact i128, and Perl 5 formline parity",
+      "type": "fix",
+      "scope": "value,perlfunc_ext",
+      "files_changed": 2,
+      "insertions": 133,
+      "deletions": 66,
+      "subsystems": {
+        "builtins_stdlib": 144,
+        "gc_value": 55
+      },
+      "cumulative_net_loc": 207032,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "a96f1d4de2",
+      "timestamp": "2026-12-26T05:01:38-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r6-lane3): GAP-04 threads::shared lock scoping, POSIX::_exit, attributes & Attribute::Handlers",
+      "type": "fix",
+      "scope": "r6-lane3",
+      "files_changed": 1,
+      "insertions": 467,
+      "deletions": 49,
+      "subsystems": {
+        "builtins_stdlib": 516
+      },
+      "cumulative_net_loc": 207450,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "5674e09c2e",
+      "timestamp": "2026-12-26T05:02:41-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "builtins: fix utf8decode multi-warnings, bytes casefold, exec fds/ENV, stat /array, substr ref/overload, and tie/tiehandle ops",
+      "type": "builtins",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 542,
+      "deletions": 113,
+      "subsystems": {
+        "builtins_stdlib": 655
+      },
+      "cumulative_net_loc": 207879,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "313a92cd98",
+      "timestamp": "2026-12-26T05:02:52-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r6-lane8): add 20 Perl 5.34.1 Unicode 13.0 properties (Hyphen, Age/Present_In, CCC, Bc, Dt, Ea, Bpt, Jg, Jt, InSC, InPC, Hst, Nt, NF*QC, Identifier_Type/Status), bare scx scripts, and packed __const_uni aliases",
+      "type": "feat",
+      "scope": "r6-lane8",
+      "files_changed": 2,
+      "insertions": 2105,
+      "deletions": 8,
+      "subsystems": {
+        "regex": 2113
+      },
+      "cumulative_net_loc": 209976,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "5a91350521",
+      "timestamp": "2026-12-26T05:03:58-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "compiler: R6 Lane 4 - decl-refs/hashassign/aassign 100% pass, lvref +25, do FREETMPS, GAP-04 lock guard",
+      "type": "compiler",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 1009,
+      "deletions": 64,
+      "subsystems": {
+        "vm_compiler": 1073
+      },
+      "cumulative_net_loc": 210921,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "40c3a00bc0",
+      "timestamp": "2026-12-26T05:05:02-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "parser: fix GAP-16 eval __PACKAGE__ attrs, proto checks/warnings, binding LHS, switch when, sort CORE::",
+      "type": "parser",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 819,
+      "deletions": 26,
+      "subsystems": {
+        "lexer_parser": 845
+      },
+      "cumulative_net_loc": 211714,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "f7782940b5",
+      "timestamp": "2026-12-26T05:06:31-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R6 Lane 6 (VM): 100% comp/require, comp/retainedlines, run/switches + range/pos/runlevel/require_errors/subst parity",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 647,
+      "deletions": 55,
+      "subsystems": {
+        "vm_compiler": 702
+      },
+      "cumulative_net_loc": 212306,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "016ec5fbee",
+      "timestamp": "2026-12-26T05:07:57-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(r6): add Round 6 GAP-04/15/16/17 differential suite and guard state var attr init once",
+      "type": "test",
+      "scope": "r6",
+      "files_changed": 2,
+      "insertions": 208,
+      "deletions": 3,
+      "subsystems": {
+        "lexer_parser": 82,
+        "tests_scripts": 129
+      },
+      "cumulative_net_loc": 212511,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "ed14fa916e",
+      "timestamp": "2026-12-26T06:16:08-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf+fix: split perlrs-vm/perlrs-vm-hot, isolate text sections, add sort fast path, fix R6 regressions",
+      "type": "other",
+      "scope": "",
+      "files_changed": 22,
+      "insertions": 22350,
+      "deletions": 21911,
+      "subsystems": {
+        "build_pgo_ci": 48,
+        "other": 189,
+        "regex": 152,
+        "builtins_stdlib": 67,
+        "cli_platform_wasm": 5,
+        "vm_compiler": 43607,
+        "gc_value": 130,
+        "lexer_parser": 63
+      },
+      "cumulative_net_loc": 212950,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "c8cf013989",
+      "timestamp": "2026-12-26T06:31:16-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf: move hot frame/match/list/builtin paths to perlrs-vm-hot (opt-level=2) and skip unused match-var saves",
+      "type": "perf",
+      "scope": "",
+      "files_changed": 4,
+      "insertions": 2286,
+      "deletions": 2057,
+      "subsystems": {
+        "build_pgo_ci": 8,
+        "builtins_stdlib": 7,
+        "vm_compiler": 4328
+      },
+      "cumulative_net_loc": 213179,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "798fe21b83",
+      "timestamp": "2026-12-26T06:33:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf: tune perlrs-vm-hot to opt-level=s so __text_hot stays under 12 pages for 50/50 Core 50 RSS",
+      "type": "perf",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 1,
+      "subsystems": {
+        "build_pgo_ci": 2
+      },
+      "cumulative_net_loc": 213179,
+      "primary_subsystem": "build_pgo_ci"
+    },
+    {
+      "hash": "07bddbdd82",
+      "timestamp": "2026-12-26T06:40:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(wasm): rebuild web/pkg/perlrs.wasm for Wave 2 Round 6",
+      "type": "chore",
+      "scope": "wasm",
+      "files_changed": 1,
+      "insertions": 0,
+      "deletions": 0,
+      "subsystems": {
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 213179,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "75612affde",
+      "timestamp": "2026-12-26T07:18:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "lexer: filetest _, #line/heredoc lines, !~ tr/s///r, escapes, ext delim, EOF %",
+      "type": "lexer",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 426,
+      "deletions": 39,
+      "subsystems": {
+        "lexer_parser": 465
+      },
+      "cumulative_net_loc": 213566,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "adfd5a3d05",
+      "timestamp": "2026-12-26T07:18:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R7 Lane 2 (builtins): filetest -l _/-T _, each insert warn/alias, tiehandle read/sysread, tie errors/vec/OFS, pack/unpack neutrality & .@!u%",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 1268,
+      "deletions": 211,
+      "subsystems": {
+        "builtins_stdlib": 1479
+      },
+      "cumulative_net_loc": 214623,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "d20077ed01",
+      "timestamp": "2026-12-26T07:18:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R7 Lane 3: close GAP-18 threads::join list-context & stdlib attrs/overload fixes",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 134,
+      "deletions": 22,
+      "subsystems": {
+        "builtins_stdlib": 156
+      },
+      "cumulative_net_loc": 214735,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "80ef44dda0",
+      "timestamp": "2026-12-26T07:18:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R7 Lane 4 (compiler): range slice LHS, map RO alias, proto/signature parity, given/when switch & map deref",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 655,
+      "deletions": 170,
+      "subsystems": {
+        "vm_compiler": 825
+      },
+      "cumulative_net_loc": 215220,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "09af8b02bb",
+      "timestamp": "2026-12-26T07:18:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "parser: gate feature 'fc', fix attrproto/do/threads/deref-decl, add lexical subs",
+      "type": "parser",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 551,
+      "deletions": 43,
+      "subsystems": {
+        "lexer_parser": 594
+      },
+      "cumulative_net_loc": 215728,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "439d02b280",
+      "timestamp": "2026-12-26T07:18:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R7 Lane 6: Close GAP-19 speed dominance (1.12x-1.16x), shrink __text_hot <= 196KB, 0-byte ObjHeader flags, VM/GC parity fixes",
+      "type": "other",
+      "scope": "",
+      "files_changed": 3,
+      "insertions": 1364,
+      "deletions": 424,
+      "subsystems": {
+        "gc_value": 234,
+        "vm_compiler": 1554
+      },
+      "cumulative_net_loc": 216668,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "0e99d7b53a",
+      "timestamp": "2026-12-26T07:18:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r7-lane7): normalize -M/-m %INC dot paths, unshift shebang -I, and -c BEGIN/CHECK abort footers",
+      "type": "fix",
+      "scope": "r7-lane7",
+      "files_changed": 1,
+      "insertions": 159,
+      "deletions": 3,
+      "subsystems": {
+        "cli_platform_wasm": 162
+      },
+      "cumulative_net_loc": 216824,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "53ed25ffc8",
+      "timestamp": "2026-12-26T07:18:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "regex-vm/unidata: EXT_UTF8 sentinel decoding, _Perl_IDStart/_Perl_IDCont, and runtime /d charset mode",
+      "type": "other",
+      "scope": "",
+      "files_changed": 2,
+      "insertions": 827,
+      "deletions": 145,
+      "subsystems": {
+        "regex": 972
+      },
+      "cumulative_net_loc": 217506,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "8591be68e3",
+      "timestamp": "2026-12-26T07:18:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "regex_engine: pure static (??{})/noop/cond folding + deprecated uniprop & strict POSIX range helpers",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 1191,
+      "deletions": 58,
+      "subsystems": {
+        "regex": 1249
+      },
+      "cumulative_net_loc": 218639,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "01ff69fcb9",
+      "timestamp": "2026-12-26T07:18:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(value,perlfunc_ext): 64-bit NV/IV/UV & WeakRef coercions, ASCII ws, Latin-1 crypt, and formline parity",
+      "type": "fix",
+      "scope": "value,perlfunc_ext",
+      "files_changed": 2,
+      "insertions": 236,
+      "deletions": 80,
+      "subsystems": {
+        "builtins_stdlib": 158,
+        "gc_value": 158
+      },
+      "cumulative_net_loc": 218795,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "671fcec1fb",
+      "timestamp": "2026-12-26T07:24:05-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r7): wire GAP-20 re/strict, deprecated uniprop warnings, EXT_UTF8 escapes, IndexDelete list & consolidated R7 tests",
+      "type": "feat",
+      "scope": "r7",
+      "files_changed": 6,
+      "insertions": 183,
+      "deletions": 21,
+      "subsystems": {
+        "vm_compiler": 69,
+        "lexer_parser": 28,
+        "regex": 12,
+        "tests_scripts": 95
+      },
+      "cumulative_net_loc": 218957,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "38bc877c73",
+      "timestamp": "2026-12-26T07:44:27-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(builtins): tie AUTOLOAD, pack/unpack 'w' bigints/floats, unpack use-bytes, and __text_cold hygiene",
+      "type": "fix",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 241,
+      "deletions": 14,
+      "subsystems": {
+        "builtins_stdlib": 255
+      },
+      "cumulative_net_loc": 219184,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "3d7a184ab8",
+      "timestamp": "2026-12-26T07:44:27-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): preserve undefined stub semantics for prototyped SubDecl and cold-section hygiene",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 196,
+      "deletions": 62,
+      "subsystems": {
+        "vm_compiler": 258
+      },
+      "cumulative_net_loc": 219318,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "dbf57aaa1f",
+      "timestamp": "2026-12-26T07:44:27-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "lexer: stat/lstat _, script_run charnames, Perl 5.30 $#/$* croaks, 64-bit UV literals & __text_cold hygiene",
+      "type": "lexer",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 311,
+      "deletions": 127,
+      "subsystems": {
+        "lexer_parser": 438
+      },
+      "cumulative_net_loc": 219502,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "e7eac3d543",
+      "timestamp": "2026-12-26T07:44:27-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(regex): isolate cold/regex helpers out of startup __TEXT,__text (-15.8KB)",
+      "type": "perf",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 31,
+      "deletions": 0,
+      "subsystems": {
+        "regex": 31
+      },
+      "cumulative_net_loc": 219533,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "8b6fb34046",
+      "timestamp": "2026-12-26T07:44:27-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(parser): R8 Lane F fixes (goto sub, open m, global-in-my, EOF bracket err, overload::constant, ** / %%)",
+      "type": "feat",
+      "scope": "parser",
+      "files_changed": 1,
+      "insertions": 112,
+      "deletions": 16,
+      "subsystems": {
+        "lexer_parser": 128
+      },
+      "cumulative_net_loc": 219629,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "bfbae06c41",
+      "timestamp": "2026-12-26T07:44:28-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(stdlib,cli): inccode 85/85, ucd_all_casefolds perl_fc, re::is_regexp, Config $^X, -D warning, lazy re.pm %INC",
+      "type": "fix",
+      "scope": "stdlib,cli",
+      "files_changed": 2,
+      "insertions": 195,
+      "deletions": 42,
+      "subsystems": {
+        "cli_platform_wasm": 103,
+        "builtins_stdlib": 134
+      },
+      "cumulative_net_loc": 219782,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "a150420862",
+      "timestamp": "2026-12-26T07:44:28-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(gc,intern): GAP-04 Send HeapSnapshot, Interner snapshots, and io/utf8 tracking fixes",
+      "type": "feat",
+      "scope": "gc,intern",
+      "files_changed": 2,
+      "insertions": 858,
+      "deletions": 27,
+      "subsystems": {
+        "gc_value": 804,
+        "other": 81
+      },
+      "cumulative_net_loc": 220613,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "080f7e7bfc",
+      "timestamp": "2026-12-26T07:44:57-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm,vm_hot): taint propagation, tiehandle list return, subst_amp retry, regex_sets Value::FALSE, and __text_hot <= 193KB",
+      "type": "fix",
+      "scope": "vm,vm_hot",
+      "files_changed": 2,
+      "insertions": 860,
+      "deletions": 379,
+      "subsystems": {
+        "vm_compiler": 1239
+      },
+      "cumulative_net_loc": 221094,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "835b4dac9d",
+      "timestamp": "2026-12-26T07:56:09-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(r7): move startup/OO/list-return helpers out of __text_cold and add ASCII read_line_into fast path",
+      "type": "perf",
+      "scope": "r7",
+      "files_changed": 5,
+      "insertions": 39,
+      "deletions": 34,
+      "subsystems": {
+        "vm_compiler": 46,
+        "gc_value": 23,
+        "lexer_parser": 4
+      },
+      "cumulative_net_loc": 221099,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "31964f5bd4",
+      "timestamp": "2026-12-26T07:59:21-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(r7): isolate startup/OO/list-return helpers into dedicated __text_boot Mach-O section",
+      "type": "perf",
+      "scope": "r7",
+      "files_changed": 2,
+      "insertions": 16,
+      "deletions": 16,
+      "subsystems": {
+        "vm_compiler": 32
+      },
+      "cumulative_net_loc": 221099,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "c2bc252014",
+      "timestamp": "2026-12-26T08:01:46-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(r7): fit __text_boot under 16KB page and add in-place SmallStr split fast path for -n -a",
+      "type": "perf",
+      "scope": "r7",
+      "files_changed": 2,
+      "insertions": 53,
+      "deletions": 5,
+      "subsystems": {
+        "vm_compiler": 58
+      },
+      "cumulative_net_loc": 221147,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "88d3e5cdaa",
+      "timestamp": "2026-12-26T08:04:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(r7): outline ConcatRange/AppendConcatRange out of __text_hot and fold taint check into has_overloads",
+      "type": "perf",
+      "scope": "r7",
+      "files_changed": 1,
+      "insertions": 116,
+      "deletions": 147,
+      "subsystems": {
+        "vm_compiler": 263
+      },
+      "cumulative_net_loc": 221116,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "8dbf3503ae",
+      "timestamp": "2026-12-26T08:18:31-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm_hot): R8 Lane 4 hot-loop parity for split truncation, bitwise overloads, utf8 readline, and @ISA guards",
+      "type": "fix",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 38,
+      "deletions": 19,
+      "subsystems": {
+        "vm_compiler": 57
+      },
+      "cumulative_net_loc": 221135,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "12ff91c313",
+      "timestamp": "2026-12-26T08:21:16-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "gc: PerlHash seed/perturb parity, GlobObj.format slot, and FORMAT/LVALUE/VSTRING reftypes",
+      "type": "gc",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 714,
+      "deletions": 65,
+      "subsystems": {
+        "gc_value": 779
+      },
+      "cumulative_net_loc": 221784,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "e3002957ce",
+      "timestamp": "2026-12-26T08:22:33-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(regex-vm): re-export set_default_match_is_utf8 for R8 Wire #2",
+      "type": "chore",
+      "scope": "regex-vm",
+      "files_changed": 1,
+      "insertions": 2,
+      "deletions": 1,
+      "subsystems": {
+        "regex": 3
+      },
+      "cumulative_net_loc": 221785,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "4b66a527ec",
+      "timestamp": "2026-12-26T08:27:19-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm_hot): R9 Lane 4 unsigned 64-bit shift bounds and overflow bailout in Op::Shl/Op::Shr",
+      "type": "fix",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 13,
+      "deletions": 9,
+      "subsystems": {
+        "vm_compiler": 22
+      },
+      "cumulative_net_loc": 221789,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "011a75f01a",
+      "timestamp": "2026-12-26T08:29:52-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm_hot): bail empty m// and s/// patterns to vm.rs for last-successful-regex reuse",
+      "type": "fix",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 2,
+      "deletions": 2,
+      "subsystems": {
+        "vm_compiler": 4
+      },
+      "cumulative_net_loc": 221789,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "f79ed372de",
+      "timestamp": "2026-12-26T08:33:19-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(bytecode): add Send CompiledSubSnapshot for GAP-04 threads and is_method flag",
+      "type": "feat",
+      "scope": "bytecode",
+      "files_changed": 1,
+      "insertions": 144,
+      "deletions": 0,
+      "subsystems": {
+        "vm_compiler": 144
+      },
+      "cumulative_net_loc": 221933,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "5d3ea7e82e",
+      "timestamp": "2026-12-26T08:35:58-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(value): add perl_str_bitwise_checked with Perl 5.34 >0xFF error parity for op/bop.t",
+      "type": "feat",
+      "scope": "value",
+      "files_changed": 1,
+      "insertions": 21,
+      "deletions": 0,
+      "subsystems": {
+        "gc_value": 21
+      },
+      "cumulative_net_loc": 221954,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "9df642ee25",
+      "timestamp": "2026-12-26T08:35:42-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(builtins): R8 Lane 2 builtins parity (chomp/chop ref+tie+overload, syswrite/pack overload, lc/fc/uc locale, taint propagation, print uninit var, lazy formline/write, gv/CORE_PROTOS, select4/substr/sysread tie, hex/oct u64)",
+      "type": "fix",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 2115,
+      "deletions": 504,
+      "subsystems": {
+        "builtins_stdlib": 2619
+      },
+      "cumulative_net_loc": 223565,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "3e09045391",
+      "timestamp": "2026-12-26T08:36:11-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R8 Lane 7: Regex engine/VM parity (deferred Is*/In*, strict mode, regcomp croaks, illegal :: props, useless (?c/g/o) warnings, set_default_match_is_utf8 re-export)",
+      "type": "other",
+      "scope": "",
+      "files_changed": 2,
+      "insertions": 1531,
+      "deletions": 217,
+      "subsystems": {
+        "regex": 1748
+      },
+      "cumulative_net_loc": 224879,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "c782b1ed13",
+      "timestamp": "2026-12-26T08:37:37-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm_hot): guard fast_chomp_builtin on !has_tied_scalars && !has_overloads",
+      "type": "fix",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 6,
+      "deletions": 1,
+      "subsystems": {
+        "vm_compiler": 7
+      },
+      "cumulative_net_loc": 224884,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "b3803b4060",
+      "timestamp": "2026-12-26T08:37:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R8 Lane 1 compiler parity fixes (lexical utf8, closure hoisting, delete local, /r, split, stat, tie, foreach, do/switch/script_run)",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 780,
+      "deletions": 84,
+      "subsystems": {
+        "vm_compiler": 864
+      },
+      "cumulative_net_loc": 225580,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "13aa011dc6",
+      "timestamp": "2026-12-26T08:38:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r8-lane8): frontend lexer/parser diagnostics, format parity, refaliasing, and unicode charname/sentinel fixes",
+      "type": "feat",
+      "scope": "r8-lane8",
+      "files_changed": 3,
+      "insertions": 930,
+      "deletions": 77,
+      "subsystems": {
+        "lexer_parser": 1000,
+        "builtins_stdlib": 7
+      },
+      "cumulative_net_loc": 226433,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "e81b462c61",
+      "timestamp": "2026-12-26T08:38:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): R8 Lane 3 VM parity (+1,130 tests across signatures/open/utf8/stat/64bitint/sort/smartmatch/method/local/substr/gv/anyof)",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 2530,
+      "deletions": 253,
+      "subsystems": {
+        "vm_compiler": 2783
+      },
+      "cumulative_net_loc": 228710,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "2c8e5d9c52",
+      "timestamp": "2026-12-26T08:38:52-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r8-lane5): GAP-04 concurrent OS threads, SharedStore, UserPropRegistry, and CLI/stdlib parity",
+      "type": "feat",
+      "scope": "r8-lane5",
+      "files_changed": 2,
+      "insertions": 4419,
+      "deletions": 646,
+      "subsystems": {
+        "cli_platform_wasm": 408,
+        "builtins_stdlib": 4657
+      },
+      "cumulative_net_loc": 232483,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "897dd2ff9c",
+      "timestamp": "2026-12-26T08:44:54-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(integration): wire R8 cross-lane hooks (Wire #2 default_match_is_utf8, useless (?c/g/o) warnings, regex err file/line, -W local guard, SnapCompiledSub::is_method)",
+      "type": "feat",
+      "scope": "integration",
+      "files_changed": 3,
+      "insertions": 78,
+      "deletions": 5,
+      "subsystems": {
+        "vm_compiler": 80,
+        "builtins_stdlib": 3
+      },
+      "cumulative_net_loc": 232556,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "dde8da311d",
+      "timestamp": "2026-12-26T08:53:02-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(regex): R9 Lane 7 last_closed_capture ($^N), regmark/regerror, and reg_mesg.t strict fixes",
+      "type": "feat",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 1152,
+      "deletions": 84,
+      "subsystems": {
+        "regex": 1236
+      },
+      "cumulative_net_loc": 233624,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "223f72542c",
+      "timestamp": "2026-12-26T08:55:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(gc): preserve raw invalid UTF-8 bytes as 0xDC80..=0xDCFF sentinels on :utf8 reads (t/io/utf8.t 62/62)",
+      "type": "fix",
+      "scope": "gc",
+      "files_changed": 1,
+      "insertions": 62,
+      "deletions": 18,
+      "subsystems": {
+        "gc_value": 80
+      },
+      "cumulative_net_loc": 233668,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "359c528484",
+      "timestamp": "2026-12-26T09:01:10-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R9 Lane 2: builtins parity (croak, tie, lexsub proto, write, pack/unpack + R8 regression fixes)",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 905,
+      "deletions": 161,
+      "subsystems": {
+        "builtins_stdlib": 1066
+      },
+      "cumulative_net_loc": 234412,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "be3af19c94",
+      "timestamp": "2026-12-26T09:05:31-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(parity): raise per-file sweep timeout to 35s for 9s-sleep io/through.t and 38k-eval uniprops",
+      "type": "chore",
+      "scope": "parity",
+      "files_changed": 1,
+      "insertions": 4,
+      "deletions": 2,
+      "subsystems": {
+        "tests_scripts": 6
+      },
+      "cumulative_net_loc": 234414,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "9f1957fa2e",
+      "timestamp": "2026-12-26T09:06:22-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r9-lane8): frontend parity (proto 100%, base/lex 100%, croak +36, lexsub/sub/tie/fresh_perl/uni)",
+      "type": "feat",
+      "scope": "r9-lane8",
+      "files_changed": 2,
+      "insertions": 1061,
+      "deletions": 89,
+      "subsystems": {
+        "lexer_parser": 1150
+      },
+      "cumulative_net_loc": 235386,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "ad38ddc3de",
+      "timestamp": "2026-12-26T09:07:44-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R9 Lane 1 compiler parity (+4,490+ tests: pack ^R, strict utf8/F, eval_env, const-optree, ref/pos/bytes, ^N, croaks, stat -t, R8 regression fixes)",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 1549,
+      "deletions": 82,
+      "subsystems": {
+        "vm_compiler": 1631
+      },
+      "cumulative_net_loc": 236853,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "5a72cd0319",
+      "timestamp": "2026-12-26T09:08:57-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): separate warn_flags::AMBIGUOUS (1<<25) from REGEXP (1<<24) and remove legacy INC local guard",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 2,
+      "insertions": 4,
+      "deletions": 3,
+      "subsystems": {
+        "vm_compiler": 7
+      },
+      "cumulative_net_loc": 236854,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "a28a417b79",
+      "timestamp": "2026-12-26T09:12:42-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm_hot): bail Op::ArrayGetImm and Op::IndexGet on HeapObj::LvalueElem aliases (fixes 14 reg_mesg.t Internal errors)",
+      "type": "fix",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 8,
+      "deletions": 2,
+      "subsystems": {
+        "vm_compiler": 10
+      },
+      "cumulative_net_loc": 236860,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "9f5eeeab42",
+      "timestamp": "2026-12-26T09:13:11-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(bytecode): add warn_flags DIGIT, REGEX_SETS_OFF, UNIPROP_WILDCARDS_OFF for regex compile warnings",
+      "type": "feat",
+      "scope": "bytecode",
+      "files_changed": 1,
+      "insertions": 9,
+      "deletions": 3,
+      "subsystems": {
+        "vm_compiler": 12
+      },
+      "cumulative_net_loc": 236866,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "6e31212dd7",
+      "timestamp": "2026-12-26T09:18:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(bytecode): add warn_flags IMPRECISION and IMPRECISION_OFF for op/inc.t",
+      "type": "feat",
+      "scope": "bytecode",
+      "files_changed": 1,
+      "insertions": 4,
+      "deletions": 1,
+      "subsystems": {
+        "vm_compiler": 5
+      },
+      "cumulative_net_loc": 236869,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "3abb9b5406",
+      "timestamp": "2026-12-26T09:17:06-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r9-lane5): GAP-04 user-prop expansion hook, thread deadlock fixes, and stdlib/CLI parity",
+      "type": "feat",
+      "scope": "r9-lane5",
+      "files_changed": 3,
+      "insertions": 1838,
+      "deletions": 170,
+      "subsystems": {
+        "other": 16,
+        "cli_platform_wasm": 233,
+        "builtins_stdlib": 1759
+      },
+      "cumulative_net_loc": 238537,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "6657a599c8",
+      "timestamp": "2026-12-26T09:20:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(differential): add wave2_round8_r9_parity_and_regressions covering R8/R9 parity fixes",
+      "type": "test",
+      "scope": "differential",
+      "files_changed": 1,
+      "insertions": 68,
+      "deletions": 0,
+      "subsystems": {
+        "tests_scripts": 68
+      },
+      "cumulative_net_loc": 238605,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "e8d8e031d9",
+      "timestamp": "2026-12-26T09:23:06-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm_hot): bail on env_hash_id writes (op/magic.t %ENV) and hash LvalueElem reads (op/lvref.t)",
+      "type": "fix",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 17,
+      "deletions": 9,
+      "subsystems": {
+        "vm_compiler": 26
+      },
+      "cumulative_net_loc": 238613,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "869bdf0822",
+      "timestamp": "2026-12-26T09:31:58-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): R9 Lane 3 VM parity, R8 regressions, abigail hang, and fold_grind_d/alpha_assertions/form_scope/overload full passes",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 1180,
+      "deletions": 236,
+      "subsystems": {
+        "vm_compiler": 1416
+      },
+      "cumulative_net_loc": 239557,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "5c2886d830",
+      "timestamp": "2026-12-26T09:32:23-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r10-lane8): frontend parser/lexer polish (coresubs +259, tr +34, smartmatch +3, use 100%, parser +2, local +1, croak/uni diag)",
+      "type": "feat",
+      "scope": "r10-lane8",
+      "files_changed": 2,
+      "insertions": 366,
+      "deletions": 24,
+      "subsystems": {
+        "lexer_parser": 390
+      },
+      "cumulative_net_loc": 239899,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "3ee70636a3",
+      "timestamp": "2026-12-26T09:32:30-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(regex): R10 Lane 7 fold parity, StandaloneUniProp speedup, \\< \\> literal fix, tr EXT_UTF8, and compile warnings",
+      "type": "feat",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 2046,
+      "deletions": 163,
+      "subsystems": {
+        "regex": 2209
+      },
+      "cumulative_net_loc": 241782,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "2837b03c4c",
+      "timestamp": "2026-12-26T09:35:28-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(integration): wire GAP-04 expand_user_props, deferred user-props, ^N/REGMARK/REGERROR, regex warnings, JumpUnlessNumCmp i128, proto ws, Caller lexsub, select1 IO, fold overloads",
+      "type": "feat",
+      "scope": "integration",
+      "files_changed": 1,
+      "insertions": 213,
+      "deletions": 62,
+      "subsystems": {
+        "vm_compiler": 275
+      },
+      "cumulative_net_loc": 241933,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "4899b4a0fd",
+      "timestamp": "2026-12-26T09:33:56-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R10 Lane 2: builtins taint engine (+824 op/taint.t), CORE:: sub dispatch, write/formline/gv/pack/fold/wasm32 polish",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 1249,
+      "deletions": 117,
+      "subsystems": {
+        "builtins_stdlib": 1366
+      },
+      "cumulative_net_loc": 243065,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "5ce721fc61",
+      "timestamp": "2026-12-26T09:35:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r10-lane5): stdlib & CLI final-wave parity (Filter::Util::Call, Config longdbl, re/warnings/attrs/state/phase fixes)",
+      "type": "feat",
+      "scope": "r10-lane5",
+      "files_changed": 2,
+      "insertions": 1228,
+      "deletions": 77,
+      "subsystems": {
+        "cli_platform_wasm": 79,
+        "builtins_stdlib": 1226
+      },
+      "cumulative_net_loc": 244216,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "15e36b699c",
+      "timestamp": "2026-12-26T09:37:02-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): complete post-R9/R10 wire-up (IoObj::Closed, ^MATCH flush, Caller lexsub)",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 11,
+      "deletions": 10,
+      "subsystems": {
+        "vm_compiler": 21
+      },
+      "cumulative_net_loc": 244217,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "71699724a2",
+      "timestamp": "2026-12-26T09:48:11-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R10 Lane 1 final-wave compiler parity (+114 perl5 tests)",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 1201,
+      "deletions": 121,
+      "subsystems": {
+        "vm_compiler": 1322
+      },
+      "cumulative_net_loc": 245297,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "3b153e0574",
+      "timestamp": "2026-12-26T09:56:21-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r11-lane5): GAP-04 user-prop live parity (child VM TLS addr, frame pkg lookup, deferred error label)",
+      "type": "fix",
+      "scope": "r11-lane5",
+      "files_changed": 1,
+      "insertions": 140,
+      "deletions": 38,
+      "subsystems": {
+        "builtins_stdlib": 178
+      },
+      "cumulative_net_loc": 245399,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "448a065dd0",
+      "timestamp": "2026-12-26T09:57:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex): fix UTF-8 warning panic, uniprop wildcard false positives, malformed POSIX warnings, and false-range \\pM",
+      "type": "fix",
+      "scope": "regex",
+      "files_changed": 1,
+      "insertions": 704,
+      "deletions": 87,
+      "subsystems": {
+        "regex": 791
+      },
+      "cumulative_net_loc": 246016,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "e5abc23f68",
+      "timestamp": "2026-12-26T09:59:59-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(cli): prepend use feature ':5.34' for -E so parser-gated builtins (fc, evalbytes, bitwise) work",
+      "type": "fix",
+      "scope": "cli",
+      "files_changed": 1,
+      "insertions": 57,
+      "deletions": 2,
+      "subsystems": {
+        "cli_platform_wasm": 59
+      },
+      "cumulative_net_loc": 246071,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "dea227c99b",
+      "timestamp": "2026-12-26T10:05:35-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(stdlib): set Unicode::UCD::MAX_CP to i64::MAX (0x7FFF_FFFF_FFFF_FFFF) for 64-bit anyof.t parity",
+      "type": "fix",
+      "scope": "stdlib",
+      "files_changed": 1,
+      "insertions": 20,
+      "deletions": 1,
+      "subsystems": {
+        "builtins_stdlib": 21
+      },
+      "cumulative_net_loc": 246090,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "166400df14",
+      "timestamp": "2026-12-26T10:06:17-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(frontend): R11 Lane 8 final polish (uni/variables 100%, signatures 100%, abigail +9, croak +3, \\N{U+} regex)",
+      "type": "fix",
+      "scope": "frontend",
+      "files_changed": 2,
+      "insertions": 845,
+      "deletions": 7,
+      "subsystems": {
+        "lexer_parser": 852
+      },
+      "cumulative_net_loc": 246928,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "cbf354db9f",
+      "timestamp": "2026-12-26T10:07:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): R10 Lane 3 final-wave parity & regression fixes (17 full-file 100% unlocks, CORE::* autoviv, smartmatch/inc/tr/sort/method/open/rt119311/qr-72922)",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 1159,
+      "deletions": 242,
+      "subsystems": {
+        "vm_compiler": 1401
+      },
+      "cumulative_net_loc": 247845,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "227433b3eb",
+      "timestamp": "2026-12-26T10:11:02-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(builtins): R11 Lane 2 CORE::* dispatch parity, pack %65c* 100%, chdir/tie/write/croak fixes",
+      "type": "feat",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 1200,
+      "deletions": 210,
+      "subsystems": {
+        "builtins_stdlib": 1410
+      },
+      "cumulative_net_loc": 248835,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "698304b9cc",
+      "timestamp": "2026-12-26T10:15:17-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "regex_engine: implement full Perl 5 re/anyof.t debug node formatter (1185/1185)",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 2157,
+      "deletions": 0,
+      "subsystems": {
+        "regex": 2157
+      },
+      "cumulative_net_loc": 250992,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "f3f648ca19",
+      "timestamp": "2026-12-26T10:15:38-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "cli: fix exists/delete croak footer and raw Latin-1 decoding on '-' stdin",
+      "type": "cli",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 58,
+      "deletions": 9,
+      "subsystems": {
+        "cli_platform_wasm": 67
+      },
+      "cumulative_net_loc": 251041,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "7264c4c386",
+      "timestamp": "2026-12-26T10:20:51-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(stdlib): expose Filter::Util::Call StdlibHooks to perlrs-vm for op/incfilter.t",
+      "type": "feat",
+      "scope": "stdlib",
+      "files_changed": 2,
+      "insertions": 46,
+      "deletions": 0,
+      "subsystems": {
+        "other": 42,
+        "builtins_stdlib": 4
+      },
+      "cumulative_net_loc": 251087,
+      "primary_subsystem": "other"
+    },
+    {
+      "hash": "6e7b37084e",
+      "timestamp": "2026-12-26T10:20:49-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R11 Lane 1 final polish (comp/use, op/closure, op/eval, mro/*_utf8, op/my, op/bop, op/substr, op/lvref, op/lexsub, lib/croak, warnings)",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 313,
+      "deletions": 63,
+      "subsystems": {
+        "vm_compiler": 376
+      },
+      "cumulative_net_loc": 251337,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "81e0671552",
+      "timestamp": "2026-12-26T10:22:17-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "gc: default non-:utf8 I/O handles to raw 1-byte octet decoding",
+      "type": "gc",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 49,
+      "deletions": 18,
+      "subsystems": {
+        "gc_value": 67
+      },
+      "cumulative_net_loc": 251368,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "8230ed9ca2",
+      "timestamp": "2026-12-26T10:25:11-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(regex): add check_paren_nesting_limit for ^RE_COMPILE_RECURSION_LIMIT (lib/croak #98)",
+      "type": "feat",
+      "scope": "regex",
+      "files_changed": 1,
+      "insertions": 87,
+      "deletions": 0,
+      "subsystems": {
+        "regex": 87
+      },
+      "cumulative_net_loc": 251455,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "b973d2d58e",
+      "timestamp": "2026-12-26T10:31:20-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(differential): add wave2_round9_r10_r12_parity_and_regressions (83/83)",
+      "type": "test",
+      "scope": "differential",
+      "files_changed": 1,
+      "insertions": 85,
+      "deletions": 0,
+      "subsystems": {
+        "tests_scripts": 85
+      },
+      "cumulative_net_loc": 251540,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "f5744ee814",
+      "timestamp": "2026-12-26T10:37:23-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(stdlib): tie %! to Errno and preserve $! on load (op/magic.t #108)",
+      "type": "fix",
+      "scope": "stdlib",
+      "files_changed": 1,
+      "insertions": 22,
+      "deletions": 0,
+      "subsystems": {
+        "builtins_stdlib": 22
+      },
+      "cumulative_net_loc": 251562,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "af9292c89d",
+      "timestamp": "2026-12-26T10:37:25-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(builtins): R12 Lane 2B final-tail parity (+229 tests: coreamp/coresubs/write/bop/substr)",
+      "type": "feat",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 485,
+      "deletions": 78,
+      "subsystems": {
+        "builtins_stdlib": 563
+      },
+      "cumulative_net_loc": 251969,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "0fb189c69c",
+      "timestamp": "2026-12-26T10:37:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "frontend: R12 Lane 8B final-tail parity (tr utf8 croak, attrs 100%, our @a->{0}, lexsub #line, lock arity, new {})",
+      "type": "frontend",
+      "scope": "",
+      "files_changed": 2,
+      "insertions": 485,
+      "deletions": 22,
+      "subsystems": {
+        "lexer_parser": 507
+      },
+      "cumulative_net_loc": 252432,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "5e49048e1b",
+      "timestamp": "2026-12-26T10:42:34-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R12 Lane 1B polish (multideref, attrproto, form_scope, regex_sets, exists &foo, gmagic, lexsub)",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 210,
+      "deletions": 80,
+      "subsystems": {
+        "vm_compiler": 290
+      },
+      "cumulative_net_loc": 252562,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "24dc7e9ecf",
+      "timestamp": "2026-12-26T10:43:24-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): R12 Lane 3B parity unlocks (re/reg_mesg, re/regex_sets 100%, comp/proto 100%, op/hashassign 100%, op/utfhash 100%, op/array, op/local, fresh_perl #35)",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 928,
+      "deletions": 123,
+      "subsystems": {
+        "vm_compiler": 1051
+      },
+      "cumulative_net_loc": 253367,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "74331795f4",
+      "timestamp": "2026-12-26T10:47:11-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): wire format_re_debug_first_node (re/anyof.t 1185/1185) and ^RE_COMPILE_RECURSION_LIMIT (lib/croak #98)",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 23,
+      "deletions": 599,
+      "subsystems": {
+        "vm_compiler": 622
+      },
+      "cumulative_net_loc": 252791,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "2b32b796bd",
+      "timestamp": "2026-12-26T10:54:43-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "frontend: R12 Lane 8C lexer & parser final-tail parity (CORE::__DATA__, delete local slices, reg_mesg escapes, croak +4, Format redefined, #line sub file)",
+      "type": "frontend",
+      "scope": "",
+      "files_changed": 2,
+      "insertions": 313,
+      "deletions": 39,
+      "subsystems": {
+        "lexer_parser": 352
+      },
+      "cumulative_net_loc": 253065,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "7d94fe26c6",
+      "timestamp": "2026-12-26T11:01:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(builtins): R12 Lane 2C final-tail parity (+25 tests: write/bop/coreamp/magic/tie/uni-gv)",
+      "type": "feat",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 219,
+      "deletions": 13,
+      "subsystems": {
+        "builtins_stdlib": 232
+      },
+      "cumulative_net_loc": 253271,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "a8c8aa9e72",
+      "timestamp": "2026-12-26T11:02:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex): R12 Lane 7C final-tail parity (long lazy/atomic, lb>255, \\N{NAME}, /aa (?i:), qr/x, [#126141])",
+      "type": "fix",
+      "scope": "regex",
+      "files_changed": 1,
+      "insertions": 718,
+      "deletions": 33,
+      "subsystems": {
+        "regex": 751
+      },
+      "cumulative_net_loc": 253956,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "f653960eea",
+      "timestamp": "2026-12-26T11:07:24-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(wasm): rebuild web/pkg/perlrs.wasm at a8c8aa9 (51/51 verify-wasm PASS)",
+      "type": "chore",
+      "scope": "wasm",
+      "files_changed": 1,
+      "insertions": 0,
+      "deletions": 0,
+      "subsystems": {
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 253956,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "d4992e1923",
+      "timestamp": "2026-12-26T11:11:57-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R13 Lane 1C final-tail parity (op/goto +84, coreamp lvalue &sub, op/ref #191, op/sub #32, op/method +3, croak #59/#86)",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 708,
+      "deletions": 183,
+      "subsystems": {
+        "vm_compiler": 891
+      },
+      "cumulative_net_loc": 254481,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "9cd9904bcf",
+      "timestamp": "2026-12-26T11:12:15-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm_hot): fast-path parity for array holes/lvalues, taint propagation, uninit num cmp, and tied scalars (op/array.t 194/194, op/taint.t +56)",
+      "type": "fix",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 597,
+      "deletions": 34,
+      "subsystems": {
+        "vm_compiler": 631
+      },
+      "cumulative_net_loc": 255044,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "67cadf1fa9",
+      "timestamp": "2026-12-26T11:20:05-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): R13 Lane 3C regression fixes and parity wire-ups (incfilter, coresubs, lvref, magic, parser, japh, croak, gmagic, bop, write)",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 1025,
+      "deletions": 231,
+      "subsystems": {
+        "vm_compiler": 1256
+      },
+      "cumulative_net_loc": 255838,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "853c2a6bef",
+      "timestamp": "2026-12-26T11:25:06-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(builtins): R13 Lane 2D final-tail parity (CORE::accept/open autoviv, lexical fh names, tied join sep, IO taint/env)",
+      "type": "feat",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 263,
+      "deletions": 26,
+      "subsystems": {
+        "builtins_stdlib": 289
+      },
+      "cumulative_net_loc": 256075,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "946c4ab859",
+      "timestamp": "2026-12-26T11:35:26-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm_hot): fix fold_grind_aa.t grep alias corruption and op/defins.t #27 uninit eq warning",
+      "type": "fix",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 96,
+      "deletions": 20,
+      "subsystems": {
+        "vm_compiler": 116
+      },
+      "cumulative_net_loc": 256151,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "eb0bd2eec1",
+      "timestamp": "2026-12-26T11:37:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R13 Lane 5: CLI -T/-M startup, constant->import, Scalar::Util, Filter::Util::Call & pkg constant parsing",
+      "type": "other",
+      "scope": "",
+      "files_changed": 3,
+      "insertions": 690,
+      "deletions": 84,
+      "subsystems": {
+        "cli_platform_wasm": 272,
+        "lexer_parser": 126,
+        "builtins_stdlib": 376
+      },
+      "cumulative_net_loc": 256757,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "23a10c721c",
+      "timestamp": "2026-12-26T11:45:22-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(builtins): R13 Lane 2E coreamp lvalue substr/vec/not/select/write & write.t FH key gen",
+      "type": "feat",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 163,
+      "deletions": 32,
+      "subsystems": {
+        "builtins_stdlib": 195
+      },
+      "cumulative_net_loc": 256888,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "867f6cd0b2",
+      "timestamp": "2026-12-26T11:47:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R13 Lane 1D lvref 100%, lexsub +21, sub +3, goto +1, uni/goto 100%",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 1051,
+      "deletions": 71,
+      "subsystems": {
+        "vm_compiler": 1122
+      },
+      "cumulative_net_loc": 257868,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "4bf699ac46",
+      "timestamp": "2026-12-26T11:51:37-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(differential): add R13 parity milestone regression tests (lvref, uni/goto, coreamp, grep alias, constant)",
+      "type": "test",
+      "scope": "differential",
+      "files_changed": 1,
+      "insertions": 68,
+      "deletions": 0,
+      "subsystems": {
+        "tests_scripts": 68
+      },
+      "cumulative_net_loc": 257936,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "d25880bc9d",
+      "timestamp": "2026-12-26T11:55:39-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): R13 Lane 3D final-tail sweep (kvaslice/kvhslice/coresubs 100%, magic #151, blocks #9-18, goto #70-77, local #253-256, ref #75-76, tie #75, gv #264, taint +100)",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 1062,
+      "deletions": 86,
+      "subsystems": {
+        "vm_compiler": 1148
+      },
+      "cumulative_net_loc": 258912,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "72d0ba7035",
+      "timestamp": "2026-12-26T12:02:08-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(builtins): R14 Lane 2F csh glob, core_sub_undef singleton, lexsub caller, pos/ref lvalue",
+      "type": "feat",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 299,
+      "deletions": 22,
+      "subsystems": {
+        "builtins_stdlib": 321
+      },
+      "cumulative_net_loc": 259189,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "9a4ce7470c",
+      "timestamp": "2026-12-26T12:04:58-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(parser,stdlib): R14 Lane 5B require/File::Spec::Functions, user-prop taint, readonly constants, main globs, tie diag",
+      "type": "feat",
+      "scope": "parser,stdlib",
+      "files_changed": 2,
+      "insertions": 302,
+      "deletions": 27,
+      "subsystems": {
+        "lexer_parser": 180,
+        "builtins_stdlib": 149
+      },
+      "cumulative_net_loc": 259464,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "e14de5f998",
+      "timestamp": "2026-12-26T12:08:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "vm_hot: fix taint propagation, gmagic/return/delete copy, tie FETCH, sub ref identity, and foreach local $_",
+      "type": "other",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 1280,
+      "deletions": 36,
+      "subsystems": {
+        "vm_compiler": 1316
+      },
+      "cumulative_net_loc": 260708,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "5eb118c4e3",
+      "timestamp": "2026-12-26T12:09:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R14 Lane 1E write +32, local 100%, taint +13, gmagic +11, coreamp +5, sort +3",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 768,
+      "deletions": 89,
+      "subsystems": {
+        "vm_compiler": 857
+      },
+      "cumulative_net_loc": 261387,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "bc05cb6d1b",
+      "timestamp": "2026-12-26T12:21:11-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(differential): add R14 parity milestone regression tests (vec, readonly const, local tie, kvaslice, glob, coresubs)",
+      "type": "test",
+      "scope": "differential",
+      "files_changed": 1,
+      "insertions": 55,
+      "deletions": 0,
+      "subsystems": {
+        "tests_scripts": 55
+      },
+      "cumulative_net_loc": 261442,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "6567cd4303",
+      "timestamp": "2026-12-26T12:23:17-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "builtins: Perl 5 pp_leavewrite pagination, tied each/scalar/untie parity, and CORE::undef(*_)",
+      "type": "builtins",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 272,
+      "deletions": 81,
+      "subsystems": {
+        "builtins_stdlib": 353
+      },
+      "cumulative_net_loc": 261633,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "e264f562f7",
+      "timestamp": "2026-12-26T12:26:31-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): R14 Lane 3E final 100% unlock sweep (bop 100%, sub 100% non-TODO, goto 100% VM, write #570 + ^L, method 160/162, coreamp +23, taint +54 -> 1045/1054, sort +3, lexsub #72/#135, tie CLEAR)",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 732,
+      "deletions": 110,
+      "subsystems": {
+        "vm_compiler": 842
+      },
+      "cumulative_net_loc": 262255,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "1eba556094",
+      "timestamp": "2026-12-26T12:35:47-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(parser,stdlib,cli): R14 Lane 5C incfilter 100% (+3), gv +2, fresh_perl +2, taint +2, write +1, lexsub +1",
+      "type": "fix",
+      "scope": "parser,stdlib,cli",
+      "files_changed": 3,
+      "insertions": 451,
+      "deletions": 68,
+      "subsystems": {
+        "cli_platform_wasm": 1,
+        "lexer_parser": 375,
+        "builtins_stdlib": 143
+      },
+      "cumulative_net_loc": 262638,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "dfd87f2361",
+      "timestamp": "2026-12-26T12:36:23-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): R14 Lane 1F P0 regressions 100% + gv +5, tie +3, coreamp -23, sort/write/method/uni-gv",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 446,
+      "deletions": 101,
+      "subsystems": {
+        "vm_compiler": 547
+      },
+      "cumulative_net_loc": 262983,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "8daf7409fc",
+      "timestamp": "2026-12-26T12:41:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm_hot): compact __text_hot by -27.6 KB (192,096 -> 164,524 B) for GAP-19 opt-level=2 prep",
+      "type": "perf",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 2130,
+      "deletions": 1915,
+      "subsystems": {
+        "vm_compiler": 4045
+      },
+      "cumulative_net_loc": 263198,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "98324bd3fa",
+      "timestamp": "2026-12-26T12:50:23-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(differential): lock R14b milestones (write, bop, incfilter, P0 regressions)",
+      "type": "test",
+      "scope": "differential",
+      "files_changed": 1,
+      "insertions": 88,
+      "deletions": 0,
+      "subsystems": {
+        "tests_scripts": 88
+      },
+      "cumulative_net_loc": 263286,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "7efaaebb41",
+      "timestamp": "2026-12-26T12:54:34-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "compiler: per-anon-closure lexsub cloning, tied-hash scalar/bool dispatch, and sub *_{ARRAY} args ref",
+      "type": "compiler",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 370,
+      "deletions": 66,
+      "subsystems": {
+        "vm_compiler": 436
+      },
+      "cumulative_net_loc": 263590,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "8b7a1014fe",
+      "timestamp": "2026-12-26T12:56:51-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R14 Lane 5D: parser/stdlib fixes for sort(fn(x)), overload qr, eval 10-err recovery, tied utf8, constant glob",
+      "type": "other",
+      "scope": "",
+      "files_changed": 2,
+      "insertions": 406,
+      "deletions": 47,
+      "subsystems": {
+        "lexer_parser": 129,
+        "builtins_stdlib": 324
+      },
+      "cumulative_net_loc": 263949,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "8c6646c40c",
+      "timestamp": "2026-12-26T12:58:33-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): R14 Lane 3F coreamp 100%, method 100% VM, ref 100% VM, gv 280/283, uni/gv 205/206, sort 198/204, lexsub qr overload, fresh_perl DESTROY (+73 tests, +0 B hot)",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 1239,
+      "deletions": 166,
+      "subsystems": {
+        "vm_compiler": 1405
+      },
+      "cumulative_net_loc": 265022,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "6a3f8ec428",
+      "timestamp": "2026-12-26T13:01:59-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "builtins: preserve lvalue tie constructors, guard active-sub CORE::undef, tighten tied array & prototype handling",
+      "type": "builtins",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 226,
+      "deletions": 66,
+      "subsystems": {
+        "builtins_stdlib": 292
+      },
+      "cumulative_net_loc": 265182,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "c51c468511",
+      "timestamp": "2026-12-26T13:06:10-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(differential): lock R15 milestones (coreamp/method 100%, gv PCS, sort, tied hash SCALAR)",
+      "type": "test",
+      "scope": "differential",
+      "files_changed": 1,
+      "insertions": 75,
+      "deletions": 0,
+      "subsystems": {
+        "tests_scripts": 75
+      },
+      "cumulative_net_loc": 265257,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "fdd683ee01",
+      "timestamp": "2026-12-26T13:09:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(parser,compiler): R15 Lane 1H tie #41/#87 and lexsub state-vs-my #46-#48/#112",
+      "type": "fix",
+      "scope": "parser,compiler",
+      "files_changed": 2,
+      "insertions": 285,
+      "deletions": 27,
+      "subsystems": {
+        "vm_compiler": 309,
+        "lexer_parser": 3
+      },
+      "cumulative_net_loc": 265515,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "a4faccc1c3",
+      "timestamp": "2026-12-26T13:20:58-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "builtins: harden math/atan2/readline overload dispatch and tied $_ single-FETCH",
+      "type": "builtins",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 561,
+      "deletions": 110,
+      "subsystems": {
+        "builtins_stdlib": 671
+      },
+      "cumulative_net_loc": 265966,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "9d387e89ee",
+      "timestamp": "2026-12-26T13:27:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): R15 Lane 3G final 15 VM assertions (gv/uni-gv/sort 100%, lexsub #147, fresh_perl #74/#76, tie #28/#45/#70/#78/#79/#85, +0 B hot)",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 1155,
+      "deletions": 132,
+      "subsystems": {
+        "vm_compiler": 1287
+      },
+      "cumulative_net_loc": 266989,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "ffa71bf8e0",
+      "timestamp": "2026-12-26T13:28:56-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm_hot): restore opt-level=2 and close GAP-19 slow-op bailouts (__text_hot 171.5 KB)",
+      "type": "perf",
+      "scope": "vm_hot",
+      "files_changed": 2,
+      "insertions": 141,
+      "deletions": 9,
+      "subsystems": {
+        "build_pgo_ci": 2,
+        "vm_compiler": 148
+      },
+      "cumulative_net_loc": 267121,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "aba7ad13d0",
+      "timestamp": "2026-12-26T13:31:59-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(core): add VStr, Op::LoadVStr, Op::DebugLine, and debugger hook scaffolding",
+      "type": "feat",
+      "scope": "core",
+      "files_changed": 6,
+      "insertions": 24,
+      "deletions": 0,
+      "subsystems": {
+        "lexer_parser": 2,
+        "builtins_stdlib": 1,
+        "vm_compiler": 21
+      },
+      "cumulative_net_loc": 267145,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "f74775ff6f",
+      "timestamp": "2026-12-26T13:40:19-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(frontend,cli): emit TokenKind::VStr/ExprKind::VStr, fix ::sub LIST in eval, enable CLI debugger single-step",
+      "type": "feat",
+      "scope": "frontend,cli",
+      "files_changed": 3,
+      "insertions": 84,
+      "deletions": 13,
+      "subsystems": {
+        "cli_platform_wasm": 26,
+        "lexer_parser": 71
+      },
+      "cumulative_net_loc": 267216,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "0bc4a4674b",
+      "timestamp": "2026-12-26T13:47:18-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(compiler): complete VStr compilation, Op::DebugLine emission, and op/ref.t temp-reg/LIFO fixes",
+      "type": "feat",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 414,
+      "deletions": 51,
+      "subsystems": {
+        "vm_compiler": 465
+      },
+      "cumulative_net_loc": 267579,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "37b67ebdeb",
+      "timestamp": "2026-12-26T13:58:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): complete debugger hooks (DebugLine/DB::DB/DB::sub/DB::goto/^P&0x100), lexsub AUTOLOAD, gv_downgrade, and LoadVStr",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 2,
+      "insertions": 961,
+      "deletions": 61,
+      "subsystems": {
+        "vm_compiler": 1022
+      },
+      "cumulative_net_loc": 268479,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "bc30a3e6b9",
+      "timestamp": "2026-12-26T14:06:10-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(debugger,wasm): achieve 100% pure non-(?{}) Perl 5.34.1 t/ parity (switchd 21/21, gv 284/284, ref 254/254, lexsub 150/150) and refresh WASM",
+      "type": "fix",
+      "scope": "debugger,wasm",
+      "files_changed": 4,
+      "insertions": 120,
+      "deletions": 19,
+      "subsystems": {
+        "cli_platform_wasm": 20,
+        "vm_compiler": 6,
+        "tests_scripts": 113
+      },
+      "cumulative_net_loc": 268580,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "7f064f5a44",
+      "timestamp": "2026-12-26T14:41:05-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "R17 Lane 3: fix 6 frontend/compiler parity suites & trim cold __text (-221 KB)",
+      "type": "other",
+      "scope": "",
+      "files_changed": 4,
+      "insertions": 1705,
+      "deletions": 889,
+      "subsystems": {
+        "vm_compiler": 488,
+        "lexer_parser": 2043,
+        "builtins_stdlib": 63
+      },
+      "cumulative_net_loc": 269396,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "9369507e65",
+      "timestamp": "2026-12-26T14:50:10-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): restore 12 Perl 5.34.1 VM parity suites, fix aliased numeric symref, and trim 63 cold helpers to __text_cold",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 511,
+      "deletions": 48,
+      "subsystems": {
+        "vm_compiler": 559
+      },
+      "cumulative_net_loc": 269859,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "f2ffb4bac3",
+      "timestamp": "2026-12-26T15:06:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm_hot,cli,builtins): restore #38 OO forwarding (3.2x) & -n -a/split fusion (2.0-2.3x), cold-split cli/builtins (-35 KB __text), fix coreamp #45 (776/776)",
+      "type": "perf",
+      "scope": "vm_hot,cli,builtins",
+      "files_changed": 3,
+      "insertions": 1144,
+      "deletions": 521,
+      "subsystems": {
+        "builtins_stdlib": 211,
+        "cli_platform_wasm": 972,
+        "vm_compiler": 482
+      },
+      "cumulative_net_loc": 270482,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "94727705d9",
+      "timestamp": "2026-12-26T15:24:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(frontend,compiler,bytecode): pack startup compile path into __TEXT,__text_compile and evict remaining cold helpers",
+      "type": "perf",
+      "scope": "frontend,compiler,bytecode",
+      "files_changed": 4,
+      "insertions": 355,
+      "deletions": 138,
+      "subsystems": {
+        "vm_compiler": 367,
+        "lexer_parser": 126
+      },
+      "cumulative_net_loc": 270699,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "74c8b4e655",
+      "timestamp": "2026-12-26T15:25:35-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(sections): evict unmarked regex/stdlib/builtins/vm fns from __TEXT,__text",
+      "type": "perf",
+      "scope": "sections",
+      "files_changed": 5,
+      "insertions": 311,
+      "deletions": 1,
+      "subsystems": {
+        "builtins_stdlib": 25,
+        "regex": 124,
+        "vm_compiler": 163
+      },
+      "cumulative_net_loc": 271009,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "a24d15276c",
+      "timestamp": "2026-12-26T15:42:32-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm_hot,gc,cli,intern): speed up #9/#20/#24 (5.1x/5.2x/2.5x) & pack startup into __text_compile (-105 KB __text)",
+      "type": "perf",
+      "scope": "vm_hot,gc,cli,intern",
+      "files_changed": 4,
+      "insertions": 1003,
+      "deletions": 115,
+      "subsystems": {
+        "cli_platform_wasm": 7,
+        "gc_value": 281,
+        "other": 4,
+        "vm_compiler": 826
+      },
+      "cumulative_net_loc": 271897,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "b2b8a83db9",
+      "timestamp": "2026-12-26T15:59:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(sections): evict remaining unmarked jit/platform/value/gc/lib fns from __TEXT,__text",
+      "type": "perf",
+      "scope": "sections",
+      "files_changed": 5,
+      "insertions": 292,
+      "deletions": 5,
+      "subsystems": {
+        "gc_value": 110,
+        "jit": 74,
+        "other": 5,
+        "cli_platform_wasm": 108
+      },
+      "cumulative_net_loc": 272184,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "ba6482a5c2",
+      "timestamp": "2026-12-26T16:09:05-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(parser,compiler,bytecode): promote Core 50 compile helpers from __text_cold to __text_compile",
+      "type": "perf",
+      "scope": "parser,compiler,bytecode",
+      "files_changed": 3,
+      "insertions": 1107,
+      "deletions": 461,
+      "subsystems": {
+        "vm_compiler": 1210,
+        "lexer_parser": 358
+      },
+      "cumulative_net_loc": 272830,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "54cf5a1141",
+      "timestamp": "2026-12-26T16:09:59-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm_hot): fast Print/Bless/Keys/CallMethod/HashAssign/Return paths to avoid __text_cold faults",
+      "type": "perf",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 699,
+      "deletions": 6,
+      "subsystems": {
+        "vm_compiler": 705
+      },
+      "cumulative_net_loc": 273523,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "cb901e03e3",
+      "timestamp": "2026-12-26T16:30:46-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(cli,vm): avoid unused std::io::stdout() init and trim startup/-n-a cold faults",
+      "type": "perf",
+      "scope": "cli,vm",
+      "files_changed": 2,
+      "insertions": 295,
+      "deletions": 140,
+      "subsystems": {
+        "cli_platform_wasm": 165,
+        "vm_compiler": 270
+      },
+      "cumulative_net_loc": 273678,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "1a45250ab1",
+      "timestamp": "2026-12-26T16:32:18-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm_hot): direct os_write_fd(1) print and zero-cold B4_5class_poly dispatch",
+      "type": "perf",
+      "scope": "vm_hot",
+      "files_changed": 1,
+      "insertions": 165,
+      "deletions": 130,
+      "subsystems": {
+        "vm_compiler": 295
+      },
+      "cumulative_net_loc": 273713,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "eb1c556ca4",
+      "timestamp": "2026-12-26T16:39:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(compile): trim __text_compile via regex/hash/io/cold relocations and cold-arm extractions",
+      "type": "perf",
+      "scope": "compile",
+      "files_changed": 3,
+      "insertions": 2649,
+      "deletions": 2375,
+      "subsystems": {
+        "vm_compiler": 1803,
+        "lexer_parser": 3221
+      },
+      "cumulative_net_loc": 273987,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "d118076217",
+      "timestamp": "2026-12-26T16:53:13-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(gc,vm_hot): relocate OO/hash gc & concat helpers to __text_hash and add fast_list_len_hot",
+      "type": "perf",
+      "scope": "gc,vm_hot",
+      "files_changed": 2,
+      "insertions": 35,
+      "deletions": 14,
+      "subsystems": {
+        "gc_value": 25,
+        "vm_compiler": 24
+      },
+      "cumulative_net_loc": 274008,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "762686b431",
+      "timestamp": "2026-12-26T16:54:24-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(frontend,compiler): eliminate __text_cold and __text_regex hits on OO and 2D hash",
+      "type": "perf",
+      "scope": "frontend,compiler",
+      "files_changed": 3,
+      "insertions": 113,
+      "deletions": 42,
+      "subsystems": {
+        "vm_compiler": 64,
+        "lexer_parser": 91
+      },
+      "cumulative_net_loc": 274079,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "0abd47711a",
+      "timestamp": "2026-12-26T16:55:48-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm): eliminate startup hints/install and OO __text_cold/__text_boot hits",
+      "type": "perf",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 177,
+      "deletions": 43,
+      "subsystems": {
+        "vm_compiler": 220
+      },
+      "cumulative_net_loc": 274213,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "4c5e43a0b9",
+      "timestamp": "2026-12-26T17:09:27-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): include eval_env in resolve_upvalue guard and recurse into exprs for phase/sub scan",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 29,
+      "deletions": 3,
+      "subsystems": {
+        "vm_compiler": 32
+      },
+      "cumulative_net_loc": 274239,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "6e2c10a022",
+      "timestamp": "2026-12-26T17:29:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm): pack 256 stress-hit vm.rs functions from __text_cold to __text_warm",
+      "type": "perf",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 319,
+      "deletions": 476,
+      "subsystems": {
+        "vm_compiler": 795
+      },
+      "cumulative_net_loc": 274082,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "65021c5a6c",
+      "timestamp": "2026-12-26T17:30:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(text_warm): pack stress-hit cold functions across 9 frontend/builtins/stdlib/gc/value/regex_vm/platform/cli files",
+      "type": "perf",
+      "scope": "text_warm",
+      "files_changed": 9,
+      "insertions": 535,
+      "deletions": 674,
+      "subsystems": {
+        "builtins_stdlib": 500,
+        "cli_platform_wasm": 199,
+        "gc_value": 216,
+        "lexer_parser": 243,
+        "regex": 51
+      },
+      "cumulative_net_loc": 273943,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "834c4ee8c3",
+      "timestamp": "2026-12-26T17:35:30-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(core): add ReCodeBlock, ReCodeSubDesc, ReEvalHook, and Heap::qr_code_closures scaffolding + stat.t PTY",
+      "type": "feat",
+      "scope": "core",
+      "files_changed": 6,
+      "insertions": 104,
+      "deletions": 0,
+      "subsystems": {
+        "tests_scripts": 13,
+        "lexer_parser": 14,
+        "vm_compiler": 12,
+        "gc_value": 16,
+        "regex": 49
+      },
+      "cumulative_net_loc": 274047,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "8e4cff34d1",
+      "timestamp": "2026-12-26T17:34:38-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r22-lane1): fix stress #10/#11/#15, restore small-loop JIT, pack __text_warm",
+      "type": "fix",
+      "scope": "r22-lane1",
+      "files_changed": 3,
+      "insertions": 188,
+      "deletions": 290,
+      "subsystems": {
+        "vm_compiler": 422,
+        "regex": 56
+      },
+      "cumulative_net_loc": 273945,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "dfe65d4ef9",
+      "timestamp": "2026-12-26T17:36:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(core): keep Clone on CompiledSubSnapshot, init qr_code_closures & stdlib re_code_subs",
+      "type": "fix",
+      "scope": "core",
+      "files_changed": 3,
+      "insertions": 3,
+      "deletions": 1,
+      "subsystems": {
+        "vm_compiler": 2,
+        "gc_value": 1,
+        "builtins_stdlib": 1
+      },
+      "cumulative_net_loc": 273947,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "93db872fd9",
+      "timestamp": "2026-12-26T17:43:02-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(bytecode): add set_re_code_subs and add_dyn_re_code_spec helpers",
+      "type": "feat",
+      "scope": "bytecode",
+      "files_changed": 1,
+      "insertions": 55,
+      "deletions": 0,
+      "subsystems": {
+        "vm_compiler": 55
+      },
+      "cumulative_net_loc": 274002,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "288ef8be2d",
+      "timestamp": "2026-12-26T17:43:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(compiler): compile RegexLit/SubstLit code_blocks into lexical closures",
+      "type": "feat",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 196,
+      "deletions": 74,
+      "subsystems": {
+        "vm_compiler": 270
+      },
+      "cumulative_net_loc": 274124,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "66c1a5ef7f",
+      "timestamp": "2026-12-26T17:43:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(compiler): cover ReCodeBlock closure capture, isolation, BEGIN, and dyn RECODE",
+      "type": "test",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 222,
+      "deletions": 0,
+      "subsystems": {
+        "vm_compiler": 222
+      },
+      "cumulative_net_loc": 274346,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "3584887029",
+      "timestamp": "2026-12-26T17:43:30-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r23-lane3): add MiniInst::CodeEval/CondCode backtracking engine and compile_with_eval",
+      "type": "feat",
+      "scope": "r23-lane3",
+      "files_changed": 2,
+      "insertions": 1558,
+      "deletions": 98,
+      "subsystems": {
+        "regex": 1656
+      },
+      "cumulative_net_loc": 275806,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "c358671658",
+      "timestamp": "2026-12-26T17:44:06-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(vm): add VmReEvalHook, re_code_subs shifting, RECODE flag parsing, fix op/write.t #13, Config{afsroot}, and re-eval taint security tests",
+      "type": "feat",
+      "scope": "vm",
+      "files_changed": 5,
+      "insertions": 1030,
+      "deletions": 5,
+      "subsystems": {
+        "builtins_stdlib": 88,
+        "vm_compiler": 916,
+        "tests_scripts": 31
+      },
+      "cumulative_net_loc": 276831,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "86f2f69db1",
+      "timestamp": "2026-12-26T17:45:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r23-lane1): full Perl 5.34.1 balanced (?{...})/(??{...})/(?(?{...})) lexing, parsing & sentinel placeholders",
+      "type": "feat",
+      "scope": "r23-lane1",
+      "files_changed": 2,
+      "insertions": 1339,
+      "deletions": 233,
+      "subsystems": {
+        "lexer_parser": 1572
+      },
+      "cumulative_net_loc": 277937,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "50ecf435b7",
+      "timestamp": "2026-12-26T17:50:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "feat(r23-wire): wire VmReEvalHook to CompiledRegex::exec_mini_with_eval end-to-end",
+      "type": "feat",
+      "scope": "r23-wire",
+      "files_changed": 5,
+      "insertions": 420,
+      "deletions": 38,
+      "subsystems": {
+        "other": 6,
+        "vm_compiler": 452
+      },
+      "cumulative_net_loc": 278319,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "4797fd28dc",
+      "timestamp": "2026-12-26T17:55:19-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r24-lane1): fix (?{...}) backslash ref scanning, unclosed brace errors, POSIX lookahead, and unterminated (?# comments",
+      "type": "fix",
+      "scope": "r24-lane1",
+      "files_changed": 2,
+      "insertions": 168,
+      "deletions": 27,
+      "subsystems": {
+        "lexer_parser": 195
+      },
+      "cumulative_net_loc": 278460,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "9b080c4fd5",
+      "timestamp": "2026-12-26T17:56:08-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): fix (?{...}) list-context match, pseudo-block goto, SubstRegexDyn reg leak, and alias checks",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 216,
+      "deletions": 3,
+      "subsystems": {
+        "vm_compiler": 219
+      },
+      "cumulative_net_loc": 278673,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "6ce33a4ab9",
+      "timestamp": "2026-12-26T17:58:22-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r24-lane3): iterative MiniProg backtrack stack, linear (?:) routing, REG_INFTY 65534, CodeEval length precheck",
+      "type": "fix",
+      "scope": "r24-lane3",
+      "files_changed": 2,
+      "insertions": 403,
+      "deletions": 381,
+      "subsystems": {
+        "regex": 784
+      },
+      "cumulative_net_loc": 278695,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "8b245317f9",
+      "timestamp": "2026-12-26T18:01:47-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r24-lane4): fix diff tests, (?{}) match vars/$_, subst_amp, split qr re-eval, pos, taint /bin/sh, and qr interpolation recovery",
+      "type": "fix",
+      "scope": "r24-lane4",
+      "files_changed": 2,
+      "insertions": 973,
+      "deletions": 52,
+      "subsystems": {
+        "builtins_stdlib": 17,
+        "vm_compiler": 1008
+      },
+      "cumulative_net_loc": 279616,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "cd73378577",
+      "timestamp": "2026-12-26T18:04:18-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "test(security): align dynamic_regex_cannot_execute_code_eval with Perl 5.34.1 trust boundary",
+      "type": "test",
+      "scope": "security",
+      "files_changed": 1,
+      "insertions": 14,
+      "deletions": 11,
+      "subsystems": {
+        "tests_scripts": 25
+      },
+      "cumulative_net_loc": 279619,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "d2438c50b2",
+      "timestamp": "2026-12-26T18:09:56-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r25-lane1): respect \\Q/\\U/\\L/\\F/\\u/\\l in regex code-block lexing, patch heredocs in (?{}), add VRACHY/SNOWFLAKE charnames",
+      "type": "fix",
+      "scope": "r25-lane1",
+      "files_changed": 2,
+      "insertions": 153,
+      "deletions": 19,
+      "subsystems": {
+        "lexer_parser": 172
+      },
+      "cumulative_net_loc": 279753,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "e2e60bec43",
+      "timestamp": "2026-12-26T18:11:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r25-lane2): guard split literal fast-path against re-eval code_blocks and apply qr overloading in regex interpolation",
+      "type": "fix",
+      "scope": "r25-lane2",
+      "files_changed": 1,
+      "insertions": 129,
+      "deletions": 33,
+      "subsystems": {
+        "vm_compiler": 162
+      },
+      "cumulative_net_loc": 279849,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "7a2f52778e",
+      "timestamp": "2026-12-26T18:11:57-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r25-lane3): postponed (??{...}) backtracking, capture isolation, /a shorthands, display helper, \\x{0x9b}, SNOWFLAKE",
+      "type": "fix",
+      "scope": "r25-lane3",
+      "files_changed": 2,
+      "insertions": 460,
+      "deletions": 47,
+      "subsystems": {
+        "regex": 507
+      },
+      "cumulative_net_loc": 280262,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "127d5a2383",
+      "timestamp": "2026-12-26T18:14:44-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r25-lane4): defer (?{}) local_undo unwind, fix matchit tail ctx, pos on refs, @-/@+ in re-eval, subst \\G/alt retry, and /c cache isolation",
+      "type": "fix",
+      "scope": "r25-lane4",
+      "files_changed": 1,
+      "insertions": 418,
+      "deletions": 12,
+      "subsystems": {
+        "vm_compiler": 430
+      },
+      "cumulative_net_loc": 280668,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "24b8472953",
+      "timestamp": "2026-12-26T18:17:49-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r26-lane1): HINT_NEW_RE (\\x24^H=0x10000) Constant(qq) unknown and compile-time re-eval error column",
+      "type": "fix",
+      "scope": "r26-lane1",
+      "files_changed": 2,
+      "insertions": 151,
+      "deletions": 6,
+      "subsystems": {
+        "lexer_parser": 157
+      },
+      "cumulative_net_loc": 280813,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "755d9fce32",
+      "timestamp": "2026-12-26T18:19:18-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "compiler: per-match regex vars in s///, array interp in /@a/, subst/overload scans",
+      "type": "compiler",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 156,
+      "deletions": 74,
+      "subsystems": {
+        "vm_compiler": 230
+      },
+      "cumulative_net_loc": 280895,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "37cfd33b26",
+      "timestamp": "2026-12-26T18:20:47-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r26-lane3): avoid sentinel index collision in extract_raw_code_evals, preserve /u and keep_pos in RegexFlags, /d guard for default [:cntrl:]",
+      "type": "fix",
+      "scope": "r26-lane3",
+      "files_changed": 2,
+      "insertions": 119,
+      "deletions": 4,
+      "subsystems": {
+        "regex": 123
+      },
+      "cumulative_net_loc": 281010,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "3c6a4a82dc",
+      "timestamp": "2026-12-26T18:25:20-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r27-lane2): unwrap UnOp::Pos in compile_assign_target and widen uses_match_vars tracking",
+      "type": "fix",
+      "scope": "r27-lane2",
+      "files_changed": 1,
+      "insertions": 25,
+      "deletions": 4,
+      "subsystems": {
+        "vm_compiler": 29
+      },
+      "cumulative_net_loc": 281031,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "061381f75a",
+      "timestamp": "2026-12-26T18:28:39-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r27-lane1): skip ${...} and @{...} interp blocks in find_re_code_blocks",
+      "type": "fix",
+      "scope": "r27-lane1",
+      "files_changed": 1,
+      "insertions": 66,
+      "deletions": 17,
+      "subsystems": {
+        "lexer_parser": 83
+      },
+      "cumulative_net_loc": 281080,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "b15f8f7ac9",
+      "timestamp": "2026-12-26T18:28:39-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r27-lane1): snapshot and rewrite BEGIN-time overload::constant qr segments",
+      "type": "fix",
+      "scope": "r27-lane1",
+      "files_changed": 1,
+      "insertions": 447,
+      "deletions": 67,
+      "subsystems": {
+        "lexer_parser": 514
+      },
+      "cumulative_net_loc": 281460,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "aabad23196",
+      "timestamp": "2026-12-26T18:30:19-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r26-lane4): 12360/12360 re/regexp*.t, rxcode 42/42, split 197/197, uni/parser 58/58, recompile 46/48, subst \\G 24/24, thread re_code_subs",
+      "type": "fix",
+      "scope": "r26-lane4",
+      "files_changed": 4,
+      "insertions": 651,
+      "deletions": 41,
+      "subsystems": {
+        "builtins_stdlib": 7,
+        "gc_value": 6,
+        "vm_compiler": 679
+      },
+      "cumulative_net_loc": 282070,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "f27bff05b7",
+      "timestamp": "2026-12-26T18:32:25-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r28-lane1): interpolate $#- / $#+ and report Bad evalled substitution pattern",
+      "type": "fix",
+      "scope": "r28-lane1",
+      "files_changed": 2,
+      "insertions": 32,
+      "deletions": 4,
+      "subsystems": {
+        "lexer_parser": 36
+      },
+      "cumulative_net_loc": 282098,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "8e19d5ef54",
+      "timestamp": "2026-12-26T18:39:48-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r29-lane2): tag re_code closures, honor use bytes in s///e, eval subst RHS matches",
+      "type": "fix",
+      "scope": "r29-lane2",
+      "files_changed": 2,
+      "insertions": 205,
+      "deletions": 6,
+      "subsystems": {
+        "vm_compiler": 211
+      },
+      "cumulative_net_loc": 282297,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "e4a56510cf",
+      "timestamp": "2026-12-26T18:39:49-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r29-lane3): REG_INFTY 65534, (?{}) literal preflight, warning sink, eval $^N",
+      "type": "fix",
+      "scope": "r29-lane3",
+      "files_changed": 1,
+      "insertions": 204,
+      "deletions": 8,
+      "subsystems": {
+        "regex": 212
+      },
+      "cumulative_net_loc": 282493,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "3949b1fefe",
+      "timestamp": "2026-12-26T18:39:50-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r29-lane3): sync LAST_MATCH_META in exec_mini_with_eval and add charname hook",
+      "type": "fix",
+      "scope": "r29-lane3",
+      "files_changed": 1,
+      "insertions": 208,
+      "deletions": 2,
+      "subsystems": {
+        "regex": 210
+      },
+      "cumulative_net_loc": 282699,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "901f3b9796",
+      "timestamp": "2026-12-26T18:45:14-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r30-lane1): interpolate @hash{...} and deref slices in strings",
+      "type": "fix",
+      "scope": "r30-lane1",
+      "files_changed": 1,
+      "insertions": 181,
+      "deletions": 33,
+      "subsystems": {
+        "lexer_parser": 214
+      },
+      "cumulative_net_loc": 282847,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "d9ea24a513",
+      "timestamp": "2026-12-26T18:46:43-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r29-lane4): overload qr regression, thread qr closures & eval regex validation, pat_rt_report #141/#2475-2477, subst line 968 & *a=*1 alias, recompile 48/48",
+      "type": "fix",
+      "scope": "r29-lane4",
+      "files_changed": 2,
+      "insertions": 719,
+      "deletions": 63,
+      "subsystems": {
+        "builtins_stdlib": 47,
+        "vm_compiler": 735
+      },
+      "cumulative_net_loc": 283503,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "99bbb413ed",
+      "timestamp": "2026-12-26T18:55:15-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "regex: handle /a and /l word boundaries and shorthands in MiniProg",
+      "type": "regex",
+      "scope": "",
+      "files_changed": 2,
+      "insertions": 153,
+      "deletions": 11,
+      "subsystems": {
+        "regex": 164
+      },
+      "cumulative_net_loc": 283645,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "f331875c01",
+      "timestamp": "2026-12-26T18:55:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r31-lane2): capture lexical env and eval_envs for dynamic use re 'eval' regexes",
+      "type": "fix",
+      "scope": "r31-lane2",
+      "files_changed": 1,
+      "insertions": 359,
+      "deletions": 145,
+      "subsystems": {
+        "vm_compiler": 504
+      },
+      "cumulative_net_loc": 283859,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "7750896ba0",
+      "timestamp": "2026-12-26T19:01:23-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r32-lane1): wire use locale /l regex flag and expand OL_MOD re-eval placeholders",
+      "type": "fix",
+      "scope": "r32-lane1",
+      "files_changed": 1,
+      "insertions": 177,
+      "deletions": 69,
+      "subsystems": {
+        "lexer_parser": 246
+      },
+      "cumulative_net_loc": 283967,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "2477a75862",
+      "timestamp": "2026-12-26T19:08:59-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r31-lane4): wire is_re_code, match warn sink, charnames, eval , mixed qr/recode merge, subst #199/#234-236, rt_report #144/#2497",
+      "type": "fix",
+      "scope": "r31-lane4",
+      "files_changed": 3,
+      "insertions": 729,
+      "deletions": 25,
+      "subsystems": {
+        "builtins_stdlib": 106,
+        "vm_compiler": 648
+      },
+      "cumulative_net_loc": 284671,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "5ec1762ccd",
+      "timestamp": "2026-12-26T19:19:43-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r33-lane1): unicode_strings /u regex flag & compile-time \\N escape checks",
+      "type": "fix",
+      "scope": "r33-lane1",
+      "files_changed": 2,
+      "insertions": 233,
+      "deletions": 26,
+      "subsystems": {
+        "lexer_parser": 259
+      },
+      "cumulative_net_loc": 284878,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "dcfffdba05",
+      "timestamp": "2026-12-26T19:24:34-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r33-lane3): lookbehind lookahead width, SKIP:name, Titlecase/i, [:punct:], \\N{} charclass, \\k, (?+N), wildcard prop errors",
+      "type": "fix",
+      "scope": "r33-lane3",
+      "files_changed": 2,
+      "insertions": 230,
+      "deletions": 28,
+      "subsystems": {
+        "regex": 258
+      },
+      "cumulative_net_loc": 285080,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "f829368872",
+      "timestamp": "2026-12-26T19:24:53-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r33-lane4): reg_eval_scope 49/49, pat_thr #72/#125-141, pat_re_eval #534/#411, fatal syntax warnings",
+      "type": "fix",
+      "scope": "r33-lane4",
+      "files_changed": 2,
+      "insertions": 176,
+      "deletions": 24,
+      "subsystems": {
+        "builtins_stdlib": 11,
+        "vm_compiler": 189
+      },
+      "cumulative_net_loc": 285232,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "2991f0a415",
+      "timestamp": "2026-12-26T19:24:53-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r33-lane4): subst* 278/278 x3 (RT #23624) and qr array join closure propagation",
+      "type": "fix",
+      "scope": "r33-lane4",
+      "files_changed": 1,
+      "insertions": 255,
+      "deletions": 31,
+      "subsystems": {
+        "vm_compiler": 286
+      },
+      "cumulative_net_loc": 285456,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "b2872390a5",
+      "timestamp": "2026-12-26T19:28:59-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(re-eval): preserve raw_code in ReCodeSubDesc for qr/(?{...})/ display (pat_re_eval #5/#10)",
+      "type": "fix",
+      "scope": "re-eval",
+      "files_changed": 4,
+      "insertions": 35,
+      "deletions": 8,
+      "subsystems": {
+        "vm_compiler": 36,
+        "regex": 7
+      },
+      "cumulative_net_loc": 285483,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "82f562e893",
+      "timestamp": "2026-12-26T19:37:26-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(lexer): handle quoted unbalanced braces in ${...} and validate \\N{} double-space/NBSP",
+      "type": "fix",
+      "scope": "lexer",
+      "files_changed": 1,
+      "insertions": 106,
+      "deletions": 9,
+      "subsystems": {
+        "lexer_parser": 115
+      },
+      "cumulative_net_loc": 285580,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "c1e32c7577",
+      "timestamp": "2026-12-26T19:38:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r34-lane2): emit uninit warnings for m// and (??{...}) (pat_re_eval #415) and track ^CAPTURE_ALL / $#{^CAPTURE}",
+      "type": "fix",
+      "scope": "r34-lane2",
+      "files_changed": 1,
+      "insertions": 184,
+      "deletions": 15,
+      "subsystems": {
+        "vm_compiler": 199
+      },
+      "cumulative_net_loc": 285749,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "24d2a630e9",
+      "timestamp": "2026-12-26T19:39:51-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r34-lane3): \\k{} ws (embed #1349 2060/2060), UTF-8 group names, (?|...) dedup/leftmost, bare verb REGERROR, /d EXACTF, custom charname validation",
+      "type": "fix",
+      "scope": "r34-lane3",
+      "files_changed": 2,
+      "insertions": 266,
+      "deletions": 16,
+      "subsystems": {
+        "regex": 282
+      },
+      "cumulative_net_loc": 285999,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "217aa6af6d",
+      "timestamp": "2026-12-26T19:43:47-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): @{^CAPTURE}, /g zero-width retry, charname warn cache, Qr0 overload, re_eval parity (R34 L4)",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 3,
+      "insertions": 475,
+      "deletions": 71,
+      "subsystems": {
+        "builtins_stdlib": 72,
+        "vm_compiler": 474
+      },
+      "cumulative_net_loc": 286403,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "1117b4bb32",
+      "timestamp": "2026-12-26T19:43:53-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(r35-lane1): interpolate $#{...}, scan bare /.../ in (?{...}), and allow Latin-1 NBSP in utf8 \\N{...}",
+      "type": "fix",
+      "scope": "r35-lane1",
+      "files_changed": 1,
+      "insertions": 126,
+      "deletions": 13,
+      "subsystems": {
+        "lexer_parser": 139
+      },
+      "cumulative_net_loc": 286516,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "623a28e483",
+      "timestamp": "2026-12-26T19:53:09-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): guard resolve_fast_pos_key and move m// uninit warn to cold VM path",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 2,
+      "insertions": 75,
+      "deletions": 57,
+      "subsystems": {
+        "vm_compiler": 132
+      },
+      "cumulative_net_loc": 286534,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "2a9ccd2543",
+      "timestamp": "2026-12-26T20:05:10-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(frontend): mark \\N{...} strings UTF-8 and resolve custom charnames via $^H{charnames}",
+      "type": "fix",
+      "scope": "frontend",
+      "files_changed": 2,
+      "insertions": 190,
+      "deletions": 5,
+      "subsystems": {
+        "lexer_parser": 195
+      },
+      "cumulative_net_loc": 286719,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "e3b546c65e",
+      "timestamp": "2026-12-26T20:07:58-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex): guard postponed collector, add g_pos API, preserve /a & /d, validate \\N{} chars",
+      "type": "fix",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 209,
+      "deletions": 24,
+      "subsystems": {
+        "regex": 233
+      },
+      "cumulative_net_loc": 286904,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "214493bdfb",
+      "timestamp": "2026-12-26T20:09:19-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): scope $REGERROR/$REGMARK to cur pkg, \\K /g advance, and qr/concat overload parity",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 2,
+      "insertions": 170,
+      "deletions": 94,
+      "subsystems": {
+        "builtins_stdlib": 35,
+        "vm_compiler": 229
+      },
+      "cumulative_net_loc": 286980,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "3fb4a352f5",
+      "timestamp": "2026-12-26T20:11:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): preserve list context for =~ $qr and fold constant postponed verb literals",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 108,
+      "deletions": 0,
+      "subsystems": {
+        "vm_compiler": 108
+      },
+      "cumulative_net_loc": 287088,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "ce37aea406",
+      "timestamp": "2026-12-26T20:25:07-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): unwrap wide Utf8Mark literal wrappers as match targets",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 149,
+      "deletions": 1,
+      "subsystems": {
+        "vm_compiler": 150
+      },
+      "cumulative_net_loc": 287236,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "87b11ceeac",
+      "timestamp": "2026-12-26T20:27:28-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(frontend): regex char-class heuristic, lexical use re charset, and unmatched paren check",
+      "type": "fix",
+      "scope": "frontend",
+      "files_changed": 2,
+      "insertions": 215,
+      "deletions": 9,
+      "subsystems": {
+        "lexer_parser": 224
+      },
+      "cumulative_net_loc": 287442,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "2c86bb40f3",
+      "timestamp": "2026-12-26T20:29:53-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm,stdlib): wire floating \\G, charset /a/u/l/d hints, re Debug modes, !utf8::Any, empty-pattern recursion, and UTF-8 setlocale",
+      "type": "fix",
+      "scope": "vm,stdlib",
+      "files_changed": 3,
+      "insertions": 367,
+      "deletions": 54,
+      "subsystems": {
+        "builtins_stdlib": 71,
+        "vm_compiler": 350
+      },
+      "cumulative_net_loc": 287755,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "679857f92b",
+      "timestamp": "2026-12-26T20:32:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex): close eval BEGIN, (?[\\N{}]), 64-bit \\x{}, forward \\g{}, /d, /n, /x NEL, 260x multifold, and left-recursion parity",
+      "type": "fix",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 566,
+      "deletions": 66,
+      "subsystems": {
+        "regex": 632
+      },
+      "cumulative_net_loc": 288255,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "8063a381d2",
+      "timestamp": "2026-12-26T20:42:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(parser): defer unmatched )/incomplete (? and promote /u for \\N{}/\\p",
+      "type": "fix",
+      "scope": "parser",
+      "files_changed": 1,
+      "insertions": 265,
+      "deletions": 1,
+      "subsystems": {
+        "lexer_parser": 266
+      },
+      "cumulative_net_loc": 288519,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "17e8cc42bf",
+      "timestamp": "2026-12-26T20:45:30-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex-vm): promote /d->/u on \\p/\\N{, keep inline (?u), add prefix-free LiteralTrie",
+      "type": "fix",
+      "scope": "regex-vm",
+      "files_changed": 1,
+      "insertions": 257,
+      "deletions": 5,
+      "subsystems": {
+        "regex": 262
+      },
+      "cumulative_net_loc": 288771,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "cc6d7688c0",
+      "timestamp": "2026-12-26T20:45:31-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex-engine): promote /d->/u before preprocess, pre-validate \\p{...:]}",
+      "type": "fix",
+      "scope": "regex-engine",
+      "files_changed": 1,
+      "insertions": 65,
+      "deletions": 4,
+      "subsystems": {
+        "regex": 69
+      },
+      "cumulative_net_loc": 288832,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "51b412949b",
+      "timestamp": "2026-12-26T20:45:42-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm,vm-hot): fix floating \\G subst panics, /d default-utf8 loop guard, re::eval error location, and PARSE debug trace",
+      "type": "fix",
+      "scope": "vm,vm-hot",
+      "files_changed": 2,
+      "insertions": 535,
+      "deletions": 19,
+      "subsystems": {
+        "vm_compiler": 554
+      },
+      "cumulative_net_loc": 289348,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "cdee45f64f",
+      "timestamp": "2026-12-26T20:52:38-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "compiler: emit in-place Op::Concat for self-concat assignments",
+      "type": "compiler",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 117,
+      "deletions": 0,
+      "subsystems": {
+        "vm_compiler": 117
+      },
+      "cumulative_net_loc": 289465,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "feb33b708a",
+      "timestamp": "2026-12-26T20:53:34-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex): escape /u [:punct:] ASCII range and key RegexCache on locale_utf8",
+      "type": "fix",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 43,
+      "deletions": 4,
+      "subsystems": {
+        "regex": 47
+      },
+      "cumulative_net_loc": 289504,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "bf9dd23771",
+      "timestamp": "2026-12-26T20:54:13-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(parser): defer unmatched ( without trailing ), pass through (?(??{})), and emit re Debug trace for GH #19350",
+      "type": "fix",
+      "scope": "parser",
+      "files_changed": 1,
+      "insertions": 194,
+      "deletions": 17,
+      "subsystems": {
+        "lexer_parser": 211
+      },
+      "cumulative_net_loc": 289681,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "ec07129f31",
+      "timestamp": "2026-12-26T20:56:36-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): preserve $_ pos on (?{})/g, warn malformed UTF-8 m//, eager BEGIN/UNITCHECK, in-place concat, re debug trace",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 210,
+      "deletions": 14,
+      "subsystems": {
+        "vm_compiler": 224
+      },
+      "cumulative_net_loc": 289877,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "83a6f7e3cd",
+      "timestamp": "2026-12-26T20:56:37-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm-hot): guard malformed UTF-8 m//, O(N) in-place concat, and propagate UTF-8 flag on non-ASCII concat",
+      "type": "fix",
+      "scope": "vm-hot",
+      "files_changed": 1,
+      "insertions": 225,
+      "deletions": 4,
+      "subsystems": {
+        "vm_compiler": 229
+      },
+      "cumulative_net_loc": 290098,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "4c6fc61967",
+      "timestamp": "2026-12-26T21:02:09-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "parity: remove all 12 re/re_tests skip_tokens (1587/1587 pass)",
+      "type": "parity",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 2,
+      "subsystems": {
+        "tests_scripts": 3
+      },
+      "cumulative_net_loc": 290097,
+      "primary_subsystem": "tests_scripts"
+    },
+    {
+      "hash": "72ef75b23c",
+      "timestamp": "2026-12-26T21:08:13-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): empty-match /g retry (#326), eval UTF-8 regex flag (#552-553), lvalue arg forwarding, and #990 diagnostic",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 2,
+      "insertions": 175,
+      "deletions": 32,
+      "subsystems": {
+        "vm_compiler": 207
+      },
+      "cumulative_net_loc": 290240,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "edddf6bf34",
+      "timestamp": "2026-12-26T21:10:58-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex): gate implicit /d shorthands, preserve /l POSIX classes, and emit GH #17371 wildcard error",
+      "type": "fix",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 304,
+      "deletions": 70,
+      "subsystems": {
+        "regex": 374
+      },
+      "cumulative_net_loc": 290474,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "bb6db7c0c4",
+      "timestamp": "2026-12-26T21:14:54-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): preserve ScalarCell lvalue alias for $ prototype args (re/pat.t #263, #265)",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 45,
+      "deletions": 0,
+      "subsystems": {
+        "vm_compiler": 45
+      },
+      "cumulative_net_loc": 290519,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "f5ddcf1201",
+      "timestamp": "2026-12-26T21:15:06-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(lexer): treat ^D/^Z as EOF and reject unterminated backslash uniprop wildcards",
+      "type": "fix",
+      "scope": "lexer",
+      "files_changed": 1,
+      "insertions": 152,
+      "deletions": 2,
+      "subsystems": {
+        "lexer_parser": 154
+      },
+      "cumulative_net_loc": 290669,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "b0e6b522cb",
+      "timestamp": "2026-12-26T21:32:17-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(frontend): restore base/lex.t 120/120 (var-range char class, re-eval heredocs, unclosed ${...})",
+      "type": "fix",
+      "scope": "frontend",
+      "files_changed": 2,
+      "insertions": 191,
+      "deletions": 13,
+      "subsystems": {
+        "lexer_parser": 204
+      },
+      "cumulative_net_loc": 290847,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "155ce551e2",
+      "timestamp": "2026-12-26T21:33:28-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): narrow proto $ lvalue alias to plain non-tied/shared/alias locals",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 69,
+      "deletions": 32,
+      "subsystems": {
+        "vm_compiler": 101
+      },
+      "cumulative_net_loc": 290884,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "8c80a34ba1",
+      "timestamp": "2026-12-26T21:34:10-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm,vm-hot,stdlib): set Config static_ext, restore pos after (?{}), avoid eager @^CAPTURE flush, fast ASCII /d guard",
+      "type": "fix",
+      "scope": "vm,vm-hot,stdlib",
+      "files_changed": 3,
+      "insertions": 44,
+      "deletions": 4,
+      "subsystems": {
+        "builtins_stdlib": 1,
+        "vm_compiler": 47
+      },
+      "cumulative_net_loc": 290924,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "e3338d0826",
+      "timestamp": "2026-12-26T21:37:42-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm): resolve dynamic magic scalars in Op::GetGlobalContainer ($^S, ${^LAST_FH}, ${^TAINT}, $^F, $^T)",
+      "type": "fix",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 50,
+      "deletions": 1,
+      "subsystems": {
+        "vm_compiler": 51
+      },
+      "cumulative_net_loc": 290973,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "0dcde83256",
+      "timestamp": "2026-12-26T21:41:47-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex): fold_grind_a (?a:), anyof INFTY ranges, qr_embed (?^ui:), regex_sets /li Kelvin fold, and RT #130561 {m,n} OPFAIL",
+      "type": "fix",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 226,
+      "deletions": 49,
+      "subsystems": {
+        "regex": 275
+      },
+      "cumulative_net_loc": 291150,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "d2d7611310",
+      "timestamp": "2026-12-26T21:56:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "Fix Latin-1 hash key UTF-8 flag preservation and optimize re/pat_psycho.t",
+      "type": "other",
+      "scope": "",
+      "files_changed": 3,
+      "insertions": 1024,
+      "deletions": 114,
+      "subsystems": {
+        "builtins_stdlib": 4,
+        "vm_compiler": 1134
+      },
+      "cumulative_net_loc": 292060,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "7539a76af9",
+      "timestamp": "2026-12-26T22:13:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm,vm-hot): restore ^TAINT symbol for -n -a/split fusion, guard lvalue call pos keys, outline match-vars fast paths, and fix dyn qr user-prop bypass",
+      "type": "fix",
+      "scope": "vm,vm-hot",
+      "files_changed": 2,
+      "insertions": 430,
+      "deletions": 315,
+      "subsystems": {
+        "vm_compiler": 745
+      },
+      "cumulative_net_loc": 292175,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "c3f0c96b52",
+      "timestamp": "2026-12-26T22:33:00-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(compiler,bytecode,gc): outline cold re-eval/error helpers to __text_cold and guard cold calls",
+      "type": "perf",
+      "scope": "compiler,bytecode,gc",
+      "files_changed": 3,
+      "insertions": 97,
+      "deletions": 33,
+      "subsystems": {
+        "vm_compiler": 92,
+        "gc_value": 38
+      },
+      "cumulative_net_loc": 292239,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "79a49b8028",
+      "timestamp": "2026-12-26T22:33:09-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(lexer,parser): move cold regex/heredoc/charname/trace helpers to __text_cold",
+      "type": "perf",
+      "scope": "lexer,parser",
+      "files_changed": 2,
+      "insertions": 91,
+      "deletions": 41,
+      "subsystems": {
+        "lexer_parser": 132
+      },
+      "cumulative_net_loc": 292289,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "85001a60de",
+      "timestamp": "2026-12-26T22:39:53-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm,vm-hot,cli): strict \\G zero-width retry (Classics #15), sharp-s /i UTF-8 default (Adv #301), box 6 cold Vm fields, cold cli error fns, and HashIncConcat2 fast paths",
+      "type": "fix",
+      "scope": "vm,vm-hot,cli",
+      "files_changed": 3,
+      "insertions": 300,
+      "deletions": 98,
+      "subsystems": {
+        "cli_platform_wasm": 15,
+        "vm_compiler": 383
+      },
+      "cumulative_net_loc": 292491,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "5d66b7954f",
+      "timestamp": "2026-12-26T22:57:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(gc): box cycle-collector scratch vecs, trim initial heap cap (96->32), colocate stdio in __text_io, and evict 45 cold fns to __text_cold",
+      "type": "perf",
+      "scope": "gc",
+      "files_changed": 1,
+      "insertions": 143,
+      "deletions": 164,
+      "subsystems": {
+        "gc_value": 307
+      },
+      "cumulative_net_loc": 292470,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "b1f1bbf80a",
+      "timestamp": "2026-12-26T22:57:56-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(frontend,compiler,bytecode): evict 179 cold functions to __text_cold (__text_warm -> 0) and guard interp string scan",
+      "type": "perf",
+      "scope": "frontend,compiler,bytecode",
+      "files_changed": 4,
+      "insertions": 280,
+      "deletions": 241,
+      "subsystems": {
+        "vm_compiler": 309,
+        "lexer_parser": 212
+      },
+      "cumulative_net_loc": 292509,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "1c50e382bf",
+      "timestamp": "2026-12-26T23:00:05-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm,vm-hot,cli,platform): box 16 rare Vm fields (~432B), shrink stashes cap (32->8), colocate stdio flush in __text_io, and evict 277 cold fns to __text_cold",
+      "type": "perf",
+      "scope": "vm,vm-hot,cli,platform",
+      "files_changed": 4,
+      "insertions": 698,
+      "deletions": 520,
+      "subsystems": {
+        "cli_platform_wasm": 261,
+        "vm_compiler": 957
+      },
+      "cumulative_net_loc": 292687,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "c65aa5a363",
+      "timestamp": "2026-12-26T23:00:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(regex): flatten LiteralTrie edge pool and evict all 33 __text_warm fns to __text_regex/__text_cold",
+      "type": "perf",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 74,
+      "deletions": 50,
+      "subsystems": {
+        "regex": 124
+      },
+      "cumulative_net_loc": 292711,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "6bbf2d2872",
+      "timestamp": "2026-12-26T23:00:54-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(stdlib): mask ObjHeader::ascii_state() in is_utf8_flagged to avoid O(N^2) scans",
+      "type": "fix",
+      "scope": "stdlib",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 1,
+      "subsystems": {
+        "builtins_stdlib": 2
+      },
+      "cumulative_net_loc": 292711,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "ac3d17719f",
+      "timestamp": "2026-12-26T23:08:05-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(builtins): evict 104 cold builtins/helpers from __text_warm to __text_cold (119->15)",
+      "type": "perf",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 104,
+      "deletions": 104,
+      "subsystems": {
+        "builtins_stdlib": 208
+      },
+      "cumulative_net_loc": 292711,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "486faf1891",
+      "timestamp": "2026-12-26T23:09:08-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(stdlib): evict all 43 __text_warm fns to __text_cold and streamline is_utf8_flagged",
+      "type": "perf",
+      "scope": "stdlib",
+      "files_changed": 1,
+      "insertions": 84,
+      "deletions": 75,
+      "subsystems": {
+        "builtins_stdlib": 159
+      },
+      "cumulative_net_loc": 292720,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "4aacbd119a",
+      "timestamp": "2026-12-26T23:10:21-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm,vm-hot,value): maintain ascii_state in O(1) across Op::Concat and evict 57 __text_warm fns to __text_cold",
+      "type": "perf",
+      "scope": "vm,vm-hot,value",
+      "files_changed": 3,
+      "insertions": 292,
+      "deletions": 74,
+      "subsystems": {
+        "gc_value": 26,
+        "vm_compiler": 340
+      },
+      "cumulative_net_loc": 292938,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "e3e68b0af3",
+      "timestamp": "2026-12-26T23:22:15-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(gc): move 37 hash methods to __text_hash and 22 cold helpers to __text_cold (__text_compile 96->37)",
+      "type": "perf",
+      "scope": "gc",
+      "files_changed": 1,
+      "insertions": 59,
+      "deletions": 59,
+      "subsystems": {
+        "gc_value": 118
+      },
+      "cumulative_net_loc": 292938,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "ec20fd766c",
+      "timestamp": "2026-12-26T23:23:28-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(regex): pack POSIX_NAMES table as zero-pointer bytes in __TEXT,__const_uni (-14 fixups)",
+      "type": "perf",
+      "scope": "regex",
+      "files_changed": 1,
+      "insertions": 15,
+      "deletions": 5,
+      "subsystems": {
+        "regex": 20
+      },
+      "cumulative_net_loc": 292948,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "87f9202428",
+      "timestamp": "2026-12-26T23:26:27-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm,vm-hot,value): drop bogus overloads guard in Op::Concat O(1) state, move ^TAINT lookup to Readline, and evict 27 cold Value fns",
+      "type": "fix",
+      "scope": "vm,vm-hot,value",
+      "files_changed": 3,
+      "insertions": 138,
+      "deletions": 99,
+      "subsystems": {
+        "gc_value": 54,
+        "vm_compiler": 183
+      },
+      "cumulative_net_loc": 292987,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "0dba91a7e1",
+      "timestamp": "2026-12-26T23:28:41-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(frontend,compiler,bytecode): outline 2730 LOC of rare compile/parse/lex paths to __text_cold",
+      "type": "perf",
+      "scope": "frontend,compiler,bytecode",
+      "files_changed": 4,
+      "insertions": 2317,
+      "deletions": 1945,
+      "subsystems": {
+        "vm_compiler": 1376,
+        "lexer_parser": 2886
+      },
+      "cumulative_net_loc": 293359,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "0137dd73d0",
+      "timestamp": "2026-12-26T23:40:25-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(parser): start is_c_for_header scan after LParen",
+      "type": "fix",
+      "scope": "parser",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 1,
+      "subsystems": {
+        "lexer_parser": 2
+      },
+      "cumulative_net_loc": 293359,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "46cfbbab6b",
+      "timestamp": "2026-12-26T23:46:48-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(deps): drop regex unicode-perl to eliminate 38KB dirty __DATA_CONST tables (-2372 dyld fixups)",
+      "type": "perf",
+      "scope": "deps",
+      "files_changed": 5,
+      "insertions": 5,
+      "deletions": 5,
+      "subsystems": {
+        "build_pgo_ci": 2,
+        "other": 6,
+        "regex": 2
+      },
+      "cumulative_net_loc": 293359,
+      "primary_subsystem": "other"
+    },
+    {
+      "hash": "6c293fd1a7",
+      "timestamp": "2026-12-26T23:53:49-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex-vm): expand whitespace natively inside unicode graph classes without unicode-perl",
+      "type": "fix",
+      "scope": "regex-vm",
+      "files_changed": 1,
+      "insertions": 6,
+      "deletions": 2,
+      "subsystems": {
+        "regex": 8
+      },
+      "cumulative_net_loc": 293363,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "d8dd6df11a",
+      "timestamp": "2026-12-27T00:12:31-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm-hot): batch literal-match count (#28), -n -a hash aggregation (#27), and fast usize fmt in affix_gt15 (#17)",
+      "type": "perf",
+      "scope": "vm-hot",
+      "files_changed": 1,
+      "insertions": 324,
+      "deletions": 2,
+      "subsystems": {
+        "vm_compiler": 326
+      },
+      "cumulative_net_loc": 293685,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "81965e7584",
+      "timestamp": "2026-12-27T00:29:46-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(wasm): rebuild perlrs.wasm after 100% parity & 50/50 benchmark wave",
+      "type": "chore",
+      "scope": "wasm",
+      "files_changed": 1,
+      "insertions": 0,
+      "deletions": 0,
+      "subsystems": {
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 293685,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "8602a4f935",
+      "timestamp": "2026-12-27T00:53:31-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(compiler): narrow phase_lexicals promotion and warn on m// against @a/%h",
+      "type": "fix",
+      "scope": "compiler",
+      "files_changed": 1,
+      "insertions": 690,
+      "deletions": 27,
+      "subsystems": {
+        "vm_compiler": 717
+      },
+      "cumulative_net_loc": 294348,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "cea3f11b3e",
+      "timestamp": "2026-12-27T00:54:39-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(lexer): validate regexp modifiers matching Perl 5.34.1 (GAP-21)",
+      "type": "fix",
+      "scope": "lexer",
+      "files_changed": 1,
+      "insertions": 190,
+      "deletions": 7,
+      "subsystems": {
+        "lexer_parser": 197
+      },
+      "cumulative_net_loc": 294531,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "b885d088de",
+      "timestamp": "2026-12-27T00:55:43-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(regex): use regex::bytes::Regex for AsciiFast and FastTrailingNl without unicode-perl",
+      "type": "perf",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 414,
+      "deletions": 82,
+      "subsystems": {
+        "regex": 394,
+        "vm_compiler": 102
+      },
+      "cumulative_net_loc": 294863,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "038609e0dc",
+      "timestamp": "2026-12-27T01:10:36-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "vm: track has_perl_arg_lvalue_writer and wire AsciiFast bytes s///g fast paths",
+      "type": "vm",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 95,
+      "deletions": 84,
+      "subsystems": {
+        "vm_compiler": 179
+      },
+      "cumulative_net_loc": 294874,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "3bdcf9492c",
+      "timestamp": "2026-12-27T01:13:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(regex): add start_first_bytes pre-filter, LiteralG hot path, and SkipWs zw-retry fix",
+      "type": "perf",
+      "scope": "regex",
+      "files_changed": 2,
+      "insertions": 248,
+      "deletions": 50,
+      "subsystems": {
+        "regex": 173,
+        "vm_compiler": 125
+      },
+      "cumulative_net_loc": 295072,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "a1126c9266",
+      "timestamp": "2026-12-27T01:14:38-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm-hot): use has_perl_arg_lvalue_writer for ShiftArg, LoadArgsArray, and class method fast paths",
+      "type": "perf",
+      "scope": "vm-hot",
+      "files_changed": 1,
+      "insertions": 65,
+      "deletions": 3,
+      "subsystems": {
+        "vm_compiler": 68
+      },
+      "cumulative_net_loc": 295134,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "89570c07e4",
+      "timestamp": "2026-12-27T01:22:34-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm-hot,builtins): check start_first_bytes before scope save and zero-alloc SmallStr sprintf fast path",
+      "type": "perf",
+      "scope": "vm-hot,builtins",
+      "files_changed": 2,
+      "insertions": 109,
+      "deletions": 5,
+      "subsystems": {
+        "builtins_stdlib": 64,
+        "vm_compiler": 50
+      },
+      "cumulative_net_loc": 295238,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "892b76d06e",
+      "timestamp": "2026-12-27T01:32:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm-hot): fast-path FastTrailingNl::Bytes, AsciiFast, and ^\\s*$ in try_fast_match_regex_with_vars",
+      "type": "perf",
+      "scope": "vm-hot",
+      "files_changed": 1,
+      "insertions": 241,
+      "deletions": 0,
+      "subsystems": {
+        "vm_compiler": 241
+      },
+      "cumulative_net_loc": 295479,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "e0db0dc21f",
+      "timestamp": "2026-12-27T01:40:42-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm): short-circuit s///g no-match with is_match and skip redundant DESTROY loop/ro_cell overhead",
+      "type": "perf",
+      "scope": "vm",
+      "files_changed": 2,
+      "insertions": 24,
+      "deletions": 12,
+      "subsystems": {
+        "vm_compiler": 36
+      },
+      "cumulative_net_loc": 295491,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "b848a0a2a7",
+      "timestamp": "2026-12-27T01:47:23-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm-hot): add zero-alloc FastTrailingNl/AsciiFast and ^\\s*$ paths in fast_match_regex_op",
+      "type": "perf",
+      "scope": "vm-hot",
+      "files_changed": 1,
+      "insertions": 50,
+      "deletions": 0,
+      "subsystems": {
+        "vm_compiler": 50
+      },
+      "cumulative_net_loc": 295541,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "767025fe47",
+      "timestamp": "2026-12-27T02:01:13-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(lexer,vm-hot): report unterminated switch after unknown regex modifier and fast-gate start_first_bytes reject",
+      "type": "fix",
+      "scope": "lexer,vm-hot",
+      "files_changed": 2,
+      "insertions": 75,
+      "deletions": 12,
+      "subsystems": {
+        "lexer_parser": 75,
+        "vm_compiler": 12
+      },
+      "cumulative_net_loc": 295604,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "7f549b0317",
+      "timestamp": "2026-12-27T02:18:22-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(vm-hot): fall back to slow path on lvalue/ScalarCell args in ShiftArg, LoadArgElem, and LoadArgsArray",
+      "type": "fix",
+      "scope": "vm-hot",
+      "files_changed": 1,
+      "insertions": 29,
+      "deletions": 1,
+      "subsystems": {
+        "vm_compiler": 30
+      },
+      "cumulative_net_loc": 295632,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "4052415819",
+      "timestamp": "2026-12-27T02:32:34-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(wasm): rebuild perlrs.wasm after Round 8 parity and Classics recovery",
+      "type": "chore",
+      "scope": "wasm",
+      "files_changed": 1,
+      "insertions": 0,
+      "deletions": 0,
+      "subsystems": {
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 295632,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "414d27bb60",
+      "timestamp": "2026-12-27T02:46:23-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "cli: rewrite regexp modifier diagnostics filename and compilation abort footer",
+      "type": "cli",
+      "scope": "",
+      "files_changed": 1,
+      "insertions": 52,
+      "deletions": 1,
+      "subsystems": {
+        "cli_platform_wasm": 53
+      },
+      "cumulative_net_loc": 295683,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "6bbc179212",
+      "timestamp": "2026-12-27T03:03:28-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(rss): split __text_cold by subsystem and add lazy TrailingNlRe::LazyBytes",
+      "type": "perf",
+      "scope": "rss",
+      "files_changed": 10,
+      "insertions": 1940,
+      "deletions": 1760,
+      "subsystems": {
+        "builtins_stdlib": 1686,
+        "vm_compiler": 620,
+        "lexer_parser": 606,
+        "cli_platform_wasm": 198,
+        "regex": 590
+      },
+      "cumulative_net_loc": 295863,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "31e40a1921",
+      "timestamp": "2026-12-27T03:30:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(macos): add df-clustered Mach-O order file to reduce __TEXT page-in RSS",
+      "type": "perf",
+      "scope": "macos",
+      "files_changed": 2,
+      "insertions": 3232,
+      "deletions": 0,
+      "subsystems": {
+        "build_pgo_ci": 3232
+      },
+      "cumulative_net_loc": 299095,
+      "primary_subsystem": "build_pgo_ci"
+    },
+    {
+      "hash": "946b3222fa",
+      "timestamp": "2026-12-27T03:42:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(regex): preserve AsciiFast/MiniProg path for Unicode \\b and guard fancy-regex against UnicodeWordBoundaryError",
+      "type": "fix",
+      "scope": "regex",
+      "files_changed": 1,
+      "insertions": 99,
+      "deletions": 70,
+      "subsystems": {
+        "regex": 169
+      },
+      "cumulative_net_loc": 299124,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "4322574d18",
+      "timestamp": "2026-12-27T03:52:48-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "chore(wasm): rebuild perlrs.wasm after Round 9 regex, CLI, and RSS updates",
+      "type": "chore",
+      "scope": "wasm",
+      "files_changed": 1,
+      "insertions": 0,
+      "deletions": 0,
+      "subsystems": {
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 299124,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "ca353d4da0",
+      "timestamp": "2026-12-27T09:24:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(gc,regex,vm,layout): compact 48B slots, close GAP-19 memory/speed & GAP-02 Perl baseline calibration",
+      "type": "perf",
+      "scope": "gc,regex,vm,layout",
+      "files_changed": 31,
+      "insertions": 14583,
+      "deletions": 7650,
+      "subsystems": {
+        "build_pgo_ci": 16438,
+        "other": 25,
+        "regex": 1126,
+        "tests_scripts": 167,
+        "builtins_stdlib": 967,
+        "vm_compiler": 1816,
+        "cli_platform_wasm": 168,
+        "gc_value": 1057,
+        "jit": 69,
+        "lexer_parser": 400
+      },
+      "cumulative_net_loc": 306057,
+      "primary_subsystem": "build_pgo_ci"
+    },
+    {
+      "hash": "ef359ec863",
+      "timestamp": "2026-12-27T09:55:11-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm_hot,layout): fast-path PushListFlatten, pre-sized SmallKeyMap AssignListToHash, and pack subst hot path",
+      "type": "perf",
+      "scope": "vm_hot,layout",
+      "files_changed": 3,
+      "insertions": 115,
+      "deletions": 27,
+      "subsystems": {
+        "build_pgo_ci": 11,
+        "vm_compiler": 131,
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 306145,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "19cae7ecdf",
+      "timestamp": "2026-12-27T10:38:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(vm_hot,layout): SIMD single-pass fast_split_lit_to_array and PGO Band 0c for subst/split hot paths",
+      "type": "perf",
+      "scope": "vm_hot,layout",
+      "files_changed": 3,
+      "insertions": 6142,
+      "deletions": 6222,
+      "subsystems": {
+        "build_pgo_ci": 12260,
+        "vm_compiler": 104,
+        "cli_platform_wasm": 0
+      },
+      "cumulative_net_loc": 306065,
+      "primary_subsystem": "build_pgo_ci"
+    }
+  ]
+}

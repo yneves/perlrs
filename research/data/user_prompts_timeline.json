@@ -1,0 +1,610 @@
+[
+  {
+    "session_id": "87bd3c92-7bbd-47f2-b80e-9824cc0819d9",
+    "root_label": "Create Perl Repository and Checkout",
+    "step_index": 0,
+    "created_at": "2026-12-23T13:55:42Z",
+    "char_len": 80,
+    "prompt_preview": "create a new repository under <REDACTED_USER>/perl and checkout at code/yns/perl"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 0,
+    "created_at": "2026-12-23T13:57:06Z",
+    "char_len": 101,
+    "prompt_preview": "i want to build a perl runner thats better than the original. catch me up with Perl these days first."
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 14,
+    "created_at": "2026-12-23T14:00:24Z",
+    "char_len": 158,
+    "prompt_preview": "from scratch, rust and/or go, classic Perl 5 for maximum nostalgia. serious production replacement, more performant, no cronic memory leaks from classic Perl."
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 217,
+    "created_at": "2026-12-23T14:24:51Z",
+    "char_len": 15,
+    "prompt_preview": "commit and push"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 227,
+    "created_at": "2026-12-23T14:25:02Z",
+    "char_len": 63,
+    "prompt_preview": "does perl have a public test suite we can use to assert parity?"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 231,
+    "created_at": "2026-12-23T14:32:08Z",
+    "char_len": 129,
+    "prompt_preview": "/converge do it end to end, ping me back when we have our production grade replacement performance 2x faster and lighter at least"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 4628,
+    "created_at": "2026-12-23T19:49:14Z",
+    "char_len": 212,
+    "prompt_preview": "i want a few more things: a website on old perl docs style. wasm to run on the web. a collection of the coolest one liners. we'll publish the website to <REDACTED_DOMAIN>/rust-to-perl (suggest other better slugs)"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 4751,
+    "created_at": "2026-12-23T20:12:07Z",
+    "char_len": 41,
+    "prompt_preview": "perlrs it is, rename repo, make it public"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 4772,
+    "created_at": "2026-12-23T20:16:37Z",
+    "char_len": 33,
+    "prompt_preview": "ship the website with ../slopcore"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 4834,
+    "created_at": "2026-12-23T20:23:44Z",
+    "char_len": 99,
+    "prompt_preview": "setup releases, license MIT, tidy up the public repo, i'm not sure whats missing, figure out for me"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 4944,
+    "created_at": "2026-12-23T20:57:47Z",
+    "char_len": 145,
+    "prompt_preview": "prove to me its 100% compatible with perl 5, no security vulnerabilities and ultimate performance. make it pass all tests, not just the easy ones"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 5451,
+    "created_at": "2026-12-23T21:36:00Z",
+    "char_len": 31,
+    "prompt_preview": "/converge i mean literally 100%"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 6786,
+    "created_at": "2026-12-24T02:06:36Z",
+    "char_len": 95,
+    "prompt_preview": "create some hairy scripts to stress test the binary compared to how the original perl 5 does it"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 6827,
+    "created_at": "2026-12-24T02:20:30Z",
+    "char_len": 30,
+    "prompt_preview": "/converge run and fix til 100%"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 6849,
+    "created_at": "2026-12-24T02:23:10Z",
+    "char_len": 135,
+    "prompt_preview": "/teamwork use as much agents as possible to cover all the ground, produce more scripts, don't stop until perlrs is harneded to oblivion"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 6882,
+    "created_at": "2026-12-24T02:36:36Z",
+    "char_len": 8,
+    "prompt_preview": "approved"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 6897,
+    "created_at": "2026-12-24T10:55:48Z",
+    "char_len": 32,
+    "prompt_preview": "commit, push and ship everything"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 6999,
+    "created_at": "2026-12-24T11:27:39Z",
+    "char_len": 143,
+    "prompt_preview": "\"COOLEST ONE-LINERS\" doing it again Mr Neon, using prompts as text. fix that and everything else. lets do a /lexicon-matrix on the perl website"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 7040,
+    "created_at": "2026-12-24T11:36:44Z",
+    "char_len": 25,
+    "prompt_preview": "proceed with recommendeds"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 7072,
+    "created_at": "2026-12-24T11:41:26Z",
+    "char_len": 39,
+    "prompt_preview": "fix red ci on perlrs repo, ship website"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 7121,
+    "created_at": "2026-12-24T12:39:57Z",
+    "char_len": 158,
+    "prompt_preview": "push the boudaries on classic perl5, write hairy scripts increasingly hairier and larger til classic perl5 can't handle and we can, then show stats per script"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 7161,
+    "created_at": "2026-12-24T12:50:56Z",
+    "char_len": 125,
+    "prompt_preview": "organize all these scripts in a benchmarks folder and lets add more, i have a lot of tokens to spend, lets have fun with perl"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 7409,
+    "created_at": "2026-12-24T13:17:04Z",
+    "char_len": 27,
+    "prompt_preview": "keep going, we have all day"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 7535,
+    "created_at": "2026-12-24T13:35:37Z",
+    "char_len": 150,
+    "prompt_preview": "/converge commit and push and lets keep iterating until diminishing results, more scripts, more boundary pushing, combine techniques, optimize, repeat"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 9952,
+    "created_at": "2026-12-24T16:40:38Z",
+    "char_len": 13,
+    "prompt_preview": "push and ship"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 10014,
+    "created_at": "2026-12-24T17:40:46Z",
+    "char_len": 180,
+    "prompt_preview": "/converge i don't want to lose any benchmarks to classic perl, keep grinding the ones we're losing, get Carbon and Opus to help. report every attempt in real time for me to follow."
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 14837,
+    "created_at": "2026-12-24T23:21:50Z",
+    "char_len": 20,
+    "prompt_preview": "commit push and ship"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 14876,
+    "created_at": "2026-12-24T23:33:52Z",
+    "char_len": 70,
+    "prompt_preview": "review all the text in the repo, remove \"hairy\", use proper vocabulary"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 14916,
+    "created_at": "2026-12-24T23:36:59Z",
+    "char_len": 84,
+    "prompt_preview": "/converge get all tests passing 95/517 active (18.4%). don't stop until 100% passing"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 17015,
+    "created_at": "2026-12-25T02:25:00Z",
+    "char_len": 5,
+    "prompt_preview": "done?"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 17062,
+    "created_at": "2026-12-25T02:29:21Z",
+    "char_len": 74,
+    "prompt_preview": "/converge commit and push whats done and continue until all 517 files pass"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 29143,
+    "created_at": "2026-12-25T14:42:53Z",
+    "char_len": 239,
+    "prompt_preview": "/converge once the classic coverage is complete 517/517, lets add an additional test suite with another 517 tests stressing every module of the interpreter that would make the classic C perl cry in fetal position in the corner of the room."
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 31016,
+    "created_at": "2026-12-25T19:06:00Z",
+    "char_len": 107,
+    "prompt_preview": "send much more agents into the problem, its taking a long time and should be easy to work in disjoint lanes"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 43992,
+    "created_at": "2026-12-26T10:18:29Z",
+    "char_len": 128,
+    "prompt_preview": "why just one agent? progress has been slow, keep always 3-5 agents working , i want all 517 files passing, not just the next one"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 44706,
+    "created_at": "2026-12-26T11:09:36Z",
+    "char_len": 128,
+    "prompt_preview": "why just one agent? progress has been slow, keep always 3-5 agents working , i want all 517 files passing, not just the next one"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 49917,
+    "created_at": "2026-12-26T20:27:54Z",
+    "char_len": 62,
+    "prompt_preview": "/elevate --run FYI -- there is no legit skip, i want perl 100%"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 51907,
+    "created_at": "2026-12-27T02:39:37Z",
+    "char_len": 5,
+    "prompt_preview": "retry"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 54448,
+    "created_at": "2026-12-27T10:08:13Z",
+    "char_len": 24,
+    "prompt_preview": "/converge close the gaps"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 57861,
+    "created_at": "2026-12-27T13:55:23Z",
+    "char_len": 23,
+    "prompt_preview": "commit and push to main"
+  },
+  {
+    "session_id": "af4f7308-fbf8-4f36-957a-90a1bdc53bc9",
+    "root_label": "Modern Perl Ecosystem Overview (Main Rewrite)",
+    "step_index": 57868,
+    "created_at": "2026-12-27T13:59:51Z",
+    "char_len": 329,
+    "prompt_preview": "/elevate lets adopt all iso standards for the repo, rework the website no need to imitate old perl website, can use the colors but same vibe as <REDACTED_DOMAIN>/fly-by-wire. i want a pure technical website more interested in the research and benchmarks than promoting a product, still a product to be downloaded and used though."
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 0,
+    "created_at": "2026-12-24T13:12:53Z",
+    "char_len": 401,
+    "prompt_preview": "/compass add an examples folder, which each subfolder contains an example of a perl application that runs with competitive performance with perlrs. come up with 5 examples of large perl applications to be implemented without dependencies, using only what the language provides and low level system functions. http servers with database, json, html, ssr, etc. Use taste from 2000 with 2030 performance."
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 21,
+    "created_at": "2026-12-24T13:15:28Z",
+    "char_len": 118,
+    "prompt_preview": "/converge go ahead, end to end, watch out for the other agent finishing something af4f7308-fbf8-4f36-957a-90a1bdc53bc9"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 439,
+    "created_at": "2026-12-24T14:28:00Z",
+    "char_len": 15,
+    "prompt_preview": "commit and push"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 454,
+    "created_at": "2026-12-24T14:33:09Z",
+    "char_len": 56,
+    "prompt_preview": "/converge we're losing on a few of those, turn it around"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 1468,
+    "created_at": "2026-12-24T17:27:44Z",
+    "char_len": 13,
+    "prompt_preview": "push and ship"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 1508,
+    "created_at": "2026-12-24T18:13:31Z",
+    "char_len": 26,
+    "prompt_preview": "what have we built so far?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 1518,
+    "created_at": "2026-12-24T18:33:01Z",
+    "char_len": 62,
+    "prompt_preview": "how much code is that and how much % of perl does it exercise?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 1533,
+    "created_at": "2026-12-24T18:35:37Z",
+    "char_len": 74,
+    "prompt_preview": "/converge lets make every % here 100%. implementation, coverage, examples."
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2489,
+    "created_at": "2026-12-24T20:30:59Z",
+    "char_len": 4,
+    "prompt_preview": "ship"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2507,
+    "created_at": "2026-12-25T00:28:23Z",
+    "char_len": 83,
+    "prompt_preview": "lets write more perl code, more benchmarks, more hardcore crazy one liners, go nuts"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2635,
+    "created_at": "2026-12-25T00:53:28Z",
+    "char_len": 3,
+    "prompt_preview": "yes"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2864,
+    "created_at": "2026-12-25T01:22:31Z",
+    "char_len": 4,
+    "prompt_preview": "ship"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2884,
+    "created_at": "2026-12-25T01:27:04Z",
+    "char_len": 8,
+    "prompt_preview": "go ahead"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2912,
+    "created_at": "2026-12-25T21:24:34Z",
+    "char_len": 103,
+    "prompt_preview": "if we would turn perl into a modern typed scripting language, like rustscript, what would it look like?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2915,
+    "created_at": "2026-12-25T21:30:42Z",
+    "char_len": 31,
+    "prompt_preview": "is this better than typescript?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2917,
+    "created_at": "2026-12-25T21:33:01Z",
+    "char_len": 58,
+    "prompt_preview": "lets change the world, i don't give a shit about ecosystem"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2992,
+    "created_at": "2026-12-25T21:54:14Z",
+    "char_len": 50,
+    "prompt_preview": "which one have more chance of generating interest?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 2994,
+    "created_at": "2026-12-25T22:00:17Z",
+    "char_len": 83,
+    "prompt_preview": "all in rustscript, lets think about brand now, i don't want to get sued or shutdown"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3008,
+    "created_at": "2026-12-25T22:09:05Z",
+    "char_len": 26,
+    "prompt_preview": "taut is ok, whats rscript?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3012,
+    "created_at": "2026-12-25T22:15:01Z",
+    "char_len": 97,
+    "prompt_preview": "taut it is. anything i can do to make it llm friendly? any edge or leverage i can build that way?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3014,
+    "created_at": "2026-12-25T22:16:31Z",
+    "char_len": 41,
+    "prompt_preview": "tell me more about the llm native options"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3016,
+    "created_at": "2026-12-25T22:19:55Z",
+    "char_len": 26,
+    "prompt_preview": "go ahead, do it end to end"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3129,
+    "created_at": "2026-12-25T22:41:02Z",
+    "char_len": 23,
+    "prompt_preview": "how about formal proof?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3131,
+    "created_at": "2026-12-25T22:53:19Z",
+    "char_len": 31,
+    "prompt_preview": "formal proof can be opt-in, no?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3133,
+    "created_at": "2026-12-25T22:54:11Z",
+    "char_len": 3,
+    "prompt_preview": "yes"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3184,
+    "created_at": "2026-12-26T01:15:34Z",
+    "char_len": 77,
+    "prompt_preview": "are there any other projects i could do similar to this perl rewrite in rust?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3186,
+    "created_at": "2026-12-26T01:18:41Z",
+    "char_len": 55,
+    "prompt_preview": "why didn't anyone do posix yet? are there any attempts?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3191,
+    "created_at": "2026-12-26T01:55:44Z",
+    "char_len": 45,
+    "prompt_preview": "postscript/ghostscript seems more interesting"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3195,
+    "created_at": "2026-12-26T01:57:57Z",
+    "char_len": 35,
+    "prompt_preview": "is there a test suite for all that?"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3202,
+    "created_at": "2026-12-26T01:59:32Z",
+    "char_len": 52,
+    "prompt_preview": "create a private repo at <REDACTED_USER>/ghustscript"
+  },
+  {
+    "session_id": "f30ff009-b9bb-46ee-9fd7-cab9f1661e38",
+    "root_label": "Perl High Performance Examples",
+    "step_index": 3213,
+    "created_at": "2026-12-26T02:00:05Z",
+    "char_len": 66,
+    "prompt_preview": "checkout to code/yns/ghustscript and write an readme with the idea"
+  },
+  {
+    "session_id": "1dba6ec3-72e0-4878-a05f-6f153c4d6de7",
+    "root_label": "Securing Perlrs And Formal Proof",
+    "step_index": 0,
+    "created_at": "2026-12-26T00:21:50Z",
+    "char_len": 139,
+    "prompt_preview": "how to ensure perlrs doesn't have any sec vuln that classic perl doesn't? can security be solved at a foundational layer like formal proof?"
+  },
+  {
+    "session_id": "1dba6ec3-72e0-4878-a05f-6f153c4d6de7",
+    "root_label": "Securing Perlrs And Formal Proof",
+    "step_index": 12,
+    "created_at": "2026-12-26T00:27:15Z",
+    "char_len": 77,
+    "prompt_preview": "/converge audit and spec only for now, final product is a perfect master plan"
+  },
+  {
+    "session_id": "1dba6ec3-72e0-4878-a05f-6f153c4d6de7",
+    "root_label": "Securing Perlrs And Formal Proof",
+    "step_index": 329,
+    "created_at": "2026-12-27T14:00:29Z",
+    "char_len": 39,
+    "prompt_preview": "review the plan now that we've finished"
+  },
+  {
+    "session_id": "1dba6ec3-72e0-4878-a05f-6f153c4d6de7",
+    "root_label": "Securing Perlrs And Formal Proof",
+    "step_index": 344,
+    "created_at": "2026-12-27T14:05:11Z",
+    "char_len": 3,
+    "prompt_preview": "yes"
+  },
+  {
+    "session_id": "07396f12-2f61-4692-9a57-dd496c4caf52",
+    "root_label": "Configure Self Hosted CI",
+    "step_index": 0,
+    "created_at": "2026-12-27T03:57:16Z",
+    "char_len": 61,
+    "prompt_preview": "/elevate --run configure the self hosted ci like the ../brain"
+  }
+]
