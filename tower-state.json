@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:04:22.149Z",
-  "seq": 267,
+  "updatedAt": "2026-12-27T15:04:33.283Z",
+  "seq": 268,
   "clearances": [
     {
       "id": "clr-3b6bdce37f23",
@@ -22,26 +22,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T15:14:03.163Z",
       "expiresAtMs": 1798384443163,
-      "missionId": null
-    },
-    {
-      "id": "clr-4ff0f6f364df",
-      "flightId": "land-z3-unsigned-bv",
-      "flightName": "land-z3-unsigned-bv",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "proofs/z3/jit_arm64_tv.py"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:04:22.149Z",
-      "initialAcquiredAtMs": 1798383862149,
-      "renewCount": 0,
-      "ownerPid": 39453,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:09:22.149Z",
-      "expiresAtMs": 1798384162149,
       "missionId": null
     }
   ],
@@ -501,6 +481,17 @@
         "src/regex_vm.rs"
       ],
       "summary": "Flight sec-08 landed dcc345a1 touching zones [crates/perlrs-regex-vm/Cargo.toml, crates/perlrs-regex-vm/src/lib.rs, crates/perlrs-regex-vm/src/unidata.rs, src/regex_engine.rs, src/regex_vm.rs]"
+    },
+    {
+      "id": "ntm-cd8f962789",
+      "ts": "2026-12-27T15:04:33.283Z",
+      "kind": "LANDED",
+      "flightId": "land-z3-unsigned-bv",
+      "headSha": "bcca9db3083b7dd3d4dfb99944030efa7981adc6",
+      "zones": [
+        "proofs/z3/jit_arm64_tv.py"
+      ],
+      "summary": "Flight land-z3-unsigned-bv landed bcca9db3 touching zones [proofs/z3/jit_arm64_tv.py]"
     }
   ],
   "waiters": []
