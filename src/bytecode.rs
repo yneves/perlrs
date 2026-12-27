@@ -509,7 +509,6 @@ impl BuiltinId {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn from_u16(v: u16) -> Option<Self> {
         macro_rules! builtin_from_u16 {
             ($val:expr; $($variant:ident),+ $(,)?) => {{
