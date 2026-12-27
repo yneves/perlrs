@@ -1,0 +1,14 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-wasm-miri-prov",
+  "clearanceId": "clr-39da2bd9e89b",
+  "zones": [
+    "src/wasm.rs"
+  ],
+  "mapHash": "a161526a8c027fcd764440eb564d0eb1422608b172732d17a264c1e49022e2e9",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T15:26:06.460Z"
+}
