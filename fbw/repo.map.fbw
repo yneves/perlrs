@@ -7,7 +7,7 @@ map perl_map {
   zone src_core ["src/ast.rs", "src/builtins.rs", "src/bytecode.rs", "src/cli.rs", "src/compiler.rs", "src/gc.rs", "src/intern.rs", "src/jit.rs", "src/lexer.rs", "src/lib.rs", "src/main.rs", "src/parser.rs", "src/perlfunc_ext.rs", "src/platform.rs", "src/regex_engine.rs", "src/regex_vm.rs", "src/stdlib.rs", "src/value.rs", "src/vm.rs", "src/vm_hot.rs", "src/wasm.rs"] tier contract
   zone tests ["tests/differential.rs", "tests/memory_leaks.rs", "tests/security.rs", "tests/unit_core.rs", "tests/security_parity.rs"] tier internal
   zone web ["web/app.js", "web/data/oneliners.json", "web/worker.js"] tier internal
-  zone tooling ["scripts/verify-wasm.sh", "scripts/export-web-benchmarks.py", "scripts/verify-wasm/src/main.rs"] tier internal depends [web]
+  zone tooling ["scripts/check-docs.mjs", "scripts/verify-wasm.sh", "scripts/export-web-benchmarks.py", "scripts/verify-wasm/src/main.rs"] tier internal depends [web]
 
   beacon unit_suite kind det  covers [crates, examples, src_core, tests, web, tooling]
   beacon mut_guard  kind mut  covers [crates, examples, src_core, tests, web, tooling] min 80%

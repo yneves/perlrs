@@ -63,13 +63,23 @@
       "id": "REQ-12",
       "statement": "When running scripts/verify-iso.sh, all 11 ISO standard gates MUST exit 0 with 0 blocking findings and 0 integrity errors.",
       "verification": "scripts/verify-iso.sh"
+    },
+    {
+      "id": "REQ-13",
+      "statement": "When executing under DenyAllSysOps or hardened mode, the runtime MUST mediate all OS, filesystem, network, IPC, signal, stdio, and exit sinks through SysOps without leaking cross-VM state.",
+      "verification": "tests/security_parity.rs"
+    },
+    {
+      "id": "REQ-14",
+      "statement": "When running node scripts/check-docs.mjs, the documentation corpus MUST verify bijective clause registration, 95-column prose wrapping, character hygiene, and 100% valid relative Markdown links.",
+      "verification": "scripts/check-docs.mjs"
     }
   ],
   "axes": [
     {
       "id": "singular-unambiguous",
       "status": "PASS",
-      "evidence": "REQ-01..REQ-12 each state one condition, one actor, one MUST obligation, and one observable outcome."
+      "evidence": "REQ-01..REQ-14 each state one condition, one actor, one MUST obligation, and one observable outcome."
     },
     {
       "id": "verifiable-traceable",
@@ -97,11 +107,15 @@
     "src/wasm.rs",
     "src/cli.rs",
     "tests/security.rs",
+    "tests/security_parity.rs",
     "tests/memory_leaks.rs",
     "tests/differential.rs",
+    "scripts/check-docs.mjs",
     "scripts/parity.sh",
     "scripts/verify-wasm.sh",
     "scripts/verify-iso.sh",
+    "docs/spec/register.md",
+    "docs/spec/conformance.md",
     "benchmarks/bench.sh",
     "scripts/macos.order",
     "web/app.js",

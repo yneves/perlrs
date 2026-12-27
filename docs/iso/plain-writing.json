@@ -27,6 +27,22 @@
     "CHANGELOG.md",
     "benchmarks/README.md",
     "docs/iso/README.md",
+    "docs/README.md",
+    "docs/architecture/overview.md",
+    "docs/architecture/memory-and-runtime.md",
+    "docs/architecture/security-and-sandbox.md",
+    "docs/architecture/decisions.md",
+    "docs/code/standards.md",
+    "docs/code/quality.md",
+    "docs/code/form.md",
+    "docs/code/iso-compliance.md",
+    "docs/spec/register.md",
+    "docs/spec/conformance.md",
+    "docs/spec/glossary.md",
+    "docs/guides/quickstart.md",
+    "docs/guides/contributing.md",
+    "SECURITY.md",
+    "AGENTS.md",
     "web/index.html"
   ]
 }

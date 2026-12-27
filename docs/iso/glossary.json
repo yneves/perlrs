@@ -148,6 +148,15 @@
       "delimitingCharacteristic": "increases input, cycle, or pattern complexity under 8-second and 1 GB RSS limits until classic Perl 5 fails by timeout or OOM",
       "intensionalDefinition": "An escalating resource-stress benchmark that increases input, cycle, or pattern complexity under 8-second and 1 GB RSS limits until classic Perl 5 fails by timeout or OOM.",
       "groundedPath": "benchmarks/boundaries/run.sh"
+    },
+    {
+      "id": "capability-sysops",
+      "term": "Capability SysOps Boundary",
+      "parentConcept": "runtime",
+      "genus": "pluggable OS policy interface",
+      "delimitingCharacteristic": "mediates filesystem, network, process, IPC, environment, signal, stdio, and exit effects across HostSysOps, RestrictedSysOps, and DenyAllSysOps",
+      "intensionalDefinition": "A pluggable OS policy interface that mediates filesystem, network, process, IPC, environment, signal, stdio, and exit effects across HostSysOps, RestrictedSysOps, and DenyAllSysOps.",
+      "groundedPath": "crates/perlrs-sys/src/sysops.rs"
     }
   ],
   "groundedPaths": [
@@ -161,6 +170,8 @@
     "scripts/macos.order",
     "web/worker.js",
     "scripts/parity.sh",
-    "benchmarks/boundaries/run.sh"
+    "benchmarks/boundaries/run.sh",
+    "crates/perlrs-sys/src/sysops.rs",
+    "docs/spec/glossary.md"
   ]
 }

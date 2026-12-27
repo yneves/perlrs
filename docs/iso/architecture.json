@@ -67,13 +67,13 @@
     },
     {
       "id": "ADR-04",
-      "title": "Optional macOS ARM64 Loop JIT with Portable VM Baseline",
-      "rationale": "Maximizes numeric loop speed on Apple Silicon while guaranteeing identical semantics and >=2x speedups in portable bytecode mode.",
+      "title": "Opt-In macOS ARM64 Loop JIT with Portable VM Baseline",
+      "rationale": "Gates native AArch64 loop codegen behind Cargo --features jit (default = [], 0 JIT symbols in default release/hardened builds), enforcing JitWriteGuard W^X, MAX_JIT_PAGES, and Z3 SMT translation validation (proofs/z3/jit_arm64_tv.py) while guaranteeing identical semantics and >=2x speedups in portable bytecode mode.",
       "rejectedAlternatives": [
         "Heavy JIT dependency (increases binary size and compile time)",
-        "Mandatory JIT (breaks WASM and strict W^X environments)"
+        "Mandatory always-on JIT (expands RWX attack surface and breaks WASM and strict W^X environments)"
       ],
-      "reversalTrigger": "JIT maintenance divergence causing parity mismatch against PERLRS_NO_JIT=1."
+      "reversalTrigger": "JIT maintenance divergence causing parity mismatch against PERLRS_NO_JIT=1 or an unproved ARM64 encoder defect."
     },
     {
       "id": "ADR-05",
@@ -94,12 +94,33 @@
         "Server-side remote code execution sandbox"
       ],
       "reversalTrigger": "Browser requirement for POSIX filesystem or socket emulation beyond in-memory streams."
+    },
+    {
+      "id": "ADR-07",
+      "title": "Capability SysOps Mediation and Sealed TCB Workspace Split",
+      "rationale": "Routes all OS, filesystem, network, IPC, env, signal, stdio, and exit effects through Arc<dyn SysOps> while enforcing #![forbid(unsafe_code)] across 9 safe crates and modules.",
+      "rejectedAlternatives": [
+        "Direct ambient std::fs/std::process/libc calls across builtins",
+        "Relying solely on external OS sandboxes for embedded callers"
+      ],
+      "reversalTrigger": "Any ambient OS syscall or cross-VM global state leak bypassing DenyAllSysOps in tests/security_parity.rs."
+    },
+    {
+      "id": "ADR-08",
+      "title": "Zero-External-C 23-Target Portability with MSRV 1.82",
+      "rationale": "Implements crypt(3), DBM, regex, Unicode 13 tables, and PortableAtomicU64 in pure Rust so static musl Linux, 32-bit, big-endian, BSD, Solaris/illumos, Windows, and WASI targets build with zero external C library coupling.",
+      "rejectedAlternatives": [
+        "Dynamically linking host libcrypt/libgdbm/libpcre",
+        "Restricting builds to 64-bit little-endian Linux and macOS"
+      ],
+      "reversalTrigger": "Any of the 23 targets in scripts/check-targets.sh failing under RUSTFLAGS='-D warnings'."
     }
   ],
   "correspondenceRules": [
-    "Every ADR cites its primary source file in src/ or scripts/macos.order.",
+    "Every ADR cites its primary source file in src/, crates/, or scripts/.",
     "Every benchmark and binary-layout figure in web/ derives from scripts/export-web-benchmarks.py.",
-    "Every WASM-supported one-liner in web/data/oneliners.json is verified by scripts/verify-wasm.sh."
+    "Every WASM-supported one-liner in web/data/oneliners.json is verified by scripts/verify-wasm.sh.",
+    "Every normative architecture and governance claim is anchored in docs/spec/register.md and checked by scripts/check-docs.mjs."
   ],
   "axes": [
     {
@@ -115,12 +136,12 @@
     {
       "id": "architecture-decisions",
       "status": "PASS",
-      "evidence": "ADR-01..ADR-06 record rationale, rejected alternatives, and numeric reversal triggers."
+      "evidence": "ADR-01..ADR-08 record rationale, rejected alternatives, and numeric reversal triggers in docs/architecture/decisions.md."
     },
     {
       "id": "correspondence-rules",
       "status": "PASS",
-      "evidence": "Enforced mechanically by verify-wasm.sh, export-web-benchmarks.py, and verify-iso.sh."
+      "evidence": "Enforced mechanically by check-docs.mjs, verify-wasm.sh, export-web-benchmarks.py, and verify-iso.sh."
     }
   ],
   "groundedPaths": [
@@ -136,6 +157,13 @@
     "scripts/macos.order",
     "web/worker.js",
     "web/data/oneliners.json",
-    "web/data/benchmarks.json"
+    "web/data/benchmarks.json",
+    "docs/architecture/overview.md",
+    "docs/architecture/memory-and-runtime.md",
+    "docs/architecture/security-and-sandbox.md",
+    "docs/architecture/decisions.md",
+    "docs/spec/register.md",
+    "docs/spec/conformance.md",
+    "scripts/check-docs.mjs"
   ]
 }

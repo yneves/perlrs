@@ -18,6 +18,12 @@
     "CONTRIBUTING.md",
     "CHANGELOG.md",
     "benchmarks/README.md",
-    "docs/iso/README.md"
+    "docs/iso/README.md",
+    "docs/README.md",
+    "docs/guides/quickstart.md",
+    "docs/guides/contributing.md",
+    "docs/portability.md",
+    "SECURITY.md",
+    "AGENTS.md"
   ]
 }

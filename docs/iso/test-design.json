@@ -129,12 +129,32 @@
       "technique": "Pairwise",
       "file": "tests/differential.rs",
       "description": "Tests backreferences paired with lookahead and lookbehind assertions."
+    },
+    {
+      "name": "structural_tcb_and_isolation_invariants_enforced_in_code",
+      "technique": "Decision Table",
+      "file": "tests/security_parity.rs",
+      "description": "Verifies #![forbid(unsafe_code)] on 9 safe crates/modules, sealed Value, opt-in jit, unsafe budgets, zero FxHash/rustc-hash, and formal/fuzz harnesses."
+    },
+    {
+      "name": "final_io_host_sysops_fcntl_ioctl_oom_and_regex_depth_g1_to_g5",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/security_parity.rs",
+      "description": "Verifies SysOpsIoHost mediation, fcntl/ioctl allowlists, pack/shared/repeat OOM caps, and deep regex parenthesis nesting limits."
+    },
+    {
+      "name": "errno_posix_fcntl_and_sysv_match_target_platform",
+      "technique": "Equivalence Partitioning",
+      "file": "tests/portability.rs",
+      "description": "Verifies target-native Errno, POSIX, Fcntl, and IPC::SysV constants match the compiled platform."
     }
   ],
   "groundedPaths": [
     "tests/unit_core.rs",
     "tests/memory_leaks.rs",
     "tests/security.rs",
+    "tests/security_parity.rs",
+    "tests/portability.rs",
     "tests/differential.rs"
   ]
 }

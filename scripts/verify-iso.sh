@@ -83,9 +83,20 @@ if [[ -f "$SCAN_ROOT/docs/design/manifest.json" ]]; then
   fi
 fi
 
+# Corpus form, permanent clause register, relative links, and retired vocabulary (FM-02..FM-24)
+if [[ -f "$ROOT/scripts/check-docs.mjs" ]]; then
+  if docs_out="$(node "$ROOT/scripts/check-docs.mjs" 2>&1)"; then
+    printf '%-20s %-8s %-26s %s\n' "check-docs" "PASS" "corpus_form+links" "0/0"
+  else
+    printf '%-20s %-8s %-26s %s\n' "check-docs" "FAIL" "corpus_form+links" "1/0"
+    FAILS=$((FAILS + 1))
+    echo "$docs_out" >&2
+  fi
+fi
+
 echo ""
 if [[ "$FAILS" -gt 0 ]]; then
   echo "ISO verification FAILED ($FAILS failing gate(s))." >&2
   exit 1
 fi
-echo "ISO verification PASSED (11/11 standards + polish + design)."
+echo "ISO verification PASSED (11/11 standards + polish + design + check-docs)."

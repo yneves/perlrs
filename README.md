@@ -84,7 +84,7 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 
 | Suite | Status | Notes |
 | --- | --- | --- |
-| Cargo workspace tests (`RUSTFLAGS="-D warnings"`) | **225/225 PASS** | Unit, leak, security (fuzzing, recursion, SysV shm/ioctl bounds), differential, lib |
+| Cargo workspace tests (`RUSTFLAGS="-D warnings"`) | **268/268 PASS** | Unit, leak, portability, security, security parity (TCB/SysOps/taint/OOM), differential, lib |
 | Official `t/` pure-Perl sweep (`517` files) | **501/517 active PASS** | `+ 13` verified platform `skip_all` (`13L/0F/0E`), `0` timeouts, `0` crashes, `3` documented failures |
 | Official `t/re/re_tests` (calibrated) | **1587/1587 (100.0%)** | `0` unsupported skips; `1032` capture expressions checked |
 | Adversarial suite (`517` tests) | **517/517 PASS** | `395/395` parity exact, `15/15` WASM PASS, `0` crashes, `0` timeouts (Perl: `43` timeouts, `4` OOM, `4` RSS leaks, `38` fails) |
@@ -103,17 +103,27 @@ Documented failures in the official `517`-file `t/` sweep:
 ## Architecture
 - **64-bit NaN-boxed `Value` (`src/value.rs`):** Unboxed signed 48-bit integers, IEEE-754 floats, `undef`, inline small strings (`<= 6 B`), and heap handles.
 - **Compact arena (`src/gc.rs`):** `16 B` `ObjHeader`, `48 B` `Option<Slot>`, immediate RC + Bacon-Rajan cycle collection + `O(n)` closed-component collector + generational weak refs.
-- **Register bytecode VM (`src/bytecode.rs`, `src/compiler.rs`, `src/vm.rs`, `src/vm_hot.rs`):** Fixed-width `Op <= 16 B`, fused `ForIntStep` loops, `PerlHash::Small`, `MedKeyMap`, and `ArenaStrMap`.
-- **Three-tier regex engine (`src/regex_engine.rs`):** SIMD literal/fast-path matchers, linear-time `regex` engine, and `fancy-regex` fallback for backreferences/lookarounds.
-- **Optional macOS ARM64 loop JIT (`src/jit.rs`):** Enabled on macOS ARM64; all other targets (and `PERLRS_NO_JIT=1`) run the portable bytecode VM.
+- **Register bytecode VM (`src/bytecode.rs`, `src/compiler.rs`, `src/vm.rs`, `src/vm_hot.rs`):** Fixed-width `Op <= 16 B`, fused `ForIntStep` loops, and 4-tier `PerlHash` (`Small`, `SmallKeys`/`SmallKeyMap`, `MedKeys`/`MedKeyMap`, `Map`/`ArenaStrMap`).
+- **Three-tier regex engine (`src/regex_engine.rs`, `src/regex_vm.rs`):** SIMD literal/fast-path matchers, linear-time `regex` engine, and a pure-Rust backtracking VM (`perlrs-regex-vm`) with cumulative step budgets and nesting depth caps for backreferences and lookarounds.
+- **Opt-in macOS ARM64 loop JIT (`src/jit.rs`):** Gated behind Cargo `--features jit` (`default = []`, `0` JIT symbols in default `release` and `hardened` binaries); default builds and `PERLRS_NO_JIT=1` run the portable bytecode VM.
 - **Mach-O layout (`scripts/macos.order`):** 7-band PGO orderfile packing `__text_boot` (`15,152 B <= 16,384 B`) and `__text_hot` (`63,296 B <= 196,608 B`); stripped binary `4,664,080 B`, `dyld_fixups=14,054`.
 - **WebAssembly runtime (`src/platform.rs`, `src/wasm.rs`, `web/`):** Zero-dependency `wasm32-unknown-unknown` binary (`1.93 MB` gzip) inside a Web Worker with an in-memory `STDIN`/`STDOUT`/`STDERR` sandbox.
 
-## ISO Standards Compliance
+## Documentation, Governance & ISO Compliance
 
-`perlrs` maintains machine-verified compliance across all 11 ISO standards tracked in [`docs/iso/README.md`](docs/iso/README.md) (`ISO 24495-1/2`, `ISO 26514`, `ISO 40500 / WCAG 2.2`, `ISO 704`, `ISO 29119-4`, `ISO 29148`, `ISO 25010:2023`, `ISO 42010`, `ISO 9241-110`, `ISO 23894/42005`, `ISO 31000/27005`).
+`perlrs` maintains a monohierarchy documentation corpus (`docs/README.md`), permanent clause register (`docs/spec/register.md`), and machine-verified compliance across all 11 adopted ISO standards (`ISO 24495-1/2`, `ISO 26514`, `ISO 40500 / WCAG 2.2`, `ISO 704`, `ISO 29119-4`, `ISO 29148`, `ISO 25010:2023`, `ISO 42010`, `ISO 9241-110`, `ISO 23894/42005`, `ISO 31000/27005`):
+
+| Area | Entrypoint |
+| --- | --- |
+| Documentation hub | [`docs/README.md`](docs/README.md) |
+| Operator quickstart & contributor guide | [`docs/guides/quickstart.md`](docs/guides/quickstart.md) · [`docs/guides/contributing.md`](docs/guides/contributing.md) |
+| Architecture (ISO/IEC/IEEE 42010:2022) | [`docs/architecture/overview.md`](docs/architecture/overview.md) · [`memory-and-runtime.md`](docs/architecture/memory-and-runtime.md) · [`security-and-sandbox.md`](docs/architecture/security-and-sandbox.md) · [`decisions.md`](docs/architecture/decisions.md) |
+| Code quality & governance (ISO/IEC 25010:2023) | [`docs/code/standards.md`](docs/code/standards.md) · [`docs/code/quality.md`](docs/code/quality.md) · [`docs/code/form.md`](docs/code/form.md) · [`docs/code/iso-compliance.md`](docs/code/iso-compliance.md) |
+| Normative register, conformance & ISO 704 glossary | [`docs/spec/register.md`](docs/spec/register.md) · [`docs/spec/conformance.md`](docs/spec/conformance.md) · [`docs/spec/glossary.md`](docs/spec/glossary.md) |
+| Security policy, portability & ISO registry | [`SECURITY.md`](SECURITY.md) · [`docs/portability.md`](docs/portability.md) · [`docs/iso/README.md`](docs/iso/README.md) |
 
 ```bash
+node scripts/check-docs.mjs
 bash scripts/verify-iso.sh
 ```
 

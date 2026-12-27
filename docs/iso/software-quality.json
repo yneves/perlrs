@@ -7,7 +7,7 @@
     {
       "id": "functional-suitability",
       "status": "PASS",
-      "evidence": "225/225 Cargo tests PASS; 501/517 official t/ active PASS + 13 baseline-verified skip_all; re/re_tests 1587/1587 (100.0%)."
+      "evidence": "268/268 Cargo workspace tests PASS (0 ignored); 501/517 official t/ active PASS + 13 baseline-verified skip_all; re/re_tests 1587/1587 (100.0%)."
     },
     {
       "id": "performance-efficiency",
@@ -32,12 +32,12 @@
     {
       "id": "security",
       "status": "PASS",
-      "evidence": "14 security tests (fuzzing, recursion depth, output cap, SysV shm/ioctl bounds, dynamic regex code-eval block); linear-time ReDoS immunity; 0 innerHTML sinks in web/."
+      "evidence": "14 security tests + 17 security_parity tests enforcing #![forbid(unsafe_code)] on 9 safe crates/modules, SysOps mediation, taint/OOM/CWE-377/CVE-2016-1238, Miri/Kani/Z3/Verus formal proofs, and 0 innerHTML sinks in web/."
     },
     {
       "id": "maintainability",
       "status": "PASS",
-      "evidence": "Modular workspace (src/ + crates/perlrs-*), -D warnings clean build, reproducible export-web-benchmarks.py and verify-iso.sh gates."
+      "evidence": "8-crate Rust workspace (MSRV 1.82), -D warnings clean across 23 targets, monohierarchy governance docs (docs/code/quality.md), check-docs.mjs, and verify-iso.sh gates."
     },
     {
       "id": "flexibility",
@@ -60,7 +60,14 @@
     "scripts/parity.sh",
     "scripts/verify-wasm.sh",
     "tests/security.rs",
+    "tests/security_parity.rs",
+    "tests/portability.rs",
     "tests/memory_leaks.rs",
+    "docs/code/quality.md",
+    "docs/code/standards.md",
+    "scripts/check-docs.mjs",
+    "scripts/check-targets.sh",
+    "scripts/verify-formal.sh",
     "web/worker.js",
     "web/data/benchmarks.json"
   ]

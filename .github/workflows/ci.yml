@@ -18,6 +18,18 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  docs-governance:
+    name: Docs Corpus & Governance Form
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify corpus form, clause register, links, and vocabulary
+        run: node scripts/check-docs.mjs
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

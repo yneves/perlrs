@@ -109,6 +109,21 @@
       "residualLikelihood": 1,
       "residualImpact": 3,
       "residualScore": 3
+    },
+    {
+      "id": "RISK-08",
+      "asset": "Embedded Multi-VM & Sandbox Boundary",
+      "threat": "Host environment escape or cross-VM state leakage",
+      "vulnerability": "Ambient OS syscalls or shared mutable TLS globals between independent VMs",
+      "inherentLikelihood": 3,
+      "inherentImpact": 5,
+      "inherentScore": 15,
+      "treatment": "mitigate",
+      "owner": "runtime-maintainers",
+      "controls": "SysOps capability trait, SysOpsIoHost, DenyAllSysOps, zero cross-VM mutable globals, and structural TCB assertions (crates/perlrs-sys/src/sysops.rs, tests/security_parity.rs).",
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2
     }
   ],
   "axes": [
@@ -125,7 +140,7 @@
     {
       "id": "os-ipc-and-sandbox",
       "status": "PASS",
-      "evidence": "RISK-05 (12 -> 3) and RISK-06 (12 -> 2) mitigated within residual appetite <= 4."
+      "evidence": "RISK-05 (12 -> 3), RISK-06 (12 -> 2), and RISK-08 (15 -> 2) mitigated within residual appetite <= 4."
     },
     {
       "id": "supply-chain-integrity",
@@ -140,7 +155,11 @@
     "src/platform.rs",
     "src/wasm.rs",
     "tests/security.rs",
+    "tests/security_parity.rs",
     "tests/memory_leaks.rs",
+    "crates/perlrs-sys/src/sysops.rs",
+    "docs/architecture/security-and-sandbox.md",
+    "SECURITY.md",
     "web/app.js",
     "web/worker.js",
     ".github/workflows/release.yml"
