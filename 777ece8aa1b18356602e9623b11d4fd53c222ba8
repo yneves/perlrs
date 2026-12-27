@@ -1,0 +1,21 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-wave5-sec14",
+  "clearanceId": "clr-d358407ce09b",
+  "zones": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "fuzz/Cargo.toml",
+    "fuzz/fuzz_targets/diff_perl5.rs",
+    "tests/security_parity.rs",
+    ".github/workflows/security-formal.yml",
+    ".spec/tasks.jsonl",
+    "fbw/repo.map.fbw"
+  ],
+  "mapHash": "46af217f212341e2eb2b9f19ebe2245bef5c943b4eafc0b8ebbaaa08f037a2e3",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T15:43:38.417Z"
+}
