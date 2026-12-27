@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T13:12:48.670Z",
-  "seq": 165,
-  "clearances": [
-    {
-      "id": "clr-3614194c11ec",
-      "flightId": "clr-w3-order8",
-      "flightName": "clr-w3-order8",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "macos.order"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T13:12:48.670Z",
-      "initialAcquiredAtMs": 1798377168670,
-      "renewCount": 0,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T13:17:48.670Z",
-      "expiresAtMs": 1798377468670,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T13:12:53.323Z",
+  "seq": 166,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
