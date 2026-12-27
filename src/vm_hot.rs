@@ -247,11 +247,25 @@ impl VmHotExt for Vm {
                 let sysops = self.sysops.as_ref();
                 let max_arr_len = self.budget.max_arr_len;
                 let max_str_bytes = self.budget.max_str_bytes;
-                let deleted_slots_bytes = if max_heap_bytes != 0 && !self.deleted_array_slots.is_empty() {
-                    self.deleted_array_slots
-                        .values()
-                        .map(|s| s.capacity().saturating_mul(std::mem::size_of::<usize>() * 2))
-                        .fold(0usize, usize::saturating_add)
+                let extra_vm_bytes = if max_heap_bytes != 0 {
+                    let deleted_slots_bytes = if !self.deleted_array_slots.is_empty() {
+                        self.deleted_array_slots
+                            .values()
+                            .map(|s| s.capacity().saturating_mul(std::mem::size_of::<usize>() * 2))
+                            .fold(0usize, usize::saturating_add)
+                    } else {
+                        0
+                    };
+                    deleted_slots_bytes
+                        .saturating_add(self.interner.estimated_bytes())
+                        .saturating_add(self.regex_cache.estimated_bytes())
+                        .saturating_add(self.subs_estimated_bytes)
+                        .saturating_add(self.pack_ptr_table_bytes)
+                        .saturating_add(
+                            self.local_undo
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<LocalUndo>()),
+                        )
                 } else {
                     0
                 };
@@ -303,7 +317,7 @@ impl VmHotExt for Vm {
                             max_heap_bytes,
                             heap,
                             list_buf.capacity(),
-                            deleted_slots_bytes,
+                            extra_vm_bytes,
                         ) {
                             budget_err = Some(err);
                             break None;
@@ -2297,7 +2311,7 @@ impl VmHotExt for Vm {
                             }
                             break Some(cur_op);
                         }
-                        Op::MakeQr { dst, rx_idx } if !heap.has_any_destroy && sub.re_code_subs.is_none() => {
+                        Op::MakeQr { dst, rx_idx } if max_heap_bytes == 0 && !heap.has_any_destroy && sub.re_code_subs.is_none() => {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
                                 if rx.pattern.is_ascii() {
                                     let id = heap.alloc(HeapObj::Regex(Rc::clone(rx)));
@@ -3496,6 +3510,7 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         if id == BuiltinId::Bless as u16
+                            && self.heap.max_heap_bytes == 0
                             && self.taint_mode == 0
                             && self.overloads.is_empty()
                             && self.tied_scalars.is_empty()
@@ -4150,7 +4165,7 @@ fn exec_outer_return_cold(
 
 #[inline(never)]
 fn exec_outer_err_unwind_cold(vm: &mut Vm, stop_depth: usize, err: String) -> Option<VmResult<Value>> {
-    if err.starts_with("\x00EXIT:") {
+    if err.starts_with("\x00EXIT:") || Vm::is_fatal_budget_err(&err) {
         return Some(Err(err));
     }
     if let Some(rest) = err.strip_prefix("\x00LOOPCTL:") {

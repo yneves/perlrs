@@ -1002,6 +1002,7 @@ pub struct Vm {
     pub heap: Heap,
     pub interner: Interner,
     pub subs: Vec<CompiledSub>,
+    pub subs_estimated_bytes: usize,
     pub stashes: HashMap<(SymId, SymId), GcId>,
     pub stash_hashes: HashMap<GcId, (SymId, u32)>,
     pub detached_globs: HashMap<(SymId, SymId), GcId>,
@@ -1176,6 +1177,7 @@ pub struct Vm {
     pub taint_table: TaintTable,
     /// Per-VM state slots for Wave-3 consumers (`builtins`, `stdlib`, `vm_hot`).
     pub pack_ptr_table: Vec<Vec<u8>>,
+    pub pack_ptr_table_bytes: usize,
     pub sysread_buf: Vec<u8>,
     pub latin1_syswrite_cache: Vec<(u32, u32, Vec<u8>)>,
     pub forked_pipe_pids: HashMap<u32, i32>,
@@ -1242,6 +1244,7 @@ impl Vm {
             heap: Heap::new(),
             interner,
             subs: Vec::new(),
+            subs_estimated_bytes: 0,
             stashes: HashMap::with_capacity(8),
             stash_hashes: HashMap::default(),
             detached_globs: HashMap::default(),
@@ -1408,6 +1411,7 @@ impl Vm {
             steps_executed: 0,
             taint_table: TaintTable::default(),
             pack_ptr_table: Vec::new(),
+            pack_ptr_table_bytes: 0,
             sysread_buf: Vec::new(),
             latin1_syswrite_cache: Vec::new(),
             forked_pipe_pids: HashMap::new(),
@@ -1527,6 +1531,160 @@ impl Vm {
     }
 
     #[inline]
+    pub fn is_fatal_budget_err(err: &str) -> bool {
+        err.starts_with("Execution step limit exceeded")
+            || err.starts_with("Out of memory: heap byte limit exceeded")
+    }
+
+    pub fn compiled_sub_estimated_bytes(sub: &CompiledSub) -> usize {
+        let const_strs_bytes: usize = sub
+            .const_strs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<String>())
+            .saturating_add(
+                sub.const_strs
+                    .iter()
+                    .map(|s| s.capacity())
+                    .fold(0usize, usize::saturating_add),
+            );
+        let regex_specs_bytes: usize = sub
+            .regex_specs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, String)>())
+            .saturating_add(
+                sub.regex_specs
+                    .iter()
+                    .map(|(a, b)| a.capacity().saturating_add(b.capacity()))
+                    .fold(0usize, usize::saturating_add),
+            );
+        let regexes_bytes: usize = sub
+            .regexes
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<Rc<CompiledRegex>>>())
+            .saturating_add(
+                sub.regexes
+                    .iter()
+                    .filter_map(|r| r.as_ref())
+                    .map(|r| r.estimated_bytes())
+                    .fold(0usize, usize::saturating_add),
+            );
+        let file_ranges_bytes: usize = sub
+            .file_ranges
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u32, String)>())
+            .saturating_add(
+                sub.file_ranges
+                    .iter()
+                    .map(|(_, s)| s.capacity())
+                    .fold(0usize, usize::saturating_add),
+            );
+        let local_var_names_bytes: usize = sub.local_var_names.as_deref().map_or(0, |v| {
+            v.capacity()
+                .saturating_mul(std::mem::size_of::<(Reg, String)>())
+                .saturating_add(
+                    v.iter()
+                        .map(|(_, s)| if s.capacity() > 0 { s.capacity().max(16) } else { 0 })
+                        .fold(0usize, usize::saturating_add),
+                )
+        });
+        let eval_envs_bytes: usize = sub
+            .eval_envs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Vec<crate::bytecode::EvalLocalDesc>>())
+            .saturating_add(
+                sub.eval_envs
+                    .iter()
+                    .map(|env| {
+                        env.capacity()
+                            .saturating_mul(std::mem::size_of::<crate::bytecode::EvalLocalDesc>())
+                            .saturating_add(
+                                env.iter()
+                                    .map(|d| {
+                                        if d.name.capacity() > 0 {
+                                            d.name.capacity().max(16)
+                                        } else {
+                                            0
+                                        }
+                                    })
+                                    .fold(0usize, usize::saturating_add),
+                            )
+                    })
+                    .fold(0usize, usize::saturating_add),
+            );
+        let re_code_subs_bytes: usize = sub.re_code_subs.as_deref().map_or(0, |outer| {
+            outer
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<crate::bytecode::ReCodeSubDesc>>())
+                .saturating_add(
+                    outer
+                        .iter()
+                        .map(|inner| {
+                            inner
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<crate::bytecode::ReCodeSubDesc>())
+                                .saturating_add(
+                                    inner
+                                        .iter()
+                                        .map(|d| d.raw_code.capacity())
+                                        .fold(0usize, usize::saturating_add),
+                                )
+                        })
+                        .fold(0usize, usize::saturating_add),
+                )
+        });
+        let const_dedup_bytes: usize = sub.const_dedup.as_deref().map_or(0, |d| {
+            std::mem::size_of::<crate::bytecode::ConstDedup>()
+                .saturating_add(d.vals.capacity().saturating_mul(16))
+                .saturating_add(d.strs.capacity().saturating_mul(32))
+                .saturating_add(
+                    d.strs
+                        .keys()
+                        .map(|s| s.capacity())
+                        .fold(0usize, usize::saturating_add),
+                )
+        });
+        let proto_bytes: usize = sub.proto.as_ref().map_or(0, |p| p.capacity());
+        std::mem::size_of::<CompiledSub>()
+            .saturating_add(sub.ops.capacity().saturating_mul(std::mem::size_of::<Op>()))
+            .saturating_add(sub.lines.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(sub.const_vals.capacity().saturating_mul(std::mem::size_of::<Value>()))
+            .saturating_add(
+                sub.const_str_vals
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Value>()),
+            )
+            .saturating_add(const_strs_bytes)
+            .saturating_add(regex_specs_bytes)
+            .saturating_add(regexes_bytes)
+            .saturating_add(
+                sub.sub_protos
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                sub.upvalues
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::bytecode::UpvalDesc>()),
+            )
+            .saturating_add(
+                sub.loop_table
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::bytecode::LoopEntry>()),
+            )
+            .saturating_add(file_ranges_bytes)
+            .saturating_add(local_var_names_bytes)
+            .saturating_add(eval_envs_bytes)
+            .saturating_add(re_code_subs_bytes)
+            .saturating_add(const_dedup_bytes)
+            .saturating_add(proto_bytes)
+            .saturating_add(
+                sub.hint_ranges
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            )
+    }
+
+    #[inline]
     pub fn deleted_array_slots_bytes(&self) -> usize {
         if self.deleted_array_slots.is_empty() {
             return 0;
@@ -1543,18 +1701,54 @@ impl Vm {
     }
 
     #[inline]
+    pub fn local_undo_bytes(&self) -> usize {
+        if self.local_undo.is_empty() {
+            return 0;
+        }
+        let mut total = self
+            .local_undo
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LocalUndo>());
+        for u in &self.local_undo {
+            if let LocalUndo::HashElem { key, .. } = u {
+                total = total.saturating_add(key.capacity());
+            }
+        }
+        total
+    }
+
+    #[inline]
+    pub fn extra_vm_bytes(&self) -> usize {
+        self.deleted_array_slots_bytes()
+            .saturating_add(self.interner.estimated_bytes())
+            .saturating_add(self.regex_cache.estimated_bytes())
+            .saturating_add(self.subs_estimated_bytes)
+            .saturating_add(self.pack_ptr_table_bytes)
+            .saturating_add(self.local_undo_bytes())
+    }
+
+    #[inline]
     pub fn check_heap_budget_add(&self, extra_bytes: usize) -> VmResult<()> {
         if self.heap.max_heap_bytes != 0
             && self
                 .heap
                 .estimated_heap_bytes()
-                .saturating_add(self.deleted_array_slots_bytes())
+                .saturating_add(self.extra_vm_bytes())
                 .saturating_add(extra_bytes)
                 > self.heap.max_heap_bytes
         {
             return Err("Out of memory: heap byte limit exceeded\n".to_owned());
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn intern_checked(&mut self, s: &str) -> VmResult<SymId> {
+        let add = self.interner.estimated_intern_growth(s);
+        if add > 0 {
+            self.check_heap_budget_add(add)?;
+        }
+        Ok(self.interner.intern(s))
     }
 
     #[inline]
@@ -1569,7 +1763,7 @@ impl Vm {
             let used = self
                 .heap
                 .estimated_heap_bytes()
-                .saturating_add(self.deleted_array_slots_bytes());
+                .saturating_add(self.extra_vm_bytes());
             let rem = self.heap.max_heap_bytes.saturating_sub(used);
             self.budget.max_str_bytes.min(rem)
         } else {
@@ -3050,6 +3244,28 @@ impl Vm {
     ) -> VmResult<(u32, u32)> {
         let offset = self.subs.len() as u32;
         let mut new_subs = std::mem::take(&mut compiled.subs);
+        let mut pending_subs_bytes = 0usize;
+        let mut pending_const_heap_bytes = 0usize;
+        for sub in &new_subs {
+            pending_subs_bytes =
+                pending_subs_bytes.saturating_add(Self::compiled_sub_estimated_bytes(sub));
+            pending_const_heap_bytes = pending_const_heap_bytes.saturating_add(
+                sub.const_strs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Value>()),
+            );
+            for s in &sub.const_strs {
+                if Value::from_small_str(s).is_none() {
+                    pending_const_heap_bytes =
+                        pending_const_heap_bytes.saturating_add(s.len().saturating_add(64));
+                }
+            }
+        }
+        if offset > 0 {
+            self.check_heap_budget_add(
+                pending_subs_bytes.saturating_add(pending_const_heap_bytes),
+            )?;
+        }
         for sub in &mut new_subs {
             if sub.uses_match_vars || sub.regex_specs.iter().any(|s| s.0.is_empty()) {
                 self.uses_match_vars = true;
@@ -3082,11 +3298,19 @@ impl Vm {
                 self.has_perl_arg_lvalue_writer = true;
             }
         }
+        let installed_subs_bytes: usize = new_subs
+            .iter()
+            .map(Self::compiled_sub_estimated_bytes)
+            .fold(0usize, usize::saturating_add);
         if offset == 0 {
             self.subs = new_subs;
+            self.subs_estimated_bytes = installed_subs_bytes;
         } else {
             self.subs.reserve(new_subs.len());
             self.subs.extend(new_subs);
+            self.subs_estimated_bytes = self
+                .subs_estimated_bytes
+                .saturating_add(installed_subs_bytes);
         }
         let has_live_hints = !self.hint_snapshots.is_empty() || self.has_live_h_glob();
         let has_cold = !compiled.utf8_const_strs.is_empty()
@@ -6232,7 +6456,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn resolve_symbolic_scalar_cell(&mut self, name_str: &str) -> GcId {
+    fn resolve_symbolic_scalar_cell(&mut self, name_str: &str) -> VmResult<GcId> {
         let legacy_owned;
         let name_str = if name_str.contains('\'') && name_str.len() > 1 {
             legacy_owned = name_str.replace('\'', "::");
@@ -6258,12 +6482,12 @@ impl Vm {
         let (pkg, short) = if let Some(pos) = name_str.rfind("::") {
             let p = &name_str[..pos];
             let s = &name_str[pos + 2..];
-            let psym = if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) };
-            (psym, self.interner.intern(s))
+            let psym = if p.is_empty() { SymId::MAIN } else { self.intern_checked(p)? };
+            (psym, self.intern_checked(s)?)
         } else {
-            (SymId::MAIN, self.interner.intern(name_str))
+            (SymId::MAIN, self.intern_checked(name_str)?)
         };
-        self.ensure_global_scalar_cell(pkg, short)
+        Ok(self.ensure_global_scalar_cell(pkg, short))
     }
 
     pub fn set_sub_val(&mut self, pkg: SymId, name: SymId, code: Value) {
@@ -6970,6 +7194,12 @@ impl Vm {
                         };
                         sub.const_str_vals.push(v);
                     }
+                    let sub_bytes = Self::compiled_sub_estimated_bytes(&sub);
+                    if self.check_heap_budget_add(sub_bytes).is_err() {
+                        break;
+                    }
+                    self.subs_estimated_bytes =
+                        self.subs_estimated_bytes.saturating_add(sub_bytes);
                     self.subs.push(sub);
                 }
                 for bid in bc.begin_ids {
@@ -13224,6 +13454,10 @@ impl Vm {
                 csub.num_regs = 1;
                 csub.emit(Op::LoadUpval { dst: 0, idx: 0 }, 0);
                 csub.emit(Op::Return { src: 0, has_val: true, from_list: false }, 0);
+                let sub_bytes = Self::compiled_sub_estimated_bytes(&csub);
+                self.check_heap_budget_add(sub_bytes)?;
+                self.subs_estimated_bytes =
+                    self.subs_estimated_bytes.saturating_add(sub_bytes);
                 self.subs.push(csub);
                 let cell_id = self.heap.alloc_cell(cv);
                 let clo = self.heap.alloc(HeapObj::Closure {
@@ -15860,6 +16094,7 @@ impl Vm {
             }
             Op::MakeQr { dst, rx_idx } => {
                 let rx = self.get_or_compile_sub_regex(fid, rx_idx)?;
+                self.check_heap_budget_add(rx.estimated_bytes())?;
                 let pat_is_utf8 = rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4)
                     || (!rx.pattern.is_ascii()
                         && (self.subs[fid].uses_utf8
@@ -15903,6 +16138,7 @@ impl Vm {
                 };
                 let pat_is_utf8 = self.regex_pat_is_utf8(&rx, Some(pv));
                 let pv_tainted = self.taint_mode != 0 && self.is_value_tainted(pv);
+                self.check_heap_budget_add(rx.estimated_bytes())?;
                 let id = self.heap.alloc(HeapObj::Regex(rx));
                 if self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty())
                     && matches!(self.lookup_qr_interp_info(pv), Some(false))
@@ -19651,9 +19887,15 @@ impl Vm {
                         None
                     };
                     self.heap.release(k_val);
+                    self.check_heap_budget_add(
+                        k.len().saturating_add(std::mem::size_of::<LocalUndo>()),
+                    )?;
                     self.local_undo.push(LocalUndo::HashElem { id, key: k, old });
                 } else if let Some(stash_pkg) = self.stash_hash_pkg(id) {
-                    let sym = self.interner.intern(&k);
+                    let sym = self.intern_checked(&k)?;
+                    self.check_heap_budget_add(
+                        k.len().saturating_add(std::mem::size_of::<LocalUndo>()),
+                    )?;
                     for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
                     for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
                     let old = self.stashes.remove(&(stash_pkg, sym)).map(|gid| Value::from_heap(gid));
@@ -19661,6 +19903,9 @@ impl Vm {
                     self.isa_epoch += 1;
                     self.local_undo.push(LocalUndo::HashElem { id, key: k, old });
                 } else {
+                    self.check_heap_budget_add(
+                        k.len().saturating_add(std::mem::size_of::<LocalUndo>()),
+                    )?;
                     let old = if let Some(HeapObj::Hash(m)) = self.heap.get(id) {
                         m.get(&k).copied()
                     } else {
@@ -20809,7 +21054,7 @@ impl Vm {
                     }
                     return Ok(());
                 }
-                let cid = self.resolve_symbolic_scalar_cell(&ns);
+                let cid = self.resolve_symbolic_scalar_cell(&ns)?;
                 let out = self.heap.cell_get(cid);
                 let out = if out.is_undef() && ns == "[" { Value::ZERO } else { out };
                 self.set_reg(base, dst, out);
@@ -21215,10 +21460,10 @@ impl Vm {
         let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
             let p = &ns[..pos];
             let s = &ns[pos + 2..];
-            (if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) }, self.interner.intern(s))
+            (if p.is_empty() { SymId::MAIN } else { self.intern_checked(p)? }, self.intern_checked(s)?)
         } else {
             let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
-            (cur_pkg, self.interner.intern(&ns))
+            (cur_pkg, self.intern_checked(&ns)?)
         };
         Ok(Some(self.get_global_array(gpkg, gsym)))
     }
@@ -21563,12 +21808,12 @@ impl Vm {
             let p = &ns[..pos];
             let s = &ns[pos + 2..];
             (
-                if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) },
-                self.interner.intern(s),
+                if p.is_empty() { SymId::MAIN } else { self.intern_checked(p)? },
+                self.intern_checked(s)?,
             )
         } else {
             let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
-            (cur_pkg, self.interner.intern(&ns))
+            (cur_pkg, self.intern_checked(&ns)?)
         };
         Ok(Some(self.get_global_hash(gpkg, gsym)))
     }
@@ -23226,7 +23471,7 @@ impl Vm {
     #[inline(never)]
     fn peek_symbolic_scalar_no_create_cold(&mut self, ns: &str) -> Option<Value> {
         if ns.len() == 1 && !ns.as_bytes()[0].is_ascii_alphanumeric() && ns != "_" {
-            let cid = self.resolve_symbolic_scalar_cell(ns);
+            let cid = self.resolve_symbolic_scalar_cell(ns).ok()?;
             return Some(self.heap.cell_get(cid));
         }
         let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns.to_owned() };
@@ -26200,7 +26445,7 @@ impl Vm {
                 if self.frames.last().is_some_and(|f| (f.warnings_mask & warn_flags::STRICT_REFS) != 0) {
                     return Err(self.err_strict_ref(&ns, "SCALAR"));
                 }
-                let cid = self.resolve_symbolic_scalar_cell(&ns);
+                let cid = self.resolve_symbolic_scalar_cell(&ns)?;
                 self.heap.cell_set(cid, vv);
                 return Ok(());
             }
@@ -26557,7 +26802,7 @@ impl Vm {
                 if let Some(ov) = ov_opt { self.heap.release(ov); }
                 return Err(self.err_strict_ref(&ns, "SCALAR"));
             }
-            let cid = self.resolve_symbolic_scalar_cell(&ns);
+            let cid = self.resolve_symbolic_scalar_cell(&ns)?;
             self.heap.cell_set(cid, vv);
         }
         if let Some(ov) = ov_opt { self.heap.release(ov); }
@@ -29567,7 +29812,7 @@ impl Vm {
                             self.heap.cell_set(self.eval_err_cell, empty);
                             return Err(e);
                         }
-                        if e.starts_with("\x00EXIT:") {
+                        if e.starts_with("\x00EXIT:") || Self::is_fatal_budget_err(&e) {
                             return Err(e);
                         }
                         let already_fired = std::mem::replace(&mut self.die_hook_fired, false);
@@ -29597,6 +29842,9 @@ impl Vm {
                 }
                 for gid in env_upvals {
                     self.heap.release_id(gid);
+                }
+                if Self::is_fatal_budget_err(&e) {
+                    return Err(e);
                 }
                 let msg = format!("{}\n", e);
                 if self.has_sig_handlers && !self.in_die_handler {
@@ -36410,7 +36658,7 @@ fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     if method_name.contains('\0') || method_name.contains("::") {
         return Ok(Value::UNDEF);
     }
-    let msym = vm.interner.intern(&method_name);
+    let msym = vm.intern_checked(&method_name)?;
     let pkg = if let Some(tid) = inv.as_blessable_or_target(&vm.heap) {
         match vm.heap.blessed(tid) {
             Some(p) => p,
@@ -36438,7 +36686,7 @@ fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     } else {
         let s = inv.to_perl_string(&vm.heap, &vm.interner).into_owned();
         let norm = normalize_pkg_name(&s);
-        let sym = vm.interner.intern(norm);
+        let sym = vm.intern_checked(norm)?;
         let cur_pkg = vm.current_package();
         let has_io = matches!(s.as_str(), "STDIN" | "STDOUT" | "STDERR")
             || vm.stashes.get(&(cur_pkg, sym)).and_then(|&gid| match vm.heap.get(gid) { Some(HeapObj::Glob(g)) => g.io, _ => None }).is_some()

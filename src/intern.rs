@@ -231,6 +231,7 @@ fn lookup_builtin_sym(s: &str) -> Option<SymId> {
 pub struct Interner {
     strings: Vec<String>,
     map: HashMap<String, SymId>,
+    total_bytes: usize,
 }
 
 impl Default for Interner {
@@ -244,6 +245,21 @@ impl Interner {
         Self {
             strings: Vec::new(),
             map: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[inline]
+    pub fn estimated_intern_growth(&self, s: &str) -> usize {
+        if lookup_builtin_sym(s).is_some() || self.map.contains_key(s) {
+            0
+        } else {
+            s.len().saturating_mul(2).saturating_add(64)
         }
     }
 
@@ -257,6 +273,8 @@ impl Interner {
         }
         let id = SymId((BUILTIN_NAMES_LEN + self.strings.len()) as u32);
         let owned = s.to_owned();
+        let add = owned.capacity().saturating_mul(2).saturating_add(64);
+        self.total_bytes = self.total_bytes.saturating_add(add);
         self.strings.push(owned.clone());
         self.map.insert(owned, id);
         id
@@ -290,11 +308,18 @@ impl Interner {
     #[inline(never)]
     pub fn from_dynamic_strings(strings: Vec<String>) -> Self {
         let mut map = HashMap::with_capacity(strings.len());
+        let mut total_bytes = 0usize;
         for (idx, s) in strings.iter().enumerate() {
             let id = SymId((BUILTIN_NAMES_LEN + idx) as u32);
+            total_bytes = total_bytes
+                .saturating_add(s.capacity().saturating_mul(2).saturating_add(64));
             map.insert(s.clone(), id);
         }
-        Self { strings, map }
+        Self {
+            strings,
+            map,
+            total_bytes,
+        }
     }
 
     #[cold]

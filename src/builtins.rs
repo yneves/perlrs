@@ -574,24 +574,24 @@ fn store_caller_fh_var_slot(vm: &mut Vm, slot: CallerFhSlot, rv: Value) {
 }
 
 #[inline(never)]
-pub fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) {
-    store_fh_arg_at(vm, fh_arg, io_id, 0);
+pub fn store_fh_arg(vm: &mut Vm, fh_arg: Value, io_id: GcId) -> VmResult<()> {
+    store_fh_arg_at(vm, fh_arg, io_id, 0)
 }
 
 #[inline(never)]
-fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
+fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) -> VmResult<()> {
     if fh_arg.is_undef() {
         if let Some(slot) = resolve_caller_fh_var_slot(vm, arg_idx) {
             let rv = alloc_anon_glob_ref_at(vm, io_id, Some(arg_idx));
             store_caller_fh_var_slot(vm, slot, rv);
         }
-        return;
+        return Ok(());
     }
     if let Some((b, l)) = fh_arg.as_small_str() {
         let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
-        let (pkg, sym) = split_pkg_sym(vm, name);
+        let (pkg, sym) = split_pkg_sym_checked(vm, name)?;
         vm.set_glob_io(pkg, sym, io_id);
-        return;
+        return Ok(());
     }
     if let Some(id) = fh_arg.as_heap() {
         match vm.heap.get(id) {
@@ -599,7 +599,7 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
                 let inner = *inner;
                 if let Some(gid) = extract_glob_gc_id(vm, inner) {
                     set_glob_obj_io(vm, gid, io_id);
-                    return;
+                    return Ok(());
                 }
                 let sym_name = if inner.is_defined(&vm.heap)
                     && inner.as_ref_target(&vm.heap).is_none()
@@ -614,7 +614,7 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
                     None
                 };
                 if let Some(name) = sym_name {
-                    let (pkg, sym) = split_pkg_sym(vm, &name);
+                    let (pkg, sym) = split_pkg_sym_checked(vm, &name)?;
                     vm.set_glob_io(pkg, sym, io_id);
                 } else {
                     let rv = alloc_anon_glob_ref_at(vm, io_id, Some(arg_idx));
@@ -629,7 +629,7 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
                         let inner = *inner;
                         if let Some(gid) = extract_glob_gc_id(vm, inner) {
                             set_glob_obj_io(vm, gid, io_id);
-                            return;
+                            return Ok(());
                         }
                         let sym_name = if inner.is_defined(&vm.heap)
                             && inner.as_ref_target(&vm.heap).is_none()
@@ -644,7 +644,7 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
                             None
                         };
                         if let Some(name) = sym_name {
-                            let (pkg, sym) = split_pkg_sym(vm, &name);
+                            let (pkg, sym) = split_pkg_sym_checked(vm, &name)?;
                             vm.set_glob_io(pkg, sym, io_id);
                         } else {
                             let rv = alloc_anon_glob_ref_at(vm, io_id, Some(arg_idx));
@@ -654,8 +654,9 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
                     }
                     Some(HeapObj::LvalueElem { .. }) => {
                         let rv = alloc_anon_glob_ref(vm, io_id);
-                        write_lvalue_slot(vm, Value::from_heap(tid), rv);
+                        let res = write_lvalue_slot(vm, Value::from_heap(tid), rv);
                         vm.heap.release(rv);
+                        res?;
                     }
                     Some(HeapObj::Glob(g)) => {
                         let (p, n) = (g.package, g.name);
@@ -666,8 +667,9 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
             }
             Some(HeapObj::LvalueElem { .. }) => {
                 let rv = alloc_anon_glob_ref(vm, io_id);
-                write_lvalue_slot(vm, fh_arg, rv);
+                let res = write_lvalue_slot(vm, fh_arg, rv);
                 vm.heap.release(rv);
+                res?;
             }
             Some(HeapObj::Glob(g)) => {
                 let (p, n) = (g.package, g.name);
@@ -675,11 +677,28 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) {
             }
             Some(HeapObj::Str(name)) => {
                 let name = name.clone();
-                let (pkg, sym) = split_pkg_sym(vm, &name);
+                let (pkg, sym) = split_pkg_sym_checked(vm, &name)?;
                 vm.set_glob_io(pkg, sym, io_id);
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn split_pkg_sym_checked(vm: &mut Vm, name: &str) -> VmResult<(SymId, SymId)> {
+    if let Some(pos) = name.rfind("::") {
+        let p = &name[..pos];
+        let s = &name[pos + 2..];
+        let psym = if p.is_empty() {
+            SymId::MAIN
+        } else {
+            vm.intern_checked(p)?
+        };
+        Ok((psym, vm.intern_checked(s)?))
+    } else {
+        let cur_pkg = vm.current_package();
+        Ok((cur_pkg, vm.intern_checked(name)?))
     }
 }
 
@@ -1005,9 +1024,9 @@ fn read_lvalue_slot(vm: &Vm, v: Value) -> Value {
 
 #[cold]
 #[inline(never)]
-fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
+fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) -> VmResult<()> {
     let Some(id) = slot_v.as_heap() else {
-        return;
+        return Ok(());
     };
     match vm.heap.get(id) {
         Some(HeapObj::ScalarCell(_)) => {
@@ -1020,13 +1039,13 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
             if !is_hash {
                 if matches!(vm.heap.get(container), Some(HeapObj::ScalarCell(_))) {
                     vm.heap.cell_set(container, new_val);
-                    return;
+                    return Ok(());
                 }
                 if let Some(HeapObj::Ref(tid)) = vm.heap.get(container) {
                     let tid = *tid;
                     if matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_))) {
                         vm.heap.cell_set(tid, new_val);
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -1041,23 +1060,31 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
                         match vm.heap.get(eid) {
                             Some(HeapObj::ScalarCell(_)) => {
                                 vm.heap.cell_set(eid, new_val);
-                                return;
+                                return Ok(());
                             }
                             Some(HeapObj::LvalueElem { .. }) => {
-                                write_lvalue_slot(vm, ev, new_val);
-                                return;
+                                return write_lvalue_slot(vm, ev, new_val);
                             }
                             _ => {}
                         }
                     }
                 }
+                vm.check_hash_insert_budget(container, ks.len())?;
                 vm.heap.retain(new_val);
+                let mut old_hbytes = 0usize;
+                let mut new_hbytes = 0usize;
                 let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(container) {
-                    m.insert(ks, new_val)
+                    old_hbytes = m.estimated_bytes();
+                    let prev = m.insert(ks, new_val);
+                    new_hbytes = m.estimated_bytes();
+                    prev
                 } else {
                     vm.heap.release(new_val);
                     None
                 };
+                if new_hbytes != old_hbytes {
+                    vm.heap.record_container_delta(old_hbytes, new_hbytes);
+                }
                 if let Some(ov) = old {
                     vm.heap.release(ov);
                 }
@@ -1078,11 +1105,10 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
                         match vm.heap.get(eid) {
                             Some(HeapObj::ScalarCell(_)) => {
                                 vm.heap.cell_set(eid, new_val);
-                                return;
+                                return Ok(());
                             }
                             Some(HeapObj::LvalueElem { .. }) => {
-                                write_lvalue_slot(vm, ev, new_val);
-                                return;
+                                return write_lvalue_slot(vm, ev, new_val);
                             }
                             _ => {}
                         }
@@ -1102,9 +1128,9 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
                     None
                 };
                 let old = if let Some(u) = u_opt {
-                    if vm.resize_array_checked(container, u + 1, false).is_err() {
+                    if let Err(e) = vm.resize_array_checked(container, u + 1, false) {
                         vm.heap.release(new_val);
-                        return;
+                        return Err(e);
                     }
                     if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(container) {
                         let prev = arr[u];
@@ -1125,6 +1151,7 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
         }
         _ => {}
     }
+    Ok(())
 }
 
 #[inline(never)]
@@ -1418,9 +1445,9 @@ pub fn call_builtin(
                         && !p.is_undef()
                         && p.as_blessable_or_target(&vm.heap).is_none()
                     {
-                        let ps = p.to_perl_string(&vm.heap, &vm.interner);
+                        let ps = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
                         if !ps.is_empty() {
-                            let sym = vm.interner.intern(&ps);
+                            let sym = vm.intern_checked(&ps)?;
                             vm.heap.set_blessed(target, Some(sym));
                             vm.heap.retain(r);
                             return Ok(r);
@@ -1694,7 +1721,7 @@ fn builtin_bless_slow(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
             SymId::MAIN
         } else {
-            vm.interner.intern(&ps)
+            vm.intern_checked(&ps)?
         };
         vm.un_anonymize_stash(sym);
         let _ = vm.get_or_create_glob(sym, SymId::EMPTY);
@@ -2317,7 +2344,7 @@ fn call_builtin_rest(
             }
             let mut autoviv_owned: Option<Value> = None;
             let arg0 = if let Some(&a0) = args.first() {
-                if let Some(rv) = autovivify_fh_cell_if_undef(vm, a0) {
+                if let Some(rv) = autovivify_fh_cell_if_undef(vm, a0)? {
                     autoviv_owned = Some(rv);
                     Some(rv)
                 } else {
@@ -2820,12 +2847,13 @@ fn call_builtin_rest(
                             vm.heap.release(nv);
                             nv = tv;
                         }
-                        if arg0_is_tied {
-                            vm.write_lvalue_target(args[0], nv)?;
+                        let write_res = if arg0_is_tied {
+                            vm.write_lvalue_target(args[0], nv)
                         } else {
-                            write_lvalue_slot(vm, args[0], nv);
-                        }
+                            write_lvalue_slot(vm, args[0], nv)
+                        };
                         vm.heap.release(nv);
+                        write_res?;
                     }
                     _ => {}
                 }
@@ -5364,8 +5392,9 @@ fn call_builtin_rest(
             io.inner = IoInner::DirRead(entries, 0);
             let io_id = vm.heap.alloc(HeapObj::Io(Box::new(io)));
             vm.dir_paths.insert(io_id.0, abs_dir);
-            store_fh_arg(vm, args[0], io_id);
+            let res = store_fh_arg(vm, args[0], io_id);
             vm.heap.release_id(io_id);
+            res?;
             Ok(Value::ONE)
         }
         BuiltinId::Readdir => {
@@ -6750,10 +6779,16 @@ fn builtin_pipe(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             let _ = vm.sysops.set_cloexec(wfd, wfd > max_fd);
             let r_id = vm.heap.alloc_io(IoObj::from_raw_fd(rfd, true, false));
             let w_id = vm.heap.alloc_io(IoObj::from_raw_fd(wfd, false, true));
-            store_fh_arg_at(vm, args[0], r_id, 0);
-            store_fh_arg_at(vm, args[1], w_id, 1);
+            let res0 = store_fh_arg_at(vm, args[0], r_id, 0);
+            let res1 = if res0.is_ok() {
+                store_fh_arg_at(vm, args[1], w_id, 1)
+            } else {
+                Ok(())
+            };
             vm.heap.release_id(r_id);
             vm.heap.release_id(w_id);
+            res0?;
+            res1?;
             Ok(Value::ONE)
         }
         Err(e) => {
@@ -6844,8 +6879,9 @@ fn builtin_sysopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             let mut io = IoObj::from_raw_fd(fd, readable, writable);
             io.name = path;
             let io_id = vm.heap.alloc_io(io);
-            store_fh_arg(vm, args[0], io_id);
+            let res = store_fh_arg(vm, args[0], io_id);
             vm.heap.release_id(io_id);
+            res?;
             Ok(Value::ONE)
         }
         Err(e) => {
@@ -7623,8 +7659,9 @@ fn builtin_socket(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     opts: Vec::new(),
                 },
             );
-        store_fh_arg(vm, args[0], io_id);
+        let res = store_fh_arg(vm, args[0], io_id);
         vm.heap.release_id(io_id);
+        res?;
         Ok(Value::ONE)
     }
 }
@@ -7774,7 +7811,7 @@ fn builtin_accept(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(rv) = autovivify_fh_cell_if_undef(vm, args[0]) {
+        if let Some(rv) = autovivify_fh_cell_if_undef(vm, args[0])? {
             vm.heap.release(rv);
         }
         if args[1].deref_cell(&vm.heap).is_undef()
@@ -7835,8 +7872,9 @@ fn builtin_accept(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             Accepted::Unix(s, p) => (IoObj::from_unix_stream(s), p),
         };
         let peer_id = vm.heap.alloc_io(peer_io);
-        store_fh_arg(vm, args[0], peer_id);
+        let res = store_fh_arg(vm, args[0], peer_id);
         vm.heap.release_id(peer_id);
+        res?;
         Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&packed)))
     }
 }
@@ -8274,10 +8312,16 @@ fn builtin_socketpair(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         Ok((fd0, fd1)) => {
             let id0 = vm.heap.alloc_io(IoObj::from_raw_fd(fd0, true, true));
             let id1 = vm.heap.alloc_io(IoObj::from_raw_fd(fd1, true, true));
-            store_fh_arg_at(vm, args[0], id0, 0);
-            store_fh_arg_at(vm, args[1], id1, 1);
+            let res0 = store_fh_arg_at(vm, args[0], id0, 0);
+            let res1 = if res0.is_ok() {
+                store_fh_arg_at(vm, args[1], id1, 1)
+            } else {
+                Ok(())
+            };
             vm.heap.release_id(id0);
             vm.heap.release_id(id1);
+            res0?;
+            res1?;
             Ok(Value::ONE)
         }
         Err(e) => {
@@ -8486,8 +8530,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             };
             let io_id = vm.heap.alloc_io(res_io);
-            store_fh_arg(vm, args[0], io_id);
+            let res = store_fh_arg(vm, args[0], io_id);
             vm.heap.release_id(io_id);
+            res?;
             return Ok(Value::ONE);
         }
         if trimmed == "-|" || trimmed == "|-" {
@@ -8539,8 +8584,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                             vm.heap.alloc_io(IoObj::from_raw_fd(wfd, false, true))
                         };
                         vm.forked_pipe_pids.insert(io_id.0, pid);
-                        store_fh_arg(vm, args[0], io_id);
+                        let res = store_fh_arg(vm, args[0], io_id);
                         vm.heap.release_id(io_id);
+                        res?;
                         return Ok(Value::from_i64(pid as i64, &mut vm.heap));
                     }
                     #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
@@ -8757,8 +8803,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
         }
         let io_id = vm.heap.alloc_io(new_io);
-        store_fh_arg(vm, args[0], io_id);
+        let res = store_fh_arg(vm, args[0], io_id);
         vm.heap.release_id(io_id);
+        res?;
         return Ok(Value::ONE);
     }
 
@@ -9102,8 +9149,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     }
     let io_id = vm.heap.alloc_io(io_obj);
-    store_fh_arg(vm, args[0], io_id);
+    let res = store_fh_arg(vm, args[0], io_id);
     vm.heap.release_id(io_id);
+    res?;
     if let Some(pid) = pipe_child_pid {
         Ok(Value::from_i64(pid as i64, &mut vm.heap))
     } else {
@@ -14889,12 +14937,14 @@ fn perl_pack_slice(
                         }
                         let (s, _) = pack_resolve_str_arg(vm, v)?;
                         let bs = perl_str_to_raw_bytes(&s, false);
-                        let tbl = &mut vm.pack_ptr_table;
-                        if let Some(pos) = tbl.iter().position(|e| e == &bs) {
+                        if let Some(pos) = vm.pack_ptr_table.iter().position(|e| e == &bs) {
                             pos + 1
                         } else {
-                            tbl.push(bs);
-                            tbl.len()
+                            let add = bs.capacity().saturating_add(std::mem::size_of::<Vec<u8>>());
+                            vm.check_heap_budget_add(add)?;
+                            vm.pack_ptr_table_bytes = vm.pack_ptr_table_bytes.saturating_add(add);
+                            vm.pack_ptr_table.push(bs);
+                            vm.pack_ptr_table.len()
                         }
                     };
                     target.extend_from_slice(&handle.to_ne_bytes());
@@ -16769,8 +16819,9 @@ fn builtin_ioctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 let keep_len = if orig_len > 0 { orig_len } else { raw.len() };
                 raw.truncate(keep_len);
                 let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&raw));
-                write_lvalue_slot(vm, arg2, nv);
+                let wres = write_lvalue_slot(vm, arg2, nv);
                 vm.heap.release(nv);
+                wres?;
                 if rc == 0 {
                     Ok(vm.heap.alloc_str("0 but true".to_owned()))
                 } else {
@@ -17075,8 +17126,9 @@ fn builtin_shmctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if use_buf {
                 if let Some(&cell) = args.get(2) {
                     let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&buf));
-                    write_lvalue_slot(vm, cell, nv);
+                    let wres = write_lvalue_slot(vm, cell, nv);
                     vm.heap.release(nv);
+                    wres?;
                 }
             }
             if rc == 0 {
@@ -17197,8 +17249,9 @@ fn builtin_msgctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if use_buf {
                 if let Some(&cell) = args.get(2) {
                     let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&buf));
-                    write_lvalue_slot(vm, cell, nv);
+                    let wres = write_lvalue_slot(vm, cell, nv);
                     vm.heap.release(nv);
+                    wres?;
                 }
             }
             if rc == 0 {
@@ -18657,8 +18710,9 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     raw.truncate(orig_len);
                 }
                 let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&raw));
-                write_lvalue_slot(vm, arg2, nv);
+                let wres = write_lvalue_slot(vm, arg2, nv);
                 vm.heap.release(nv);
+                wres?;
                 if rc == 0 {
                     Ok(vm.heap.alloc_str("0 but true".to_owned()))
                 } else {
@@ -19035,7 +19089,7 @@ fn core_sub_op_desc(kw: &str) -> &str {
 }
 
 #[inline(never)]
-fn autovivify_fh_cell_if_undef(vm: &mut Vm, fh_arg: Value) -> Option<Value> {
+fn autovivify_fh_cell_if_undef(vm: &mut Vm, fh_arg: Value) -> VmResult<Option<Value>> {
     if fh_arg.is_undef() {
         if let Some(slot) = resolve_caller_fh_var_slot(vm, 0) {
             let mut io = IoObj::from_in_memory_read(Vec::new());
@@ -19045,12 +19099,12 @@ fn autovivify_fh_cell_if_undef(vm: &mut Vm, fh_arg: Value) -> Option<Value> {
             vm.heap.retain(rv);
             store_caller_fh_var_slot(vm, slot, rv);
             vm.heap.release_id(io_id);
-            return Some(rv);
+            return Ok(Some(rv));
         }
-        return None;
+        return Ok(None);
     }
     let Some(id) = fh_arg.as_heap() else {
-        return None;
+        return Ok(None);
     };
     match vm.heap.get(id) {
         Some(HeapObj::ScalarCell(inner)) if inner.is_undef() => {
@@ -19060,7 +19114,7 @@ fn autovivify_fh_cell_if_undef(vm: &mut Vm, fh_arg: Value) -> Option<Value> {
             let rv = alloc_anon_glob_ref_at(vm, io_id, Some(0));
             vm.heap.cell_set(id, rv);
             vm.heap.release_id(io_id);
-            Some(rv)
+            Ok(Some(rv))
         }
         Some(HeapObj::LvalueElem { .. }) => {
             let cur = read_lvalue_slot(vm, fh_arg);
@@ -19069,13 +19123,17 @@ fn autovivify_fh_cell_if_undef(vm: &mut Vm, fh_arg: Value) -> Option<Value> {
                 io.inner = IoInner::Closed;
                 let io_id = vm.heap.alloc_io(io);
                 let rv = alloc_anon_glob_ref(vm, io_id);
-                write_lvalue_slot(vm, fh_arg, rv);
+                let res = write_lvalue_slot(vm, fh_arg, rv);
                 vm.heap.release_id(io_id);
-                return Some(rv);
+                if let Err(e) = res {
+                    vm.heap.release(rv);
+                    return Err(e);
+                }
+                return Ok(Some(rv));
             }
-            None
+            Ok(None)
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 

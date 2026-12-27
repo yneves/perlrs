@@ -5554,6 +5554,9 @@ impl Heap {
                 HeapObj::Io(io) => {
                     total = total.saturating_add(io.in_memory_bytes() as u64);
                 }
+                HeapObj::Regex(rx) => {
+                    total = total.saturating_add(rx.estimated_bytes() as u64);
+                }
                 _ => {}
             }
         }
@@ -5575,6 +5578,7 @@ impl Heap {
                 HeapObj::Array(a) => a.capacity().saturating_mul(std::mem::size_of::<Value>()),
                 HeapObj::Hash(h) => h.estimated_bytes(),
                 HeapObj::Io(io) => io.in_memory_bytes(),
+                HeapObj::Regex(rx) => rx.estimated_bytes(),
                 _ => 0,
             });
             if self.estimated_heap_bytes().saturating_add(add_bytes) > self.max_heap_bytes {
@@ -5640,6 +5644,12 @@ impl Heap {
                 if io.sysops.is_none() {
                     io.sysops = Some(std::sync::Arc::clone(&self.sysops));
                 }
+            }
+            HeapObj::Regex(ref rx) => {
+                self.stats.live_container_bytes = self
+                    .stats
+                    .live_container_bytes
+                    .saturating_add(rx.estimated_bytes() as u64);
             }
             _ => {}
         }
@@ -6789,6 +6799,12 @@ impl Heap {
                                     }
                                 }
                                 let cap = arr.capacity();
+                                self.stats.live_container_bytes = self
+                                    .stats
+                                    .live_container_bytes
+                                    .saturating_sub(
+                                        cap.saturating_mul(std::mem::size_of::<Value>()) as u64,
+                                    );
                                 if cap > 0
                                     && ((cap <= 8 && self.free_vecs.len() < 256)
                                         || (cap <= 64 && self.free_vecs.len() < 16))
@@ -6798,6 +6814,10 @@ impl Heap {
                                 }
                             }
                             HeapObj::Io(mut io) => {
+                                self.stats.live_container_bytes = self
+                                    .stats
+                                    .live_container_bytes
+                                    .saturating_sub(io.in_memory_bytes() as u64);
                                 let utf8_layer = io.utf8_layer;
                                 if let Some((cell_id, buf)) = io.close_io() {
                                     let s = if utf8_layer {
@@ -6827,7 +6847,11 @@ impl Heap {
                                     });
                                 }
                             }
-                            HeapObj::Regex(_) => {
+                            HeapObj::Regex(rx) => {
+                                self.stats.live_container_bytes = self
+                                    .stats
+                                    .live_container_bytes
+                                    .saturating_sub(rx.estimated_bytes() as u64);
                                 if !self.qr_code_closures.is_empty() {
                                     self.release_qr_code_closures_cold(
                                         cur,
@@ -6838,6 +6862,10 @@ impl Heap {
                                 }
                             }
                             HeapObj::Hash(hbox) => {
+                                self.stats.live_container_bytes = self
+                                    .stats
+                                    .live_container_bytes
+                                    .saturating_sub(hbox.estimated_bytes() as u64);
                                 hbox.for_each_child(|child| {
                                     if sp < 64 {
                                         stack_buf[sp] = child;
@@ -7155,6 +7183,12 @@ impl Heap {
                                 .live_container_bytes
                                 .saturating_sub(io.in_memory_bytes() as u64);
                         }
+                        HeapObj::Regex(rx) => {
+                            self.stats.live_container_bytes = self
+                                .stats
+                                .live_container_bytes
+                                .saturating_sub(rx.estimated_bytes() as u64);
+                        }
                         _ => {}
                     }
                     self.generations[id.0 as usize] =
@@ -7273,6 +7307,12 @@ impl Heap {
                         .stats
                         .live_container_bytes
                         .saturating_sub(io.in_memory_bytes() as u64);
+                }
+                HeapObj::Regex(rx) => {
+                    self.stats.live_container_bytes = self
+                        .stats
+                        .live_container_bytes
+                        .saturating_sub(rx.estimated_bytes() as u64);
                 }
                 _ => {}
             }
@@ -8273,6 +8313,8 @@ impl Heap {
                             CompiledRegex::compile("", RegexFlags::default())
                                 .expect("empty regex must compile")
                         });
+                        live_container_bytes = live_container_bytes
+                            .saturating_add(compiled.estimated_bytes() as u64);
                         HeapObj::Regex(Rc::new(compiled))
                     }
                     SnapObj::LvalueElem {

@@ -1729,3 +1729,155 @@ fn final_closure_sparse_array_lvalue_hash_and_in_memory_io_g12_g13() {
         );
     }
 }
+
+#[test]
+fn final_closure_r2_interner_regex_cache_lvalue_tr_and_eval_subs_g14_to_g18() {
+    // G14: Interner growth via symbolic refs and dynamic bless package names must be
+    // accounted against max_heap_bytes in both --sandboxed and --hardened.
+    for (label, code) in [
+        (
+            "symref_interner",
+            r#"no strict "refs"; my $k = "a" x 10000000; for my $i (1..20) { ${"P::$k$i"} = 1; } die "BYPASS_SYMREF\n";"#,
+        ),
+        (
+            "bless_interner",
+            r#"my $k = "a" x 10000000; for my $i (1..20) { bless({}, "$k$i"); } die "BYPASS_BLESS\n";"#,
+        ),
+    ] {
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_sb.exit_code, 0, "G14 sandboxed {label} bypassed");
+        assert!(
+            run_sb.stderr.contains("Out of memory"),
+            "G14 sandboxed {label} unexpected stderr={}",
+            run_sb.stderr
+        );
+
+        let mut hcfg = RunConfig::hardened().with_eval(code);
+        hcfg.taint_mode = 0;
+        let run_h = execute_captured_with_config(hcfg, b"", Some(65536));
+        assert_ne!(run_h.exit_code, 0, "G14 hardened {label} bypassed");
+        assert!(
+            run_h.stderr.contains("Out of memory"),
+            "G14 hardened {label} unexpected stderr={}",
+            run_h.stderr
+        );
+    }
+
+    // G15: Byte-capped RegexCache bounds dynamic /$p$i/ loops cleanly, while retained
+    // qr/$p$i/ objects are tracked via HeapObj::Regex in live_container_bytes.
+    {
+        let dyn_match =
+            r#"my $p = "a" x 200000; for my $i (1..50) { my $m = ("b" =~ /$p$i/); } print "OK\n";"#;
+        let mut hcfg = RunConfig::hardened().with_eval(dyn_match);
+        hcfg.taint_mode = 0;
+        let run_h = execute_captured_with_config(hcfg, b"", Some(65536));
+        assert_eq!(
+            run_h.exit_code, 0,
+            "G15 hardened dynamic regex cache loop failed: stderr={}",
+            run_h.stderr
+        );
+        assert_eq!(run_h.stdout, "OK\n");
+
+        let retained_qr =
+            r#"my @a; my $p = "a" x 200000; for my $i (1..100) { push @a, qr/$p$i/; } die "BYPASS_QR\n";"#;
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(retained_qr),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_sb.exit_code, 0, "G15 sandboxed retained qr bypassed");
+        assert!(
+            run_sb.stderr.contains("Out of memory"),
+            "G15 sandboxed retained qr unexpected stderr={}",
+            run_sb.stderr
+        );
+    }
+
+    // G16: write_lvalue_slot enforces hash insert budget and propagates array resize OOM.
+    for (label, code) in [
+        (
+            "open_hash_lvalue_budget",
+            r#"my %h; my $k = "a" x 2000000; my $in = "x"; for my $i (1..40) { open($h{"$k$i"}, "<", \$in); } die "BYPASS=", scalar(keys %h);"#,
+        ),
+        (
+            "open_array_lvalue_oom_propagate",
+            r#"my @a; my $in = "x"; open($a[9000000], "<", \$in); die "SWALLOWED=", scalar(@a);"#,
+        ),
+    ] {
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_sb.exit_code, 0, "G16 sandboxed {label} bypassed");
+        assert!(
+            run_sb.stderr.contains("Out of memory"),
+            "G16 sandboxed {label} unexpected stderr={}",
+            run_sb.stderr
+        );
+    }
+
+    // G17: Wide Unicode tr/// ranges use compact interval tables without O(codepoints) expansion.
+    {
+        let mut spec = String::new();
+        for _ in 0..40 {
+            spec.push_str("\\x{0}-\\x{10ffff}");
+        }
+        let code = format!(r#"my $s = "abc"; my $n = ($s =~ tr/{spec}/b/); die "BAD=$s:$n" unless $s eq "bbb" && $n == 3;"#);
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(
+            run_sb.exit_code, 0,
+            "G17 sandboxed wide tr/// failed: stderr={}",
+            run_sb.stderr
+        );
+    }
+
+    // G18: Dynamic eval CompiledSub growth is accounted against max_heap_bytes and fatal
+    // budget exhaustion cannot be swallowed by eval.
+    {
+        let code = r#"my $body = "my \$x = 1;" x 5000; for my $i (1..300) { eval "sub f$i { $body }"; } die "BYPASS_EVAL_SUBS_BIG\n";"#;
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_sb.exit_code, 0, "G18 sandboxed eval subs bypassed");
+        assert!(
+            run_sb.stderr.contains("Out of memory"),
+            "G18 sandboxed eval subs unexpected stderr={}",
+            run_sb.stderr
+        );
+    }
+
+    // Proactive VM side-table accounting: pack("p") pointer table & repeated local $h{$k} undo stack.
+    for (label, code) in [
+        (
+            "pack_ptr_table",
+            r#"my $s = "a" x 2000000; for my $i (1..40) { my $p = pack("p", "$s$i"); } die "BYPASS_PACK_P\n";"#,
+        ),
+        (
+            "local_hash_undo_loop",
+            r#"my %h; my $k = "a" x 2000000; my $i = 0; L: local $h{$k} = 1; goto L if ++$i < 40; die "BYPASS_LOCAL_UNDO\n";"#,
+        ),
+    ] {
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_sb.exit_code, 0, "side-table {label} bypassed");
+        assert!(
+            run_sb.stderr.contains("Out of memory"),
+            "side-table {label} unexpected stderr={}",
+            run_sb.stderr
+        );
+    }
+}
