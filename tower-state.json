@@ -1,48 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T06:17:57.460Z",
-  "seq": 67,
-  "clearances": [
-    {
-      "id": "clr-3ad1645dcae5",
-      "flightId": "r9-unified-order",
-      "flightName": "r9-unified-order",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "build.rs",
-        "macos.order",
-        "src/builtins.rs",
-        "src/bytecode.rs",
-        "src/cli.rs",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/intern.rs",
-        "src/jit.rs",
-        "src/lexer.rs",
-        "src/lib.rs",
-        "src/parser.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/value.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T06:11:32.692Z",
-      "initialAcquiredAtMs": 1798351892692,
-      "renewCount": 4,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T06:22:57.460Z",
-      "expiresAtMs": 1798352577460,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T06:22:04.148Z",
+  "seq": 68,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
