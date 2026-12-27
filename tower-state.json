@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:35:08.093Z",
-  "seq": 351,
+  "updatedAt": "2026-12-27T16:36:01.236Z",
+  "seq": 352,
   "clearances": [
     {
-      "id": "clr-abc565ddc41a",
-      "flightId": "denode-cleanup",
-      "flightName": "denode-cleanup",
+      "id": "clr-fb0d4e684512",
+      "flightId": "land-denode-cleanup",
+      "flightName": "land-denode-cleanup",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -29,12 +29,13 @@
         "web/oneliners.js"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:33:02.694Z",
-      "initialAcquiredAtMs": 1798389182694,
+      "acquiredAt": "2026-12-27T16:36:01.236Z",
+      "initialAcquiredAtMs": 1798389361236,
       "renewCount": 0,
+      "ownerPid": 95564,
       "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:38:02.694Z",
-      "expiresAtMs": 1798389482694,
+      "expiresAt": "2026-12-27T16:41:01.236Z",
+      "expiresAtMs": 1798389661236,
       "missionId": null
     }
   ],
