@@ -4,3 +4,6 @@ version = "0.4.0"
 edition = "2021"
 description = "OS syscall and extended perlfunc backend for perlrs"
 license = "MIT"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

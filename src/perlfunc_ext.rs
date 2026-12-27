@@ -6,10 +6,8 @@
 //! - Classic Perl `formline` / `format` / `write` picture formatter
 //! - Pure-Rust persistent binary DBM key-value store (`dbmopen` / `dbmclose`)
 
-use std::cell::RefCell;
+use crate::sysops::{HostSysOps, HostQuery, NetQuery, ProtoQuery, ServQuery, SysOps};
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 // ============================================================================
@@ -301,54 +299,10 @@ mod unix_db {
     use std::ffi::{CStr, CString};
     use std::os::raw::c_char;
 
-    #[cfg(target_os = "macos")]
-    #[repr(C)]
-    struct Passwd {
-        pw_name: *mut c_char,
-        pw_passwd: *mut c_char,
-        pw_uid: u32,
-        pw_gid: u32,
-        pw_change: isize,
-        pw_class: *mut c_char,
-        pw_gecos: *mut c_char,
-        pw_dir: *mut c_char,
-        pw_shell: *mut c_char,
-        pw_expire: isize,
-        pw_fields: i32,
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[repr(C)]
-    struct Passwd {
-        pw_name: *mut c_char,
-        pw_passwd: *mut c_char,
-        pw_uid: u32,
-        pw_gid: u32,
-        pw_gecos: *mut c_char,
-        pw_dir: *mut c_char,
-        pw_shell: *mut c_char,
-    }
-
-    #[repr(C)]
-    struct Group {
-        gr_name: *mut c_char,
-        gr_passwd: *mut c_char,
-        gr_gid: u32,
-        gr_mem: *mut *mut c_char,
-    }
-
-    extern "C" {
-        fn getpwnam(name: *const c_char) -> *mut Passwd;
-        fn getpwuid(uid: u32) -> *mut Passwd;
-        fn getpwent() -> *mut Passwd;
-        fn setpwent();
-        fn endpwent();
-        fn getgrnam(name: *const c_char) -> *mut Group;
-        fn getgrgid(gid: u32) -> *mut Group;
-        fn getgrent() -> *mut Group;
-        fn setgrent();
-        fn endgrent();
-    }
+    const _: () = {
+        assert!(std::mem::size_of::<libc::passwd>() > 0);
+        assert!(std::mem::size_of::<libc::group>() > 0);
+    };
 
     unsafe fn cstr_to_string(p: *const c_char) -> String {
         if p.is_null() {
@@ -358,7 +312,7 @@ mod unix_db {
         }
     }
 
-    unsafe fn pw_from_ptr(p: *mut Passwd) -> Option<PwEntry> {
+    unsafe fn pw_from_ptr(p: *mut libc::passwd) -> Option<PwEntry> {
         if p.is_null() {
             return None;
         }
@@ -376,7 +330,7 @@ mod unix_db {
         })
     }
 
-    unsafe fn gr_from_ptr(p: *mut Group) -> Option<GrEntry> {
+    unsafe fn gr_from_ptr(p: *mut libc::group) -> Option<GrEntry> {
         if p.is_null() {
             return None;
         }
@@ -403,35 +357,35 @@ mod unix_db {
 
     pub fn os_getpwnam(name: &str) -> Option<PwEntry> {
         let cs = CString::new(name).ok()?;
-        unsafe { pw_from_ptr(getpwnam(cs.as_ptr())) }
+        unsafe { pw_from_ptr(libc::getpwnam(cs.as_ptr())) }
     }
     pub fn os_getpwuid(uid: u32) -> Option<PwEntry> {
-        unsafe { pw_from_ptr(getpwuid(uid)) }
+        unsafe { pw_from_ptr(libc::getpwuid(uid)) }
     }
     pub fn os_getpwent() -> Option<PwEntry> {
-        unsafe { pw_from_ptr(getpwent()) }
+        unsafe { pw_from_ptr(libc::getpwent()) }
     }
     pub fn os_setpwent() {
-        unsafe { setpwent() }
+        unsafe { libc::setpwent() }
     }
     pub fn os_endpwent() {
-        unsafe { endpwent() }
+        unsafe { libc::endpwent() }
     }
     pub fn os_getgrnam(name: &str) -> Option<GrEntry> {
         let cs = CString::new(name).ok()?;
-        unsafe { gr_from_ptr(getgrnam(cs.as_ptr())) }
+        unsafe { gr_from_ptr(libc::getgrnam(cs.as_ptr())) }
     }
     pub fn os_getgrgid(gid: u32) -> Option<GrEntry> {
-        unsafe { gr_from_ptr(getgrgid(gid)) }
+        unsafe { gr_from_ptr(libc::getgrgid(gid)) }
     }
     pub fn os_getgrent() -> Option<GrEntry> {
-        unsafe { gr_from_ptr(getgrent()) }
+        unsafe { gr_from_ptr(libc::getgrent()) }
     }
     pub fn os_setgrent() {
-        unsafe { setgrent() }
+        unsafe { libc::setgrent() }
     }
     pub fn os_endgrent() {
-        unsafe { endgrent() }
+        unsafe { libc::endgrent() }
     }
 }
 
@@ -455,339 +409,70 @@ pub use unix_db::{
     os_getpwuid, os_setgrent, os_setpwent,
 };
 
-// Pure-Rust `/etc/{hosts,networks,protocols,services}` + `ToSocketAddrs` DBs (safe on all OSes)
-struct NetDbCursors {
-    hosts: Option<(Vec<HostEntry>, usize)>,
-    nets: Option<(Vec<NetEntry>, usize)>,
-    protos: Option<(Vec<ProtoEntry>, usize)>,
-    servs: Option<(Vec<ServEntry>, usize)>,
-}
-
-thread_local! {
-    static NET_DBS: RefCell<NetDbCursors> = const {
-        RefCell::new(NetDbCursors {
-            hosts: None,
-            nets: None,
-            protos: None,
-            servs: None,
-        })
-    };
-}
-
-fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() != 4 {
-        return None;
-    }
-    let mut out = [0u8; 4];
-    for (i, p) in parts.iter().enumerate() {
-        out[i] = p.parse::<u8>().ok()?;
-    }
-    Some(out)
-}
-
-fn parse_net_addr(s: &str) -> Option<u32> {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
-    }
-    let mut acc = 0u32;
-    for p in parts {
-        let v = p.parse::<u32>().ok()?;
-        if v > 255 {
-            return None;
-        }
-        acc = (acc << 8) | v;
-    }
-    Some(acc)
-}
-
-fn load_hosts() -> Vec<HostEntry> {
-    let mut out = Vec::new();
-    let Ok(txt) = fs::read_to_string("/etc/hosts") else {
-        return out;
-    };
-    for line in txt.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(ip_s) = parts.next() else { continue };
-        let Some(ip) = parse_ipv4(ip_s) else { continue };
-        let Some(name) = parts.next() else { continue };
-        let aliases: Vec<&str> = parts.collect();
-        out.push(HostEntry {
-            name: name.to_owned(),
-            aliases: aliases.join(" "),
-            addrtype: 2, // AF_INET
-            length: 4,
-            addrs: vec![ip],
-        });
-    }
-    out
-}
-
-fn load_nets() -> Vec<NetEntry> {
-    let mut out = Vec::new();
-    let Ok(txt) = fs::read_to_string("/etc/networks") else {
-        return out;
-    };
-    for line in txt.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        let Some(addr_s) = parts.next() else { continue };
-        let Some(net) = parse_net_addr(addr_s) else { continue };
-        let aliases: Vec<&str> = parts.collect();
-        out.push(NetEntry {
-            name: name.to_owned(),
-            aliases: aliases.join(" "),
-            addrtype: 2,
-            net,
-        });
-    }
-    out
-}
-
-fn load_protos() -> Vec<ProtoEntry> {
-    let mut out = Vec::new();
-    let Ok(txt) = fs::read_to_string("/etc/protocols") else {
-        return vec![
-            ProtoEntry { name: "ip".into(), aliases: "IP".into(), proto: 0 },
-            ProtoEntry { name: "icmp".into(), aliases: "ICMP".into(), proto: 1 },
-            ProtoEntry { name: "tcp".into(), aliases: "TCP".into(), proto: 6 },
-            ProtoEntry { name: "udp".into(), aliases: "UDP".into(), proto: 17 },
-        ];
-    };
-    for line in txt.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        let Some(num_s) = parts.next() else { continue };
-        let Ok(proto) = num_s.parse::<i32>() else { continue };
-        let aliases: Vec<&str> = parts.collect();
-        out.push(ProtoEntry {
-            name: name.to_owned(),
-            aliases: aliases.join(" "),
-            proto,
-        });
-    }
-    out
-}
-
-fn load_servs() -> Vec<ServEntry> {
-    let mut out = Vec::new();
-    let Ok(txt) = fs::read_to_string("/etc/services") else {
-        return vec![
-            ServEntry { name: "http".into(), aliases: "www www-http".into(), port: 80, proto: "tcp".into() },
-            ServEntry { name: "https".into(), aliases: String::new(), port: 443, proto: "tcp".into() },
-            ServEntry { name: "ssh".into(), aliases: String::new(), port: 22, proto: "tcp".into() },
-            ServEntry { name: "domain".into(), aliases: String::new(), port: 53, proto: "udp".into() },
-        ];
-    };
-    for line in txt.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        let Some(pp) = parts.next() else { continue };
-        let Some((port_s, proto)) = pp.split_once('/') else { continue };
-        let Ok(port) = port_s.parse::<i32>() else { continue };
-        let aliases: Vec<&str> = parts.collect();
-        out.push(ServEntry {
-            name: name.to_owned(),
-            aliases: aliases.join(" "),
-            port,
-            proto: proto.to_owned(),
-        });
-    }
-    out
-}
+// Network database lookups delegated through `crate::sysops::HostSysOps`.
 
 pub fn os_gethostent() -> Option<HostEntry> {
-    NET_DBS.with(|c| {
-        let mut dbs = c.borrow_mut();
-        let (list, idx) = dbs.hosts.get_or_insert_with(|| (load_hosts(), 0));
-        if *idx < list.len() {
-            let e = list[*idx].clone();
-            *idx += 1;
-            Some(e)
-        } else {
-            None
-        }
-    })
+    HostSysOps.gethost(HostQuery::NextEnt).ok().flatten()
 }
 pub fn os_sethostent() {
-    NET_DBS.with(|c| c.borrow_mut().hosts = Some((load_hosts(), 0)));
+    let _ = HostSysOps.gethost(HostQuery::SetEnt);
 }
 pub fn os_endhostent() {
-    NET_DBS.with(|c| c.borrow_mut().hosts = None);
+    let _ = HostSysOps.gethost(HostQuery::EndEnt);
 }
 pub fn os_gethostbyname(name: &str) -> Option<HostEntry> {
-    if name.as_bytes().contains(&0) {
-        return None;
-    }
-    if let Some(ip) = parse_ipv4(name) {
-        return Some(HostEntry {
-            name: name.to_owned(),
-            aliases: String::new(),
-            addrtype: 2,
-            length: 4,
-            addrs: vec![ip],
-        });
-    }
-    for e in load_hosts() {
-        if e.name.eq_ignore_ascii_case(name)
-            || e.aliases.split_whitespace().any(|a| a.eq_ignore_ascii_case(name))
-        {
-            return Some(e);
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::net::ToSocketAddrs;
-        if let Ok(iter) = (name, 0u16).to_socket_addrs() {
-            let mut addrs = Vec::new();
-            for sa in iter {
-                if let std::net::SocketAddr::V4(v4) = sa {
-                    let oct = v4.ip().octets();
-                    if !addrs.contains(&oct) {
-                        addrs.push(oct);
-                    }
-                }
-            }
-            if !addrs.is_empty() {
-                return Some(HostEntry {
-                    name: name.to_owned(),
-                    aliases: String::new(),
-                    addrtype: 2,
-                    length: 4,
-                    addrs,
-                });
-            }
-        }
-    }
-    None
+    HostSysOps.gethost(HostQuery::ByName(name)).ok().flatten()
 }
 pub fn os_gethostbyaddr(addr: &[u8]) -> Option<HostEntry> {
-    if addr.len() != 4 {
-        return None;
-    }
-    let ip = [addr[0], addr[1], addr[2], addr[3]];
-    for e in load_hosts() {
-        if e.addrs.contains(&ip) {
-            return Some(e);
-        }
-    }
-    if ip == [127, 0, 0, 1] {
-        return Some(HostEntry {
-            name: "localhost".into(),
-            aliases: String::new(),
-            addrtype: 2,
-            length: 4,
-            addrs: vec![ip],
-        });
-    }
-    None
+    HostSysOps.gethost(HostQuery::ByAddr(addr)).ok().flatten()
 }
 
 pub fn os_getnetent() -> Option<NetEntry> {
-    NET_DBS.with(|c| {
-        let mut dbs = c.borrow_mut();
-        let (list, idx) = dbs.nets.get_or_insert_with(|| (load_nets(), 0));
-        if *idx < list.len() {
-            let e = list[*idx].clone();
-            *idx += 1;
-            Some(e)
-        } else {
-            None
-        }
-    })
+    HostSysOps.getnet(NetQuery::NextEnt).ok().flatten()
 }
 pub fn os_setnetent() {
-    NET_DBS.with(|c| c.borrow_mut().nets = Some((load_nets(), 0)));
+    let _ = HostSysOps.getnet(NetQuery::SetEnt);
 }
 pub fn os_endnetent() {
-    NET_DBS.with(|c| c.borrow_mut().nets = None);
+    let _ = HostSysOps.getnet(NetQuery::EndEnt);
 }
 pub fn os_getnetbyname(name: &str) -> Option<NetEntry> {
-    load_nets().into_iter().find(|e| {
-        e.name.eq_ignore_ascii_case(name)
-            || e.aliases.split_whitespace().any(|a| a.eq_ignore_ascii_case(name))
-    })
+    HostSysOps.getnet(NetQuery::ByName(name)).ok().flatten()
 }
 pub fn os_getnetbyaddr(net: u32) -> Option<NetEntry> {
-    load_nets().into_iter().find(|e| e.net == net)
+    HostSysOps.getnet(NetQuery::ByAddr(net)).ok().flatten()
 }
 
 pub fn os_getprotoent() -> Option<ProtoEntry> {
-    NET_DBS.with(|c| {
-        let mut dbs = c.borrow_mut();
-        let (list, idx) = dbs.protos.get_or_insert_with(|| (load_protos(), 0));
-        if *idx < list.len() {
-            let e = list[*idx].clone();
-            *idx += 1;
-            Some(e)
-        } else {
-            None
-        }
-    })
+    HostSysOps.getproto(ProtoQuery::NextEnt).ok().flatten()
 }
 pub fn os_setprotoent() {
-    NET_DBS.with(|c| c.borrow_mut().protos = Some((load_protos(), 0)));
+    let _ = HostSysOps.getproto(ProtoQuery::SetEnt);
 }
 pub fn os_endprotoent() {
-    NET_DBS.with(|c| c.borrow_mut().protos = None);
+    let _ = HostSysOps.getproto(ProtoQuery::EndEnt);
 }
 pub fn os_getprotobyname(name: &str) -> Option<ProtoEntry> {
-    load_protos().into_iter().find(|e| {
-        e.name.eq_ignore_ascii_case(name)
-            || e.aliases.split_whitespace().any(|a| a.eq_ignore_ascii_case(name))
-    })
+    HostSysOps.getproto(ProtoQuery::ByName(name)).ok().flatten()
 }
 pub fn os_getprotobynumber(num: i32) -> Option<ProtoEntry> {
-    load_protos().into_iter().find(|e| e.proto == num)
+    HostSysOps.getproto(ProtoQuery::ByNumber(num)).ok().flatten()
 }
 
 pub fn os_getservent() -> Option<ServEntry> {
-    NET_DBS.with(|c| {
-        let mut dbs = c.borrow_mut();
-        let (list, idx) = dbs.servs.get_or_insert_with(|| (load_servs(), 0));
-        if *idx < list.len() {
-            let e = list[*idx].clone();
-            *idx += 1;
-            Some(e)
-        } else {
-            None
-        }
-    })
+    HostSysOps.getserv(ServQuery::NextEnt).ok().flatten()
 }
 pub fn os_setservent() {
-    NET_DBS.with(|c| c.borrow_mut().servs = Some((load_servs(), 0)));
+    let _ = HostSysOps.getserv(ServQuery::SetEnt);
 }
 pub fn os_endservent() {
-    NET_DBS.with(|c| c.borrow_mut().servs = None);
+    let _ = HostSysOps.getserv(ServQuery::EndEnt);
 }
 pub fn os_getservbyname(name: &str, proto: &str) -> Option<ServEntry> {
-    load_servs().into_iter().find(|e| {
-        (proto.is_empty() || e.proto.eq_ignore_ascii_case(proto))
-            && (e.name.eq_ignore_ascii_case(name)
-                || e.aliases.split_whitespace().any(|a| a.eq_ignore_ascii_case(name)))
-    })
+    HostSysOps.getserv(ServQuery::ByName(name, proto)).ok().flatten()
 }
 pub fn os_getservbyport(port: i32, proto: &str) -> Option<ServEntry> {
-    load_servs().into_iter().find(|e| {
-        e.port == port && (proto.is_empty() || e.proto.eq_ignore_ascii_case(proto))
-    })
+    HostSysOps.getserv(ServQuery::ByPort(port, proto)).ok().flatten()
 }
 
 // ============================================================================
@@ -796,80 +481,41 @@ pub fn os_getservbyport(port: i32, proto: &str) -> Option<ServEntry> {
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod unix_sys {
+    use crate::sysops::{HostSysOps, SysOps};
     use std::ffi::{CStr, CString};
-    use std::os::raw::{c_char, c_void};
+    use std::os::raw::c_void;
+    use std::path::Path;
 
-    #[repr(C)]
-    struct Tms {
-        tms_utime: isize,
-        tms_stime: isize,
-        tms_cutime: isize,
-        tms_cstime: isize,
-    }
+    // Compile-time ABI layout guards on `libc` process & SysV IPC structs.
+    const _: () = {
+        assert!(std::mem::size_of::<libc::tms>() >= 4 * std::mem::size_of::<libc::clock_t>());
+        assert!(std::mem::size_of::<libc::shmid_ds>() > 0);
+        assert!(std::mem::size_of::<libc::sembuf>() == 3 * std::mem::size_of::<u16>());
+    };
 
-    #[cfg(target_os = "macos")]
-    const SC_CLK_TCK: i32 = 3;
-    #[cfg(not(target_os = "macos"))]
-    const SC_CLK_TCK: i32 = 2;
-
-    #[cfg(target_os = "macos")]
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct UtimeTimeVal {
-        tv_sec: i64,
-        tv_usec: i32,
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct UtimeTimeVal {
-        tv_sec: isize,
-        tv_usec: isize,
-    }
-
+    #[cfg(not(target_os = "linux"))]
     extern "C" {
-        fn times(buf: *mut Tms) -> isize;
-        fn sysconf(name: i32) -> isize;
-        fn getlogin() -> *const c_char;
-        fn getpgid(pid: i32) -> i32;
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-        fn getpriority(which: i32, who: u32) -> i32;
-        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
-        fn chroot(path: *const c_char) -> i32;
-        fn ioctl(fd: i32, req: usize, ...) -> i32;
-        fn syscall(num: isize, ...) -> isize;
-        fn abort() -> !;
-        fn chown(path: *const c_char, owner: u32, group: u32) -> i32;
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        fn link(old: *const c_char, new: *const c_char) -> i32;
-        fn ftruncate(fd: i32, len: i64) -> i32;
-        fn umask(mask: u32) -> u32;
-        fn utimes(path: *const c_char, times: *const UtimeTimeVal) -> i32;
-        // SysV IPC
-        fn shmget(key: i32, size: usize, shmflg: i32) -> i32;
-        fn shmctl(shmid: i32, cmd: i32, buf: *mut c_void) -> i32;
-        fn shmat(shmid: i32, shmaddr: *const c_void, shmflg: i32) -> *mut c_void;
-        fn shmdt(shmaddr: *const c_void) -> i32;
-        fn semget(key: i32, nsems: i32, semflg: i32) -> i32;
-        fn semctl(semid: i32, semnum: i32, cmd: i32, ...) -> i32;
-        fn semop(semid: i32, sops: *mut c_void, nsops: usize) -> i32;
-        fn msgget(key: i32, msgflg: i32) -> i32;
-        fn msgctl(msqid: i32, cmd: i32, buf: *mut c_void) -> i32;
-        fn msgsnd(msqid: i32, msgp: *const c_void, msgsz: usize, msgflg: i32) -> i32;
-        fn msgrcv(msqid: i32, msgp: *mut c_void, msgsz: usize, msgtyp: isize, msgflg: i32)
-            -> isize;
+        fn msgget(key: libc::key_t, msgflg: libc::c_int) -> libc::c_int;
+        fn msgctl(msqid: libc::c_int, cmd: libc::c_int, buf: *mut c_void) -> libc::c_int;
+        fn msgsnd(
+            msqid: libc::c_int,
+            msgp: *const c_void,
+            msgsz: libc::size_t,
+            msgflg: libc::c_int,
+        ) -> libc::c_int;
+        fn msgrcv(
+            msqid: libc::c_int,
+            msgp: *mut c_void,
+            msgsz: libc::size_t,
+            msgtyp: libc::c_long,
+            msgflg: libc::c_int,
+        ) -> libc::ssize_t;
     }
 
     pub fn os_times() -> (f64, f64, f64, f64) {
-        let mut buf = Tms {
-            tms_utime: 0,
-            tms_stime: 0,
-            tms_cutime: 0,
-            tms_cstime: 0,
-        };
-        let ticks = unsafe { sysconf(SC_CLK_TCK) }.max(1) as f64;
-        if unsafe { times(&mut buf) } == -1 {
+        let mut buf: libc::tms = unsafe { std::mem::zeroed() };
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        if unsafe { libc::times(&mut buf) } == (-1isize as libc::clock_t) {
             return (0.0, 0.0, 0.0, 0.0);
         }
         (
@@ -881,7 +527,7 @@ mod unix_sys {
     }
 
     pub fn os_getlogin() -> Option<String> {
-        let p = unsafe { getlogin() };
+        let p = unsafe { libc::getlogin() };
         if p.is_null() {
             None
         } else {
@@ -890,7 +536,7 @@ mod unix_sys {
     }
 
     pub fn os_getpgrp(pid: i32) -> Result<i32, i32> {
-        let rc = unsafe { getpgid(pid) };
+        let rc = unsafe { libc::getpgid(pid) };
         if rc < 0 {
             Err(crate::platform::os_last_errno())
         } else {
@@ -899,7 +545,7 @@ mod unix_sys {
     }
 
     pub fn os_setpgrp(pid: i32, pgrp: i32) -> Result<(), i32> {
-        if unsafe { setpgid(pid, pgrp) } < 0 {
+        if unsafe { libc::setpgid(pid, pgrp) } < 0 {
             Err(crate::platform::os_last_errno())
         } else {
             Ok(())
@@ -908,7 +554,7 @@ mod unix_sys {
 
     pub fn os_getpriority(which: i32, who: u32) -> Result<i32, i32> {
         crate::platform::os_set_last_errno(0);
-        let rc = unsafe { getpriority(which, who) };
+        let rc = unsafe { libc::getpriority(which as _, who as _) };
         let err = crate::platform::os_last_errno();
         if rc == -1 && err != 0 {
             Err(err)
@@ -918,7 +564,7 @@ mod unix_sys {
     }
 
     pub fn os_setpriority(which: i32, who: u32, prio: i32) -> Result<(), i32> {
-        if unsafe { setpriority(which, who, prio) } < 0 {
+        if unsafe { libc::setpriority(which as _, who as _, prio) } < 0 {
             Err(crate::platform::os_last_errno())
         } else {
             Ok(())
@@ -927,9 +573,9 @@ mod unix_sys {
 
     pub fn os_chroot(path: &str) -> Result<(), i32> {
         let Ok(cs) = CString::new(path) else {
-            return Err(22);
+            return Err(libc::EINVAL);
         };
-        if unsafe { chroot(cs.as_ptr()) } < 0 {
+        if unsafe { libc::chroot(cs.as_ptr()) } < 0 {
             Err(crate::platform::os_last_errno())
         } else {
             Ok(())
@@ -937,7 +583,7 @@ mod unix_sys {
     }
 
     pub fn os_ioctl_int(fd: i32, req: usize, arg: usize) -> Result<i32, i32> {
-        let rc = unsafe { ioctl(fd, req, arg) };
+        let rc = unsafe { libc::ioctl(fd, req as _, arg) };
         if rc < 0 {
             Err(crate::platform::os_last_errno())
         } else {
@@ -946,12 +592,40 @@ mod unix_sys {
     }
 
     pub fn os_ioctl(fd: i32, req: usize, buf: &mut [u8]) -> Result<i32, i32> {
+        const MAX_IOCTL_BUF: usize = 16 * 1024 * 1024;
+        if buf.len() > MAX_IOCTL_BUF {
+            return Err(libc::EINVAL);
+        }
+        // Validate encoded parameter size when ioctl request encodes read/write direction bits.
+        #[cfg(target_os = "macos")]
+        let encoded_size = {
+            const IOC_OUT: usize = 0x4000_0000;
+            const IOC_IN: usize = 0x8000_0000;
+            const IOCPARM_MASK: usize = 0x1fff;
+            if (req & (IOC_IN | IOC_OUT)) != 0 {
+                (req >> 16) & IOCPARM_MASK
+            } else {
+                0
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let encoded_size = {
+            let dir = (req >> 30) & 0x3;
+            if dir != 0 {
+                (req >> 16) & 0x3fff
+            } else {
+                0
+            }
+        };
+        if encoded_size > 0 && buf.len() < encoded_size {
+            return Err(libc::EINVAL);
+        }
         let ptr = if buf.is_empty() {
             std::ptr::null_mut()
         } else {
             buf.as_mut_ptr() as *mut c_void
         };
-        let rc = unsafe { ioctl(fd, req, ptr) };
+        let rc = unsafe { libc::ioctl(fd, req as _, ptr) };
         if rc < 0 {
             Err(crate::platform::os_last_errno())
         } else {
@@ -960,8 +634,10 @@ mod unix_sys {
     }
 
     pub fn os_chown(uid: i32, gid: i32, path: &str) -> Result<(), i32> {
-        let Ok(cs) = CString::new(path) else { return Err(22); };
-        if unsafe { chown(cs.as_ptr(), uid as u32, gid as u32) } < 0 {
+        let Ok(cs) = CString::new(path) else {
+            return Err(libc::EINVAL);
+        };
+        if unsafe { libc::chown(cs.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) } < 0 {
             Err(crate::platform::os_last_errno())
         } else {
             Ok(())
@@ -969,19 +645,33 @@ mod unix_sys {
     }
 
     pub fn os_fcntl_int(fd: i32, cmd: i32, arg: usize) -> Result<i32, i32> {
-        let rc = unsafe { fcntl(fd, cmd, arg) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
+        let rc = unsafe { libc::fcntl(fd, cmd, arg) };
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(rc)
+        }
     }
 
     pub fn os_fcntl_buf(fd: i32, cmd: i32, buf: &mut [u8]) -> Result<i32, i32> {
-        let ptr = if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr() as *mut c_void };
-        let rc = unsafe { fcntl(fd, cmd, ptr) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
+        let ptr = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr() as *mut c_void
+        };
+        let rc = unsafe { libc::fcntl(fd, cmd, ptr) };
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(rc)
+        }
     }
 
     pub fn os_link(old: &str, new: &str) -> Result<(), i32> {
-        let (Ok(c1), Ok(c2)) = (CString::new(old), CString::new(new)) else { return Err(22); };
-        if unsafe { link(c1.as_ptr(), c2.as_ptr()) } < 0 {
+        let (Ok(c1), Ok(c2)) = (CString::new(old), CString::new(new)) else {
+            return Err(libc::EINVAL);
+        };
+        if unsafe { libc::link(c1.as_ptr(), c2.as_ptr()) } < 0 {
             Err(crate::platform::os_last_errno())
         } else {
             Ok(())
@@ -989,34 +679,26 @@ mod unix_sys {
     }
 
     pub fn os_symlink(old: &str, new: &str) -> Result<(), i32> {
-        if old.as_bytes().contains(&0) || new.as_bytes().contains(&0) {
-            return Err(22);
-        }
-        std::os::unix::fs::symlink(old, new).map_err(|e| e.raw_os_error().unwrap_or(22))
+        HostSysOps
+            .symlink(Path::new(old), Path::new(new))
+            .map_err(|e| e.errno())
     }
 
     pub fn os_readlink(path: &str) -> Result<String, i32> {
-        if path.as_bytes().contains(&0) {
-            return Err(22);
-        }
-        std::fs::read_link(path)
+        HostSysOps
+            .read_link(Path::new(path))
             .map(|p| p.to_string_lossy().into_owned())
-            .map_err(|e| e.raw_os_error().unwrap_or(2))
+            .map_err(|e| e.errno())
     }
 
     pub fn os_truncate_path(path: &str, len: u64) -> Result<(), i32> {
-        if path.as_bytes().contains(&0) {
-            return Err(22);
-        }
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(|e| e.raw_os_error().unwrap_or(2))?;
-        f.set_len(len).map_err(|e| e.raw_os_error().unwrap_or(5))
+        HostSysOps
+            .truncate_path(Path::new(path), len)
+            .map_err(|e| e.errno())
     }
 
     pub fn os_ftruncate_fd(fd: i32, len: i64) -> Result<(), i32> {
-        if unsafe { ftruncate(fd, len) } < 0 {
+        if unsafe { libc::ftruncate(fd, len as libc::off_t) } < 0 {
             Err(crate::platform::os_last_errno())
         } else {
             Ok(())
@@ -1025,61 +707,61 @@ mod unix_sys {
 
     pub fn os_umask(mask: Option<u32>) -> u32 {
         match mask {
-            Some(m) => unsafe { umask(m) },
+            Some(m) => unsafe { libc::umask(m as libc::mode_t) as u32 },
             None => unsafe {
-                let prev = umask(0);
-                umask(prev);
-                prev
+                let prev = libc::umask(0);
+                libc::umask(prev);
+                prev as u32
             },
         }
     }
 
     pub fn os_utime(atime: Option<f64>, mtime: Option<f64>, path: &str) -> Result<(), i32> {
-        let Ok(cs) = CString::new(path) else { return Err(22); };
-        let to_tv = |v: f64| -> Result<UtimeTimeVal, i32> {
+        let Ok(cs) = CString::new(path) else {
+            return Err(libc::EINVAL);
+        };
+        let to_tv = |v: f64| -> Result<libc::timeval, i32> {
             if !v.is_finite() {
-                return Err(22);
+                return Err(libc::EINVAL);
             }
             let sec_f = v.floor();
             let usec = ((v - sec_f) * 1_000_000.0).round().clamp(0.0, 999_999.0);
-            #[cfg(target_os = "macos")]
-            {
-                Ok(UtimeTimeVal {
-                    tv_sec: sec_f as i64,
-                    tv_usec: usec as i32,
-                })
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                Ok(UtimeTimeVal {
-                    tv_sec: sec_f as isize,
-                    tv_usec: usec as isize,
-                })
-            }
+            let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+            tv.tv_sec = sec_f as libc::time_t;
+            tv.tv_usec = usec as libc::suseconds_t;
+            Ok(tv)
         };
         let rc = match (atime, mtime) {
             (Some(a), Some(m)) => {
                 let tv = [to_tv(a)?, to_tv(m)?];
-                unsafe { utimes(cs.as_ptr(), tv.as_ptr()) }
+                unsafe { libc::utimes(cs.as_ptr(), tv.as_ptr()) }
             }
-            _ => unsafe { utimes(cs.as_ptr(), std::ptr::null()) },
+            _ => unsafe { libc::utimes(cs.as_ptr(), std::ptr::null()) },
         };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(()) }
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn os_syscall(num: isize, args: &[usize]) -> Result<isize, i32> {
+        if num < 0 || args.len() > 6 {
+            return Err(libc::EINVAL);
+        }
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
+        #[allow(deprecated)]
         let rc = unsafe {
             match args.len() {
-                0 => syscall(num),
-                1 => syscall(num, a(0)),
-                2 => syscall(num, a(0), a(1)),
-                3 => syscall(num, a(0), a(1), a(2)),
-                4 => syscall(num, a(0), a(1), a(2), a(3)),
-                5 => syscall(num, a(0), a(1), a(2), a(3), a(4)),
-                _ => syscall(num, a(0), a(1), a(2), a(3), a(4), a(5)),
+                0 => libc::syscall(num as _),
+                1 => libc::syscall(num as _, a(0)),
+                2 => libc::syscall(num as _, a(0), a(1)),
+                3 => libc::syscall(num as _, a(0), a(1), a(2)),
+                4 => libc::syscall(num as _, a(0), a(1), a(2), a(3)),
+                5 => libc::syscall(num as _, a(0), a(1), a(2), a(3), a(4)),
+                _ => libc::syscall(num as _, a(0), a(1), a(2), a(3), a(4), a(5)),
             }
-        };
+        } as isize;
         if rc == -1 {
             Err(crate::platform::os_last_errno())
         } else {
@@ -1088,51 +770,98 @@ mod unix_sys {
     }
 
     pub fn os_abort() -> ! {
-        unsafe { abort() }
+        unsafe { libc::abort() }
     }
 
     pub fn os_shmget(key: i32, size: usize, flags: i32) -> Result<i32, i32> {
-        let rc = unsafe { shmget(key, size, flags) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
+        let rc = unsafe { libc::shmget(key as libc::key_t, size, flags) };
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(rc)
+        }
     }
 
     pub fn os_shmctl(id: i32, cmd: i32, buf: Option<&mut [u8]>) -> Result<i32, i32> {
-        let ptr = buf.map(|b| b.as_mut_ptr() as *mut c_void).unwrap_or(std::ptr::null_mut());
-        let rc = unsafe { shmctl(id, cmd, ptr) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
+        let ds_sz = std::mem::size_of::<libc::shmid_ds>();
+        if cmd == libc::IPC_RMID {
+            let rc = unsafe { libc::shmctl(id, cmd, std::ptr::null_mut()) };
+            return if rc < 0 {
+                Err(crate::platform::os_last_errno())
+            } else {
+                Ok(rc)
+            };
+        }
+        if cmd == libc::IPC_STAT || cmd == libc::IPC_SET {
+            let Some(b) = buf else {
+                return Err(libc::EINVAL);
+            };
+            if b.len() < ds_sz {
+                return Err(libc::EINVAL);
+            }
+            let mut ds: libc::shmid_ds = unsafe { std::mem::zeroed() };
+            if cmd == libc::IPC_SET {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        b.as_ptr(),
+                        &mut ds as *mut libc::shmid_ds as *mut u8,
+                        ds_sz,
+                    );
+                }
+            }
+            let rc = unsafe { libc::shmctl(id, cmd, &mut ds as *mut libc::shmid_ds) };
+            if rc < 0 {
+                return Err(crate::platform::os_last_errno());
+            }
+            if cmd == libc::IPC_STAT {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &ds as *const libc::shmid_ds as *const u8,
+                        b.as_mut_ptr(),
+                        ds_sz,
+                    );
+                }
+            }
+            return Ok(rc);
+        }
+        let ptr = match buf {
+            Some(b) => {
+                if b.len() < ds_sz {
+                    return Err(libc::EINVAL);
+                }
+                b.as_mut_ptr() as *mut libc::shmid_ds
+            }
+            None => std::ptr::null_mut(),
+        };
+        let rc = unsafe { libc::shmctl(id, cmd, ptr) };
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(rc)
+        }
     }
 
     fn os_shm_segsz(id: i32) -> Result<usize, i32> {
-        const IPC_STAT: i32 = 2;
-        let mut ds_buf = [0u64; 32];
-        let rc = unsafe { shmctl(id, IPC_STAT, ds_buf.as_mut_ptr() as *mut c_void) };
+        let mut ds: libc::shmid_ds = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::shmctl(id, libc::IPC_STAT, &mut ds as *mut libc::shmid_ds) };
         if rc < 0 {
             return Err(crate::platform::os_last_errno());
         }
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(ds_buf.as_ptr() as *const u8, std::mem::size_of_val(&ds_buf))
-        };
-        #[cfg(target_os = "macos")]
-        const SEGSZ_OFF: usize = 24;
-        #[cfg(not(target_os = "macos"))]
-        const SEGSZ_OFF: usize = 48;
-        let mut raw = [0u8; std::mem::size_of::<usize>()];
-        raw.copy_from_slice(&bytes[SEGSZ_OFF..SEGSZ_OFF + std::mem::size_of::<usize>()]);
-        Ok(usize::from_ne_bytes(raw))
+        Ok(ds.shm_segsz as usize)
     }
 
     pub fn os_shmread(id: i32, pos: usize, size: usize) -> Result<Vec<u8>, i32> {
         if size > 16 * 1024 * 1024 {
-            return Err(22);
+            return Err(libc::EINVAL);
         }
         let segsz = os_shm_segsz(id)?;
         let Some(end) = pos.checked_add(size) else {
-            return Err(22);
+            return Err(libc::EINVAL);
         };
         if end > segsz {
-            return Err(22);
+            return Err(libc::EINVAL);
         }
-        let p = unsafe { shmat(id, std::ptr::null(), 0) };
+        let p = unsafe { libc::shmat(id, std::ptr::null(), 0) };
         if (p as isize) == -1 {
             return Err(crate::platform::os_last_errno());
         }
@@ -1141,23 +870,23 @@ mod unix_sys {
             if size > 0 {
                 std::ptr::copy_nonoverlapping((p as *const u8).add(pos), out.as_mut_ptr(), size);
             }
-            shmdt(p);
+            libc::shmdt(p);
         }
         Ok(out)
     }
 
     pub fn os_shmwrite(id: i32, data: &[u8], pos: usize, size: usize) -> Result<(), i32> {
         if size > 16 * 1024 * 1024 {
-            return Err(22);
+            return Err(libc::EINVAL);
         }
         let segsz = os_shm_segsz(id)?;
         let Some(end) = pos.checked_add(size) else {
-            return Err(22);
+            return Err(libc::EINVAL);
         };
         if end > segsz {
-            return Err(22);
+            return Err(libc::EINVAL);
         }
-        let p = unsafe { shmat(id, std::ptr::null(), 0) };
+        let p = unsafe { libc::shmat(id, std::ptr::null(), 0) };
         if (p as isize) == -1 {
             return Err(crate::platform::os_last_errno());
         }
@@ -1170,62 +899,242 @@ mod unix_sys {
             if copy_len < size {
                 std::ptr::write_bytes(dst.add(copy_len), 0, size - copy_len);
             }
-            shmdt(p);
+            libc::shmdt(p);
         }
         Ok(())
     }
 
     pub fn os_semget(key: i32, nsems: i32, flags: i32) -> Result<i32, i32> {
-        let rc = unsafe { semget(key, nsems, flags) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
+        let rc = unsafe { libc::semget(key as libc::key_t, nsems, flags) };
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(rc)
+        }
     }
 
     pub fn os_semctl(id: i32, semnum: i32, cmd: i32, arg: usize) -> Result<i32, i32> {
-        let rc = unsafe { semctl(id, semnum, cmd, arg) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
+        if semnum < 0 {
+            return Err(libc::EINVAL);
+        }
+        if matches!(
+            cmd,
+            libc::IPC_STAT | libc::IPC_SET | libc::GETALL | libc::SETALL
+        ) && arg == 0
+        {
+            return Err(libc::EINVAL);
+        }
+        let rc = unsafe { libc::semctl(id, semnum, cmd, arg) };
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(rc)
+        }
     }
 
     pub fn os_semop(id: i32, ops_bytes: &mut [u8]) -> Result<(), i32> {
-        // Each struct sembuf is 3 x u16 = 6 bytes
-        let nsops = ops_bytes.len() / 6;
-        if nsops == 0 {
-            return Err(22);
+        let elem_sz = std::mem::size_of::<libc::sembuf>();
+        let nsops = ops_bytes.len() / elem_sz;
+        if nsops == 0 || nsops > 1024 {
+            return Err(libc::EINVAL);
         }
-        let rc = unsafe { semop(id, ops_bytes.as_mut_ptr() as *mut c_void, nsops) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(()) }
+        let mut sops: Vec<libc::sembuf> = vec![unsafe { std::mem::zeroed() }; nsops];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ops_bytes.as_ptr(),
+                sops.as_mut_ptr() as *mut u8,
+                nsops * elem_sz,
+            );
+        }
+        let rc = unsafe { libc::semop(id, sops.as_mut_ptr(), nsops) };
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn os_msgget(key: i32, flags: i32) -> Result<i32, i32> {
-        let rc = unsafe { msgget(key, flags) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
+        #[cfg(target_os = "linux")]
+        let rc = unsafe { libc::msgget(key as libc::key_t, flags) };
+        #[cfg(not(target_os = "linux"))]
+        let rc = unsafe { msgget(key as libc::key_t, flags) };
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(rc)
+        }
     }
 
     pub fn os_msgctl(id: i32, cmd: i32, buf: Option<&mut [u8]>) -> Result<i32, i32> {
-        let ptr = buf.map(|b| b.as_mut_ptr() as *mut c_void).unwrap_or(std::ptr::null_mut());
-        let rc = unsafe { msgctl(id, cmd, ptr) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(rc) }
+        #[cfg(target_os = "linux")]
+        {
+            let ds_sz = std::mem::size_of::<libc::msqid_ds>();
+            if cmd == libc::IPC_RMID {
+                let rc = unsafe { libc::msgctl(id, cmd, std::ptr::null_mut()) };
+                return if rc < 0 {
+                    Err(crate::platform::os_last_errno())
+                } else {
+                    Ok(rc)
+                };
+            }
+            if cmd == libc::IPC_STAT || cmd == libc::IPC_SET {
+                let Some(b) = buf else {
+                    return Err(libc::EINVAL);
+                };
+                if b.len() < ds_sz {
+                    return Err(libc::EINVAL);
+                }
+                let mut ds: libc::msqid_ds = unsafe { std::mem::zeroed() };
+                if cmd == libc::IPC_SET {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            b.as_ptr(),
+                            &mut ds as *mut libc::msqid_ds as *mut u8,
+                            ds_sz,
+                        );
+                    }
+                }
+                let rc = unsafe { libc::msgctl(id, cmd, &mut ds as *mut libc::msqid_ds) };
+                if rc < 0 {
+                    return Err(crate::platform::os_last_errno());
+                }
+                if cmd == libc::IPC_STAT {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            &ds as *const libc::msqid_ds as *const u8,
+                            b.as_mut_ptr(),
+                            ds_sz,
+                        );
+                    }
+                }
+                return Ok(rc);
+            }
+            let ptr = match buf {
+                Some(b) => {
+                    if b.len() < ds_sz {
+                        return Err(libc::EINVAL);
+                    }
+                    b.as_mut_ptr() as *mut libc::msqid_ds
+                }
+                None => std::ptr::null_mut(),
+            };
+            let rc = unsafe { libc::msgctl(id, cmd, ptr) };
+            if rc < 0 {
+                Err(crate::platform::os_last_errno())
+            } else {
+                Ok(rc)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Darwin/BSD `struct msqid_ds` is 88 bytes on 64-bit; copy through an aligned 128-byte buffer.
+            const MSQID_DS_MIN_LEN: usize = 88;
+            if cmd == libc::IPC_RMID {
+                let rc = unsafe { msgctl(id, cmd, std::ptr::null_mut()) };
+                return if rc < 0 {
+                    Err(crate::platform::os_last_errno())
+                } else {
+                    Ok(rc)
+                };
+            }
+            if cmd == libc::IPC_STAT || cmd == libc::IPC_SET {
+                let Some(b) = buf else {
+                    return Err(libc::EINVAL);
+                };
+                if b.len() < MSQID_DS_MIN_LEN {
+                    return Err(libc::EINVAL);
+                }
+                let mut aligned = [0u64; 16];
+                let copy_len = b.len().min(std::mem::size_of_val(&aligned));
+                if cmd == libc::IPC_SET {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            b.as_ptr(),
+                            aligned.as_mut_ptr() as *mut u8,
+                            copy_len,
+                        );
+                    }
+                }
+                let rc = unsafe { msgctl(id, cmd, aligned.as_mut_ptr() as *mut c_void) };
+                if rc < 0 {
+                    return Err(crate::platform::os_last_errno());
+                }
+                if cmd == libc::IPC_STAT {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            aligned.as_ptr() as *const u8,
+                            b.as_mut_ptr(),
+                            copy_len,
+                        );
+                    }
+                }
+                return Ok(rc);
+            }
+            let ptr = match buf {
+                Some(b) => {
+                    if b.len() < MSQID_DS_MIN_LEN {
+                        return Err(libc::EINVAL);
+                    }
+                    b.as_mut_ptr() as *mut c_void
+                }
+                None => std::ptr::null_mut(),
+            };
+            let rc = unsafe { msgctl(id, cmd, ptr) };
+            if rc < 0 {
+                Err(crate::platform::os_last_errno())
+            } else {
+                Ok(rc)
+            }
+        }
     }
 
     pub fn os_msgsnd(id: i32, msg: &[u8], flags: i32) -> Result<(), i32> {
         let long_sz = std::mem::size_of::<isize>();
         if msg.len() < long_sz {
-            return Err(22);
+            return Err(libc::EINVAL);
         }
         let msgsz = msg.len() - long_sz;
+        #[cfg(target_os = "linux")]
+        let rc = unsafe { libc::msgsnd(id, msg.as_ptr() as *const c_void, msgsz, flags) };
+        #[cfg(not(target_os = "linux"))]
         let rc = unsafe { msgsnd(id, msg.as_ptr() as *const c_void, msgsz, flags) };
-        if rc < 0 { Err(crate::platform::os_last_errno()) } else { Ok(()) }
+        if rc < 0 {
+            Err(crate::platform::os_last_errno())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn os_msgrcv(id: i32, size: usize, mtype: isize, flags: i32) -> Result<Vec<u8>, i32> {
         if size > 16 * 1024 * 1024 {
-            return Err(22);
+            return Err(libc::EINVAL);
         }
         let long_sz = std::mem::size_of::<isize>();
         let Some(total) = long_sz.checked_add(size) else {
-            return Err(22);
+            return Err(libc::EINVAL);
         };
         let mut buf = vec![0u8; total];
-        let rc = unsafe { msgrcv(id, buf.as_mut_ptr() as *mut c_void, size, mtype, flags) };
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::msgrcv(
+                id,
+                buf.as_mut_ptr() as *mut c_void,
+                size,
+                mtype as libc::c_long,
+                flags,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let rc = unsafe {
+            msgrcv(
+                id,
+                buf.as_mut_ptr() as *mut c_void,
+                size,
+                mtype as libc::c_long,
+                flags,
+            )
+        };
         if rc < 0 {
             Err(crate::platform::os_last_errno())
         } else {
@@ -1767,8 +1676,6 @@ fn take_fill_chunk_and_advance(slot: &mut String, width: usize) -> (String, bool
 // 5. Pure-Rust Persistent Binary DBM Store (`dbmopen` / `dbmclose`)
 // ============================================================================
 
-const DBM_MAGIC: &[u8; 4] = b"PDBM";
-
 #[derive(Clone, Debug)]
 pub struct DbmFile {
     pub path: PathBuf,
@@ -1778,70 +1685,10 @@ pub struct DbmFile {
 
 impl DbmFile {
     pub fn open(dbname: &str, mode: Option<u32>) -> Result<Self, i32> {
-        if dbname.as_bytes().contains(&0) {
-            return Err(22);
-        }
-        let path = PathBuf::from(format!("{}.db", dbname));
-        let mut entries = BTreeMap::new();
-        if path.exists() {
-            let bytes = fs::read(&path).map_err(|e| e.raw_os_error().unwrap_or(5))?;
-            if bytes.len() >= 8 && &bytes[0..4] == DBM_MAGIC {
-                let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-                let mut pos = 8usize;
-                for _ in 0..count {
-                    if pos.checked_add(8).is_none_or(|p| p > bytes.len()) {
-                        break;
-                    }
-                    let klen = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
-                    let vlen = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
-                    pos += 8;
-                    if pos
-                        .checked_add(klen)
-                        .and_then(|p| p.checked_add(vlen))
-                        .is_none_or(|end| end > bytes.len())
-                    {
-                        break;
-                    }
-                    let k = String::from_utf8_lossy(&bytes[pos..pos + klen]).into_owned();
-                    pos += klen;
-                    let v = String::from_utf8_lossy(&bytes[pos..pos + vlen]).into_owned();
-                    pos += vlen;
-                    entries.insert(k, v);
-                }
-            }
-            Ok(Self {
-                path,
-                read_only: mode.is_none(),
-                entries,
-            })
-        } else if mode.is_some() {
-            let db = Self {
-                path,
-                read_only: false,
-                entries,
-            };
-            db.flush()?;
-            Ok(db)
-        } else {
-            Err(2) // ENOENT
-        }
+        HostSysOps.dbm_open(dbname, mode).map_err(|e| e.errno())
     }
 
     pub fn flush(&self) -> Result<(), i32> {
-        if self.read_only {
-            return Ok(());
-        }
-        let mut buf = Vec::new();
-        buf.extend_from_slice(DBM_MAGIC);
-        buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        for (k, v) in &self.entries {
-            buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            buf.extend_from_slice(k.as_bytes());
-            buf.extend_from_slice(v.as_bytes());
-        }
-        let mut f = fs::File::create(&self.path).map_err(|e| e.raw_os_error().unwrap_or(5))?;
-        f.write_all(&buf).map_err(|e| e.raw_os_error().unwrap_or(5))?;
-        Ok(())
+        HostSysOps.dbm_flush(self).map_err(|e| e.errno())
     }
 }

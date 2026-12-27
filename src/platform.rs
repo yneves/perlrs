@@ -109,327 +109,217 @@ pub use time_imp::{
     unix_time_secs_micros,
 };
 
+fn epoch_to_tm_with_offset(
+    secs: i64,
+    offset_secs: i64,
+) -> (i64, i64, i64, i64, i64, i64, i64, i64, i64) {
+    let adj = secs.saturating_add(offset_secs);
+    let days = adj.div_euclid(86_400);
+    let sod = adj.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    let wday = (days + 4).rem_euclid(7);
+
+    // Howard Hinnant's civil-from-days algorithm (exact for negative and positive epochs).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let mday = (doy - (153 * mp + 2) / 5 + 1) as i64;
+    let month_1based = if mp < 10 { mp + 3 } else { mp - 9 } as i64;
+    let year_full = if month_1based <= 2 { y + 1 } else { y };
+    let mon = month_1based - 1;
+    let year = year_full - 1900;
+
+    let is_leap = (year_full % 4 == 0 && year_full % 100 != 0) || (year_full % 400 == 0);
+    const CUM_DAYS: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let yday = CUM_DAYS[mon as usize] + (mday - 1) + if is_leap && mon >= 2 { 1 } else { 0 };
+    (sec, min, hour, mday, mon, year, wday, yday, 0)
+}
+
+fn parse_posix_offset_tail(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let neg_posix = match bytes[0] {
+        b'+' => {
+            i += 1;
+            false
+        }
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'0'..=b'9' => false,
+        _ => return None,
+    };
+    let read_u32 = |pos: &mut usize| -> Option<i64> {
+        let start = *pos;
+        let mut val = 0i64;
+        let mut digits = 0usize;
+        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() && digits < 2 {
+            val = val * 10 + (bytes[*pos] - b'0') as i64;
+            *pos += 1;
+            digits += 1;
+        }
+        if *pos == start {
+            None
+        } else {
+            Some(val)
+        }
+    };
+    let hh = read_u32(&mut i)?;
+    if hh > 24 {
+        return None;
+    }
+    let mm = if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        let m = read_u32(&mut i)?;
+        if m >= 60 {
+            return None;
+        }
+        m
+    } else {
+        0
+    };
+    let ss = if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        let sec = read_u32(&mut i)?;
+        if sec >= 60 {
+            return None;
+        }
+        sec
+    } else {
+        0
+    };
+    if i < bytes.len() && !(bytes[i].is_ascii_alphabetic() || matches!(bytes[i], b'<' | b',')) {
+        return None;
+    }
+    let mag = hh * 3_600 + mm * 60 + ss;
+    // POSIX TZ sign convention: positive offset is WEST of UTC (`local = utc - mag`).
+    Some(if neg_posix { mag } else { -mag })
+}
+
+/// Pure-Rust, thread-safe POSIX TZ offset parser (never mutates process environment).
+fn parse_posix_tz_offset_secs(raw_tz: &str) -> Option<i64> {
+    let tz = raw_tz.split('\0').next().unwrap_or("").trim();
+    let tz = tz.strip_prefix(':').unwrap_or(tz);
+    if tz.is_empty() {
+        return Some(0);
+    }
+    match tz {
+        "UTC" | "GMT" | "UT" | "Z" | "UCT" | "WET" | "Etc/UTC" | "Etc/GMT" | "Etc/GMT+0"
+        | "Etc/GMT-0" | "Etc/GMT0" | "GMT0" | "UTC0" => return Some(0),
+        "EST" => return Some(-5 * 3_600),
+        "EDT" => return Some(-4 * 3_600),
+        "CST" => return Some(-6 * 3_600),
+        "CDT" => return Some(-5 * 3_600),
+        "MST" => return Some(-7 * 3_600),
+        "MDT" => return Some(-6 * 3_600),
+        "PST" => return Some(-8 * 3_600),
+        "PDT" => return Some(-7 * 3_600),
+        "AST" => return Some(-4 * 3_600),
+        "AKST" => return Some(-9 * 3_600),
+        "HST" => return Some(-10 * 3_600),
+        "CET" => return Some(3_600),
+        "CEST" => return Some(2 * 3_600),
+        "EET" => return Some(2 * 3_600),
+        "EEST" => return Some(3 * 3_600),
+        "JST" | "KST" => return Some(9 * 3_600),
+        "IST" => return Some(5 * 3_600 + 30 * 60),
+        "AEST" => return Some(10 * 3_600),
+        "NZST" => return Some(12 * 3_600),
+        _ => {}
+    }
+    if let Some(rest) = tz.strip_prefix("Etc/GMT") {
+        return parse_posix_offset_tail(rest);
+    }
+    let rest = if let Some(after_lt) = tz.strip_prefix('<') {
+        let close = after_lt.find('>')?;
+        &after_lt[close + 1..]
+    } else {
+        let idx = tz
+            .bytes()
+            .position(|b| !b.is_ascii_alphabetic())
+            .unwrap_or(tz.len());
+        if idx == 0 {
+            return None;
+        }
+        &tz[idx..]
+    };
+    parse_posix_offset_tail(rest)
+}
+
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod posix_imp {
-    use std::ffi::{c_char, c_void, CString};
+    use std::ffi::{c_void, CString};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
+    // Compile-time ABI layout guards on `libc` POSIX structs.
+    const _: () = {
+        assert!(std::mem::size_of::<libc::sigaction>() > 0);
+        assert!(std::mem::align_of::<libc::sigaction>() >= std::mem::align_of::<usize>());
+        assert!(std::mem::size_of::<libc::timeval>() >= std::mem::size_of::<libc::time_t>());
+        assert!(std::mem::size_of::<libc::fd_set>() >= 128);
+        assert!(std::mem::size_of::<libc::tm>() >= 9 * std::mem::size_of::<libc::c_int>());
+    };
+
+    pub const O_RDONLY: i32 = libc::O_RDONLY;
+    pub const O_WRONLY: i32 = libc::O_WRONLY;
+    pub const O_RDWR: i32 = libc::O_RDWR;
+    pub const O_NONBLOCK: i32 = libc::O_NONBLOCK;
+    pub const O_APPEND: i32 = libc::O_APPEND;
+    pub const O_CREAT: i32 = libc::O_CREAT;
+    pub const O_TRUNC: i32 = libc::O_TRUNC;
+    pub const O_EXCL: i32 = libc::O_EXCL;
+
+    pub const F_DUPFD: i32 = libc::F_DUPFD;
+    pub const F_GETFL: i32 = libc::F_GETFL;
+    pub const F_SETFL: i32 = libc::F_SETFL;
+
+    pub const SOL_SOCKET: i32 = libc::SOL_SOCKET;
+    pub const SO_REUSEADDR: i32 = libc::SO_REUSEADDR;
+
+    pub const AF_UNIX: i32 = libc::AF_UNIX;
+    pub const AF_INET: i32 = libc::AF_INET;
+    pub const SOCK_STREAM: i32 = libc::SOCK_STREAM;
+    pub const SOCK_DGRAM: i32 = libc::SOCK_DGRAM;
+    pub const WNOHANG: i32 = libc::WNOHANG;
+    pub const SEEK_SET: i32 = libc::SEEK_SET;
+    pub const SEEK_CUR: i32 = libc::SEEK_CUR;
+    pub const SEEK_END: i32 = libc::SEEK_END;
+    pub const SHUT_RD: i32 = libc::SHUT_RD;
+    pub const SHUT_WR: i32 = libc::SHUT_WR;
+    pub const SHUT_RDWR: i32 = libc::SHUT_RDWR;
+
     #[cfg(target_os = "macos")]
-    mod abi {
-        pub const O_RDONLY: i32 = 0x0000;
-        pub const O_WRONLY: i32 = 0x0001;
-        pub const O_RDWR: i32 = 0x0002;
-        pub const O_NONBLOCK: i32 = 0x0004;
-        pub const O_APPEND: i32 = 0x0008;
-        pub const O_CREAT: i32 = 0x0200;
-        pub const O_TRUNC: i32 = 0x0400;
-        pub const O_EXCL: i32 = 0x0800;
-
-        pub const F_DUPFD: i32 = 0;
-        pub const F_GETFL: i32 = 3;
-        pub const F_SETFL: i32 = 4;
-
-        pub const SOL_SOCKET: i32 = 0xffff;
-        pub const SO_REUSEADDR: i32 = 0x0004;
-
-        pub const SA_RESTART: i32 = 0x0002;
-
-        pub const SIGHUP: i32 = 1;
-        pub const SIGINT: i32 = 2;
-        pub const SIGQUIT: i32 = 3;
-        pub const SIGILL: i32 = 4;
-        pub const SIGTRAP: i32 = 5;
-        pub const SIGABRT: i32 = 6;
-        pub const SIGFPE: i32 = 8;
-        pub const SIGKILL: i32 = 9;
-        pub const SIGBUS: i32 = 10;
-        pub const SIGSEGV: i32 = 11;
-        pub const SIGSYS: i32 = 12;
-        pub const SIGPIPE: i32 = 13;
-        pub const SIGALRM: i32 = 14;
-        pub const SIGTERM: i32 = 15;
-        pub const SIGURG: i32 = 16;
-        pub const SIGSTOP: i32 = 17;
-        pub const SIGTSTP: i32 = 18;
-        pub const SIGCONT: i32 = 19;
-        pub const SIGCHLD: i32 = 20;
-        pub const SIGTTIN: i32 = 21;
-        pub const SIGTTOU: i32 = 22;
-        pub const SIGIO: i32 = 23;
-        pub const SIGXCPU: i32 = 24;
-        pub const SIGXFSZ: i32 = 25;
-        pub const SIGVTALRM: i32 = 26;
-        pub const SIGPROF: i32 = 27;
-        pub const SIGWINCH: i32 = 28;
-        pub const SIGUSR1: i32 = 30;
-        pub const SIGUSR2: i32 = 31;
-
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        pub struct SigAction {
-            pub sa_handler: usize,
-            pub sa_mask: u32,
-            pub sa_flags: i32,
-        }
-
-        impl SigAction {
-            #[inline(never)]
-            pub const fn new(handler: usize, flags: i32) -> Self {
-                Self {
-                    sa_handler: handler,
-                    sa_mask: 0,
-                    sa_flags: flags,
-                }
-            }
-        }
-
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        pub struct TimeVal {
-            pub tv_sec: i64,
-            pub tv_usec: i32,
-        }
-
-        impl TimeVal {
-            #[inline(never)]
-            pub fn from_micros(us: u64) -> Self {
-                Self {
-                    tv_sec: (us / 1_000_000).min(i64::MAX as u64) as i64,
-                    tv_usec: (us % 1_000_000) as i32,
-                }
-            }
-        }
-
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        pub struct FdSet {
-            pub fds_bits: [i32; 32],
-        }
-
-        impl FdSet {
-            #[inline(never)]
-            pub const fn zeroed() -> Self {
-                Self { fds_bits: [0; 32] }
-            }
-
-            #[inline]
-            #[allow(dead_code)]
-            pub fn set(&mut self, fd: usize) {
-                if fd < 1024 {
-                    self.fds_bits[fd / 32] |= 1i32 << (fd % 32);
-                }
-            }
-
-            #[inline]
-            #[allow(dead_code)]
-            pub fn is_set(&self, fd: usize) -> bool {
-                if fd < 1024 {
-                    (self.fds_bits[fd / 32] & (1i32 << (fd % 32))) != 0
-                } else {
-                    false
-                }
-            }
-        }
-
-        extern "C" {
-            fn __error() -> *mut i32;
-        }
-
-        #[inline(never)]
-        pub unsafe fn errno_ptr() -> *mut i32 {
-            __error()
-        }
+    #[inline(never)]
+    unsafe fn errno_ptr() -> *mut i32 {
+        libc::__error()
     }
 
     #[cfg(target_os = "linux")]
-    mod abi {
-        pub const O_RDONLY: i32 = 0o0;
-        pub const O_WRONLY: i32 = 0o1;
-        pub const O_RDWR: i32 = 0o2;
-        pub const O_CREAT: i32 = 0o100;
-        pub const O_EXCL: i32 = 0o200;
-        pub const O_TRUNC: i32 = 0o1000;
-        pub const O_APPEND: i32 = 0o2000;
-        pub const O_NONBLOCK: i32 = 0o4000;
-
-        pub const F_DUPFD: i32 = 0;
-        pub const F_GETFL: i32 = 3;
-        pub const F_SETFL: i32 = 4;
-
-        pub const SOL_SOCKET: i32 = 1;
-        pub const SO_REUSEADDR: i32 = 2;
-
-        pub const SA_RESTART: i32 = 0x1000_0000;
-
-        pub const SIGHUP: i32 = 1;
-        pub const SIGINT: i32 = 2;
-        pub const SIGQUIT: i32 = 3;
-        pub const SIGILL: i32 = 4;
-        pub const SIGTRAP: i32 = 5;
-        pub const SIGABRT: i32 = 6;
-        pub const SIGBUS: i32 = 7;
-        pub const SIGFPE: i32 = 8;
-        pub const SIGKILL: i32 = 9;
-        pub const SIGUSR1: i32 = 10;
-        pub const SIGSEGV: i32 = 11;
-        pub const SIGUSR2: i32 = 12;
-        pub const SIGPIPE: i32 = 13;
-        pub const SIGALRM: i32 = 14;
-        pub const SIGTERM: i32 = 15;
-        pub const SIGCHLD: i32 = 17;
-        pub const SIGCONT: i32 = 18;
-        pub const SIGSTOP: i32 = 19;
-        pub const SIGTSTP: i32 = 20;
-        pub const SIGTTIN: i32 = 21;
-        pub const SIGTTOU: i32 = 22;
-        pub const SIGURG: i32 = 23;
-        pub const SIGXCPU: i32 = 24;
-        pub const SIGXFSZ: i32 = 25;
-        pub const SIGVTALRM: i32 = 26;
-        pub const SIGPROF: i32 = 27;
-        pub const SIGWINCH: i32 = 28;
-        pub const SIGIO: i32 = 29;
-        pub const SIGSYS: i32 = 31;
-
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        pub struct SigAction {
-            pub sa_handler: usize,
-            pub sa_mask: [u64; 16],
-            pub sa_flags: i32,
-            pub sa_restorer: usize,
-        }
-
-        impl SigAction {
-            #[inline(never)]
-            pub const fn new(handler: usize, flags: i32) -> Self {
-                Self {
-                    sa_handler: handler,
-                    sa_mask: [0; 16],
-                    sa_flags: flags,
-                    sa_restorer: 0,
-                }
-            }
-        }
-
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        pub struct TimeVal {
-            pub tv_sec: isize,
-            pub tv_usec: isize,
-        }
-
-        impl TimeVal {
-            #[inline(never)]
-            pub fn from_micros(us: u64) -> Self {
-                Self {
-                    tv_sec: (us / 1_000_000).min(isize::MAX as u64) as isize,
-                    tv_usec: (us % 1_000_000) as isize,
-                }
-            }
-        }
-
-        const WORDS: usize = 1024 / (std::mem::size_of::<usize>() * 8);
-
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        pub struct FdSet {
-            pub fds_bits: [usize; WORDS],
-        }
-
-        impl FdSet {
-            #[inline(never)]
-            pub const fn zeroed() -> Self {
-                Self { fds_bits: [0; WORDS] }
-            }
-
-            #[inline]
-            #[allow(dead_code)]
-            pub fn set(&mut self, fd: usize) {
-                if fd < 1024 {
-                    let bits = std::mem::size_of::<usize>() * 8;
-                    self.fds_bits[fd / bits] |= 1usize << (fd % bits);
-                }
-            }
-
-            #[inline]
-            #[allow(dead_code)]
-            pub fn is_set(&self, fd: usize) -> bool {
-                if fd < 1024 {
-                    let bits = std::mem::size_of::<usize>() * 8;
-                    (self.fds_bits[fd / bits] & (1usize << (fd % bits))) != 0
-                } else {
-                    false
-                }
-            }
-        }
-
-        extern "C" {
-            fn __errno_location() -> *mut i32;
-        }
-
-        #[inline(never)]
-        pub unsafe fn errno_ptr() -> *mut i32 {
-            __errno_location()
-        }
+    #[inline(never)]
+    unsafe fn errno_ptr() -> *mut i32 {
+        libc::__errno_location()
     }
 
-    pub use self::abi::{
-        F_DUPFD, F_GETFL, F_SETFL, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,
-        O_TRUNC, O_WRONLY, SOL_SOCKET, SO_REUSEADDR,
-    };
-
-    pub const AF_UNIX: i32 = 1;
-    pub const AF_INET: i32 = 2;
-    pub const SOCK_STREAM: i32 = 1;
-    pub const SOCK_DGRAM: i32 = 2;
-    pub const WNOHANG: i32 = 1;
-    pub const SEEK_SET: i32 = 0;
-    pub const SEEK_CUR: i32 = 1;
-    pub const SEEK_END: i32 = 2;
-    pub const SHUT_RD: i32 = 0;
-    pub const SHUT_WR: i32 = 1;
-    pub const SHUT_RDWR: i32 = 2;
-
-    const SIG_DFL: usize = 0;
-    const SIG_IGN: usize = 1;
-
-    extern "C" {
-        fn fork() -> i32;
-        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-        fn pipe(fds: *mut i32) -> i32;
-        fn dup(oldfd: i32) -> i32;
-        fn dup2(oldfd: i32, newfd: i32) -> i32;
-        fn kill(pid: i32, sig: i32) -> i32;
-        fn alarm(seconds: u32) -> u32;
-        fn sigaction(signum: i32, act: *const abi::SigAction, oldact: *mut abi::SigAction) -> i32;
-        fn select(
-            nfds: i32,
-            readfds: *mut abi::FdSet,
-            writefds: *mut abi::FdSet,
-            exceptfds: *mut abi::FdSet,
-            timeout: *mut abi::TimeVal,
-        ) -> i32;
-        fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        fn flock(fd: i32, operation: i32) -> i32;
-        fn open(path: *const c_char, oflag: i32, ...) -> i32;
-        fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
-        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
-        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
-        fn close(fd: i32) -> i32;
-        fn fflush(stream: *mut c_void) -> i32;
-        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const c_void, optlen: u32) -> i32;
-        fn getsockopt(fd: i32, level: i32, optname: i32, optval: *mut c_void, optlen: *mut u32) -> i32;
-        fn shutdown(fd: i32, how: i32) -> i32;
-        fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize;
-        fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> isize;
-        fn getuid() -> u32;
-        fn geteuid() -> u32;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[inline(never)]
+    unsafe fn errno_ptr() -> *mut i32 {
+        libc::__error()
     }
 
+    /// Host-only pending-signal bitmask confined to `platform` helpers invoked by `HostSysOps`.
+    /// Never accessed by `DenyAllSysOps`.
     static PENDING_SIGNALS: AtomicU64 = AtomicU64::new(0);
 
     #[inline(never)]
@@ -441,24 +331,34 @@ mod posix_imp {
 
     #[inline(never)]
     pub fn os_last_errno() -> i32 {
-        unsafe { *abi::errno_ptr() }
+        unsafe { *errno_ptr() }
     }
 
     #[inline]
     pub fn os_set_last_errno(e: i32) {
         unsafe {
-            *abi::errno_ptr() = e;
+            *errno_ptr() = e;
         }
     }
 
     #[inline]
     pub fn os_getuid() -> u32 {
-        unsafe { getuid() }
+        unsafe { libc::getuid() }
     }
 
     #[inline]
     pub fn os_geteuid() -> u32 {
-        unsafe { geteuid() }
+        unsafe { libc::geteuid() }
+    }
+
+    #[inline]
+    pub fn os_getgid() -> u32 {
+        unsafe { libc::getgid() }
+    }
+
+    #[inline]
+    pub fn os_getegid() -> u32 {
+        unsafe { libc::getegid() }
     }
 
     #[inline(never)]
@@ -475,14 +375,14 @@ mod posix_imp {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         unsafe {
-            fflush(std::ptr::null_mut());
+            libc::fflush(std::ptr::null_mut());
         }
     }
 
     #[inline(never)]
     pub fn os_fork() -> Result<i32, i32> {
         os_flush_stdio();
-        let pid = unsafe { fork() };
+        let pid = unsafe { libc::fork() };
         if pid < 0 {
             Err(os_last_errno())
         } else {
@@ -496,7 +396,7 @@ mod posix_imp {
     #[inline(never)]
     pub fn os_waitpid(pid: i32, flags: i32) -> Result<(i32, i32), i32> {
         let mut status: i32 = 0;
-        let ret = unsafe { waitpid(pid, &mut status, flags) };
+        let ret = unsafe { libc::waitpid(pid, &mut status, flags) };
         if ret < 0 {
             Err(os_last_errno())
         } else {
@@ -507,7 +407,7 @@ mod posix_imp {
     #[inline(never)]
     pub fn os_pipe() -> Result<(i32, i32), i32> {
         let mut fds = [0i32; 2];
-        if unsafe { pipe(fds.as_mut_ptr()) } < 0 {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
             Err(os_last_errno())
         } else {
             notify_fd_changed();
@@ -517,7 +417,7 @@ mod posix_imp {
 
     #[inline(never)]
     pub fn os_dup(oldfd: i32) -> Result<i32, i32> {
-        let fd = unsafe { dup(oldfd) };
+        let fd = unsafe { libc::dup(oldfd) };
         if fd < 0 {
             Err(os_last_errno())
         } else {
@@ -527,7 +427,7 @@ mod posix_imp {
     }
 
     pub fn os_dup2(oldfd: i32, newfd: i32) -> Result<(), i32> {
-        if unsafe { dup2(oldfd, newfd) } < 0 {
+        if unsafe { libc::dup2(oldfd, newfd) } < 0 {
             Err(os_last_errno())
         } else {
             notify_fd_changed();
@@ -537,15 +437,13 @@ mod posix_imp {
 
     #[inline(never)]
     pub fn os_set_cloexec(fd: i32, cloexec: bool) {
-        const F_SETFD: i32 = 2;
-        const FD_CLOEXEC: i32 = 1;
         unsafe {
-            let _ = fcntl(fd, F_SETFD, if cloexec { FD_CLOEXEC } else { 0 });
+            let _ = libc::fcntl(fd, libc::F_SETFD, if cloexec { libc::FD_CLOEXEC } else { 0 });
         }
     }
 
     pub fn os_fcntl_dupfd(fd: i32, min_fd: i32) -> Result<i32, i32> {
-        let ret = unsafe { fcntl(fd, F_DUPFD, min_fd) };
+        let ret = unsafe { libc::fcntl(fd, F_DUPFD, min_fd) };
         if ret < 0 {
             Err(os_last_errno())
         } else {
@@ -555,7 +453,7 @@ mod posix_imp {
     }
 
     pub fn os_flock(fd: i32, op: i32) -> Result<(), i32> {
-        if unsafe { flock(fd, op) } < 0 {
+        if unsafe { libc::flock(fd, op) } < 0 {
             Err(os_last_errno())
         } else {
             Ok(())
@@ -564,7 +462,7 @@ mod posix_imp {
 
     #[inline(never)]
     pub fn os_kill(pid: i32, sig: i32) -> Result<(), i32> {
-        if unsafe { kill(pid, sig) } < 0 {
+        if unsafe { libc::kill(pid, sig) } < 0 {
             Err(os_last_errno())
         } else {
             Ok(())
@@ -573,25 +471,30 @@ mod posix_imp {
 
     #[inline(never)]
     pub fn os_alarm(secs: u32) -> u32 {
-        unsafe { alarm(secs) }
+        unsafe { libc::alarm(secs) }
     }
 
     #[inline(never)]
     pub fn os_install_sig_handler(sig: i32, ignore: bool, default: bool) -> Result<(), i32> {
-        let handler = if default {
-            SIG_DFL
+        let handler: libc::sighandler_t = if default {
+            libc::SIG_DFL
         } else if ignore {
-            SIG_IGN
+            libc::SIG_IGN
         } else {
-            rust_sig_handler as *const () as usize
+            rust_sig_handler as *const () as libc::sighandler_t
         };
-        let flags = if default || ignore || sig == abi::SIGALRM {
+        let flags = if default || ignore || sig == libc::SIGALRM {
             0
         } else {
-            abi::SA_RESTART
+            libc::SA_RESTART
         };
-        let act = abi::SigAction::new(handler, flags);
-        if unsafe { sigaction(sig, &act, std::ptr::null_mut()) } < 0 {
+        let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+        act.sa_sigaction = handler;
+        act.sa_flags = flags;
+        unsafe {
+            libc::sigemptyset(&mut act.sa_mask);
+        }
+        if unsafe { libc::sigaction(sig, &act, std::ptr::null_mut()) } < 0 {
             Err(os_last_errno())
         } else {
             Ok(())
@@ -620,35 +523,35 @@ mod posix_imp {
         let s = trimmed.strip_prefix("SIG").unwrap_or(trimmed);
         Some(match s {
             "ZERO" => 0,
-            "HUP" => abi::SIGHUP,
-            "INT" => abi::SIGINT,
-            "QUIT" => abi::SIGQUIT,
-            "ILL" => abi::SIGILL,
-            "TRAP" => abi::SIGTRAP,
-            "ABRT" | "IOT" => abi::SIGABRT,
-            "BUS" => abi::SIGBUS,
-            "FPE" => abi::SIGFPE,
-            "KILL" => abi::SIGKILL,
-            "USR1" => abi::SIGUSR1,
-            "SEGV" => abi::SIGSEGV,
-            "USR2" => abi::SIGUSR2,
-            "PIPE" => abi::SIGPIPE,
-            "ALRM" => abi::SIGALRM,
-            "TERM" => abi::SIGTERM,
-            "CHLD" | "CLD" => abi::SIGCHLD,
-            "CONT" => abi::SIGCONT,
-            "STOP" => abi::SIGSTOP,
-            "TSTP" => abi::SIGTSTP,
-            "TTIN" => abi::SIGTTIN,
-            "TTOU" => abi::SIGTTOU,
-            "URG" => abi::SIGURG,
-            "XCPU" => abi::SIGXCPU,
-            "XFSZ" => abi::SIGXFSZ,
-            "VTALRM" => abi::SIGVTALRM,
-            "PROF" => abi::SIGPROF,
-            "WINCH" => abi::SIGWINCH,
-            "IO" | "POLL" => abi::SIGIO,
-            "SYS" => abi::SIGSYS,
+            "HUP" => libc::SIGHUP,
+            "INT" => libc::SIGINT,
+            "QUIT" => libc::SIGQUIT,
+            "ILL" => libc::SIGILL,
+            "TRAP" => libc::SIGTRAP,
+            "ABRT" | "IOT" => libc::SIGABRT,
+            "BUS" => libc::SIGBUS,
+            "FPE" => libc::SIGFPE,
+            "KILL" => libc::SIGKILL,
+            "USR1" => libc::SIGUSR1,
+            "SEGV" => libc::SIGSEGV,
+            "USR2" => libc::SIGUSR2,
+            "PIPE" => libc::SIGPIPE,
+            "ALRM" => libc::SIGALRM,
+            "TERM" => libc::SIGTERM,
+            "CHLD" | "CLD" => libc::SIGCHLD,
+            "CONT" => libc::SIGCONT,
+            "STOP" => libc::SIGSTOP,
+            "TSTP" => libc::SIGTSTP,
+            "TTIN" => libc::SIGTTIN,
+            "TTOU" => libc::SIGTTOU,
+            "URG" => libc::SIGURG,
+            "XCPU" => libc::SIGXCPU,
+            "XFSZ" => libc::SIGXFSZ,
+            "VTALRM" => libc::SIGVTALRM,
+            "PROF" => libc::SIGPROF,
+            "WINCH" => libc::SIGWINCH,
+            "IO" | "POLL" => libc::SIGIO,
+            "SYS" => libc::SIGSYS,
             _ => return None,
         })
     }
@@ -657,107 +560,79 @@ mod posix_imp {
     pub fn sig_num_to_name(num: i32) -> Option<&'static str> {
         Some(match num {
             0 => "ZERO",
-            abi::SIGHUP => "HUP",
-            abi::SIGINT => "INT",
-            abi::SIGQUIT => "QUIT",
-            abi::SIGILL => "ILL",
-            abi::SIGTRAP => "TRAP",
-            abi::SIGABRT => "ABRT",
-            abi::SIGBUS => "BUS",
-            abi::SIGFPE => "FPE",
-            abi::SIGKILL => "KILL",
-            abi::SIGUSR1 => "USR1",
-            abi::SIGSEGV => "SEGV",
-            abi::SIGUSR2 => "USR2",
-            abi::SIGPIPE => "PIPE",
-            abi::SIGALRM => "ALRM",
-            abi::SIGTERM => "TERM",
-            abi::SIGCHLD => "CHLD",
-            abi::SIGCONT => "CONT",
-            abi::SIGSTOP => "STOP",
-            abi::SIGTSTP => "TSTP",
-            abi::SIGTTIN => "TTIN",
-            abi::SIGTTOU => "TTOU",
-            abi::SIGURG => "URG",
-            abi::SIGXCPU => "XCPU",
-            abi::SIGXFSZ => "XFSZ",
-            abi::SIGVTALRM => "VTALRM",
-            abi::SIGPROF => "PROF",
-            abi::SIGWINCH => "WINCH",
-            abi::SIGIO => "IO",
-            abi::SIGSYS => "SYS",
+            libc::SIGHUP => "HUP",
+            libc::SIGINT => "INT",
+            libc::SIGQUIT => "QUIT",
+            libc::SIGILL => "ILL",
+            libc::SIGTRAP => "TRAP",
+            libc::SIGABRT => "ABRT",
+            libc::SIGBUS => "BUS",
+            libc::SIGFPE => "FPE",
+            libc::SIGKILL => "KILL",
+            libc::SIGUSR1 => "USR1",
+            libc::SIGSEGV => "SEGV",
+            libc::SIGUSR2 => "USR2",
+            libc::SIGPIPE => "PIPE",
+            libc::SIGALRM => "ALRM",
+            libc::SIGTERM => "TERM",
+            libc::SIGCHLD => "CHLD",
+            libc::SIGCONT => "CONT",
+            libc::SIGSTOP => "STOP",
+            libc::SIGTSTP => "TSTP",
+            libc::SIGTTIN => "TTIN",
+            libc::SIGTTOU => "TTOU",
+            libc::SIGURG => "URG",
+            libc::SIGXCPU => "XCPU",
+            libc::SIGXFSZ => "XFSZ",
+            libc::SIGVTALRM => "VTALRM",
+            libc::SIGPROF => "PROF",
+            libc::SIGWINCH => "WINCH",
+            libc::SIGIO => "IO",
+            libc::SIGSYS => "SYS",
             _ => return None,
         })
     }
 
     #[inline(never)]
-    fn encode_fd_set(slice: &[u8], max_fd: usize) -> abi::FdSet {
-        let mut set = abi::FdSet::zeroed();
-        let nbytes = max_fd.min(1024).div_ceil(8).min(slice.len());
-        #[cfg(target_endian = "little")]
-        {
-            // SAFETY: FdSet is a plain POD array of 128 bytes of little-endian bitmask matching Perl vec(..., 1).
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    set.fds_bits.as_mut_ptr() as *mut u8,
-                    std::mem::size_of_val(&set.fds_bits),
-                )
-            };
-            let copy_len = nbytes.min(dst.len());
-            dst[..copy_len].copy_from_slice(&slice[..copy_len]);
-            let rem = max_fd.min(1024) % 8;
-            if rem != 0 && copy_len > 0 && copy_len == max_fd.min(1024).div_ceil(8) {
-                dst[copy_len - 1] &= (1u8 << rem) - 1;
-            }
-            set
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let limit = max_fd.min(1024);
-            for (bi, &b) in slice[..nbytes].iter().enumerate() {
-                if b == 0 {
-                    continue;
-                }
-                let mut m = b;
-                let base = bi * 8;
-                while m != 0 {
-                    let tz = m.trailing_zeros() as usize;
-                    let fd = base + tz;
-                    if fd < limit {
-                        set.set(fd);
-                    }
-                    m &= m - 1;
-                }
-            }
-            set
-        }
+    fn timeval_from_micros(us: u64) -> libc::timeval {
+        let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+        tv.tv_sec = (us / 1_000_000).min(libc::time_t::MAX as u64) as libc::time_t;
+        tv.tv_usec = (us % 1_000_000) as libc::suseconds_t;
+        tv
     }
 
     #[inline(never)]
-    fn decode_fd_set(set: &abi::FdSet, slice: &mut [u8], max_fd: usize) {
-        #[cfg(target_endian = "little")]
-        {
-            let nbytes = max_fd.min(1024).div_ceil(8).min(slice.len());
-            let src = unsafe {
-                std::slice::from_raw_parts(
-                    set.fds_bits.as_ptr() as *const u8,
-                    std::mem::size_of_val(&set.fds_bits),
-                )
-            };
-            let copy_len = nbytes.min(src.len());
-            slice[..copy_len].copy_from_slice(&src[..copy_len]);
-            if copy_len < slice.len() {
-                slice[copy_len..].fill(0);
+    fn encode_fd_set(slice: &[u8], max_fd: usize) -> libc::fd_set {
+        let mut set: libc::fd_set = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::FD_ZERO(&mut set);
+        }
+        let limit = max_fd.min(libc::FD_SETSIZE);
+        let nbytes = limit.div_ceil(8).min(slice.len());
+        for (bi, &b) in slice[..nbytes].iter().enumerate() {
+            let mut m = b;
+            let base = bi * 8;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let fd = base + tz;
+                if fd < limit {
+                    unsafe {
+                        libc::FD_SET(fd as libc::c_int, &mut set);
+                    }
+                }
+                m &= m - 1;
             }
         }
-        #[cfg(not(target_endian = "little"))]
-        {
-            slice.fill(0);
-            let limit = max_fd.min(1024).min(slice.len().saturating_mul(8));
-            for fd in 0..limit {
-                if set.is_set(fd) {
-                    slice[fd / 8] |= 1u8 << (fd % 8);
-                }
+        set
+    }
+
+    #[inline(never)]
+    fn decode_fd_set(set: &libc::fd_set, slice: &mut [u8], max_fd: usize) {
+        slice.fill(0);
+        let limit = max_fd.min(libc::FD_SETSIZE).min(slice.len().saturating_mul(8));
+        for fd in 0..limit {
+            if unsafe { libc::FD_ISSET(fd as libc::c_int, set) } {
+                slice[fd / 8] |= 1u8 << (fd % 8);
             }
         }
     }
@@ -772,50 +647,15 @@ mod posix_imp {
     #[cfg(target_os = "macos")]
     mod macos_kq {
         use std::cell::RefCell;
-        use std::ffi::c_void;
 
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct Kevent {
-            ident: usize,
-            filter: i16,
-            flags: u16,
-            fflags: u32,
-            data: isize,
-            udata: *mut c_void,
-        }
-
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct Timespec {
-            tv_sec: i64,
-            tv_nsec: i64,
-        }
-
-        const EVFILT_READ: i16 = -1;
-        const EVFILT_WRITE: i16 = -2;
-        const EV_ADD: u16 = 0x0001;
-        const EV_DELETE: u16 = 0x0002;
-        const EV_ENABLE: u16 = 0x0004;
-        const EV_ERROR: u16 = 0x4000;
-        const F_SETFD: i32 = 2;
-        const FD_CLOEXEC: i32 = 1;
-        const SO_TYPE: i32 = 0x1008;
-
-        extern "C" {
-            fn kqueue() -> i32;
-            fn kevent(
-                kq: i32,
-                changelist: *const Kevent,
-                nchanges: i32,
-                eventlist: *mut Kevent,
-                nevents: i32,
-                timeout: *const Timespec,
-            ) -> i32;
-            fn close(fd: i32) -> i32;
-            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-            fn getpid() -> i32;
-        }
+        // Compile-time ABI layout guards on macOS kqueue `libc` types.
+        const _: () = {
+            assert!(std::mem::size_of::<libc::kevent>() >= 24);
+            assert!(std::mem::align_of::<libc::kevent>() >= 4);
+            assert!(
+                std::mem::size_of::<libc::timespec>() == 2 * std::mem::size_of::<libc::time_t>()
+            );
+        };
 
         struct KqCache {
             kq: i32,
@@ -840,16 +680,16 @@ mod posix_imp {
             fn reset(&mut self, cur_pid: i32, cur_epoch: u64) -> bool {
                 if self.kq >= 0 && self.pid == cur_pid {
                     unsafe {
-                        close(self.kq);
+                        libc::close(self.kq);
                     }
                 }
-                let fd = unsafe { kqueue() };
+                let fd = unsafe { libc::kqueue() };
                 if fd < 0 {
                     self.kq = -1;
                     return false;
                 }
                 unsafe {
-                    fcntl(fd, F_SETFD, FD_CLOEXEC);
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                 }
                 self.kq = fd;
                 self.pid = cur_pid;
@@ -862,15 +702,17 @@ mod posix_imp {
 
         impl Drop for KqCache {
             fn drop(&mut self) {
-                if self.kq >= 0 && unsafe { getpid() } == self.pid {
+                if self.kq >= 0 && unsafe { libc::getpid() } == self.pid {
                     unsafe {
-                        close(self.kq);
+                        libc::close(self.kq);
                     }
                 }
             }
         }
 
         thread_local! {
+            /// Host-only per-thread kqueue cache confined to `platform::os_select` (invoked by `HostSysOps`).
+            /// Never touched by `DenyAllSysOps`.
             static KQ_CACHE: RefCell<KqCache> = const { RefCell::new(KqCache::new()) };
         }
 
@@ -926,7 +768,7 @@ mod posix_imp {
                 return None;
             }
 
-            let cur_pid = unsafe { getpid() };
+            let cur_pid = unsafe { libc::getpid() };
             let cur_epoch = super::FD_CHANGE_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
 
             KQ_CACHE.with(|cell| {
@@ -937,7 +779,7 @@ mod posix_imp {
                     }
                 }
 
-                let mut changes = [Kevent {
+                let mut changes = [libc::kevent {
                     ident: 0,
                     filter: 0,
                     flags: 0,
@@ -959,13 +801,20 @@ mod posix_imp {
                         diff_r &= diff_r - 1;
                         let fd = (wi << 6) | bit;
                         let add = ((nr >> bit) & 1) != 0;
-                        if add && super::os_getsockopt_int(fd as i32, super::SOL_SOCKET, SO_TYPE).is_err() {
+                        if add
+                            && super::os_getsockopt_int(fd as i32, super::SOL_SOCKET, libc::SO_TYPE)
+                                .is_err()
+                        {
                             return None;
                         }
-                        changes[nchanges] = Kevent {
+                        changes[nchanges] = libc::kevent {
                             ident: fd,
-                            filter: EVFILT_READ,
-                            flags: if add { EV_ADD | EV_ENABLE } else { EV_DELETE },
+                            filter: libc::EVFILT_READ,
+                            flags: if add {
+                                libc::EV_ADD | libc::EV_ENABLE
+                            } else {
+                                libc::EV_DELETE
+                            },
                             fflags: 0,
                             data: 0,
                             udata: std::ptr::null_mut(),
@@ -982,13 +831,20 @@ mod posix_imp {
                         diff_w &= diff_w - 1;
                         let fd = (wi << 6) | bit;
                         let add = ((nw >> bit) & 1) != 0;
-                        if add && super::os_getsockopt_int(fd as i32, super::SOL_SOCKET, SO_TYPE).is_err() {
+                        if add
+                            && super::os_getsockopt_int(fd as i32, super::SOL_SOCKET, libc::SO_TYPE)
+                                .is_err()
+                        {
                             return None;
                         }
-                        changes[nchanges] = Kevent {
+                        changes[nchanges] = libc::kevent {
                             ident: fd,
-                            filter: EVFILT_WRITE,
-                            flags: if add { EV_ADD | EV_ENABLE } else { EV_DELETE },
+                            filter: libc::EVFILT_WRITE,
+                            flags: if add {
+                                libc::EV_ADD | libc::EV_ENABLE
+                            } else {
+                                libc::EV_DELETE
+                            },
                             fflags: 0,
                             data: 0,
                             udata: std::ptr::null_mut(),
@@ -997,18 +853,20 @@ mod posix_imp {
                     }
                 }
 
-                let ts = timeout_us.map(|us| Timespec {
-                    tv_sec: (us / 1_000_000).min(i64::MAX as u64) as i64,
-                    tv_nsec: ((us % 1_000_000) * 1_000) as i64,
+                let ts = timeout_us.map(|us| libc::timespec {
+                    tv_sec: (us / 1_000_000).min(libc::time_t::MAX as u64) as libc::time_t,
+                    tv_nsec: ((us % 1_000_000) * 1_000) as libc::c_long,
                 });
-                let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const Timespec);
+                let ts_ptr = ts
+                    .as_ref()
+                    .map_or(std::ptr::null(), |t| t as *const libc::timespec);
                 let ch_ptr = if nchanges > 0 {
                     changes.as_ptr()
                 } else {
                     std::ptr::null()
                 };
 
-                let mut events = [Kevent {
+                let mut events = [libc::kevent {
                     ident: 0,
                     filter: 0,
                     flags: 0,
@@ -1018,7 +876,7 @@ mod posix_imp {
                 }; 128];
 
                 let ret = unsafe {
-                    kevent(
+                    libc::kevent(
                         cache.kq,
                         ch_ptr,
                         nchanges as i32,
@@ -1030,7 +888,6 @@ mod posix_imp {
                 if ret < 0 {
                     let err = super::os_last_errno();
                     if nchanges > 0 {
-                        // Registration state may be partially updated; force clean rebuild next call.
                         cache.epoch = 0;
                     }
                     return Some(Err(err));
@@ -1039,13 +896,12 @@ mod posix_imp {
                 let count = ret as usize;
                 let mut had_err = false;
                 for ev in &events[..count] {
-                    if (ev.flags & EV_ERROR) != 0 && ev.data != 0 {
+                    if (ev.flags & libc::EV_ERROR) != 0 && ev.data != 0 {
                         had_err = true;
                         break;
                     }
                 }
                 if had_err {
-                    // Non-kqueueable fd or EBADF: reset cache and fall back to POSIX select(2).
                     cache.epoch = 0;
                     return None;
                 }
@@ -1062,12 +918,12 @@ mod posix_imp {
                             let fd = ev.ident;
                             let byte_idx = fd >> 3;
                             let bit = 1u8 << (fd & 7);
-                            if ev.filter == EVFILT_READ && byte_idx < rs.len() {
+                            if ev.filter == libc::EVFILT_READ && byte_idx < rs.len() {
                                 if (rs[byte_idx] & bit) == 0 {
                                     rs[byte_idx] |= bit;
                                     nready += 1;
                                 }
-                            } else if ev.filter == EVFILT_WRITE && byte_idx < ws.len() {
+                            } else if ev.filter == libc::EVFILT_WRITE && byte_idx < ws.len() {
                                 if (ws[byte_idx] & bit) == 0 {
                                     ws[byte_idx] |= bit;
                                     nready += 1;
@@ -1078,7 +934,7 @@ mod posix_imp {
                     } else {
                         let mut nready = 0i32;
                         for ev in &events[..count] {
-                            if ev.filter == EVFILT_READ {
+                            if ev.filter == libc::EVFILT_READ {
                                 let fd = ev.ident;
                                 let byte_idx = fd >> 3;
                                 let bit = 1u8 << (fd & 7);
@@ -1094,7 +950,7 @@ mod posix_imp {
                     ws.fill(0);
                     let mut nready = 0i32;
                     for ev in &events[..count] {
-                        if ev.filter == EVFILT_WRITE {
+                        if ev.filter == libc::EVFILT_WRITE {
                             let fd = ev.ident;
                             let byte_idx = fd >> 3;
                             let bit = 1u8 << (fd & 7);
@@ -1119,7 +975,7 @@ mod posix_imp {
         mut e: Option<&mut [u8]>,
         timeout_us: Option<u64>,
     ) -> Result<i32, i32> {
-        let clamped_nfds = nfds.clamp(0, 1024);
+        let clamped_nfds = nfds.clamp(0, libc::FD_SETSIZE as i32);
         let max_fd = clamped_nfds as usize;
         #[cfg(target_os = "macos")]
         if e.is_none() && max_fd > 0 && max_fd <= 512 {
@@ -1135,14 +991,14 @@ mod posix_imp {
         let mut r_set = r.as_ref().map(|s| encode_fd_set(s, max_fd));
         let mut w_set = w.as_ref().map(|s| encode_fd_set(s, max_fd));
         let mut e_set = e.as_ref().map(|s| encode_fd_set(s, max_fd));
-        let mut tv = timeout_us.map(abi::TimeVal::from_micros);
+        let mut tv = timeout_us.map(timeval_from_micros);
 
         let r_ptr = r_set.as_mut().map_or(std::ptr::null_mut(), |s| s as *mut _);
         let w_ptr = w_set.as_mut().map_or(std::ptr::null_mut(), |s| s as *mut _);
         let e_ptr = e_set.as_mut().map_or(std::ptr::null_mut(), |s| s as *mut _);
         let tv_ptr = tv.as_mut().map_or(std::ptr::null_mut(), |t| t as *mut _);
 
-        let ret = unsafe { select(clamped_nfds, r_ptr, w_ptr, e_ptr, tv_ptr) };
+        let ret = unsafe { libc::select(clamped_nfds, r_ptr, w_ptr, e_ptr, tv_ptr) };
         if ret < 0 {
             return Err(os_last_errno());
         }
@@ -1160,7 +1016,7 @@ mod posix_imp {
 
     pub fn os_socketpair(domain: i32, ty: i32, proto: i32) -> Result<(i32, i32), i32> {
         let mut sv = [0i32; 2];
-        if unsafe { socketpair(domain, ty, proto, sv.as_mut_ptr()) } < 0 {
+        if unsafe { libc::socketpair(domain, ty, proto, sv.as_mut_ptr()) } < 0 {
             Err(os_last_errno())
         } else {
             notify_fd_changed();
@@ -1169,7 +1025,7 @@ mod posix_imp {
     }
 
     pub fn os_set_nonblock(fd: i32, nonblock: bool) -> Result<(), i32> {
-        let flags = unsafe { fcntl(fd, F_GETFL, 0) };
+        let flags = unsafe { libc::fcntl(fd, F_GETFL, 0) };
         if flags < 0 {
             return Err(os_last_errno());
         }
@@ -1178,7 +1034,7 @@ mod posix_imp {
         } else {
             flags & !O_NONBLOCK
         };
-        if unsafe { fcntl(fd, F_SETFL, new_flags) } < 0 {
+        if unsafe { libc::fcntl(fd, F_SETFL, new_flags) } < 0 {
             Err(os_last_errno())
         } else {
             Ok(())
@@ -1187,8 +1043,8 @@ mod posix_imp {
 
     #[inline(never)]
     pub fn os_open_fd(path: &str, flags: i32, mode: u32) -> Result<i32, i32> {
-        let cpath = CString::new(path).map_err(|_| 22)?;
-        let fd = unsafe { open(cpath.as_ptr(), flags, mode) };
+        let cpath = CString::new(path).map_err(|_| libc::EINVAL)?;
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags, mode as libc::c_uint) };
         if fd < 0 {
             Err(os_last_errno())
         } else {
@@ -1198,7 +1054,7 @@ mod posix_imp {
     }
 
     pub fn os_read_fd(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
-        let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
         if n < 0 {
             Err(os_last_errno())
         } else {
@@ -1207,7 +1063,7 @@ mod posix_imp {
     }
 
     pub fn os_write_fd(fd: i32, buf: &[u8]) -> Result<usize, i32> {
-        let n = unsafe { write(fd, buf.as_ptr() as *const c_void, buf.len()) };
+        let n = unsafe { libc::write(fd, buf.as_ptr() as *const c_void, buf.len()) };
         if n < 0 {
             Err(os_last_errno())
         } else {
@@ -1217,7 +1073,7 @@ mod posix_imp {
 
     #[inline(never)]
     pub fn os_lseek_fd(fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
-        let pos = unsafe { lseek(fd, offset, whence) };
+        let pos = unsafe { libc::lseek(fd, offset as libc::off_t, whence) };
         if pos < 0 {
             Err(os_last_errno())
         } else {
@@ -1228,7 +1084,7 @@ mod posix_imp {
     #[inline(never)]
     pub fn os_close_fd(fd: i32) -> Result<(), i32> {
         notify_fd_changed();
-        if unsafe { close(fd) } < 0 {
+        if unsafe { libc::close(fd) } < 0 {
             Err(os_last_errno())
         } else {
             Ok(())
@@ -1237,12 +1093,12 @@ mod posix_imp {
 
     pub fn os_setsockopt_int(fd: i32, level: i32, optname: i32, val: i32) -> Result<(), i32> {
         if unsafe {
-            setsockopt(
+            libc::setsockopt(
                 fd,
                 level,
                 optname,
                 &val as *const i32 as *const c_void,
-                std::mem::size_of::<i32>() as u32,
+                std::mem::size_of::<i32>() as libc::socklen_t,
             )
         } < 0
         {
@@ -1255,9 +1111,9 @@ mod posix_imp {
     #[inline(never)]
     pub fn os_getsockopt_int(fd: i32, level: i32, optname: i32) -> Result<i32, i32> {
         let mut val: i32 = 0;
-        let mut len: u32 = std::mem::size_of::<i32>() as u32;
+        let mut len: libc::socklen_t = std::mem::size_of::<i32>() as libc::socklen_t;
         if unsafe {
-            getsockopt(
+            libc::getsockopt(
                 fd,
                 level,
                 optname,
@@ -1273,7 +1129,7 @@ mod posix_imp {
     }
 
     pub fn os_shutdown_fd(fd: i32, how: i32) -> Result<(), i32> {
-        if unsafe { shutdown(fd, how) } < 0 {
+        if unsafe { libc::shutdown(fd, how) } < 0 {
             Err(os_last_errno())
         } else {
             Ok(())
@@ -1281,7 +1137,7 @@ mod posix_imp {
     }
 
     pub fn os_send_fd(fd: i32, buf: &[u8], flags: i32) -> Result<usize, i32> {
-        let n = unsafe { send(fd, buf.as_ptr() as *const c_void, buf.len(), flags) };
+        let n = unsafe { libc::send(fd, buf.as_ptr() as *const c_void, buf.len(), flags) };
         if n < 0 {
             Err(os_last_errno())
         } else {
@@ -1290,7 +1146,7 @@ mod posix_imp {
     }
 
     pub fn os_recv_fd(fd: i32, buf: &mut [u8], flags: i32) -> Result<usize, i32> {
-        let n = unsafe { recv(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), flags) };
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), flags) };
         if n < 0 {
             Err(os_last_errno())
         } else {
@@ -1319,77 +1175,24 @@ mod posix_imp {
         start.elapsed().as_secs_f64()
     }
 
-    #[repr(C)]
-    struct CTm {
-        tm_sec: i32,
-        tm_min: i32,
-        tm_hour: i32,
-        tm_mday: i32,
-        tm_mon: i32,
-        tm_year: i32,
-        tm_wday: i32,
-        tm_yday: i32,
-        tm_isdst: i32,
-        tm_gmtoff: isize,
-        tm_zone: *const c_char,
-    }
-
-    #[cfg(target_pointer_width = "32")]
-    type CTime = i32;
-    #[cfg(target_pointer_width = "64")]
-    type CTime = i64;
-
-    extern "C" {
-        fn tzset();
-        fn localtime_r(timep: *const CTime, result: *mut CTm) -> *mut CTm;
-    }
-
-    static TZ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct TzGuard {
-        prev: Option<std::ffi::OsString>,
-        changed: bool,
-    }
-
-    impl Drop for TzGuard {
-        fn drop(&mut self) {
-            if self.changed {
-                match self.prev.take() {
-                    Some(old) => std::env::set_var("TZ", old),
-                    None => std::env::remove_var("TZ"),
-                }
-                unsafe {
-                    tzset();
-                }
-            }
-        }
-    }
-
+    /// Thread-safe localtime conversion without mutating process `TZ` environment variables.
+    /// Explicit POSIX `TZ` strings (`UTC`, `GMT`, `EST`, `UTC±HH[:MM]`, etc.) are parsed in
+    /// pure Rust; otherwise `libc::localtime_r` is called directly against the process timezone.
     #[cold]
     #[inline(never)]
     pub fn os_localtime_r_with_tz(
         secs: i64,
         tz_opt: Option<&str>,
     ) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
-        let t = CTime::try_from(secs).ok()?;
-        let tz_sanitized = tz_opt.map(|tz| tz.split('\0').next().unwrap_or(""));
-        let _guard = TZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_tz = std::env::var_os("TZ");
-        let changed = prev_tz.as_deref() != tz_sanitized.map(std::ffi::OsStr::new);
-        let _tz_guard = TzGuard {
-            prev: prev_tz,
-            changed,
-        };
-        if changed {
-            match tz_sanitized {
-                Some(tz) => std::env::set_var("TZ", tz),
-                None => std::env::remove_var("TZ"),
+        if let Some(tz) = tz_opt {
+            if let Some(offset_secs) = super::parse_posix_tz_offset_secs(tz) {
+                return Some(super::epoch_to_tm_with_offset(secs, offset_secs));
             }
         }
+        let t = libc::time_t::try_from(secs).ok()?;
         unsafe {
-            tzset();
-            let mut out = std::mem::zeroed::<CTm>();
-            let p = localtime_r(&t as *const CTime, &mut out as *mut CTm);
+            let mut out: libc::tm = std::mem::zeroed();
+            let p = libc::localtime_r(&t as *const libc::time_t, &mut out as *mut libc::tm);
             if p.is_null() {
                 None
             } else {
@@ -1619,12 +1422,19 @@ mod posix_imp {
 
     pub fn os_getuid() -> u32 { 0 }
     pub fn os_geteuid() -> u32 { 0 }
+    pub fn os_getgid() -> u32 { 0 }
+    pub fn os_getegid() -> u32 { 0 }
     #[cold]
     #[inline(never)]
     pub fn os_localtime_r_with_tz(
-        _secs: i64,
-        _tz_opt: Option<&str>,
+        secs: i64,
+        tz_opt: Option<&str>,
     ) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
+        if let Some(tz) = tz_opt {
+            if let Some(offset_secs) = super::parse_posix_tz_offset_secs(tz) {
+                return Some(super::epoch_to_tm_with_offset(secs, offset_secs));
+            }
+        }
         None
     }
 }
@@ -1632,7 +1442,7 @@ mod posix_imp {
 pub use posix_imp::{
     has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock, os_set_cloexec,
     os_flush_stdio,
-    os_fork, os_geteuid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_localtime_r_with_tz, os_lseek_fd,
+    os_fork, os_getegid, os_geteuid, os_getgid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_localtime_r_with_tz, os_lseek_fd,
     os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_last_errno,
     os_set_nonblock,
     os_setsockopt_int, os_shutdown_fd, os_sleep_interruptible, os_socketpair, os_strerror,
