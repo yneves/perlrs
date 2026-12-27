@@ -31,9 +31,52 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run Rust test suite
-        run: cargo test -- --test-threads=4
+        run: cargo test --workspace -- --test-threads=4
       - name: Build release binary
         run: cargo build --release
+
+  static-musl:
+    name: Static Linux musl (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-musl
+      - name: Build static musl binary
+        env:
+          RUSTFLAGS: "-D warnings -C target-feature=+crt-static"
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin perlrs
+      - name: Verify static linkage and runtime execution
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/perlrs
+          file "$BIN"
+          if ldd "$BIN" 2>&1 | grep -qiE 'libc\.so|glibc'; then
+            echo "ERROR: musl binary is dynamically linked against libc" >&2
+            ldd "$BIN" || true
+            exit 1
+          fi
+          "$BIN" -V
+          test "$("$BIN" -e 'use Config; print "$^O:$Config{ptrsize}:$Config{byteorder}"')" = "linux:8:12345678"
+
+  cross-target-check:
+    name: Cross-Target Compile Matrix (23 targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-cross-23
+      - name: Verify all 23 OS/architecture targets under -D warnings
+        run: bash scripts/check-targets.sh --install
 
   wasm:
     name: WebAssembly (build + 50 one-liners)
@@ -60,5 +103,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release
-      - name: Run unit and memory leak tests
-        run: cargo test --test unit_core --test memory_leaks
+      - name: Run unit, portability, and memory leak tests
+        run: cargo test --test unit_core --test portability --test memory_leaks

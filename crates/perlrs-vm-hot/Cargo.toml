@@ -2,6 +2,7 @@
 name = "perlrs-vm-hot"
 version = "0.4.0"
 edition = "2021"
+rust-version = "1.82"
 description = "Hot bytecode dispatch loop compiled for speed while keeping cold VM/builtins compact"
 license = "MIT"
 

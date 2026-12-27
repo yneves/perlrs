@@ -28,26 +28,68 @@ jobs:
             archive: tar.gz
             bin: perlrs
             kind: native
+            macosx_min: "11.0"
           - target: x86_64-apple-darwin
             os: macos-15-intel
             archive: tar.gz
             bin: perlrs
             kind: native
+            macosx_min: "10.15"
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: perlrs
+            kind: musl-native
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
             bin: perlrs
             kind: native
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin: perlrs
+            kind: musl-native
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
             bin: perlrs
             kind: native
+          - target: i686-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: perlrs
+            kind: musl-lld
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: perlrs
+            kind: musl-lld
+          - target: riscv64gc-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: perlrs
+            kind: musl-lld
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             bin: perlrs.exe
             kind: native
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: perlrs.exe
+            kind: native
+          - target: i686-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: perlrs.exe
+            kind: native
+          - target: wasm32-wasip1
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: perlrs.wasm
+            kind: wasi
           - target: wasm32-unknown-unknown
             os: ubuntu-latest
             archive: tar.gz
@@ -75,8 +117,34 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
+      - name: Install musl-tools (native musl static link)
+        if: matrix.kind == 'musl-native'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Build native binary
         if: matrix.kind == 'native'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_min || '' }}
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin perlrs
+
+      - name: Build static Linux musl binary (native)
+        if: matrix.kind == 'musl-native'
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin perlrs
+
+      - name: Build static Linux musl binary (self-contained rust-lld)
+        if: matrix.kind == 'musl-lld'
+        shell: bash
+        env:
+          RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static"
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin perlrs
+
+      - name: Build standalone WASI binary
+        if: matrix.kind == 'wasi'
         shell: bash
         run: cargo build --release --locked --target "${{ matrix.target }}" --bin perlrs
 
@@ -87,7 +155,7 @@ jobs:
           ./scripts/build-wasm.sh
           bash scripts/verify-wasm.sh
 
-      - name: Package archive (Unix / WASM)
+      - name: Package archive (Unix / WASM / WASI)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
@@ -100,7 +168,7 @@ jobs:
           else
             cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${NAME}/"
           fi
-          cp LICENSE README.md "stage/${NAME}/"
+          cp LICENSE README.md docs/portability.md "stage/${NAME}/"
           mkdir -p dist
           tar -C stage -czf "dist/${NAME}.tar.gz" "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
@@ -113,7 +181,7 @@ jobs:
           $name = "perlrs-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "stage\$name" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "stage\$name\"
-          Copy-Item "LICENSE", "README.md" "stage\$name\"
+          Copy-Item "LICENSE", "README.md", "docs\portability.md" "stage\$name\"
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Compress-Archive -Path "stage\$name" -DestinationPath "dist\$name.zip" -Force
           Get-Item "dist\$name.zip"
@@ -152,25 +220,30 @@ jobs:
         run: |
           set -euo pipefail
           NOTES=$(cat <<EOF
-          **\`perlrs\` ${TAG}** — A fast, leak-free Classic Perl 5 runtime in pure Rust (native + WebAssembly).
+          **\`perlrs\` ${TAG}** — A fast, leak-free Classic Perl 5 runtime in pure Rust (native, legacy static Linux, WASI, and browser WebAssembly).
 
-          - **Live WASM Playground:** https://yneves.com/perlrs (50 verified classic & hardcore one-liners)
-          - **Core Benchmarks vs \`perl v5.34.1\`:** 50/50 workloads \`2.06x–33.93x\` faster (JIT) / \`2.12x–5.24x\` (pure bytecode) and strictly lighter peak RSS (0 stdout mismatches)
-          - **Classic Workloads Suite:** 25/25 exact byte-for-byte parity & **25/25 faster** (\`1.74x\` JIT / \`1.60x\` \`--no-jit\` geomean speedup, \`1.18x\` lighter RSS; Spectral-Norm/MatMul \`9.27x\`, Mandelbrot \`6.99x\`)
-          - **Hardcore Zero-Dep Suite:** 15/15 exact parity (\`1.45x\` JIT / \`1.53x\` \`--no-jit\` geomean speedup, \`1.06x\` lighter RSS; Compiler+VM \`2.95x\`, CHIP-8 \`2.55x\`, B-Tree \`2.06x\`, 3D Donut \`1.87x\`, SHA-256 \`1.68x\`)
-          - **50 Hardcore & Classic One-Liners:** 50/50 exact parity & **50/50 faster** (\`2.26x\` geomean speedup vs \`perl v5.34.1\`)
-          - **Boundary Stress Suite (8 s / 1 GB limits):** \`perlrs\` 25/25 survived vs \`perl v5.34.1\` 4/25 (21/25 classic Perl 5 cliffs surpassed: up to \`> 421.5x\` ReDoS, \`> 203.0x\` less RAM on cyclic leaks, \`> 31.1x\` numeric compute)
-          - **Differential Stress Suite:** 25/25 scripts PASS on JIT & \`--no-jit\`, incl. C3 MRO, \`tie\`, \`overload\`, \`fork\`, pipes, and TCP/Unix sockets
-          - **Coverage & Parity:** 249/249 \`perlfunc.pod\` builtins (100%), 1440/1440 calibrated \`t/re/re_tests\` (100%), \`t/base\` 9/9, \`t/cmd\` 5/5, \`t/opbasic\` 5/5 (13,751/13,751), 6 zero-dep web/systems apps (\`examples/01..06\`, 100% VM/BuiltinId coverage)
-          - **Tests:** 93/93 Rust tests (\`-D warnings\`) + 51/51 verified WASM checks
+          - **Technical Monograph & Live WASM Workbench:** https://yneves.com/perlrs (50 verified one-liners + interactive telemetry)
+          - **Core 50 Benchmarks vs \`perl v5.34.1\`:** 50/50 PASS, \`2.012x–31.124x\` faster (\`3.068x\` geomean), \`1.052x–40.464x\` lighter peak RSS
+          - **Classic 25 / Hardcore 15 / One-Liners 50 / Stress 25 / Boundaries 25:** \`190\` verified workloads; \`25/25\` boundary cliffs survived vs \`4/25\` on \`perl v5.34.1\`
+          - **Parity:** \`501/517\` official \`t/\` active PASS (+ 13 verified platform skips), \`1587/1587\` calibrated \`t/re/re_tests\` (100%), \`517/517\` adversarial tests PASS, \`51/51\` WASM checks PASS
+          - **Portability:** 23 OS/architecture/endianness targets verified under \`-D warnings\` (zero external C library dependencies; static \`musl\` Linux binaries for legacy RHEL/CentOS/Debian/Ubuntu/Alpine systems; MSRV Rust \`1.82\`)
+          - **ISO Compliance:** 11/11 ISO standards verified via \`bash scripts/verify-iso.sh\`
 
           ### Archives
-          - \`perlrs-${TAG}-aarch64-apple-darwin.tar.gz\` — macOS Apple Silicon (includes optional ARM64 loop JIT)
-          - \`perlrs-${TAG}-x86_64-apple-darwin.tar.gz\` — macOS Intel
-          - \`perlrs-${TAG}-x86_64-unknown-linux-gnu.tar.gz\` — Linux x86_64
-          - \`perlrs-${TAG}-aarch64-unknown-linux-gnu.tar.gz\` — Linux ARM64
+          - \`perlrs-${TAG}-x86_64-unknown-linux-musl.tar.gz\` — Static Linux x86_64 (zero glibc dependency; recommended for legacy Linux and minimal containers)
+          - \`perlrs-${TAG}-aarch64-unknown-linux-musl.tar.gz\` — Static Linux ARM64 (zero glibc dependency)
+          - \`perlrs-${TAG}-i686-unknown-linux-musl.tar.gz\` — Static Linux 32-bit x86 (legacy 32-bit servers)
+          - \`perlrs-${TAG}-armv7-unknown-linux-musleabihf.tar.gz\` — Static Linux 32-bit ARMv7 hard-float (Raspberry Pi 2/3, NAS, embedded)
+          - \`perlrs-${TAG}-riscv64gc-unknown-linux-musl.tar.gz\` — Static Linux RISC-V 64-bit
+          - \`perlrs-${TAG}-x86_64-unknown-linux-gnu.tar.gz\` — Linux x86_64 (glibc)
+          - \`perlrs-${TAG}-aarch64-unknown-linux-gnu.tar.gz\` — Linux ARM64 (glibc)
+          - \`perlrs-${TAG}-aarch64-apple-darwin.tar.gz\` — macOS Apple Silicon (macOS 11.0+)
+          - \`perlrs-${TAG}-x86_64-apple-darwin.tar.gz\` — macOS Intel (macOS 10.15+)
           - \`perlrs-${TAG}-x86_64-pc-windows-msvc.zip\` — Windows x86_64
-          - \`perlrs-${TAG}-wasm32-unknown-unknown.tar.gz\` — WebAssembly binary + classic \`perldoc\` playground
+          - \`perlrs-${TAG}-aarch64-pc-windows-msvc.zip\` — Windows ARM64
+          - \`perlrs-${TAG}-i686-pc-windows-msvc.zip\` — Windows 32-bit x86
+          - \`perlrs-${TAG}-wasm32-wasip1.tar.gz\` — Standalone WASI Preview 1 CLI binary
+          - \`perlrs-${TAG}-wasm32-unknown-unknown.tar.gz\` — Browser WebAssembly binary + workbench
           - \`SHA256SUMS.txt\` — SHA-256 checksums for all archives
           EOF
           )

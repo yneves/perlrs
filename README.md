@@ -12,14 +12,28 @@ Technical monograph, interactive benchmark telemetry, and browser WebAssembly wo
 ## Audience & Prerequisites
 
 - **Target audience:** Systems engineers evaluating `perlrs` as a Classic Perl 5 runtime, maintainers executing parity/benchmark suites, and contributors modifying the lexer, parser, VM, regex engine, or cycle collector.
-- **Building from source:** Rust stable toolchain (`cargo`).
+- **Building from source:** Rust stable toolchain `>= 1.82` (`cargo`).
 - **Benchmarking & parity:** System `/usr/bin/perl` (`v5.34.1` reference baseline) and `python3`.
 - **WebAssembly rebuilds:** `wasm32-unknown-unknown` Rust target (verified via pure-Rust `scripts/verify-wasm.sh`).
 
 ## Install
 
-### Prebuilt Binaries (macOS, Linux, Windows, WASM)
-Download release archives and verify checksums against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/yneves/perlrs/releases/latest).
+### Prebuilt Binaries (Linux static musl/glibc, macOS, Windows, WASI, Browser WASM)
+Download release archives and verify checksums against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/yneves/perlrs/releases/latest). For older Linux distributions (RHEL/CentOS 6+, Debian 8+, Ubuntu 14.04+, Alpine, or minimal containers), use the static `*-unknown-linux-musl` archives, which require no system `glibc`.
+
+## Platform & Legacy System Support
+
+`perlrs` compiles cleanly under `RUSTFLAGS="-D warnings"` across **23 operating system, architecture, pointer-width, and endianness targets** with zero external C library dependencies (pure-Rust `crypt`, DBM, regex, and Unicode tables). See [`docs/portability.md`](docs/portability.md) for the complete 3-tier support matrix and legacy deployment instructions:
+
+- **Static Linux `musl` (zero `glibc`):** `x86_64`, `aarch64`, 32-bit `i686` / `i586`, 32-bit `armv7` / `arm` (ARMv6), `riscv64gc`
+- **Big-Endian & 32-bit Linux:** `powerpc64`, 32-bit `powerpc` (no 64-bit hardware atomics required), `s390x`
+- **BSD & Legacy Unix:** FreeBSD, NetBSD, Solaris (POSIX `fcntl` `flock` fallback), illumos, Android/Termux, plus source guards for OpenBSD, DragonFly BSD, AIX, Haiku, and Hurd
+- **macOS, Windows & WebAssembly:** macOS Apple Silicon (`11.0+`) and Intel (`10.15+`), Windows `x86_64` / `aarch64` / `i686` (MSVC & GNU), browser `wasm32-unknown-unknown`, and standalone `wasm32-wasip1`
+
+```bash
+bash scripts/check-targets.sh --install
+RUSTFLAGS="-D warnings" cargo test --test portability
+```
 
 ### From Source (Cargo)
 ```bash

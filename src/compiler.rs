@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use perlrs_core::platform::PortableAtomicU64;
+use std::sync::atomic::Ordering;
 
 use crate::ast::*;
 pub use crate::bytecode::BuiltinId;
@@ -7,7 +8,7 @@ use crate::bytecode::*;
 use crate::intern::{Interner, SymId};
 use crate::value::{Value, INT48_MAX, INT48_MIN};
 
-static NEXT_COMPILER_AUX_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_COMPILER_AUX_ID: PortableAtomicU64 = PortableAtomicU64::new(1);
 
 const WARN_AMBIGUOUS: u32 = warn_flags::AMBIGUOUS;
 const WARN_IMPRECISION: u32 = 1 << 29;

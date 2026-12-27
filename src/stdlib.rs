@@ -7,8 +7,11 @@ use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, AtomicI64};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::platform::PortableAtomicI64;
+use crate::platform::PortableAtomicU64;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,7 +40,7 @@ use crate::vm::{NativeFn, SubEntry, Vm, VmResult};
 #[cfg(not(target_arch = "wasm32"))]
 use perlrs_sys::sysops::SysOps;
 
-static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
+static GENSYM_SEQ: PortableAtomicU64 = PortableAtomicU64::new(0);
 
 #[inline(always)]
 pub fn ensure_hooks() {
@@ -2060,7 +2063,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         "Errno" => {
             let saved_err = vm.get_global_scalar(SymId::MAIN, SymId::OS_ERR);
             vm.heap.retain(saved_err);
-            let _ = vm.run_source_in_file(
+            let mut errno_subs = String::new();
+            for &(ename, ecode) in crate::platform::errno_table() {
+                errno_subs.push_str(&format!("                sub {ename} () {{ {ecode} }}\n"));
+            }
+            let errno_src = format!(
                 r#"
                 package Errno;
                 our @EXPORT_OK = qw(
@@ -2072,51 +2079,28 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     ENAMETOOLONG ENOTEMPTY ENOSYS
                 );
                 our %EXPORT_TAGS = (POSIX => \@EXPORT_OK);
-                sub EPERM () { 1 } sub ENOENT () { 2 } sub ESRCH () { 3 } sub EINTR () { 4 }
-                sub EIO () { 5 } sub ENXIO () { 6 } sub E2BIG () { 7 } sub ENOEXEC () { 8 }
-                sub EBADF () { 9 } sub ECHILD () { 10 }
-                sub ENOMEM () { 12 } sub EACCES () { 13 } sub EFAULT () { 14 }
-                sub EBUSY () { 16 } sub EEXIST () { 17 } sub EXDEV () { 18 }
-                sub ENODEV () { 19 } sub ENOTDIR () { 20 } sub EISDIR () { 21 }
-                sub EINVAL () { 22 } sub ENFILE () { 23 } sub EMFILE () { 24 }
-                sub ENOTTY () { 25 } sub EFBIG () { 27 } sub ENOSPC () { 28 }
-                sub ESPIPE () { 29 } sub EROFS () { 30 } sub EMLINK () { 31 }
-                sub EPIPE () { 32 } sub EDOM () { 33 } sub ERANGE () { 34 }
-                sub EAGAIN () { $^O eq 'darwin' ? 35 : 11 }
-                sub EWOULDBLOCK () { $^O eq 'darwin' ? 35 : 11 }
-                sub EADDRINUSE () { $^O eq 'darwin' ? 48 : 98 }
-                sub EADDRNOTAVAIL () { $^O eq 'darwin' ? 49 : 99 }
-                sub ECONNRESET () { $^O eq 'darwin' ? 54 : 104 }
-                sub ETIMEDOUT () { $^O eq 'darwin' ? 60 : 110 }
-                sub ECONNREFUSED () { $^O eq 'darwin' ? 61 : 111 }
-                sub ELOOP () { $^O eq 'darwin' ? 62 : 40 }
-                sub ENAMETOOLONG () { $^O eq 'darwin' ? 63 : 36 }
-                sub ENOTEMPTY () { $^O eq 'darwin' ? 66 : 39 }
-                sub ENOSYS () { $^O eq 'darwin' ? 78 : 38 }
-                sub EOPNOTSUPP () { $^O eq 'darwin' ? 102 : 95 }
-                my %_MAP = map { $_ => Errno->can($_)->() } @EXPORT_OK;
-                sub TIEHASH { bless {} }
-                sub FETCH {
+{errno_subs}                my %_MAP = map {{ $_ => Errno->can($_)->() }} @EXPORT_OK;
+                sub TIEHASH {{ bless {{}} }}
+                sub FETCH {{
                     my ($self, $errname) = @_;
-                    return 0 unless exists $_MAP{$errname};
-                    return ($! == $_MAP{$errname}) ? ($! + 0) : 0;
-                }
-                sub EXISTS {
+                    return 0 unless exists $_MAP{{$errname}};
+                    return ($! == $_MAP{{$errname}}) ? ($! + 0) : 0;
+                }}
+                sub EXISTS {{
                     my ($self, $errname) = @_;
-                    return exists $_MAP{$errname} ? 1 : 0;
-                }
-                sub FIRSTKEY { my $a = scalar keys %_MAP; each %_MAP }
-                sub NEXTKEY { each %_MAP }
-                sub SCALAR { scalar %_MAP }
-                sub STORE { require Carp; Carp::confess("ERRNO hash is read only!") }
-                sub DELETE { require Carp; Carp::confess("ERRNO hash is read only!") }
-                sub CLEAR { require Carp; Carp::confess("ERRNO hash is read only!") }
+                    return exists $_MAP{{$errname}} ? 1 : 0;
+                }}
+                sub FIRSTKEY {{ my $a = scalar keys %_MAP; each %_MAP }}
+                sub NEXTKEY {{ each %_MAP }}
+                sub SCALAR {{ scalar %_MAP }}
+                sub STORE {{ require Carp; Carp::confess("ERRNO hash is read only!") }}
+                sub DELETE {{ require Carp; Carp::confess("ERRNO hash is read only!") }}
+                sub CLEAR {{ require Carp; Carp::confess("ERRNO hash is read only!") }}
                 tie %!, 'Errno' unless tied %!;
                 1;
-                "#,
-                "<Errno.pm>",
-                SymId::MAIN,
+                "#
             );
+            let _ = vm.run_source_in_file(&errno_src, "<Errno.pm>", SymId::MAIN);
             vm.set_global_scalar(SymId::MAIN, SymId::OS_ERR, saved_err);
             vm.heap.release(saved_err);
             let errno_pkg = vm.interner.intern("Errno");
@@ -2674,7 +2658,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
         "IO::Handle" | "IO::File" | "FileHandle" => {
             clear_bootstrap_io_file_autoload(vm);
             let _ = vm.run_source_in_file(
-                r#"
+                &r#"
                 package IO::Handle;
                 sub new { my $c = shift; my $fh; open($fh, '<', \my $s); bless $fh, $c }
                 sub autoflush {
@@ -2712,8 +2696,8 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                     return $cm{$m} if exists $cm{$m};
                     if ($m =~ /^\d+$/) {
                         my $acc = $m & 3;
-                        my $o_app = $^O eq 'darwin' ? 0x0008 : 0x0400;
-                        my $o_trn = $^O eq 'darwin' ? 0x0400 : 0x0200;
+                        my $o_app = __O_APPEND__;
+                        my $o_trn = __O_TRUNC__;
                         if ($acc == 0) { return '<'; }
                         if ($acc == 1) { return ($m & $o_app) ? '>>' : '>'; }
                         return ($m & $o_app) ? '+>>' : (($m & $o_trn) ? '+>' : '+<');
@@ -2736,7 +2720,9 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 package FileHandle;
                 our @ISA = ('IO::File');
                 1;
-                "#,
+                "#
+                .replace("__O_APPEND__", &crate::platform::O_APPEND.to_string())
+                .replace("__O_TRUNC__", &crate::platform::O_TRUNC.to_string()),
                 "<IO/File.pm>",
                 SymId::MAIN,
             );
@@ -2924,7 +2910,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "WIFSTOPPED", posix_wifstopped, true);
             register_native(vm, pkg, "WSTOPSIG", posix_wstopsig, true);
             register_const(vm, pkg, "WNOHANG", Value::from_i48_unchecked(crate::platform::WNOHANG as i64), true);
-            register_const(vm, pkg, "WUNTRACED", Value::from_i48_unchecked(2), true);
+            register_const(vm, pkg, "WUNTRACED", Value::from_i48_unchecked(crate::platform::WUNTRACED as i64), true);
             let posix_consts = [
                 ("O_RDONLY", crate::platform::O_RDONLY),
                 ("O_WRONLY", crate::platform::O_WRONLY),
@@ -2967,18 +2953,9 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 ("EROFS", 30),
                 ("EPIPE", 32),
                 ("ERANGE", 34),
-                #[cfg(target_os = "macos")]
-                ("EAGAIN", 35),
-                #[cfg(target_os = "macos")]
-                ("EWOULDBLOCK", 35),
-                #[cfg(target_os = "macos")]
-                ("ENOSYS", 78),
-                #[cfg(not(target_os = "macos"))]
-                ("EAGAIN", 11),
-                #[cfg(not(target_os = "macos"))]
-                ("EWOULDBLOCK", 11),
-                #[cfg(not(target_os = "macos"))]
-                ("ENOSYS", 38),
+                ("EAGAIN", crate::platform::EAGAIN),
+                ("EWOULDBLOCK", crate::platform::EWOULDBLOCK),
+                ("ENOSYS", crate::platform::ENOSYS),
                 ("LC_ALL", 0),
                 ("LC_COLLATE", 1),
                 ("LC_CTYPE", 2),
@@ -3265,25 +3242,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
         }
         "IPC::SysV" => {
             register_native(vm, pkg, "import", exporter_import, false);
-            #[cfg(target_os = "macos")]
-            let sysv_consts: [(&str, i64); 21] = [
-                ("IPC_PRIVATE", 0), ("IPC_CREAT", 512), ("IPC_EXCL", 1024), ("IPC_NOWAIT", 2048),
-                ("IPC_RMID", 0), ("IPC_SET", 1), ("IPC_STAT", 2),
-                ("S_IRUSR", 256), ("S_IWUSR", 128), ("S_IRWXU", 448),
-                ("SETVAL", 8), ("GETVAL", 5), ("SETALL", 9), ("GETALL", 6),
-                ("GETNCNT", 3), ("GETPID", 4), ("GETZCNT", 7),
-                ("ENOSPC", 28), ("ENOSYS", 78), ("ENOMEM", 12), ("EACCES", 13),
-            ];
-            #[cfg(not(target_os = "macos"))]
-            let sysv_consts: [(&str, i64); 21] = [
-                ("IPC_PRIVATE", 0), ("IPC_CREAT", 512), ("IPC_EXCL", 1024), ("IPC_NOWAIT", 2048),
-                ("IPC_RMID", 0), ("IPC_SET", 1), ("IPC_STAT", 2),
-                ("S_IRUSR", 256), ("S_IWUSR", 128), ("S_IRWXU", 448),
-                ("SETVAL", 16), ("GETVAL", 12), ("SETALL", 17), ("GETALL", 13),
-                ("GETNCNT", 14), ("GETPID", 11), ("GETZCNT", 15),
-                ("ENOSPC", 28), ("ENOSYS", 38), ("ENOMEM", 12), ("EACCES", 13),
-            ];
-            for (cname, cval) in sysv_consts {
+            for &(cname, cval) in crate::platform::sysv_ipc_consts() {
                 register_const(vm, pkg, cname, Value::from_i48_unchecked(cval), true);
             }
             true
@@ -3293,22 +3252,19 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             let _ = cfg_hash;
             let cfg_sym = vm.interner.intern("Config");
             let hid = vm.get_global_hash(pkg, cfg_sym);
-            let osname = match std::env::consts::OS {
-                "macos" => "darwin",
-                "windows" => "MSWin32",
-                other => other,
-            };
+            let osname = crate::platform::perl_osname();
+            let ptrsize_s = if crate::platform::perl_ptrsize() == 8 { "8" } else { "4" };
+            let use64all_s = if crate::platform::perl_ptrsize() == 8 { "define" } else { "undef" };
+            let byteorder_s = crate::platform::perl_byteorder();
+            let path_sep_s = crate::platform::perl_path_sep();
+            let exe_ext_s = crate::platform::perl_exe_ext();
             const CFG_KV: &str = "\
 afsroot=\n\
 osvers=20.0.0\n\
-path_sep=:\n\
-exe_ext=\n\
-_exe=\n\
 ccflags=\n\
 useperlio=define\n\
 useithreads=define\n\
 use64bitint=define\n\
-use64bitall=define\n\
 d_quad=define\n\
 d_double_style_ieee=define\n\
 d_double_has_inf=define\n\
@@ -3351,7 +3307,6 @@ d_semctl_semid_ds=define\n\
 i_pwd=define\n\
 ivsize=8\n\
 uvsize=8\n\
-longsize=8\n\
 intsize=4\n\
 shortsize=2\n\
 doublesize=8\n\
@@ -3359,20 +3314,29 @@ d_longdbl=define\n\
 longdblsize=8\n\
 lseeksize=8\n\
 nvsize=8\n\
-ptrsize=8\n\
-sizesize=8\n\
 PERL_VERSION=34\n\
 PERL_SUBVERSION=1\n\
 ivtype=long\n\
 uvtype=unsigned long\n\
 nvtype=double\n\
-byteorder=12345678\n\
 version=5.34.1\n\
 extensions=B Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV Devel/Peek Filter/Util/Call threads threads/shared\n\
 static_ext=\n\
 sig_name=ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT\n\
 sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
-            for (k, v) in [("osname", osname), ("archname", std::env::consts::ARCH), ("myuname", osname)] {
+            for (k, v) in [
+                ("osname", osname),
+                ("archname", std::env::consts::ARCH),
+                ("myuname", osname),
+                ("path_sep", path_sep_s),
+                ("exe_ext", exe_ext_s),
+                ("_exe", exe_ext_s),
+                ("use64bitall", use64all_s),
+                ("longsize", ptrsize_s),
+                ("ptrsize", ptrsize_s),
+                ("sizesize", ptrsize_s),
+                ("byteorder", byteorder_s),
+            ] {
                 let val = vm.heap.alloc_str_slice(v);
                 if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
                     m.insert(k.to_owned(), val);
@@ -4775,14 +4739,23 @@ fn fs_splitpath(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> 
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_default();
     let no_file = args.get(idx + 1).is_some_and(|v| v.is_truthy(&vm.heap));
-    let (dir, file) = if no_file {
-        (s, String::new())
-    } else if let Some(pos) = s.rfind('/') {
-        (s[..=pos].to_owned(), s[pos + 1..].to_owned())
+    let (vol, rest) = if cfg!(windows)
+        && s.len() >= 2
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+    {
+        (s[..2].to_owned(), s[2..].to_owned())
     } else {
         (String::new(), s)
     };
-    let v0 = vm.heap.alloc_str_slice("");
+    let (dir, file) = if no_file {
+        (rest, String::new())
+    } else if let Some(pos) = rest.rfind(|c| c == '/' || (cfg!(windows) && c == '\\')) {
+        (rest[..=pos].to_owned(), rest[pos + 1..].to_owned())
+    } else {
+        (String::new(), rest)
+    };
+    let v0 = vm.heap.alloc_str(vol);
     let v1 = vm.heap.alloc_str(dir);
     let v2 = vm.heap.alloc_str(file);
     if ctx == Context::List {
@@ -4814,15 +4787,23 @@ fn fs_catpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut out = String::new();
     out.push_str(&vol);
     out.push_str(&dir);
-    if !dir.is_empty() && !dir.ends_with('/') && !file.is_empty() {
-        out.push('/');
+    if !dir.is_empty()
+        && !dir.ends_with('/')
+        && !(cfg!(windows) && dir.ends_with('\\'))
+        && !file.is_empty()
+    {
+        out.push(if cfg!(windows) { '\\' } else { '/' });
     }
     out.push_str(&file);
     Ok(vm.heap.alloc_str(out))
 }
 
 fn fs_rootdir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Ok(vm.heap.alloc_str_slice("/"))
+    #[cfg(windows)]
+    let rd = "\\";
+    #[cfg(not(windows))]
+    let rd = "/";
+    Ok(vm.heap.alloc_str_slice(rd))
 }
 
 fn fs_splitdir(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
@@ -10029,8 +10010,8 @@ fn hash_util_hash_seed(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResul
 // =========================================================================
 
 #[allow(dead_code)]
-static NEXT_THREAD_GROUP_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_LOCK_OWNER_UID: AtomicU64 = AtomicU64::new(1);
+static NEXT_THREAD_GROUP_ID: PortableAtomicU64 = PortableAtomicU64::new(1);
+static NEXT_LOCK_OWNER_UID: PortableAtomicU64 = PortableAtomicU64::new(1);
 
 #[derive(Clone)]
 struct VmThreadRuntime {
@@ -11600,7 +11581,7 @@ impl SharedSlot {
 }
 
 struct SharedStore {
-    next_id: AtomicU64,
+    next_id: PortableAtomicU64,
     slots: RwLock<HashMap<SharedId, Arc<SharedSlot>>>,
 }
 
@@ -11609,7 +11590,7 @@ impl SharedStore {
     #[inline(never)]
     fn new() -> Self {
         Self {
-            next_id: AtomicU64::new(1),
+            next_id: PortableAtomicU64::new(1),
             slots: RwLock::new(HashMap::new()),
         }
     }
@@ -13326,7 +13307,7 @@ struct OsThreadState {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct ThreadGroupState {
-    next_tid: AtomicI64,
+    next_tid: PortableAtomicI64,
     threads: RwLock<HashMap<i64, Arc<OsThreadState>>>,
 }
 
@@ -13336,7 +13317,7 @@ impl ThreadGroupState {
     #[inline(never)]
     fn new() -> Self {
         Self {
-            next_tid: AtomicI64::new(1),
+            next_tid: PortableAtomicI64::new(1),
             threads: RwLock::new(HashMap::new()),
         }
     }
@@ -17814,7 +17795,7 @@ mod gap04_tests {
     fn user_prop_registry_dedup_nonblocking_and_timeout() {
         let reg = Arc::new(UserPropRegistry::new());
         let gid = NEXT_THREAD_GROUP_ID.fetch_add(1, Ordering::Relaxed);
-        let calls = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(PortableAtomicU64::new(0));
 
         // 1. Concurrent deduplication: 4 threads racing on same prop compute only once.
         let mut handles = Vec::new();

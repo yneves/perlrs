@@ -1079,7 +1079,7 @@ mod unix_sys {
     }
 
     #[cfg(any(
-        target_os = "linux",
+        all(target_os = "linux", not(target_env = "musl")),
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
@@ -1090,7 +1090,7 @@ mod unix_sys {
     }
 
     #[cfg(not(any(
-        target_os = "linux",
+        all(target_os = "linux", not(target_env = "musl")),
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
@@ -1101,7 +1101,7 @@ mod unix_sys {
     }
 
     #[cfg(any(
-        target_os = "linux",
+        all(target_os = "linux", not(target_env = "musl")),
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
@@ -1125,7 +1125,7 @@ mod unix_sys {
     }
 
     #[cfg(not(any(
-        target_os = "linux",
+        all(target_os = "linux", not(target_env = "musl")),
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
@@ -1152,56 +1152,94 @@ mod unix_sys {
         if semnum < 0 {
             return Err(libc::EINVAL);
         }
-        let ds_size = std::mem::size_of::<libc::semid_ds>();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        const CMD_GETNCNT_OS: i32 = libc::GETNCNT;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const CMD_GETNCNT_OS: i32 = 3;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        const CMD_GETPID_OS: i32 = libc::GETPID;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const CMD_GETPID_OS: i32 = 4;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        const CMD_GETVAL_OS: i32 = libc::GETVAL;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const CMD_GETVAL_OS: i32 = 5;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         const CMD_GETALL_OS: i32 = libc::GETALL;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         const CMD_GETALL_OS: i32 = 6;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        const CMD_GETZCNT_OS: i32 = libc::GETZCNT;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const CMD_GETZCNT_OS: i32 = 7;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        const CMD_SETVAL_OS: i32 = libc::SETVAL;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const CMD_SETVAL_OS: i32 = 8;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         const CMD_SETALL_OS: i32 = libc::SETALL;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         const CMD_SETALL_OS: i32 = 9;
 
         let rc = if cmd == libc::IPC_STAT || cmd == libc::IPC_SET {
-            let Some(b) = buf else {
-                return Err(libc::EINVAL);
-            };
-            if b.len() < ds_size {
-                return Err(libc::EINVAL);
+            #[cfg(all(target_os = "linux", target_env = "musl"))]
+            {
+                let _ = buf;
+                return Err(libc::ENOSYS);
             }
-            unsafe { libc::semctl(id, semnum, cmd, b.as_mut_ptr()) }
+            #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+            {
+                let ds_size = std::mem::size_of::<libc::semid_ds>();
+                let Some(b) = buf else {
+                    return Err(libc::EINVAL);
+                };
+                if b.len() < ds_size {
+                    return Err(libc::EINVAL);
+                }
+                unsafe { libc::semctl(id, semnum, cmd, b.as_mut_ptr()) }
+            }
         } else if cmd == CMD_GETALL_OS || cmd == CMD_SETALL_OS {
-            let Some(b) = buf else {
-                return Err(libc::EINVAL);
-            };
-            // Query exact semaphore count via IPC_STAT before passing caller buffer to kernel.
-            let mut ds: libc::semid_ds = unsafe { std::mem::zeroed() };
-            let stat_rc = unsafe { libc::semctl(id, 0, libc::IPC_STAT, &mut ds as *mut libc::semid_ds) };
-            if stat_rc < 0 {
-                return Err(crate::platform::os_last_errno());
+            #[cfg(all(target_os = "linux", target_env = "musl"))]
+            {
+                let _ = buf;
+                return Err(libc::ENOSYS);
             }
-            let n_raw = ds.sem_nsems as i128;
-            if n_raw <= 0 {
-                return Err(libc::EINVAL);
+            #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+            {
+                let Some(b) = buf else {
+                    return Err(libc::EINVAL);
+                };
+                // Query exact semaphore count via IPC_STAT before passing caller buffer to kernel.
+                let mut ds: libc::semid_ds = unsafe { std::mem::zeroed() };
+                let stat_rc =
+                    unsafe { libc::semctl(id, 0, libc::IPC_STAT, &mut ds as *mut libc::semid_ds) };
+                if stat_rc < 0 {
+                    return Err(crate::platform::os_last_errno());
+                }
+                let n_raw = ds.sem_nsems as i128;
+                if n_raw <= 0 {
+                    return Err(libc::EINVAL);
+                }
+                let Ok(nsems) = usize::try_from(n_raw as u128) else {
+                    return Err(libc::EINVAL);
+                };
+                let Some(req_bytes) = nsems.checked_mul(std::mem::size_of::<libc::c_ushort>())
+                else {
+                    return Err(libc::EINVAL);
+                };
+                if req_bytes == 0 || b.len() < req_bytes {
+                    return Err(libc::EINVAL);
+                }
+                unsafe { libc::semctl(id, semnum, cmd, b.as_mut_ptr()) }
             }
-            let Ok(nsems) = usize::try_from(n_raw as u128) else {
-                return Err(libc::EINVAL);
-            };
-            let Some(req_bytes) = nsems.checked_mul(std::mem::size_of::<libc::c_ushort>()) else {
-                return Err(libc::EINVAL);
-            };
-            if req_bytes == 0 || b.len() < req_bytes {
-                return Err(libc::EINVAL);
-            }
-            unsafe { libc::semctl(id, semnum, cmd, b.as_mut_ptr()) }
         } else if matches!(
             cmd,
             libc::IPC_RMID
-                | libc::GETVAL
-                | libc::SETVAL
-                | libc::GETPID
-                | libc::GETNCNT
-                | libc::GETZCNT
+                | CMD_GETVAL_OS
+                | CMD_SETVAL_OS
+                | CMD_GETPID_OS
+                | CMD_GETNCNT_OS
+                | CMD_GETZCNT_OS
         ) {
             unsafe { libc::semctl(id, semnum, cmd, val as libc::c_int) }
         } else {

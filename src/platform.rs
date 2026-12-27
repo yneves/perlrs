@@ -1,6 +1,210 @@
-//! Platform abstractions so `perlrs` compiles cleanly on macOS, Linux, Windows, and `wasm32-unknown-unknown`.
+//! Platform abstractions so `perlrs` compiles cleanly across macOS, Linux (glibc & musl),
+//! BSDs, Solaris/illumos, Android, Windows, WebAssembly (browser & WASI), 32-bit, and big-endian targets.
 
-#[cfg(not(target_arch = "wasm32"))]
+/// Zero-overhead portable 64-bit unsigned atomic: native `AtomicU64` where supported,
+/// with a `Mutex<u64>` fallback on 32-bit architectures lacking 64-bit hardware atomics
+/// (e.g. `powerpc-unknown-linux-gnu`, `mips32`, `armv5te`).
+pub struct PortableAtomicU64 {
+    #[cfg(target_has_atomic = "64")]
+    inner: std::sync::atomic::AtomicU64,
+    #[cfg(not(target_has_atomic = "64"))]
+    inner: std::sync::Mutex<u64>,
+}
+
+impl PortableAtomicU64 {
+    #[inline]
+    pub const fn new(v: u64) -> Self {
+        #[cfg(target_has_atomic = "64")]
+        {
+            Self {
+                inner: std::sync::atomic::AtomicU64::new(v),
+            }
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            Self {
+                inner: std::sync::Mutex::new(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.load(order)
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let _ = order;
+            *self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    #[inline]
+    pub fn store(&self, val: u64, order: std::sync::atomic::Ordering) {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.store(val, order);
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let _ = order;
+            *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = val;
+        }
+    }
+
+    #[inline]
+    pub fn fetch_add(&self, val: u64, order: std::sync::atomic::Ordering) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.fetch_add(val, order)
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let _ = order;
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *g;
+            *g = prev.wrapping_add(val);
+            prev
+        }
+    }
+
+    #[inline]
+    pub fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: std::sync::atomic::Ordering,
+        failure: std::sync::atomic::Ordering,
+    ) -> Result<u64, u64> {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.compare_exchange(current, new, success, failure)
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let _ = (success, failure);
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if *g == current {
+                *g = new;
+                Ok(current)
+            } else {
+                Err(*g)
+            }
+        }
+    }
+}
+
+/// Zero-overhead portable 64-bit signed atomic with `Mutex<i64>` fallback on 32-bit targets
+/// lacking 64-bit hardware atomics.
+pub struct PortableAtomicI64 {
+    #[cfg(target_has_atomic = "64")]
+    inner: std::sync::atomic::AtomicI64,
+    #[cfg(not(target_has_atomic = "64"))]
+    inner: std::sync::Mutex<i64>,
+}
+
+impl PortableAtomicI64 {
+    #[inline]
+    pub const fn new(v: i64) -> Self {
+        #[cfg(target_has_atomic = "64")]
+        {
+            Self {
+                inner: std::sync::atomic::AtomicI64::new(v),
+            }
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            Self {
+                inner: std::sync::Mutex::new(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn fetch_add(&self, val: i64, order: std::sync::atomic::Ordering) -> i64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.fetch_add(val, order)
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let _ = order;
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *g;
+            *g = prev.wrapping_add(val);
+            prev
+        }
+    }
+}
+
+/// Canonical Perl `$^O` / `%Config{osname}` string for the compiled target.
+#[inline]
+pub const fn perl_osname() -> &'static str {
+    if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
+        "darwin"
+    } else if cfg!(target_os = "windows") {
+        "MSWin32"
+    } else if cfg!(target_os = "illumos") || cfg!(target_os = "solaris") {
+        "solaris"
+    } else if cfg!(target_os = "wasi") {
+        "wasi"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+/// Canonical Perl `%Config{byteorder}` for 64-bit IVs (`12345678` LE, `87654321` BE).
+#[inline]
+pub const fn perl_byteorder() -> &'static str {
+    if cfg!(target_endian = "big") {
+        "87654321"
+    } else {
+        "12345678"
+    }
+}
+
+/// Native pointer width in bytes (`4` on 32-bit, `8` on 64-bit).
+#[inline]
+pub const fn perl_ptrsize() -> usize {
+    std::mem::size_of::<usize>()
+}
+
+/// Native `PATH` separator (`;` on Windows, `:` on Unix/WASM).
+#[inline]
+pub const fn perl_path_sep() -> &'static str {
+    if cfg!(windows) {
+        ";"
+    } else {
+        ":"
+    }
+}
+
+/// Native executable suffix (`.exe` on Windows, empty on Unix/WASM).
+#[inline]
+pub const fn perl_exe_ext() -> &'static str {
+    if cfg!(windows) {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+/// True on BSD-derived targets whose `sockaddr_*` begins with `(sa_len: u8, sa_family: u8)`.
+#[inline]
+pub const fn is_bsd_sockaddr() -> bool {
+    cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod time_imp {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -49,11 +253,18 @@ mod time_imp {
 
     #[inline(never)]
     pub fn process_id() -> i64 {
-        std::process::id() as i64
+        #[cfg(target_arch = "wasm32")]
+        {
+            1
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::process::id() as i64
+        }
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod time_imp {
     #[link(wasm_import_module = "env")]
     extern "C" {
@@ -260,15 +471,22 @@ fn parse_posix_tz_offset_secs(raw_tz: &str) -> Option<i64> {
 mod posix_imp {
     use std::ffi::{c_void, CString};
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    // `libc 0.2` deprecates `time_t`/`suseconds_t` on `musl` (rust-lang/libc#1848) pending
+    // libc 1.0, even though `libc::timeval` and `libc::localtime_r` still require these types.
+    #[allow(deprecated)]
+    pub(crate) type OsTimeT = libc::time_t;
+    #[allow(deprecated)]
+    pub(crate) type OsSusecondsT = libc::suseconds_t;
 
     // Compile-time ABI layout guards on `libc` POSIX structs.
     const _: () = {
         assert!(std::mem::size_of::<libc::sigaction>() > 0);
         assert!(std::mem::align_of::<libc::sigaction>() >= std::mem::align_of::<usize>());
-        assert!(std::mem::size_of::<libc::timeval>() >= std::mem::size_of::<libc::time_t>());
-        assert!(std::mem::size_of::<libc::fd_set>() >= 128);
+        assert!(std::mem::size_of::<libc::timeval>() >= std::mem::size_of::<OsTimeT>());
+        assert!(std::mem::size_of::<libc::fd_set>() >= libc::FD_SETSIZE / 8);
         assert!(std::mem::size_of::<libc::tm>() >= 9 * std::mem::size_of::<libc::c_int>());
     };
 
@@ -293,39 +511,211 @@ mod posix_imp {
     pub const SOCK_STREAM: i32 = libc::SOCK_STREAM;
     pub const SOCK_DGRAM: i32 = libc::SOCK_DGRAM;
     pub const WNOHANG: i32 = libc::WNOHANG;
+    pub const WUNTRACED: i32 = libc::WUNTRACED;
     pub const SEEK_SET: i32 = libc::SEEK_SET;
     pub const SEEK_CUR: i32 = libc::SEEK_CUR;
     pub const SEEK_END: i32 = libc::SEEK_END;
     pub const SHUT_RD: i32 = libc::SHUT_RD;
     pub const SHUT_WR: i32 = libc::SHUT_WR;
     pub const SHUT_RDWR: i32 = libc::SHUT_RDWR;
+    pub const TIOCGWINSZ: usize = libc::TIOCGWINSZ as usize;
+    pub const EAGAIN: i32 = libc::EAGAIN;
+    pub const EWOULDBLOCK: i32 = libc::EWOULDBLOCK;
+    pub const ENOSYS: i32 = libc::ENOSYS;
 
-    #[cfg(target_os = "macos")]
+    pub fn errno_table() -> &'static [(&'static str, i64)] {
+        &[
+            ("EPERM", libc::EPERM as i64),
+            ("ENOENT", libc::ENOENT as i64),
+            ("ESRCH", libc::ESRCH as i64),
+            ("EINTR", libc::EINTR as i64),
+            ("EIO", libc::EIO as i64),
+            ("ENXIO", libc::ENXIO as i64),
+            ("E2BIG", libc::E2BIG as i64),
+            ("ENOEXEC", libc::ENOEXEC as i64),
+            ("EBADF", libc::EBADF as i64),
+            ("ECHILD", libc::ECHILD as i64),
+            ("ENOMEM", libc::ENOMEM as i64),
+            ("EACCES", libc::EACCES as i64),
+            ("EFAULT", libc::EFAULT as i64),
+            ("EBUSY", libc::EBUSY as i64),
+            ("EEXIST", libc::EEXIST as i64),
+            ("EXDEV", libc::EXDEV as i64),
+            ("ENODEV", libc::ENODEV as i64),
+            ("ENOTDIR", libc::ENOTDIR as i64),
+            ("EISDIR", libc::EISDIR as i64),
+            ("EINVAL", libc::EINVAL as i64),
+            ("ENFILE", libc::ENFILE as i64),
+            ("EMFILE", libc::EMFILE as i64),
+            ("ENOTTY", libc::ENOTTY as i64),
+            ("EFBIG", libc::EFBIG as i64),
+            ("ENOSPC", libc::ENOSPC as i64),
+            ("ESPIPE", libc::ESPIPE as i64),
+            ("EROFS", libc::EROFS as i64),
+            ("EMLINK", libc::EMLINK as i64),
+            ("EPIPE", libc::EPIPE as i64),
+            ("EDOM", libc::EDOM as i64),
+            ("ERANGE", libc::ERANGE as i64),
+            ("EAGAIN", libc::EAGAIN as i64),
+            ("EWOULDBLOCK", libc::EWOULDBLOCK as i64),
+            ("EOPNOTSUPP", libc::EOPNOTSUPP as i64),
+            ("EADDRINUSE", libc::EADDRINUSE as i64),
+            ("EADDRNOTAVAIL", libc::EADDRNOTAVAIL as i64),
+            ("ECONNRESET", libc::ECONNRESET as i64),
+            ("ETIMEDOUT", libc::ETIMEDOUT as i64),
+            ("ECONNREFUSED", libc::ECONNREFUSED as i64),
+            ("ELOOP", libc::ELOOP as i64),
+            ("ENAMETOOLONG", libc::ENAMETOOLONG as i64),
+            ("ENOTEMPTY", libc::ENOTEMPTY as i64),
+            ("ENOSYS", libc::ENOSYS as i64),
+        ]
+    }
+
+    pub fn sysv_ipc_consts() -> &'static [(&'static str, i64)] {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            &[
+                ("IPC_PRIVATE", 0),
+                ("IPC_CREAT", 512),
+                ("IPC_EXCL", 1024),
+                ("IPC_NOWAIT", 2048),
+                ("IPC_RMID", 0),
+                ("IPC_SET", 1),
+                ("IPC_STAT", 2),
+                ("S_IRUSR", 256),
+                ("S_IWUSR", 128),
+                ("S_IRWXU", 448),
+                ("SETVAL", 8),
+                ("GETVAL", 5),
+                ("SETALL", 9),
+                ("GETALL", 6),
+                ("GETNCNT", 3),
+                ("GETPID", 4),
+                ("GETZCNT", 7),
+                ("ENOSPC", libc::ENOSPC as i64),
+                ("ENOSYS", libc::ENOSYS as i64),
+                ("ENOMEM", libc::ENOMEM as i64),
+                ("EACCES", libc::EACCES as i64),
+            ]
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
+        {
+            &[
+                ("IPC_PRIVATE", 0),
+                ("IPC_CREAT", 512),
+                ("IPC_EXCL", 1024),
+                ("IPC_NOWAIT", 2048),
+                ("IPC_RMID", 0),
+                ("IPC_SET", 1),
+                ("IPC_STAT", 2),
+                ("S_IRUSR", 256),
+                ("S_IWUSR", 128),
+                ("S_IRWXU", 448),
+                ("SETVAL", 16),
+                ("GETVAL", 12),
+                ("SETALL", 17),
+                ("GETALL", 13),
+                ("GETNCNT", 14),
+                ("GETPID", 11),
+                ("GETZCNT", 15),
+                ("ENOSPC", libc::ENOSPC as i64),
+                ("ENOSYS", libc::ENOSYS as i64),
+                ("ENOMEM", libc::ENOMEM as i64),
+                ("EACCES", libc::EACCES as i64),
+            ]
+        }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
     #[inline(never)]
     unsafe fn errno_ptr() -> *mut i32 {
         libc::__error()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "hurd"))]
     #[inline(never)]
     unsafe fn errno_ptr() -> *mut i32 {
         libc::__errno_location()
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(any(
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "android",
+    ))]
+    #[inline(never)]
+    unsafe fn errno_ptr() -> *mut i32 {
+        libc::__errno()
+    }
+
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    #[inline(never)]
+    unsafe fn errno_ptr() -> *mut i32 {
+        libc::___errno()
+    }
+
+    #[cfg(target_os = "aix")]
+    #[inline(never)]
+    unsafe fn errno_ptr() -> *mut i32 {
+        libc::_Errno()
+    }
+
+    #[cfg(target_os = "haiku")]
+    #[inline(never)]
+    unsafe fn errno_ptr() -> *mut i32 {
+        libc::_errnop()
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "hurd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "aix",
+        target_os = "haiku",
+    )))]
     #[inline(never)]
     unsafe fn errno_ptr() -> *mut i32 {
         libc::__error()
     }
 
     /// Host-only pending-signal bitmask confined to `platform` helpers invoked by `HostSysOps`.
+    /// Stored as two 32-bit lock-free atomics so it remains async-signal-safe on every 32-bit
+    /// and 64-bit CPU (including targets without 64-bit hardware atomics).
     /// Never accessed by `DenyAllSysOps`.
-    static PENDING_SIGNALS: AtomicU64 = AtomicU64::new(0);
+    static PENDING_SIGNALS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
     #[inline(never)]
     extern "C" fn rust_sig_handler(sig: i32) {
         if sig > 0 && (sig as u32) < 64 {
-            PENDING_SIGNALS.fetch_or(1u64 << (sig as u32), Ordering::SeqCst);
+            let s = sig as u32;
+            PENDING_SIGNALS[(s >> 5) as usize].fetch_or(1u32 << (s & 31), Ordering::SeqCst);
         }
     }
 
@@ -416,7 +806,8 @@ mod posix_imp {
             Err(os_last_errno())
         } else {
             if pid == 0 {
-                PENDING_SIGNALS.store(0, Ordering::SeqCst);
+                PENDING_SIGNALS[0].store(0, Ordering::SeqCst);
+                PENDING_SIGNALS[1].store(0, Ordering::SeqCst);
             }
             Ok(pid)
         }
@@ -482,10 +873,43 @@ mod posix_imp {
     }
 
     pub fn os_flock(fd: i32, op: i32) -> Result<(), i32> {
-        if unsafe { libc::flock(fd, op) } < 0 {
-            Err(os_last_errno())
-        } else {
-            Ok(())
+        #[cfg(not(any(target_os = "solaris", target_os = "aix")))]
+        {
+            if unsafe { libc::flock(fd, op) } < 0 {
+                Err(os_last_errno())
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(any(target_os = "solaris", target_os = "aix"))]
+        {
+            const LOCK_SH: i32 = 1;
+            const LOCK_EX: i32 = 2;
+            const LOCK_NB: i32 = 4;
+            const LOCK_UN: i32 = 8;
+            let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+            fl.l_whence = libc::SEEK_SET as _;
+            fl.l_start = 0;
+            fl.l_len = 0;
+            fl.l_type = if (op & LOCK_UN) != 0 {
+                libc::F_UNLCK as _
+            } else if (op & LOCK_EX) != 0 {
+                libc::F_WRLCK as _
+            } else if (op & LOCK_SH) != 0 {
+                libc::F_RDLCK as _
+            } else {
+                return Err(libc::EINVAL);
+            };
+            let cmd = if (op & LOCK_NB) != 0 {
+                libc::F_SETLK
+            } else {
+                libc::F_SETLKW
+            };
+            if unsafe { libc::fcntl(fd, cmd, &fl) } < 0 {
+                Err(os_last_errno())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -532,12 +956,15 @@ mod posix_imp {
 
     #[inline(never)]
     pub fn take_pending_signals() -> u64 {
-        PENDING_SIGNALS.swap(0, Ordering::SeqCst)
+        let lo = PENDING_SIGNALS[0].swap(0, Ordering::SeqCst) as u64;
+        let hi = PENDING_SIGNALS[1].swap(0, Ordering::SeqCst) as u64;
+        lo | (hi << 32)
     }
 
     #[inline]
     pub fn has_pending_signals() -> bool {
-        PENDING_SIGNALS.load(Ordering::Relaxed) != 0
+        (PENDING_SIGNALS[0].load(Ordering::Relaxed) | PENDING_SIGNALS[1].load(Ordering::Relaxed))
+            != 0
     }
 
     #[inline(never)]
@@ -625,8 +1052,8 @@ mod posix_imp {
     #[inline(never)]
     fn timeval_from_micros(us: u64) -> libc::timeval {
         let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
-        tv.tv_sec = (us / 1_000_000).min(libc::time_t::MAX as u64) as libc::time_t;
-        tv.tv_usec = (us % 1_000_000) as libc::suseconds_t;
+        tv.tv_sec = (us / 1_000_000).min(OsTimeT::MAX as u64) as OsTimeT;
+        tv.tv_usec = (us % 1_000_000) as OsSusecondsT;
         tv
     }
 
@@ -666,7 +1093,7 @@ mod posix_imp {
         }
     }
 
-    static FD_CHANGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static FD_CHANGE_EPOCH: AtomicUsize = AtomicUsize::new(1);
 
     #[inline]
     pub fn notify_fd_changed() {
@@ -798,7 +1225,7 @@ mod posix_imp {
             }
 
             let cur_pid = unsafe { libc::getpid() };
-            let cur_epoch = super::FD_CHANGE_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+            let cur_epoch = super::FD_CHANGE_EPOCH.load(std::sync::atomic::Ordering::Relaxed) as u64;
 
             KQ_CACHE.with(|cell| {
                 let mut cache = cell.borrow_mut();
@@ -1218,10 +1645,10 @@ mod posix_imp {
                 return Some(super::epoch_to_tm_with_offset(secs, offset_secs));
             }
         }
-        let t = libc::time_t::try_from(secs).ok()?;
+        let t = OsTimeT::try_from(secs).ok()?;
         unsafe {
             let mut out: libc::tm = std::mem::zeroed();
-            let p = libc::localtime_r(&t as *const libc::time_t, &mut out as *mut libc::tm);
+            let p = libc::localtime_r(&t as *const OsTimeT, &mut out as *mut libc::tm);
             if p.is_null() {
                 None
             } else {
@@ -1263,12 +1690,42 @@ mod posix_imp {
     pub const SOL_SOCKET: i32 = 0xffff;
     pub const SO_REUSEADDR: i32 = 0x0004;
     pub const WNOHANG: i32 = 1;
+    pub const WUNTRACED: i32 = 2;
     pub const SEEK_SET: i32 = 0;
     pub const SEEK_CUR: i32 = 1;
     pub const SEEK_END: i32 = 2;
     pub const SHUT_RD: i32 = 0;
     pub const SHUT_WR: i32 = 1;
     pub const SHUT_RDWR: i32 = 2;
+    pub const TIOCGWINSZ: usize = 0x5413;
+    pub const EAGAIN: i32 = 11;
+    pub const EWOULDBLOCK: i32 = 11;
+    pub const ENOSYS: i32 = 38;
+
+    pub fn errno_table() -> &'static [(&'static str, i64)] {
+        &[
+            ("EPERM", 1), ("ENOENT", 2), ("ESRCH", 3), ("EINTR", 4), ("EIO", 5),
+            ("ENXIO", 6), ("E2BIG", 7), ("ENOEXEC", 8), ("EBADF", 9), ("ECHILD", 10),
+            ("EAGAIN", 11), ("EWOULDBLOCK", 11), ("ENOMEM", 12), ("EACCES", 13), ("EFAULT", 14),
+            ("EBUSY", 16), ("EEXIST", 17), ("EXDEV", 18), ("ENODEV", 19), ("ENOTDIR", 20),
+            ("EISDIR", 21), ("EINVAL", 22), ("ENFILE", 23), ("EMFILE", 24), ("ENOTTY", 25),
+            ("EFBIG", 27), ("ENOSPC", 28), ("ESPIPE", 29), ("EROFS", 30), ("EMLINK", 31),
+            ("EPIPE", 32), ("EDOM", 33), ("ERANGE", 34), ("ENAMETOOLONG", 36), ("ENOSYS", 38),
+            ("ENOTEMPTY", 39), ("ELOOP", 40), ("EOPNOTSUPP", 95), ("EADDRINUSE", 98),
+            ("EADDRNOTAVAIL", 99), ("ECONNRESET", 104), ("ETIMEDOUT", 110), ("ECONNREFUSED", 111),
+        ]
+    }
+
+    pub fn sysv_ipc_consts() -> &'static [(&'static str, i64)] {
+        &[
+            ("IPC_PRIVATE", 0), ("IPC_CREAT", 512), ("IPC_EXCL", 1024), ("IPC_NOWAIT", 2048),
+            ("IPC_RMID", 0), ("IPC_SET", 1), ("IPC_STAT", 2),
+            ("S_IRUSR", 256), ("S_IWUSR", 128), ("S_IRWXU", 448),
+            ("SETVAL", 16), ("GETVAL", 12), ("SETALL", 17), ("GETALL", 13),
+            ("GETNCNT", 14), ("GETPID", 11), ("GETZCNT", 15),
+            ("ENOSPC", 28), ("ENOSYS", 38), ("ENOMEM", 12), ("EACCES", 13),
+        ]
+    }
 
     const ENOSYS_ERR: i32 = 38;
 
@@ -1468,15 +1925,18 @@ mod posix_imp {
     }
 }
 
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub(crate) use posix_imp::{OsSusecondsT, OsTimeT};
+
 pub use posix_imp::{
-    has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2, os_fcntl_dupfd, os_flock, os_set_cloexec,
-    os_flush_stdio,
-    os_fork, os_getegid, os_geteuid, os_getgid, os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno, os_localtime_r_with_tz, os_lseek_fd,
-    os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select, os_send_fd, os_set_last_errno,
-    os_set_nonblock,
-    os_setsockopt_int, os_shutdown_fd, os_sleep_interruptible, os_socketpair, os_strerror,
-    os_waitpid, os_write_fd, sig_name_to_num, sig_num_to_name, take_pending_signals, AF_INET,
-    AF_UNIX, F_DUPFD, F_GETFL, F_SETFL, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,
-    O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_DGRAM,
-    SOCK_STREAM, SOL_SOCKET, SO_REUSEADDR, WNOHANG,
+    errno_table, has_pending_signals, notify_fd_changed, os_alarm, os_close_fd, os_dup, os_dup2,
+    os_fcntl_dupfd, os_flock, os_flush_stdio, os_fork, os_getegid, os_geteuid, os_getgid,
+    os_getsockopt_int, os_getuid, os_install_sig_handler, os_kill, os_last_errno,
+    os_localtime_r_with_tz, os_lseek_fd, os_open_fd, os_pipe, os_read_fd, os_recv_fd, os_select,
+    os_send_fd, os_set_cloexec, os_set_last_errno, os_set_nonblock, os_setsockopt_int,
+    os_shutdown_fd, os_sleep_interruptible, os_socketpair, os_strerror, os_waitpid, os_write_fd,
+    sig_name_to_num, sig_num_to_name, sysv_ipc_consts, take_pending_signals, AF_INET, AF_UNIX,
+    EAGAIN, ENOSYS, EWOULDBLOCK, F_DUPFD, F_GETFL, F_SETFL, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK,
+    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET, SHUT_RD, SHUT_RDWR,
+    SHUT_WR, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SO_REUSEADDR, TIOCGWINSZ, WNOHANG, WUNTRACED,
 };

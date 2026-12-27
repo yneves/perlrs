@@ -3,7 +3,8 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use crate::platform::PortableAtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpListener, TcpStream};
@@ -3668,10 +3669,10 @@ impl ArenaStrMap {
 // =========================================================================
 
 static HASH_SEED_CONFIGURED: AtomicBool = AtomicBool::new(false);
-static HASH_SEED_VAL: AtomicU64 = AtomicU64::new(0);
+static HASH_SEED_VAL: PortableAtomicU64 = PortableAtomicU64::new(0);
 static HASH_PERTURB_MODE: AtomicU8 = AtomicU8::new(1);
-static HASH_RANDOM_SALT: AtomicU64 = AtomicU64::new(0);
-static PROC_HASH_SEED: AtomicU64 = AtomicU64::new(0);
+static HASH_RANDOM_SALT: PortableAtomicU64 = PortableAtomicU64::new(0);
+static PROC_HASH_SEED: PortableAtomicU64 = PortableAtomicU64::new(0);
 
 #[inline(always)]
 const fn mix64(mut x: u64) -> u64 {
@@ -3688,7 +3689,7 @@ fn gen_hash_random_salt() -> u64 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    static COUNTER: PortableAtomicU64 = PortableAtomicU64::new(1);
     let c = COUNTER.fetch_add(1, Ordering::Relaxed);
     // Rust std `RandomState::new()` draws fresh OS CSPRNG entropy directly via
     // getrandom/SecRandomCopyBytes/arc4random without opening `/dev/urandom`.
