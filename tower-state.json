@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T19:13:48.602Z",
-  "seq": 447,
+  "updatedAt": "2026-12-27T19:13:59.527Z",
+  "seq": 448,
   "clearances": [
     {
       "id": "clr-a591b6b02c28",
@@ -23,30 +23,6 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-27T19:18:45.074Z",
       "expiresAtMs": 1798399125074,
-      "missionId": null
-    },
-    {
-      "id": "clr-3f30d339e1d9",
-      "flightId": "land-final-r4-g5-g8-g9",
-      "flightName": "land-final-r4-g5-g8-g9",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T19:13:48.602Z",
-      "initialAcquiredAtMs": 1798398828602,
-      "renewCount": 0,
-      "ownerPid": 37719,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T19:18:48.602Z",
-      "expiresAtMs": 1798399128602,
       "missionId": null
     }
   ],
@@ -973,6 +949,21 @@
         "research/scripts/render_trajectory.py"
       ],
       "summary": "Flight land-video-studio-v2 landed 15051874 touching zones [research/scripts/extract_replay_feed.py, research/scripts/render_trajectory.py]"
+    },
+    {
+      "id": "ntm-b4afa30099",
+      "ts": "2026-12-27T19:13:59.527Z",
+      "kind": "LANDED",
+      "flightId": "land-final-r4-g5-g8-g9",
+      "headSha": "539f4066fc99d56091003a67168f7ccae1ccf496",
+      "zones": [
+        "src/builtins.rs",
+        "src/regex_vm.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-final-r4-g5-g8-g9 landed 539f4066 touching zones [src/builtins.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
