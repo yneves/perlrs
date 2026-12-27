@@ -27256,7 +27256,15 @@ impl Vm {
         let same_len_bytes = repl_v.is_some() && repl_len == slice_len;
         let mut repl_heap_owned: Option<String> = None;
         if repl_v.is_some() && !same_len_bytes {
-            let mut ns = String::with_capacity(s.len() - slice_len + repl_len);
+            let new_len = s
+                .len()
+                .saturating_sub(slice_len)
+                .checked_add(repl_len)
+                .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+            self.check_str_budget(new_len)?;
+            let mut ns = String::new();
+            ns.try_reserve(new_len)
+                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
             ns.push_str(&s[..start]);
             ns.push_str(repl_str);
             ns.push_str(&s[end..]);

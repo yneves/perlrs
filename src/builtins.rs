@@ -14802,9 +14802,26 @@ fn decode_one_perl_utf8(vm: &mut Vm, bytes: &[u8], pos: &mut usize) -> Option<u6
 #[inline(never)]
 fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> VmResult<Vec<Value>> {
     let chars: Vec<char> = tmpl.chars().collect();
-    let data_chars: Vec<char> = data.chars().collect();
-    let char_bytes: Vec<u8> = data_chars.iter().map(|&c| (c as u32) as u8).collect();
-    let ext_utf8 = if data.contains(EXT_UTF8_PREFIX) {
+    let byte_only_ascii = data.is_ascii()
+        && tmpl
+            .bytes()
+            .all(|b| matches!(b, b'H' | b'h' | b'B' | b'b' | b'*' | b'0'..=b'9' | b' ' | b'\t' | b'\n'));
+    let data_chars_owned: Vec<char> = if byte_only_ascii {
+        Vec::new()
+    } else {
+        data.chars().collect()
+    };
+    let char_bytes_owned: Vec<u8> = if byte_only_ascii {
+        Vec::new()
+    } else {
+        data_chars_owned.iter().map(|&c| (c as u32) as u8).collect()
+    };
+    let char_bytes: &[u8] = if byte_only_ascii {
+        data.as_bytes()
+    } else {
+        &char_bytes_owned
+    };
+    let ext_utf8 = if !byte_only_ascii && data.contains(EXT_UTF8_PREFIX) {
         Some(decode_extended_utf8_sentinels(data))
     } else {
         None
@@ -14814,7 +14831,7 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
     let mut pos = 0usize;
     let starts_u = pack_template_starts_with_u(&chars);
     let mut u0_mode = is_cur_bytes_mode(vm)
-        && (data_is_utf8 || data.chars().any(|c| (c as u32) > 0xFF));
+        && (data_is_utf8 || (!byte_only_ascii && data.chars().any(|c| (c as u32) > 0xFF)));
     let mut c0_mode = !u0_mode && !starts_u;
     let mut explicit_c0 = false;
     let mut warned_comma = false;
@@ -14822,9 +14839,9 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
     perl_unpack_slice(
         vm,
         &chars,
-        &char_bytes,
+        char_bytes,
         utf8_bytes,
-        &data_chars,
+        &data_chars_owned,
         data_is_utf8,
         &mut pos,
         &mut u0_mode,

@@ -1398,6 +1398,28 @@ fn final_r4_regex_set_flat_chain_budget_sinks_and_glob_recursion_g5_g8_g9() {
         );
     }
 
+    // Also verify `--hardened` (taint_mode == 0, exercising `try_fast_substr`) rejects substr growth > 16 MiB.
+    for (label, code) in [
+        (
+            "hardened_substr_4arg",
+            r#"my $s = "a" x 10000000; substr($s, 0, 0, "b" x 10000000); print length($s);"#,
+        ),
+        (
+            "hardened_substr_lvalue",
+            r#"my $s = "a" x 10000000; substr($s, 0, 0) = "b" x 10000000; print length($s);"#,
+        ),
+    ] {
+        let mut cfg = RunConfig::hardened().with_eval(code);
+        cfg.taint_mode = 0;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_ne!(run.exit_code, 0, "{label} must fail under 16 MiB hardened str budget");
+        assert!(
+            run.stderr.contains("Out of memory during string extend"),
+            "{label} unexpected stderr: {}",
+            run.stderr
+        );
+    }
+
     // G9(1): deeply nested glob braces must not overflow native stack.
     {
         let code = r#"my $g = ("{" x 60000) . "a" . ("}" x 60000); my @x = glob($g); print "GLOB_OK\n";"#;
