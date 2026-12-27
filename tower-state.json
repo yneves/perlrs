@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:28:06.561Z",
-  "seq": 213,
+  "updatedAt": "2026-12-27T14:28:09.862Z",
+  "seq": 214,
   "clearances": [
     {
       "id": "clr-bbe426e40b9e",
@@ -126,26 +126,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:34:24.147Z",
       "expiresAtMs": 1798382064147,
-      "missionId": null
-    },
-    {
-      "id": "clr-83845c9ea1e4",
-      "flightId": "fix-cls-r3",
-      "flightName": "fix-cls-r3",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "web/index.html",
-        "web/style.css"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:27:41.522Z",
-      "initialAcquiredAtMs": 1798381661522,
-      "renewCount": 0,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:32:41.522Z",
-      "expiresAtMs": 1798381961522,
       "missionId": null
     },
     {
