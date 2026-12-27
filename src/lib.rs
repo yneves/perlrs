@@ -1,16 +1,24 @@
+use std::sync::Arc;
+
 pub use perlrs_compiler::compiler;
 pub use perlrs_core::{bytecode, gc, intern, jit, regex_engine, regex_vm, value};
 pub use perlrs_frontend::{ast, lexer, parser};
-pub use perlrs_sys::{perlfunc_ext, platform};
+pub use perlrs_sys::{perlfunc_ext, platform, sysops};
 pub use perlrs_vm::{builtins, vm};
 pub mod cli;
 pub mod stdlib;
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod wasm;
 
-pub use cli::{execute_captured, execute_cli, CapturedRun, RunConfig};
+pub use cli::{
+    actual_hash_name, execute, execute_captured, execute_captured_with_config, execute_cli,
+    hardened_resource_budget, sandboxed_resource_budget, should_auto_enable_taint, CapturedRun,
+    RunConfig, HARDENED_MAX_HEAP_BYTES, SANDBOXED_MAX_HEAP_BYTES,
+};
 pub use gc::{GcId, GcStats, Heap, HeapObj};
 pub use intern::{Interner, SymId};
+pub use perlrs_sys::sysops::{DenyAllSysOps, HostSysOps, RestrictedSysOps, SysOps};
+pub use perlrs_vm::vm::ResourceBudget;
 pub use value::Value;
 
 /// Wrapper around `perlrs_vm::vm::Vm` that automatically registers runtime hooks on construction.
@@ -21,6 +29,41 @@ impl Vm {
     pub fn new() -> Self {
         stdlib::ensure_hooks();
         Self(vm::Vm::new())
+    }
+
+    /// Construct a fail-closed hardened VM (`DenyAllSysOps`, conservative `ResourceBudget`,
+    /// capped heap bytes, JIT disabled, and taint mode enabled).
+    pub fn hardened() -> Self {
+        let mut vm = Self::new();
+        vm.0.set_sysops(Arc::new(DenyAllSysOps));
+        vm.0.budget = hardened_resource_budget();
+        vm.0.heap.max_heap_bytes = HARDENED_MAX_HEAP_BYTES;
+        vm.0.disable_jit = true;
+        vm.0.taint_mode = 1;
+        vm
+    }
+
+    /// Construct a restricted VM (`RestrictedSysOps`, conservative `ResourceBudget`,
+    /// capped heap bytes, and JIT disabled).
+    pub fn restricted() -> Self {
+        let mut vm = Self::new();
+        vm.0.set_sysops(Arc::new(RestrictedSysOps));
+        vm.0.budget = hardened_resource_budget();
+        vm.0.heap.max_heap_bytes = HARDENED_MAX_HEAP_BYTES;
+        vm.0.disable_jit = true;
+        vm
+    }
+
+    /// Replace the OS capability provider (`SysOps`) used by this VM.
+    pub fn with_sysops(mut self, sysops: Arc<dyn SysOps>) -> Self {
+        self.0.set_sysops(sysops);
+        self
+    }
+
+    /// Override the [`ResourceBudget`] enforced by this VM.
+    pub fn with_budget(mut self, budget: ResourceBudget) -> Self {
+        self.0.budget = budget;
+        self
     }
 }
 
@@ -62,5 +105,17 @@ pub fn eval_capture(source: &str) -> Result<(String, i32, GcStats), String> {
                 Err(e)
             }
         }
+    }
+}
+
+/// Execute a Perl 5 snippet under [`RunConfig::hardened()`] defaults
+/// (`DenyAllSysOps`, conservative [`ResourceBudget`], capped heap, JIT disabled, taint enabled).
+pub fn eval_capture_hardened(source: &str) -> Result<(String, i32, GcStats), String> {
+    let cfg = RunConfig::hardened().with_eval(source);
+    let run = execute(cfg, b"");
+    if run.exit_code == 0 || run.stderr.is_empty() {
+        Ok((run.stdout, run.exit_code, run.stats))
+    } else {
+        Err(run.stderr)
     }
 }

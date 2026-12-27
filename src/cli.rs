@@ -1,5 +1,9 @@
+#![forbid(unsafe_code)]
+
+use std::fmt;
 use std::fs;
-use std::sync::OnceLock;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use crate::bytecode::disassemble;
 use crate::compiler::Compiler;
@@ -7,7 +11,75 @@ use crate::gc::GcStats;
 use crate::intern::{Interner, SymId};
 use crate::parser::Parser;
 use crate::stdlib;
-use crate::vm::Vm;
+use crate::sysops::{DenyAllSysOps, HostSysOps, RestrictedSysOps, SysOps};
+use crate::vm::{ResourceBudget, Vm};
+
+/// Conservative execution step limit used by hardened and sandboxed configs.
+pub const HARDENED_MAX_STEPS: u64 = 10_000_000;
+/// Conservative string allocation byte limit (16 MiB) used by hardened and sandboxed configs.
+pub const HARDENED_MAX_STR_BYTES: usize = 16 * 1024 * 1024;
+/// Conservative array length limit (1,000,000 elements) used by hardened and sandboxed configs.
+pub const HARDENED_MAX_ARR_LEN: usize = 1_000_000;
+/// Conservative call-depth limit used by hardened and sandboxed configs.
+pub const HARDENED_MAX_DEPTH: usize = 256;
+/// Conservative thread limit used by hardened configs.
+pub const HARDENED_MAX_THREADS: usize = 4;
+/// Conservative output byte limit (16 MiB) used by hardened configs.
+pub const HARDENED_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Conservative heap byte limit (64 MiB) used by hardened configs.
+pub const HARDENED_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
+/// Conservative heap byte limit (32 MiB) used by pure-compute sandboxed configs.
+pub const SANDBOXED_MAX_HEAP_BYTES: usize = 32 * 1024 * 1024;
+
+/// Returns the conservative [`ResourceBudget`] used by hardened configurations.
+#[inline]
+pub fn hardened_resource_budget() -> ResourceBudget {
+    ResourceBudget {
+        max_steps: HARDENED_MAX_STEPS,
+        max_str_bytes: HARDENED_MAX_STR_BYTES,
+        max_arr_len: HARDENED_MAX_ARR_LEN,
+        max_depth: HARDENED_MAX_DEPTH,
+        max_threads: HARDENED_MAX_THREADS,
+        max_output_bytes: HARDENED_MAX_OUTPUT_BYTES,
+    }
+}
+
+/// Returns the conservative [`ResourceBudget`] used by pure-compute sandboxed configurations.
+#[inline]
+pub fn sandboxed_resource_budget() -> ResourceBudget {
+    ResourceBudget {
+        max_steps: HARDENED_MAX_STEPS,
+        max_str_bytes: HARDENED_MAX_STR_BYTES,
+        max_arr_len: HARDENED_MAX_ARR_LEN,
+        max_depth: HARDENED_MAX_DEPTH,
+        max_threads: 0,
+        max_output_bytes: 4 * 1024 * 1024,
+    }
+}
+
+/// Returns `true` when effective UID/GID differs from real UID/GID (setuid/setgid),
+/// matching Perl 5 (`perlsec`) automatic taint-mode activation.
+#[inline]
+pub const fn should_auto_enable_taint(uid: u32, euid: u32, gid: u32, egid: u32) -> bool {
+    euid != uid || egid != gid
+}
+
+#[inline]
+fn detect_setuid_setgid_taint() -> bool {
+    should_auto_enable_taint(
+        crate::platform::os_getuid(),
+        crate::platform::os_geteuid(),
+        crate::platform::os_getgid(),
+        crate::platform::os_getegid(),
+    )
+}
+
+/// Returns the name of the real seeded hash function used by `PerlHash`
+/// (CSPRNG-seeded `hash_bytes_fast` initialized from OS entropy + `RandomState`).
+#[inline]
+pub const fn actual_hash_name() -> &'static str {
+    "SEEDED_FASTHASH_RANDOMSTATE"
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HashSeedConfig {
@@ -37,7 +109,7 @@ pub enum DebuggerSpec {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct RunConfig {
     pub eval_exprs: Vec<String>,
     pub script_path: Option<String>,
@@ -73,12 +145,193 @@ pub struct RunConfig {
     pub version_query: Option<String>,
     pub gc_stats: bool,
     pub disasm: bool,
+    pub disable_jit: bool,
+    pub hardened: bool,
+    pub sysops: Arc<dyn SysOps>,
+    pub budget: ResourceBudget,
+    pub max_heap_bytes: usize,
     pub debug_flags: u32,
     pub debug_switch_seen: bool,
     pub perl5db_code: Option<String>,
 }
 
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            eval_exprs: Vec::new(),
+            script_path: None,
+            script_args: Vec::new(),
+            loop_n: false,
+            loop_p: false,
+            autosplit: false,
+            field_sep: None,
+            line_end: false,
+            irs_override: None,
+            ors_override: None,
+            inplace_ext: None,
+            extract_script: None,
+            inc_dirs: Vec::new(),
+            env_inc_dirs: Vec::new(),
+            preload_mods: Vec::new(),
+            debugger: None,
+            debugger_from_shebang: false,
+            debugger_threaded: false,
+            warnings: false,
+            warnings_all: false,
+            warnings_none: false,
+            taint_mode: 0,
+            unicode_flags: None,
+            unicode_raw: None,
+            check_only: false,
+            switch_vars: false,
+            search_path: false,
+            enable_features: false,
+            show_help: false,
+            show_version: false,
+            show_version_long: false,
+            version_query: None,
+            gc_stats: false,
+            disasm: false,
+            disable_jit: false,
+            hardened: false,
+            sysops: Arc::new(HostSysOps),
+            budget: ResourceBudget::default(),
+            max_heap_bytes: 0,
+            debug_flags: 0,
+            debug_switch_seen: false,
+            perl5db_code: None,
+        }
+    }
+}
+
+impl fmt::Debug for RunConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunConfig")
+            .field("eval_exprs", &self.eval_exprs)
+            .field("script_path", &self.script_path)
+            .field("script_args", &self.script_args)
+            .field("loop_n", &self.loop_n)
+            .field("loop_p", &self.loop_p)
+            .field("autosplit", &self.autosplit)
+            .field("field_sep", &self.field_sep)
+            .field("line_end", &self.line_end)
+            .field("irs_override", &self.irs_override)
+            .field("ors_override", &self.ors_override)
+            .field("inplace_ext", &self.inplace_ext)
+            .field("extract_script", &self.extract_script)
+            .field("inc_dirs", &self.inc_dirs)
+            .field("env_inc_dirs", &self.env_inc_dirs)
+            .field("preload_mods", &self.preload_mods)
+            .field("debugger", &self.debugger)
+            .field("debugger_from_shebang", &self.debugger_from_shebang)
+            .field("debugger_threaded", &self.debugger_threaded)
+            .field("warnings", &self.warnings)
+            .field("warnings_all", &self.warnings_all)
+            .field("warnings_none", &self.warnings_none)
+            .field("taint_mode", &self.taint_mode)
+            .field("unicode_flags", &self.unicode_flags)
+            .field("unicode_raw", &self.unicode_raw)
+            .field("check_only", &self.check_only)
+            .field("switch_vars", &self.switch_vars)
+            .field("search_path", &self.search_path)
+            .field("enable_features", &self.enable_features)
+            .field("show_help", &self.show_help)
+            .field("show_version", &self.show_version)
+            .field("show_version_long", &self.show_version_long)
+            .field("version_query", &self.version_query)
+            .field("gc_stats", &self.gc_stats)
+            .field("disasm", &self.disasm)
+            .field("disable_jit", &self.disable_jit)
+            .field("hardened", &self.hardened)
+            .field("sysops", &"<dyn SysOps>")
+            .field("budget", &self.budget)
+            .field("max_heap_bytes", &self.max_heap_bytes)
+            .field("debug_flags", &self.debug_flags)
+            .field("debug_switch_seen", &self.debug_switch_seen)
+            .field("perl5db_code", &self.perl5db_code)
+            .finish()
+    }
+}
+
 impl RunConfig {
+    /// Fail-closed hardened library configuration: `DenyAllSysOps`, conservative
+    /// [`ResourceBudget`], capped heap bytes, JIT disabled, and taint mode enabled.
+    pub fn hardened() -> Self {
+        Self {
+            sysops: Arc::new(DenyAllSysOps),
+            budget: hardened_resource_budget(),
+            max_heap_bytes: HARDENED_MAX_HEAP_BYTES,
+            disable_jit: true,
+            hardened: true,
+            taint_mode: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Pure-compute sandboxed configuration: `DenyAllSysOps`, strict [`ResourceBudget`],
+    /// 32 MiB heap cap, JIT disabled, and taint mode enabled.
+    pub fn sandboxed() -> Self {
+        Self {
+            sysops: Arc::new(DenyAllSysOps),
+            budget: sandboxed_resource_budget(),
+            max_heap_bytes: SANDBOXED_MAX_HEAP_BYTES,
+            disable_jit: true,
+            hardened: true,
+            taint_mode: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Hardened CLI-style configuration: `RestrictedSysOps` (allows normal FS/env/net
+    /// while denying `fork`/`exec`/`syscall`/`ioctl`/IPC/`chroot`/`chown`), conservative
+    /// [`ResourceBudget`], 64 MiB heap cap, and JIT disabled.
+    pub fn restricted() -> Self {
+        Self {
+            sysops: Arc::new(RestrictedSysOps),
+            budget: hardened_resource_budget(),
+            max_heap_bytes: HARDENED_MAX_HEAP_BYTES,
+            disable_jit: true,
+            hardened: true,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub fn with_sysops(mut self, sysops: Arc<dyn SysOps>) -> Self {
+        self.sysops = sysops;
+        self
+    }
+
+    #[inline]
+    pub fn with_budget(mut self, budget: ResourceBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    #[inline]
+    pub fn with_max_heap_bytes(mut self, max_heap_bytes: usize) -> Self {
+        self.max_heap_bytes = max_heap_bytes;
+        self
+    }
+
+    #[inline]
+    pub fn with_taint_mode(mut self, taint_mode: i8) -> Self {
+        self.taint_mode = taint_mode;
+        self
+    }
+
+    #[inline]
+    pub fn with_no_jit(mut self, disable_jit: bool) -> Self {
+        self.disable_jit = disable_jit;
+        self
+    }
+
+    #[inline]
+    pub fn with_eval(mut self, expr: impl Into<String>) -> Self {
+        self.eval_exprs.push(expr.into());
+        self
+    }
+
     pub fn parse(args: &[String]) -> Result<Self, String> {
         Self::parse_inner(args, None, false, None, false)
     }
@@ -103,15 +356,11 @@ impl RunConfig {
                 i += 1;
                 break;
             }
-            if !in_shebang && !in_perl5opt && arg == "--gc-stats" {
-                cfg.gc_stats = true;
-                i += 1;
-                continue;
-            }
-            if !in_shebang && !in_perl5opt && arg == "--disasm" {
-                cfg.disasm = true;
-                i += 1;
-                continue;
+            if !in_shebang && !in_perl5opt && arg.starts_with("--") && arg.len() > 2 {
+                if parse_long_switch_cold(&mut cfg, arg, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
             }
             if arg == "-" || !arg.starts_with('-') {
                 if in_perl5opt {
@@ -483,6 +732,143 @@ impl RunConfig {
 
 #[cold]
 #[inline(never)]
+fn parse_long_flag_u64(
+    flag: &str,
+    inline_val: Option<&str>,
+    args: &[String],
+    i: &mut usize,
+) -> Result<u64, String> {
+    let raw = match inline_val {
+        Some(v) => v,
+        None => {
+            *i += 1;
+            if *i >= args.len() {
+                return Err(format!("Missing argument to {}", flag));
+            }
+            args[*i].as_str()
+        }
+    };
+    raw.parse::<u64>()
+        .map_err(|_| format!("Invalid value '{}' for {}", raw, flag))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_long_flag_usize(
+    flag: &str,
+    inline_val: Option<&str>,
+    args: &[String],
+    i: &mut usize,
+) -> Result<usize, String> {
+    let raw = match inline_val {
+        Some(v) => v,
+        None => {
+            *i += 1;
+            if *i >= args.len() {
+                return Err(format!("Missing argument to {}", flag));
+            }
+            args[*i].as_str()
+        }
+    };
+    raw.parse::<usize>()
+        .map_err(|_| format!("Invalid value '{}' for {}", raw, flag))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_long_switch_cold(
+    cfg: &mut RunConfig,
+    arg: &str,
+    args: &[String],
+    i: &mut usize,
+) -> Result<bool, String> {
+    match arg {
+        "--gc-stats" => {
+            cfg.gc_stats = true;
+            return Ok(true);
+        }
+        "--disasm" => {
+            cfg.disasm = true;
+            return Ok(true);
+        }
+        "--no-jit" => {
+            cfg.disable_jit = true;
+            return Ok(true);
+        }
+        "--hardened" => {
+            cfg.hardened = true;
+            cfg.disable_jit = true;
+            cfg.sysops = Arc::new(RestrictedSysOps);
+            let hb = hardened_resource_budget();
+            cfg.budget.max_steps = cfg.budget.max_steps.min(hb.max_steps);
+            cfg.budget.max_str_bytes = cfg.budget.max_str_bytes.min(hb.max_str_bytes);
+            cfg.budget.max_arr_len = cfg.budget.max_arr_len.min(hb.max_arr_len);
+            cfg.budget.max_depth = cfg.budget.max_depth.min(hb.max_depth);
+            cfg.budget.max_threads = cfg.budget.max_threads.min(hb.max_threads);
+            cfg.budget.max_output_bytes = cfg.budget.max_output_bytes.min(hb.max_output_bytes);
+            cfg.max_heap_bytes = if cfg.max_heap_bytes == 0 {
+                HARDENED_MAX_HEAP_BYTES
+            } else {
+                cfg.max_heap_bytes.min(HARDENED_MAX_HEAP_BYTES)
+            };
+            return Ok(true);
+        }
+        "--sandboxed" => {
+            cfg.hardened = true;
+            cfg.disable_jit = true;
+            cfg.sysops = Arc::new(DenyAllSysOps);
+            if cfg.taint_mode <= 0 {
+                cfg.taint_mode = 1;
+            }
+            let sb = sandboxed_resource_budget();
+            cfg.budget.max_steps = cfg.budget.max_steps.min(sb.max_steps);
+            cfg.budget.max_str_bytes = cfg.budget.max_str_bytes.min(sb.max_str_bytes);
+            cfg.budget.max_arr_len = cfg.budget.max_arr_len.min(sb.max_arr_len);
+            cfg.budget.max_depth = cfg.budget.max_depth.min(sb.max_depth);
+            cfg.budget.max_threads = cfg.budget.max_threads.min(sb.max_threads);
+            cfg.budget.max_output_bytes = cfg.budget.max_output_bytes.min(sb.max_output_bytes);
+            cfg.max_heap_bytes = if cfg.max_heap_bytes == 0 {
+                SANDBOXED_MAX_HEAP_BYTES
+            } else {
+                cfg.max_heap_bytes.min(SANDBOXED_MAX_HEAP_BYTES)
+            };
+            return Ok(true);
+        }
+        _ => {}
+    }
+
+    let (flag, inline_val) = match arg.split_once('=') {
+        Some((f, v)) => (f, Some(v)),
+        None => (arg, None),
+    };
+    match flag {
+        "--max-steps" => {
+            cfg.budget.max_steps = parse_long_flag_u64("--max-steps", inline_val, args, i)?;
+            Ok(true)
+        }
+        "--max-str-bytes" => {
+            cfg.budget.max_str_bytes =
+                parse_long_flag_usize("--max-str-bytes", inline_val, args, i)?;
+            Ok(true)
+        }
+        "--max-arr-len" => {
+            cfg.budget.max_arr_len = parse_long_flag_usize("--max-arr-len", inline_val, args, i)?;
+            Ok(true)
+        }
+        "--max-depth" => {
+            cfg.budget.max_depth = parse_long_flag_usize("--max-depth", inline_val, args, i)?;
+            Ok(true)
+        }
+        "--max-heap-bytes" => {
+            cfg.max_heap_bytes = parse_long_flag_usize("--max-heap-bytes", inline_val, args, i)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn parse_rare_switch_cold(
     cfg: &mut RunConfig,
@@ -757,7 +1143,9 @@ fn read_non_eval_source_cold(
             } else {
                 p.clone()
             };
-            let bytes = fs::read(&resolved)
+            let bytes = cfg
+                .sysops
+                .read_file(Path::new(&resolved))
                 .map_err(|e| format!("Can't open perl script \"{}\": {}", resolved, e))?;
             let s = crate::vm::decode_perl_source_bytes(&bytes);
             Ok((s, resolved))
@@ -843,7 +1231,8 @@ fn finalize_source_cold(
         };
         body = body[start..].to_owned();
         if !xdir.is_empty() {
-            std::env::set_current_dir(xdir)
+            cfg.sysops
+                .set_current_dir(Path::new(xdir))
                 .map_err(|e| format!("Can't chdir to {}: {}", xdir, e))?;
         }
     }
@@ -1505,6 +1894,11 @@ fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> 
 
 #[inline(never)]
 fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
+    // 0. Perl 5 (perlsec): auto-enable fatal taint mode when running setuid/setgid.
+    if cfg.taint_mode <= 0 && detect_setuid_setgid_taint() {
+        cfg.taint_mode = 1;
+    }
+
     // 1. PERL5OPT (ignored when -T or -t taint mode is active on CLI;
     //    processed before PERL_UNICODE so PERL5OPT -C overrides PERL_UNICODE)
     if cfg.taint_mode == 0 && std::env::var_os("PERL5OPT").is_some() {
@@ -1696,7 +2090,7 @@ pub fn active_hash_seed_config() -> &'static HashSeedConfig {
 #[inline(never)]
 fn emit_hash_seed_debug() {
     let cfg = active_hash_seed_config();
-    eprintln!("HASH_FUNCTION = SIPHASH_1_3");
+    eprintln!("HASH_FUNCTION = {}", actual_hash_name());
     eprintln!("HASH_SEED = 0x{}", cfg.seed_hex);
     eprintln!("PERTURB_KEYS = {} ({})", cfg.perturb_mode, cfg.mode_name);
 }
@@ -1733,7 +2127,15 @@ fn format_help_output() -> String {
         "  -w                    enable many useful warnings\n",
         "  -W                    enable all warnings\n",
         "  -x[directory]         ignore text before #!perl line (optionally cd to directory)\n",
-        "  -X                    disable all warnings\n\n"
+        "  -X                    disable all warnings\n",
+        "  --no-jit              disable JIT loop compilation\n",
+        "  --hardened            run with RestrictedSysOps, conservative budgets, and no JIT\n",
+        "  --sandboxed           run with DenyAllSysOps, strict budgets, taint mode, and no JIT\n",
+        "  --max-steps=N         maximum VM execution steps\n",
+        "  --max-str-bytes=N     maximum single string size in bytes\n",
+        "  --max-arr-len=N       maximum array length in elements\n",
+        "  --max-depth=N         maximum call recursion depth\n",
+        "  --max-heap-bytes=N    maximum VM heap bytes (0 = unlimited)\n\n"
     )
     .to_owned()
 }
@@ -1926,6 +2328,20 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
 
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     vm.main_file_name = cfg.script_path.clone().unwrap_or_else(|| "-e".to_owned());
+    vm.set_sysops(cfg.sysops.clone());
+    vm.budget = cfg.budget.clone();
+    if cfg.disable_jit {
+        vm.disable_jit = true;
+    }
+    if cfg.max_heap_bytes != 0 {
+        vm.heap.max_heap_bytes = cfg.max_heap_bytes;
+    }
+    if cfg.budget.max_output_bytes != usize::MAX {
+        vm.max_output_bytes = Some(match vm.max_output_bytes {
+            Some(existing) => existing.min(cfg.budget.max_output_bytes),
+            None => cfg.budget.max_output_bytes,
+        });
+    }
     let has_rare = cfg.switch_vars
         || cfg.taint_mode != 0
         || !cfg.env_inc_dirs.is_empty()
@@ -2506,8 +2922,7 @@ pub fn execute_captured(
     stdin: &[u8],
     max_output_bytes: Option<usize>,
 ) -> CapturedRun {
-    stdlib::ensure_hooks();
-    let mut cfg = match RunConfig::parse(args) {
+    let cfg = match RunConfig::parse(args) {
         Ok(c) => c,
         Err(e) => {
             return CapturedRun {
@@ -2517,6 +2932,30 @@ pub fn execute_captured(
             };
         }
     };
+    execute_captured_with_config(cfg, stdin, max_output_bytes)
+}
+
+/// Executes a pre-built [`RunConfig`] (such as [`RunConfig::hardened()`],
+/// [`RunConfig::sandboxed()`], or [`RunConfig::restricted()`]) fully in-memory.
+#[cold]
+#[inline(never)]
+pub fn execute(cfg: RunConfig, stdin: &[u8]) -> CapturedRun {
+    execute_captured_with_config(cfg, stdin, None)
+}
+
+/// Executes a pre-built [`RunConfig`] fully in-memory with an optional output byte cap.
+#[cold]
+#[inline(never)]
+pub fn execute_captured_with_config(
+    mut cfg: RunConfig,
+    stdin: &[u8],
+    max_output_bytes: Option<usize>,
+) -> CapturedRun {
+    stdlib::ensure_hooks();
+    if cfg.taint_mode <= 0 && detect_setuid_setgid_taint() {
+        cfg.taint_mode = 1;
+        cfg.env_inc_dirs.clear();
+    }
 
     if cfg.show_help {
         return CapturedRun {
@@ -2925,7 +3364,9 @@ fn apply_taint_startup_cold(vm: &mut Vm, taint_mode: i8, switch_syms: &[SymId]) 
     // `Scalar::Util::tainted($^X)` sees a tainted `$^X` even on first access.
     let caret_x = vm.interner.intern("^X");
     if !vm.get_global_scalar(SymId::MAIN, caret_x).is_defined(&vm.heap) {
-        let exe = std::env::current_exe()
+        let exe = vm
+            .sysops
+            .current_exe()
             .ok()
             .and_then(|p| p.to_str().map(|s| s.to_owned()))
             .unwrap_or_else(|| "perlrs".to_owned());
@@ -3992,5 +4433,227 @@ mod tests {
         let err_eval = "Unknown regexp modifier \"/k\" at (eval 1) line 1, at end of line";
         let out_eval = format_run_error(err_eval, "foo.pl");
         assert_eq!(out_eval, format!("{err_eval}\n"));
+    }
+
+    #[test]
+    fn sec12_setuid_auto_taint_and_actual_hash_name() {
+        assert!(!should_auto_enable_taint(1000, 1000, 1000, 1000));
+        assert!(should_auto_enable_taint(1000, 0, 1000, 1000));
+        assert!(should_auto_enable_taint(1000, 1000, 1000, 0));
+        assert!(should_auto_enable_taint(1000, 500, 1000, 500));
+
+        let name = actual_hash_name();
+        assert!(!name.is_empty());
+        assert!(
+            name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "hash name must be valid \\w+ identifier: {name}"
+        );
+        assert!(name.contains("SEEDED"));
+    }
+
+    #[test]
+    fn sec12_cli_hardening_and_budget_flags_parse_and_wire_into_vm() {
+        let args: Vec<String> = vec![
+            "--no-jit",
+            "--max-steps",
+            "12345",
+            "--max-str-bytes=2048",
+            "--max-arr-len",
+            "64",
+            "--max-depth=32",
+            "--max-heap-bytes=1048576",
+            "-e",
+            "1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cfg = RunConfig::parse(&args).expect("parse budget flags");
+        assert!(cfg.disable_jit);
+        assert_eq!(cfg.budget.max_steps, 12345);
+        assert_eq!(cfg.budget.max_str_bytes, 2048);
+        assert_eq!(cfg.budget.max_arr_len, 64);
+        assert_eq!(cfg.budget.max_depth, 32);
+        assert_eq!(cfg.max_heap_bytes, 1_048_576);
+
+        let mut vm = Vm::new();
+        apply_config_to_vm(&mut vm, &cfg).expect("apply_config_to_vm");
+        assert!(vm.disable_jit);
+        assert_eq!(vm.budget.max_steps, 12345);
+        assert_eq!(vm.budget.max_str_bytes, 2048);
+        assert_eq!(vm.budget.max_arr_len, 64);
+        assert_eq!(vm.budget.max_depth, 32);
+        assert_eq!(vm.heap.max_heap_bytes, 1_048_576);
+
+        // Order independence: tighter --max-* before --hardened is preserved
+        let tight_before: Vec<String> = vec!["--max-arr-len=32", "--hardened", "-e", "1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfg_tb = RunConfig::parse(&tight_before).expect("parse tight before hardened");
+        assert!(cfg_tb.hardened);
+        assert!(cfg_tb.disable_jit);
+        assert_eq!(cfg_tb.budget.max_arr_len, 32);
+        assert_eq!(cfg_tb.max_heap_bytes, HARDENED_MAX_HEAP_BYTES);
+
+        // Invalid / missing values fail cleanly
+        for bad in [
+            vec!["--max-steps"],
+            vec!["--max-steps=abc"],
+            vec!["--max-str-bytes=-5"],
+            vec!["--max-arr-len"],
+            vec!["--max-depth=notanumber"],
+            vec!["--max-heap-bytes"],
+        ] {
+            let v: Vec<String> = bad.into_iter().map(String::from).collect();
+            assert!(RunConfig::parse(&v).is_err(), "expected error for {v:?}");
+        }
+
+        // Hardening/budget long flags must be rejected in PERL5OPT
+        for opt in [
+            "--no-jit",
+            "--hardened",
+            "--sandboxed",
+            "--max-steps=10",
+            "--max-heap-bytes=10",
+        ] {
+            let mut c = RunConfig::default();
+            assert!(
+                apply_perl5opt_str(&mut c, opt).is_err(),
+                "PERL5OPT={opt:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sec12_hardened_sandboxed_restricted_and_budget_enforcement() {
+        // 1. RunConfig::hardened() executes pure compute and denies host env & FS via DenyAllSysOps
+        let h_ok = execute(
+            RunConfig::hardened()
+                .with_eval(r#"my $s = 0; $s += $_ for 1..10; print "$s:${^TAINT}""#),
+            b"",
+        );
+        assert_eq!(h_ok.exit_code, 0, "stderr={:?}", h_ok.stderr);
+        assert_eq!(h_ok.stdout, "55:1");
+
+        let h_deny_env_and_do = execute(
+            RunConfig::hardened().with_eval(
+                r#"my $n = scalar(keys %ENV); my $d = defined(do "/etc/hosts") ? 1 : 0; print "$n:$d""#,
+            ),
+            b"",
+        );
+        assert_eq!(
+            h_deny_env_and_do.exit_code, 0,
+            "stderr={:?}",
+            h_deny_env_and_do.stderr
+        );
+        assert_eq!(
+            h_deny_env_and_do.stdout, "0:0",
+            "hardened() must deny host %ENV and do() file reads via DenyAllSysOps"
+        );
+
+        // 2. RunConfig::sandboxed() denies reading host script files via cfg.sysops
+        let mut sb_script = RunConfig::sandboxed();
+        sb_script.script_path = Some("/etc/hosts".to_owned());
+        let sb_deny = execute(sb_script, b"");
+        assert_ne!(sb_deny.exit_code, 0);
+        assert!(
+            sb_deny.stderr.contains("Operation not permitted"),
+            "sandboxed() must reject host script read: stderr={:?}",
+            sb_deny.stderr
+        );
+
+        // 3. CLI --hardened and RunConfig::restricted() use RestrictedSysOps (deny command_spawn in qx)
+        let cli_hardened = execute_captured(
+            &[
+                "--hardened".to_owned(),
+                "-e".to_owned(),
+                r#"my $out = `echo should_not_run`; print "DEF:", (defined($out) ? 1 : 0)"#
+                    .to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(cli_hardened.exit_code, 0, "stderr={:?}", cli_hardened.stderr);
+        assert_eq!(cli_hardened.stdout, "DEF:0");
+
+        let restricted_res = execute(
+            RunConfig::restricted()
+                .with_eval(r#"my $out = `echo should_not_run`; print "DEF:", (defined($out) ? 1 : 0)"#),
+            b"",
+        );
+        assert_eq!(restricted_res.exit_code, 0, "stderr={:?}", restricted_res.stderr);
+        assert_eq!(restricted_res.stdout, "DEF:0");
+
+        // 4. --max-arr-len enforces array budget in VM
+        let arr_oom = execute_captured(
+            &[
+                "--max-arr-len=8".to_owned(),
+                "-e".to_owned(),
+                "my @a; $a[100] = 1; print 'nope'".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_ne!(arr_oom.exit_code, 0);
+        assert!(
+            arr_oom.stderr.contains("Out of memory during array extend"),
+            "stderr={:?}",
+            arr_oom.stderr
+        );
+
+        // 5. --max-str-bytes wires into Vm::budget and check_str_budget rejects oversize requests
+        let str_cfg = RunConfig::parse(&[
+            "--max-str-bytes=32".to_owned(),
+            "-e".to_owned(),
+            "1".to_owned(),
+        ])
+        .expect("parse --max-str-bytes");
+        let mut str_vm = Vm::new();
+        apply_config_to_vm(&mut str_vm, &str_cfg).expect("apply --max-str-bytes");
+        assert!(str_vm.check_str_budget(32).is_ok());
+        assert!(str_vm.check_str_budget(33).is_err());
+
+        // 5b. Top-level lib API re-exports (Vm::hardened, Vm::restricted, eval_capture_hardened)
+        let (out_h, code_h, _) =
+            crate::eval_capture_hardened(r#"print 6 * 7, ":", ${^TAINT}"#).expect("hardened eval");
+        assert_eq!(code_h, 0);
+        assert_eq!(out_h, "42:1");
+        let vm_h = crate::Vm::hardened();
+        assert!(vm_h.disable_jit);
+        assert_eq!(vm_h.taint_mode, 1);
+        assert_eq!(vm_h.heap.max_heap_bytes, HARDENED_MAX_HEAP_BYTES);
+        assert_eq!(vm_h.budget.max_depth, HARDENED_MAX_DEPTH);
+
+        // 6. --no-jit executes hot loop cleanly with JIT disabled
+        let no_jit = execute_captured(
+            &[
+                "--no-jit".to_owned(),
+                "-e".to_owned(),
+                "my $s = 0; for (my $i = 0; $i < 500; $i++) { $s += $i } print $s".to_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        assert_eq!(no_jit.exit_code, 0, "stderr={:?}", no_jit.stderr);
+        assert_eq!(no_jit.stdout, "124750");
+
+        // 7. with_sysops + with_budget builder customization works
+        let custom_cfg = RunConfig::default()
+            .with_sysops(Arc::new(DenyAllSysOps))
+            .with_budget(ResourceBudget {
+                max_arr_len: 4,
+                ..ResourceBudget::default()
+            })
+            .with_max_heap_bytes(16 * 1024 * 1024)
+            .with_no_jit(true)
+            .with_eval("my @a; $a[50] = 1;");
+        let custom_res = execute(custom_cfg, b"");
+        assert_ne!(custom_res.exit_code, 0);
+        assert!(
+            custom_res.stderr.contains("Out of memory during array extend"),
+            "stderr={:?}",
+            custom_res.stderr
+        );
     }
 }
