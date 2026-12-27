@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:38:37.502Z",
-  "seq": 243,
+  "updatedAt": "2026-12-27T14:41:19.252Z",
+  "seq": 244,
   "clearances": [
-    {
-      "id": "clr-ed90183767e2",
-      "flightId": "sec-07",
-      "flightName": "sec-07",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "e40b1b611bb1d8044bcff6d6abb6b80f4433862d",
-      "zones": [
-        "src/gc.rs",
-        "src/intern.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:31:25.943Z",
-      "initialAcquiredAtMs": 1798381885943,
-      "renewCount": 1,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:47:36.995Z",
-      "expiresAtMs": 1798382856995,
-      "missionId": null
-    },
     {
       "id": "clr-63e61031a567",
       "flightId": "sec-08",
@@ -68,6 +48,26 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:47:45.499Z",
       "expiresAtMs": 1798382865499,
+      "missionId": null
+    },
+    {
+      "id": "clr-7e38aed8a690",
+      "flightId": "sec-07",
+      "flightName": "sec-07",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "e40b1b611bb1d8044bcff6d6abb6b80f4433862d",
+      "zones": [
+        "src/gc.rs",
+        "src/intern.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T14:41:19.252Z",
+      "initialAcquiredAtMs": 1798381885943,
+      "renewCount": 2,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T14:46:19.252Z",
+      "expiresAtMs": 1798382779252,
       "missionId": null
     }
   ],
