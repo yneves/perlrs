@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[path = "../../../src/ast.rs"]
 pub mod ast;
 #[path = "../../../src/lexer.rs"]

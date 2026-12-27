@@ -6576,7 +6576,6 @@ fn lexer_foldcase_char(c: char) -> String {
 }
 
 // Exact Perl 5.34.1 (Unicode 13.0) `_Perl_IDStart` ranges for code points >= 0x80 (628 ranges).
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static PERL_ID_START_RANGES: [(u32, u32); 628] = [
     (0x00AA, 0x00AA), (0x00B5, 0x00B5), (0x00BA, 0x00BA), (0x00C0, 0x00D6),
     (0x00D8, 0x00F6), (0x00F8, 0x02C1), (0x02C6, 0x02D1), (0x02E0, 0x02E4),
@@ -6738,7 +6737,6 @@ static PERL_ID_START_RANGES: [(u32, u32); 628] = [
 ];
 
 // Exact Perl 5.34.1 (Unicode 13.0) `_Perl_IDCont` ranges for code points >= 0x80 (733 ranges).
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static PERL_ID_CONT_RANGES: [(u32, u32); 733] = [
     (0x00AA, 0x00AA), (0x00B5, 0x00B5), (0x00BA, 0x00BA), (0x00C0, 0x00D6),
     (0x00D8, 0x00F6), (0x00F8, 0x02C1), (0x02C6, 0x02D1), (0x02E0, 0x02E4),
