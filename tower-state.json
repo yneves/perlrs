@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:06:01.458Z",
-  "seq": 182,
+  "updatedAt": "2026-12-27T14:06:03.154Z",
+  "seq": 183,
   "clearances": [
     {
       "id": "clr-2e94ed4383d7",
@@ -22,10 +22,10 @@
       "upstreamZones": [],
       "acquiredAt": "2026-12-27T14:03:21.118Z",
       "initialAcquiredAtMs": 1798380201118,
-      "renewCount": 0,
+      "renewCount": 1,
       "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:08:21.118Z",
-      "expiresAtMs": 1798380501118,
+      "expiresAt": "2026-12-27T14:11:03.154Z",
+      "expiresAtMs": 1798380663154,
       "missionId": null
     },
     {
