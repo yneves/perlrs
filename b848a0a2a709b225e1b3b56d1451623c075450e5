@@ -1,0 +1,14 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r8f-vmhot",
+  "clearanceId": "clr-df85aeaaa57e",
+  "zones": [
+    "src/vm_hot.rs"
+  ],
+  "mapHash": "35fadf23584c329e1ab96ce57c52b871ac28f8420c7cee588f8087e6aebb646f",
+  "verifyCmd": "RUSTFLAGS=\"-D warnings\" cargo test --test differential",
+  "verifyExitCode": 0,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T04:47:26.888Z"
+}
