@@ -26207,6 +26207,51 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
+                    if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &a.kind {
+                        let cell_reg = match self.resolve_and_record(
+                            a as *const Expr as usize,
+                            VarSigil::Scalar,
+                            name,
+                            line,
+                        ) {
+                            VarResolution::Local(r, true) => Some((r, false)),
+                            VarResolution::Upvalue(uidx) => {
+                                let c = self.cur().alloc_reg();
+                                self.cur().sub.emit(Op::GetUpvalContainer { dst: c, idx: uidx }, line);
+                                Some((c, true))
+                            }
+                            VarResolution::Global(pkg, sym) => {
+                                let c = self.cur().alloc_reg();
+                                self.cur().sub.emit(
+                                    Op::GetGlobalContainer {
+                                        dst: c,
+                                        sigil: GlobalSigil::Scalar,
+                                        pkg,
+                                        name: sym,
+                                    },
+                                    line,
+                                );
+                                Some((c, true))
+                            }
+                            _ => None,
+                        };
+                        if let Some((cr, allocated)) = cell_reg {
+                            self.cur().sub.emit(
+                                Op::PushLvalueElem {
+                                    target: cr,
+                                    key: Reg::MAX,
+                                    is_hash: false,
+                                    for_sub_call: true,
+                                },
+                                line,
+                            );
+                            if allocated {
+                                self.cur().free_to(cr);
+                            }
+                            idx += 1;
+                            continue;
+                        }
+                    }
                     let saved = self.cur().alloc_reg();
                     self.cur().sub.emit(Op::NewArrayFromList { dst: saved }, line);
                     let r = self.cur().alloc_reg();
