@@ -2912,10 +2912,13 @@ fn skip_x_ws_impl(bytes: &[u8], pat: &str, mut pos: usize) -> usize {
     pos
 }
 
+const MAX_REGEX_PARSE_DEPTH: usize = 128;
+
 struct MiniCompiler<'a> {
     pat: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
     flag_stack: Vec<MiniFlagFrame>,
     num_caps: usize,
     num_loops: usize,
@@ -2957,39 +2960,47 @@ impl<'a> MiniCompiler<'a> {
     }
 
     fn parse_alt(&mut self) -> Option<Vec<MiniInst>> {
-        let mut branches = Vec::new();
-        branches.push(self.parse_seq()?);
-        loop {
-            self.skip_x_ws();
-            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'|' {
-                self.pos += 1;
-                branches.push(self.parse_seq()?);
-            } else {
-                break;
+        if self.depth >= MAX_REGEX_PARSE_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = (|| {
+            let mut branches = Vec::new();
+            branches.push(self.parse_seq()?);
+            loop {
+                self.skip_x_ws();
+                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'|' {
+                    self.pos += 1;
+                    branches.push(self.parse_seq()?);
+                } else {
+                    break;
+                }
             }
-        }
-        if branches.len() == 1 {
-            return branches.pop();
-        }
-        if branches.len() >= 16 {
-            if let Some(trie) = LiteralTrie::try_from_branches(&branches) {
-                return Some(vec![MiniInst::LiteralTrie(Box::new(trie))]);
+            if branches.len() == 1 {
+                return branches.pop();
             }
-        }
-        let mut out = branches.pop()?;
-        while let Some(mut left) = branches.pop() {
-            let left_len = left.len();
-            let right_len = out.len();
-            shift_mini_pcs(&mut left, 1);
-            shift_mini_pcs(&mut out, 1 + left_len + 1);
-            let mut combined = Vec::with_capacity(1 + left_len + 1 + right_len);
-            combined.push(MiniInst::AltSplit(1, 1 + left_len + 1));
-            combined.extend(left);
-            combined.push(MiniInst::Jump(1 + left_len + 1 + right_len));
-            combined.extend(out);
-            out = combined;
-        }
-        Some(out)
+            if branches.len() >= 16 {
+                if let Some(trie) = LiteralTrie::try_from_branches(&branches) {
+                    return Some(vec![MiniInst::LiteralTrie(Box::new(trie))]);
+                }
+            }
+            let mut out = branches.pop()?;
+            while let Some(mut left) = branches.pop() {
+                let left_len = left.len();
+                let right_len = out.len();
+                shift_mini_pcs(&mut left, 1);
+                shift_mini_pcs(&mut out, 1 + left_len + 1);
+                let mut combined = Vec::with_capacity(1 + left_len + 1 + right_len);
+                combined.push(MiniInst::AltSplit(1, 1 + left_len + 1));
+                combined.extend(left);
+                combined.push(MiniInst::Jump(1 + left_len + 1 + right_len));
+                combined.extend(out);
+                out = combined;
+            }
+            Some(out)
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_seq(&mut self) -> Option<Vec<MiniInst>> {
@@ -5351,6 +5362,7 @@ pub fn try_compile_mini_with_locale(
         pat: normalized,
         bytes: normalized.as_bytes(),
         pos: 0,
+        depth: 0,
         flag_stack: vec![MiniFlagFrame {
             ci: flags.0,
             m: flags.1,

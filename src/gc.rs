@@ -409,11 +409,13 @@ pub enum IoInner {
     Closed,
 }
 
-/// Host I/O and descriptor bridge so `IoObj` delegates stdio, dup, and signal checks cleanly.
+/// Host I/O and descriptor bridge so `IoObj` delegates stdio, raw FD I/O, dup, and signal checks cleanly.
 pub trait IoHostOps {
     fn read_stdin(&self, buf: &mut [u8]) -> std::io::Result<usize>;
+    fn read_fd(&self, fd: i32, buf: &mut [u8]) -> std::io::Result<usize>;
     fn write_stdout(&self, data: &[u8], flush: bool) -> std::io::Result<usize>;
     fn write_stderr(&self, data: &[u8], flush: bool) -> std::io::Result<usize>;
+    fn write_fd(&self, fd: i32, data: &[u8]) -> std::io::Result<usize>;
     fn syswrite_stdout(&self, data: &[u8]) -> std::io::Result<usize>;
     fn syswrite_stderr(&self, data: &[u8]) -> std::io::Result<usize>;
     fn flush_stdout(&self) -> std::io::Result<()>;
@@ -423,14 +425,18 @@ pub trait IoHostOps {
     fn pending_signals(&self) -> bool;
 }
 
-struct DefaultIoHost;
+/// Capability-enforcing `IoHostOps` adapter backed strictly by a `SysOps` policy.
+pub struct SysOpsIoHost<'a>(pub &'a dyn perlrs_sys::sysops::SysOps);
 
-impl DefaultIoHost {
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
-    fn write_all_fd(fd: i32, data: &[u8]) -> std::io::Result<usize> {
+impl<'a> SysOpsIoHost<'a> {
+    fn write_all_via_sysops(
+        sysops: &dyn perlrs_sys::sysops::SysOps,
+        fd: i32,
+        data: &[u8],
+    ) -> std::io::Result<usize> {
         let mut off = 0usize;
         while off < data.len() {
-            match perlrs_sys::platform::os_write_fd(fd, &data[off..]) {
+            match sysops.write_fd(fd, &data[off..]) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,
@@ -439,7 +445,7 @@ impl DefaultIoHost {
                 }
                 Ok(n) => off += n,
                 Err(e) => {
-                    let err = std::io::Error::from_raw_os_error(e);
+                    let err = std::io::Error::from_raw_os_error(e.errno());
                     if err.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
@@ -451,105 +457,87 @@ impl DefaultIoHost {
     }
 }
 
-impl IoHostOps for DefaultIoHost {
+impl<'a> IoHostOps for SysOpsIoHost<'a> {
     #[inline]
     fn read_stdin(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        #[cfg(all(unix, not(target_arch = "wasm32")))]
-        {
-            perlrs_sys::platform::os_read_fd(0, buf).map_err(std::io::Error::from_raw_os_error)
-        }
-        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
-        {
-            let _ = buf;
-            Ok(0)
-        }
+        self.0
+            .read_fd(0, buf)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.errno()))
+    }
+
+    #[inline]
+    fn read_fd(&self, fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0
+            .read_fd(fd, buf)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.errno()))
     }
 
     #[inline]
     fn write_stdout(&self, data: &[u8], flush: bool) -> std::io::Result<usize> {
-        #[cfg(all(unix, not(target_arch = "wasm32")))]
-        {
-            perlrs_sys::platform::os_flush_stdio();
-            let written = Self::write_all_fd(1, data)?;
-            if flush {
-                perlrs_sys::platform::os_flush_stdio();
-            }
-            Ok(written)
+        let written = Self::write_all_via_sysops(self.0, 1, data)?;
+        if flush {
+            let _ = self.flush_stdout();
         }
-        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
-        {
-            let _ = flush;
-            Ok(data.len())
-        }
+        Ok(written)
     }
 
     #[inline]
     fn write_stderr(&self, data: &[u8], flush: bool) -> std::io::Result<usize> {
-        #[cfg(all(unix, not(target_arch = "wasm32")))]
-        {
-            perlrs_sys::platform::os_flush_stdio();
-            let written = Self::write_all_fd(2, data)?;
-            if flush {
-                perlrs_sys::platform::os_flush_stdio();
-            }
-            Ok(written)
+        let written = Self::write_all_via_sysops(self.0, 2, data)?;
+        if flush {
+            let _ = self.flush_stderr();
         }
-        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
-        {
-            let _ = flush;
-            Ok(data.len())
-        }
+        Ok(written)
+    }
+
+    #[inline]
+    fn write_fd(&self, fd: i32, data: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .write_fd(fd, data)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.errno()))
     }
 
     #[inline]
     fn syswrite_stdout(&self, data: &[u8]) -> std::io::Result<usize> {
-        #[cfg(all(unix, not(target_arch = "wasm32")))]
-        {
-            perlrs_sys::platform::os_write_fd(1, data).map_err(std::io::Error::from_raw_os_error)
-        }
-        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
-        {
-            Ok(data.len())
-        }
+        self.0
+            .write_fd(1, data)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.errno()))
     }
 
     #[inline]
     fn syswrite_stderr(&self, data: &[u8]) -> std::io::Result<usize> {
-        #[cfg(all(unix, not(target_arch = "wasm32")))]
-        {
-            perlrs_sys::platform::os_write_fd(2, data).map_err(std::io::Error::from_raw_os_error)
-        }
-        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
-        {
-            Ok(data.len())
-        }
+        self.0
+            .write_fd(2, data)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.errno()))
     }
 
     #[inline]
     fn flush_stdout(&self) -> std::io::Result<()> {
-        perlrs_sys::platform::os_flush_stdio();
         Ok(())
     }
 
     #[inline]
     fn flush_stderr(&self) -> std::io::Result<()> {
-        perlrs_sys::platform::os_flush_stdio();
         Ok(())
     }
 
     #[inline]
     fn dup_fd(&self, fd: i32) -> std::io::Result<i32> {
-        perlrs_sys::platform::os_dup(fd).map_err(std::io::Error::from_raw_os_error)
+        self.0
+            .dup(fd)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.errno()))
     }
 
     #[inline]
     fn dup2_fd(&self, src_fd: i32, dst_fd: i32) -> std::io::Result<()> {
-        perlrs_sys::platform::os_dup2(src_fd, dst_fd).map_err(std::io::Error::from_raw_os_error)
+        self.0
+            .dup2(src_fd, dst_fd)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.errno()))
     }
 
     #[inline]
     fn pending_signals(&self) -> bool {
-        perlrs_sys::platform::has_pending_signals()
+        self.0.has_pending_signals()
     }
 }
 
@@ -574,6 +562,10 @@ pub struct IoObj {
     pub last_bad_utf8_byte: Option<u8>,
     #[cfg(not(target_arch = "wasm32"))]
     pub pending_perms: Option<std::fs::Permissions>,
+    /// Injected capability boundary for all stdio, RawFd, dup, and dup2 operations.
+    /// Defaults to fail-closed `DenyAllSysOps` when unset; `Heap::alloc_io` / `Heap::set_sysops`
+    /// bind every VM handle to `vm.sysops`.
+    pub sysops: Option<std::sync::Arc<dyn perlrs_sys::sysops::SysOps>>,
 }
 
 impl Drop for IoObj {
@@ -623,6 +615,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -648,6 +641,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -673,6 +667,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -701,6 +696,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -734,6 +730,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -760,6 +757,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -787,6 +785,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -824,6 +823,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -861,6 +861,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -888,6 +889,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -915,6 +917,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -942,6 +945,7 @@ impl IoObj {
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -1072,10 +1076,18 @@ impl IoObj {
         }
     }
 
+    #[inline]
+    fn effective_sysops(&self) -> &dyn perlrs_sys::sysops::SysOps {
+        match self.sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        }
+    }
+
     pub fn flush_write(&mut self) -> std::io::Result<()> {
         match &mut self.inner {
-            IoInner::Stdout => DefaultIoHost.flush_stdout(),
-            IoInner::Stderr => DefaultIoHost.flush_stderr(),
+            IoInner::Stdout => SysOpsIoHost(self.effective_sysops()).flush_stdout(),
+            IoInner::Stderr => SysOpsIoHost(self.effective_sysops()).flush_stderr(),
             IoInner::File(f) => f.flush(),
             IoInner::PipeWrite(p, _) => p.flush(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1129,7 +1141,7 @@ impl IoObj {
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             IoInner::RawFd { fd, owned, .. } => {
                 if owned && fd > 2 {
-                    let _ = crate::platform::os_close_fd(fd);
+                    let _ = self.effective_sysops().close_fd(fd);
                 }
                 None
             }
@@ -1137,10 +1149,17 @@ impl IoObj {
         }
     }
 
-    /// Duplicate this handle (`>&` / `<&`).
+    /// Duplicate this handle (`>&` / `<&`) using its bound `SysOps` policy.
     #[inline(never)]
     pub fn dup_handle(&mut self, readable: bool, writable: bool) -> std::io::Result<Self> {
-        self.dup_handle_with(readable, writable, &DefaultIoHost)
+        let sysops = self.sysops.clone();
+        let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        let mut obj = self.dup_handle_with(readable, writable, &SysOpsIoHost(policy))?;
+        obj.sysops = sysops;
+        Ok(obj)
     }
 
     /// Duplicate this handle (`>&` / `<&`) using an injected host I/O bridge.
@@ -1162,6 +1181,7 @@ impl IoObj {
             obj.layers = self.layers.clone();
             obj.binmode = self.binmode;
             obj.autoflush = self.autoflush;
+            obj.sysops = self.sysops.clone();
             return Ok(obj);
         }
         match &self.inner {
@@ -1174,6 +1194,7 @@ impl IoObj {
                 obj.utf8_layer = self.utf8_layer;
                 obj.binmode = self.binmode;
                 obj.autoflush = self.autoflush;
+                obj.sysops = self.sysops.clone();
                 Ok(obj)
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -1184,6 +1205,7 @@ impl IoObj {
                 let mut obj = Self::from_in_memory_read(c.get_ref().clone());
                 obj.utf8_layer = self.utf8_layer;
                 obj.binmode = self.binmode;
+                obj.sysops = self.sysops.clone();
                 Ok(obj)
             }
             _ => Err(std::io::Error::new(
@@ -1193,9 +1215,15 @@ impl IoObj {
         }
     }
 
-    /// Redirect `self`'s OS file descriptor onto `src`'s OS file descriptor via `dup2`.
+    /// Redirect `self`'s OS file descriptor onto `src`'s OS file descriptor via `dup2`
+    /// using this handle's bound `SysOps` policy.
     pub fn dup2_from(&mut self, src: &mut Self) -> std::io::Result<()> {
-        self.dup2_from_with(src, &DefaultIoHost)
+        let sysops = self.sysops.clone();
+        let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        self.dup2_from_with(src, &SysOpsIoHost(policy))
     }
 
     /// Redirect `self`'s OS file descriptor onto `src`'s OS file descriptor via an injected host bridge.
@@ -1238,10 +1266,14 @@ impl IoObj {
     }
 
     #[inline]
-    fn read_inner_retry(inner: &mut IoInner, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read_inner_retry_with(
+        inner: &mut IoInner,
+        buf: &mut [u8],
+        host: &dyn IoHostOps,
+    ) -> std::io::Result<usize> {
         loop {
             let res = match inner {
-                IoInner::Stdin => DefaultIoHost.read_stdin(buf),
+                IoInner::Stdin => host.read_stdin(buf),
                 IoInner::File(f) => f.read(buf),
                 IoInner::ReadBuf(r) => r.read(buf),
                 IoInner::PipeRead(p, _) => p.read(buf),
@@ -1251,8 +1283,7 @@ impl IoObj {
                     fd,
                     readable: true,
                     ..
-                } => crate::platform::os_read_fd(*fd, buf)
-                    .map_err(std::io::Error::from_raw_os_error),
+                } => host.read_fd(*fd, buf),
                 #[cfg(not(target_arch = "wasm32"))]
                 IoInner::TcpStream(s) => s.read(buf),
                 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -1261,7 +1292,7 @@ impl IoObj {
             };
             match res {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    if DefaultIoHost.pending_signals() {
+                    if host.pending_signals() {
                         return Err(e);
                     }
                     continue;
@@ -1272,9 +1303,23 @@ impl IoObj {
     }
 
     #[inline]
-    fn read_inner_once(inner: &mut IoInner, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read_inner_retry(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let sysops = self.sysops.clone();
+        let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        Self::read_inner_retry_with(&mut self.inner, buf, &SysOpsIoHost(policy))
+    }
+
+    #[inline]
+    fn read_inner_once_with(
+        inner: &mut IoInner,
+        buf: &mut [u8],
+        host: &dyn IoHostOps,
+    ) -> std::io::Result<usize> {
         match inner {
-            IoInner::Stdin => DefaultIoHost.read_stdin(buf),
+            IoInner::Stdin => host.read_stdin(buf),
             IoInner::File(f) => f.read(buf),
             IoInner::ReadBuf(r) => r.read(buf),
             IoInner::PipeRead(p, _) => p.read(buf),
@@ -1284,8 +1329,7 @@ impl IoObj {
                 fd,
                 readable: true,
                 ..
-            } => crate::platform::os_read_fd(*fd, buf)
-                .map_err(std::io::Error::from_raw_os_error),
+            } => host.read_fd(*fd, buf),
             #[cfg(not(target_arch = "wasm32"))]
             IoInner::TcpStream(s) => s.read(buf),
             #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -1297,10 +1341,29 @@ impl IoObj {
         }
     }
 
+    #[inline]
+    fn read_inner_once(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let sysops = self.sysops.clone();
+        let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        Self::read_inner_once_with(&mut self.inner, buf, &SysOpsIoHost(policy))
+    }
+
     pub fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let sysops = self.sysops.clone();
+        let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        self.write_bytes_with(data, &SysOpsIoHost(policy))
+    }
+
+    pub fn write_bytes_with(&mut self, data: &[u8], host: &dyn IoHostOps) -> std::io::Result<usize> {
         match &mut self.inner {
-            IoInner::Stdout => DefaultIoHost.write_stdout(data, self.autoflush),
-            IoInner::Stderr => DefaultIoHost.write_stderr(data, true),
+            IoInner::Stdout => host.write_stdout(data, self.autoflush),
+            IoInner::Stderr => host.write_stderr(data, true),
             IoInner::File(f) => {
                 f.write_all(data)?;
                 if self.autoflush {
@@ -1331,7 +1394,7 @@ impl IoObj {
             } => {
                 let mut off = 0usize;
                 while off < data.len() {
-                    match crate::platform::os_write_fd(*fd, &data[off..]) {
+                    match host.write_fd(*fd, &data[off..]) {
                         Ok(0) => {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::WriteZero,
@@ -1339,8 +1402,7 @@ impl IoObj {
                             ));
                         }
                         Ok(n) => off += n,
-                        Err(e) => {
-                            let err = std::io::Error::from_raw_os_error(e);
+                        Err(err) => {
                             if err.kind() == std::io::ErrorKind::Interrupted {
                                 continue;
                             }
@@ -1375,6 +1437,20 @@ impl IoObj {
 
     #[inline(never)]
     pub fn sysread_into_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let sysops = self.sysops.clone();
+        let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        self.sysread_into_buf_with(buf, &SysOpsIoHost(policy))
+    }
+
+    #[inline(never)]
+    pub fn sysread_into_buf_with(
+        &mut self,
+        buf: &mut [u8],
+        host: &dyn IoHostOps,
+    ) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -1390,7 +1466,7 @@ impl IoObj {
             }
             return Ok(take);
         }
-        let n = Self::read_inner_once(&mut self.inner, buf)?;
+        let n = Self::read_inner_once_with(&mut self.inner, buf, host)?;
         if n == 0 {
             self.eof = true;
             self.is_eof_reached = true;
@@ -1421,7 +1497,7 @@ impl IoObj {
             std::io::Error::new(std::io::ErrorKind::OutOfMemory, "sysread allocation failed")
         })?;
         out.resize(first_chunk, 0);
-        let n = Self::read_inner_once(&mut self.inner, &mut out)?;
+        let n = self.read_inner_once(&mut out)?;
         out.truncate(n);
         if n == 0 {
             self.eof = true;
@@ -1439,7 +1515,7 @@ impl IoObj {
             let mut scratch = [0u8; 8192];
             while out.len() < len {
                 let want = (len - out.len()).min(scratch.len());
-                let got = Self::read_inner_once(&mut self.inner, &mut scratch[..want])?;
+                let got = self.read_inner_once(&mut scratch[..want])?;
                 if got == 0 {
                     break;
                 }
@@ -1456,9 +1532,18 @@ impl IoObj {
     }
 
     pub fn syswrite(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let sysops = self.sysops.clone();
+        let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        self.syswrite_with(data, &SysOpsIoHost(policy))
+    }
+
+    pub fn syswrite_with(&mut self, data: &[u8], host: &dyn IoHostOps) -> std::io::Result<usize> {
         match &mut self.inner {
-            IoInner::Stdout => DefaultIoHost.syswrite_stdout(data),
-            IoInner::Stderr => DefaultIoHost.syswrite_stderr(data),
+            IoInner::Stdout => host.syswrite_stdout(data),
+            IoInner::Stderr => host.syswrite_stderr(data),
             IoInner::File(f) => f.write(data),
             IoInner::PipeWrite(p, _) => p.write(data),
             IoInner::InMemoryWrite(buf, _) => {
@@ -1474,7 +1559,7 @@ impl IoObj {
                 fd,
                 writable: true,
                 ..
-            } => crate::platform::os_write_fd(*fd, data).map_err(std::io::Error::from_raw_os_error),
+            } => host.write_fd(*fd, data),
             #[cfg(not(target_arch = "wasm32"))]
             IoInner::TcpStream(s) => s.write(data),
             #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -1612,7 +1697,7 @@ impl IoObj {
             return Ok(None);
         }
         let mut buf = vec![0u8; 4096];
-        let n = Self::read_inner_retry(&mut self.inner, &mut buf)?;
+        let n = self.read_inner_retry(&mut buf)?;
         if n == 0 {
             self.eof = true;
             self.is_eof_reached = true;
@@ -1636,7 +1721,7 @@ impl IoObj {
             return Ok(None);
         }
         let mut buf = vec![0u8; 4096];
-        let n = Self::read_inner_retry(&mut self.inner, &mut buf)?;
+        let n = self.read_inner_retry(&mut buf)?;
         if n == 0 {
             self.eof = true;
             self.is_eof_reached = true;
@@ -1693,7 +1778,7 @@ impl IoObj {
             std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read allocation failed")
         })?;
         out.resize(first_chunk, 0);
-        let n = Self::read_inner_retry(&mut self.inner, &mut out)?;
+        let n = self.read_inner_retry(&mut out)?;
         out.truncate(n);
         if n == 0 {
             self.eof = true;
@@ -1711,7 +1796,7 @@ impl IoObj {
             let mut scratch = [0u8; 8192];
             while out.len() < max {
                 let want = (max - out.len()).min(scratch.len());
-                let got = Self::read_inner_retry(&mut self.inner, &mut scratch[..want])?;
+                let got = self.read_inner_retry(&mut scratch[..want])?;
                 if got == 0 {
                     break;
                 }
@@ -1906,7 +1991,7 @@ impl IoObj {
                 owned,
             } => {
                 if *owned && *fd > 2 {
-                    match DefaultIoHost.dup_fd(*fd) {
+                    match self.effective_sysops().dup(*fd) {
                         Ok(new_fd) => IoInner::RawFd {
                             fd: new_fd,
                             readable: *readable,
@@ -1967,6 +2052,7 @@ impl IoObj {
             last_bad_utf8_byte: self.last_bad_utf8_byte,
             #[cfg(not(target_arch = "wasm32"))]
             pending_perms: None,
+            sysops: None,
         }
     }
 
@@ -2174,7 +2260,11 @@ impl IoObj {
             if self.raw_buf.len() < chunk_size {
                 self.raw_buf.resize(chunk_size, 0);
             }
-            let n = Self::read_inner_retry(&mut self.inner, &mut self.raw_buf)?;
+            let policy: &dyn perlrs_sys::sysops::SysOps = match self.sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        let n = Self::read_inner_retry_with(&mut self.inner, &mut self.raw_buf, &SysOpsIoHost(policy))?;
             if n == 0 {
                 self.raw_buf.clear();
                 self.raw_pos = 0;
@@ -2227,7 +2317,11 @@ impl IoObj {
         if self.raw_buf.len() < chunk_size {
             self.raw_buf.resize(chunk_size, 0);
         }
-        let n = Self::read_inner_retry(&mut self.inner, &mut self.raw_buf)?;
+        let policy: &dyn perlrs_sys::sysops::SysOps = match self.sysops.as_deref() {
+            Some(s) => s,
+            None => &perlrs_sys::sysops::DenyAllSysOps,
+        };
+        let n = Self::read_inner_retry_with(&mut self.inner, &mut self.raw_buf, &SysOpsIoHost(policy))?;
         if n == 0 {
             self.raw_buf.clear();
             self.raw_pos = 0;
@@ -3798,7 +3892,20 @@ fn ensure_hash_seed_config_cold() {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        set_hash_seed_config(0x1234_abcd, 0);
+        // Derive a non-static runtime seed on wasm32 by mixing monotonic counter +
+        // stack/heap addresses + SplitMix64 (hosts can also inject cryptographic
+        // entropy via `wasm_seed_hash`).
+        static WASM_SEED_CTR: PortableAtomicU64 = PortableAtomicU64::new(1);
+        let c = WASM_SEED_CTR.fetch_add(1, Ordering::Relaxed);
+        let stack_addr = (&c as *const u64) as usize as u64;
+        let boxed = Box::new(c ^ stack_addr);
+        let heap_addr = (&*boxed as *const u64) as usize as u64;
+        let seed = mix64(
+            c.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ stack_addr.rotate_left(17)
+                ^ heap_addr.rotate_left(33),
+        );
+        set_hash_seed_config(seed, 1);
     }
 }
 
@@ -5192,6 +5299,7 @@ pub struct Heap {
     pub qr_code_closures: HashMap<GcId, Vec<(GcId, bool, bool)>>,
     pub max_heap_bytes: usize,
     pub stats: GcStats,
+    pub sysops: std::sync::Arc<dyn perlrs_sys::sysops::SysOps>,
 }
 
 impl Default for Heap {
@@ -5221,6 +5329,17 @@ impl Heap {
             qr_code_closures: HashMap::new(),
             max_heap_bytes: 0,
             stats: GcStats::default(),
+            sysops: std::sync::Arc::new(perlrs_sys::sysops::DenyAllSysOps),
+        }
+    }
+
+    /// Bind the heap's `SysOps` policy and propagate it to every live `IoObj` handle.
+    pub fn set_sysops(&mut self, sysops: std::sync::Arc<dyn perlrs_sys::sysops::SysOps>) {
+        self.sysops = sysops;
+        for slot in self.slots.iter_mut().flatten() {
+            if let HeapObj::Io(ref mut io) = slot.obj {
+                io.sysops = Some(std::sync::Arc::clone(&self.sysops));
+            }
         }
     }
 
@@ -5254,7 +5373,10 @@ impl Heap {
     }
 
     #[inline]
-    pub fn alloc_io(&mut self, io: IoObj) -> GcId {
+    pub fn alloc_io(&mut self, mut io: IoObj) -> GcId {
+        if io.sysops.is_none() {
+            io.sysops = Some(std::sync::Arc::clone(&self.sysops));
+        }
         self.alloc(HeapObj::Io(Box::new(io)))
     }
 
@@ -5283,9 +5405,17 @@ impl Heap {
     }
 
     #[inline]
-    pub fn alloc(&mut self, obj: HeapObj) -> GcId {
-        if let HeapObj::Str(ref s) = obj {
-            self.stats.live_string_bytes += s.capacity() as u64;
+    pub fn alloc(&mut self, mut obj: HeapObj) -> GcId {
+        match obj {
+            HeapObj::Str(ref s) => {
+                self.stats.live_string_bytes += s.capacity() as u64;
+            }
+            HeapObj::Io(ref mut io) => {
+                if io.sysops.is_none() {
+                    io.sysops = Some(std::sync::Arc::clone(&self.sysops));
+                }
+            }
+            _ => {}
         }
         let id = if let Some(idx) = self.free_list.pop() {
             let gen = self.generations[idx as usize].wrapping_add(1);
@@ -7923,6 +8053,7 @@ impl Heap {
             qr_code_closures: HashMap::new(),
             max_heap_bytes: snap.max_heap_bytes,
             stats,
+            sysops: std::sync::Arc::new(perlrs_sys::sysops::DenyAllSysOps),
         }
     }
 }

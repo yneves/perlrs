@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1433,6 +1432,7 @@ impl Vm {
             fast_dot_closed_capture: None,
             active_re_eval_ptrs: Vec::new(),
         };
+        vm.heap.set_sysops(Arc::clone(&vm.sysops));
         vm.init_globals();
         vm
     }
@@ -1444,6 +1444,7 @@ impl Vm {
 
     pub fn set_sysops(&mut self, sysops: Arc<dyn SysOps>) {
         self.sysops = sysops;
+        self.heap.set_sysops(Arc::clone(&self.sysops));
         if self.taint_mode != 0
             || self
                 .sysops
@@ -7059,40 +7060,6 @@ impl Vm {
             }
         }
         overrides
-    }
-
-    #[inline(never)]
-    pub fn apply_perl_env(&self, cmd: &mut Command) {
-        if let Some(env_id) = self.get_global_hash_opt(SymId::MAIN, SymId::ENV) {
-            if let Some(HeapObj::Hash(m)) = self.heap.get(env_id) {
-                cmd.env_clear();
-                for (k, v) in m.entries_vec() {
-                    if v.is_defined(&self.heap) {
-                        let vs = v.to_perl_string(&self.heap, &self.interner);
-                        #[cfg(unix)]
-                        {
-                            use std::ffi::OsStr;
-                            use std::os::unix::ffi::OsStrExt;
-                            let kb: Vec<u8> = if k.chars().all(|c| (c as u32) <= 0xFF) {
-                                k.chars().map(|c| c as u8).collect()
-                            } else {
-                                k.as_bytes().to_vec()
-                            };
-                            let vb: Vec<u8> = if vs.chars().all(|c| (c as u32) <= 0xFF) {
-                                vs.chars().map(|c| c as u8).collect()
-                            } else {
-                                vs.as_bytes().to_vec()
-                            };
-                            cmd.env(OsStr::from_bytes(&kb), OsStr::from_bytes(&vb));
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            cmd.env(k, vs.as_ref());
-                        }
-                    }
-                }
-            }
-        }
     }
 
     #[cold]
@@ -15156,7 +15123,8 @@ impl Vm {
                 }
             }
             Op::CallBuiltin { dst, id, fh_reg, ctx } => {
-                let bid = BuiltinId::from_u16(id).unwrap();
+                let bid = BuiltinId::from_u16(id)
+                    .ok_or_else(|| self.err_at(&format!("Internal error: unknown builtin id {id}")))?;
                 if bid == BuiltinId::Syswrite {
                     self.rust_stdio_dirty = true;
                 }
@@ -34533,6 +34501,14 @@ impl Vm {
                             wrapped.push(Value::from_heap(eid));
                         }
                     }
+                    let total_items = wrapped
+                        .len()
+                        .checked_mul(n)
+                        .ok_or_else(|| "Out of memory during list repeat\n".to_owned())?;
+                    self.check_arr_budget(total_items)?;
+                    self.list_buf
+                        .try_reserve(total_items)
+                        .map_err(|_| "Out of memory during list repeat\n".to_owned())?;
                     for _ in 0..n {
                         for &w in &wrapped {
                             self.heap.retain(w);
@@ -34543,6 +34519,14 @@ impl Vm {
                         self.heap.release(w);
                     }
                 } else {
+                    let total_items = items
+                        .len()
+                        .checked_mul(n)
+                        .ok_or_else(|| "Out of memory during list repeat\n".to_owned())?;
+                    self.check_arr_budget(total_items)?;
+                    self.list_buf
+                        .try_reserve(total_items)
+                        .map_err(|_| "Out of memory during list repeat\n".to_owned())?;
                     for _ in 0..n {
                         for &it in &items {
                             self.heap.retain(it);
@@ -34564,7 +34548,18 @@ impl Vm {
             for it in items {
                 self.heap.release(it);
             }
-            let nv = self.heap.alloc_str(sa.repeat(n));
+            let total = sa
+                .len()
+                .checked_mul(n)
+                .ok_or_else(|| "Out of memory during string repeat\n".to_owned())?;
+            self.check_str_budget(total)?;
+            let mut out = String::new();
+            out.try_reserve(total)
+                .map_err(|_| "Out of memory during string repeat\n".to_owned())?;
+            for _ in 0..n {
+                out.push_str(&sa);
+            }
+            let nv = self.heap.alloc_str(out);
             self.set_reg_owned(base, dst, nv);
         }
         Ok(())

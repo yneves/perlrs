@@ -12114,7 +12114,14 @@ fn ts_proxy_array_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
             }
             let u = resolved as usize;
             if u >= v.len() {
-                v.resize(u + 1, SharedVal::Undef);
+                let new_len = u
+                    .checked_add(1)
+                    .ok_or_else(|| "Out of memory during shared array extend\n".to_owned())?;
+                vm.check_arr_budget(new_len)?;
+                let add = new_len - v.len();
+                v.try_reserve(add)
+                    .map_err(|_| "Out of memory during shared array extend\n".to_owned())?;
+                v.resize(new_len, SharedVal::Undef);
             }
             v[u] = sv;
         }
@@ -12149,6 +12156,12 @@ fn ts_proxy_array_storesize(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
     {
         let mut d = slot.data.lock().unwrap_or_else(|e| e.into_inner());
         if let SharedSlotData::Array(ref mut v) = *d {
+            if sz > v.len() {
+                vm.check_arr_budget(sz)?;
+                let add = sz - v.len();
+                v.try_reserve(add)
+                    .map_err(|_| "Out of memory during shared array resize\n".to_owned())?;
+            }
             v.resize(sz, SharedVal::Undef);
         }
     }
@@ -13612,6 +13625,7 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     vm.sysops = pkt.sysops;
     vm.budget = pkt.budget;
     vm.heap = Heap::from_snapshot_cold(pkt.heap_snap);
+    vm.heap.set_sysops(Arc::clone(&vm.sysops));
     vm.subs = pkt.subs.into_iter().map(SnapCompiledSub::into_sub).collect();
     vm.stashes = pkt.stashes.into_iter().collect();
     vm.stash_hashes = pkt.stash_hashes.into_iter().collect();
@@ -16344,6 +16358,7 @@ fn re_regmust(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
         &mut pos,
         rx.flags.multiline,
         rx.flags.case_insensitive,
+        0,
     );
     let anchored = node
         .exact
@@ -17103,14 +17118,20 @@ fn re_parse_quant(bytes: &[u8], pos: &mut usize) -> Option<(usize, Option<usize>
     Some(q)
 }
 
+const MAX_RE_OPT_PARSE_DEPTH: usize = 128;
+
 #[cold]
 #[inline(never)]
-fn re_parse_alt(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) -> ReOptNode {
+fn re_parse_alt(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool, depth: usize) -> ReOptNode {
+    if depth >= MAX_RE_OPT_PARSE_DEPTH {
+        *pos = bytes.len();
+        return ReOptNode::empty();
+    }
     let mut branches = Vec::new();
-    branches.push(re_parse_seq(bytes, pos, multiline, icase));
+    branches.push(re_parse_seq(bytes, pos, multiline, icase, depth + 1));
     while *pos < bytes.len() && bytes[*pos] == b'|' {
         *pos += 1;
-        branches.push(re_parse_seq(bytes, pos, multiline, icase));
+        branches.push(re_parse_seq(bytes, pos, multiline, icase, depth + 1));
     }
     if branches.len() == 1 {
         if let Some(single) = branches.pop() {
@@ -17230,10 +17251,14 @@ fn re_parse_alt(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) -> 
 
 #[cold]
 #[inline(never)]
-fn re_parse_seq(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) -> ReOptNode {
+fn re_parse_seq(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool, depth: usize) -> ReOptNode {
+    if depth >= MAX_RE_OPT_PARSE_DEPTH {
+        *pos = bytes.len();
+        return ReOptNode::empty();
+    }
     let mut items: Vec<ReOptNode> = Vec::new();
     while *pos < bytes.len() && bytes[*pos] != b')' && bytes[*pos] != b'|' {
-        let atom = re_parse_atom(bytes, pos, multiline, icase);
+        let atom = re_parse_atom(bytes, pos, multiline, icase, depth + 1);
         let node = if let Some((qmin, qmax)) = re_parse_quant(bytes, pos) {
             re_apply_quant(atom, qmin, qmax)
         } else {
@@ -17492,8 +17517,11 @@ fn re_apply_quant(atom: ReOptNode, qmin: usize, qmax: Option<usize>) -> ReOptNod
 
 #[cold]
 #[inline(never)]
-fn re_parse_atom(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) -> ReOptNode {
-    if *pos >= bytes.len() {
+fn re_parse_atom(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool, depth: usize) -> ReOptNode {
+    if *pos >= bytes.len() || depth >= MAX_RE_OPT_PARSE_DEPTH {
+        if depth >= MAX_RE_OPT_PARSE_DEPTH {
+            *pos = bytes.len();
+        }
         return ReOptNode::empty();
     }
     match bytes[*pos] {
@@ -17563,14 +17591,14 @@ fn re_parse_atom(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) ->
                 *pos += 1;
                 if *pos < bytes.len() && bytes[*pos] == b':' {
                     *pos += 1;
-                    let n = re_parse_alt(bytes, pos, multiline, icase);
+                    let n = re_parse_alt(bytes, pos, multiline, icase, depth + 1);
                     if *pos < bytes.len() && bytes[*pos] == b')' { *pos += 1; }
                     return n;
                 }
                 if *pos < bytes.len() && bytes[*pos] == b'=' {
                     // Positive lookahead `(?=...)`: minlenret = 0, minlen = 0 (Perl5 currently sets minlen=0)
                     *pos += 1;
-                    let inner = re_parse_alt(bytes, pos, multiline, icase);
+                    let inner = re_parse_alt(bytes, pos, multiline, icase, depth + 1);
                     if *pos < bytes.len() && bytes[*pos] == b')' { *pos += 1; }
                     return ReOptNode {
                         min_len: 0,
@@ -17589,7 +17617,7 @@ fn re_parse_atom(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) ->
                 if *pos < bytes.len() && matches!(bytes[*pos], b'!' | b'<') {
                     // Negative lookahead / lookbehind
                     if bytes[*pos] == b'<' && *pos + 1 < bytes.len() { *pos += 2; } else { *pos += 1; }
-                    let _ = re_parse_alt(bytes, pos, multiline, icase);
+                    let _ = re_parse_alt(bytes, pos, multiline, icase, depth + 1);
                     if *pos < bytes.len() && bytes[*pos] == b')' { *pos += 1; }
                     return ReOptNode::empty();
                 }
@@ -17609,14 +17637,14 @@ fn re_parse_atom(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) ->
                 }
                 if *pos < bytes.len() && bytes[*pos] == b':' {
                     *pos += 1;
-                    let n = re_parse_alt(bytes, pos, sub_m, sub_i);
+                    let n = re_parse_alt(bytes, pos, sub_m, sub_i, depth + 1);
                     if *pos < bytes.len() && bytes[*pos] == b')' { *pos += 1; }
                     return n;
                 }
                 if *pos < bytes.len() && bytes[*pos] == b')' { *pos += 1; }
                 return ReOptNode::empty();
             }
-            let mut n = re_parse_alt(bytes, pos, multiline, icase);
+            let mut n = re_parse_alt(bytes, pos, multiline, icase, depth + 1);
             if *pos < bytes.len() && bytes[*pos] == b')' { *pos += 1; }
             n.has_capture = true;
             n
@@ -17705,7 +17733,7 @@ fn re_optimization(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         return Ok(Value::UNDEF);
     };
     let mut pos = 0usize;
-    let node = re_parse_alt(rx.pattern.as_bytes(), &mut pos, rx.flags.multiline, rx.flags.case_insensitive);
+    let node = re_parse_alt(rx.pattern.as_bytes(), &mut pos, rx.flags.multiline, rx.flags.case_insensitive, 0);
     let mut map = PerlHash::new();
 
     map.insert("minlen".to_owned(), Value::from_i48_unchecked(node.min_len as i64));

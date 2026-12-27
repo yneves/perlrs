@@ -29,6 +29,13 @@ fn result_buf() -> &'static Mutex<Vec<u8>> {
     RESULT_BUF.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Optional host-entropy hook allowing JS/WASI runtimes (e.g. `crypto.getRandomValues`)
+/// to seed `PerlHash` against HashDoS before invoking `wasm_run`.
+#[no_mangle]
+pub extern "C" fn wasm_seed_hash(seed: u64) {
+    crate::gc::set_hash_seed_config(seed, 1);
+}
+
 #[no_mangle]
 pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
     if len == 0 || len > MAX_WASM_ALLOC_BYTES {

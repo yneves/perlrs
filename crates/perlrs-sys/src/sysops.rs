@@ -363,6 +363,31 @@ pub trait SysOps: Send + Sync {
     fn dup(&self, oldfd: i32) -> SysResult<i32>;
     fn dup2(&self, oldfd: i32, newfd: i32) -> SysResult<()>;
     fn set_nonblock(&self, fd: i32, nonblock: bool) -> SysResult<()>;
+    fn set_cloexec(&self, fd: i32, cloexec: bool) -> SysResult<()>;
+    fn pipe(&self) -> SysResult<(i32, i32)>;
+    fn flock(&self, fd: i32, op: i32) -> SysResult<()>;
+    fn select_fds(
+        &self,
+        nfds: i32,
+        r: Option<&mut [u8]>,
+        w: Option<&mut [u8]>,
+        e: Option<&mut [u8]>,
+        timeout_us: Option<u64>,
+    ) -> SysResult<i32>;
+    fn socketpair(&self, domain: i32, ty: i32, proto: i32) -> SysResult<(i32, i32)>;
+    fn setsockopt_int(&self, fd: i32, level: i32, optname: i32, val: i32) -> SysResult<()>;
+    fn getsockopt_int(&self, fd: i32, level: i32, optname: i32) -> SysResult<i32>;
+    fn shutdown_fd(&self, fd: i32, how: i32) -> SysResult<()>;
+    fn send_fd(&self, fd: i32, buf: &[u8], flags: i32) -> SysResult<usize>;
+    fn recv_fd(&self, fd: i32, buf: &mut [u8], flags: i32) -> SysResult<usize>;
+    fn fcntl_int(&self, fd: i32, cmd: i32, arg: usize) -> SysResult<i32>;
+    fn fcntl_buf(&self, fd: i32, cmd: i32, buf: &mut [u8]) -> SysResult<i32>;
+    fn ftruncate_fd(&self, fd: i32, len: i64) -> SysResult<()>;
+    fn getpgrp(&self, pid: i32) -> SysResult<i32>;
+    fn getpriority(&self, which: i32, who: u32) -> SysResult<i32>;
+    fn getuid(&self) -> SysResult<u32>;
+    fn geteuid(&self) -> SysResult<u32>;
+    fn times(&self) -> SysResult<(f64, f64, f64, f64)>;
 
     // --- Raw OS / SysV IPC ---
     fn ioctl(&self, fd: i32, req: usize, arg: IoctlArg<'_>) -> SysResult<i32>;
@@ -1063,6 +1088,86 @@ impl SysOps for HostSysOps {
         crate::platform::os_set_nonblock(fd, nonblock).map_err(SysError::from_errno)
     }
 
+    fn set_cloexec(&self, fd: i32, cloexec: bool) -> SysResult<()> {
+        crate::platform::os_set_cloexec(fd, cloexec);
+        Ok(())
+    }
+
+    fn pipe(&self) -> SysResult<(i32, i32)> {
+        crate::platform::os_pipe().map_err(SysError::from_errno)
+    }
+
+    fn flock(&self, fd: i32, op: i32) -> SysResult<()> {
+        crate::platform::os_flock(fd, op).map_err(SysError::from_errno)
+    }
+
+    fn select_fds(
+        &self,
+        nfds: i32,
+        r: Option<&mut [u8]>,
+        w: Option<&mut [u8]>,
+        e: Option<&mut [u8]>,
+        timeout_us: Option<u64>,
+    ) -> SysResult<i32> {
+        crate::platform::os_select(nfds, r, w, e, timeout_us).map_err(SysError::from_errno)
+    }
+
+    fn socketpair(&self, domain: i32, ty: i32, proto: i32) -> SysResult<(i32, i32)> {
+        crate::platform::os_socketpair(domain, ty, proto).map_err(SysError::from_errno)
+    }
+
+    fn setsockopt_int(&self, fd: i32, level: i32, optname: i32, val: i32) -> SysResult<()> {
+        crate::platform::os_setsockopt_int(fd, level, optname, val).map_err(SysError::from_errno)
+    }
+
+    fn getsockopt_int(&self, fd: i32, level: i32, optname: i32) -> SysResult<i32> {
+        crate::platform::os_getsockopt_int(fd, level, optname).map_err(SysError::from_errno)
+    }
+
+    fn shutdown_fd(&self, fd: i32, how: i32) -> SysResult<()> {
+        crate::platform::os_shutdown_fd(fd, how).map_err(SysError::from_errno)
+    }
+
+    fn send_fd(&self, fd: i32, buf: &[u8], flags: i32) -> SysResult<usize> {
+        crate::platform::os_send_fd(fd, buf, flags).map_err(SysError::from_errno)
+    }
+
+    fn recv_fd(&self, fd: i32, buf: &mut [u8], flags: i32) -> SysResult<usize> {
+        crate::platform::os_recv_fd(fd, buf, flags).map_err(SysError::from_errno)
+    }
+
+    fn fcntl_int(&self, fd: i32, cmd: i32, arg: usize) -> SysResult<i32> {
+        crate::perlfunc_ext::os_fcntl_int(fd, cmd, arg).map_err(SysError::from_errno)
+    }
+
+    fn fcntl_buf(&self, fd: i32, cmd: i32, buf: &mut [u8]) -> SysResult<i32> {
+        crate::perlfunc_ext::os_fcntl_buf(fd, cmd, buf).map_err(SysError::from_errno)
+    }
+
+    fn ftruncate_fd(&self, fd: i32, len: i64) -> SysResult<()> {
+        crate::perlfunc_ext::os_ftruncate_fd(fd, len).map_err(SysError::from_errno)
+    }
+
+    fn getpgrp(&self, pid: i32) -> SysResult<i32> {
+        crate::perlfunc_ext::os_getpgrp(pid).map_err(SysError::from_errno)
+    }
+
+    fn getpriority(&self, which: i32, who: u32) -> SysResult<i32> {
+        crate::perlfunc_ext::os_getpriority(which, who).map_err(SysError::from_errno)
+    }
+
+    fn getuid(&self) -> SysResult<u32> {
+        Ok(crate::platform::os_getuid())
+    }
+
+    fn geteuid(&self) -> SysResult<u32> {
+        Ok(crate::platform::os_geteuid())
+    }
+
+    fn times(&self) -> SysResult<(f64, f64, f64, f64)> {
+        Ok(crate::perlfunc_ext::os_times())
+    }
+
     fn ioctl(&self, fd: i32, req: usize, arg: IoctlArg<'_>) -> SysResult<i32> {
         match arg {
             IoctlArg::Int(v) => {
@@ -1584,14 +1689,75 @@ impl SysOps for RestrictedSysOps {
     fn write_fd(&self, fd: i32, buf: &[u8]) -> SysResult<usize> {
         HostSysOps.write_fd(fd, buf)
     }
-    fn dup(&self, oldfd: i32) -> SysResult<i32> {
-        HostSysOps.dup(oldfd)
+    fn dup(&self, _oldfd: i32) -> SysResult<i32> {
+        Err(SysError::eperm("dup"))
     }
-    fn dup2(&self, oldfd: i32, newfd: i32) -> SysResult<()> {
-        HostSysOps.dup2(oldfd, newfd)
+    fn dup2(&self, _oldfd: i32, _newfd: i32) -> SysResult<()> {
+        Err(SysError::eperm("dup2"))
     }
-    fn set_nonblock(&self, fd: i32, nonblock: bool) -> SysResult<()> {
-        HostSysOps.set_nonblock(fd, nonblock)
+    fn set_nonblock(&self, _fd: i32, _nonblock: bool) -> SysResult<()> {
+        Err(SysError::eperm("set_nonblock"))
+    }
+    fn set_cloexec(&self, _fd: i32, _cloexec: bool) -> SysResult<()> {
+        Err(SysError::eperm("set_cloexec"))
+    }
+    fn pipe(&self) -> SysResult<(i32, i32)> {
+        Err(SysError::eperm("pipe"))
+    }
+    fn flock(&self, _fd: i32, _op: i32) -> SysResult<()> {
+        Err(SysError::eperm("flock"))
+    }
+    fn select_fds(
+        &self,
+        _nfds: i32,
+        _r: Option<&mut [u8]>,
+        _w: Option<&mut [u8]>,
+        _e: Option<&mut [u8]>,
+        _timeout_us: Option<u64>,
+    ) -> SysResult<i32> {
+        Err(SysError::eperm("select_fds"))
+    }
+    fn socketpair(&self, _domain: i32, _ty: i32, _proto: i32) -> SysResult<(i32, i32)> {
+        Err(SysError::eperm("socketpair"))
+    }
+    fn setsockopt_int(&self, _fd: i32, _level: i32, _optname: i32, _val: i32) -> SysResult<()> {
+        Err(SysError::eperm("setsockopt_int"))
+    }
+    fn getsockopt_int(&self, _fd: i32, _level: i32, _optname: i32) -> SysResult<i32> {
+        Err(SysError::eperm("getsockopt_int"))
+    }
+    fn shutdown_fd(&self, _fd: i32, _how: i32) -> SysResult<()> {
+        Err(SysError::eperm("shutdown_fd"))
+    }
+    fn send_fd(&self, _fd: i32, _buf: &[u8], _flags: i32) -> SysResult<usize> {
+        Err(SysError::eperm("send_fd"))
+    }
+    fn recv_fd(&self, _fd: i32, _buf: &mut [u8], _flags: i32) -> SysResult<usize> {
+        Err(SysError::eperm("recv_fd"))
+    }
+    fn fcntl_int(&self, _fd: i32, _cmd: i32, _arg: usize) -> SysResult<i32> {
+        Err(SysError::eperm("fcntl_int"))
+    }
+    fn fcntl_buf(&self, _fd: i32, _cmd: i32, _buf: &mut [u8]) -> SysResult<i32> {
+        Err(SysError::eperm("fcntl_buf"))
+    }
+    fn ftruncate_fd(&self, _fd: i32, _len: i64) -> SysResult<()> {
+        Err(SysError::eperm("ftruncate_fd"))
+    }
+    fn getpgrp(&self, _pid: i32) -> SysResult<i32> {
+        Err(SysError::eperm("getpgrp"))
+    }
+    fn getpriority(&self, _which: i32, _who: u32) -> SysResult<i32> {
+        Err(SysError::eperm("getpriority"))
+    }
+    fn getuid(&self) -> SysResult<u32> {
+        HostSysOps.getuid()
+    }
+    fn geteuid(&self) -> SysResult<u32> {
+        HostSysOps.geteuid()
+    }
+    fn times(&self) -> SysResult<(f64, f64, f64, f64)> {
+        HostSysOps.times()
     }
 
     fn ioctl(&self, _fd: i32, _req: usize, _arg: IoctlArg<'_>) -> SysResult<i32> {
@@ -1843,6 +2009,67 @@ impl SysOps for DenyAllSysOps {
     }
     fn set_nonblock(&self, _fd: i32, _nonblock: bool) -> SysResult<()> {
         Err(SysError::eperm("set_nonblock"))
+    }
+    fn set_cloexec(&self, _fd: i32, _cloexec: bool) -> SysResult<()> {
+        Err(SysError::eperm("set_cloexec"))
+    }
+    fn pipe(&self) -> SysResult<(i32, i32)> {
+        Err(SysError::eperm("pipe"))
+    }
+    fn flock(&self, _fd: i32, _op: i32) -> SysResult<()> {
+        Err(SysError::eperm("flock"))
+    }
+    fn select_fds(
+        &self,
+        _nfds: i32,
+        _r: Option<&mut [u8]>,
+        _w: Option<&mut [u8]>,
+        _e: Option<&mut [u8]>,
+        _timeout_us: Option<u64>,
+    ) -> SysResult<i32> {
+        Err(SysError::eperm("select_fds"))
+    }
+    fn socketpair(&self, _domain: i32, _ty: i32, _proto: i32) -> SysResult<(i32, i32)> {
+        Err(SysError::eperm("socketpair"))
+    }
+    fn setsockopt_int(&self, _fd: i32, _level: i32, _optname: i32, _val: i32) -> SysResult<()> {
+        Err(SysError::eperm("setsockopt_int"))
+    }
+    fn getsockopt_int(&self, _fd: i32, _level: i32, _optname: i32) -> SysResult<i32> {
+        Err(SysError::eperm("getsockopt_int"))
+    }
+    fn shutdown_fd(&self, _fd: i32, _how: i32) -> SysResult<()> {
+        Err(SysError::eperm("shutdown_fd"))
+    }
+    fn send_fd(&self, _fd: i32, _buf: &[u8], _flags: i32) -> SysResult<usize> {
+        Err(SysError::eperm("send_fd"))
+    }
+    fn recv_fd(&self, _fd: i32, _buf: &mut [u8], _flags: i32) -> SysResult<usize> {
+        Err(SysError::eperm("recv_fd"))
+    }
+    fn fcntl_int(&self, _fd: i32, _cmd: i32, _arg: usize) -> SysResult<i32> {
+        Err(SysError::eperm("fcntl_int"))
+    }
+    fn fcntl_buf(&self, _fd: i32, _cmd: i32, _buf: &mut [u8]) -> SysResult<i32> {
+        Err(SysError::eperm("fcntl_buf"))
+    }
+    fn ftruncate_fd(&self, _fd: i32, _len: i64) -> SysResult<()> {
+        Err(SysError::eperm("ftruncate_fd"))
+    }
+    fn getpgrp(&self, _pid: i32) -> SysResult<i32> {
+        Err(SysError::eperm("getpgrp"))
+    }
+    fn getpriority(&self, _which: i32, _who: u32) -> SysResult<i32> {
+        Err(SysError::eperm("getpriority"))
+    }
+    fn getuid(&self) -> SysResult<u32> {
+        Err(SysError::eperm("getuid"))
+    }
+    fn geteuid(&self) -> SysResult<u32> {
+        Err(SysError::eperm("geteuid"))
+    }
+    fn times(&self) -> SysResult<(f64, f64, f64, f64)> {
+        Err(SysError::eperm("times"))
     }
 
     fn ioctl(&self, _fd: i32, _req: usize, _arg: IoctlArg<'_>) -> SysResult<i32> {

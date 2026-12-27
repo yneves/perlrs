@@ -14,7 +14,7 @@ use perlrs_sys::sysops::{
 };
 
 use crate::bytecode::{BuiltinId, Context};
-use crate::gc::{GcId, HeapObj, IoInner, IoObj};
+use crate::gc::{GcId, HeapObj, IoInner, IoObj, SysOpsIoHost};
 use crate::intern::SymId;
 use crate::value::Value;
 use crate::vm::{Vm, VmResult};
@@ -26,11 +26,6 @@ const EXT_TIED_EACH_LAST_KEY: &str = "builtins.tied_each_last_key";
 const EXT_PER_FH_WRITE_STATE: &str = "builtins.per_fh_write_state";
 const EXT_LAST_AUTO_WRITE_FMT: &str = "builtins.last_auto_write_fmt";
 const EXT_LAST_AUTO_WRITE_TOP: &str = "builtins.last_auto_write_top";
-
-#[inline]
-fn sysops_allows_host(vm: &Vm) -> bool {
-    vm.sysops.current_dir().is_ok()
-}
 
 #[derive(Clone, Debug)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -4729,7 +4724,7 @@ fn call_builtin_rest(
             let (sec, min, hour, mday, mon, year, wday, yday, isdst) = if id == BuiltinId::Localtime {
                 let tz_opt = vm.get_env_var_opt("TZ");
                 if matches!(tz_opt.as_deref(), Some("UTC" | "GMT" | "UTC0" | "GMT0" | ""))
-                    || !sysops_allows_host(vm)
+                    || vm.sysops.env_var("TZ").is_err()
                 {
                     let (s, m, h, d, mo, y, wd, yd) = epoch_to_tm(ts);
                     (s, m, h, d, mo, y, wd, yd, 0)
@@ -5290,14 +5285,10 @@ fn call_builtin_rest(
                 set_os_errno(vm, 9);
                 return Ok(Value::FALSE);
             };
-            if !sysops_allows_host(vm) {
-                set_os_errno(vm, perlrs_sys::sysops::EPERM);
-                return Ok(Value::FALSE);
-            }
-            match perlrs_sys::platform::os_flock(fd, op) {
+            match vm.sysops.flock(fd, op) {
                 Ok(()) => Ok(Value::ONE),
-                Err(errno) => {
-                    set_os_errno(vm, errno);
+                Err(e) => {
+                    set_os_errno(vm, e.errno());
                     Ok(Value::FALSE)
                 }
             }
@@ -5346,15 +5337,11 @@ fn call_builtin_ext(
             }
         },
         BuiltinId::Getpgrp => {
-            if !sysops_allows_host(vm) {
-                set_os_errno(vm, perlrs_sys::sysops::EPERM);
-                return Ok(Value::UNDEF);
-            }
             let pid = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
-            match perlrs_sys::perlfunc_ext::os_getpgrp(pid) {
+            match vm.sysops.getpgrp(pid) {
                 Ok(pg) => Ok(Value::from_i64(pg as i64, &mut vm.heap)),
                 Err(e) => {
-                    set_os_errno(vm, e);
+                    set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
             }
@@ -5374,16 +5361,12 @@ fn call_builtin_ext(
             }
         }
         BuiltinId::Getpriority => {
-            if !sysops_allows_host(vm) {
-                set_os_errno(vm, perlrs_sys::sysops::EPERM);
-                return Ok(Value::UNDEF);
-            }
             let which = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
             let who = args.get(1).map(|v| v.to_i64(&vm.heap) as u32).unwrap_or(0);
-            match perlrs_sys::perlfunc_ext::os_getpriority(which, who) {
+            match vm.sysops.getpriority(which, who) {
                 Ok(p) => Ok(Value::from_i64(p as i64, &mut vm.heap)),
                 Err(e) => {
-                    set_os_errno(vm, e);
+                    set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
             }
@@ -6479,18 +6462,14 @@ fn builtin_pipe(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     for &a in &args[..2] {
         validate_pipe_fh_arg(vm, a)?;
     }
-    if !sysops_allows_host(vm) {
-        set_os_errno(vm, perlrs_sys::sysops::EPERM);
-        return Ok(Value::UNDEF);
-    }
-    match perlrs_sys::platform::os_pipe() {
+    match vm.sysops.pipe() {
         Ok((rfd, wfd)) => {
             let f_sym = vm.interner.intern("^F");
             let max_fd = vm
                 .get_global_scalar(SymId::MAIN, f_sym)
                 .to_i64(&vm.heap) as i32;
-            perlrs_sys::platform::os_set_cloexec(rfd, rfd > max_fd);
-            perlrs_sys::platform::os_set_cloexec(wfd, wfd > max_fd);
+            let _ = vm.sysops.set_cloexec(rfd, rfd > max_fd);
+            let _ = vm.sysops.set_cloexec(wfd, wfd > max_fd);
             let r_id = vm.heap.alloc_io(IoObj::from_raw_fd(rfd, true, false));
             let w_id = vm.heap.alloc_io(IoObj::from_raw_fd(wfd, false, true));
             store_fh_arg_at(vm, args[0], r_id, 0);
@@ -6499,8 +6478,8 @@ fn builtin_pipe(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             vm.heap.release_id(w_id);
             Ok(Value::ONE)
         }
-        Err(errno) => {
-            set_os_errno(vm, errno);
+        Err(e) => {
+            set_os_errno(vm, e.errno());
             Ok(Value::UNDEF)
         }
     }
@@ -6693,8 +6672,9 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
         scratch.extend(std::iter::repeat(0u8).take(add));
     }
+    let sysops = std::sync::Arc::clone(&vm.sysops);
     let n = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-        match io.sysread_into_buf(&mut scratch[..len]) {
+        match io.sysread_into_buf_with(&mut scratch[..len], &SysOpsIoHost(sysops.as_ref())) {
             Ok(n) => n,
             Err(e) => {
                 if scratch.capacity() <= 65536 {
@@ -6943,8 +6923,32 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         Some(len) => &avail[..avail.len().min(len)],
         None => avail,
     };
+    let std_kind = match vm.heap.get(io_id) {
+        Some(HeapObj::Io(io)) => match io.inner {
+            IoInner::Stdout => 1u8,
+            IoInner::Stderr => 2u8,
+            _ => 0u8,
+        },
+        _ => 0u8,
+    };
+    if std_kind == 1 {
+        if let Some(ref mut buf) = vm.capture_stdout {
+            if let Some(limit) = vm.max_output_bytes {
+                if buf.len().saturating_add(slice.len()) > limit {
+                    return Err("Output limit exceeded (2 MB)\n".to_owned());
+                }
+            }
+            buf.extend_from_slice(slice);
+            return Ok(Value::from_i64(slice.len() as i64, &mut vm.heap));
+        }
+    }
+    if std_kind == 2 && vm.capture_stderr.is_some() {
+        vm.write_stderr(slice)?;
+        return Ok(Value::from_i64(slice.len() as i64, &mut vm.heap));
+    }
+    let sysops = std::sync::Arc::clone(&vm.sysops);
     if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-        match io.syswrite(slice) {
+        match io.syswrite_with(slice, &SysOpsIoHost(sysops.as_ref())) {
             Ok(n) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
             Err(e) => {
                 let errno = e.raw_os_error().unwrap_or_else(crate::platform::os_last_errno);
@@ -7153,11 +7157,7 @@ fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
         None
     };
 
-    if !sysops_allows_host(vm) {
-        set_os_errno(vm, perlrs_sys::sysops::EPERM);
-        return Ok(Value::from_i48_unchecked(-1));
-    }
-    match perlrs_sys::platform::os_select(
+    match vm.sysops.select_fds(
         nfds,
         r_vec.as_mut().map(|b| b.as_mut_slice()),
         w_vec.as_mut().map(|b| b.as_mut_slice()),
@@ -7222,8 +7222,8 @@ fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
                 Ok(Value::from_i48_unchecked(nready as i64))
             }
         }
-        Err(errno) => {
-            set_os_errno(vm, errno);
+        Err(e) => {
+            set_os_errno(vm, e.errno());
             Ok(Value::from_i48_unchecked(-1))
         }
     }
@@ -7403,10 +7403,8 @@ fn builtin_bind(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     {
                         use std::os::unix::io::AsRawFd;
                         let fd = listener.as_raw_fd();
-                        if sysops_allows_host(vm) {
-                            for (lvl, opt, val) in p.opts {
-                                let _ = perlrs_sys::platform::os_setsockopt_int(fd, lvl, opt, val);
-                            }
+                        for (lvl, opt, val) in p.opts {
+                            let _ = vm.sysops.setsockopt_int(fd, lvl, opt, val);
                         }
                     }
                     let _ = p.ty;
@@ -7658,14 +7656,10 @@ fn builtin_setsockopt(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             _ => None,
         });
     if let Some(fd) = fd_opt {
-        if !sysops_allows_host(vm) {
-            set_os_errno(vm, perlrs_sys::sysops::EPERM);
-            return Ok(Value::UNDEF);
-        }
-        match perlrs_sys::platform::os_setsockopt_int(fd, level, optname, val) {
+        match vm.sysops.setsockopt_int(fd, level, optname, val) {
             Ok(()) => Ok(Value::ONE),
-            Err(errno) => {
-                set_os_errno(vm, errno);
+            Err(e) => {
+                set_os_errno(vm, e.errno());
                 Ok(Value::UNDEF)
             }
         }
@@ -7714,14 +7708,10 @@ fn builtin_getsockopt(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 22);
         return Ok(Value::UNDEF);
     };
-    if !sysops_allows_host(vm) {
-        set_os_errno(vm, perlrs_sys::sysops::EPERM);
-        return Ok(Value::UNDEF);
-    }
-    match perlrs_sys::platform::os_getsockopt_int(fd, level, optname) {
+    match vm.sysops.getsockopt_int(fd, level, optname) {
         Ok(v) => Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&v.to_ne_bytes()))),
-        Err(errno) => {
-            set_os_errno(vm, errno);
+        Err(e) => {
+            set_os_errno(vm, e.errno());
             Ok(Value::UNDEF)
         }
     }
@@ -7817,11 +7807,7 @@ fn builtin_shutdown(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 IoInner::UnixStream(s) => s.shutdown(how).map_err(|e| e.raw_os_error().unwrap_or(22)),
                 #[cfg(all(unix, not(target_arch = "wasm32")))]
                 IoInner::RawFd { fd, .. } => {
-                    if !sysops_allows_host(vm) {
-                        Err(perlrs_sys::sysops::EPERM)
-                    } else {
-                        perlrs_sys::platform::os_shutdown_fd(*fd, how_i)
-                    }
+                    vm.sysops.shutdown_fd(*fd, how_i).map_err(|e| e.errno())
                 }
                 _ => Err(22),
             },
@@ -7868,20 +7854,17 @@ fn builtin_send(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             }
         }
-        if !sysops_allows_host(vm) {
-            set_os_errno(vm, perlrs_sys::sysops::EPERM);
-            return Ok(Value::UNDEF);
-        }
-        match perlrs_sys::platform::os_send_fd(fd, &bytes, flags) {
+        match vm.sysops.send_fd(fd, &bytes, flags) {
             Ok(n) => return Ok(Value::from_i64(n as i64, &mut vm.heap)),
-            Err(errno) => {
-                set_os_errno(vm, errno);
+            Err(e) => {
+                set_os_errno(vm, e.errno());
                 return Ok(Value::UNDEF);
             }
         }
     }
+    let sysops = std::sync::Arc::clone(&vm.sysops);
     if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-        match io.syswrite(&bytes) {
+        match io.syswrite_with(&bytes, &SysOpsIoHost(sysops.as_ref())) {
             Ok(n) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
             Err(e) => {
                 set_os_errno(vm, e.raw_os_error().unwrap_or(22));
@@ -7927,14 +7910,10 @@ fn builtin_recv(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             }
         } else {
-            if !sysops_allows_host(vm) {
-                set_os_errno(vm, perlrs_sys::sysops::EPERM);
-                return Ok(Value::UNDEF);
-            }
-            match perlrs_sys::platform::os_recv_fd(fd, &mut buf, flags) {
+            match vm.sysops.recv_fd(fd, &mut buf, flags) {
                 Ok(n) => n,
-                Err(errno) => {
-                    set_os_errno(vm, errno);
+                Err(e) => {
+                    set_os_errno(vm, e.errno());
                     return Ok(Value::UNDEF);
                 }
             }
@@ -7968,14 +7947,10 @@ fn builtin_socketpair(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 5 {
         return Ok(Value::UNDEF);
     }
-    if !sysops_allows_host(vm) {
-        set_os_errno(vm, perlrs_sys::sysops::EPERM);
-        return Ok(Value::UNDEF);
-    }
     let domain = args[2].to_i64(&vm.heap) as i32;
     let ty = args[3].to_i64(&vm.heap) as i32;
     let proto = args[4].to_i64(&vm.heap) as i32;
-    match perlrs_sys::platform::os_socketpair(domain, ty, proto) {
+    match vm.sysops.socketpair(domain, ty, proto) {
         Ok((fd0, fd1)) => {
             let id0 = vm.heap.alloc_io(IoObj::from_raw_fd(fd0, true, true));
             let id1 = vm.heap.alloc_io(IoObj::from_raw_fd(fd1, true, true));
@@ -7985,8 +7960,8 @@ fn builtin_socketpair(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             vm.heap.release_id(id1);
             Ok(Value::ONE)
         }
-        Err(errno) => {
-            set_os_errno(vm, errno);
+        Err(e) => {
+            set_os_errno(vm, e.errno());
             Ok(Value::UNDEF)
         }
     }
@@ -8169,13 +8144,27 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         if trimmed == ">-" || trimmed == "<-" || trimmed == "-" {
             let is_write = trimmed == ">-";
             let std_sym = if is_write { SymId::STDOUT } else { SymId::STDIN };
-            let res_io = vm
-                .get_std_io(std_sym)
-                .and_then(|src_id| match vm.heap.get_mut(src_id) {
-                    Some(HeapObj::Io(src_io)) => src_io.dup_handle(!is_write, is_write).ok(),
-                    _ => None,
-                })
-                .unwrap_or_else(|| if is_write { IoObj::stdout() } else { IoObj::stdin() });
+            let res_io = if is_write && vm.capture_stdout.is_some() {
+                Ok(IoObj::stdout())
+            } else {
+                let sysops = std::sync::Arc::clone(&vm.sysops);
+                match vm.get_std_io(std_sym) {
+                    Some(src_id) => match vm.heap.get_mut(src_id) {
+                        Some(HeapObj::Io(src_io)) => {
+                            src_io.dup_handle_with(!is_write, is_write, &SysOpsIoHost(sysops.as_ref()))
+                        }
+                        _ => Err(std::io::Error::from_raw_os_error(9)),
+                    },
+                    None => Err(std::io::Error::from_raw_os_error(9)),
+                }
+            };
+            let res_io = match res_io {
+                Ok(io) => io,
+                Err(e) => {
+                    set_os_errno(vm, e.raw_os_error().unwrap_or(perlrs_sys::sysops::EPERM));
+                    return Ok(Value::UNDEF);
+                }
+            };
             let io_id = vm.heap.alloc_io(res_io);
             store_fh_arg(vm, args[0], io_id);
             vm.heap.release_id(io_id);
@@ -8191,14 +8180,13 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 set_os_errno(vm, 38);
                 return Ok(Value::UNDEF);
             }
-            if !sysops_allows_host(vm) {
-                set_os_errno(vm, perlrs_sys::sysops::EPERM);
-                return Ok(Value::UNDEF);
-            }
             vm.heap.flush_all_io();
-            let Ok((rfd, wfd)) = perlrs_sys::platform::os_pipe() else {
-                set_os_errno(vm, crate::platform::os_last_errno());
-                return Ok(Value::UNDEF);
+            let (rfd, wfd) = match vm.sysops.pipe() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    set_os_errno(vm, e.errno());
+                    return Ok(Value::UNDEF);
+                }
             };
             match vm.sysops.fork() {
                 Ok(0) => {
@@ -8348,7 +8336,8 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     }
                 }
                 if res_io.is_none() {
-                    match src_io.dup_handle(readable, writable) {
+                    let sysops = std::sync::Arc::clone(&vm.sysops);
+                    match src_io.dup_handle_with(readable, writable, &SysOpsIoHost(sysops.as_ref())) {
                         Ok(obj) => res_io = Some(obj),
                         Err(e) => err_no = e.raw_os_error().unwrap_or(9),
                     }
@@ -8436,8 +8425,12 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         if let Some(existing_id) = resolve_io_id_ext(vm, args[0]) {
             let has_fd = matches!(vm.heap.get(existing_id), Some(HeapObj::Io(io)) if io.fileno().is_some_and(|fd| fd >= 0));
             if has_fd {
+                let sysops = std::sync::Arc::clone(&vm.sysops);
                 if let Some(HeapObj::Io(dst_io)) = vm.heap.get_mut(existing_id) {
-                    if dst_io.dup2_from(&mut new_io).is_ok() {
+                    if dst_io
+                        .dup2_from_with(&mut new_io, &SysOpsIoHost(sysops.as_ref()))
+                        .is_ok()
+                    {
                         return Ok(Value::ONE);
                     }
                 }
@@ -8783,12 +8776,12 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
 
     if let Some(fd) = io_obj.fileno() {
-        if fd > 2 && sysops_allows_host(vm) {
+        if fd > 2 {
             let max_fd = vm.get_system_fd_max();
-            perlrs_sys::platform::os_set_cloexec(fd, fd > max_fd);
+            let _ = vm.sysops.set_cloexec(fd, fd > max_fd);
         }
     }
-    let io_id = vm.heap.alloc(HeapObj::Io(Box::new(io_obj)));
+    let io_id = vm.heap.alloc_io(io_obj);
     store_fh_arg(vm, args[0], io_id);
     vm.heap.release_id(io_id);
     if let Some(pid) = pipe_child_pid {
@@ -11254,14 +11247,17 @@ fn eval_file_test_core(vm: &mut Vm, flag: char, operand: Value) -> Value {
         'o' | 'O' => {
             #[cfg(unix)]
             {
-                if !sysops_allows_host(vm) {
-                    set_os_errno(vm, perlrs_sys::sysops::EPERM);
-                    return Value::UNDEF;
-                }
                 let target_uid = if flag == 'o' {
-                    perlrs_sys::platform::os_geteuid()
+                    vm.sysops.geteuid()
                 } else {
-                    perlrs_sys::platform::os_getuid()
+                    vm.sysops.getuid()
+                };
+                let target_uid = match target_uid {
+                    Ok(u) => u,
+                    Err(e) => {
+                        set_os_errno(vm, e.errno());
+                        return Value::UNDEF;
+                    }
                 };
                 if uid == target_uid {
                     Value::ONE
@@ -13743,8 +13739,12 @@ fn perl_pack_slice(
                     }
                 }
             } else {
-                for _ in 0..count {
+                const MAX_EMPTY_GROUP_ITERS: usize = 1_000_000;
+                for iter_idx in 0..count {
+                    let cur_out_len = if *is_utf8 { out_chars.len() } else { out_bytes.len() };
+                    vm.check_str_budget(cur_out_len)?;
                     let sub_base = if *is_utf8 { out_chars.chars().count() } else { out_bytes.len() };
+                    let prev_ai = *ai;
                     group_bases.push(sub_base);
                     let res = perl_pack_slice(
                         vm, sub, args, ai, out_bytes, out_chars, is_utf8, u0_mode, c0_mode,
@@ -13752,6 +13752,19 @@ fn perl_pack_slice(
                     );
                     group_bases.pop();
                     res?;
+                    let new_out_len = if *is_utf8 { out_chars.len() } else { out_bytes.len() };
+                    if new_out_len == cur_out_len && *ai == prev_ai && iter_idx >= MAX_EMPTY_GROUP_ITERS {
+                        return Err("Out of memory during pack\n".to_owned());
+                    }
+                    if new_out_len > cur_out_len {
+                        let growth = new_out_len - cur_out_len;
+                        let rem = count - iter_idx - 1;
+                        if let Some(proj) = rem.checked_mul(growth).and_then(|g| new_out_len.checked_add(g)) {
+                            vm.check_str_budget(proj)?;
+                        } else {
+                            return Err("Out of memory during pack\n".to_owned());
+                        }
+                    }
                 }
             }
             *u0_mode = saved_u0;
@@ -13908,22 +13921,27 @@ fn perl_pack_slice(
         if ch == 'U' || ch == 'W' {
             if ch == 'U' && *c0_mode {
                 let limit = if star { args.len().saturating_sub(*ai) } else { count };
+                let cur_len = if *is_utf8 { out_chars.len() } else { out_bytes.len() };
+                vm.check_str_budget(cur_len.saturating_add(limit))?;
                 for _ in 0..limit {
                     let cp = pack_arg_i128(vm, ch, args, ai)?.max(0) as u64;
                     if *is_utf8 {
                         let mut tmp = Vec::new();
                         encode_perl_ext_utf8(cp, &mut tmp);
+                        vm.check_str_budget(out_chars.len().saturating_add(tmp.len()))?;
                         for b in tmp {
                             out_chars.push(b as char);
                         }
                     } else {
                         encode_perl_ext_utf8(cp, out_bytes);
+                        vm.check_str_budget(out_bytes.len())?;
                     }
                 }
                 continue;
             }
             promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
             let limit = if star { args.len().saturating_sub(*ai) } else { count };
+            vm.check_str_budget(out_chars.len().saturating_add(limit))?;
             for _ in 0..limit {
                 let cp = pack_arg_i128(vm, ch, args, ai)?.max(0) as u64;
                 if cp <= 0x10FFFF && !(0xD800..=0xDFFF).contains(&cp) {
@@ -13934,6 +13952,7 @@ fn perl_pack_slice(
                     let _ = write!(out_chars, "{:x}", cp);
                     out_chars.push(EXT_UTF8_SUFFIX);
                 }
+                vm.check_str_budget(out_chars.len())?;
             }
             continue;
         }
@@ -13954,14 +13973,19 @@ fn perl_pack_slice(
                 } else {
                     count
                 };
+                let proj = out_chars
+                    .len()
+                    .checked_add(n)
+                    .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
+                vm.check_str_budget(proj)?;
                 let max_copy = if ch == 'Z' && !star && n > 0 { n - 1 } else { n };
                 let take = bs.len().min(max_copy);
                 let pad = if ch == 'A' { b' ' } else { 0u8 };
-                let mut tmp = Vec::with_capacity(n);
+                let mut tmp = Vec::new();
+                tmp.try_reserve(n)
+                    .map_err(|_| "Out of memory during pack\n".to_owned())?;
                 tmp.extend_from_slice(&bs[..take]);
-                for _ in take..n {
-                    tmp.push(pad);
-                }
+                tmp.resize(n, pad);
                 push_u0_raw_bytes_to_chars(&tmp, out_chars);
             } else if *is_utf8 {
                 let sc: Vec<char> = s.chars().collect();
@@ -13970,6 +13994,14 @@ fn perl_pack_slice(
                 } else {
                     count
                 };
+                let proj = out_chars
+                    .len()
+                    .checked_add(n)
+                    .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
+                vm.check_str_budget(proj)?;
+                out_chars
+                    .try_reserve(n)
+                    .map_err(|_| "Out of memory during pack\n".to_owned())?;
                 let max_copy = if ch == 'Z' && !star && n > 0 { n - 1 } else { n };
                 let take = sc.len().min(max_copy);
                 for &c in &sc[..take] {
@@ -13986,13 +14018,19 @@ fn perl_pack_slice(
                 } else {
                     count
                 };
+                let proj = out_bytes
+                    .len()
+                    .checked_add(n)
+                    .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
+                vm.check_str_budget(proj)?;
+                out_bytes
+                    .try_reserve(n)
+                    .map_err(|_| "Out of memory during pack\n".to_owned())?;
                 let max_copy = if ch == 'Z' && !star && n > 0 { n - 1 } else { n };
                 let take = bs.len().min(max_copy);
                 out_bytes.extend_from_slice(&bs[..take]);
                 let pad = if ch == 'A' { b' ' } else { 0u8 };
-                for _ in take..n {
-                    out_bytes.push(pad);
-                }
+                out_bytes.resize(out_bytes.len() + (n - take), pad);
             }
             continue;
         }
@@ -14025,7 +14063,8 @@ fn perl_pack_slice(
             if target_signed < 0 {
                 return Err(vm.err_at("'.' outside of string in pack"));
             }
-            let target_u = target_signed as usize;
+            let target_u = usize::try_from(target_signed)
+                .map_err(|_| "Out of memory during pack\n".to_owned())?;
             if *is_utf8 {
                 if is_bang {
                     if target_u < cur_units {
@@ -14039,7 +14078,16 @@ fn perl_pack_slice(
                             if *b > new_c { *b = new_c; }
                         }
                     } else {
-                        for _ in cur_units..target_u {
+                        let add = target_u - cur_units;
+                        let proj = out_chars
+                            .len()
+                            .checked_add(add)
+                            .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
+                        vm.check_str_budget(proj)?;
+                        out_chars
+                            .try_reserve(add)
+                            .map_err(|_| "Out of memory during pack\n".to_owned())?;
+                        for _ in 0..add {
                             out_chars.push('\0');
                         }
                     }
@@ -14050,7 +14098,16 @@ fn perl_pack_slice(
                         if *b > target_u { *b = target_u; }
                     }
                 } else {
-                    for _ in cur_units..target_u {
+                    let add = target_u - cur_units;
+                    let proj = out_chars
+                        .len()
+                        .checked_add(add)
+                        .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
+                    vm.check_str_budget(proj)?;
+                    out_chars
+                        .try_reserve(add)
+                        .map_err(|_| "Out of memory during pack\n".to_owned())?;
+                    for _ in 0..add {
                         out_chars.push('\0');
                     }
                 }
@@ -14060,13 +14117,71 @@ fn perl_pack_slice(
                     if *b > target_u { *b = target_u; }
                 }
             } else {
+                let add = target_u - cur_units;
+                vm.check_str_budget(target_u)?;
+                out_bytes
+                    .try_reserve(add)
+                    .map_err(|_| "Out of memory during pack\n".to_owned())?;
                 out_bytes.resize(target_u, 0);
             }
             continue;
         }
 
+        let cur_out_len = if *is_utf8 || *u0_mode { out_chars.len() } else { out_bytes.len() };
+        let est_add: Option<usize> = match ch {
+            'C' | 'c' | 'w' => Some(if star { args.len().saturating_sub(*ai) } else { count }),
+            'n' | 'v' | 's' | 'S' => {
+                let lim = if star { args.len().saturating_sub(*ai) } else { count };
+                lim.checked_mul(2)
+            }
+            'N' | 'V' | 'f' => {
+                let lim = if star { args.len().saturating_sub(*ai) } else { count };
+                lim.checked_mul(4)
+            }
+            'l' | 'L' | 'i' | 'I' => {
+                let lim = if star { args.len().saturating_sub(*ai) } else { count };
+                let w = if is_bang && matches!(ch, 'l' | 'L') {
+                    std::mem::size_of::<std::os::raw::c_long>()
+                } else {
+                    4
+                };
+                lim.checked_mul(w)
+            }
+            'q' | 'Q' | 'j' | 'J' | 'd' | 'F' | 'D' => {
+                let lim = if star { args.len().saturating_sub(*ai) } else { count };
+                lim.checked_mul(8)
+            }
+            'H' | 'h' => {
+                if star { Some(0) } else { Some(count.div_ceil(2)) }
+            }
+            'B' | 'b' => {
+                if star { Some(0) } else { Some(count.div_ceil(8)) }
+            }
+            'p' | 'P' => {
+                let lim = if ch == 'P' {
+                    1
+                } else if star {
+                    args.len().saturating_sub(*ai)
+                } else {
+                    count
+                };
+                lim.checked_mul(std::mem::size_of::<usize>())
+            }
+            _ => Some(0),
+        };
+        let est_add = est_add.ok_or_else(|| "Out of memory during pack\n".to_owned())?;
+        let est_total = cur_out_len
+            .checked_add(est_add)
+            .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
+        vm.check_str_budget(est_total)?;
+
         let mut tmp_bytes = Vec::new();
         let target: &mut Vec<u8> = if *is_utf8 || *u0_mode { &mut tmp_bytes } else { out_bytes };
+        if est_add > 0 {
+            target
+                .try_reserve(est_add)
+                .map_err(|_| "Out of memory during pack\n".to_owned())?;
+        }
 
         match ch {
             'C' | 'c' => {
@@ -15913,11 +16028,7 @@ fn builtin_telldir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 #[cold]
 #[inline(never)]
 fn builtin_times(vm: &mut Vm, ctx: Context) -> VmResult<Value> {
-    let (u, s, cu, cs) = if sysops_allows_host(vm) {
-        perlrs_sys::perlfunc_ext::os_times()
-    } else {
-        (0.0, 0.0, 0.0, 0.0)
-    };
+    let (u, s, cu, cs) = vm.sysops.times().unwrap_or((0.0, 0.0, 0.0, 0.0));
     if ctx == Context::List {
         vm.list_buf.clear();
         vm.list_buf.push(Value::from_f64(u));
@@ -17864,10 +17975,6 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if vm.taint_mode != 0 {
         check_taint_args(vm, args, "dependency in fcntl")?;
     }
-    if !sysops_allows_host(vm) {
-        set_os_errno(vm, perlrs_sys::sysops::EPERM);
-        return Ok(Value::UNDEF);
-    }
     let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
@@ -17887,11 +17994,11 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             || (!cur.is_heap() && !cur.is_small_str() && !cur.is_undef())
         {
             let iv = cur.to_i64(&vm.heap) as usize;
-            return match perlrs_sys::perlfunc_ext::os_fcntl_int(fd, cmd, iv) {
+            return match vm.sysops.fcntl_int(fd, cmd, iv) {
                 Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
                 Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
                 Err(e) => {
-                    set_os_errno(vm, e);
+                    set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
             };
@@ -17901,7 +18008,7 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         if raw.len() < 128 {
             raw.resize(128, 0);
         }
-        return match perlrs_sys::perlfunc_ext::os_fcntl_buf(fd, cmd, &mut raw) {
+        return match vm.sysops.fcntl_buf(fd, cmd, &mut raw) {
             Ok(rc) => {
                 if orig_len > 0 {
                     raw.truncate(orig_len);
@@ -17916,16 +18023,16 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             }
             Err(e) => {
-                set_os_errno(vm, e);
+                set_os_errno(vm, e.errno());
                 Ok(Value::UNDEF)
             }
         };
     }
-    match perlrs_sys::perlfunc_ext::os_fcntl_int(fd, cmd, 0) {
+    match vm.sysops.fcntl_int(fd, cmd, 0) {
         Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
         Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
         Err(e) => {
-            set_os_errno(vm, e);
+            set_os_errno(vm, e.errno());
             Ok(Value::UNDEF)
         }
     }
@@ -17970,14 +18077,10 @@ fn builtin_truncate(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         if let Some(fd) = raw_fd_opt {
-            if !sysops_allows_host(vm) {
-                set_os_errno(vm, perlrs_sys::sysops::EPERM);
-                return Ok(Value::FALSE);
-            }
-            return match perlrs_sys::perlfunc_ext::os_ftruncate_fd(fd, len) {
+            return match vm.sysops.ftruncate_fd(fd, len) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
-                    set_os_errno(vm, e);
+                    set_os_errno(vm, e.errno());
                     Ok(Value::FALSE)
                 }
             };

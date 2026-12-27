@@ -984,3 +984,262 @@ fn r4_zero_width_regex_budget_cli_sandbox_clamping_and_semctl_g9_g10_g11() {
         "--sandboxed leaked host PERL_HASH_SEED via Hash::Util::hash_seed() (stderr={err_hs})"
     );
 }
+
+#[test]
+fn final_io_host_sysops_fcntl_ioctl_oom_and_regex_depth_g1_to_g5() {
+    // G1: DenyAllSysOps blocks open('>-'), open('>&', \*STDOUT), dup2(STDOUT, STDERR),
+    // and syswrite(STDOUT/STDERR) from escaping to host FDs.
+    let (out_dup, err_dup, code_dup) = run_bin_env(
+        &[
+            "--sandboxed",
+            "-e",
+            "my $r1 = open(my $f1, '>-') ? 1 : 0; my $r2 = open(my $f2, '>&', \\*STDOUT) ? 1 : 0; my $r3 = open(STDOUT, '>&', \\*STDERR) ? 1 : 0; my $r4 = defined(syswrite(STDOUT, \"LEAK_OUT\\n\")) ? 1 : 0; my $r5 = defined(syswrite(STDERR, \"LEAK_ERR\\n\")) ? 1 : 0; exit($r1 + $r2 + $r3 + $r4 + $r5);",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(code_dup, 0, "sandboxed dup/syswrite escaped: out={out_dup:?} err={err_dup:?}");
+    assert!(!out_dup.contains("LEAK_OUT"), "syswrite leaked to host stdout: {out_dup:?}");
+    assert!(!err_dup.contains("LEAK_ERR"), "syswrite leaked to host stderr: {err_dup:?}");
+
+    // G1b: Captured sandboxed syswrite(STDOUT) goes into capture buffer, never host FD.
+    let r_cap_sw = run_deny_all("my $n = syswrite(STDOUT, \"CAP_OK\"); print \":$n\";");
+    assert_eq!(r_cap_sw.exit_code, 0, "stderr={}", r_cap_sw.stderr);
+    assert_eq!(r_cap_sw.stdout, "CAP_OK:6");
+
+    // G2: --hardened (RestrictedSysOps) denies fcntl, pipe, socketpair, flock, select.
+    let (out_h, err_h, code_h) = run_bin_env(
+        &[
+            "--hardened",
+            "-e",
+            "my $a = defined(fcntl(STDOUT, 1, 0)) ? 1 : 0; my $b = pipe(my $r, my $w) ? 1 : 0; my $c = socketpair(my $s1, my $s2, 1, 1, 0) ? 1 : 0; exit($a + $b + $c);",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(code_h, 0, "--hardened permitted fcntl/pipe/socketpair: out={out_h:?} err={err_h:?}");
+
+    // G2b: os_fcntl_buf rejects non-flock commands (e.g. macOS F_GETPATH=50) & undersized buffers;
+    // os_ioctl_int rejects pointer-bearing IOC_IN/IOC_OUT requests.
+    #[cfg(unix)]
+    {
+        let mut small = [0u8; 4];
+        let f_getlk = if cfg!(target_os = "macos") { 7 } else { 5 };
+        assert!(perlrs::perlfunc_ext::os_fcntl_buf(0, 50, &mut small).is_err());
+        assert!(perlrs::perlfunc_ext::os_fcntl_buf(0, f_getlk, &mut small).is_err());
+        assert!(perlrs::perlfunc_ext::os_fcntl_int(0, 50, 0).is_err());
+        assert!(perlrs::perlfunc_ext::os_ioctl_int(0, 0x4008_7468, 0).is_err());
+    }
+
+    // G3: pack OOM directives, threads::shared array resize, and list/scalar repeat fail catchably (no SIGABRT).
+    for (label, code) in [
+        ("pack_dot", "eval { my $x = pack('.', 99999999999999999); }; print $@ ? 'ok' : 'fail';"),
+        ("pack_u0a", "eval { my $x = pack('U0a99999999999999999', 'x'); }; print $@ ? 'ok' : 'fail';"),
+        ("pack_a", "eval { my $x = pack('a1000000000', 'x'); }; print $@ ? 'ok' : 'fail';"),
+        ("pack_H", "eval { my $x = pack('H1000000000', 'ff'); }; print $@ ? 'ok' : 'fail';"),
+        ("pack_B", "eval { my $x = pack('B1000000000', '1'); }; print $@ ? 'ok' : 'fail';"),
+        ("pack_C", "eval { my $x = pack('C1000000000', 1); }; print $@ ? 'ok' : 'fail';"),
+        ("pack_group", "eval { my $x = pack('(a)1000000000', 'x'); }; print $@ ? 'ok' : 'fail';"),
+        ("shared_store", "use threads::shared; my @a :shared; eval { $a[99999999999999] = 1; }; print $@ ? 'ok' : 'fail';"),
+        ("shared_resize", "use threads::shared; my @a :shared; eval { $#a = 99999999999999; }; print $@ ? 'ok' : 'fail';"),
+        ("scalar_repeat_list", "eval { my $x = ('ab') x 100000000; }; print $@ ? 'ok' : 'fail';"),
+    ] {
+        let t0 = Instant::now();
+        let r = run_deny_all(code);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{label} too slow: {:?}", t0.elapsed());
+        assert_eq!(r.exit_code, 0, "{label} crashed: stderr={}", r.stderr);
+        assert_eq!(r.stdout.trim(), "ok", "{label} stdout={:?} stderr={:?}", r.stdout, r.stderr);
+    }
+
+    // G4: Deeply nested regex parens (8,000 / 15,000) fail catchably without native stack overflow.
+    let r_re = run_deny_all(
+        "use re 'regmust'; my $p = '(' x 15000 . 'a' . ')' x 15000; eval { my $q = qr/$p/; regmust($q); }; print $@ ? 'ok' : 'fail';",
+    );
+    assert_eq!(r_re.exit_code, 0, "deep regex overflowed stack: stderr={}", r_re.stderr);
+    assert_eq!(r_re.stdout.trim(), "ok");
+}
+
+#[test]
+fn structural_tcb_and_isolation_invariants_enforced_in_code() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| -> String {
+        std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
+    };
+
+    // Security vulnerabilities are enforced in code/tests, not kept as open plan docs.
+    assert!(
+        !root.join("docs/security").exists(),
+        "docs/security/ must not exist; enforce security invariants in code and tests"
+    );
+
+    // 1. `#![forbid(unsafe_code)]` on every safe crate and module.
+    for rel in [
+        "src/main.rs",
+        "src/cli.rs",
+        "src/bytecode.rs",
+        "src/intern.rs",
+        "src/regex_engine.rs",
+        "src/stdlib.rs",
+        "crates/perlrs-frontend/src/lib.rs",
+        "crates/perlrs-compiler/src/lib.rs",
+        "crates/perlrs-regex-vm/src/lib.rs",
+    ] {
+        let src = read(rel);
+        assert!(
+            src.contains("#![forbid(unsafe_code)]"),
+            "{rel} must declare #![forbid(unsafe_code)]"
+        );
+    }
+
+    // 2. Sealed `Value(u64)`, no `BuiltinId::from_u16` transmute, and opt-in JIT + hardened unwind profile.
+    let val_src = read("src/value.rs");
+    assert!(!val_src.contains("pub struct Value(pub u64)"));
+    assert!(val_src.contains("pub const fn to_bits(self) -> u64"));
+    let bc_src = read("src/bytecode.rs");
+    assert!(!bc_src.contains("std::mem::transmute"));
+    let jit_src = read("src/jit.rs");
+    assert!(jit_src.contains("JitWriteGuard"));
+    assert!(jit_src.contains("MAX_JIT_PAGES"));
+    assert!(!jit_src.contains("debug_assert!"));
+    let root_toml = read("Cargo.toml");
+    assert!(root_toml.contains("default = []"));
+    assert!(root_toml.contains("jit = [\"perlrs-core/jit\"]"));
+    assert!(root_toml.contains("[profile.hardened]"));
+    let core_toml = read("crates/perlrs-core/Cargo.toml");
+    assert!(core_toml.contains("default = []"));
+    assert!(core_toml.contains("jit = []"));
+
+    // 3. Zero unseeded `FxHash` / `rustc-hash` across all workspace crates & manifests.
+    for rel in [
+        "Cargo.toml",
+        "crates/perlrs-core/Cargo.toml",
+        "crates/perlrs-compiler/Cargo.toml",
+        "crates/perlrs-frontend/Cargo.toml",
+        "crates/perlrs-regex-vm/Cargo.toml",
+        "crates/perlrs-sys/Cargo.toml",
+        "crates/perlrs-vm/Cargo.toml",
+        "crates/perlrs-vm-hot/Cargo.toml",
+    ] {
+        assert!(
+            !read(rel).contains("rustc-hash"),
+            "{rel} must not depend on unseeded rustc-hash"
+        );
+    }
+    for rel in [
+        "src/bytecode.rs",
+        "src/intern.rs",
+        "src/gc.rs",
+        "src/regex_engine.rs",
+        "src/regex_vm.rs",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs",
+        "src/builtins.rs",
+        "src/stdlib.rs",
+    ] {
+        assert!(
+            !read(rel).contains("FxHash"),
+            "{rel} must not reference unseeded FxHash"
+        );
+    }
+
+    // 4. Tight unsafe budgets & zero ambient OS/Command/TLS regressions in VM, VM-hot, builtins, stdlib, parser, compiler.
+    let vm_src = read("src/vm.rs");
+    assert!(
+        vm_src.matches("unsafe {").count() <= 25,
+        "src/vm.rs unsafe block count exceeded 25"
+    );
+    for forbidden in [
+        "std::process::Command",
+        "Command::new(",
+        "std::process::exit(",
+        "std::env::set_var(",
+        "std::env::remove_var(",
+        "std::env::vars_os(",
+        "static RE_EVAL_TRUSTED_QRS",
+        "static VM_COLD_EXTRA",
+        "crate::platform::os_",
+    ] {
+        assert!(
+            !vm_src.contains(forbidden),
+            "src/vm.rs must not contain ambient/TLS symbol `{forbidden}`"
+        );
+    }
+
+    let vm_hot_src = read("src/vm_hot.rs");
+    assert!(
+        vm_hot_src.matches("unsafe {").count() <= 30,
+        "src/vm_hot.rs unsafe block count exceeded 30"
+    );
+    for forbidden in [
+        "crate::platform::os_",
+        "crate::platform::has_pending_signals",
+        "std::fs::",
+        "std::env::",
+        "static LAST_CAPTURES_TAINTED",
+        "static FILTER_CACHE",
+    ] {
+        assert!(
+            !vm_hot_src.contains(forbidden),
+            "src/vm_hot.rs must not contain `{forbidden}`"
+        );
+    }
+
+    let builtins_src = read("src/builtins.rs");
+    for forbidden in [
+        "extern \"C\"",
+        "crate::perlfunc_ext::os_",
+        "Command::new(",
+        "static PACK_PTR_TABLE",
+        "static FORKED_PIPE_PIDS",
+        "static TAINTED_EXEC_VMS",
+    ] {
+        assert!(
+            !builtins_src.contains(forbidden),
+            "src/builtins.rs must not contain `{forbidden}`"
+        );
+    }
+
+    let stdlib_src = read("src/stdlib.rs");
+    let stdlib_prod = stdlib_src
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&stdlib_src);
+    for forbidden in [
+        "extern \"C\"",
+        "std::process::exit(",
+        "std::thread::Builder::new()",
+        "std::thread::spawn(",
+        "static SHARED_STORE",
+        "static THREAD_REGISTRY",
+        "static USER_PROP_CACHE",
+    ] {
+        assert!(
+            !stdlib_prod.contains(forbidden),
+            "src/stdlib.rs production code must not contain `{forbidden}`"
+        );
+    }
+
+    assert!(!read("src/parser.rs").contains("std::fs::read_to_string"));
+    assert!(!read("src/compiler.rs").contains("std::fs::read_to_string"));
+    assert!(!read("src/platform.rs").contains("std::env::set_var(\"TZ\""));
+    assert!(!read("src/cli.rs").contains("SIPHASH_1_3"));
+
+    // 5. WASM C-ABI validation & formal/fuzz harnesses exist.
+    let wasm_src = read("src/wasm.rs");
+    assert!(wasm_src.contains("ALLOC_TABLE"));
+    assert!(wasm_src.contains("wasm_result_copy"));
+    for rel in [
+        "proofs/kani/value_nanbox.rs",
+        "proofs/kani/gc_hash_bounds.rs",
+        "proofs/kani/ipc_bounds.rs",
+        "proofs/z3/jit_arm64_tv.py",
+        "proofs/verus/gc_slot_invariants.rs",
+        "fuzz/fuzz_targets/diff_perl5.rs",
+        ".github/workflows/security-formal.yml",
+    ] {
+        assert!(root.join(rel).exists(), "missing formal/fuzz artifact {rel}");
+    }
+}

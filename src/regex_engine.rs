@@ -14895,6 +14895,65 @@ fn has_non_trivial_paren_q(pattern: &str) -> bool {
     false
 }
 
+/// Iterative O(n) pre-check rejecting excessively nested regex parentheses before any
+/// recursive parser/normalizer runs (prevents native stack overflow on untrusted patterns).
+fn check_regex_paren_nesting(pattern: &str, max_depth: usize) -> Result<(), String> {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut in_q = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'Q' && !in_class {
+                in_q = true;
+            } else if next == b'E' {
+                in_q = false;
+            }
+            i += 2;
+            continue;
+        }
+        if in_q {
+            i += 1;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_class = true;
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'^' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b']' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err("Regular expression nesting depth exceeded".to_owned());
+                }
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 impl CompiledRegex {
     /// Extract raw `(?{...})`, `(??{...})`, `(?(?{...})yes|no)`, and `(?(??{...})yes|no)` blocks
     /// into `raw_blocks` and replace them with `\x01REEVAL:`, `\x01REPOST:`, and `\x01RECOND:`
@@ -15233,6 +15292,7 @@ impl CompiledRegex {
         mut flags: RegexFlags,
         allow_eval: bool,
     ) -> Result<Self, String> {
+        check_regex_paren_nesting(pattern, 200)?;
         let has_sentinel = crate::regex_vm::has_code_eval_sentinel(pattern);
         if !allow_eval && !has_sentinel {
             return Self::compile(pattern, flags);
@@ -15385,6 +15445,7 @@ impl CompiledRegex {
         locale_is_utf8: bool,
         mut resolver: Option<&mut CharnameResolverFn<'_>>,
     ) -> Result<Self, String> {
+        check_regex_paren_nesting(pattern, 200)?;
         if (pattern.contains("(?{") || pattern.contains("(??{"))
             && contains_active_code_eval(pattern, flags)
         {

@@ -604,6 +604,37 @@ mod unix_sys {
     }
 
     pub fn os_ioctl_int(fd: i32, req: usize, arg: usize) -> Result<i32, i32> {
+        // Reject pointer-bearing ioctl requests (IOC_IN / IOC_OUT) when called with a raw integer
+        // argument so untrusted Perl code cannot pass an integer as a kernel read/write pointer.
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            const IOC_OUT: usize = 0x4000_0000;
+            const IOC_IN: usize = 0x8000_0000;
+            if (req & (IOC_IN | IOC_OUT)) != 0 {
+                return Err(libc::EINVAL);
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
+        {
+            let dir = (req >> 30) & 0x3;
+            if dir != 0 {
+                return Err(libc::EINVAL);
+            }
+        }
         let rc = unsafe { libc::ioctl(fd, req as _, arg) };
         if rc < 0 {
             Err(crate::platform::os_last_errno())
@@ -680,7 +711,20 @@ mod unix_sys {
     }
 
     pub fn os_fcntl_int(fd: i32, cmd: i32, arg: usize) -> Result<i32, i32> {
-        let rc = unsafe { libc::fcntl(fd, cmd, arg) };
+        // Allowlist strictly scalar-argument fcntl commands so pointer-taking
+        // commands (e.g. F_GETLK, F_GETPATH) can never interpret an integer as a pointer.
+        let allowed = cmd == libc::F_DUPFD
+            || cmd == libc::F_DUPFD_CLOEXEC
+            || cmd == libc::F_GETFD
+            || cmd == libc::F_SETFD
+            || cmd == libc::F_GETFL
+            || cmd == libc::F_SETFL
+            || cmd == libc::F_GETOWN
+            || cmd == libc::F_SETOWN;
+        if !allowed {
+            return Err(libc::EINVAL);
+        }
+        let rc = unsafe { libc::fcntl(fd, cmd, arg as libc::c_int) };
         if rc < 0 {
             Err(crate::platform::os_last_errno())
         } else {
@@ -689,12 +733,14 @@ mod unix_sys {
     }
 
     pub fn os_fcntl_buf(fd: i32, cmd: i32, buf: &mut [u8]) -> Result<i32, i32> {
-        let ptr = if buf.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            buf.as_mut_ptr() as *mut c_void
-        };
-        let rc = unsafe { libc::fcntl(fd, cmd, ptr) };
+        // Allowlist only struct-flock commands and verify buffer length >= sizeof(libc::flock)
+        // so commands like macOS F_GETPATH (which writes MAXPATHLEN=1024 bytes) can never
+        // overflow the caller's heap buffer.
+        let allowed = cmd == libc::F_GETLK || cmd == libc::F_SETLK || cmd == libc::F_SETLKW;
+        if !allowed || buf.len() < std::mem::size_of::<libc::flock>() {
+            return Err(libc::EINVAL);
+        }
+        let rc = unsafe { libc::fcntl(fd, cmd, buf.as_mut_ptr() as *mut c_void) };
         if rc < 0 {
             Err(crate::platform::os_last_errno())
         } else {
