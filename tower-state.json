@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:09:39.773Z",
-  "seq": 188,
+  "updatedAt": "2026-12-27T14:09:56.985Z",
+  "seq": 189,
   "clearances": [
     {
       "id": "clr-e14c9ea71457",
@@ -22,31 +22,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:11:01.458Z",
       "expiresAtMs": 1798380661458,
-      "missionId": null
-    },
-    {
-      "id": "clr-4385ad65c9ec",
-      "flightId": "land-research-corpus",
-      "flightName": "land-research-corpus",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".gitignore",
-        "research/REDACTION_AUDIT.md",
-        "research/data",
-        "research/paper.md",
-        "research/report.md",
-        "research/scripts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:09:35.613Z",
-      "initialAcquiredAtMs": 1798380575613,
-      "renewCount": 0,
-      "ownerPid": 42707,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:14:35.613Z",
-      "expiresAtMs": 1798380875613,
       "missionId": null
     },
     {
@@ -282,6 +257,22 @@
         "web/pkg/perlrs.wasm"
       ],
       "summary": "Flight land-w3-split-opt landed 19cae7ec touching zones [macos.order, src/vm_hot.rs, web/pkg/perlrs.wasm]"
+    },
+    {
+      "id": "ntm-5cab301df6",
+      "ts": "2026-12-27T14:09:56.985Z",
+      "kind": "LANDED",
+      "flightId": "land-research-corpus",
+      "headSha": "1bb4bf6af57d5de65162a32e032b513d48de1d18",
+      "zones": [
+        ".gitignore",
+        "research/REDACTION_AUDIT.md",
+        "research/data",
+        "research/paper.md",
+        "research/report.md",
+        "research/scripts"
+      ],
+      "summary": "Flight land-research-corpus landed 1bb4bf6a touching zones [.gitignore, research/REDACTION_AUDIT.md, research/data, research/paper.md, research/report.md, research/scripts]"
     }
   ],
   "waiters": []
