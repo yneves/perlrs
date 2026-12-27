@@ -122,7 +122,7 @@ impl Value {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_i128(i: i128, heap: &mut Heap) -> Self {
         if i >= INT48_MIN as i128 && i <= INT48_MAX as i128 {
             Self::from_i48_unchecked(i as i64)
@@ -521,7 +521,7 @@ impl Value {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn looks_like_number(self, heap: &Heap) -> bool {
         if self.is_inline_int() || self.is_float() {
             return true;
@@ -631,7 +631,7 @@ impl Value {
 
     /// Parse exact signed 128-bit integer (covers full Perl IV + UV 64-bit range!).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn as_exact_i128(self, heap: &Heap) -> Option<i128> {
         if let Some(i) = self.as_inline_int() {
             return Some(i as i128);
@@ -690,7 +690,7 @@ fn trim_perl_ws(b: &[u8]) -> &[u8] {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
     let b = trim_perl_ws(bytes);
     if b.is_empty() {
@@ -890,7 +890,7 @@ fn perl_str_to_u64(s: &str) -> u64 {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_ref_or_regex(target: GcId, heap: &Heap, interner: &Interner) -> String {
     match heap.get(target) {
         Some(HeapObj::Regex(rx)) => rx.to_perl_display_string(),
@@ -906,7 +906,7 @@ fn format_ref_or_regex(target: GcId, heap: &Heap, interner: &Interner) -> String
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn format_ref(target: GcId, heap: &Heap, interner: &Interner) -> String {
     let reftype = heap.reftype_str(target);
     let addr = target.0 as usize + 0x1000_0000;
@@ -996,7 +996,7 @@ pub fn format_perl_float(f: f64) -> String {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_perl_special_f64_prefix(rest: &[u8], neg: bool) -> Option<f64> {
     let b0 = *rest.first()?;
     if b0 != b'i' && b0 != b'I' && b0 != b'n' && b0 != b'N' && b0 != b'q' && b0 != b'Q'
@@ -1050,7 +1050,7 @@ fn parse_perl_special_f64_prefix_cold(rest: &[u8], neg: bool) -> Option<f64> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_perl_special_f64_exact(rest: &[u8]) -> bool {
     if rest.eq_ignore_ascii_case(b"inf")
         || rest.eq_ignore_ascii_case(b"infinity")
@@ -1170,7 +1170,7 @@ pub fn perl_str_to_f64(s: &str) -> f64 {
 
 /// Classic Perl `Scalar::Util::looks_like_number` semantics for strings.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_looks_like_number(s: &str) -> bool {
     let bytes = trim_perl_ws(s.as_bytes());
     if bytes.is_empty() {
@@ -1220,7 +1220,7 @@ pub fn perl_looks_like_number(s: &str) -> bool {
 /// Classic Perl 5 magical string auto-increment (`'a' -> 'b'`, `'z' -> 'aa'`, `'A9' -> 'B0'`).
 /// Returns `Some(next)` if the string matches `/^[a-zA-Z]*[0-9]*$/` (non-empty).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_inc(s: &str) -> Option<String> {
     if s.is_empty() {
         return Some("1".to_owned());
@@ -1276,7 +1276,7 @@ pub fn perl_str_inc(s: &str) -> Option<String> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn str_to_perl_bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for c in s.chars() {
@@ -1297,7 +1297,7 @@ fn str_to_perl_bytes(s: &str) -> Vec<u8> {
 /// Preserves raw `0x80..=0xFF` bytes losslessly as Latin-1 chars (`b as char`),
 /// matching `pack`/`unpack` and lexer `\xHH` conventions.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_bitwise(op: u8, a: &str, b: &str) -> String {
     if a.is_ascii() && (op == 3 || b.is_ascii()) {
         let ab = a.as_bytes();
@@ -1387,7 +1387,7 @@ pub fn perl_str_bitwise(op: u8, a: &str, b: &str) -> String {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_bitwise_checked(
     op: u8,
     is_str_op: bool,

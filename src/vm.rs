@@ -582,7 +582,7 @@ pub fn fmt_usize_into_vec(n: usize, out: &mut Vec<u8>) {
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 unsafe fn write_usize_large_at_ptr(n: usize, dst: *mut u8) -> usize {
     let mut tmp = [0u8; 20];
@@ -874,7 +874,7 @@ impl TiedMap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn get_live(&self, id: GcId, heap: &Heap) -> Option<Value> {
         let &(g, v) = self.map.get(&id)?;
         if heap.is_alive_gen(id, g) {
@@ -885,19 +885,19 @@ impl TiedMap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn contains_live(&self, id: GcId, heap: &Heap) -> bool {
         self.get_live(id, heap).is_some()
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn insert_live(&mut self, id: GcId, obj: Value, heap: &Heap) -> Option<Value> {
         self.map.insert(id, (heap.gen_of(id), obj)).map(|(_, old)| old)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn remove_live(&mut self, id: GcId) -> Option<Value> {
         self.map.remove(&id).map(|(_, old)| old)
     }
@@ -5086,7 +5086,7 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     pub fn read_cell_maybe_tied(&mut self, cid: GcId) -> VmResult<Value> {
         if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(cid) {
@@ -5170,7 +5170,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_readonly(&self, id: GcId) -> bool {
         Some(id) == self.sv_undef_cell
             || Some(id) == self.sv_yes_cell
@@ -5190,7 +5190,7 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     pub fn write_cell_maybe_tied(&mut self, cid: GcId, val: Value) -> VmResult<()> {
         if matches!(self.heap.get(cid), Some(HeapObj::LvalueSubstr { .. } | HeapObj::LvalueElem { .. })) {
@@ -5725,7 +5725,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn deref_lvalue_elem(&self, v: Value) -> Value {
         if let Some(id) = v.as_heap() {
             if let Some(HeapObj::LvalueElem { container, key, is_hash }) = self.heap.get(id) {
@@ -5796,7 +5796,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn deref_lvalue_owned(&mut self, v: Value) -> VmResult<Value> {
         if let Some(id) = v.as_heap() {
             if matches!(
@@ -5894,7 +5894,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn deref_lvalue_consume(&mut self, v: Value) -> VmResult<Value> {
         if let Some(id) = v.as_heap() {
             if matches!(
@@ -5928,7 +5928,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn invoke_native_sub(&mut self, f: NativeFn, args: &[Value], ctx: Context) -> VmResult<Value> {
         if crate::stdlib::native_wants_lvalue(f) {
             let arg0_tainted = self.taint_mode != 0
@@ -6236,7 +6236,7 @@ impl Vm {
         self.get_sub_proto(cv)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     pub fn resolve_io_id(&self, v: Value) -> Option<GcId> {
         if let Some((b, l)) = v.as_small_str() {
@@ -6309,7 +6309,7 @@ impl Vm {
         None
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     pub fn resolve_array_id(&self, v: Value) -> Option<GcId> {
         let id = v.as_ref_target(&self.heap).or_else(|| v.as_heap())?;
@@ -7598,7 +7598,7 @@ impl Vm {
         None
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn sub_entry_from_value(&self, val: Value) -> Option<SubEntry> {
         let id = val.as_heap()?;
@@ -7784,7 +7784,7 @@ impl Vm {
         res
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     pub fn call_named_sub(&mut self, pkg: SymId, name: SymId, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
         self.ensure_builtin_pkg_loaded(pkg);
@@ -7915,7 +7915,7 @@ impl Vm {
         Some((al_val, eff_pkg, sname))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     pub fn call_value(&mut self, callee: Value, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
         let callee = callee.deref_cell(&self.heap);
@@ -8488,7 +8488,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn record_scalar_ic4(&mut self, pkg: SymId, name: SymId, cid: GcId) {
         for e in &mut self.scalar_ic4 {
             if e.0 == pkg && e.1 == name {
@@ -8502,7 +8502,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn record_container_ic4(&mut self, sigil: GlobalSigil, pkg: SymId, name: SymId, cid: GcId) {
         for e in &mut self.container_ic4 {
             if e.0 == sigil && e.1 == pkg && e.2 == name {
@@ -10888,7 +10888,7 @@ impl Vm {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn exec_slow_op(
         &mut self,
         op: Op,
@@ -13497,6 +13497,13 @@ impl Vm {
                             let total = len_a + len_b;
                             let s = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
                             let nv = self.heap.alloc_str_val(s);
+                            if let Some(nid) = nv.as_heap() {
+                                set_slot_encoding_state(
+                                    &mut self.heap,
+                                    nid,
+                                    str_bytes_encoding_state(&stack[..total]),
+                                );
+                            }
                             self.set_reg_owned(base, dst, nv);
                             return Ok(());
                         }
@@ -13507,6 +13514,17 @@ impl Vm {
                 let mut out = String::with_capacity(sa.len() + sb.len());
                 out.push_str(&sa);
                 out.push_str(&sb);
+                let nv_st = {
+                    let c = if self.overloads.is_empty() {
+                        combine_encoding_state(
+                            value_encoding_state(&self.heap, va),
+                            value_encoding_state(&self.heap, vb),
+                        )
+                    } else {
+                        0
+                    };
+                    if c != 0 { c } else { str_bytes_encoding_state(out.as_bytes()) }
+                };
                 let mut nv = if utf8_out {
                     let h = Value::from_heap(self.heap.alloc(HeapObj::Str(out)));
                     crate::stdlib::mark_utf8_str_val(self, h);
@@ -13518,6 +13536,9 @@ impl Vm {
                     let tv = self.taint_value(nv);
                     if nv.is_heap() { self.heap.release(nv); }
                     nv = tv;
+                }
+                if let Some(nid) = nv.as_heap() {
+                    set_slot_encoding_state(&mut self.heap, nid, nv_st);
                 }
                 self.set_reg_owned(base, dst, nv);
             }
@@ -13565,8 +13586,16 @@ impl Vm {
                 if !tainted && !utf8_out {
                     if let Some(len_a) = write_val_fast(first_v, &self.heap, &mut stack) {
                         if let Some(len_b) = write_val_fast(second_v, &self.heap, &mut stack[len_a..]) {
-                            let s = unsafe { std::str::from_utf8_unchecked(&stack[..len_a + len_b]) };
+                            let total = len_a + len_b;
+                            let s = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
                             let nv = self.heap.alloc_str_val(s);
+                            if let Some(nid) = nv.as_heap() {
+                                set_slot_encoding_state(
+                                    &mut self.heap,
+                                    nid,
+                                    str_bytes_encoding_state(&stack[..total]),
+                                );
+                            }
                             self.set_reg_owned(base, dst, nv);
                             return Ok(());
                         }
@@ -13577,6 +13606,17 @@ impl Vm {
                 let mut out = String::with_capacity(sa.len() + sb.len());
                 out.push_str(&sa);
                 out.push_str(&sb);
+                let nv_st = {
+                    let c = if self.overloads.is_empty() {
+                        combine_encoding_state(
+                            value_encoding_state(&self.heap, first_v),
+                            value_encoding_state(&self.heap, second_v),
+                        )
+                    } else {
+                        0
+                    };
+                    if c != 0 { c } else { str_bytes_encoding_state(out.as_bytes()) }
+                };
                 let mut nv = if utf8_out {
                     let h = Value::from_heap(self.heap.alloc(HeapObj::Str(out)));
                     crate::stdlib::mark_utf8_str_val(self, h);
@@ -13588,6 +13628,9 @@ impl Vm {
                     let tv = self.taint_value(nv);
                     if nv.is_heap() { self.heap.release(nv); }
                     nv = tv;
+                }
+                if let Some(nid) = nv.as_heap() {
+                    set_slot_encoding_state(&mut self.heap, nid, nv_st);
                 }
                 self.set_reg_owned(base, dst, nv);
             }
@@ -13612,7 +13655,14 @@ impl Vm {
                     .into_owned();
                 if let Some(id) = dst_v.as_heap() {
                     if self.heap.rc_of(id) == 1 {
-                        if let Some((is_ascii, new_len)) = self.heap.append_str_in_place(id, &sb) {
+                        let tail_hint = if self.overloads.is_empty() {
+                            value_encoding_state(&self.heap, src_v)
+                        } else {
+                            0
+                        };
+                        if let Some((is_ascii, new_len)) =
+                            append_str_preserve_state_hint(&mut self.heap, id, &sb, tail_hint)
+                        {
                             if utf8_out {
                                 crate::stdlib::mark_utf8_str_val(self, dst_v);
                             }
@@ -13630,6 +13680,17 @@ impl Vm {
                 }
                 let mut out = dst_v.to_perl_string(&self.heap, &self.interner).into_owned();
                 out.push_str(&sb);
+                let nv_st = {
+                    let c = if self.overloads.is_empty() {
+                        combine_encoding_state(
+                            value_encoding_state(&self.heap, dst_v),
+                            value_encoding_state(&self.heap, src_v),
+                        )
+                    } else {
+                        0
+                    };
+                    if c != 0 { c } else { str_bytes_encoding_state(out.as_bytes()) }
+                };
                 let mut nv = self.heap.alloc_str(out);
                 if utf8_out {
                     crate::stdlib::mark_utf8_str_val(self, nv);
@@ -13638,6 +13699,9 @@ impl Vm {
                     let tv = self.taint_value(nv);
                     if nv.is_heap() { self.heap.release(nv); }
                     nv = tv;
+                }
+                if let Some(nid) = nv.as_heap() {
+                    set_slot_encoding_state(&mut self.heap, nid, nv_st);
                 }
                 self.set_reg_owned(base, dst, nv);
             }
@@ -13693,7 +13757,9 @@ impl Vm {
                 }
                 if let Some(did) = dst_v.as_heap() {
                     if self.heap.rc_of(did) == 1 {
-                        if let Some((is_ascii, new_len)) = self.heap.append_str_in_place(did, &suffix) {
+                        if let Some((is_ascii, new_len)) =
+                            append_str_preserve_state_hint(&mut self.heap, did, &suffix, 0)
+                        {
                             if utf8_out {
                                 crate::stdlib::mark_utf8_str_val(self, dst_v);
                             }
@@ -13711,6 +13777,7 @@ impl Vm {
                 }
                 let mut out = dst_v.to_perl_string(&self.heap, &self.interner).into_owned();
                 out.push_str(&suffix);
+                let nv_st = str_bytes_encoding_state(out.as_bytes());
                 let mut nv = self.heap.alloc_str(out);
                 if utf8_out {
                     crate::stdlib::mark_utf8_str_val(self, nv);
@@ -13719,6 +13786,9 @@ impl Vm {
                     let tv = self.taint_value(nv);
                     if nv.is_heap() { self.heap.release(nv); }
                     nv = tv;
+                }
+                if let Some(nid) = nv.as_heap() {
+                    set_slot_encoding_state(&mut self.heap, nid, nv_st);
                 }
                 self.set_reg_owned(base, dst, nv);
             }
@@ -13812,6 +13882,7 @@ impl Vm {
                         out.push_str(&v.to_perl_string(&self.heap, &self.interner));
                     }
                 }
+                let nv_st = str_bytes_encoding_state(out.as_bytes());
                 let mut nv = if utf8_out {
                     let h = Value::from_heap(self.heap.alloc(HeapObj::Str(out)));
                     crate::stdlib::mark_utf8_str_val(self, h);
@@ -13826,6 +13897,9 @@ impl Vm {
                     let tv = self.taint_value(nv);
                     if nv.is_heap() { self.heap.release(nv); }
                     nv = tv;
+                }
+                if let Some(nid) = nv.as_heap() {
+                    set_slot_encoding_state(&mut self.heap, nid, nv_st);
                 }
                 self.set_reg_owned(base, dst, nv);
             }
@@ -15975,7 +16049,7 @@ impl Vm {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_hash_key_utf8_flag(&mut self, hid: GcId, key_str: &str, key_is_flagged: bool) {
         if key_is_flagged {
             let gen = self.heap.gen_of(hid);
@@ -16001,7 +16075,7 @@ impl Vm {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sync_hash_key_utf8_flag(&mut self, hid: GcId, key_val: Value, key_str: &str) {
         if key_str.as_bytes().iter().any(|&b| b >= 0xC4) {
             return;
@@ -16011,7 +16085,7 @@ impl Vm {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn remove_hash_utf8_key(&mut self, hid: GcId, key_str: &str) {
         let Some(map) = self.hash_utf8_keys.as_mut() else {
             return;
@@ -16032,7 +16106,7 @@ impl Vm {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn clear_hash_utf8_keys(&mut self, hid: GcId) {
         let Some(map) = self.hash_utf8_keys.as_mut() else {
             return;
@@ -16045,7 +16119,7 @@ impl Vm {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn alloc_hash_key_str(&mut self, hid: GcId, k: String) -> Value {
         if let Some(map) = self.hash_utf8_keys.as_ref() {
             if !map.is_empty() {
@@ -17060,7 +17134,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[allow(clippy::too_many_arguments)]
     fn try_concat_inplace_move_vm(
         &mut self,
@@ -17096,7 +17170,14 @@ impl Vm {
         let sb = rhs_v
             .to_perl_string(&self.heap, &self.interner)
             .into_owned();
-        let Some((is_ascii, new_len)) = self.heap.append_str_in_place(aid, &sb) else {
+        let tail_hint = if self.overloads.is_empty() {
+            value_encoding_state(&self.heap, rhs_v)
+        } else {
+            0
+        };
+        let Some((is_ascii, new_len)) =
+            append_str_preserve_state_hint(&mut self.heap, aid, &sb, tail_hint)
+        else {
             return false;
         };
         if utf8_out {
@@ -19767,7 +19848,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn exec_deref_op(&mut self, fidx: usize, base: usize, dst: Reg, src: Reg, sigil: GlobalSigil) -> VmResult<()> {
         let mut v = self.reg_at(base + src as usize);
@@ -20881,7 +20962,7 @@ impl Vm {
         Ok(Some(self.get_global_hash(gpkg, gsym)))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn exec_index_delete_op(&mut self, base: usize, dst: Reg, target: Reg, key: Reg, is_hash: bool) -> VmResult<()> {
         let tv = self.reg_at(base + target as usize);
@@ -21126,7 +21207,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn exec_slice_to_list_op(&mut self, fid: usize, ip: usize, base: usize, target: Reg, is_hash: bool) -> VmResult<()> {
         let pass_lvalues = self.has_arg_lvalue_writer
@@ -24161,7 +24242,7 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn exec_match_regex_dyn_op(
         &mut self,
@@ -25099,7 +25180,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn exec_push_list_flatten_op(&mut self, base: usize, src: Reg, sigil: GlobalSigil) -> VmResult<()> {
         let v = self.reg_at(base + src as usize);
@@ -25495,7 +25576,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn exec_index_set_op(&mut self, base: usize, target: Reg, key: Reg, val: Reg, is_hash: bool) -> VmResult<()> {
         let mut tv = self.reg_at(base + target as usize);
@@ -26080,7 +26161,7 @@ impl Vm {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn exec_subst_regex_op(
@@ -26388,7 +26469,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn exec_call_builtin_op(
         &mut self,
         bid: BuiltinId,
@@ -27067,7 +27148,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn try_fast_substr(&mut self, fid: usize, base: usize, dst: Reg, eff_ctx: Context) -> VmResult<bool> {
         let a0 = self.list_buf[0];
         let off_v = self.list_buf[1];
@@ -27260,7 +27341,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn exec_sort_list(&mut self, base: usize, cmp_reg: Reg, dst: Reg, ctx: Context) -> VmResult<()> {
         if let Some((arr_id, _assign_ip)) = self.detect_inplace_sort_array_cold(base) {
             if self.is_readonly(arr_id) {
@@ -35345,7 +35426,7 @@ impl Vm {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn exec_index_exists_op(&mut self, base: usize, dst: Reg, target: Reg, key: Reg, is_hash: bool) -> VmResult<()> {
         let tv = self.reg_at(base + target as usize);
@@ -37338,6 +37419,114 @@ pub fn fast_val_as_i48(v: Value, heap: &Heap) -> Option<i64> {
         acc = acc * 10 + d as i64;
     }
     Some(if neg { -acc } else { acc })
+}
+
+#[inline]
+pub fn str_bytes_encoding_state(bytes: &[u8]) -> u8 {
+    // 1 = pure ASCII, 2 = UTF-8 wide (any byte >= 0xC4), 3 = Latin-1 high (0x80..=0xC3, no >= 0xC4).
+    let mut non_ascii = false;
+    for &b in bytes {
+        if b >= 0xC4 {
+            return 2;
+        }
+        if b >= 0x80 {
+            non_ascii = true;
+        }
+    }
+    if non_ascii { 3 } else { 1 }
+}
+
+#[inline]
+pub fn combine_encoding_state(lhs: u8, rhs: u8) -> u8 {
+    let l = if lhs == 4 { 3 } else { lhs };
+    let r = if rhs == 4 { 3 } else { rhs };
+    if l == 2 || r == 2 {
+        2
+    } else if l == 0 || r == 0 {
+        0
+    } else if l == 3 || r == 3 {
+        3
+    } else {
+        1
+    }
+}
+
+#[inline]
+pub fn value_encoding_state(heap: &Heap, v: Value) -> u8 {
+    if let Some((b, l)) = v.as_small_str() {
+        return str_bytes_encoding_state(&b[..l]);
+    }
+    if let Some(id) = v.as_heap() {
+        if let Some(slot) = heap.slot(id) {
+            if matches!(slot.obj, HeapObj::Str(_)) {
+                let st = slot.header.ascii_state();
+                return if st == 4 { 3 } else { st };
+            }
+        }
+        return 0;
+    }
+    1
+}
+
+#[inline]
+pub fn set_slot_encoding_state(heap: &mut Heap, id: GcId, st: u8) {
+    if st == 0 {
+        return;
+    }
+    if let Some(slot) = heap.slot_mut(id) {
+        if matches!(slot.obj, HeapObj::Str(_)) {
+            slot.header.set_ascii_state(st);
+        }
+    }
+}
+
+/// Append `tail` in-place to a `HeapObj::Str` slot while maintaining `ObjHeader::ascii_state`
+/// in O(1) (preserving high flag bits `FLAG_*` and dropping TLS-cached `4 -> 3` on mutation).
+/// `tail_hint` is `0` when unknown, or `1`/`2`/`3` if already known for `tail`.
+#[inline]
+pub fn append_str_preserve_state_hint(
+    heap: &mut Heap,
+    id: GcId,
+    tail: &str,
+    tail_hint: u8,
+) -> Option<(bool, usize)> {
+    let (prev_raw, cur_len) = {
+        let slot = heap.slot(id)?;
+        let HeapObj::Str(ref s) = slot.obj else {
+            return None;
+        };
+        (slot.header.ascii_state(), s.len())
+    };
+    if tail.is_empty() {
+        return Some((prev_raw == 1, cur_len));
+    }
+    let prev_st = if prev_raw != 0 {
+        if prev_raw == 4 { 3 } else { prev_raw }
+    } else if cur_len == 0 {
+        1
+    } else {
+        0
+    };
+    let tail_st = if tail_hint != 0 {
+        if tail_hint == 4 { 3 } else { tail_hint }
+    } else if prev_st == 2 {
+        2
+    } else {
+        str_bytes_encoding_state(tail.as_bytes())
+    };
+    let next_st = if prev_st == 0 && tail_st != 2 {
+        let resolved_prev = heap.str_encoding_state(id).unwrap_or(0);
+        combine_encoding_state(resolved_prev, tail_st)
+    } else {
+        combine_encoding_state(prev_st, tail_st)
+    };
+    let (is_ascii, new_len) = heap.append_str_in_place(id, tail)?;
+    if next_st != 0 && !(is_ascii && next_st == 1) {
+        if let Some(slot) = heap.slot_mut(id) {
+            slot.header.set_ascii_state(next_st);
+        }
+    }
+    Some((next_st == 1, new_len))
 }
 
 #[inline(never)]

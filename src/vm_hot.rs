@@ -2161,15 +2161,33 @@ impl VmHotExt for Vm {
                                 if let Some((bb, bl)) = vb.as_small_str() {
                                     if let Some(aid) = va.as_heap() {
                                         if heap.rc_of(aid) == 1 && bb[..bl].is_ascii() {
-                                            if let Some(HeapObj::Str(ref mut s)) = heap.get_mut(aid) {
-                                                *ascii_str_cache = None;
-                                                let old_cap = s.capacity();
-                                                s.push_str(unsafe { std::str::from_utf8_unchecked(&bb[..bl]) });
-                                                let new_cap = s.capacity();
-                                                if new_cap != old_cap {
-                                                    heap.update_str_bytes(old_cap, new_cap);
+                                            let prev_st = heap
+                                                .slot(aid)
+                                                .map_or(0, |sl| sl.header.ascii_state());
+                                            if let Some(slot) = heap.slot_mut(aid) {
+                                                if let HeapObj::Str(ref mut s) = slot.obj {
+                                                    *ascii_str_cache = None;
+                                                    let old_cap = s.capacity();
+                                                    let was_empty = s.is_empty();
+                                                    s.push_str(unsafe {
+                                                        std::str::from_utf8_unchecked(&bb[..bl])
+                                                    });
+                                                    let new_cap = s.capacity();
+                                                    let next_st = if prev_st == 1 || was_empty {
+                                                        1
+                                                    } else if prev_st == 4 {
+                                                        3
+                                                    } else {
+                                                        prev_st
+                                                    };
+                                                    if next_st != 0 {
+                                                        slot.header.set_ascii_state(next_st);
+                                                    }
+                                                    if new_cap != old_cap {
+                                                        heap.update_str_bytes(old_cap, new_cap);
+                                                    }
+                                                    continue;
                                                 }
-                                                continue;
                                             }
                                         }
                                     }
@@ -3703,7 +3721,7 @@ fn exec_outer_match_regex_dyn_cold(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 #[allow(clippy::too_many_arguments)]
 fn exec_outer_call_named_cold(
@@ -3759,7 +3777,7 @@ fn exec_outer_call_named_cold(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 #[allow(clippy::too_many_arguments)]
 fn exec_outer_return_cold(
@@ -3917,7 +3935,7 @@ fn exec_outer_err_unwind_cold(vm: &mut Vm, stop_depth: usize, err: String) -> Op
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 #[allow(clippy::too_many_arguments)]
 fn exec_outer_slow_dispatch_cold(
@@ -5039,7 +5057,10 @@ fn fast_append_str_heap(
             let mut sbuf = [0u8; 64];
             if let Some(len_s) = write_val_fast(vs, heap, &mut sbuf) {
                 let tail = unsafe { std::str::from_utf8_unchecked(&sbuf[..len_s]) };
-                if let Some((is_ascii, new_len)) = heap.append_str_in_place(did, tail) {
+                let tail_hint = str_bytes_encoding_state(&sbuf[..len_s]);
+                if let Some((is_ascii, new_len)) =
+                    append_str_preserve_state_hint(heap, did, tail, tail_hint)
+                {
                     if is_ascii {
                         *ascii_str_cache = Some((did, heap.slot_gen(did), new_len));
                     } else if ascii_str_cache.is_some_and(|(id, _, _)| id == did) {
@@ -5053,8 +5074,12 @@ fn fast_append_str_heap(
     let mut stack = [0u8; 64];
     if let Some(len_a) = write_val_fast(vd, heap, &mut stack) {
         if let Some(len_b) = write_val_fast(vs, heap, &mut stack[len_a..]) {
-            let s = unsafe { std::str::from_utf8_unchecked(&stack[..len_a + len_b]) };
+            let total = len_a + len_b;
+            let s = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
             let nv = heap.alloc_str_val(s);
+            if let Some(nid) = nv.as_heap() {
+                set_slot_encoding_state(heap, nid, str_bytes_encoding_state(&stack[..total]));
+            }
             let slot = &mut regs[dst as usize];
             let old = *slot;
             *slot = nv;
@@ -5115,7 +5140,9 @@ fn fast_concat_inplace_same_dst_heap(
     let tail_detached = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(tail.as_ptr(), tail.len()))
     };
-    let Some((is_ascii, new_len)) = heap.append_str_in_place(aid, tail_detached) else {
+    let Some((is_ascii, new_len)) =
+        append_str_preserve_state_hint(heap, aid, tail_detached, 1)
+    else {
         return false;
     };
     if is_ascii {
@@ -5183,7 +5210,9 @@ fn fast_concat_inplace_move(
         let tail_ptr = tail.as_ptr();
         let tail_len = tail.len();
         let tail_detached = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(tail_ptr, tail_len)) };
-        let Some((is_ascii, new_len)) = heap.append_str_in_place(aid, tail_detached) else {
+        let Some((is_ascii, new_len)) =
+            append_str_preserve_state_hint(heap, aid, tail_detached, 1)
+        else {
             return false;
         };
         if !pos_map.is_empty() {
@@ -5216,7 +5245,7 @@ fn fast_concat_inplace_move(
     } else {
         return false;
     };
-    let Some((is_ascii, new_len)) = heap.append_str_in_place(aid, rhs_str) else {
+    let Some((is_ascii, new_len)) = append_str_preserve_state_hint(heap, aid, rhs_str, 1) else {
         return false;
     };
     if !pos_map.is_empty() {
@@ -6312,7 +6341,7 @@ enum PreSlowCtx {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn push_pre_slow_ctx(ctx: PreSlowCtx) -> bool {
     PRE_SLOW_STACK.with(|st| st.borrow_mut().push(ctx));
@@ -6546,7 +6575,7 @@ fn quick_str_sig(vm: &Vm, v: Value) -> (usize, u64) {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn pre_slow_op_cold(
     vm: &mut Vm,
@@ -6970,7 +6999,7 @@ fn post_slow_op_err_cold() {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn post_slow_op_cold(
     vm: &mut Vm,
@@ -13301,7 +13330,7 @@ pub fn try_fast_split_chars_list(heap: &mut Heap, list_buf: &mut Vec<Value>) -> 
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn fast_push_lvalue_elem(
     regs: &[Value],
     target: Reg,
