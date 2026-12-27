@@ -2288,7 +2288,7 @@ impl Parser {
     fn is_c_for_header(&self) -> bool {
         let mut depth = 0i32;
         let mut brace_depth = 0i32;
-        let mut i = self.pos;
+        let mut i = self.pos + 1;
         while i < self.tokens.len() {
             match self.tokens[i].kind {
                 TokenKind::LParen => depth += 1,
