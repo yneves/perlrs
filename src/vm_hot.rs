@@ -1675,7 +1675,7 @@ impl VmHotExt for Vm {
                                 let mut v = if u < *arg_len { arg_stack[*arg_base + u] } else { Value::UNDEF };
                                 if v.is_heap() {
                                     if let Some(id) = v.as_heap() {
-                                        if matches!(heap.get(id), Some(HeapObj::LvalueSubstr { .. })) {
+                                        if matches!(heap.get(id), Some(HeapObj::LvalueSubstr { .. } | HeapObj::ScalarCell(_))) {
                                             break Some(cur_op);
                                         }
                                         if matches!(heap.get(id), Some(HeapObj::LvalueElem { .. })) {
@@ -1721,6 +1721,20 @@ impl VmHotExt for Vm {
                             if !has_perl_arg_lvalue_writer && !has_lvalue_substr && frames[fidx].args_id.is_none() {
                                 let v = if *arg_len > 0 {
                                     let val = arg_stack[*arg_base];
+                                    if has_arg_lvalue_writer {
+                                        if let Some(id) = val.as_heap() {
+                                            if matches!(
+                                                heap.get(id),
+                                                Some(
+                                                    HeapObj::ScalarCell(_)
+                                                        | HeapObj::LvalueElem { .. }
+                                                        | HeapObj::LvalueSubstr { .. }
+                                                )
+                                            ) {
+                                                break Some(cur_op);
+                                            }
+                                        }
+                                    }
                                     if val.is_heap() {
                                         heap.retain(val);
                                     }
@@ -2591,11 +2605,25 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::LoadArgsArray { dst } => {
+                            let has_lvalue_arg = has_arg_lvalue_writer
+                                && arg_stack[*arg_base..*arg_base + *arg_len].iter().any(|v| {
+                                    v.as_heap().is_some_and(|id| {
+                                        matches!(
+                                            heap.get(id),
+                                            Some(
+                                                HeapObj::ScalarCell(_)
+                                                    | HeapObj::LvalueElem { .. }
+                                                    | HeapObj::LvalueSubstr { .. }
+                                            )
+                                        )
+                                    })
+                                });
                             if frames[fidx].args_id.is_none()
                                 && !has_tied_containers
                                 && !has_overloads
                                 && !has_perl_arg_lvalue_writer
                                 && !has_lvalue_substr
+                                && !has_lvalue_arg
                             {
                                 if list_buf.is_empty()
                                     && fast_load_args_to_array(
