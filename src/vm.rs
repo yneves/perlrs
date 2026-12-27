@@ -20135,7 +20135,12 @@ impl Vm {
             let pv = self.reg_at(base + pat_reg as usize);
             if let Some(id) = pv.as_blessable_or_target(&self.heap) {
                 if let Some(HeapObj::Regex(rx)) = self.heap.get(id) {
-                    return Ok(Rc::clone(rx));
+                    if rx.deferred_user_props().is_empty()
+                        && !rx.pattern.contains("\\p{")
+                        && !rx.pattern.contains("\\P{")
+                    {
+                        return Ok(Rc::clone(rx));
+                    }
                 }
             }
         }
@@ -37319,6 +37324,12 @@ pub fn resolve_fast_pos_key(
         | Some(Op::ClearReg { .. })
         | Some(Op::ArrayToList { .. })
         | Some(Op::CallBuiltin { .. })
+        | Some(Op::CallNamed { .. })
+        | Some(Op::CallValue { .. })
+        | Some(Op::CallMethod { .. })
+        | Some(Op::CallMethodDyn { .. })
+        | Some(Op::LoadArgElem { .. })
+        | Some(Op::LoadCapture { .. })
         | Some(Op::JumpIfTrue { .. })
         | Some(Op::IsDefined { .. }) => return None,
         _ => PosKey::Local(base + target as usize),
