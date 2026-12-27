@@ -1432,19 +1432,7 @@ impl<'a> Compiler<'a> {
             self.has_concat_overload = has_concat_ov;
             self.has_qr_overload = has_qr_ov;
         }
-        {
-            let (top_my, first_my_idx) = collect_top_my_decls(&prog.stmts);
-            if !top_my.is_empty() && stmts_may_have_phase_or_sub(&prog.stmts[first_my_idx..]) {
-                let phase_refs = collect_phase_refs_in_stmts(&prog.stmts[first_my_idx..]);
-                let unit_id = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
-                for (sigil, name) in top_my {
-                    if phase_refs.contains(&(sigil, name.clone())) {
-                        let sym = self.interner.intern(&format!("__perlrs_plex_{}_{}", unit_id, name));
-                        self.phase_lexicals.insert((sigil, name), (SymId::MAIN, sym));
-                    }
-                }
-            }
-        }
+        self.promote_phase_lexicals(&prog.stmts, prog.has_tie_or_overload);
         let sub_cap = 1 + prog.stmts.iter().filter(|s| matches!(s.kind, StmtKind::SubDef { .. })).count();
         self.subs.reserve(sub_cap);
         let main_id = self.alloc_sub(SymId::MAIN, initial_pkg, false);
@@ -1545,6 +1533,51 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn promote_phase_lexicals(&mut self, stmts: &[Stmt], has_tie_or_overload: bool) {
+        let (top_my, first_my_idx) = collect_top_my_decls(stmts);
+        if top_my.is_empty() {
+            return;
+        }
+        let tail = &stmts[first_my_idx..];
+        if !stmts_may_have_phase_or_sub(tail) {
+            return;
+        }
+        if !stmts_have_phase_block(stmts)
+            && !stmts_need_phase_lexicals_without_phase_block(stmts, has_tie_or_overload)
+        {
+            return;
+        }
+        let phase_refs = collect_phase_refs_in_stmts(tail);
+        let unit_id = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
+        for (sigil, name) in top_my {
+            if phase_refs.contains(&(sigil, name.clone())) {
+                let sym = self.interner.intern(&format!("__perlrs_plex_{}_{}", unit_id, name));
+                self.phase_lexicals.insert((sigil, name), (SymId::MAIN, sym));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn maybe_warn_match_on_container(&mut self, target: &Expr, line: u32) {
+        if !self.cur_ref().uses_warnings || (self.cur_ref().warnings_mask & warn_flags::MISC) == 0 {
+            return;
+        }
+        let mut t = target;
+        while let ExprKind::Decl { target: inner, .. } = &t.kind {
+            t = inner;
+        }
+        if let ExprKind::Var { sigil: sigil @ (VarSigil::Array | VarSigil::Hash), name } = &t.kind {
+            let sigil_ch = if *sigil == VarSigil::Array { '@' } else { '%' };
+            self.compile_warnings.push(format!(
+                "Applying pattern match (m//) to {}{} will act on scalar({}{}) at {} line {}.\n",
+                sigil_ch, name, sigil_ch, name, self.current_file, line
+            ));
+        }
+    }
+
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -1588,19 +1621,7 @@ impl<'a> Compiler<'a> {
             self.has_concat_overload = has_concat_ov;
             self.has_qr_overload = has_qr_ov;
         }
-        {
-            let (top_my, first_my_idx) = collect_top_my_decls(&prog.stmts);
-            if !top_my.is_empty() && stmts_may_have_phase_or_sub(&prog.stmts[first_my_idx..]) {
-                let phase_refs = collect_phase_refs_in_stmts(&prog.stmts[first_my_idx..]);
-                let unit_id = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
-                for (sigil, name) in top_my {
-                    if phase_refs.contains(&(sigil, name.clone())) {
-                        let sym = self.interner.intern(&format!("__perlrs_plex_{}_{}", unit_id, name));
-                        self.phase_lexicals.insert((sigil, name), (SymId::MAIN, sym));
-                    }
-                }
-            }
-        }
+        self.promote_phase_lexicals(&prog.stmts, prog.has_tie_or_overload);
         let main_id = self.alloc_sub(SymId::EMPTY, pkg, false);
         self.stack[0].current_sub_mode = self.initial_current_sub;
         self.stack[0].bitwise_mode = self.initial_bitwise;
@@ -11910,6 +11931,15 @@ impl<'a> Compiler<'a> {
                 t
             }
         });
+        if let Some(t) = target {
+            if matches!(
+                t.kind,
+                ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
+                    | ExprKind::Decl { .. }
+            ) {
+                self.maybe_warn_match_on_container(t, line);
+            }
+        }
         if let Some(parts) = &regex.interp_parts {
             let tr = self.cur().alloc_reg();
             if let Some(t) = target {
@@ -23179,6 +23209,15 @@ impl<'a> Compiler<'a> {
                         t
                     }
                 });
+                if let Some(t) = target {
+                    if matches!(
+                        t.kind,
+                        ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
+                            | ExprKind::Decl { .. }
+                    ) {
+                        self.maybe_warn_match_on_container(t, line);
+                    }
+                }
                 // Compile-time literal `/(?{ ... })/` code block (never allowed in MatchRegexDyn!).
                 // Strictly require `interp_parts.is_none()` and a single balanced `(?{...})` wrapper,
                 // and always evaluate `target` first so side effects are preserved.
@@ -31089,7 +31128,10 @@ fn stmts_have_phase_block(stmts: &[Stmt]) -> bool {
             {
                 return true;
             }
-            StmtKind::Block(bs) | StmtKind::Package { block: Some(bs), .. } => {
+            StmtKind::Block(bs)
+            | StmtKind::Package { block: Some(bs), .. }
+            | StmtKind::Default { body: bs }
+            | StmtKind::SubDef { body: bs, .. } => {
                 if stmts_have_phase_block(bs) {
                     return true;
                 }
@@ -31104,10 +31146,559 @@ fn stmts_have_phase_block(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
+            StmtKind::Modifier { stmt, expr, .. } => {
+                if stmts_have_phase_block(std::slice::from_ref(stmt.as_ref()))
+                    || expr_has_phase_block(expr)
+                {
+                    return true;
+                }
+            }
+            StmtKind::If { cond, then_block, elsifs, else_block }
+            | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                if expr_has_phase_block(cond)
+                    || stmts_have_phase_block(then_block)
+                    || elsifs.iter().any(|(c, b)| expr_has_phase_block(c) || stmts_have_phase_block(b))
+                    || else_block.as_ref().is_some_and(|b| stmts_have_phase_block(b))
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { cond, body, continue_block, .. } => {
+                if expr_has_phase_block(cond)
+                    || stmts_have_phase_block(body)
+                    || continue_block.as_ref().is_some_and(|b| stmts_have_phase_block(b))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Foreach { list, body, continue_block, .. } => {
+                if expr_has_phase_block(list)
+                    || stmts_have_phase_block(body)
+                    || continue_block.as_ref().is_some_and(|b| stmts_have_phase_block(b))
+                {
+                    return true;
+                }
+            }
+            StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+                if init.as_deref().is_some_and(expr_has_phase_block)
+                    || cond.as_deref().is_some_and(expr_has_phase_block)
+                    || step.as_deref().is_some_and(expr_has_phase_block)
+                    || stmts_have_phase_block(body)
+                    || continue_block.as_ref().is_some_and(|b| stmts_have_phase_block(b))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Given { topic, body } | StmtKind::When { cond: topic, body } => {
+                if expr_has_phase_block(topic) || stmts_have_phase_block(body) {
+                    return true;
+                }
+            }
+            StmtKind::TryCatch { try_body, catch_body, .. } => {
+                if stmts_have_phase_block(try_body) || stmts_have_phase_block(catch_body) {
+                    return true;
+                }
+            }
+            StmtKind::Expr(e) => {
+                if expr_has_phase_block(e) {
+                    return true;
+                }
+            }
             _ => {}
         }
     }
     false
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn interp_parts_have_phase_block(parts: Option<&[InterpPart]>) -> bool {
+    parts.is_some_and(|ps| {
+        ps.iter().any(|p| matches!(p, InterpPart::Expr(ex) if expr_has_phase_block(ex)))
+    })
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn expr_has_phase_block(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) | ExprKind::AnonSub { body: bs, .. } => {
+            stmts_have_phase_block(bs)
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_has_phase_block(lhs) || expr_has_phase_block(rhs)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Deref { operand, .. }
+        | ExprKind::Decl { target: operand, .. }
+        | ExprKind::GotoSub(operand)
+        | ExprKind::Require(operand)
+        | ExprKind::UndefTarget(operand)
+        | ExprKind::RefLastIdx(operand)
+        | ExprKind::Qx(operand)
+        | ExprKind::DoFile(operand)
+        | ExprKind::EvalStr(operand)
+        | ExprKind::EvalBytes(operand)
+        | ExprKind::Readline(Some(operand))
+        | ExprKind::Return(Some(operand)) => expr_has_phase_block(operand),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_has_phase_block(cond)
+                || expr_has_phase_block(then_expr)
+                || expr_has_phase_block(else_expr)
+        }
+        ExprKind::TernaryChain { branches, else_expr } => {
+            branches.iter().any(|(c, t, _)| expr_has_phase_block(c) || expr_has_phase_block(t))
+                || expr_has_phase_block(else_expr)
+        }
+        ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+            items.iter().any(expr_has_phase_block)
+        }
+        ExprKind::Call { callee, args, filehandle } => {
+            expr_has_phase_block(callee)
+                || args.iter().any(expr_has_phase_block)
+                || filehandle.as_deref().is_some_and(expr_has_phase_block)
+        }
+        ExprKind::MethodCall { invocant, method, args, .. } => {
+            expr_has_phase_block(invocant)
+                || matches!(method, MethodName::Dynamic(m) if expr_has_phase_block(m))
+                || args.iter().any(expr_has_phase_block)
+        }
+        ExprKind::Index { target, index, .. } => {
+            expr_has_phase_block(target) || expr_has_phase_block(index)
+        }
+        ExprKind::Slice { target, indices, .. } => {
+            expr_has_phase_block(target) || expr_has_phase_block(indices)
+        }
+        ExprKind::InterpStr(ps) => interp_parts_have_phase_block(Some(ps)),
+        ExprKind::Match { target, regex, .. } => {
+            target.as_deref().is_some_and(expr_has_phase_block)
+                || interp_parts_have_phase_block(regex.interp_parts.as_deref())
+                || regex.code_blocks.iter().any(|cb| stmts_have_phase_block(&cb.stmts))
+        }
+        ExprKind::Qr(regex) => {
+            interp_parts_have_phase_block(regex.interp_parts.as_deref())
+                || regex.code_blocks.iter().any(|cb| stmts_have_phase_block(&cb.stmts))
+        }
+        ExprKind::Subst { target, subst, .. } => {
+            target.as_deref().is_some_and(expr_has_phase_block)
+                || interp_parts_have_phase_block(subst.pattern_interp.as_deref())
+                || interp_parts_have_phase_block(subst.replace_interp.as_deref())
+                || subst.replace_eval.as_ref().is_some_and(expr_has_phase_block)
+                || subst.code_blocks.iter().any(|cb| stmts_have_phase_block(&cb.stmts))
+        }
+        ExprKind::Translit { target: Some(t), .. } => expr_has_phase_block(t),
+        ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+            list.iter().any(expr_has_phase_block)
+                || match block_or_expr {
+                    BlockOrExpr::Block(bs) => stmts_have_phase_block(bs),
+                    BlockOrExpr::Expr(ex) => expr_has_phase_block(ex),
+                }
+        }
+        ExprKind::Sort { cmp, list } => {
+            list.iter().any(expr_has_phase_block)
+                || matches!(cmp, Some(SortCmp::Block(bs)) if stmts_have_phase_block(bs))
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn stmts_have_nested_subdef(stmts: &[Stmt], is_top_level: bool) -> bool {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::SubDef { name, body, .. } => {
+                if !is_top_level
+                    || name.starts_with("CORE::GLOBAL::")
+                    || stmts_have_nested_subdef(body, false)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Block(bs)
+            | StmtKind::Package { block: Some(bs), .. }
+            | StmtKind::Default { body: bs } => {
+                if stmts_have_nested_subdef(bs, false) {
+                    return true;
+                }
+            }
+            StmtKind::BlockContinue { body, continue_block } => {
+                if stmts_have_nested_subdef(body, false)
+                    || stmts_have_nested_subdef(continue_block, false)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Labeled { stmt, .. } => {
+                if stmts_have_nested_subdef(std::slice::from_ref(stmt.as_ref()), false) {
+                    return true;
+                }
+            }
+            StmtKind::Modifier { stmt, expr, .. } => {
+                if stmts_have_nested_subdef(std::slice::from_ref(stmt.as_ref()), false)
+                    || expr_has_subdef(expr)
+                {
+                    return true;
+                }
+            }
+            StmtKind::If { cond, then_block, elsifs, else_block }
+            | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                if expr_has_subdef(cond)
+                    || stmts_have_nested_subdef(then_block, false)
+                    || elsifs
+                        .iter()
+                        .any(|(c, b)| expr_has_subdef(c) || stmts_have_nested_subdef(b, false))
+                    || else_block.as_ref().is_some_and(|b| stmts_have_nested_subdef(b, false))
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { cond, body, continue_block, .. } => {
+                if expr_has_subdef(cond)
+                    || stmts_have_nested_subdef(body, false)
+                    || continue_block.as_ref().is_some_and(|b| stmts_have_nested_subdef(b, false))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Foreach { list, body, continue_block, .. } => {
+                if expr_has_subdef(list)
+                    || stmts_have_nested_subdef(body, false)
+                    || continue_block.as_ref().is_some_and(|b| stmts_have_nested_subdef(b, false))
+                {
+                    return true;
+                }
+            }
+            StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+                if init.as_deref().is_some_and(expr_has_subdef)
+                    || cond.as_deref().is_some_and(expr_has_subdef)
+                    || step.as_deref().is_some_and(expr_has_subdef)
+                    || stmts_have_nested_subdef(body, false)
+                    || continue_block.as_ref().is_some_and(|b| stmts_have_nested_subdef(b, false))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Given { topic, body } | StmtKind::When { cond: topic, body } => {
+                if expr_has_subdef(topic) || stmts_have_nested_subdef(body, false) {
+                    return true;
+                }
+            }
+            StmtKind::TryCatch { try_body, catch_body, .. } => {
+                if stmts_have_nested_subdef(try_body, false)
+                    || stmts_have_nested_subdef(catch_body, false)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Expr(e) => {
+                if expr_has_subdef(e) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn interp_parts_have_subdef(parts: Option<&[InterpPart]>) -> bool {
+    parts.is_some_and(|ps| {
+        ps.iter().any(|p| matches!(p, InterpPart::Expr(ex) if expr_has_subdef(ex)))
+    })
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn expr_has_subdef(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) | ExprKind::AnonSub { body: bs, .. } => {
+            stmts_have_nested_subdef(bs, false)
+        }
+        ExprKind::Binary { lhs, rhs, .. } => expr_has_subdef(lhs) || expr_has_subdef(rhs),
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Deref { operand, .. }
+        | ExprKind::Decl { target: operand, .. }
+        | ExprKind::GotoSub(operand)
+        | ExprKind::Require(operand)
+        | ExprKind::UndefTarget(operand)
+        | ExprKind::RefLastIdx(operand)
+        | ExprKind::Qx(operand)
+        | ExprKind::DoFile(operand)
+        | ExprKind::EvalStr(operand)
+        | ExprKind::EvalBytes(operand)
+        | ExprKind::Readline(Some(operand))
+        | ExprKind::Return(Some(operand)) => expr_has_subdef(operand),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_has_subdef(cond) || expr_has_subdef(then_expr) || expr_has_subdef(else_expr)
+        }
+        ExprKind::TernaryChain { branches, else_expr } => {
+            branches.iter().any(|(c, t, _)| expr_has_subdef(c) || expr_has_subdef(t))
+                || expr_has_subdef(else_expr)
+        }
+        ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+            items.iter().any(expr_has_subdef)
+        }
+        ExprKind::Call { callee, args, filehandle } => {
+            expr_has_subdef(callee)
+                || args.iter().any(expr_has_subdef)
+                || filehandle.as_deref().is_some_and(expr_has_subdef)
+        }
+        ExprKind::MethodCall { invocant, method, args, .. } => {
+            expr_has_subdef(invocant)
+                || matches!(method, MethodName::Dynamic(m) if expr_has_subdef(m))
+                || args.iter().any(expr_has_subdef)
+        }
+        ExprKind::Index { target, index, .. } => expr_has_subdef(target) || expr_has_subdef(index),
+        ExprKind::Slice { target, indices, .. } => {
+            expr_has_subdef(target) || expr_has_subdef(indices)
+        }
+        ExprKind::InterpStr(ps) => interp_parts_have_subdef(Some(ps)),
+        ExprKind::Match { target, regex, .. } => {
+            target.as_deref().is_some_and(expr_has_subdef)
+                || interp_parts_have_subdef(regex.interp_parts.as_deref())
+                || regex.code_blocks.iter().any(|cb| stmts_have_nested_subdef(&cb.stmts, false))
+        }
+        ExprKind::Qr(regex) => {
+            interp_parts_have_subdef(regex.interp_parts.as_deref())
+                || regex.code_blocks.iter().any(|cb| stmts_have_nested_subdef(&cb.stmts, false))
+        }
+        ExprKind::Subst { target, subst, .. } => {
+            target.as_deref().is_some_and(expr_has_subdef)
+                || interp_parts_have_subdef(subst.pattern_interp.as_deref())
+                || interp_parts_have_subdef(subst.replace_interp.as_deref())
+                || subst.replace_eval.as_ref().is_some_and(expr_has_subdef)
+                || subst.code_blocks.iter().any(|cb| stmts_have_nested_subdef(&cb.stmts, false))
+        }
+        ExprKind::Translit { target: Some(t), .. } => expr_has_subdef(t),
+        ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+            list.iter().any(expr_has_subdef)
+                || match block_or_expr {
+                    BlockOrExpr::Block(bs) => stmts_have_nested_subdef(bs, false),
+                    BlockOrExpr::Expr(ex) => expr_has_subdef(ex),
+                }
+        }
+        ExprKind::Sort { cmp, list } => {
+            list.iter().any(expr_has_subdef)
+                || matches!(cmp, Some(SortCmp::Block(bs)) if stmts_have_nested_subdef(bs, false))
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn is_safe_pre_sub_builtin(name: &str) -> bool {
+    BuiltinId::from_name(name).is_some()
+        && !matches!(
+            name,
+            "tie"
+                | "untie"
+                | "tied"
+                | "dbmopen"
+                | "dbmclose"
+                | "require"
+                | "do"
+                | "eval"
+                | "goto"
+                | "sort"
+                | "map"
+                | "grep"
+                | "die"
+                | "warn"
+                | "print"
+                | "say"
+                | "printf"
+                | "open"
+                | "close"
+                | "read"
+                | "sysread"
+                | "syswrite"
+                | "readline"
+                | "eof"
+                | "getc"
+                | "seek"
+                | "tell"
+                | "binmode"
+                | "select"
+                | "system"
+                | "exec"
+                | "fork"
+                | "wait"
+                | "waitpid"
+                | "bless"
+                | "caller"
+                | "reset"
+                | "dump"
+        )
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn interp_parts_may_invoke_user_code(parts: Option<&[InterpPart]>) -> bool {
+    parts.is_some_and(|ps| {
+        ps.iter().any(|p| matches!(p, InterpPart::Expr(ex) if expr_may_invoke_user_code(ex)))
+    })
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn stmt_may_invoke_user_code(st: &Stmt) -> bool {
+    match &st.kind {
+        StmtKind::Empty
+        | StmtKind::SetFile(_)
+        | StmtKind::SubDef { .. }
+        | StmtKind::SubDecl { .. }
+        | StmtKind::Break
+        | StmtKind::ContinueWhen
+        | StmtKind::FormatDef { .. } => false,
+        StmtKind::PhaseBlock { .. } => true,
+        StmtKind::Use { module, .. } => !matches!(
+            module.as_str(),
+            "strict" | "warnings" | "utf8" | "bytes" | "integer" | "feature" | "vars" | "re" | "locale" | "sort"
+        ),
+        StmtKind::Package { block: None, .. } => false,
+        StmtKind::Package { block: Some(bs), .. }
+        | StmtKind::Block(bs)
+        | StmtKind::Default { body: bs } => bs.iter().any(stmt_may_invoke_user_code),
+        StmtKind::BlockContinue { body, continue_block } => {
+            body.iter().any(stmt_may_invoke_user_code)
+                || continue_block.iter().any(stmt_may_invoke_user_code)
+        }
+        StmtKind::Labeled { stmt, .. } => stmt_may_invoke_user_code(stmt),
+        StmtKind::Modifier { stmt, expr, .. } => {
+            stmt_may_invoke_user_code(stmt) || expr_may_invoke_user_code(expr)
+        }
+        StmtKind::If { cond, then_block, elsifs, else_block }
+        | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+            expr_may_invoke_user_code(cond)
+                || then_block.iter().any(stmt_may_invoke_user_code)
+                || elsifs
+                    .iter()
+                    .any(|(c, b)| expr_may_invoke_user_code(c) || b.iter().any(stmt_may_invoke_user_code))
+                || else_block.as_ref().is_some_and(|b| b.iter().any(stmt_may_invoke_user_code))
+        }
+        StmtKind::While { cond, body, continue_block, .. } => {
+            expr_may_invoke_user_code(cond)
+                || body.iter().any(stmt_may_invoke_user_code)
+                || continue_block.as_ref().is_some_and(|b| b.iter().any(stmt_may_invoke_user_code))
+        }
+        StmtKind::Foreach { var, list, body, continue_block, .. } => {
+            var.as_deref().is_some_and(expr_may_invoke_user_code)
+                || expr_may_invoke_user_code(list)
+                || body.iter().any(stmt_may_invoke_user_code)
+                || continue_block.as_ref().is_some_and(|b| b.iter().any(stmt_may_invoke_user_code))
+        }
+        StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+            init.as_deref().is_some_and(expr_may_invoke_user_code)
+                || cond.as_deref().is_some_and(expr_may_invoke_user_code)
+                || step.as_deref().is_some_and(expr_may_invoke_user_code)
+                || body.iter().any(stmt_may_invoke_user_code)
+                || continue_block.as_ref().is_some_and(|b| b.iter().any(stmt_may_invoke_user_code))
+        }
+        StmtKind::Given { topic, body } | StmtKind::When { cond: topic, body } => {
+            expr_may_invoke_user_code(topic) || body.iter().any(stmt_may_invoke_user_code)
+        }
+        StmtKind::TryCatch { try_body, catch_body, .. } => {
+            try_body.iter().any(stmt_may_invoke_user_code)
+                || catch_body.iter().any(stmt_may_invoke_user_code)
+        }
+        StmtKind::Expr(e) => expr_may_invoke_user_code(e),
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn expr_may_invoke_user_code(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { callee, args, filehandle } => {
+            let safe_callee = matches!(&callee.kind, ExprKind::Bareword(w) if is_safe_pre_sub_builtin(w));
+            !safe_callee
+                || args.iter().any(expr_may_invoke_user_code)
+                || filehandle.as_deref().is_some_and(expr_may_invoke_user_code)
+        }
+        ExprKind::MethodCall { .. }
+        | ExprKind::EvalStr(_)
+        | ExprKind::EvalBytes(_)
+        | ExprKind::EvalBlock(_)
+        | ExprKind::DoFile(_)
+        | ExprKind::Require(_)
+        | ExprKind::GotoSub(_)
+        | ExprKind::AnonSub { .. } => true,
+        ExprKind::DoBlock(bs) => bs.iter().any(stmt_may_invoke_user_code),
+        ExprKind::Sort { cmp, list } => {
+            matches!(cmp, Some(SortCmp::Name(_) | SortCmp::Var(_)))
+                || matches!(cmp, Some(SortCmp::Block(bs)) if bs.iter().any(stmt_may_invoke_user_code))
+                || list.iter().any(expr_may_invoke_user_code)
+        }
+        ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+            list.iter().any(expr_may_invoke_user_code)
+                || match block_or_expr {
+                    BlockOrExpr::Block(bs) => bs.iter().any(stmt_may_invoke_user_code),
+                    BlockOrExpr::Expr(ex) => expr_may_invoke_user_code(ex),
+                }
+        }
+        ExprKind::Match { target, regex, .. } => {
+            !regex.code_blocks.is_empty()
+                || regex.pattern.contains("(?{")
+                || target.as_deref().is_some_and(expr_may_invoke_user_code)
+                || interp_parts_may_invoke_user_code(regex.interp_parts.as_deref())
+        }
+        ExprKind::Qr(regex) => {
+            !regex.code_blocks.is_empty()
+                || regex.pattern.contains("(?{")
+                || interp_parts_may_invoke_user_code(regex.interp_parts.as_deref())
+        }
+        ExprKind::Subst { target, subst, .. } => {
+            !subst.code_blocks.is_empty()
+                || subst.replace_eval.is_some()
+                || subst.pattern.contains("(?{")
+                || target.as_deref().is_some_and(expr_may_invoke_user_code)
+                || interp_parts_may_invoke_user_code(subst.pattern_interp.as_deref())
+                || interp_parts_may_invoke_user_code(subst.replace_interp.as_deref())
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_may_invoke_user_code(lhs) || expr_may_invoke_user_code(rhs)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Deref { operand, .. }
+        | ExprKind::Decl { target: operand, .. }
+        | ExprKind::UndefTarget(operand)
+        | ExprKind::RefLastIdx(operand)
+        | ExprKind::Qx(operand)
+        | ExprKind::Readline(Some(operand))
+        | ExprKind::Return(Some(operand)) => expr_may_invoke_user_code(operand),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_may_invoke_user_code(cond)
+                || expr_may_invoke_user_code(then_expr)
+                || expr_may_invoke_user_code(else_expr)
+        }
+        ExprKind::TernaryChain { branches, else_expr } => {
+            branches
+                .iter()
+                .any(|(c, t, _)| expr_may_invoke_user_code(c) || expr_may_invoke_user_code(t))
+                || expr_may_invoke_user_code(else_expr)
+        }
+        ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+            items.iter().any(expr_may_invoke_user_code)
+        }
+        ExprKind::Index { target, index, .. } => {
+            expr_may_invoke_user_code(target) || expr_may_invoke_user_code(index)
+        }
+        ExprKind::Slice { target, indices, .. } => {
+            expr_may_invoke_user_code(target) || expr_may_invoke_user_code(indices)
+        }
+        ExprKind::InterpStr(ps) => interp_parts_may_invoke_user_code(Some(ps)),
+        ExprKind::Translit { target: Some(t), .. } => expr_may_invoke_user_code(t),
+        _ => false,
+    }
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+fn stmts_need_phase_lexicals_without_phase_block(stmts: &[Stmt], has_tie_or_overload: bool) -> bool {
+    if stmts_have_nested_subdef(stmts, true) {
+        return true;
+    }
+    let Some(last_sub_idx) = stmts.iter().rposition(|s| matches!(s.kind, StmtKind::SubDef { .. })) else {
+        return false;
+    };
+    if has_tie_or_overload {
+        return true;
+    }
+    stmts[..last_sub_idx].iter().any(stmt_may_invoke_user_code)
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
@@ -35273,5 +35864,77 @@ mod re_code_tests {
             "did not expect in-place Op::Concat when rhs mutates $y, got {:?}",
             main2.ops
         );
+    }
+
+    #[test]
+    fn phase_lexicals_narrowed_for_classic_benchmarks_and_kept_for_hoisted_cases() {
+        let has_plex = |compiled: &CompiledProgram, interner: &Interner| -> bool {
+            compiled.subs.iter().any(|sub| {
+                sub.ops.iter().any(|op| match *op {
+                    Op::GetGlobalContainer { name, .. }
+                    | Op::LoadGlobal { name, .. }
+                    | Op::StoreGlobal { name, .. } => {
+                        interner.resolve(name).starts_with("__perlrs_plex_")
+                    }
+                    _ => false,
+                })
+            })
+        };
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+        for rel in [
+            "benchmarks/classics/10_nbody_solar_sim.pl",
+            "benchmarks/classics/15_json_parser_and_query.pl",
+            "benchmarks/classics/16_sudoku_solver.pl",
+        ] {
+            let src = std::fs::read_to_string(repo_root.join(rel)).expect("read benchmark");
+            let prog = crate::parser::Parser::parse_source(&src).expect("parse benchmark");
+            let mut interner = Interner::new();
+            let compiled = Compiler::new(&mut interner, rel)
+                .compile_program(&prog, SymId::MAIN)
+                .expect("compile benchmark");
+            assert!(
+                !has_plex(&compiled, &interner),
+                "expected no __perlrs_plex_ promotion for {rel}"
+            );
+        }
+
+        for (label, src) in [
+            ("begin_in_if", "my $x = 1; if (0) { BEGIN { $x = 2 } } print $x;"),
+            ("begin_in_anonsub", "my $x = 1; my $f = sub { BEGIN { $x = 2 } };"),
+            ("nested_sub_in_if", "my $x = 1; if (0) { sub f { $x } } f();"),
+            ("pre_sub_call", "my $x = 1; g(); sub g { $x }"),
+            ("pre_sub_sort_name", "my $d = -1; my @s = sort cmp_fn (1, 2); sub cmp_fn { $d * ($a <=> $b) }"),
+        ] {
+            let prog = crate::parser::Parser::parse_source(src).expect("parse hoisted case");
+            let mut interner = Interner::new();
+            let compiled = Compiler::new(&mut interner, "test.pl")
+                .compile_program(&prog, SymId::MAIN)
+                .expect("compile hoisted case");
+            assert!(
+                has_plex(&compiled, &interner),
+                "expected __perlrs_plex_ promotion for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn match_on_array_or_hash_emits_misc_warning() {
+        for (src, needle) in [
+            ("use warnings; my @a =~ //;", "Applying pattern match (m//) to @a will act on scalar(@a) at test.pl line 1.\n"),
+            ("use warnings; my %h =~ //;", "Applying pattern match (m//) to %h will act on scalar(%h) at test.pl line 1.\n"),
+        ] {
+            let prog = crate::parser::Parser::parse_source(src).expect("parse warn case");
+            let mut interner = Interner::new();
+            let compiled = Compiler::new(&mut interner, "test.pl")
+                .compile_program(&prog, SymId::MAIN)
+                .expect("compile warn case");
+            assert!(
+                compiled.compile_warnings.iter().any(|w| w == needle),
+                "expected warning {needle:?}, got {:?}",
+                compiled.compile_warnings
+            );
+        }
     }
 }
