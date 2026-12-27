@@ -1,49 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:02:18.308Z",
-  "seq": 366,
-  "clearances": [
-    {
-      "id": "clr-0e752e3bd859",
-      "flightId": "land-portability-23targets",
-      "flightName": "land-portability-23targets",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/release.yml",
-        "Cargo.toml",
-        "README.md",
-        "build.rs",
-        "crates/perlrs-compiler/Cargo.toml",
-        "crates/perlrs-core/Cargo.toml",
-        "crates/perlrs-frontend/Cargo.toml",
-        "crates/perlrs-regex-vm/Cargo.toml",
-        "crates/perlrs-sys/Cargo.toml",
-        "crates/perlrs-vm-hot/Cargo.toml",
-        "crates/perlrs-vm/Cargo.toml",
-        "docs/portability.md",
-        "scripts/check-targets.sh",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs",
-        "src/stdlib.rs",
-        "tests/portability.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T17:02:18.308Z",
-      "initialAcquiredAtMs": 1798390938308,
-      "renewCount": 0,
-      "ownerPid": 54694,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T17:07:18.308Z",
-      "expiresAtMs": 1798391238308,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T17:03:01.696Z",
+  "seq": 367,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -788,6 +748,36 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-r4-g9-g10-g11 landed 3fdc17ee touching zones [crates/perlrs-sys/src/sysops.rs, src/builtins.rs, src/cli.rs, src/perlfunc_ext.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-9d5eac16d0",
+      "ts": "2026-12-27T17:03:01.696Z",
+      "kind": "LANDED",
+      "flightId": "land-portability-23targets",
+      "headSha": "eb9651e0625155707001faddc7a13a575ac380dd",
+      "zones": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "Cargo.toml",
+        "README.md",
+        "build.rs",
+        "crates/perlrs-compiler/Cargo.toml",
+        "crates/perlrs-core/Cargo.toml",
+        "crates/perlrs-frontend/Cargo.toml",
+        "crates/perlrs-regex-vm/Cargo.toml",
+        "crates/perlrs-sys/Cargo.toml",
+        "crates/perlrs-vm-hot/Cargo.toml",
+        "crates/perlrs-vm/Cargo.toml",
+        "docs/portability.md",
+        "scripts/check-targets.sh",
+        "src/compiler.rs",
+        "src/gc.rs",
+        "src/perlfunc_ext.rs",
+        "src/platform.rs",
+        "src/stdlib.rs",
+        "tests/portability.rs"
+      ],
+      "summary": "Flight land-portability-23targets landed eb9651e0 touching zones [.github/workflows/ci.yml, .github/workflows/release.yml, Cargo.toml, README.md, build.rs, crates/perlrs-compiler/Cargo.toml, crates/perlrs-core/Cargo.toml, crates/perlrs-frontend/Cargo.toml, crates/perlrs-regex-vm/Cargo.toml, crates/perlrs-sys/Cargo.toml, crates/perlrs-vm-hot/Cargo.toml, crates/perlrs-vm/Cargo.toml, docs/portability.md, scripts/check-targets.sh, src/compiler.rs, src/gc.rs, src/perlfunc_ext.rs, src/platform.rs, src/stdlib.rs, tests/portability.rs]"
     }
   ],
   "waiters": []
