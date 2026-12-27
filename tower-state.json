@@ -1,37 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:43:27.592Z",
-  "seq": 315,
-  "clearances": [
-    {
-      "id": "clr-d358407ce09b",
-      "flightId": "land-wave5-sec14",
-      "flightName": "land-wave5-sec14",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".github/workflows/security-formal.yml",
-        ".spec/tasks.jsonl",
-        "Cargo.lock",
-        "Cargo.toml",
-        "fbw/repo.map.fbw",
-        "fuzz/Cargo.toml",
-        "fuzz/fuzz_targets/diff_perl5.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:43:27.592Z",
-      "initialAcquiredAtMs": 1798386207592,
-      "renewCount": 0,
-      "ownerPid": 77148,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:48:27.592Z",
-      "expiresAtMs": 1798386507592,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T15:43:38.431Z",
+  "seq": 316,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -639,6 +611,24 @@
         "src/builtins.rs"
       ],
       "summary": "Flight land-builtins-wasm32 landed 6cc81642 touching zones [src/builtins.rs]"
+    },
+    {
+      "id": "ntm-9411fce515",
+      "ts": "2026-12-27T15:43:38.431Z",
+      "kind": "LANDED",
+      "flightId": "land-wave5-sec14",
+      "headSha": "777ece8aa1b18356602e9623b11d4fd53c222ba8",
+      "zones": [
+        ".github/workflows/security-formal.yml",
+        ".spec/tasks.jsonl",
+        "Cargo.lock",
+        "Cargo.toml",
+        "fbw/repo.map.fbw",
+        "fuzz/Cargo.toml",
+        "fuzz/fuzz_targets/diff_perl5.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-wave5-sec14 landed 777ece8a touching zones [.github/workflows/security-formal.yml, .spec/tasks.jsonl, Cargo.lock, Cargo.toml, fbw/repo.map.fbw, fuzz/Cargo.toml, fuzz/fuzz_targets/diff_perl5.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
