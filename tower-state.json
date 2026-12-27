@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:30:23.192Z",
-  "seq": 294,
+  "updatedAt": "2026-12-27T15:30:29.534Z",
+  "seq": 295,
   "clearances": [
     {
       "id": "clr-86790f20350d",
@@ -40,26 +40,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T15:44:25.224Z",
       "expiresAtMs": 1798386265224,
-      "missionId": null
-    },
-    {
-      "id": "clr-7bd16821ca16",
-      "flightId": "sec-17",
-      "flightName": "sec-17",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "6cc559f3a229c23ee54b2fa8acd7de83252430ae",
-      "zones": [
-        "crates/perlrs-vm-hot/Cargo.toml",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:30:23.192Z",
-      "initialAcquiredAtMs": 1798384418175,
-      "renewCount": 3,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:35:23.192Z",
-      "expiresAtMs": 1798385723192,
       "missionId": null
     }
   ],
@@ -587,6 +567,18 @@
         "src/wasm.rs"
       ],
       "summary": "Flight land-wasm-miri-prov landed 93a38a17 touching zones [src/wasm.rs]"
+    },
+    {
+      "id": "ntm-54302cb7cc",
+      "ts": "2026-12-27T15:30:29.534Z",
+      "kind": "LANDED",
+      "flightId": "sec-17",
+      "headSha": "2ffe35e47251e644c12e8a96ce51c9f16d0ce781",
+      "zones": [
+        "crates/perlrs-vm-hot/Cargo.toml",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight sec-17 landed 2ffe35e4 touching zones [crates/perlrs-vm-hot/Cargo.toml, src/vm_hot.rs]"
     }
   ],
   "waiters": []
