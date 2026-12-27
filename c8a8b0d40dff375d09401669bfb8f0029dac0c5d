@@ -1,0 +1,26 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-repo-structure-tidy",
+  "clearanceId": "clr-f0b28fb2aec5",
+  "zones": [
+    ".gitignore",
+    ".spec",
+    "docs/security/tasks.jsonl",
+    "tools",
+    "scripts/verify-wasm",
+    "scripts/verify-wasm.sh",
+    "macos.order",
+    "scripts/macos.order",
+    "build.rs",
+    "docs/iso",
+    "fbw/repo.map.fbw",
+    "README.md",
+    "web/index.html"
+  ],
+  "mapHash": "51deb629e3d40d930c4f877ff0522c71b773a17e4b2447721db8a191a279ae13",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T17:27:10.818Z"
+}
