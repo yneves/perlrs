@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T04:13:36.313Z",
-  "seq": 13,
-  "clearances": [
-    {
-      "id": "clr-d5dbd45aa20f",
-      "flightId": "land-r8b-lanea",
-      "flightName": "land-r8b-lanea",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/regex_engine.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T04:13:36.313Z",
-      "initialAcquiredAtMs": 1798344816313,
-      "renewCount": 0,
-      "ownerPid": 99648,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T04:18:36.313Z",
-      "expiresAtMs": 1798345116313,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T04:13:42.748Z",
+  "seq": 14,
+  "clearances": [],
   "notams": [],
   "waiters": []
 }
