@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:43:00.591Z",
-  "seq": 250,
+  "updatedAt": "2026-12-27T14:43:06.932Z",
+  "seq": 251,
   "clearances": [
     {
       "id": "clr-63e61031a567",
@@ -49,29 +49,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:51:50.044Z",
       "expiresAtMs": 1798383110044,
-      "missionId": null
-    },
-    {
-      "id": "clr-f00a0e2d89b4",
-      "flightId": "sec-10",
-      "flightName": "sec-10",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "e40b1b611bb1d8044bcff6d6abb6b80f4433862d",
-      "zones": [
-        "crates/perlrs-compiler/Cargo.toml",
-        "crates/perlrs-frontend/Cargo.toml",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:43:00.591Z",
-      "initialAcquiredAtMs": 1798381894878,
-      "renewCount": 2,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:48:00.591Z",
-      "expiresAtMs": 1798382880591,
       "missionId": null
     }
   ],
@@ -460,6 +437,21 @@
         "src/bytecode.rs"
       ],
       "summary": "Flight land-bytecode-linksec landed 6d61b623 touching zones [src/bytecode.rs]"
+    },
+    {
+      "id": "ntm-dfb1510b13",
+      "ts": "2026-12-27T14:43:06.932Z",
+      "kind": "LANDED",
+      "flightId": "sec-10",
+      "headSha": "5375126343964df383782cb188e0be0ab4063cf6",
+      "zones": [
+        "crates/perlrs-compiler/Cargo.toml",
+        "crates/perlrs-frontend/Cargo.toml",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs"
+      ],
+      "summary": "Flight sec-10 landed 53751263 touching zones [crates/perlrs-compiler/Cargo.toml, crates/perlrs-frontend/Cargo.toml, src/compiler.rs, src/lexer.rs, src/parser.rs]"
     }
   ],
   "waiters": []
