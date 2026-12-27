@@ -330,7 +330,6 @@ pub static GC_TRANS: [u32; 3876] = [
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn lookup_gc_mask(canon_name: &str) -> Option<u32> {
     match canon_name {
         "lu" | "uppercaseletter" => Some(0x00000001),
@@ -380,7 +379,6 @@ pub fn lookup_gc_mask(canon_name: &str) -> Option<u32> {
 /// (including surrogates `0xD800..=0xDFFF` -> `27` (`Cs`), and above-Unicode `> 0x10FFFF` -> `29` (`Cn`)).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn gc_class_of_cp(cp: u64) -> u8 {
     if cp > 0x10_FFFF {
         return 29; // Cn (Unassigned)
@@ -532,7 +530,6 @@ pub static SC_TRANS: [u32; 1587] = [
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn lookup_script_id(canon_name: &str) -> Option<u8> {
     match canon_name {
         "common" | "zyyy" => Some(0),
@@ -800,7 +797,6 @@ pub static SCX_POOL: [u32; 1170] = [
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn lookup_scx_override(sc_id: u8) -> Option<&'static [u32]> {
     match sc_id {
         1 => Some(&SCX_POOL[0..70]),
@@ -2181,7 +2177,6 @@ pub static BIN_POOL: [u32; 15626] = [
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn lookup_bin_prop(canon_name: &str) -> Option<&'static [u32]> {
     match canon_name {
         "alpha" | "alphabetic" => Some(&BIN_POOL[0..1276]),
@@ -3875,7 +3870,6 @@ pub enum ExtPropSpec {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_packed_alias(table: &[u8], key: &str) -> Option<u8> {
     let kb = key.as_bytes();
     let mut i = 0usize;
@@ -3894,7 +3888,6 @@ fn lookup_packed_alias(table: &[u8], key: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn canon_prop_val(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
@@ -3911,7 +3904,6 @@ fn canon_prop_val(raw: &str) -> Option<String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_age_id(raw_val: &str, is_present_in: bool) -> Option<u8> {
     let trimmed = raw_val.trim();
     let first_non_ws_us = trimmed.bytes().find(|&b| !b.is_ascii_whitespace() && b != b'_');
@@ -3964,7 +3956,6 @@ fn lookup_age_id(raw_val: &str, is_present_in: bool) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_ccc_id(raw_val: &str) -> Option<u8> {
     let trimmed = raw_val.trim();
     let first_non_ws_us = trimmed.bytes().find(|&b| !b.is_ascii_whitespace() && b != b'_');
@@ -4000,7 +3991,6 @@ fn lookup_ccc_id(raw_val: &str) -> Option<u8> {
 /// or `Some(Ok(spec))` on match, or `Some(Err(()))` if `key` IS known but `val_raw` is invalid.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn resolve_ext_uniprop(key: &str, val_raw: &str) -> Option<Result<ExtPropSpec, ()>> {
     let kid = lookup_packed_alias(&EXT_KEY_ALIASES, key)?;
     let res = match kid {

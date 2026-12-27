@@ -52,6 +52,191 @@ pub struct ObjHeader {
 }
 
 const _: () = assert!(std::mem::size_of::<ObjHeader>() == 16);
+const _: () = assert!(std::mem::size_of::<HeapObj>() <= 32);
+const _: () = assert!(std::mem::size_of::<Slot>() <= 48);
+const _: () = assert!(std::mem::size_of::<Option<Slot>>() <= 48);
+
+/// 8-byte-aligned 128-bit signed integer so `HeapObj::BigInt` stays 16 bytes
+/// (preventing `i128`'s 16-byte alignment from padding `HeapObj` to 48 bytes).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PackedI128([u64; 2]);
+
+impl PackedI128 {
+    #[inline(always)]
+    pub const fn new(v: i128) -> Self {
+        let u = v as u128;
+        Self([u as u64, (u >> 64) as u64])
+    }
+
+    #[inline(always)]
+    pub const fn get(self) -> i128 {
+        ((self.0[0] as u128) | ((self.0[1] as u128) << 64)) as i128
+    }
+}
+
+impl From<i128> for PackedI128 {
+    #[inline(always)]
+    fn from(v: i128) -> Self {
+        Self::new(v)
+    }
+}
+
+/// 16-byte owned slice buffer of `GcId`s (`ptr` + `u32` len + `u32` cap) so
+/// `HeapObj::Closure` fits cleanly inside a 32-byte `HeapObj`.
+#[derive(Debug)]
+pub struct CompactGcIds {
+    ptr: std::ptr::NonNull<GcId>,
+    len: u32,
+    cap: u32,
+}
+
+impl CompactGcIds {
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(v: Vec<GcId>) -> Self {
+        assert!(
+            v.len() <= u32::MAX as usize && v.capacity() <= u32::MAX as usize,
+            "CompactGcIds length/capacity exceeds u32::MAX"
+        );
+        let mut md = std::mem::ManuallyDrop::new(v);
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(md.as_mut_ptr()) };
+        Self {
+            ptr,
+            len: md.len() as u32,
+            cap: md.capacity() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<GcId> {
+        let md = std::mem::ManuallyDrop::new(self);
+        if md.cap == 0 {
+            Vec::new()
+        } else {
+            unsafe { Vec::from_raw_parts(md.ptr.as_ptr(), md.len as usize, md.cap as usize) }
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[GcId] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_mut_slice(&mut self) -> &mut [GcId] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
+        }
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<GcId> {
+        self.as_slice().to_vec()
+    }
+
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.cap as usize
+    }
+}
+
+impl Default for CompactGcIds {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Clone for CompactGcIds {
+    #[inline]
+    fn clone(&self) -> Self {
+        if self.len == 0 {
+            Self::empty()
+        } else {
+            Self::from_vec(self.to_vec())
+        }
+    }
+}
+
+impl Drop for CompactGcIds {
+    #[inline]
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    self.ptr.as_ptr(),
+                    self.len as usize,
+                    self.cap as usize,
+                ));
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for CompactGcIds {
+    type Target = [GcId];
+    #[inline(always)]
+    fn deref(&self) -> &[GcId] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for CompactGcIds {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [GcId] {
+        self.as_mut_slice()
+    }
+}
+
+impl From<Vec<GcId>> for CompactGcIds {
+    #[inline]
+    fn from(v: Vec<GcId>) -> Self {
+        Self::from_vec(v)
+    }
+}
+
+impl<'a> IntoIterator for &'a CompactGcIds {
+    type Item = &'a GcId;
+    type IntoIter = std::slice::Iter<'a, GcId>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+pub const LVALUE_LEN_NONE: i64 = i64::MIN;
+
+#[inline(always)]
+pub const fn encode_lvalue_len(len: Option<i64>) -> i64 {
+    match len {
+        Some(l) if l != LVALUE_LEN_NONE => l,
+        Some(_) => i64::MIN + 1,
+        None => LVALUE_LEN_NONE,
+    }
+}
+
+#[inline(always)]
+pub const fn decode_lvalue_len(raw: i64) -> Option<i64> {
+    if raw == LVALUE_LEN_NONE {
+        None
+    } else {
+        Some(raw)
+    }
+}
 
 impl ObjHeader {
     pub const ASCII_STATE_MASK: u8 = 0x07;
@@ -62,7 +247,6 @@ impl ObjHeader {
     pub const FLAG_TAINTED: u8 = 0x80;
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub const fn new(rc: u32, gen: u32) -> Self {
         Self {
             rc,
@@ -76,31 +260,26 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub const fn ascii_state(&self) -> u8 {
         self.ascii_state & Self::ASCII_STATE_MASK
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn set_ascii_state(&mut self, st: u8) {
         self.ascii_state = (self.ascii_state & !Self::ASCII_STATE_MASK) | (st & Self::ASCII_STATE_MASK);
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn clear_ascii_state(&mut self) {
         self.ascii_state &= !Self::ASCII_STATE_MASK;
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_format(&self) -> bool {
         (self.ascii_state & Self::FLAG_FORMAT) != 0
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_format(&mut self, v: bool) {
         if v {
             self.ascii_state |= Self::FLAG_FORMAT;
@@ -110,13 +289,11 @@ impl ObjHeader {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_lvalue(&self) -> bool {
         (self.ascii_state & Self::FLAG_LVALUE) != 0
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_lvalue(&mut self, v: bool) {
         if v {
             self.ascii_state |= Self::FLAG_LVALUE;
@@ -126,13 +303,11 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_vstring(&self) -> bool {
         (self.ascii_state & Self::FLAG_VSTRING) != 0
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_vstring(&mut self, v: bool) {
         if v {
             self.ascii_state |= Self::FLAG_VSTRING;
@@ -142,13 +317,11 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_utf8(&self) -> bool {
         (self.ascii_state & Self::FLAG_UTF8) != 0
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_utf8(&mut self, v: bool) {
         if v {
             self.ascii_state |= Self::FLAG_UTF8;
@@ -158,13 +331,11 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_tainted(&self) -> bool {
         (self.ascii_state & Self::FLAG_TAINTED) != 0
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_tainted(&mut self, v: bool) {
         if v {
             self.ascii_state |= Self::FLAG_TAINTED;
@@ -174,7 +345,6 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn blessed(&self) -> Option<SymId> {
         if self.blessed_raw == u32::MAX {
             None
@@ -184,7 +354,6 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_blessed(&mut self, pkg: Option<SymId>) {
         self.blessed_raw = match pkg {
             Some(sym) => sym.0,
@@ -193,7 +362,6 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub const fn is_blessed(&self) -> bool {
         self.blessed_raw != u32::MAX
     }
@@ -265,14 +433,12 @@ pub struct IoObj {
 }
 
 impl Drop for IoObj {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn drop(&mut self) {
         let _ = self.close_io();
     }
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn bytes_to_string_lossy(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
         Ok(s) => s,
@@ -285,14 +451,12 @@ impl IoObj {
     pub const PERLIO_F_UTF8: u32 = 0x0000_8000;
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn default_layers() -> Vec<(String, Option<String>, u32)> {
         vec![
             ("unix".to_owned(), None, Self::PERLIO_F_OPEN),
             ("perlio".to_owned(), None, Self::PERLIO_F_OPEN),
         ]
     }
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn stdin() -> Self {
         Self {
             inner: IoInner::Stdin,
@@ -318,7 +482,6 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn stdout() -> Self {
         Self {
             inner: IoInner::Stdout,
@@ -344,7 +507,6 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn stderr() -> Self {
         Self {
             inner: IoInner::Stderr,
@@ -370,7 +532,6 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn from_file(file: File, name: String, mode: String) -> Self {
         let utf8_layer = mode.contains(":utf8");
         let crlf_layer = mode.contains(":crlf");
@@ -400,13 +561,11 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_in_memory_read(data: Vec<u8>) -> Self {
         Self::from_in_memory_read_at(data, 0)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_in_memory_read_at(data: Vec<u8>, pos: u64) -> Self {
         let mut cursor = Cursor::new(data);
         cursor.set_position(pos);
@@ -435,7 +594,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_in_memory_write(target_cell: Option<GcId>) -> Self {
         Self {
             inner: IoInner::InMemoryWrite(Vec::new(), target_cell),
@@ -461,7 +619,6 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_in_memory_rw(data: Vec<u8>, pos: u64, target_cell: Option<GcId>) -> Self {
         let mut cursor = Cursor::new(data);
         cursor.set_position(pos);
@@ -491,7 +648,6 @@ impl IoObj {
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_raw_fd(fd: i32, readable: bool, writable: bool) -> Self {
         let mode = match (readable, writable) {
             (true, true) => "+<",
@@ -529,7 +685,6 @@ impl IoObj {
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_raw_fd_borrowed(fd: i32, readable: bool, writable: bool) -> Self {
         let mut obj = Self::from_raw_fd(fd, readable, writable);
         if let IoInner::RawFd { ref mut owned, .. } = obj.inner {
@@ -540,7 +695,6 @@ impl IoObj {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_tcp_listener(listener: TcpListener) -> Self {
         Self {
             inner: IoInner::TcpListener(listener),
@@ -568,7 +722,6 @@ impl IoObj {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_tcp_stream(stream: TcpStream) -> Self {
         Self {
             inner: IoInner::TcpStream(stream),
@@ -596,7 +749,6 @@ impl IoObj {
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_unix_listener(listener: UnixListener) -> Self {
         Self {
             inner: IoInner::UnixListener(listener),
@@ -624,7 +776,6 @@ impl IoObj {
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_unix_stream(stream: UnixStream) -> Self {
         Self {
             inner: IoInner::UnixStream(stream),
@@ -651,7 +802,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn binmode_layer(&mut self, layer: &str) -> Result<(), (i32, String)> {
         let trimmed = layer.trim();
         if trimmed.is_empty() {
@@ -750,7 +900,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn fileno(&self) -> Option<i32> {
         match &self.inner {
             IoInner::Stdin => Some(0),
@@ -779,7 +928,6 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn flush_write(&mut self) -> std::io::Result<()> {
         match &mut self.inner {
             IoInner::Stdout => std::io::stdout().lock().flush(),
@@ -796,7 +944,6 @@ impl IoObj {
 
     /// Close the underlying handle cleanly (releasing owned FDs or reaping pipe children).
     /// Returns `Some((cell_id, buf))` when closing an `InMemoryWrite` bound to a scalar cell.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn close_io(&mut self) -> Option<(GcId, Vec<u8>)> {
         let _ = self.flush_write();
         self.raw_buf.clear();
@@ -845,7 +992,6 @@ impl IoObj {
 
     /// Duplicate this handle (`>&` / `<&`).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn dup_handle(&mut self, readable: bool, writable: bool) -> std::io::Result<Self> {
         let _ = (readable, writable);
         let _ = self.flush_write();
@@ -891,7 +1037,6 @@ impl IoObj {
     }
 
     /// Redirect `self`'s OS file descriptor onto `src`'s OS file descriptor via `dup2`.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn dup2_from(&mut self, src: &mut Self) -> std::io::Result<()> {
         let _ = src.flush_write();
         let _ = self.flush_write();
@@ -922,13 +1067,11 @@ impl IoObj {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn buffered_len(&self) -> usize {
         self.raw_buf.len().saturating_sub(self.raw_pos)
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn read_inner_retry(inner: &mut IoInner, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
             let res = match inner {
@@ -963,7 +1106,6 @@ impl IoObj {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn read_inner_once(inner: &mut IoInner, buf: &mut [u8]) -> std::io::Result<usize> {
         match inner {
             IoInner::Stdin => std::io::stdin().lock().read(buf),
@@ -989,7 +1131,6 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<usize> {
         match &mut self.inner {
             IoInner::Stdout => {
@@ -1079,7 +1220,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sysread_into_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -1104,7 +1244,6 @@ impl IoObj {
         Ok(n)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sysread(&mut self, len: usize) -> std::io::Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
@@ -1131,7 +1270,6 @@ impl IoObj {
         Ok(buf)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn syswrite(&mut self, data: &[u8]) -> std::io::Result<usize> {
         match &mut self.inner {
             IoInner::Stdout => std::io::stdout().lock().write(data),
@@ -1164,7 +1302,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sysseek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
         let sf = match whence {
             0 => SeekFrom::Start(u64::try_from(pos).map_err(|_| {
@@ -1199,7 +1336,6 @@ impl IoObj {
 
     /// Buffered Perl `seek`: repositions stream and clears PerlIO EOF state on success.
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn seek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
         let adj_pos = if whence == 1 {
             pos.saturating_sub(self.buffered_len() as i64)
@@ -1214,7 +1350,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn tell_pos(&mut self) -> std::io::Result<u64> {
         let raw = match &mut self.inner {
             IoInner::File(f) => f.stream_position()?,
@@ -1237,7 +1372,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_at_eof(&mut self) -> bool {
         if matches!(self.inner, IoInner::Closed) {
             return true;
@@ -1278,7 +1412,6 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_one_raw_byte(&mut self) -> std::io::Result<Option<u8>> {
         if self.raw_pos < self.raw_buf.len() {
             let b = self.raw_buf[self.raw_pos];
@@ -1310,7 +1443,6 @@ impl IoObj {
         Ok(Some(b))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn peek_one_raw_byte(&mut self) -> std::io::Result<Option<u8>> {
         if self.raw_pos < self.raw_buf.len() {
             return Ok(Some(self.raw_buf[self.raw_pos]));
@@ -1334,7 +1466,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn read_some(&mut self, max: usize) -> std::io::Result<Vec<u8>> {
         if max == 0 {
             return Ok(Vec::new());
@@ -1381,13 +1512,11 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn is_raw_layer(&self) -> bool {
         !self.utf8_layer
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn decode_bytes_vec(&mut self, bytes: Vec<u8>) -> String {
         let s = if self.is_raw_layer() {
             if bytes.is_ascii() {
@@ -1418,7 +1547,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn decode_bytes_slice_parts(
         is_raw: bool,
         crlf_layer: bool,
@@ -1449,7 +1577,6 @@ impl IoObj {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn push_decoded_slice_parts(
         raw_is_ascii: bool,
         is_raw: bool,
@@ -1476,7 +1603,6 @@ impl IoObj {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn push_utf8_preserving_malformed_cold(
         bad_utf8: &mut Option<u8>,
         dst: &mut String,
@@ -1513,7 +1639,6 @@ impl IoObj {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub(crate) fn clone_for_snapshot_cold(&self) -> Self {
         let inner = match &self.inner {
             IoInner::Stdin => IoInner::Stdin,
@@ -1634,7 +1759,6 @@ impl IoObj {
 
     /// Read one record delimited by `irs` (`None` = slurp mode, `Some("")` = paragraph mode).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn read_record(&mut self, irs: Option<&str>) -> std::io::Result<Option<String>> {
         self.last_bad_utf8_byte = None;
         // Slurp mode ($/ = undef)
@@ -1800,7 +1924,6 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_delimited(&mut self, sep: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
         let mut result = Vec::new();
         loop {
@@ -1861,7 +1984,6 @@ impl IoObj {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn next_chunk_size(&self) -> usize {
         match &self.inner {
             IoInner::InMemoryRead(c) => c
@@ -1880,7 +2002,6 @@ impl IoObj {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn record_chunk_fill(&mut self, _n: usize, _chunk_size: usize) {
         if !matches!(self.inner, IoInner::InMemoryRead(_)) && self.read_chunk_cap == 0 {
             self.read_chunk_cap = 8192;
@@ -1889,7 +2010,6 @@ impl IoObj {
 
     /// Refill `raw_buf` adaptively when empty. Returns bytes read (`0` on EOF).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn fill_raw_buf(&mut self) -> std::io::Result<usize> {
         let chunk_size = self.next_chunk_size();
         if self.raw_buf.len() < chunk_size {
@@ -1913,7 +2033,6 @@ impl IoObj {
 
     /// Fast line reader for `$/ = "\n"` writing directly into a caller-reused `String`.
     /// Returns `Ok(true)` if a line was read, `Ok(false)` on EOF.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn read_line_into(&mut self, dst: &mut String) -> std::io::Result<bool> {
         dst.clear();
         self.last_bad_utf8_byte = None;
@@ -1939,7 +2058,6 @@ impl IoObj {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_line_into_slow(&mut self, dst: &mut String) -> std::io::Result<bool> {
         let mut pending_utf8 = [0u8; 4];
         let mut pending_len = 0usize;
@@ -2093,7 +2211,6 @@ impl IoObj {
     }
 
     /// Read up to `max_chars` UTF-8 characters on a `:utf8` handle, returning `(text, all_valid_utf8)`.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn read_n_utf8_chars(&mut self, max_chars: usize) -> std::io::Result<Option<(String, bool)>> {
         self.last_bad_utf8_byte = None;
         if max_chars == 0 {
@@ -2176,7 +2293,6 @@ impl IoObj {
     }
 
     /// Read up to `max_bytes` raw bytes (or `max_bytes` UTF-8 chars when `:utf8` layer is active; used for `$/ = \N`).
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn read_n_bytes(&mut self, max_bytes: usize) -> std::io::Result<Option<String>> {
         self.last_bad_utf8_byte = None;
         if max_bytes == 0 {
@@ -2231,7 +2347,6 @@ impl IoObj {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() == 1 {
         return memchr::memchr(needle[0], haystack);
@@ -2249,8 +2364,17 @@ pub struct SmallKeyMap {
 }
 
 impl SmallKeyMap {
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            mask: 0,
+            shift: 64,
+            len: 0,
+        }
+    }
+
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn with_capacity(cap: usize) -> Self {
         let p = cap.max(8).next_power_of_two();
         Self {
@@ -2262,26 +2386,22 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn hash_idx(&self, k: Value) -> usize {
         (k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn grow(&mut self) {
         let new_cap = self.slots.len() * 2;
         let new_mask = new_cap - 1;
@@ -2302,7 +2422,6 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get(&self, k: &Value) -> Option<&Value> {
         let mut i = self.hash_idx(*k);
         loop {
@@ -2318,7 +2437,6 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_mut(&mut self, k: &Value) -> Option<&mut Value> {
         let mut i = self.hash_idx(*k);
         loop {
@@ -2335,7 +2453,6 @@ impl SmallKeyMap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn insert_new(&mut self, i: usize, k: Value, v: Value) {
         let need_grow = if self.mask == 7 {
             self.len >= 6
@@ -2356,7 +2473,6 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert(&mut self, k: Value, v: Value) -> Option<Value> {
         let mut i = self.hash_idx(k);
         loop {
@@ -2377,7 +2493,6 @@ impl SmallKeyMap {
     /// Single-probe increment/insert for `SmallKeyMap` (ZERO redundant re-hash on insert,
     /// grow check only on new-key insertion!). Returns old inline-int `Value` on success, `Value::UNDEF` on fallback.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_int(&mut self, kv: Value, delta: i64) -> Value {
         let mut i = self.hash_idx(kv);
         loop {
@@ -2409,7 +2524,6 @@ impl SmallKeyMap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove(&mut self, k: &Value) -> Option<Value> {
         let mut i = self.hash_idx(*k);
         loop {
@@ -2439,26 +2553,22 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn iter(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
         self.slots.iter().copied().filter(|e| !e.0.is_undef())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn keys(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| !e.0.is_undef()).map(|e| e.0)
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| !e.0.is_undef()).map(|e| e.1)
     }
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn pop_any_from(&mut self, cursor: &mut usize) -> Option<Value> {
         if self.len == 0 {
             return None;
@@ -2480,7 +2590,6 @@ impl SmallKeyMap {
         None
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn into_values(self) -> Vec<Value> {
         let mut out = Vec::with_capacity(self.len);
         for e in self.slots {
@@ -2496,7 +2605,6 @@ pub type MedKey = [u64; 2];
 
 /// Branchless overlapping fixed-width copy for `len <= 24` (avoids `bl _memcpy` in hot loops).
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub unsafe fn copy_short_bytes_le24(src: *const u8, dst: *mut u8, len: usize) {
     if len >= 16 {
         let a = std::ptr::read_unaligned(src as *const u64);
@@ -2526,7 +2634,6 @@ pub unsafe fn copy_short_bytes_le24(src: *const u8, dst: *mut u8, len: usize) {
 }
 
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn pack_med_key(s: &str) -> Option<MedKey> {
     let bytes = s.as_bytes();
     let len = bytes.len();
@@ -2543,7 +2650,6 @@ pub fn pack_med_key(s: &str) -> Option<MedKey> {
 }
 
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn med_key_as_str(k: &MedKey) -> &str {
     unsafe {
         let p = k.as_ptr() as *const u8;
@@ -2553,7 +2659,6 @@ fn med_key_as_str(k: &MedKey) -> &str {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn unpack_med_key(k: MedKey) -> String {
     med_key_as_str(&k).to_owned()
 }
@@ -2576,8 +2681,18 @@ pub struct MedKeyMap {
 }
 
 impl MedKeyMap {
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            mask: 0,
+            shift: 64,
+            len: 0,
+            last_idx: std::cell::Cell::new(0),
+        }
+    }
+
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn with_capacity(cap: usize) -> Self {
         let p = cap.max(8).next_power_of_two();
         Self {
@@ -2590,19 +2705,16 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn hash_idx_key(&self, k: MedKey) -> usize {
         ((k[0] ^ k[1].wrapping_mul(0x517c_c1b7_2722_0a95)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             >> self.shift) as usize
@@ -2610,7 +2722,6 @@ impl MedKeyMap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn grow(&mut self) {
         let new_cap = self.slots.len() * 2;
         let new_mask = new_cap - 1;
@@ -2634,7 +2745,6 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get(&self, k: MedKey) -> Option<&Value> {
         let mut i = self.hash_idx_key(k);
         loop {
@@ -2651,7 +2761,6 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_mut(&mut self, k: MedKey) -> Option<&mut Value> {
         let mru = self.last_idx.get();
         let mru_hit = unsafe { self.slots.get_unchecked(mru).key == k };
@@ -2674,7 +2783,6 @@ impl MedKeyMap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn insert_new(&mut self, i: usize, k: MedKey, v: Value, update_mru: bool) {
         let need_grow = if self.mask == 7 {
             self.len >= 6
@@ -2701,7 +2809,6 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert(&mut self, k: MedKey, v: Value) -> Option<Value> {
         let mru = self.last_idx.get();
         {
@@ -2730,7 +2837,6 @@ impl MedKeyMap {
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_int(&mut self, k: MedKey, delta: i64) -> Value {
         let mut i = self.hash_idx_key(k);
         loop {
@@ -2762,7 +2868,6 @@ impl MedKeyMap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove(&mut self, k: MedKey) -> Option<Value> {
         let mut i = self.hash_idx_key(k);
         loop {
@@ -2793,7 +2898,6 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn iter(&self) -> impl Iterator<Item = (MedKey, Value)> + '_ {
         self.slots
             .iter()
@@ -2802,7 +2906,6 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn keys(&self) -> impl Iterator<Item = MedKey> + '_ {
         self.slots
             .iter()
@@ -2811,14 +2914,12 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| e.key[0] != 0).map(|e| e.val)
     }
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn pop_any_from(&mut self, cursor: &mut usize) -> Option<Value> {
         if self.len == 0 {
             return None;
@@ -2841,7 +2942,6 @@ impl MedKeyMap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn into_values(self) -> Vec<Value> {
         let mut out = Vec::with_capacity(self.len);
         for e in self.slots {
@@ -2855,7 +2955,6 @@ impl MedKeyMap {
 
 /// Fast unaligned word-at-a-time byte equality check (avoids `bl _bcmp` in hot hash loops).
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 unsafe fn bytes_eq_fast(a: *const u8, b: *const u8, len: usize) -> bool {
     if len <= 24 {
         if len >= 16 {
@@ -2902,7 +3001,6 @@ unsafe fn bytes_eq_fast(a: *const u8, b: *const u8, len: usize) -> bool {
 
 /// Fast unrolled byte hasher returning a guaranteed non-zero 64-bit hash (`h | 1`).
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn hash_bytes_fast(b: &[u8]) -> u64 {
     let len = b.len();
     let p = b.as_ptr();
@@ -2957,7 +3055,6 @@ fn hash_bytes_fast(b: &[u8]) -> u64 {
 }
 
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn hash_bytes_fast32(b: &[u8]) -> u32 {
     let h = hash_bytes_fast(b);
     ((h ^ (h >> 32)) as u32) | 1
@@ -2972,7 +3069,6 @@ struct ArenaSlot {
 }
 
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 unsafe fn arena_entry_eq(arena_ptr: *const u8, off: u32, kb: &[u8]) -> bool {
     let p = arena_ptr.add(off as usize);
     let klen = kb.len();
@@ -2989,7 +3085,6 @@ unsafe fn arena_entry_eq(arena_ptr: *const u8, off: u32, kb: &[u8]) -> bool {
 }
 
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 unsafe fn arena_entry_parts<'a>(arena: &'a [u8], off: u32) -> (&'a str, usize) {
     let p = arena.as_ptr().add(off as usize);
     let tag = *p as usize;
@@ -3016,7 +3111,6 @@ pub struct ArenaStrMap {
 
 impl ArenaStrMap {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn with_capacity(cap: usize) -> Self {
         let p = cap.max(8).next_power_of_two();
         Self {
@@ -3030,25 +3124,21 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn idx(&self, h32: u32) -> usize {
         ((h32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn slot_eq(&self, e: ArenaSlot, h32: u32, kb: &[u8]) -> bool {
         if e.hash32 != h32 {
             return false;
@@ -3057,7 +3147,6 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn alloc_key_bytes(&mut self, kb: &[u8]) -> u32 {
         let extra = if kb.len() < 255 { 1 } else { 5 };
         let need = extra + kb.len();
@@ -3081,7 +3170,6 @@ impl ArenaStrMap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn compact_arena(&mut self) {
         let mut next = Vec::with_capacity(self.arena.len().saturating_sub(self.dead_bytes));
         for e in &mut self.slots {
@@ -3107,7 +3195,6 @@ impl ArenaStrMap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn grow(&mut self) {
         let new_cap = self.slots.len() * 2;
         let new_mask = new_cap - 1;
@@ -3132,7 +3219,6 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get(&self, k: &str) -> Option<&Value> {
         let kb = k.as_bytes();
         let h32 = hash_bytes_fast32(kb);
@@ -3150,7 +3236,6 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_mut(&mut self, k: &str) -> Option<&mut Value> {
         let kb = k.as_bytes();
         let h32 = hash_bytes_fast32(kb);
@@ -3169,7 +3254,6 @@ impl ArenaStrMap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn insert_new(&mut self, i: usize, h32: u32, kb: &[u8], v: Value) {
         if (self.len + 1) * 4 >= (self.mask + 1) * 3 {
             self.grow();
@@ -3191,7 +3275,6 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert(&mut self, k: &str, v: Value) -> Option<Value> {
         let kb = k.as_bytes();
         let h32 = hash_bytes_fast32(kb);
@@ -3213,7 +3296,6 @@ impl ArenaStrMap {
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_int(&mut self, k: &str, delta: i64) -> Value {
         let kb = k.as_bytes();
         let h32 = hash_bytes_fast32(kb);
@@ -3250,7 +3332,6 @@ impl ArenaStrMap {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn remove(&mut self, k: &str) -> Option<Value> {
         let kb = k.as_bytes();
         let h32 = hash_bytes_fast32(kb);
@@ -3287,7 +3368,6 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn iter(&self) -> impl Iterator<Item = (&str, Value)> + '_ {
         self.slots.iter().filter(|e| e.hash32 != 0).map(|e| {
             let (s, _) = unsafe { arena_entry_parts(&self.arena, e.off) };
@@ -3296,7 +3376,6 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
         self.slots.iter().filter(|e| e.hash32 != 0).map(|e| {
             unsafe { arena_entry_parts(&self.arena, e.off).0 }
@@ -3304,14 +3383,12 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| e.hash32 != 0).map(|e| e.val)
     }
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn pop_any_from(&mut self, cursor: &mut usize) -> Option<Value> {
         if self.len == 0 {
             return None;
@@ -3333,7 +3410,6 @@ impl ArenaStrMap {
         None
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn into_values(self) -> Vec<Value> {
         let mut out = Vec::with_capacity(self.len);
         for e in self.slots {
@@ -3356,7 +3432,6 @@ static HASH_PERTURB_MODE: AtomicU8 = AtomicU8::new(1);
 static HASH_RANDOM_SALT: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 const fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -3367,7 +3442,6 @@ const fn mix64(mut x: u64) -> u64 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn gen_hash_random_salt() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let c = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -3400,7 +3474,6 @@ fn gen_hash_random_salt() -> u64 {
 /// - `perturb_mode == 2`: deterministic permutation derived solely from `seed`
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 pub fn set_hash_seed_config(seed: u64, perturb_mode: u8) {
     let mode = if perturb_mode <= 2 { perturb_mode } else { 2 };
     HASH_SEED_VAL.store(seed, Ordering::Relaxed);
@@ -3417,7 +3490,6 @@ pub fn set_hash_seed_config(seed: u64, perturb_mode: u8) {
 /// `PERL_HASH_SEED` / `PERL_PERTURB_KEYS` if `set_hash_seed_config` has not been called.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn hash_seed_config() -> (u64, u8) {
     if !HASH_SEED_CONFIGURED.load(Ordering::Acquire) {
         ensure_hash_seed_config_cold();
@@ -3430,7 +3502,6 @@ pub fn hash_seed_config() -> (u64, u8) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn ensure_hash_seed_config_cold() {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -3477,7 +3548,6 @@ fn ensure_hash_seed_config_cold() {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn active_iter_seed() -> Option<u64> {
     if !HASH_SEED_CONFIGURED.load(Ordering::Acquire) {
         ensure_hash_seed_config_cold();
@@ -3502,7 +3572,6 @@ fn active_iter_seed() -> Option<u64> {
 
 /// Bijective traversal over `0..n` (for power-of-two `n >= 1`) with zero allocations.
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn for_each_bucket_idx(n: usize, iter_seed: Option<u64>, mut f: impl FnMut(usize)) {
     match iter_seed {
         None => {
@@ -3528,7 +3597,6 @@ fn for_each_bucket_idx(n: usize, iter_seed: Option<u64>, mut f: impl FnMut(usize
 
 /// Bijective traversal over `0..len` for `PerlHash::Small` (`len <= 4`).
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn for_each_small_idx(len: usize, iter_seed: Option<u64>, mut f: impl FnMut(usize)) {
     if len <= 1 {
         if len == 1 {
@@ -3600,7 +3668,6 @@ pub enum PerlHash {
 
 impl Default for PerlHash {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn default() -> Self {
         Self::new()
     }
@@ -3608,7 +3675,6 @@ impl Default for PerlHash {
 
 impl PerlHash {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub const fn new() -> Self {
         PerlHash::Small {
             entries: [(Value::UNDEF, Value::UNDEF); 4],
@@ -3617,7 +3683,6 @@ impl PerlHash {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn bucket_stats(&self) -> (usize, usize) {
         match self {
             PerlHash::Small { len, .. } => {
@@ -3643,7 +3708,6 @@ impl PerlHash {
     /// Used by `keys(%h) = N` (including through lvalue subroutines).
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn reserve_min_buckets(&mut self, min_n: usize) {
         if min_n == 0 {
             return;
@@ -3687,7 +3751,6 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn with_capacity(cap: usize) -> Self {
         if cap <= 4 {
             Self::new()
@@ -3697,7 +3760,6 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         match self {
             PerlHash::Small { len, .. } => *len as usize,
@@ -3708,13 +3770,11 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_str(&self, key: &str) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3740,7 +3800,6 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3766,14 +3825,12 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn contains_key(&self, key: &str) -> bool {
         self.get_str(key).is_some()
     }
 
     /// Fast lookup by `Value` key when caller already has a `TAG_SSTR` or string value.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_by_val(&self, kv: Value, key_fallback: &str) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3818,7 +3875,6 @@ impl PerlHash {
 
     /// Insert using a `String` key, updating existing keys in place without allocating.
     /// Returns the replaced old value (if any) for the caller to release.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert(&mut self, key: String, val: Value) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3877,7 +3933,7 @@ impl PerlHash {
                 }
                 if let Some(mk) = pack_med_key(&key) {
                     let mut mmap = MedKeyMap::with_capacity(sm.slots.len().max((sm.len() + 4).next_power_of_two()));
-                    let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                    let old_sm = std::mem::replace(sm, SmallKeyMap::empty());
                     for (kv, v) in old_sm.iter() {
                         if let Some((b, l)) = kv.as_small_str() {
                             let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -3892,7 +3948,7 @@ impl PerlHash {
                 }
                 // Promote SmallKeys -> Map
                 let mut map = ArenaStrMap::with_capacity(sm.slots.len().max(sm.len() + 4));
-                let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                let old_sm = std::mem::replace(sm, SmallKeyMap::empty());
                 for (kv, v) in old_sm.iter() {
                     if let Some((b, l)) = kv.as_small_str() {
                         let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -3909,7 +3965,7 @@ impl PerlHash {
                 }
                 // Promote MedKeys -> Map
                 let mut map = ArenaStrMap::with_capacity(mm.slots.len().max(mm.len() + 4));
-                let old_mm = std::mem::replace(mm, MedKeyMap::with_capacity(8));
+                let old_mm = std::mem::replace(mm, MedKeyMap::empty());
                 for (mk, v) in old_mm.iter() {
                     map.insert(med_key_as_str(&mk), v);
                 }
@@ -3923,7 +3979,6 @@ impl PerlHash {
 
     /// Ultra-fast insert when key is already a 6-byte `TAG_SSTR` (zero byte copy, zero re-pack).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert_small_key(&mut self, kv: Value, val: Value) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3965,7 +4020,6 @@ impl PerlHash {
 
     /// Fast insert taking borrowed `&str` — ZERO `String` allocation on update or <= 15B key!
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert_borrowed(&mut self, key: &str, val: Value) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4025,7 +4079,6 @@ impl PerlHash {
 
     /// Fast lookup by already-packed `MedKey` (`<= 15` bytes).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_med_key(&self, mk: MedKey) -> Option<Value> {
         match self {
             PerlHash::MedKeys(m) => m.get(mk).copied(),
@@ -4037,7 +4090,6 @@ impl PerlHash {
 
     /// Fast insert by already-packed `MedKey` (`<= 15` bytes).
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert_med_key(&mut self, mk: MedKey, val: Value) -> Option<Value> {
         match self {
             PerlHash::MedKeys(mm) => mm.insert(mk, val),
@@ -4047,7 +4099,6 @@ impl PerlHash {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn insert_med_key_slow(&mut self, mk: MedKey, val: Value) -> Option<Value> {
         match self {
             PerlHash::MedKeys(mm) => mm.insert(mk, val),
@@ -4068,7 +4119,7 @@ impl PerlHash {
             }
             PerlHash::SmallKeys(sm) => {
                 let mut mmap = MedKeyMap::with_capacity((sm.len() + 4).next_power_of_two());
-                let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                let old_sm = std::mem::replace(sm, SmallKeyMap::empty());
                 for (kv, v) in old_sm.iter() {
                     if let Some((b, l)) = kv.as_small_str() {
                         let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -4088,7 +4139,6 @@ impl PerlHash {
     /// Ultra-fast single-lookup integer increment for an already-packed `MedKey` (`<= 15` bytes).
     /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_med_key(&mut self, mk: MedKey, delta: i64) -> Value {
         match self {
             PerlHash::MedKeys(mm) => mm.try_inc_int(mk, delta),
@@ -4098,7 +4148,6 @@ impl PerlHash {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn try_inc_med_key_slow(&mut self, mk: MedKey, delta: i64) -> Value {
         match self {
             PerlHash::MedKeys(mm) => mm.try_inc_int(mk, delta),
@@ -4119,7 +4168,7 @@ impl PerlHash {
             }
             PerlHash::SmallKeys(sm) => {
                 let mut mmap = MedKeyMap::with_capacity((sm.len() + 4).next_power_of_two());
-                let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                let old_sm = std::mem::replace(sm, SmallKeyMap::empty());
                 for (kv, v) in old_sm.iter() {
                     if let Some((b, l)) = kv.as_small_str() {
                         let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -4139,7 +4188,6 @@ impl PerlHash {
     /// Ultra-fast single-lookup integer increment when key is already a 6-byte `TAG_SSTR`.
     /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_small_key(&mut self, kv: Value, delta: i64) -> Value {
         match self {
             PerlHash::SmallKeys(sm) => sm.try_inc_int(kv, delta),
@@ -4149,7 +4197,6 @@ impl PerlHash {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn try_inc_small_key_slow(&mut self, kv: Value, delta: i64) -> Value {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4212,7 +4259,6 @@ impl PerlHash {
     /// Fast single-lookup integer increment/decrement (`$h{$k}++`, `$_[0]->{n}++`)!
     /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_int(&mut self, key_val: Value, key_str: Option<&str>, delta: i64) -> Value {
         if key_val.is_small_str() {
             return self.try_inc_small_key(key_val, delta);
@@ -4243,7 +4289,7 @@ impl PerlHash {
                 }
                 PerlHash::SmallKeys(sm) => {
                     let mut mmap = MedKeyMap::with_capacity((sm.len() + 4).next_power_of_two());
-                    let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                    let old_sm = std::mem::replace(sm, SmallKeyMap::empty());
                     for (kv, v) in old_sm.iter() {
                         if let Some((b, l)) = kv.as_small_str() {
                             let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -4276,7 +4322,7 @@ impl PerlHash {
             }
             PerlHash::SmallKeys(sm) => {
                 let mut map = ArenaStrMap::with_capacity(sm.len() + 4);
-                let old_sm = std::mem::replace(sm, SmallKeyMap::with_capacity(8));
+                let old_sm = std::mem::replace(sm, SmallKeyMap::empty());
                 for (kv, v) in old_sm.iter() {
                     if let Some((b, l)) = kv.as_small_str() {
                         let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
@@ -4289,7 +4335,7 @@ impl PerlHash {
             }
             PerlHash::MedKeys(mm) => {
                 let mut map = ArenaStrMap::with_capacity(mm.len() + 4);
-                let old_mm = std::mem::replace(mm, MedKeyMap::with_capacity(8));
+                let old_mm = std::mem::replace(mm, MedKeyMap::empty());
                 for (mk, v) in old_mm.iter() {
                     map.insert(med_key_as_str(&mk), v);
                 }
@@ -4303,7 +4349,6 @@ impl PerlHash {
     /// Fast integer increment for >15-byte string keys (skips `pack_med_key` check on `Map`).
     /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_long_str(&mut self, k: &str, delta: i64) -> Value {
         match self {
             PerlHash::Map(m) => m.try_inc_int(k, delta),
@@ -4313,13 +4358,11 @@ impl PerlHash {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn try_inc_long_str_slow(&mut self, k: &str, delta: i64) -> Value {
         self.try_inc_int(Value::UNDEF, Some(k), delta)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4349,7 +4392,6 @@ impl PerlHash {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn has_any_heap_value(&self) -> bool {
         match self {
             PerlHash::Small { entries, len } => entries[..(*len as usize)].iter().any(|e| e.1.is_heap()),
@@ -4361,7 +4403,6 @@ impl PerlHash {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn pop_any_from(&mut self, cursor: &mut usize) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4381,7 +4422,6 @@ impl PerlHash {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn keys_vec(&self) -> Vec<String> {
         let iter_seed = active_iter_seed();
         match self {
@@ -4430,7 +4470,6 @@ impl PerlHash {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn values_vec(&self) -> Vec<Value> {
         let iter_seed = active_iter_seed();
         match self {
@@ -4474,7 +4513,37 @@ impl PerlHash {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+    #[inline]
+    pub fn push_small_entries_to(&self, out: &mut Vec<Value>) -> bool {
+        let iter_seed = active_iter_seed();
+        match self {
+            PerlHash::Small { entries, len } => {
+                let n = *len as usize;
+                out.reserve(n * 2);
+                for_each_small_idx(n, iter_seed, |i| {
+                    let (k, v) = entries[i];
+                    if k.is_small_str() {
+                        out.push(k);
+                        out.push(v);
+                    }
+                });
+                true
+            }
+            PerlHash::SmallKeys(sm) => {
+                out.reserve(sm.len() * 2);
+                for_each_bucket_idx(sm.slots.len(), iter_seed, |idx| {
+                    let (kv, v) = sm.slots[idx];
+                    if !kv.is_undef() && kv.is_small_str() {
+                        out.push(kv);
+                        out.push(v);
+                    }
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn entries_vec(&self) -> Vec<(String, Value)> {
         let iter_seed = active_iter_seed();
         match self {
@@ -4530,7 +4599,6 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn for_each_str_entry(&self, mut f: impl FnMut(&str, Value)) {
         let iter_seed = active_iter_seed();
         match self {
@@ -4572,7 +4640,6 @@ impl PerlHash {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     pub fn into_values_vec(self) -> Vec<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4585,7 +4652,6 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn for_each_child(&self, mut f: impl FnMut(GcId)) {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4619,7 +4685,6 @@ impl PerlHash {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_fx_map(map: FxHashMap<String, Value>) -> Self {
         if map.len() <= 4 && map.keys().all(|k| k.len() <= 6) {
             let mut entries = [(Value::UNDEF, Value::UNDEF); 4];
@@ -4640,7 +4705,6 @@ impl PerlHash {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub(crate) fn clone_cold(&self) -> Self {
         match self {
             PerlHash::Small { entries, len } => PerlHash::Small {
@@ -4672,14 +4736,16 @@ impl PerlHash {
     }
 }
 
+pub struct DualVarData {
+    pub num: f64,
+    pub iv: Option<i64>,
+    pub str_val: String,
+}
+
 pub enum HeapObj {
     Str(String),
-    DualVar {
-        num: f64,
-        iv: Option<i64>,
-        str_val: String,
-    },
-    BigInt(i128),
+    DualVar(Box<DualVarData>),
+    BigInt(PackedI128),
     /// Mutable cell for `\$x`, captured closure upvalues, and aliased loop vars.
     ScalarCell(Value),
     /// Strong reference to another heap object (blessing lives on the target's ObjHeader).
@@ -4687,13 +4753,13 @@ pub enum HeapObj {
     /// Weak reference with slot generation guard to prevent ABA bugs.
     WeakRef(GcId, u32),
     Array(Vec<Value>),
-    Hash(PerlHash),
+    Hash(Box<PerlHash>),
     Closure {
         func_id: u32,
-        upvalues: Vec<GcId>,
+        upvalues: CompactGcIds,
         package: SymId,
     },
-    Glob(GlobObj),
+    Glob(Box<GlobObj>),
     Io(Box<IoObj>),
     Regex(Rc<CompiledRegex>),
     LvalueElem {
@@ -4704,14 +4770,13 @@ pub enum HeapObj {
     LvalueSubstr {
         target: GcId,
         offset: i64,
-        len: Option<i64>,
+        len: i64,
         is_vec: bool,
     },
 }
 
 impl HeapObj {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn is_cycle_candidate(&self) -> bool {
         matches!(
             self,
@@ -4726,7 +4791,6 @@ impl HeapObj {
         )
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn for_each_child(&self, mut f: impl FnMut(GcId)) {
         match self {
             HeapObj::ScalarCell(v) => {
@@ -4787,17 +4851,16 @@ impl HeapObj {
                 f(*target);
             }
             HeapObj::Str(_)
-            | HeapObj::DualVar { .. }
+            | HeapObj::DualVar(_)
             | HeapObj::BigInt(_)
             | HeapObj::WeakRef(_, _)
             | HeapObj::Regex(_) => {}
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn reftype_str(&self) -> &'static str {
         match self {
-            HeapObj::Str(_) | HeapObj::DualVar { .. } | HeapObj::BigInt(_) | HeapObj::ScalarCell(_) => "SCALAR",
+            HeapObj::Str(_) | HeapObj::DualVar(_) | HeapObj::BigInt(_) | HeapObj::ScalarCell(_) => "SCALAR",
             HeapObj::Ref(_) | HeapObj::WeakRef(_, _) => "REF",
             HeapObj::Array(_) => "ARRAY",
             HeapObj::Hash(_) => "HASH",
@@ -4858,6 +4921,7 @@ pub struct Heap {
     free_strings: Vec<String>,
     free_vecs: Vec<Vec<Value>>,
     free_gcid_vecs: Vec<Vec<GcId>>,
+    free_hashes: Vec<Box<PerlHash>>,
     purple_roots: Vec<GcId>,
     cycle_scratch: Option<Box<CycleScratch>>,
     cycle_threshold: usize,
@@ -4870,7 +4934,6 @@ pub struct Heap {
 }
 
 impl Default for Heap {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn default() -> Self {
         Self::new()
     }
@@ -4886,6 +4949,7 @@ impl Heap {
             free_strings: Vec::new(),
             free_vecs: Vec::new(),
             free_gcid_vecs: Vec::new(),
+            free_hashes: Vec::new(),
             purple_roots: Vec::new(),
             cycle_scratch: None,
             cycle_threshold: 8_192,
@@ -4899,12 +4963,10 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn alloc_io(&mut self, io: IoObj) -> GcId {
         self.alloc(HeapObj::Io(Box::new(io)))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn flush_all_io(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
             if let HeapObj::Io(ref mut io) = slot.obj {
@@ -4915,7 +4977,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn take_gcid_vec(&mut self, cap: usize) -> Vec<GcId> {
         if let Some(mut v) = self.free_gcid_vecs.pop() {
             v.clear();
@@ -4926,13 +4987,11 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn cycle_threshold(&self) -> usize {
         self.cycle_threshold
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn alloc(&mut self, obj: HeapObj) -> GcId {
         if let HeapObj::Str(ref s) = obj {
             self.stats.live_string_bytes += s.capacity() as u64;
@@ -4963,7 +5022,6 @@ impl Heap {
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn resolve_blessed_id_and_pkg(&self, inv: Value) -> Option<(GcId, SymId)> {
         let id = inv.as_heap()?;
         let slot = self.slots.get(id.0 as usize)?.as_ref()?;
@@ -4977,7 +5035,6 @@ impl Heap {
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn get_container_mut_fast(&mut self, id: GcId) -> Option<&mut HeapObj> {
         self.slots
             .get_mut(id.0 as usize)
@@ -4986,7 +5043,6 @@ impl Heap {
 
     /// Overwrite an unshared (`rc == 1`) `HeapObj::Str` slot in-place with ASCII bytes.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn reuse_ascii_str_slot(&mut self, id: GcId, bytes: &[u8]) -> bool {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             if slot.header.rc == 1 {
@@ -5017,7 +5073,6 @@ impl Heap {
     /// Overwrite a steady-state `$_` (`rc == 2`, shared only by `dst` reg and `underscore_cell`)
     /// `HeapObj::Str` slot in-place with ASCII bytes.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn reuse_underscore_ascii_fast(
         &mut self,
         dst_id: GcId,
@@ -5054,7 +5109,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn resolve_hash_id(&self, id: GcId) -> Option<GcId> {
         match self.slots.get(id.0 as usize)?.as_ref()? {
             Slot { obj: HeapObj::Hash(_), .. } => Some(id),
@@ -5070,7 +5124,6 @@ impl Heap {
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn resolve_hash_mut(&mut self, id: GcId) -> Option<&mut PerlHash> {
         let len = self.slots.len();
         let idx = id.0 as usize;
@@ -5099,7 +5152,6 @@ impl Heap {
     /// Single-lookup zero-copy disjoint-slot hash increment for a heap `Str` key.
     /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn hash_inc_by_str_id(&mut self, hash_or_ref_id: GcId, key_str_id: GcId, delta: i64) -> Value {
         let len = self.slots.len();
         let hi = hash_or_ref_id.0 as usize;
@@ -5138,7 +5190,6 @@ impl Heap {
     /// Single-lookup zero-copy disjoint-slot hash set for a heap `Str` key.
     /// Returns `Some(old_val_opt)` on success, `None` if `hash_or_ref_id` isn't a hash or `key_str_id` isn't a string.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn hash_set_by_str_id(&mut self, hash_or_ref_id: GcId, key_str_id: GcId, val: Value) -> Option<Option<Value>> {
         let len = self.slots.len();
         let hi = hash_or_ref_id.0 as usize;
@@ -5174,7 +5225,6 @@ impl Heap {
 
     /// Single-lookup zero-copy hash lookup for a heap `Str` key.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn hash_get_by_str_id(&self, hash_or_ref_id: GcId, key_str_id: GcId) -> Option<Value> {
         let len = self.slots.len();
         let hi = hash_or_ref_id.0 as usize;
@@ -5205,7 +5255,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn alloc_str(&mut self, s: String) -> Value {
         if let Some(ss) = Value::from_small_str(&s) {
             return ss;
@@ -5214,7 +5263,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn alloc_str_slice(&mut self, s: &str) -> Value {
         if let Some(ss) = Value::from_small_str(s) {
             return ss;
@@ -5230,13 +5278,11 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn alloc_str_val(&mut self, s: &str) -> Value {
         self.alloc_str_slice(s)
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn alloc_ref(&mut self, target: GcId) -> Value {
         self.retain_id(target);
         Value::from_heap(self.alloc(HeapObj::Ref(target)))
@@ -5244,8 +5290,44 @@ impl Heap {
 
     /// Allocate a `{ ... }` hash owned directly by its `Ref` with `rc = 1` (zero bounce, zero false purple root!).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
+    pub fn take_hash_box(&mut self, hash: PerlHash) -> Box<PerlHash> {
+        if let Some(mut b) = self.free_hashes.pop() {
+            *b = hash;
+            b
+        } else {
+            Box::new(hash)
+        }
+    }
+
+    #[inline(always)]
+    fn recycle_hash_box(&mut self, mut hbox: Box<PerlHash>) {
+        if self.free_hashes.len() < 4096 {
+            match &mut *hbox {
+                PerlHash::Small { len, .. } => *len = 0,
+                other => *other = PerlHash::new(),
+            }
+            self.free_hashes.push(hbox);
+        }
+    }
+
+    #[inline]
+    pub fn alloc_hash_box(&mut self) -> GcId {
+        let hbox = self
+            .free_hashes
+            .pop()
+            .unwrap_or_else(|| Box::new(PerlHash::new()));
+        self.alloc(HeapObj::Hash(hbox))
+    }
+
+    #[inline]
+    pub fn alloc_hash_from(&mut self, hash: PerlHash) -> GcId {
+        let hbox = self.take_hash_box(hash);
+        self.alloc(HeapObj::Hash(hbox))
+    }
+
+    #[inline]
     pub fn alloc_hash_ref(&mut self, hash: PerlHash) -> Value {
+        let hbox = self.take_hash_box(hash);
         if self.free_list.len() >= 2 {
             let hidx = self.free_list.pop().unwrap();
             let ridx = self.free_list.pop().unwrap();
@@ -5253,7 +5335,7 @@ impl Heap {
             self.generations[hidx as usize] = hgen;
             self.slots[hidx as usize] = Some(Slot {
                 header: ObjHeader::new(1, hgen),
-                obj: HeapObj::Hash(hash),
+                obj: HeapObj::Hash(hbox),
             });
             let rgen = self.generations[ridx as usize].wrapping_add(1);
             self.generations[ridx as usize] = rgen;
@@ -5268,12 +5350,11 @@ impl Heap {
             }
             return Value::from_heap(GcId(ridx));
         }
-        let hid = self.alloc(HeapObj::Hash(hash));
+        let hid = self.alloc(HeapObj::Hash(hbox));
         Value::from_heap(self.alloc(HeapObj::Ref(hid)))
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn alloc_array_ref1(&mut self, v: Value) -> Value {
         let mut vec = self.take_scratch_vec();
         vec.push(v);
@@ -5281,7 +5362,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn alloc_array_ref(&mut self, arr: Vec<Value>) -> Value {
         if self.free_list.len() >= 2 {
             let aidx = self.free_list.pop().unwrap();
@@ -5310,7 +5390,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn take_scratch_str(&mut self) -> String {
         if let Some(mut s) = self.free_strings.pop() {
             s.clear();
@@ -5321,7 +5400,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn take_scratch_vec(&mut self) -> Vec<Value> {
         if let Some(mut v) = self.free_vecs.pop() {
             v.clear();
@@ -5332,27 +5410,23 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn alloc_weak_ref(&mut self, target: GcId) -> Value {
         let gen = self.slot_gen(target);
         Value::from_heap(self.alloc(HeapObj::WeakRef(target, gen)))
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn alloc_cell(&mut self, v: Value) -> GcId {
         self.retain(v);
         self.alloc(HeapObj::ScalarCell(v))
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn slot_gen(&self, id: GcId) -> u32 {
         self.generations.get(id.0 as usize).copied().unwrap_or(0)
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_alive_gen(&self, id: GcId, gen: u32) -> bool {
         if let Some(Some(slot)) = self.slots.get(id.0 as usize) {
             slot.header.gen == gen
@@ -5362,7 +5436,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn gen_of(&self, id: GcId) -> u32 {
         self.slots
             .get(id.0 as usize)
@@ -5371,7 +5444,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn get(&self, id: GcId) -> Option<&HeapObj> {
         self.slots
             .get(id.0 as usize)
@@ -5379,7 +5451,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn get_mut(&mut self, id: GcId) -> Option<&mut HeapObj> {
         if self.utf8_cursor.0 == id.0 {
             self.utf8_cursor.0 = u32::MAX;
@@ -5393,13 +5464,11 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn slot(&self, id: GcId) -> Option<&Slot> {
         self.slots.get(id.0 as usize).and_then(|s| s.as_ref())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn slot_mut(&mut self, id: GcId) -> Option<&mut Slot> {
         if self.utf8_cursor.0 == id.0 {
             self.utf8_cursor.0 = u32::MAX;
@@ -5416,7 +5485,6 @@ impl Heap {
     /// (`1` stays `1` when appending ASCII onto an ASCII or empty string) and updating
     /// `live_string_bytes`. Returns `Some((is_ascii, new_len))`.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn append_str_in_place(&mut self, id: GcId, tail: &str) -> Option<(bool, usize)> {
         if self.utf8_cursor.0 == id.0 {
             self.utf8_cursor.0 = u32::MAX;
@@ -5449,7 +5517,6 @@ impl Heap {
     /// `len_c` on a `HeapObj::Str` slot without calling `s.chars().count()`, using a 1-slot
     /// per-id invalidated cursor cache and branchless Latin-1 stepping (`ascii_state == 3 | 4`).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn utf8_substr_range(
         &mut self,
         id: GcId,
@@ -5517,7 +5584,6 @@ impl Heap {
                 }
             }
             #[inline(always)]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
             fn utf8_width(b: u8) -> usize {
                 if b < 0x80 {
                     1
@@ -5559,7 +5625,6 @@ impl Heap {
     /// `2` = UTF-8 wide (contains a char `> 0xFF`, so raw wire bytes are also `s.as_bytes()`),
     /// `3` = Latin-1 high (contains `0x80..=0xFF` and no char `> 0xFF`).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn str_encoding_state(&mut self, id: GcId) -> Option<u8> {
         let slot = self.slots.get_mut(id.0 as usize)?.as_mut()?;
         let st = slot.header.ascii_state();
@@ -5588,7 +5653,6 @@ impl Heap {
     /// raw-byte syswrite cache (`state = 4`). Any subsequent mutation via `get_mut`/`slot_mut`
     /// resets the low 5 bits back to `0`, invalidating the cache soundly while preserving high flags.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn mark_str_latin1_cached(&mut self, id: GcId) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             if slot.header.ascii_state() == 3 {
@@ -5598,13 +5662,11 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_format(&self, id: GcId) -> bool {
         self.slot(id).is_some_and(|s| s.header.is_format())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_format(&mut self, id: GcId, v: bool) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.header.set_format(v);
@@ -5615,7 +5677,6 @@ impl Heap {
     /// so `reftype_str()` returns `"FORMAT"` with zero `ObjHeader` or `HeapObj` size growth.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn alloc_format(&mut self, payload: Value) -> GcId {
         let id = self.alloc_cell(payload);
         self.set_format(id, true);
@@ -5623,13 +5684,11 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_lvalue(&self, id: GcId) -> bool {
         self.slot(id).is_some_and(|s| s.header.is_lvalue())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_lvalue(&mut self, id: GcId, v: bool) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.header.set_lvalue(v);
@@ -5640,7 +5699,6 @@ impl Heap {
     /// so `reftype_str()` returns `"LVALUE"` with zero `ObjHeader` or `HeapObj` size growth.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn alloc_lvalue(&mut self, target: Value) -> GcId {
         let id = self.alloc_cell(target);
         self.set_lvalue(id, true);
@@ -5648,13 +5706,11 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_vstring(&self, id: GcId) -> bool {
         self.slot(id).is_some_and(|s| s.header.is_vstring())
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_vstring(&mut self, id: GcId, v: bool) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.header.set_vstring(v);
@@ -5662,7 +5718,6 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn alloc_vstring(&mut self, s: String) -> Value {
         let id = self.alloc(HeapObj::Str(s));
         self.set_vstring(id, true);
@@ -5670,13 +5725,11 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_utf8_flag(&self, id: GcId) -> bool {
         self.slot(id).is_some_and(|s| s.header.is_utf8())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_utf8_flag(&mut self, id: GcId, v: bool) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.header.set_utf8(v);
@@ -5684,13 +5737,11 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_tainted(&self, id: GcId) -> bool {
         self.slot(id).is_some_and(|s| s.header.is_tainted())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_tainted(&mut self, id: GcId, v: bool) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.header.set_tainted(v);
@@ -5699,19 +5750,16 @@ impl Heap {
 
     /// O(1) cached ASCII check for a `HeapObj::Str` slot (computes & caches on first access).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn str_is_ascii(&mut self, id: GcId) -> Option<bool> {
         self.str_encoding_state(id).map(|st| st == 1)
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn blessed(&self, id: GcId) -> Option<SymId> {
         self.slot(id).and_then(|s| s.header.blessed())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_blessed(&mut self, id: GcId, pkg: Option<SymId>) {
         if let Some(slot) = self.slot_mut(id) {
             slot.header.set_blessed(pkg);
@@ -5720,7 +5768,6 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn has_blessed_pkg(&self, pkg: SymId) -> bool {
         self.slots
             .iter()
@@ -5729,7 +5776,6 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn rebless_all(&mut self, from: SymId, to: SymId) {
         for slot_opt in &mut self.slots {
             if let Some(slot) = slot_opt {
@@ -5741,7 +5787,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn reftype_str(&self, id: GcId) -> &'static str {
         let Some(slot) = self.slot(id) else {
             return "SCALAR";
@@ -5768,7 +5813,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn reftype_scalar_inner(&self, inner: Value) -> &'static str {
         if let Some(inner_id) = inner.as_heap() {
             if let Some(islot) = self.slot(inner_id) {
@@ -5795,7 +5839,6 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn reftype_lvalue_elem_cold(&self, container: GcId, key: Value, is_hash: bool) -> &'static str {
         let elem = if is_hash {
             match self.get(container) {
@@ -5805,7 +5848,7 @@ impl Heap {
                     } else if let Some(kid) = key.as_heap() {
                         match self.get(kid) {
                             Some(HeapObj::Str(s)) => m.get_str(s),
-                            Some(HeapObj::DualVar { str_val, .. }) => m.get_str(str_val),
+                            Some(HeapObj::DualVar(dv)) => m.get_str(&dv.str_val),
                             _ => None,
                         }
                     } else if let Some(i) = key.as_inline_int() {
@@ -5863,14 +5906,12 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn rc_of(&self, id: GcId) -> u32 {
         self.slot(id).map(|s| s.header.rc).unwrap_or(0)
     }
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn effective_refcnt(&self, id: GcId) -> u32 {
         let base_rc = self.rc_of(id);
         let mut wrappers: u32 = 0;
@@ -5889,7 +5930,6 @@ impl Heap {
     }
 
     /// Account for string capacity growth when mutating a `HeapObj::Str` in place.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn update_str_bytes(&mut self, old_cap: usize, new_cap: usize) {
         if new_cap >= old_cap {
             self.stats.live_string_bytes += (new_cap - old_cap) as u64;
@@ -5903,7 +5943,6 @@ impl Heap {
 
     /// Update a `ScalarCell`'s contained value, retaining the new and releasing the old.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn cell_set(&mut self, cell_id: GcId, new_val: Value) {
         self.retain(new_val);
         let old = if let Some(HeapObj::ScalarCell(inner)) = self.get_mut(cell_id) {
@@ -5921,7 +5960,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn cell_get(&self, cell_id: GcId) -> Value {
         if let Some(HeapObj::ScalarCell(v)) = self.get(cell_id) {
             *v
@@ -5931,7 +5969,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn retain(&mut self, v: Value) {
         if let Some(id) = v.as_heap() {
             self.retain_id(id);
@@ -5939,7 +5976,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn retain_id(&mut self, id: GcId) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.header.rc = slot.header.rc.saturating_add(1);
@@ -5948,7 +5984,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn release(&mut self, v: Value) {
         if let Some(id) = v.as_heap() {
             self.release_id(id);
@@ -5958,7 +5993,6 @@ impl Heap {
     /// Release a strong reference to `id`.
     /// Fast path handles `rc > 1` and unblessed `Str` `rc == 1` inline with zero cold-call overhead.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn release_id(&mut self, id: GcId) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             if slot.header.rc > 1 {
@@ -5997,7 +6031,6 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn release_unless_small_str(&mut self, id: GcId) -> bool {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             if slot.header.rc > 1 {
@@ -6023,7 +6056,6 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn release_qr_code_closures_cold(
         &mut self,
         cur: GcId,
@@ -6043,9 +6075,7 @@ impl Heap {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn release_id_slow(&mut self, id: GcId) {
         let mut stack_buf = [GcId(0); 64];
         let mut sp = 1usize;
@@ -6166,6 +6196,17 @@ impl Heap {
                                     );
                                 }
                             }
+                            HeapObj::Hash(hbox) => {
+                                hbox.for_each_child(|child| {
+                                    if sp < 64 {
+                                        stack_buf[sp] = child;
+                                        sp += 1;
+                                    } else {
+                                        overflow.push(child);
+                                    }
+                                });
+                                self.recycle_hash_box(hbox);
+                            }
                             other => {
                                 other.for_each_child(|child| {
                                     if sp < 64 {
@@ -6199,7 +6240,6 @@ impl Heap {
     }
 
     /// Finish destroying a blessed object after its `DESTROY` method has run.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn finish_destroy(&mut self, pending: PendingDestroy) {
         self.stats.destroys_run += 1;
         if pending.cyclic {
@@ -6207,7 +6247,7 @@ impl Heap {
             let children = if let Some(Some(slot)) = self.slots.get_mut(pending.id.0 as usize) {
                 let mut kids = Vec::new();
                 slot.obj.for_each_child(|c| kids.push(c));
-                let old = std::mem::replace(&mut slot.obj, HeapObj::BigInt(0));
+                let old = std::mem::replace(&mut slot.obj, HeapObj::BigInt(PackedI128::new(0)));
                 if let HeapObj::Str(ref s) = old {
                     self.stats.live_string_bytes = self
                         .stats
@@ -6228,9 +6268,8 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn push_purple_root(&mut self, id: GcId) {
-        if self.purple_roots.len() >= 256
+        if self.purple_roots.len() >= 1024
             && self.purple_roots.len() > (self.stats.live_objects as usize).saturating_mul(2)
         {
             self.prune_dead_purple_roots();
@@ -6239,7 +6278,6 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn prune_dead_purple_roots(&mut self) {
         self.dead_purple_hint = 0;
         let slots = &mut self.slots;
@@ -6261,7 +6299,6 @@ impl Heap {
 
     /// Automatically run cycle collection when live purple roots exceed threshold.
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn maybe_collect_cycles(&mut self) -> usize {
         if self.purple_roots.len() >= self.cycle_threshold {
             // Prune freed/blackened/duplicate roots only when a meaningful fraction (>= 25%)
@@ -6289,7 +6326,6 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn take_cycle_scratch(&mut self) -> Box<CycleScratch> {
         self.cycle_scratch
             .take()
@@ -6300,7 +6336,6 @@ impl Heap {
     /// Includes a sound 1-pass fast path for pure N-node `Ref -> (Hash|Array) -> ... -> Ref` rings.
     /// Returns the number of cyclic objects reclaimed (or scheduled for `DESTROY`).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn collect_cycles(&mut self) -> usize {
         self.dead_purple_hint = 0;
         if self.purple_roots.is_empty() {
@@ -6452,12 +6487,16 @@ impl Heap {
                                 self.free_vecs.push(arr);
                             }
                         }
-                        HeapObj::Closure { mut upvalues, .. } => {
+                        HeapObj::Closure { upvalues, .. } => {
+                            let mut upvalues = upvalues.into_vec();
                             let cap = upvalues.capacity();
                             if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
                                 upvalues.clear();
                                 self.free_gcid_vecs.push(upvalues);
                             }
+                        }
+                        HeapObj::Hash(hbox) => {
+                            self.recycle_hash_box(hbox);
                         }
                         _ => {}
                     }
@@ -6530,18 +6569,6 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
-    fn free_ref_slot_fast(&mut self, id: GcId) {
-        self.slots[id.0 as usize] = None;
-        self.generations[id.0 as usize] = self.generations[id.0 as usize].wrapping_add(1);
-        self.free_list.push(id.0);
-        self.stats.total_frees += 1;
-        self.stats.live_objects = self.stats.live_objects.saturating_sub(1);
-        self.stats.cycles_collected += 1;
-    }
-
-    #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn free_slot_fast(&mut self, id: GcId, is_cyclic: bool) {
         if let Some(slot) = self.slots[id.0 as usize].take() {
             match slot.obj {
@@ -6565,12 +6592,16 @@ impl Heap {
                         self.free_vecs.push(arr);
                     }
                 }
-                HeapObj::Closure { mut upvalues, .. } => {
+                HeapObj::Closure { upvalues, .. } => {
+                    let mut upvalues = upvalues.into_vec();
                     let cap = upvalues.capacity();
                     if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
                         upvalues.clear();
                         self.free_gcid_vecs.push(upvalues);
                     }
+                }
+                HeapObj::Hash(hbox) => {
+                    self.recycle_hash_box(hbox);
                 }
                 _ => {}
             }
@@ -6591,7 +6622,6 @@ impl Heap {
     /// Returns `Some(freed)` iff the entire reachable subgraph from `r0` is unblessed (or `!has_any_destroy`)
     /// and has zero external incoming edges (`rc == 0` for every node after subtracting internal edges).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn try_collect_closed_scc(
         &mut self,
         r0: GcId,
@@ -6650,22 +6680,30 @@ impl Heap {
                             fast_child = None;
                             has_kids_vec = true;
                         }
-                        HeapObj::Hash(PerlHash::Small { entries, len }) if *len == 1 => {
-                            fast_child = entries[0].1.as_heap();
-                        }
-                        HeapObj::Hash(PerlHash::Small { len, .. }) if *len == 0 => {
-                            fast_child = None;
-                        }
-                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
-                            kids.clear();
-                            for i in 0..(*len as usize) {
-                                if let Some(c) = entries[i].1.as_heap() {
-                                    kids.push(c);
-                                }
+                        HeapObj::Hash(h) => match h.as_ref() {
+                            PerlHash::Small { entries, len } if *len == 1 => {
+                                fast_child = entries[0].1.as_heap();
                             }
-                            fast_child = None;
-                            has_kids_vec = true;
-                        }
+                            PerlHash::Small { len, .. } if *len == 0 => {
+                                fast_child = None;
+                            }
+                            PerlHash::Small { entries, len } => {
+                                kids.clear();
+                                for i in 0..(*len as usize) {
+                                    if let Some(c) = entries[i].1.as_heap() {
+                                        kids.push(c);
+                                    }
+                                }
+                                fast_child = None;
+                                has_kids_vec = true;
+                            }
+                            _ => {
+                                kids.clear();
+                                h.for_each_child(|c| kids.push(c));
+                                fast_child = None;
+                                has_kids_vec = true;
+                            }
+                        },
                         _ => {
                             kids.clear();
                             slot.obj.for_each_child(|c| kids.push(c));
@@ -6737,11 +6775,15 @@ impl Heap {
                                 }
                             }
                         }
-                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
-                            for i in 0..(*len as usize) {
-                                if let Some(c) = entries[i].1.as_heap() {
-                                    kids.push(c);
+                        HeapObj::Hash(h) => {
+                            if let PerlHash::Small { entries, len } = h.as_ref() {
+                                for i in 0..(*len as usize) {
+                                    if let Some(c) = entries[i].1.as_heap() {
+                                        kids.push(c);
+                                    }
                                 }
+                            } else {
+                                h.for_each_child(|c| kids.push(c));
                             }
                         }
                         _ => slot.obj.for_each_child(|c| kids.push(c)),
@@ -6769,7 +6811,6 @@ impl Heap {
     /// Uses `GcColor::Gray` for O(1) cycle-duplicate detection and tentative `rc -= 1` for O(1) leaf
     /// refcount checks; restores all saved colors and leaf refcounts on any early bailout.
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn try_collect_ring(&mut self, r0: GcId, scratch: &mut CycleScratch) -> Option<usize> {
         // Fast O(1) 1-pass collector for pure 2-node `ScalarCell <-> Closure` self-cycles.
         if let Some(Some(s0)) = self.slots.get(r0.0 as usize) {
@@ -6820,7 +6861,8 @@ impl Heap {
                 };
                 if let Some((clo_id, cell_id)) = pair {
                     if let Some(slot) = self.slots[clo_id.0 as usize].take() {
-                        if let HeapObj::Closure { mut upvalues, .. } = slot.obj {
+                        if let HeapObj::Closure { upvalues, .. } = slot.obj {
+                            let mut upvalues = upvalues.into_vec();
                             let cap = upvalues.capacity();
                             if cap > 0 && cap <= 8 && self.free_gcid_vecs.len() < 256 {
                                 upvalues.clear();
@@ -6846,14 +6888,16 @@ impl Heap {
         if let Some(Some(s0)) = self.slots.get(r0.0 as usize) {
             if let HeapObj::Ref(h0) = s0.obj {
                 if let Some(Some(hs)) = self.slots.get(h0.0 as usize) {
-                    if let HeapObj::Hash(PerlHash::Small { entries, len }) = &hs.obj {
-                        let mut ref_cnt = 0usize;
-                        for i in 0..(*len as usize) {
-                            if let Some(cid) = entries[i].1.as_heap() {
-                                if matches!(self.slots.get(cid.0 as usize).and_then(|o| o.as_ref()), Some(cs) if matches!(cs.obj, HeapObj::Ref(_))) {
-                                    ref_cnt += 1;
-                                    if ref_cnt >= 2 {
-                                        return None;
+                    if let HeapObj::Hash(h) = &hs.obj {
+                        if let PerlHash::Small { entries, len } = h.as_ref() {
+                            let mut ref_cnt = 0usize;
+                            for i in 0..(*len as usize) {
+                                if let Some(cid) = entries[i].1.as_heap() {
+                                    if matches!(self.slots.get(cid.0 as usize).and_then(|o| o.as_ref()), Some(cs) if matches!(cs.obj, HeapObj::Ref(_))) {
+                                        ref_cnt += 1;
+                                        if ref_cnt >= 2 {
+                                            return None;
+                                        }
                                     }
                                 }
                             }
@@ -6916,6 +6960,9 @@ impl Heap {
             };
             ring_refs.push((cur_r, old_rc));
 
+            let mut small_kids = [GcId(0); 4];
+            let mut small_n = 0usize;
+            let mut is_small_hash = false;
             let old_hc = match self.slots.get_mut(h.0 as usize).and_then(|o| o.as_mut()) {
                 Some(s)
                     if s.header.rc == 1
@@ -6924,6 +6971,18 @@ impl Heap {
                 {
                     let oc = s.header.color;
                     s.header.color = GcColor::Gray;
+                    if let HeapObj::Hash(hb) = &s.obj {
+                        if let PerlHash::Small { entries, len } = hb.as_ref() {
+                            is_small_hash = true;
+                            let n = *len as usize;
+                            for i in 0..n {
+                                if let Some(cid) = entries[i].1.as_heap() {
+                                    small_kids[small_n] = cid;
+                                    small_n += 1;
+                                }
+                            }
+                        }
+                    }
                     oc
                 }
                 _ => break,
@@ -6931,7 +6990,43 @@ impl Heap {
             ring_containers.push((h, old_hc));
 
             ring_tmp.clear();
-            let next_r = {
+            let next_r = if is_small_hash {
+                let mut ref_child: Option<GcId> = None;
+                let mut ok = true;
+                for &cid in &small_kids[..small_n] {
+                    let Some(Some(cs)) = self.slots.get(cid.0 as usize) else {
+                        ok = false;
+                        break;
+                    };
+                    if self.has_any_destroy && cs.header.is_blessed() {
+                        ok = false;
+                        break;
+                    }
+                    match cs.obj {
+                        HeapObj::Ref(_)
+                            if ref_child.is_none()
+                                && cs.header.rc == 1
+                                && (cid == r0 || cs.header.color != GcColor::Gray) =>
+                        {
+                            ref_child = Some(cid);
+                        }
+                        HeapObj::Str(_) | HeapObj::BigInt(_) if cs.header.rc >= 1 => {
+                            ring_tmp.push(cid);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                let Some(nr) = ref_child else {
+                    break;
+                };
+                nr
+            } else {
                 let Some(Some(s)) = self.slots.get(h.0 as usize) else {
                     break;
                 };
@@ -6966,27 +7061,29 @@ impl Heap {
                     }
                 };
                 match &s.obj {
-                    HeapObj::Hash(PerlHash::Small { entries, len }) => {
-                        let n = *len as usize;
-                        for i in 0..n {
-                            visit_val(entries[i].1);
+                    HeapObj::Hash(h) => match h.as_ref() {
+                        PerlHash::Small { entries, len } => {
+                            let n = *len as usize;
+                            for i in 0..n {
+                                visit_val(entries[i].1);
+                            }
                         }
-                    }
-                    HeapObj::Hash(PerlHash::SmallKeys(sm)) => {
-                        for (_, v) in sm.iter() {
-                            visit_val(v);
+                        PerlHash::SmallKeys(sm) => {
+                            for (_, v) in sm.iter() {
+                                visit_val(v);
+                            }
                         }
-                    }
-                    HeapObj::Hash(PerlHash::MedKeys(mm)) => {
-                        for (_, v) in mm.iter() {
-                            visit_val(v);
+                        PerlHash::MedKeys(mm) => {
+                            for (_, v) in mm.iter() {
+                                visit_val(v);
+                            }
                         }
-                    }
-                    HeapObj::Hash(PerlHash::Map(m)) => {
-                        for v in m.values() {
-                            visit_val(v);
+                        PerlHash::Map(m) => {
+                            for v in m.values() {
+                                visit_val(v);
+                            }
                         }
-                    }
+                    },
                     HeapObj::Array(arr) => {
                         for &v in arr {
                             visit_val(v);
@@ -7035,21 +7132,51 @@ impl Heap {
 
         let result = if committed {
             let n_nodes = ring_refs.len();
+            let bulk = n_nodes * 2;
+            self.free_list.reserve(bulk);
             for &(r, _) in ring_refs.iter() {
-                self.free_ref_slot_fast(r);
+                let idx = r.0 as usize;
+                self.slots[idx] = None;
+                self.generations[idx] = self.generations[idx].wrapping_add(1);
+                self.free_list.push(r.0);
             }
             for &(h, _) in ring_containers.iter() {
-                self.free_slot_fast(h, true);
+                let idx = h.0 as usize;
+                if let Some(slot) = self.slots[idx].take() {
+                    match slot.obj {
+                        HeapObj::Hash(hbox) => {
+                            self.recycle_hash_box(hbox);
+                        }
+                        HeapObj::Array(mut arr) => {
+                            let cap = arr.capacity();
+                            if cap > 0
+                                && ((cap <= 8 && self.free_vecs.len() < 10_000)
+                                    || (cap <= 64 && self.free_vecs.len() < 16))
+                            {
+                                arr.clear();
+                                self.free_vecs.push(arr);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.generations[idx] = self.generations[idx].wrapping_add(1);
+                self.free_list.push(h.0);
             }
-            let mut freed = n_nodes * 2;
-            for &cid in ring_leaves.iter() {
-                let should_free = match self.slots.get(cid.0 as usize).and_then(|o| o.as_ref()) {
-                    Some(cs) => cs.header.rc == 0,
-                    None => false,
-                };
-                if should_free {
-                    self.free_slot_fast(cid, false);
-                    freed += 1;
+            self.stats.total_frees += bulk as u64;
+            self.stats.live_objects = self.stats.live_objects.saturating_sub(bulk as u64);
+            self.stats.cycles_collected += bulk as u64;
+            let mut freed = bulk;
+            if !ring_leaves.is_empty() {
+                for &cid in ring_leaves.iter() {
+                    let should_free = match self.slots.get(cid.0 as usize).and_then(|o| o.as_ref()) {
+                        Some(cs) => cs.header.rc == 0,
+                        None => false,
+                    };
+                    if should_free {
+                        self.free_slot_fast(cid, false);
+                        freed += 1;
+                    }
                 }
             }
             Some(freed)
@@ -7066,7 +7193,6 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn mark_gray(&mut self, root: GcId, stack: &mut Vec<GcId>, kids: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7105,22 +7231,30 @@ impl Heap {
                             fast_child = None;
                             has_kids_vec = true;
                         }
-                        HeapObj::Hash(PerlHash::Small { entries, len }) if *len == 1 => {
-                            fast_child = entries[0].1.as_heap();
-                        }
-                        HeapObj::Hash(PerlHash::Small { len, .. }) if *len == 0 => {
-                            fast_child = None;
-                        }
-                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
-                            kids.clear();
-                            for i in 0..(*len as usize) {
-                                if let Some(c) = entries[i].1.as_heap() {
-                                    kids.push(c);
-                                }
+                        HeapObj::Hash(h) => match h.as_ref() {
+                            PerlHash::Small { entries, len } if *len == 1 => {
+                                fast_child = entries[0].1.as_heap();
                             }
-                            fast_child = None;
-                            has_kids_vec = true;
-                        }
+                            PerlHash::Small { len, .. } if *len == 0 => {
+                                fast_child = None;
+                            }
+                            PerlHash::Small { entries, len } => {
+                                kids.clear();
+                                for i in 0..(*len as usize) {
+                                    if let Some(c) = entries[i].1.as_heap() {
+                                        kids.push(c);
+                                    }
+                                }
+                                fast_child = None;
+                                has_kids_vec = true;
+                            }
+                            _ => {
+                                kids.clear();
+                                h.for_each_child(|c| kids.push(c));
+                                fast_child = None;
+                                has_kids_vec = true;
+                            }
+                        },
                         _ => {
                             kids.clear();
                             slot.obj.for_each_child(|c| kids.push(c));
@@ -7159,7 +7293,6 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn scan(&mut self, root: GcId, stack: &mut Vec<GcId>, kids: &mut Vec<GcId>, black_stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7185,11 +7318,15 @@ impl Heap {
                                     }
                                 }
                             }
-                            HeapObj::Hash(PerlHash::Small { entries, len }) => {
-                                for i in 0..(*len as usize) {
-                                    if let Some(c) = entries[i].1.as_heap() {
-                                        stack.push(c);
+                            HeapObj::Hash(h) => {
+                                if let PerlHash::Small { entries, len } = h.as_ref() {
+                                    for i in 0..(*len as usize) {
+                                        if let Some(c) = entries[i].1.as_heap() {
+                                            stack.push(c);
+                                        }
                                     }
+                                } else {
+                                    h.for_each_child(|c| stack.push(c));
                                 }
                             }
                             _ => {
@@ -7208,7 +7345,6 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn scan_black(&mut self, root: GcId, kids: &mut Vec<GcId>, stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7232,11 +7368,15 @@ impl Heap {
                                 }
                             }
                         }
-                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
-                            for i in 0..(*len as usize) {
-                                if let Some(c) = entries[i].1.as_heap() {
-                                    kids.push(c);
+                        HeapObj::Hash(h) => {
+                            if let PerlHash::Small { entries, len } = h.as_ref() {
+                                for i in 0..(*len as usize) {
+                                    if let Some(c) = entries[i].1.as_heap() {
+                                        kids.push(c);
+                                    }
                                 }
+                            } else {
+                                h.for_each_child(|c| kids.push(c));
                             }
                         }
                         _ => slot.obj.for_each_child(|c| kids.push(c)),
@@ -7260,7 +7400,6 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn gather_white(&mut self, root: GcId, white_set: &mut Vec<GcId>, stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7284,11 +7423,15 @@ impl Heap {
                                 }
                             }
                         }
-                        HeapObj::Hash(PerlHash::Small { entries, len }) => {
-                            for i in 0..(*len as usize) {
-                                if let Some(c) = entries[i].1.as_heap() {
-                                    stack.push(c);
+                        HeapObj::Hash(h) => {
+                            if let PerlHash::Small { entries, len } = h.as_ref() {
+                                for i in 0..(*len as usize) {
+                                    if let Some(c) = entries[i].1.as_heap() {
+                                        stack.push(c);
+                                    }
                                 }
+                            } else {
+                                h.for_each_child(|c| stack.push(c));
                             }
                         }
                         _ => slot.obj.for_each_child(|c| stack.push(c)),
@@ -7300,7 +7443,6 @@ impl Heap {
 
     /// Force-reclaim any remaining non-blessed cyclic garbage at shutdown or test checkpoint.
     /// Also reports how many objects are still live.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn drain_all_cycles(&mut self) -> usize {
         let mut total = 0;
         for _ in 0..8 {
@@ -7316,7 +7458,6 @@ impl Heap {
         total
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn purple_len(&self) -> usize {
         self.purple_roots.len()
     }
@@ -7325,19 +7466,18 @@ impl Heap {
     /// isolated concurrent OS thread (zero `GcId`/generation remapping required).
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn snapshot_cold(&self) -> HeapSnapshot {
         let mut slots = Vec::with_capacity(self.slots.len());
         for slot_opt in &self.slots {
             let snap_slot = slot_opt.as_ref().map(|slot| {
                 let obj = match &slot.obj {
                     HeapObj::Str(s) => SnapObj::Str(s.clone()),
-                    HeapObj::DualVar { num, iv, str_val } => SnapObj::DualVar {
-                        num: *num,
-                        iv: *iv,
-                        str_val: str_val.clone(),
+                    HeapObj::DualVar(dv) => SnapObj::DualVar {
+                        num: dv.num,
+                        iv: dv.iv,
+                        str_val: dv.str_val.clone(),
                     },
-                    HeapObj::BigInt(n) => SnapObj::BigInt(*n),
+                    HeapObj::BigInt(n) => SnapObj::BigInt(n.get()),
                     HeapObj::ScalarCell(v) => SnapObj::ScalarCell(*v),
                     HeapObj::Ref(t) => SnapObj::Ref(*t),
                     HeapObj::WeakRef(t, gen) => SnapObj::WeakRef(*t, *gen),
@@ -7349,7 +7489,7 @@ impl Heap {
                         package,
                     } => SnapObj::Closure {
                         func_id: *func_id,
-                        upvalues: upvalues.clone(),
+                        upvalues: upvalues.to_vec(),
                         package: *package,
                     },
                     HeapObj::Glob(g) => SnapObj::Glob(GlobObj {
@@ -7384,7 +7524,7 @@ impl Heap {
                     } => SnapObj::LvalueSubstr {
                         target: *target,
                         offset: *offset,
-                        len: *len,
+                        len: decode_lvalue_len(*len),
                         is_vec: *is_vec,
                     },
                 };
@@ -7412,7 +7552,6 @@ impl Heap {
     /// `(GcId, generation, refcnt, ObjHeader flags/ascii_state, blessed)` for every slot.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_snapshot_cold(snap: HeapSnapshot) -> Self {
         let mut slots = Vec::with_capacity(snap.slots.len());
         let mut live_string_bytes = 0u64;
@@ -7424,24 +7563,24 @@ impl Heap {
                         HeapObj::Str(s)
                     }
                     SnapObj::DualVar { num, iv, str_val } => {
-                        HeapObj::DualVar { num, iv, str_val }
+                        HeapObj::DualVar(Box::new(DualVarData { num, iv, str_val }))
                     }
-                    SnapObj::BigInt(n) => HeapObj::BigInt(n),
+                    SnapObj::BigInt(n) => HeapObj::BigInt(PackedI128::new(n)),
                     SnapObj::ScalarCell(v) => HeapObj::ScalarCell(v),
                     SnapObj::Ref(t) => HeapObj::Ref(t),
                     SnapObj::WeakRef(t, gen) => HeapObj::WeakRef(t, gen),
                     SnapObj::Array(arr) => HeapObj::Array(arr),
-                    SnapObj::Hash(h) => HeapObj::Hash(h),
+                    SnapObj::Hash(h) => HeapObj::Hash(Box::new(h)),
                     SnapObj::Closure {
                         func_id,
                         upvalues,
                         package,
                     } => HeapObj::Closure {
                         func_id,
-                        upvalues,
+                        upvalues: CompactGcIds::from_vec(upvalues),
                         package,
                     },
-                    SnapObj::Glob(g) => HeapObj::Glob(g),
+                    SnapObj::Glob(g) => HeapObj::Glob(Box::new(g)),
                     SnapObj::Io(io) => HeapObj::Io(io),
                     SnapObj::Regex { pattern, flags } => {
                         let compiled = CompiledRegex::compile(&pattern, flags).unwrap_or_else(|_| {
@@ -7467,7 +7606,7 @@ impl Heap {
                     } => HeapObj::LvalueSubstr {
                         target,
                         offset,
-                        len,
+                        len: encode_lvalue_len(len),
                         is_vec,
                     },
                 };
@@ -7487,6 +7626,7 @@ impl Heap {
             free_strings: Vec::new(),
             free_vecs: Vec::new(),
             free_gcid_vecs: Vec::new(),
+            free_hashes: Vec::new(),
             purple_roots: snap.purple_roots,
             cycle_scratch: None,
             cycle_threshold: snap.cycle_threshold,
@@ -7599,14 +7739,14 @@ mod tests {
         // Multi-tier hashes (Small, SmallKeys, MedKeys, Map).
         let mut h_med = PerlHash::new();
         h_med.insert("medium_key_123".to_owned(), Value::from_i48_unchecked(42));
-        let h_med_id = heap.alloc(HeapObj::Hash(h_med));
+        let h_med_id = heap.alloc(HeapObj::Hash(Box::new(h_med)));
 
         let mut h_map = PerlHash::new();
         h_map.insert(
             "very_long_hash_key_exceeding_15_bytes".to_owned(),
             Value::from_i48_unchecked(99),
         );
-        let h_map_id = heap.alloc(HeapObj::Hash(h_map));
+        let h_map_id = heap.alloc(HeapObj::Hash(Box::new(h_map)));
 
         // IO slots: Stdin with layers, InMemoryRead with cursor, InMemoryWrite with target cell, DirRead.
         let mut io_stdin = IoObj::stdin();
@@ -7658,7 +7798,7 @@ mod tests {
             } else {
                 panic!("hole_weak_id missing");
             }
-            let reused_id = restored.alloc(HeapObj::BigInt(7));
+            let reused_id = restored.alloc(HeapObj::BigInt(PackedI128::new(7)));
             assert_eq!(reused_id, hole_id);
             assert_ne!(restored.slot_gen(reused_id), hole_gen);
             assert!(!restored.is_alive_gen(hole_id, hole_gen));
@@ -7857,12 +7997,12 @@ mod tests {
         assert_eq!(heap.rc_of(payload_id), 1);
 
         // Attach format to GlobObj.format and release caller's ref so only Glob owns fmt_id.
-        let gid = heap.alloc(HeapObj::Glob(GlobObj {
+        let gid = heap.alloc(HeapObj::Glob(Box::new(GlobObj {
             package: SymId::MAIN,
             name: SymId::UNIVERSAL,
             format: Some(fmt_id),
             ..Default::default()
-        }));
+        })));
         assert_eq!(heap.reftype_str(gid), "GLOB");
 
         // LvaluePos (FLAG_LVALUE) and LvalueSubstr -> "LVALUE".
@@ -7874,7 +8014,7 @@ mod tests {
         let lv_substr_id = heap.alloc(HeapObj::LvalueSubstr {
             target: target_cell,
             offset: 0,
-            len: Some(2),
+            len: encode_lvalue_len(Some(2)),
             is_vec: false,
         });
         assert_eq!(heap.reftype_str(lv_substr_id), "LVALUE");
@@ -7890,7 +8030,7 @@ mod tests {
         let mut h = PerlHash::new();
         heap.retain(vs_val);
         h.insert("vk".to_owned(), vs_val);
-        let hid = heap.alloc(HeapObj::Hash(h));
+        let hid = heap.alloc(HeapObj::Hash(Box::new(h)));
         let k_sstr = Value::from_small_str("vk").unwrap();
         heap.retain_id(hid);
         let lv_hash_vs = heap.alloc(HeapObj::LvalueElem {

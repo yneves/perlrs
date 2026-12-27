@@ -43,14 +43,12 @@ pub struct Value(pub u64);
 
 impl Default for Value {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn default() -> Self {
         Self::UNDEF
     }
 }
 
 impl fmt::Debug for Value {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_undef() {
             write!(f, "Value::Undef")
@@ -76,13 +74,11 @@ impl Value {
     pub const ONE: Value = Value(TAG_INT | 1);
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub const fn from_undef() -> Self {
         Self::UNDEF
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn from_bool(b: bool) -> Self {
         // In classic Perl, true is 1 and false is "" (or 0 in numeric context).
         // We represent boolean false as undef/0? No, for comparisons classic Perl
@@ -95,7 +91,6 @@ impl Value {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn from_f64(n: f64) -> Self {
         if n.is_nan() {
             Value(CANON_NAN)
@@ -105,35 +100,31 @@ impl Value {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn from_i48_unchecked(i: i64) -> Self {
         Value(TAG_INT | ((i as u64) & PAYLOAD_MASK))
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn from_i64(i: i64, heap: &mut Heap) -> Self {
         if (INT48_MIN..=INT48_MAX).contains(&i) {
             Self::from_i48_unchecked(i)
         } else {
-            let id = heap.alloc(HeapObj::BigInt(i as i128));
+            let id = heap.alloc(HeapObj::BigInt(crate::gc::PackedI128::new(i as i128)));
             Self::from_heap(id)
         }
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_i128(i: i128, heap: &mut Heap) -> Self {
         if i >= INT48_MIN as i128 && i <= INT48_MAX as i128 {
             Self::from_i48_unchecked(i as i64)
         } else {
-            let id = heap.alloc(HeapObj::BigInt(i));
+            let id = heap.alloc(HeapObj::BigInt(crate::gc::PackedI128::new(i)));
             Self::from_heap(id)
         }
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_i64_or_f64(i: i64) -> Self {
         if (INT48_MIN..=INT48_MAX).contains(&i) {
             Self::from_i48_unchecked(i)
@@ -143,13 +134,11 @@ impl Value {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub const fn from_heap(id: GcId) -> Self {
         Value(TAG_HEAP | (id.0 as u64))
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn from_small_str(s: &str) -> Option<Self> {
         let bytes = s.as_bytes();
         let len = bytes.len();
@@ -162,7 +151,6 @@ impl Value {
     /// Pack 0..=6 UTF-8 bytes directly into an inline `TAG_SSTR` `Value`.
     /// Caller must ensure `bytes.len() <= 6` and valid UTF-8.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub unsafe fn from_small_bytes_unchecked(bytes: &[u8]) -> Self {
         let mut raw = [0u8; 8];
         let len = bytes.len();
@@ -175,13 +163,11 @@ impl Value {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_small_str(self) -> bool {
         self.0 >= TAG_SSTR_BASE
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn as_small_str(self) -> Option<([u8; 6], usize)> {
         if !self.is_small_str() {
             return None;
@@ -195,43 +181,36 @@ impl Value {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_tagged(self) -> bool {
         ((self.0 & TAG_PREFIX_MASK) == TAG_PREFIX) || (self.0 >= TAG_SSTR_BASE)
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_float(self) -> bool {
         !self.is_tagged()
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_undef(self) -> bool {
         self.0 == TAG_UNDEF
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_false_singleton(self) -> bool {
         self.0 == TAG_FALSE
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_inline_int(self) -> bool {
         (self.0 & TAG_MASK) == TAG_INT
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_heap(self) -> bool {
         (self.0 & TAG_MASK) == TAG_HEAP
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub const fn as_inline_int(self) -> Option<i64> {
         if self.is_inline_int() {
             let raw = (self.0 & PAYLOAD_MASK) as i64;
@@ -243,7 +222,6 @@ impl Value {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub const fn as_float(self) -> Option<f64> {
         if self.is_float() {
             Some(f64::from_bits(self.0))
@@ -253,7 +231,6 @@ impl Value {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub const fn as_heap(self) -> Option<GcId> {
         if self.is_heap() {
             Some(GcId((self.0 & 0xFFFF_FFFF) as u32))
@@ -264,7 +241,6 @@ impl Value {
 
     /// True if value is defined (everything except `undef` and dead `WeakRef`).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn is_defined(self, heap: &Heap) -> bool {
         if self.is_undef() {
             return false;
@@ -287,7 +263,6 @@ impl Value {
     /// ONLY `undef`, `0`, `0.0`, `""`, and `"0"` are false.
     /// Everything else (`"00"`, `"0.0"`, `" "`, `"false"`, `[]`, `{}`) is true!
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn is_truthy(self, heap: &Heap) -> bool {
         if self.is_undef() || self.is_false_singleton() {
             return false;
@@ -305,8 +280,8 @@ impl Value {
             return match heap.get(id) {
                 None => false,
                 Some(HeapObj::Str(s)) => !s.is_empty() && s != "0",
-                Some(HeapObj::DualVar { str_val, .. }) => !str_val.is_empty() && str_val != "0",
-                Some(HeapObj::BigInt(i)) => *i != 0,
+                Some(HeapObj::DualVar(dv)) => !dv.str_val.is_empty() && dv.str_val != "0",
+                Some(HeapObj::BigInt(i)) => i.get() != 0,
                 Some(HeapObj::ScalarCell(inner)) => inner.is_truthy(heap),
                 Some(HeapObj::WeakRef(t, gen)) => heap.is_alive_gen(*t, *gen),
                 Some(HeapObj::Ref(_))
@@ -324,7 +299,6 @@ impl Value {
 
     /// Convert to exact `f64` following Perl 5 string-to-number coercion rules.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn to_f64(self, heap: &Heap) -> f64 {
         if let Some(i) = self.as_inline_int() {
             return i as f64;
@@ -343,8 +317,8 @@ impl Value {
             return match heap.get(id) {
                 None => 0.0,
                 Some(HeapObj::Str(s)) => perl_str_to_f64(s),
-                Some(HeapObj::DualVar { num, .. }) => *num,
-                Some(HeapObj::BigInt(i)) => *i as f64,
+                Some(HeapObj::DualVar(dv)) => dv.num,
+                Some(HeapObj::BigInt(i)) => i.get() as f64,
                 Some(HeapObj::ScalarCell(inner)) => inner.to_f64(heap),
                 Some(HeapObj::Ref(t)) => t.0 as f64 + (0x1000_0000 as f64),
                 Some(HeapObj::WeakRef(t, gen)) => {
@@ -369,7 +343,6 @@ impl Value {
 
     /// Convert to `i64` following Perl 5 rules.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn to_i64(self, heap: &Heap) -> i64 {
         if let Some(i) = self.as_inline_int() {
             return i;
@@ -388,14 +361,15 @@ impl Value {
             return match heap.get(id) {
                 None => 0,
                 Some(HeapObj::Str(s)) => perl_str_to_i64(s),
-                Some(HeapObj::DualVar { iv, num, .. }) => iv.unwrap_or_else(|| float_to_i64(*num)),
+                Some(HeapObj::DualVar(dv)) => dv.iv.unwrap_or_else(|| float_to_i64(dv.num)),
                 Some(HeapObj::BigInt(i)) => {
-                    if *i < i64::MIN as i128 {
+                    let i = i.get();
+                    if i < i64::MIN as i128 {
                         i64::MIN
-                    } else if *i > u64::MAX as i128 {
+                    } else if i > u64::MAX as i128 {
                         -1
                     } else {
-                        *i as i64
+                        i as i64
                     }
                 }
                 Some(HeapObj::ScalarCell(inner)) => inner.to_i64(heap),
@@ -421,7 +395,6 @@ impl Value {
 
     /// Convert to `u64` (unsigned Perl UV) following Perl 5 rules.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn to_u64(self, heap: &Heap) -> u64 {
         if let Some(i) = self.as_inline_int() {
             return i as u64;
@@ -440,7 +413,7 @@ impl Value {
             return match heap.get(id) {
                 None => 0,
                 Some(HeapObj::Str(s)) => perl_str_to_u64(s),
-                Some(HeapObj::DualVar { iv, num, .. }) => {
+                Some(HeapObj::DualVar(dv)) => { let (iv, num) = (&dv.iv, &dv.num);
                     if let Some(i) = iv {
                         *i as u64
                     } else {
@@ -448,10 +421,11 @@ impl Value {
                     }
                 }
                 Some(HeapObj::BigInt(i)) => {
-                    if *i >= 0 {
-                        (*i as u128).min(u64::MAX as u128) as u64
+                    let i = i.get();
+                    if i >= 0 {
+                        (i as u128).min(u64::MAX as u128) as u64
                     } else {
-                        *i as i64 as u64
+                        i as i64 as u64
                     }
                 }
                 Some(HeapObj::ScalarCell(inner)) => inner.to_u64(heap),
@@ -476,7 +450,6 @@ impl Value {
     }
 
     /// Convert to a Perl string representation (zero-copy for plain `HeapObj::Str`).
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn to_perl_string<'a>(self, heap: &'a Heap, interner: &Interner) -> Cow<'a, str> {
         if self.is_undef() || self.is_false_singleton() {
             return Cow::Borrowed("");
@@ -495,8 +468,8 @@ impl Value {
             return match heap.get(id) {
                 None => Cow::Borrowed(""),
                 Some(HeapObj::Str(s)) => Cow::Borrowed(s.as_str()),
-                Some(HeapObj::DualVar { str_val, .. }) => Cow::Borrowed(str_val.as_str()),
-                Some(HeapObj::BigInt(i)) => Cow::Owned(i.to_string()),
+                Some(HeapObj::DualVar(dv)) => Cow::Borrowed(dv.str_val.as_str()),
+                Some(HeapObj::BigInt(i)) => Cow::Owned(i.get().to_string()),
                 Some(HeapObj::ScalarCell(inner)) => inner.to_perl_string(heap, interner),
                 Some(HeapObj::Ref(target)) => Cow::Owned(format_ref_or_regex(*target, heap, interner)),
                 Some(HeapObj::WeakRef(target, gen)) => {
@@ -521,7 +494,6 @@ impl Value {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn looks_like_number(self, heap: &Heap) -> bool {
         if self.is_inline_int() || self.is_float() {
             return true;
@@ -535,7 +507,7 @@ impl Value {
         }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
-                Some(HeapObj::BigInt(_)) | Some(HeapObj::DualVar { .. }) => true,
+                Some(HeapObj::BigInt(_)) | Some(HeapObj::DualVar(_)) => true,
                 Some(HeapObj::Str(s)) => perl_looks_like_number(s),
                 Some(HeapObj::ScalarCell(inner)) => inner.looks_like_number(heap),
                 _ => false,
@@ -546,7 +518,6 @@ impl Value {
 
     /// True if value is a reference (strong or live weak ref).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn as_ref_target(self, heap: &Heap) -> Option<GcId> {
         let id = self.as_heap()?;
         match heap.get(id)? {
@@ -561,7 +532,6 @@ impl Value {
     /// heap-allocated blessable objects (`Closure`, `Regex`) that Perl represents as references
     /// without an intermediate `HeapObj::Ref` wrapper.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn as_blessable_or_target(self, heap: &Heap) -> Option<GcId> {
         let id = self.as_heap()?;
         match heap.get(id)? {
@@ -575,7 +545,6 @@ impl Value {
 
     /// Dereference a `ScalarCell` if present, otherwise return `self`.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn deref_cell(self, heap: &Heap) -> Value {
         if let Some(id) = self.as_heap() {
             if let Some(HeapObj::ScalarCell(inner)) = heap.get(id) {
@@ -587,13 +556,12 @@ impl Value {
 
     /// Check if value is a plain integer (inline 48-bit or BigInt).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn as_exact_int(self, heap: &Heap) -> Option<i64> {
         if let Some(i) = self.as_inline_int() {
             Some(i)
         } else if let Some(id) = self.as_heap() {
             match heap.get(id) {
-                Some(HeapObj::BigInt(i)) => i64::try_from(*i).ok(),
+                Some(HeapObj::BigInt(i)) => i64::try_from(i.get()).ok(),
                 Some(HeapObj::ScalarCell(inner)) => inner.as_exact_int(heap),
                 _ => None,
             }
@@ -605,7 +573,6 @@ impl Value {
     /// Parse exact signed 64-bit integer from inline int, BigInt, undef/false (`0`),
     /// or pure decimal string (up to 18 digits, no decimal point/exponent).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn as_exact_i64(self, heap: &Heap) -> Option<i64> {
         if let Some(i) = self.as_inline_int() {
             return Some(i);
@@ -618,8 +585,8 @@ impl Value {
         }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
-                Some(HeapObj::BigInt(i)) => i64::try_from(*i).ok(),
-                Some(HeapObj::DualVar { iv: Some(i), .. }) => Some(*i),
+                Some(HeapObj::BigInt(i)) => i64::try_from(i.get()).ok(),
+                Some(HeapObj::DualVar(dv)) if dv.iv.is_some() => dv.iv,
                 Some(HeapObj::Str(s)) => parse_exact_i64_bytes(s.as_bytes()),
                 Some(HeapObj::ScalarCell(inner)) => inner.as_exact_i64(heap),
                 Some(HeapObj::WeakRef(t, gen)) if !heap.is_alive_gen(*t, *gen) => Some(0),
@@ -631,7 +598,6 @@ impl Value {
 
     /// Parse exact signed 128-bit integer (covers full Perl IV + UV 64-bit range!).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn as_exact_i128(self, heap: &Heap) -> Option<i128> {
         if let Some(i) = self.as_inline_int() {
             return Some(i as i128);
@@ -644,8 +610,8 @@ impl Value {
         }
         if let Some(id) = self.as_heap() {
             return match heap.get(id) {
-                Some(HeapObj::BigInt(i)) => Some(*i),
-                Some(HeapObj::DualVar { iv: Some(i), .. }) => Some(*i as i128),
+                Some(HeapObj::BigInt(i)) => Some(i.get()),
+                Some(HeapObj::DualVar(dv)) if dv.iv.is_some() => dv.iv.map(|i| i as i128),
                 Some(HeapObj::Str(s)) => parse_exact_i128_bytes(s.as_bytes()),
                 Some(HeapObj::ScalarCell(inner)) => inner.as_exact_i128(heap),
                 Some(HeapObj::WeakRef(t, gen)) if !heap.is_alive_gen(*t, *gen) => Some(0),
@@ -657,13 +623,11 @@ impl Value {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_perl_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn trim_start_perl_ws(mut b: &[u8]) -> &[u8] {
     while let Some(&first) = b.first() {
         if is_perl_ascii_ws(first) {
@@ -676,7 +640,6 @@ fn trim_start_perl_ws(mut b: &[u8]) -> &[u8] {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn trim_perl_ws(b: &[u8]) -> &[u8] {
     let mut b = trim_start_perl_ws(b);
     while let Some(&last) = b.last() {
@@ -690,7 +653,6 @@ fn trim_perl_ws(b: &[u8]) -> &[u8] {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
     let b = trim_perl_ws(bytes);
     if b.is_empty() {
@@ -728,7 +690,6 @@ fn parse_exact_i128_bytes(bytes: &[u8]) -> Option<i128> {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_exact_i64_bytes(bytes: &[u8]) -> Option<i64> {
     let b = trim_perl_ws(bytes);
     if b.is_empty() {
@@ -765,7 +726,6 @@ impl Value {
 
     /// True if value is numeric (not just a string that parses as a number).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_numeric_value(self, heap: &Heap) -> bool {
         if self.is_inline_int() || self.is_float() {
             return true;
@@ -782,7 +742,6 @@ impl Value {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn float_to_u64(f: f64) -> u64 {
     if f.is_nan() {
         0
@@ -800,7 +759,6 @@ fn float_to_u64(f: f64) -> u64 {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn float_to_i64(f: f64) -> i64 {
     float_to_u64(f) as i64
 }
@@ -809,7 +767,6 @@ fn float_to_i64(f: f64) -> i64 {
 /// optional ASCII whitespace, optional `+`/`-`, and ASCII digits NOT followed by `.`, `e`, `E`,
 /// or `#` (which may denote floats, exponents, or `1#INF`/`1#IND`).
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_perl_int_prefix(s: &str) -> Option<(bool, u64)> {
     let bytes = trim_start_perl_ws(s.as_bytes());
     if bytes.is_empty() {
@@ -855,13 +812,11 @@ fn parse_perl_int_prefix(s: &str) -> Option<(bool, u64)> {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_str_to_i64(s: &str) -> i64 {
     perl_str_to_u64(s) as i64
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn perl_str_to_u64(s: &str) -> u64 {
     if let Some((neg, u)) = parse_perl_int_prefix(s) {
         if neg {
@@ -890,7 +845,6 @@ fn perl_str_to_u64(s: &str) -> u64 {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_ref_or_regex(target: GcId, heap: &Heap, interner: &Interner) -> String {
     match heap.get(target) {
         Some(HeapObj::Regex(rx)) => rx.to_perl_display_string(),
@@ -906,7 +860,6 @@ fn format_ref_or_regex(target: GcId, heap: &Heap, interner: &Interner) -> String
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn format_ref(target: GcId, heap: &Heap, interner: &Interner) -> String {
     let reftype = heap.reftype_str(target);
     let addr = target.0 as usize + 0x1000_0000;
@@ -918,7 +871,6 @@ pub fn format_ref(target: GcId, heap: &Heap, interner: &Interner) -> String {
 }
 
 /// Format an f64 the way Perl 5 does (%.15g semantics without trailing zeros).
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn format_perl_float(f: f64) -> String {
     if f.is_nan() {
         return "NaN".to_owned();
@@ -996,7 +948,6 @@ pub fn format_perl_float(f: f64) -> String {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_perl_special_f64_prefix(rest: &[u8], neg: bool) -> Option<f64> {
     let b0 = *rest.first()?;
     if b0 != b'i' && b0 != b'I' && b0 != b'n' && b0 != b'N' && b0 != b'q' && b0 != b'Q'
@@ -1015,7 +966,6 @@ fn parse_perl_special_f64_prefix(rest: &[u8], neg: bool) -> Option<f64> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_perl_special_f64_prefix_cold(rest: &[u8], neg: bool) -> Option<f64> {
     if rest.len() >= 3 {
         if rest[..3].eq_ignore_ascii_case(b"inf") {
@@ -1050,7 +1000,6 @@ fn parse_perl_special_f64_prefix_cold(rest: &[u8], neg: bool) -> Option<f64> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_perl_special_f64_exact(rest: &[u8]) -> bool {
     if rest.eq_ignore_ascii_case(b"inf")
         || rest.eq_ignore_ascii_case(b"infinity")
@@ -1112,7 +1061,6 @@ fn is_perl_special_f64_exact(rest: &[u8]) -> bool {
 /// Classic Perl 5 string-to-number prefix parsing.
 /// Skips leading whitespace, parses optional sign, digits, decimal, and exponent.
 /// Special strings "inf", "infinity", "nan" are recognized case-insensitively.
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_to_f64(s: &str) -> f64 {
     let bytes = trim_start_perl_ws(s.as_bytes());
     if bytes.is_empty() {
@@ -1170,7 +1118,6 @@ pub fn perl_str_to_f64(s: &str) -> f64 {
 
 /// Classic Perl `Scalar::Util::looks_like_number` semantics for strings.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_looks_like_number(s: &str) -> bool {
     let bytes = trim_perl_ws(s.as_bytes());
     if bytes.is_empty() {
@@ -1220,7 +1167,6 @@ pub fn perl_looks_like_number(s: &str) -> bool {
 /// Classic Perl 5 magical string auto-increment (`'a' -> 'b'`, `'z' -> 'aa'`, `'A9' -> 'B0'`).
 /// Returns `Some(next)` if the string matches `/^[a-zA-Z]*[0-9]*$/` (non-empty).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_inc(s: &str) -> Option<String> {
     if s.is_empty() {
         return Some("1".to_owned());
@@ -1276,7 +1222,6 @@ pub fn perl_str_inc(s: &str) -> Option<String> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn str_to_perl_bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for c in s.chars() {
@@ -1297,7 +1242,6 @@ fn str_to_perl_bytes(s: &str) -> Vec<u8> {
 /// Preserves raw `0x80..=0xFF` bytes losslessly as Latin-1 chars (`b as char`),
 /// matching `pack`/`unpack` and lexer `\xHH` conventions.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_bitwise(op: u8, a: &str, b: &str) -> String {
     if a.is_ascii() && (op == 3 || b.is_ascii()) {
         let ab = a.as_bytes();
@@ -1387,7 +1331,6 @@ pub fn perl_str_bitwise(op: u8, a: &str, b: &str) -> String {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_str_bitwise_checked(
     op: u8,
     is_str_op: bool,

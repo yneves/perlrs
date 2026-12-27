@@ -79,12 +79,10 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn parse(args: &[String]) -> Result<Self, String> {
         Self::parse_inner(args, None, false, None, false)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn parse_inner(
         args: &[String],
         initial_irs: Option<Option<String>>,
@@ -310,7 +308,6 @@ impl RunConfig {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn apply_shebang_switches(&mut self, first_line: &str, script_name: &str) -> Result<(), String> {
         let rest = first_line.trim_start_matches("#!").trim();
         // Only parse shebang switches if the interpreter contains "perl" (classic Perl 5 rule,
@@ -449,12 +446,10 @@ impl RunConfig {
         Ok(())
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn build_source(&mut self) -> Result<(String, String), String> {
         self.build_source_with_stdin(None)
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn build_source_with_stdin(
         &mut self,
         stdin_override: Option<&[u8]>,
@@ -488,7 +483,6 @@ impl RunConfig {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[allow(clippy::too_many_arguments)]
 fn parse_rare_switch_cold(
     cfg: &mut RunConfig,
@@ -739,7 +733,6 @@ fn parse_rare_switch_cold(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 fn read_non_eval_source_cold(
     cfg: &mut RunConfig,
     stdin_override: Option<&[u8]>,
@@ -782,7 +775,6 @@ fn read_non_eval_source_cold(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 fn wrap_loop_source_io(cfg: &RunConfig, body: String, name: &str) -> String {
     let (code_part, data_tail) = if body.contains("__DATA__") || body.contains("__END__") {
         split_data_section(&body)
@@ -826,7 +818,6 @@ fn wrap_loop_source_io(cfg: &RunConfig, body: String, name: &str) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn finalize_source_cold(
     cfg: &mut RunConfig,
     mut body: String,
@@ -902,7 +893,6 @@ fn finalize_source_cold(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn split_data_section(body: &str) -> (&str, &str) {
     let mut offset = 0usize;
     for line in body.split_inclusive('\n') {
@@ -919,14 +909,12 @@ fn split_data_section(body: &str) -> (&str, &str) {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 fn escape_line_filename(name: &str) -> String {
     name.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn resolve_script_on_path(script: &str) -> Result<String, String> {
     let sep = if cfg!(windows) { ';' } else { ':' };
     let path_var = std::env::var("PATH").unwrap_or_default();
@@ -965,7 +953,6 @@ fn resolve_script_on_path(script: &str) -> Result<String, String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_perl_import_list(args: &str) -> Option<String> {
     let mut parts: Vec<&str> = args.split(',').collect();
     while parts.last() == Some(&"") {
@@ -986,7 +973,6 @@ fn format_perl_import_list(args: &str) -> Option<String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_perl5db_env(mod_name: &str, negated: bool, import_args: Option<&str>) -> String {
     let verb = if negated { "no" } else { "use" };
     if let Some(args) = import_args {
@@ -998,7 +984,6 @@ fn format_perl5db_env(mod_name: &str, negated: bool, import_args: Option<&str>) 
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn module_inc_key(mod_name: &str) -> Option<String> {
     let bytes = mod_name.as_bytes();
     if bytes.is_empty() || bytes[0].is_ascii_digit() {
@@ -1019,7 +1004,6 @@ fn module_inc_key(mod_name: &str) -> Option<String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn rewrite_preload_raw_tail(tail: &str) -> String {
     if !tail.contains("INC->{") {
         return tail.to_owned();
@@ -1059,7 +1043,6 @@ fn rewrite_preload_raw_tail(tail: &str) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn neutralize_no_warnings_for_big_w(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -1174,7 +1157,6 @@ fn neutralize_no_warnings_for_big_w(source: &str) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_preload_mod(pre: &mut String, pm: &PreloadMod) {
     let is_pragma = matches!(
         pm.mod_name.as_str(),
@@ -1248,7 +1230,6 @@ fn emit_preload_mod(pre: &mut String, pm: &PreloadMod) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_debugger_preamble(
     pre: &mut String,
     cfg: &RunConfig,
@@ -1322,7 +1303,6 @@ fn emit_debugger_preamble(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> String {
     let mut pre = String::new();
     // Perl 5 `-E` enables the current feature bundle (`:5.34`) at parse/compile time
@@ -1361,7 +1341,6 @@ fn prepend_cli_preamble(cfg: &RunConfig, file_name: &str, body: String) -> Strin
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_valid_module_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
@@ -1406,7 +1385,6 @@ fn is_valid_module_name(name: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_module_switch(sw: char, spec: &str) -> Result<PreloadMod, String> {
     let (negated, rest) = if let Some(r) = spec.strip_prefix('-') {
         (true, r)
@@ -1442,7 +1420,6 @@ fn parse_module_switch(sw: char, spec: &str) -> Result<PreloadMod, String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_debugger_module(spec: &str) -> Result<DebuggerSpec, String> {
     let (negated, rest) = if let Some(r) = spec.strip_prefix('-') {
         (true, r)
@@ -1469,7 +1446,6 @@ fn parse_debugger_module(spec: &str) -> Result<DebuggerSpec, String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> {
     let trimmed = opt_str.trim();
     if trimmed.is_empty() {
@@ -1528,7 +1504,6 @@ fn apply_perl5opt_str(cfg: &mut RunConfig, opt_str: &str) -> Result<(), String> 
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
     // 1. PERL5OPT (ignored when -T or -t taint mode is active on CLI;
     //    processed before PERL_UNICODE so PERL5OPT -C overrides PERL_UNICODE)
@@ -1572,7 +1547,6 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn apply_env_lib_dirs_cold(cfg: &mut RunConfig) {
     let lib_env = match std::env::var("PERL5LIB") {
         Ok(v) => Some(v),
@@ -1590,7 +1564,6 @@ fn apply_env_lib_dirs_cold(cfg: &mut RunConfig) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn validate_perl5opt_tokens(tokens: &[String]) -> Result<(), String> {
     for tok in tokens {
         if !tok.starts_with('-') || tok == "-" {
@@ -1654,7 +1627,6 @@ static ACTIVE_HASH_SEED: OnceLock<HashSeedConfig> = OnceLock::new();
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn parse_hash_seed_config(
     raw_seed: Option<&str>,
     raw_perturb: Option<&str>,
@@ -1710,7 +1682,6 @@ pub fn parse_hash_seed_config(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn active_hash_seed_config() -> &'static HashSeedConfig {
     ACTIVE_HASH_SEED.get_or_init(|| {
         let raw_seed = std::env::var("PERL_HASH_SEED").ok();
@@ -1723,7 +1694,6 @@ pub fn active_hash_seed_config() -> &'static HashSeedConfig {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_hash_seed_debug() {
     let cfg = active_hash_seed_config();
     eprintln!("HASH_FUNCTION = SIPHASH_1_3");
@@ -1733,7 +1703,6 @@ fn emit_hash_seed_debug() {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_help_output() -> String {
     concat!(
         "\nUsage: ./perl [switches] [--] [programfile] [arguments]\n",
@@ -1771,7 +1740,6 @@ fn format_help_output() -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_version_short() -> String {
     format!(
         "\nThis is perl 5, version 34, subversion 1 (v5.34.1) built for {}\n\
@@ -1786,7 +1754,6 @@ fn format_version_short() -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
     if let Some(pat) = query {
         let mut vm = Vm::new();
@@ -1863,7 +1830,6 @@ fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_compile_time_croak_no_footer(msg: &str) -> bool {
     msg.contains("No such class field ")
         || msg.contains("Can't localize lexical variable ")
@@ -1873,7 +1839,6 @@ fn is_compile_time_croak_no_footer(msg: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_check_error(err: &str, file_name: &str) -> String {
     let trimmed = err.trim_end();
     if let Some(line_str) = trimmed.strip_prefix("Unexpected token Eof at line ") {
@@ -1905,14 +1870,12 @@ fn format_check_error(err: &str, file_name: &str) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_already_flushed_phase_err(err: &str) -> bool {
     err.is_empty() || err == "\x00PRINTED" || err.starts_with("\x00PRINTED:")
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &str) -> String {
     if is_already_flushed_phase_err(err) {
         return String::new();
@@ -1961,7 +1924,6 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
     format_check_error(err, file_name)
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     vm.main_file_name = cfg.script_path.clone().unwrap_or_else(|| "-e".to_owned());
     let has_rare = cfg.switch_vars
@@ -1991,7 +1953,6 @@ fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn apply_rare_config_to_vm_cold(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
     let mut arg_idx = 0usize;
     let mut switch_syms: Vec<SymId> = Vec::new();
@@ -2233,7 +2194,6 @@ fn apply_rare_config_to_vm_cold(vm: &mut Vm, cfg: &RunConfig) -> Result<(), Stri
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_run_error(err: &str, file_name: &str) -> String {
     let mut out = if err.ends_with('\n') {
         err.to_owned()
@@ -2288,7 +2248,6 @@ fn format_run_error(err: &str, file_name: &str) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_phase_abort_line(source: &str, err: &str, file_name: &str, phase_kw: &[u8]) -> Option<u32> {
     let escaped_name = escape_line_filename(file_name);
     let marker = format!("#line 1 \"{}\"\n", escaped_name);
@@ -2462,7 +2421,6 @@ fn find_phase_abort_line(source: &str, err: &str, file_name: &str, phase_kw: &[u
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &str) -> String {
     if is_already_flushed_phase_err(err) {
         return String::new();
@@ -2519,7 +2477,6 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stderr_is_closed(vm: &Vm) -> bool {
     let Some(io_id) = vm.get_std_io(SymId::STDERR) else {
         return true;
@@ -2544,7 +2501,6 @@ pub struct CapturedRun {
 /// suitable for embedding and WebAssembly.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn execute_captured(
     args: &[String],
     stdin: &[u8],
@@ -2738,7 +2694,6 @@ pub fn execute_captured(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn cli_eprintln_err_cold(e: &str) -> i32 {
     eprintln!("{}", e);
     2
@@ -2746,7 +2701,6 @@ fn cli_eprintln_err_cold(e: &str) -> i32 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn cli_show_info_cold(cfg: &RunConfig) -> i32 {
     if cfg.show_help {
         print!("{}", format_help_output());
@@ -2759,13 +2713,11 @@ fn cli_show_info_cold(cfg: &RunConfig) -> i32 {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 fn cli_flush_stdio_cold(vm: &mut Vm) {
     vm.heap.flush_all_io();
     crate::platform::os_flush_stdio();
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 pub fn execute_cli(args: &[String]) -> i32 {
     stdlib::ensure_hooks();
     let mut cfg = match RunConfig::parse(args) {
@@ -2863,7 +2815,6 @@ pub fn execute_cli(args: &[String]) -> i32 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn execute_cli_non_precompile_cold(
     cfg: &RunConfig,
     source: &str,
@@ -2883,7 +2834,6 @@ fn execute_cli_non_precompile_cold(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn print_cli_gc_stats_cold(vm: &Vm) {
     let st = vm.heap.stats;
     eprintln!(
@@ -2902,7 +2852,6 @@ fn print_cli_gc_stats_cold(vm: &Vm) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn handle_cli_run_error_cold(
     vm: &mut Vm,
     source: &str,
@@ -2936,7 +2885,6 @@ fn handle_cli_run_error_cold(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn strip_dot_from_inc_cold(vm: &mut Vm) {
     let inc_id = vm.get_global_array(SymId::MAIN, SymId::INC);
     let cur_items: Vec<crate::value::Value> = match vm.heap.get(inc_id) {
@@ -2966,7 +2914,6 @@ fn strip_dot_from_inc_cold(vm: &mut Vm) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn apply_taint_startup_cold(vm: &mut Vm, taint_mode: i8, switch_syms: &[SymId]) {
     let taint_sym = vm.interner.intern("^TAINT");
     vm.set_global_scalar(
@@ -3001,7 +2948,6 @@ fn apply_taint_startup_cold(vm: &mut Vm, taint_mode: i8, switch_syms: &[SymId]) 
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn execute_cli_stdin_with_preloads_cold(cfg: &mut RunConfig) -> i32 {
     let mut vm = Vm::new();
     vm.skip_exit_gc = !cfg.gc_stats;
@@ -3115,7 +3061,6 @@ fn execute_cli_stdin_with_preloads_cold(cfg: &mut RunConfig) -> i32 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn execute_cli_disasm(source: &str, file_name: &str, emit_debug_lines: bool) -> i32 {
     let prog = match Parser::parse_source(source) {
         Ok(p) => p,
@@ -3145,7 +3090,6 @@ fn execute_cli_disasm(source: &str, file_name: &str, emit_debug_lines: bool) -> 
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32 {
     let mut vm = Vm::new();
     vm.set_program_name(file_name);
@@ -3174,7 +3118,6 @@ fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn apply_debug_flags(vm: &mut Vm, cfg: &RunConfig) {
     if cfg.debug_switch_seen && (cfg.debug_flags == 0 || (cfg.debug_flags & !512) != 0) {
         const MSG: &[u8] = b"Recompile perl with -DDEBUGGING to use -D switch\n";
@@ -3206,7 +3149,6 @@ fn apply_debug_flags(vm: &mut Vm, cfg: &RunConfig) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_debug_switch(rest: &str) -> u32 {
     if rest.is_empty() {
         return 0;
@@ -3262,7 +3204,6 @@ fn parse_debug_switch(rest: &str) -> u32 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_unicode_switch(rest: &str) -> Result<u32, String> {
     if rest.is_empty() {
         return Ok(95); // I|O|E|i|o|L (classic Perl 5 bare `-C` / `PERL_UNICODE=""`)

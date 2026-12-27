@@ -232,7 +232,6 @@ pub struct Interner {
 }
 
 impl Default for Interner {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn default() -> Self {
         Self::new()
     }
@@ -248,7 +247,6 @@ impl Interner {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn intern(&mut self, s: &str) -> SymId {
         if let Some(id) = lookup_builtin_sym(s) {
             return id;
@@ -264,7 +262,6 @@ impl Interner {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn get(&self, s: &str) -> Option<SymId> {
         if let Some(id) = lookup_builtin_sym(s) {
             return Some(id);
@@ -273,7 +270,6 @@ impl Interner {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn resolve(&self, id: SymId) -> &str {
         let idx = id.0 as usize;
         if idx < BUILTIN_NAMES_LEN {
@@ -285,14 +281,12 @@ impl Interner {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn snapshot_dynamic_strings(&self) -> Vec<String> {
         self.strings.clone()
     }
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_dynamic_strings(strings: Vec<String>) -> Self {
         let mut map = FxHashMap::with_capacity_and_hasher(strings.len(), Default::default());
         for (idx, s) in strings.iter().enumerate() {
@@ -304,14 +298,12 @@ impl Interner {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn dynamic_len(&self) -> usize {
         self.strings.len()
     }
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn dynamic_slice_from(&self, start: usize) -> Vec<String> {
         if start >= self.strings.len() {
             Vec::new()

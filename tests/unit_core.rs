@@ -110,8 +110,8 @@ fn bacon_rajan_cycle_collection_and_weak_ref_aba() {
     let mut heap = Heap::new();
 
     // Build A -> B -> A hash cycle
-    let a = heap.alloc(HeapObj::Hash(PerlHash::new()));
-    let b = heap.alloc(HeapObj::Hash(PerlHash::new()));
+    let a = heap.alloc(HeapObj::Hash(Box::new(PerlHash::new())));
+    let b = heap.alloc(HeapObj::Hash(Box::new(PerlHash::new())));
     let ra = heap.alloc_ref(a);
     let rb = heap.alloc_ref(b);
     let wa = heap.alloc_weak_ref(a);

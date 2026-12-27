@@ -495,6 +495,7 @@ FILE_TIMEOUT = float(os.environ.get("PARITY_FILE_TIMEOUT", "35.0"))
 def run_tap_fast(path, exe=bin_path):
     rel_path = os.path.relpath(path, t_dir)
     pty_master = pty_slave = None
+    t0 = time.monotonic()
     try:
         extra_kw = {}
         if rel_path == "op/stat.t":
@@ -510,11 +511,12 @@ def run_tap_fast(path, exe=bin_path):
             timeout=FILE_TIMEOUT,
             **extra_kw,
         )
+        dt = time.monotonic() - t0
         out = proc.stdout
         err = proc.stderr
         rc = proc.returncode
     except subprocess.TimeoutExpired:
-        return (rel_path, "TIMEOUT", 0, 1, 0, -999, False, f"timeout>{FILE_TIMEOUT:.1f}s")
+        return (rel_path, "TIMEOUT", 0, 1, 0, -999, False, f"timeout>{FILE_TIMEOUT:.1f}s", [], FILE_TIMEOUT)
     finally:
         for fd in (pty_slave, pty_master):
             if fd is not None:
@@ -603,7 +605,7 @@ def run_tap_fast(path, exe=bin_path):
     # Extract skip reason from stdout `1..0` line FIRST so warnings on stderr never mask the true skip reason
     skip_line = next((l.strip() for l in out.splitlines() if l.startswith("1..0")), "") if saw_skip_all else ""
     first_err = skip_line if skip_line else next((l.strip() for l in err.splitlines() if l.strip()), "")
-    return (os.path.relpath(path, t_dir), st, ok_cnt, not_ok, skipped, rc, crashed, first_err[:180])
+    return (os.path.relpath(path, t_dir), st, ok_cnt, not_ok, skipped, rc, crashed, first_err[:180], sorted(seen_fail)[:20], round(dt, 4))
 
 pure_perl_dirs = ["base", "cmd", "comp", "io", "japh", "lib", "mro", "op", "opbasic", "re", "run", "test_pl", "uni"]
 sweep_files = []
@@ -621,8 +623,9 @@ timeout_files = []
 crash_files = []
 skip_all_files = []
 failed_files = {}
+failed_meta = {}
 with ThreadPoolExecutor(max_workers=8) as ex:
-    for rel, st, okc, nok, skp, rc, crashed, ferr in ex.map(run_tap_fast, sweep_files):
+    for rel, st, okc, nok, skp, rc, crashed, ferr, fail_ids, dt_s in ex.map(run_tap_fast, sweep_files):
         top = rel.split(os.sep)[0]
         rec = by_dir.setdefault(top, {"total": 0, "passed_active": 0, "skip_all": 0, "passed": 0, "failed": 0, "timeout": 0, "crash": 0, "ok": 0, "not_ok": 0, "skipped": 0})
         rec["total"] += 1
@@ -642,67 +645,90 @@ with ThreadPoolExecutor(max_workers=8) as ex:
         else:
             rec["failed"] += 1
             failed_files[rel] = {"rc": rc, "ok": okc, "not_ok": nok, "crashed": crashed, "err": ferr}
+            failed_meta[rel] = {"failed_ids": fail_ids, "sec": dt_s}
         rec["ok"] += okc
         rec["not_ok"] += nok
         rec["skipped"] += skp
 cleanup_stale_tmp()
 
+# Shared @INC-preserving wrapper for calibrating SKIP_ALL and FAIL files against system perl.
+_inc_pat = re.compile(r"(@INC\s*=\s*[^;}\n]+|set_up_inc\([^)]+\)[^;}\n]*)")
+def _run_perl_inc_wrapped(rel, timeout_s=5):
+    p = os.path.join(t_dir, rel)
+    try:
+        raw_src = open(p, "r", errors="replace").read()
+    except OSError as e:
+        return ("PROBE_ERR", 0, 0, 1, str(e)[:180], [], 0.0)
+    lines = raw_src.splitlines(True)
+    shebang = lines[0] if lines and lines[0].startswith("#!") else ""
+    body = "".join(lines[1:]) if shebang else raw_src
+    m_end = re.search(r"^__(?:END|DATA)__\b", body, re.MULTILINE)
+    code_part = body[:m_end.start()] if m_end else body
+    tail_part = body[m_end.start():] if m_end else ""
+    patched_code = _inc_pat.sub(r"\1; push @INC, @main::__SYS_INC", code_part)
+    flags = ["-I."]
+    if shebang and re.search(r"(?:^|\s)-w\b", shebang):
+        flags.append("-w")
+    inc_shim = (
+        "#line 1 \"" + p.replace("\\", "\\\\").replace("\"", "\\\"") + "\"\n"
+        "BEGIN { $0 = \"" + rel.replace("\\", "\\\\").replace("\"", "\\\"") + "\"; "
+        "our @__SYS_INC = @INC; "
+        "*CORE::GLOBAL::require = sub { "
+        "my $a = shift; "
+        "if (defined $a && $a !~ /^v?[0-9]/ && !grep { $_ eq $main::__SYS_INC[-1] } @INC) { push @INC, @main::__SYS_INC; } "
+        "return CORE::require($a); "
+        "}; }\n"
+    )
+    wrapped = inc_shim + "#line 1 \"" + p.replace("\\", "\\\\").replace("\"", "\\\"") + "\"\n" + patched_code + tail_part
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run([perl_path] + flags, input=wrapped, cwd=t_dir, capture_output=True, text=True, errors="replace", timeout=timeout_s)
+        dt = time.monotonic() - t0
+        out, err, prc = proc.stdout, proc.stderr, proc.returncode
+    except subprocess.TimeoutExpired:
+        return ("TIMEOUT", 0, 0, 124, "timeout", [], round(time.monotonic() - t0, 4))
+    saw_skip = any(re.match(r"^1\.\.0\b", l) for l in out.splitlines())
+    pok = sum(1 for l in out.splitlines() if re.match(r"^ok\b", l))
+    p_fail_ids = []
+    pnok = 0
+    next_id = 1
+    for l in out.splitlines():
+        if re.search(r"(?:^|\d|\s)not ok\b", l) and not re.match(r"^not ok\b.*#\s*TODO\b", l, re.IGNORECASE):
+            pnok += 1
+            mn = re.search(r"not ok\s+(\d+)", l)
+            if mn:
+                nid = int(mn.group(1))
+                p_fail_ids.append(nid)
+                next_id = nid + 1
+            else:
+                p_fail_ids.append(next_id)
+                next_id += 1
+            continue
+        mo = re.match(r"^ok\s+(\d+)(?:\s|$|-|#)", l)
+        if mo:
+            next_id = int(mo.group(1)) + 1
+        elif re.match(r"^ok(?:\s*(?:-|#|$))", l):
+            next_id += 1
+    skip_line = next((l.strip() for l in out.splitlines() if l.startswith("1..0")), "")
+    perr = skip_line if skip_line else next((l.strip() for l in err.splitlines() if l.strip()), "")
+    if saw_skip and pok == 0 and prc == 0:
+        pst = "SKIP_ALL"
+    elif pok > 0:
+        pst = "PASS" if (prc == 0 and pnok == 0) else "ACTIVE_FAIL"
+    else:
+        pst = "PROBE_ERR"
+    return (pst, pok, pnok, prc, perr[:180], sorted(set(p_fail_ids))[:20], round(dt, 4))
+
 # Probe system perl on every perlrs SKIP_ALL file while preserving system perl's stdlib @INC
-# (so tests that do `BEGIN { @INC = '../lib'; }` or `set_up_inc('../lib')` don't fail on missing .perl5-tests/lib/Config.pm).
 legit_skip_all = []
 false_skip_all = []
 perl_probe_errors = []
 if skip_all_files:
     set_t_perl_symlink(perl_path)
-    _inc_pat = re.compile(r"(@INC\s*=\s*[^;}\n]+|set_up_inc\([^)]+\)[^;}\n]*)")
     def _probe_perl_skip(item):
         rel, reason = item
-        p = os.path.join(t_dir, rel)
-        try:
-            raw_src = open(p, "r", errors="replace").read()
-        except OSError as e:
-            return (rel, reason, "PROBE_ERR", 0, 0, 1, str(e)[:180])
-        # Preserve shebang flags (e.g. -w, -T) and prepend @__SYS_INC capture; restore @INC after @INC= / set_up_inc()
-        lines = raw_src.splitlines(True)
-        shebang = lines[0] if lines and lines[0].startswith("#!") else ""
-        body = "".join(lines[1:]) if shebang else raw_src
-        # Only rewrite before __END__ / __DATA__
-        m_end = re.search(r"^__(?:END|DATA)__\b", body, re.MULTILINE)
-        code_part = body[:m_end.start()] if m_end else body
-        tail_part = body[m_end.start():] if m_end else ""
-        patched_code = _inc_pat.sub(r"\1; push @INC, @main::__SYS_INC", code_part)
-        # Extract safe flags from shebang (-w, -l, -Mutf8) excluding -T (taint rejects @__SYS_INC)
-        flags = ["-I."]
-        if shebang and re.search(r"(?:^|\s)-w\b", shebang):
-            flags.append("-w")
-        inc_shim = (
-            "#line 1 \"" + p.replace("\\", "\\\\").replace("\"", "\\\"") + "\"\n"
-            "BEGIN { $0 = \"" + rel.replace("\\", "\\\\").replace("\"", "\\\"") + "\"; "
-            "our @__SYS_INC = @INC; "
-            "*CORE::GLOBAL::require = sub { "
-            "my $a = shift; "
-            "if (defined $a && $a !~ /^v?[0-9]/ && !grep { $_ eq $main::__SYS_INC[-1] } @INC) { push @INC, @main::__SYS_INC; } "
-            "return CORE::require($a); "
-            "}; }\n"
-        )
-        wrapped = inc_shim + "#line 1 \"" + p.replace("\\", "\\\\").replace("\"", "\\\"") + "\"\n" + patched_code + tail_part
-        try:
-            proc = subprocess.run([perl_path] + flags, input=wrapped, cwd=t_dir, capture_output=True, text=True, errors="replace", timeout=5)
-            out, err, prc = proc.stdout, proc.stderr, proc.returncode
-        except subprocess.TimeoutExpired:
-            return (rel, reason, "TIMEOUT", 0, 0, 124, "timeout")
-        saw_skip = any(re.match(r"^1\.\.0\b", l) for l in out.splitlines())
-        pok = sum(1 for l in out.splitlines() if re.match(r"^ok\b", l))
-        pnok = sum(1 for l in out.splitlines() if re.search(r"(?:^|\d|\s)not ok\b", l) and not re.match(r"^not ok\b.*#\s*TODO\b", l, re.IGNORECASE))
-        skip_line = next((l.strip() for l in out.splitlines() if l.startswith("1..0")), "")
-        perr = skip_line if skip_line else next((l.strip() for l in err.splitlines() if l.strip()), "")
-        if saw_skip and pok == 0 and prc == 0:
-            pst = "SKIP_ALL"
-        elif pok > 0:
-            pst = "PASS" if (prc == 0 and pnok == 0) else "ACTIVE_FAIL"
-        else:
-            pst = "PROBE_ERR"
-        return (rel, reason, pst, pok, pnok, prc, perr[:180])
+        pst, pok, pnok, prc, perr, _, _ = _run_perl_inc_wrapped(rel, timeout_s=5)
+        return (rel, reason, pst, pok, pnok, prc, perr)
     with ThreadPoolExecutor(max_workers=8) as ex:
         for rel, reason, pst, pok, pnok, prc, perr in ex.map(_probe_perl_skip, skip_all_files):
             if pst == "SKIP_ALL":
@@ -711,6 +737,36 @@ if skip_all_files:
                 false_skip_all.append({"file": rel, "reason": reason, "perl_status": pst, "perl_ok": pok})
             else:
                 perl_probe_errors.append({"file": rel, "reason": reason, "perl_rc": prc, "perl_err": perr})
+    cleanup_stale_tmp()
+
+# Calibrate t_full_sweep FAIL files against live system perl (raw files_failed stays untouched!).
+failed_files_perl_calibration = {}
+files_failed_matching_perl_baseline = 0
+files_failed_perlrs_only = 0
+if failed_files:
+    set_t_perl_symlink(perl_path)
+    def _probe_perl_fail(rel):
+        pst, pok, pnok, prc, perr, p_fail_ids, p_sec = _run_perl_inc_wrapped(rel, timeout_s=20)
+        return (rel, pst, pok, pnok, prc, perr, p_fail_ids, p_sec)
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for rel, pst, pok, pnok, prc, perr, p_fail_ids, p_sec in ex.map(_probe_perl_fail, sorted(failed_files.keys())):
+            rs_ids = failed_meta.get(rel, {}).get("failed_ids", [])
+            rs_sec = failed_meta.get(rel, {}).get("sec", 0.0)
+            matches_baseline = (pst == "ACTIVE_FAIL") and (len(rs_ids) > 0) and (p_fail_ids == rs_ids)
+            if matches_baseline:
+                files_failed_matching_perl_baseline += 1
+            else:
+                files_failed_perlrs_only += 1
+            failed_files_perl_calibration[rel] = {
+                "perl_status": pst,
+                "perl_ok": pok,
+                "perl_not_ok": pnok,
+                "perl_failed_ids": p_fail_ids,
+                "perlrs_failed_ids": rs_ids,
+                "matches_perl_baseline": matches_baseline,
+                "perl_sec": p_sec,
+                "perlrs_sec": rs_sec,
+            }
     cleanup_stale_tmp()
 
 def classify_timeout(rel):
@@ -754,6 +810,9 @@ t_full_sweep = {
     "legit_skip_all_files": legit_skip_all,
     "perl_probe_error_files": perl_probe_errors,
     "failed_files": dict(sorted(failed_files.items())),
+    "failed_files_perl_calibration": failed_files_perl_calibration,
+    "files_failed_matching_perl_baseline": files_failed_matching_perl_baseline,
+    "files_failed_perlrs_only": files_failed_perlrs_only,
     "excluded_non_core_dirs": {k: v for k, v in t_inventory.items() if k not in pure_perl_dirs},
     "by_dir": dict(sorted(by_dir.items())),
 }
@@ -795,7 +854,7 @@ with open(report_path, "w") as fh:
 
 print("=== Official Perl/perl5 v5.34.1 Parity Scorecard ===")
 print(f"  Full t/ inventory: {total_files} .t files across {len(t_inventory)} directories (pure_perl_swept={probed_files}, excluded_non_core={total_files - probed_files}, missing_candidates={len(missing_candidates)})")
-print(f"  t_full_sweep:    {t_full_sweep['files_passed_active']}/{t_full_sweep['files_swept']} active PASS + {t_full_sweep['files_skip_all']} skip_all (legit={t_full_sweep['files_skip_all_legit']}, false={t_full_sweep['files_skip_all_false']}, probe_err={t_full_sweep['files_skip_all_probe_err']}) | fail={t_full_sweep['files_failed']} | timeout={t_full_sweep['files_timeout']} | crash={t_full_sweep['files_crash']}")
+print(f"  t_full_sweep:    {t_full_sweep['files_passed_active']}/{t_full_sweep['files_swept']} active PASS + {t_full_sweep['files_skip_all']} skip_all (legit={t_full_sweep['files_skip_all_legit']}, false={t_full_sweep['files_skip_all_false']}, probe_err={t_full_sweep['files_skip_all_probe_err']}) | fail={t_full_sweep['files_failed']} (perl_baseline_match={t_full_sweep['files_failed_matching_perl_baseline']}, perlrs_only={t_full_sweep['files_failed_perlrs_only']}) | timeout={t_full_sweep['files_timeout']} | crash={t_full_sweep['files_crash']}")
 for s in suites:
     pct = (100.0 * s["files_passed_active"] / s["files_total"]) if s["files_total"] else 0.0
     sk_note = f" (+{s['files_skip_all']} skip_all)" if s["files_skip_all"] else ""

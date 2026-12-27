@@ -82,7 +82,6 @@ pub mod warn_flags {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_category(cat: &str) -> u32 {
         match cat {
             "all" => ALL,
@@ -308,7 +307,6 @@ pub enum BuiltinId {
 }
 
 impl BuiltinId {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "print" => Self::Print,
@@ -358,7 +356,6 @@ impl BuiltinId {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn from_name_cold(name: &str) -> Option<Self> {
         Some(match name {
             "read" => Self::Read,
@@ -1007,21 +1004,18 @@ pub struct CompiledSubSnapshot {
 impl CompiledSubSnapshot {
     /// True if this sub snapshot represents an inline `/(?{...})/` / `s/(?{...})//` code block.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code_inline(&self, interner: &Interner) -> bool {
         interner.resolve(self.name) == RE_CODE_SUB_NAME
     }
 
     /// True if this sub snapshot represents a `qr/(?{...})/` code block.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code_qr(&self, interner: &Interner) -> bool {
         interner.resolve(self.name) == RE_CODE_QR_SUB_NAME
     }
 
     /// True if this sub snapshot represents any regex code block closure.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code(&self, interner: &Interner) -> bool {
         matches!(interner.resolve(self.name), RE_CODE_SUB_NAME | RE_CODE_QR_SUB_NAME)
     }
@@ -1065,7 +1059,6 @@ pub struct CompiledSub {
 }
 
 impl CompiledSub {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn new(id: u32, name: SymId, package: SymId, file: SymId) -> Self {
         Self {
             id,
@@ -1106,21 +1099,18 @@ impl CompiledSub {
 
     /// True if this compiled sub represents an inline `/(?{...})/` / `s/(?{...})//` code block.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code_inline(&self, interner: &Interner) -> bool {
         interner.resolve(self.name) == RE_CODE_SUB_NAME
     }
 
     /// True if this compiled sub represents a `qr/(?{...})/` code block.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code_qr(&self, interner: &Interner) -> bool {
         interner.resolve(self.name) == RE_CODE_QR_SUB_NAME
     }
 
     /// True if this compiled sub represents any regex code block closure.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code(&self, interner: &Interner) -> bool {
         matches!(interner.resolve(self.name), RE_CODE_SUB_NAME | RE_CODE_QR_SUB_NAME)
     }
@@ -1130,7 +1120,6 @@ impl CompiledSub {
     /// the child VM lazily recompiles from `regex_specs` on demand).
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn snapshot_cold(&self) -> CompiledSubSnapshot {
         CompiledSubSnapshot {
             id: self.id,
@@ -1170,7 +1159,6 @@ impl CompiledSub {
     /// Reconstruct a `CompiledSub` inside a child thread VM from a `Send` snapshot.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_snapshot_cold(snap: CompiledSubSnapshot) -> Self {
         let regex_len = snap.regex_specs.len();
         Self {
@@ -1213,7 +1201,6 @@ impl CompiledSub {
     /// Detect 1..=4 straight-line leaf hash/array operations on `$_[0]` (or `my $self = $_[0]` / `my $self = shift`)
     /// (`HashInc`, `HashAddArg`, `HashGet`, `ArrayInc`, `ArrayGet`) for zero-frame inline dispatch.
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn detect_leaf_method(&mut self) {
         let mut active_buf = [Op::Nop; 24];
         let mut active_len = 0usize;
@@ -1238,7 +1225,6 @@ impl CompiledSub {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn detect_leaf_method_slow(&mut self, active: &[Op]) {
         // Detect pure 0-arg or 1-arg forwarding method:
         //   `sub inc { $_[0]->_bump() }`
@@ -2170,7 +2156,6 @@ impl CompiledSub {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn add_const_val(&mut self, v: Value) -> u32 {
         debug_assert!(!v.is_heap(), "const_vals must only hold unboxed values");
         if self.const_dedup.as_ref().is_some_and(|d| !d.vals.is_empty())
@@ -2190,7 +2175,6 @@ impl CompiledSub {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn add_const_val_dedup_cold(&mut self, v: Value) -> u32 {
         let dedup = self.const_dedup.get_or_insert_with(|| Box::new(ConstDedup::default()));
         if dedup.vals.is_empty() {
@@ -2208,7 +2192,6 @@ impl CompiledSub {
         idx
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn add_const_str(&mut self, s: String) -> u32 {
         if self.const_dedup.as_ref().is_some_and(|d| !d.strs.is_empty())
             || self.const_strs.len() >= 64
@@ -2227,7 +2210,6 @@ impl CompiledSub {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn add_const_str_dedup_cold(&mut self, s: String) -> u32 {
         let dedup = self.const_dedup.get_or_insert_with(|| Box::new(ConstDedup::default()));
         if dedup.strs.is_empty() {
@@ -2246,7 +2228,6 @@ impl CompiledSub {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     pub fn add_regex_spec(&mut self, pattern: String, flags: String) -> u16 {
         let idx = self.regex_specs.len() as u16;
         self.regex_specs.push((pattern, flags));
@@ -2264,7 +2245,6 @@ impl CompiledSub {
     /// `desc.func_id` values by `offset` inside `install_compiled_program`.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_re_code_subs(&mut self, rx_idx: u16, subs: Vec<ReCodeSubDesc>) {
         let table = self.re_code_subs.get_or_insert_with(|| Box::new(Vec::new()));
         let need = rx_idx as usize + 1;
@@ -2283,14 +2263,12 @@ impl CompiledSub {
     /// `const_strs` index containing `"\x01RECODE:{rx_idx}:{flags}"`.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn add_dyn_re_code_spec(&mut self, flags: String, subs: Vec<ReCodeSubDesc>) -> u32 {
         let rx_idx = self.add_regex_spec("\x01DYN".to_owned(), flags.clone());
         self.set_re_code_subs(rx_idx, subs);
         self.add_const_str(format!("\x01RECODE:{}:{}", rx_idx, flags))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn emit(&mut self, op: Op, line: u32) -> usize {
         if let Op::Move { dst, src } = op {
             if dst == src {
@@ -2303,7 +2281,6 @@ impl CompiledSub {
         idx
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn patch_jump(&mut self, idx: usize, target: u32) {
         match &mut self.ops[idx] {
             Op::Jump { target: t }
@@ -2323,7 +2300,6 @@ impl CompiledSub {
 impl Op {
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn mnemonic(&self) -> &'static str {
         match self {
             Op::Nop => "Nop",
@@ -2535,7 +2511,6 @@ impl Op {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn disassemble(sub: &CompiledSub, interner: &Interner) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -2556,7 +2531,6 @@ pub fn disassemble(sub: &CompiledSub, interner: &Interner) -> String {
 /// Helper for `detect_leaf_method`: check if `ops` computes `dst_val = $_[0]->{small_const_key}`
 /// matching the same target/key registers used by `IndexSet`.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn find_arg0_hash_get_const_key(
     ops: &[Op],
     const_strs: &[String],
@@ -2597,7 +2571,6 @@ fn find_arg0_hash_get_const_key(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn find_arg0_hash_get(
     ops: &[Op],
     const_strs: &[String],

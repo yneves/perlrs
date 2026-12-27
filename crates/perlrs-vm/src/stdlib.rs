@@ -110,7 +110,6 @@ pub fn universal_version(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn expand_user_props(
     vm: &mut Vm,
     pat: &str,
@@ -125,7 +124,6 @@ pub fn expand_user_props(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
     if let Some(h) = HOOKS.get() {
         (h.filter_util_push_stream)(vm, remaining_source);
@@ -134,7 +132,6 @@ pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn filter_util_pop_stream(vm: &mut Vm) {
     if let Some(h) = HOOKS.get() {
         (h.filter_util_pop_stream)(vm);
@@ -143,7 +140,6 @@ pub fn filter_util_pop_stream(vm: &mut Vm) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn filter_util_has_active_filters(vm: &Vm) -> bool {
     match HOOKS.get() {
         Some(h) => (h.filter_util_has_active_filters)(vm),
@@ -153,7 +149,6 @@ pub fn filter_util_has_active_filters(vm: &Vm) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn filter_util_drain_filtered(vm: &mut Vm) -> VmResult<String> {
     match HOOKS.get() {
         Some(h) => (h.filter_util_drain_filtered)(vm),
