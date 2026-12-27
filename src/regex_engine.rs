@@ -146,13 +146,15 @@ impl Utf8Fallback {
         if let Ok(re) = fast_res {
             return Utf8Fallback::Fast(Box::new(re));
         }
-        if let Ok(re) = fancy_regex::RegexBuilder::new(pat)
-            .backtrack_limit(1_000_000)
-            .delegate_size_limit(10 * 1024 * 1024)
-            .delegate_dfa_size_limit(0)
-            .build()
-        {
-            return Utf8Fallback::Fancy(Box::new(re));
+        if !pat.contains(r"\b") && !pat.contains(r"\B") {
+            if let Ok(re) = fancy_regex::RegexBuilder::new(pat)
+                .backtrack_limit(1_000_000)
+                .delegate_size_limit(10 * 1024 * 1024)
+                .delegate_dfa_size_limit(0)
+                .build()
+            {
+                return Utf8Fallback::Fancy(Box::new(re));
+            }
         }
         if let Some(mini) = try_compile_mini(pat, (false, false, false, false, false), false) {
             return Utf8Fallback::Mini(Box::new(mini));
@@ -16117,15 +16119,26 @@ impl CompiledRegex {
         if !needs_fancy && !needs_perl_vm {
             // ASCII-first fast path: use compact `MiniProg` lazily up to 4 KiB, then `unicode(false)`
             // `regex::bytes::Regex` (zero Unicode tables), falling back to Unicode only on non-ASCII input.
+            let has_shorthand_or_ci = flags.case_insensitive
+                || flags.is_ascii_a()
+                || normalized.contains(r"\w")
+                || normalized.contains(r"\W")
+                || normalized.contains(r"\d")
+                || normalized.contains(r"\D")
+                || normalized.contains(r"\s")
+                || normalized.contains(r"\S")
+                || normalized.contains(r"\b")
+                || normalized.contains(r"\B");
             let can_ascii_first = pattern.is_ascii()
-                && normalized.is_ascii()
                 && !is_non_ascii_ci
                 && !normalized.contains(r"\p{")
                 && !normalized.contains(r"\P{")
-                && !pattern.contains(r"\x{")
-                && !pattern.contains(r"\N{")
-                && !pattern.contains(r"\o{")
-                && !flags.is_locale();
+                && (has_shorthand_or_ci
+                    || (normalized.is_ascii()
+                        && !pattern.contains(r"\x{")
+                        && !pattern.contains(r"\N{")
+                        && !pattern.contains(r"\o{")
+                        && !flags.is_locale()));
             let start_first_bytes = compute_start_first_bytes(pattern, flags);
             if can_ascii_first && non_m_dollar == NonMDollar::Terminal {
                 if normalized.len() <= 160 && !pattern.starts_with(r"\G") {
@@ -16424,34 +16437,36 @@ impl CompiledRegex {
                 }
             }
 
-            if let Ok(fancy) = fancy_regex::RegexBuilder::new(&fancy_norm)
-                .backtrack_limit(1_000_000)
-                .delegate_size_limit(32 * 1024)
-                .delegate_dfa_size_limit(0)
-                .build()
-            {
-                let capture_names = if perl_capture_names.len() == fancy.captures_len().saturating_sub(1) {
-                    perl_capture_names
-                } else {
-                    fancy
-                        .capture_names()
-                        .skip(1)
-                        .map(|n| n.map(|s| s.to_owned()))
-                        .collect()
-                };
-                return Ok(Self {
-                    pattern: pattern.to_owned(),
-                    flags,
-                    backend: RegexBackend::Fancy {
-                        re: fancy,
-                        unicode_norm: None,
-                        unicode_fallback: std::cell::RefCell::new(None),
-                    },
-                    capture_names,
-                    literal_needle,
-                    capture_locs: std::cell::RefCell::new(None),
-        deferred_user_props: None,
-                });
+            if !fancy_norm.contains(r"\b") && !fancy_norm.contains(r"\B") {
+                if let Ok(fancy) = fancy_regex::RegexBuilder::new(&fancy_norm)
+                    .backtrack_limit(1_000_000)
+                    .delegate_size_limit(32 * 1024)
+                    .delegate_dfa_size_limit(0)
+                    .build()
+                {
+                    let capture_names = if perl_capture_names.len() == fancy.captures_len().saturating_sub(1) {
+                        perl_capture_names
+                    } else {
+                        fancy
+                            .capture_names()
+                            .skip(1)
+                            .map(|n| n.map(|s| s.to_owned()))
+                            .collect()
+                    };
+                    return Ok(Self {
+                        pattern: pattern.to_owned(),
+                        flags,
+                        backend: RegexBackend::Fancy {
+                            re: fancy,
+                            unicode_norm: None,
+                            unicode_fallback: std::cell::RefCell::new(None),
+                        },
+                        capture_names,
+                        literal_needle,
+                        capture_locs: std::cell::RefCell::new(None),
+                        deferred_user_props: None,
+                    });
+                }
             }
         }
 
@@ -16481,13 +16496,13 @@ impl CompiledRegex {
         } else {
             fallback_norm_raw
         };
-        match fancy_regex::RegexBuilder::new(&fallback_norm)
-            .backtrack_limit(1_000_000)
-            .delegate_size_limit(32 * 1024)
-            .delegate_dfa_size_limit(0)
-            .build()
-        {
-            Ok(fancy) => {
+        if !fallback_norm.contains(r"\b") && !fallback_norm.contains(r"\B") {
+            if let Ok(fancy) = fancy_regex::RegexBuilder::new(&fallback_norm)
+                .backtrack_limit(1_000_000)
+                .delegate_size_limit(32 * 1024)
+                .delegate_dfa_size_limit(0)
+                .build()
+            {
                 let capture_names = if perl_capture_names.len() == fancy.captures_len().saturating_sub(1) {
                     perl_capture_names
                 } else {
@@ -16497,7 +16512,7 @@ impl CompiledRegex {
                         .map(|n| n.map(|s| s.to_owned()))
                         .collect()
                 };
-                Ok(Self {
+                return Ok(Self {
                     pattern: pattern.to_owned(),
                     flags,
                     backend: RegexBackend::Fancy {
@@ -16508,32 +16523,30 @@ impl CompiledRegex {
                     capture_names,
                     literal_needle,
                     capture_locs: std::cell::RefCell::new(None),
-        deferred_user_props: None,
-                })
-            }
-            Err(e) => {
-                validate_perl_regex_syntax(stripped_pat.as_ref(), flags)?;
-                // Translate unknown `\p{...}` / `\P{...}` compile errors into exact Perl 5 format.
-                if let Some(idx) = pattern.find(r"\p{").or_else(|| pattern.find(r"\P{")) {
-                    if let Some(rel) = pattern[idx + 3..].find('}') {
-                        let inner = pattern[idx + 3..idx + 3 + rel].trim();
-                        if is_illegal_user_defined_prop(inner) {
-                            return Err(perl_re_err(
-                                &format!("Illegal user-defined property name \"{}\"", inner),
-                                pattern,
-                                idx + 3 + rel + 1,
-                            ));
-                        }
-                        return Err(perl_re_err(
-                            &format!("Can't find Unicode property definition \"{}\"", inner),
-                            pattern,
-                            idx + 3 + rel + 1,
-                        ));
-                    }
-                }
-                Err(format!("Invalid regex /{}/: {}", pattern, e))
+                    deferred_user_props: None,
+                });
             }
         }
+        validate_perl_regex_syntax(stripped_pat.as_ref(), flags)?;
+        // Translate unknown `\p{...}` / `\P{...}` compile errors into exact Perl 5 format.
+        if let Some(idx) = pattern.find(r"\p{").or_else(|| pattern.find(r"\P{")) {
+            if let Some(rel) = pattern[idx + 3..].find('}') {
+                let inner = pattern[idx + 3..idx + 3 + rel].trim();
+                if is_illegal_user_defined_prop(inner) {
+                    return Err(perl_re_err(
+                        &format!("Illegal user-defined property name \"{}\"", inner),
+                        pattern,
+                        idx + 3 + rel + 1,
+                    ));
+                }
+                return Err(perl_re_err(
+                    &format!("Can't find Unicode property definition \"{}\"", inner),
+                    pattern,
+                    idx + 3 + rel + 1,
+                ));
+            }
+        }
+        Err(format!("Invalid regex /{}/", pattern))
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
@@ -23875,5 +23888,21 @@ $x })b"#,
         assert!(build_ascii_bytes_re(r"[^\w\u{200C}\u{200D}]+").is_some());
         assert!(build_ascii_bytes_re(r"\p{Letter}").is_none());
         assert!(build_ascii_bytes_re(r"(?l)\w+").is_none());
+    }
+
+    #[test]
+    fn r9_unicode_word_boundary_no_fancy_panic() {
+        let rx_g = CompiledRegex::compile(r"\b(.)\x{100}", RegexFlags::from_str("g")).unwrap();
+        let hay = "a\u{100}/\u{100}b";
+        let hits = rx_g.find_all(hay);
+        assert_eq!(hits.len(), 2);
+        let c1 = hits[0].captures[0].unwrap();
+        let c2 = hits[1].captures[0].unwrap();
+        assert_eq!(&hay[c1.0..c1.1], "a");
+        assert_eq!(&hay[c2.0..c2.1], "/");
+
+        let rx_s = CompiledRegex::compile(r"\b.\x{100}", RegexFlags::default()).unwrap();
+        let m = rx_s.find_from_ascii("a\u{100}", 0, Some(false)).unwrap();
+        assert_eq!(m.full_span, (0, 3));
     }
 }
