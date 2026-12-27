@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:38:36.648Z",
-  "seq": 308,
+  "updatedAt": "2026-12-27T15:38:41.158Z",
+  "seq": 309,
   "clearances": [
     {
-      "id": "clr-c272e7da1a4a",
-      "flightId": "wave4-sec16-sec11fx",
-      "flightName": "wave4-sec16-sec11fx",
+      "id": "clr-19bc20f4e3fe",
+      "flightId": "land-wave4",
+      "flightName": "land-wave4",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -15,15 +15,17 @@
         "crates/perlrs-core/Cargo.toml",
         "crates/perlrs-vm/Cargo.toml",
         "src/value.rs",
-        "src/vm.rs"
+        "src/vm.rs",
+        "tests/unit_core.rs"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:36:55.602Z",
-      "initialAcquiredAtMs": 1798385815602,
+      "acquiredAt": "2026-12-27T15:38:41.158Z",
+      "initialAcquiredAtMs": 1798385921158,
       "renewCount": 0,
+      "ownerPid": 73446,
       "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:41:55.602Z",
-      "expiresAtMs": 1798386115602,
+      "expiresAt": "2026-12-27T15:43:41.158Z",
+      "expiresAtMs": 1798386221158,
       "missionId": null
     }
   ],
