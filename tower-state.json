@@ -1,9 +1,43 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T19:14:17.401Z",
-  "seq": 449,
-  "clearances": [],
+  "updatedAt": "2026-12-27T19:18:18.227Z",
+  "seq": 450,
+  "clearances": [
+    {
+      "id": "clr-0901a3b99786",
+      "flightId": "land-docs-governance",
+      "flightName": "land-docs-governance",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".github/workflows/ci.yml",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "README.md",
+        "SECURITY.md",
+        "docs/README.md",
+        "docs/architecture",
+        "docs/code",
+        "docs/guides",
+        "docs/iso",
+        "docs/spec",
+        "fbw/repo.map.fbw",
+        "scripts/check-docs.mjs",
+        "scripts/verify-iso.sh"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T19:18:18.227Z",
+      "initialAcquiredAtMs": 1798399098227,
+      "renewCount": 0,
+      "ownerPid": 41645,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T19:23:18.227Z",
+      "expiresAtMs": 1798399398227,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
