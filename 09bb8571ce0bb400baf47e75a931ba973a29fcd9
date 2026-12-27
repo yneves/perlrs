@@ -1,0 +1,20 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-final-v2-r2-g30-g34",
+  "clearanceId": "clr-64d520acb70b",
+  "commitSha": "09bb8571ce0bb400baf47e75a931ba973a29fcd9",
+  "treeSha": "802e90d781c0152cb24b4f16b29b354be8550b37",
+  "zones": [
+    "src/builtins.rs",
+    "src/regex_engine.rs",
+    "src/stdlib.rs",
+    "src/vm.rs",
+    "tests/security_parity.rs"
+  ],
+  "mapHash": "65d778a4c4edf7b636fb2ae875703e0c35cf2fd4983573df00589dd98393bc1b",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T23:32:37.498Z"
+}
