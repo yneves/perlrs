@@ -35,12 +35,15 @@ pub trait ReEvalHook {
 
     /// Match a postponed `(??{...})` sub-expression produced by the host VM at `cur_pos`.
     /// Returns `Ok(Some((end_pos, next_caps)))` or `Ok(None)` if it failed to match.
+    /// Implementations MUST thread `mctx` so postponed regex execution shares the outer
+    /// cumulative `RegexBudget` and match context.
     fn match_postponed(
         &mut self,
         token: u64,
         text: &str,
         cur_pos: usize,
         start_byte: usize,
+        mctx: &mut MatchContext,
     ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String>;
 
     /// Match a postponed `(??{...})` sub-expression at `cur_pos`, returning all candidate
@@ -53,8 +56,9 @@ pub trait ReEvalHook {
         text: &str,
         cur_pos: usize,
         start_byte: usize,
+        mctx: &mut MatchContext,
     ) -> Result<Vec<(usize, Vec<Option<(usize, usize)>>)>, String> {
-        match self.match_postponed(token, text, cur_pos, start_byte)? {
+        match self.match_postponed(token, text, cur_pos, start_byte, mctx)? {
             Some(m) => Ok(vec![m]),
             None => Ok(Vec::new()),
         }
@@ -132,6 +136,9 @@ pub struct MatchContext {
     pub failed_regerror: Option<String>,
     pub postponed_collect_armed: bool,
     pub postponed_ends: Option<Vec<usize>>,
+    /// When `Some(start)`, reject zero-width top-level matches starting at `start`
+    /// so scalar `/g` zero-width retries advance cleanly without bypassing `RegexBudget`.
+    pub require_nonempty_at: Option<usize>,
 }
 
 impl Default for MatchContext {
@@ -148,6 +155,7 @@ impl Default for MatchContext {
             failed_regerror: None,
             postponed_collect_armed: false,
             postponed_ends: None,
+            require_nonempty_at: None,
         }
     }
 }
@@ -7505,6 +7513,12 @@ impl MiniProg {
                     {
                         break 'exec MiniOutcome::Backtrack;
                     }
+                    if depth == 0
+                        && mctx.require_nonempty_at == Some(state.match_start)
+                        && pos <= state.match_start
+                    {
+                        break 'exec MiniOutcome::Backtrack;
+                    }
                     return MiniOutcome::Matched(pos);
                 }
                 MiniInst::Jump(target) => {
@@ -8357,12 +8371,19 @@ impl MiniProg {
                             let keep_marks = ctx.marks.len();
                             let saved_armed = mctx.postponed_collect_armed;
                             let saved_ends = mctx.postponed_ends.take();
+                            let saved_req_nonempty = mctx.require_nonempty_at.take();
                             mctx.postponed_collect_armed = true;
-                            let post_res = ctx.hook.match_postponed_all(tok, text, pos, g_pos);
+                            let post_res = ctx.hook.match_postponed_all(tok, text, pos, g_pos, mctx);
                             let collected_ends = mctx.postponed_ends.take();
                             mctx.postponed_collect_armed = saved_armed;
                             mctx.postponed_ends = saved_ends;
+                            mctx.require_nonempty_at = saved_req_nonempty;
                             ctx.depth -= 1;
+                            if mctx.budget.is_exhausted() {
+                                state.last_reg_val = prev_reg_val;
+                                unwind_eval_marks(&mut eval_ctx, mark_len);
+                                break 'exec MiniOutcome::Backtrack;
+                            }
                             match post_res {
                                 Ok(alts) => {
                                     // Prefer direct `match_postponed_all` results when the host VM
@@ -8534,6 +8555,12 @@ impl MiniProg {
                         if out.len() >= 16_384 {
                             return MiniOutcome::Accepted(pos);
                         }
+                        break 'exec MiniOutcome::Backtrack;
+                    }
+                    if depth == 0
+                        && mctx.require_nonempty_at == Some(state.match_start)
+                        && pos <= state.match_start
+                    {
                         break 'exec MiniOutcome::Backtrack;
                     }
                     return MiniOutcome::Accepted(pos);
@@ -15817,6 +15844,7 @@ mod uniprop_tests {
                 text: &str,
                 cur_pos: usize,
                 _start_byte: usize,
+                _mctx: &mut MatchContext,
             ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
                 self.events.push(format!("post:{token}:pos={cur_pos}"));
                 if let Some(e) = &self.postponed_err {
@@ -15957,6 +15985,7 @@ mod uniprop_tests {
                 _text: &str,
                 _cur_pos: usize,
                 _start_byte: usize,
+                _mctx: &mut MatchContext,
             ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
                 Ok(self.alts.first().cloned())
             }
@@ -15966,6 +15995,7 @@ mod uniprop_tests {
                 _text: &str,
                 _cur_pos: usize,
                 _start_byte: usize,
+                _mctx: &mut MatchContext,
             ) -> Result<Vec<(usize, Vec<Option<(usize, usize)>>)>, String> {
                 Ok(self.alts.clone())
             }
@@ -16033,6 +16063,7 @@ mod uniprop_tests {
                 _text: &str,
                 _cur_pos: usize,
                 _start_byte: usize,
+                _mctx: &mut MatchContext,
             ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
                 Ok(None)
             }

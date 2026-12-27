@@ -10001,7 +10001,12 @@ pub(crate) fn install_warnings_all_guard(vm: &mut Vm) {
 #[cold]
 #[inline(never)]
 fn hash_util_hash_seed(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let hex = crate::cli::active_hash_seed_config().seed_hex.clone();
+    let hex = vm
+        .hash_seed_hex
+        .get_or_insert_with(|| {
+            crate::cli::active_hash_seed_config_for_sysops(vm.sysops.as_ref()).seed_hex
+        })
+        .clone();
     Ok(vm.heap.alloc_str(hex))
 }
 

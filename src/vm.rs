@@ -1186,6 +1186,8 @@ pub struct Vm {
     pub shared_ids: HashSet<(u32, u32)>,
     pub posix_ctype_locale: String,
     pub last_captures_tainted: bool,
+    /// Per-VM cached `Hash::Util::hash_seed()` hex string (SysOps-isolated; never leaks host env under `DenyAllSysOps`).
+    pub hash_seed_hex: Option<String>,
     pub tainted_exec: bool,
     pub orig_env_id: Option<GcId>,
     pub vm_ext_state: HashMap<&'static str, Box<dyn std::any::Any>>,
@@ -1416,6 +1418,7 @@ impl Vm {
             shared_ids: HashSet::new(),
             posix_ctype_locale: String::new(),
             last_captures_tainted: false,
+            hash_seed_hex: None,
             tainted_exec: false,
             orig_env_id: None,
             vm_ext_state: HashMap::new(),
@@ -36025,6 +36028,7 @@ impl crate::regex_vm::ReEvalHook for NonEmptyRetryHook {
         _text: &str,
         _cur_pos: usize,
         _start_byte: usize,
+        _mctx: &mut crate::regex_vm::MatchContext,
     ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
         Ok(None)
     }
@@ -39300,12 +39304,34 @@ impl Vm {
                 matches!(self.heap.get(id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _)))
             })
         });
-        let mut mctx = self.make_match_context();
+        let is_global_list = rx.flags.global && ctx == Context::List;
+        let is_global_scalar = rx.flags.global && !is_global_list;
+        let zw_retry = is_global_scalar
+            && pos_info.is_some_and(|(k, sig)| self.pos_map.zero_width == Some((k, start, sig)));
+        if is_global_scalar {
+            if start == 0 && !zw_retry {
+                self.pos_map.g_budget.reset();
+            }
+            if zw_retry {
+                self.pos_map.zero_width = None;
+            }
+        }
+        let mut mctx = if is_global_scalar {
+            self.make_match_context()
+                .with_budget(std::mem::take(&mut self.pos_map.g_budget))
+        } else {
+            self.make_match_context()
+        };
+        if zw_retry {
+            mctx.require_nonempty_at = Some(start);
+        }
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info, target_is_ref)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
-        let is_global_list = rx.flags.global && ctx == Context::List;
         let run_res: Result<(), String> = (|| {
+            if zw_retry && start >= text.len() {
+                return Ok(());
+            }
             hook.precompile_phase_blocks_cold(&raw_code_meta)?;
             loop {
                 if start > text.len() || mctx.budget.is_exhausted() {
@@ -39367,6 +39393,9 @@ impl Vm {
                 hook.vm.heap.release(v);
             }
             hook.finish(false, None);
+            if is_global_scalar {
+                self.pos_map.g_budget = mctx.budget;
+            }
             return Err(e);
         }
         let saved_closures: Vec<(GcId, bool, bool)> = if any_match && !hook.closures.is_empty() {
@@ -39380,6 +39409,12 @@ impl Vm {
             Vec::new()
         };
         hook.finish(any_match, last_reg_val_id);
+        if is_global_scalar {
+            self.pos_map.g_budget = mctx.budget;
+            if !any_match && !rx.flags.keep_pos {
+                self.pos_map.g_budget.reset();
+            }
+        }
         self.drain_regex_match_warnings()?;
         if is_global_list {
             for old in self.list_buf.drain(..) {
@@ -39443,6 +39478,9 @@ impl Vm {
                         last_end
                     };
                     self.pos_map.insert(k, (stored, sig));
+                    if m.full_span.0 == m.full_span.1 || m.full_span.1 <= start {
+                        self.pos_map.zero_width = Some((k, stored, sig));
+                    }
                 }
                 self.last_match_pos = last_end;
             }
@@ -41505,7 +41543,11 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
         text: &str,
         cur_pos: usize,
         _start_byte: usize,
+        mctx: &mut crate::regex_vm::MatchContext,
     ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
+        if mctx.budget.is_exhausted() {
+            return Ok(None);
+        }
         if self.recursion_depth >= Self::MAX_POSTPONED_DEPTH {
             return Err("Complex regular subexpression recursion limit exceeded".to_owned());
         }
@@ -41536,7 +41578,7 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
             .with_rx_meta(&rx);
             sub_hook.recursion_depth = self.recursion_depth;
             sub_hook.owned_closures = sub_cls.into_iter().map(|(cid, _, _)| cid).collect();
-            let r = rx.exec_mini_with_eval(text, cur_pos, &mut sub_hook);
+            let r = rx.exec_mini_with_eval_ctx(text, cur_pos, &mut sub_hook, mctx);
             match r {
                 Ok((Some(mm), _)) if mm.full_span.0 == cur_pos => {
                     sub_hook.finish(true, mm.last_reg_val);
@@ -41552,7 +41594,7 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
                 }
             }
         } else {
-            match rx.find_from(text, cur_pos) {
+            match rx.find_from_with_ctx(text, cur_pos, mctx) {
                 Some(m) if m.full_span.0 == cur_pos => Ok(Some((m.full_span.1, m.captures))),
                 _ => Ok(None),
             }
@@ -41741,8 +41783,9 @@ mod re_eval_lane4_tests {
         );
         hook.postponed_rxs.push(rx);
         hook.postponed_tokens = 1;
-        assert_eq!(hook.match_postponed(0, "abcd", 1, 0), Ok(Some((3, vec![]))));
-        assert_eq!(hook.match_postponed(0, "abcd", 0, 0), Ok(None));
+        let mut mctx = crate::regex_vm::MatchContext::default();
+        assert_eq!(hook.match_postponed(0, "abcd", 1, 0, &mut mctx), Ok(Some((3, vec![]))));
+        assert_eq!(hook.match_postponed(0, "abcd", 0, 0, &mut mctx), Ok(None));
 
         let next_r = hook.vm.heap.alloc_str("step1".to_owned());
         hook.undo_entries.push(ReEvalUndoEntry {

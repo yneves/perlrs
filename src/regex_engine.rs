@@ -23163,6 +23163,7 @@ mod tests {
                 text: &str,
                 cur_pos: usize,
                 _start_byte: usize,
+                _mctx: &mut MatchContext,
             ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
                 if text[cur_pos..].starts_with("XY") {
                     Ok(Some((cur_pos + 2, vec![Some((cur_pos, cur_pos + 2))])))
@@ -23406,6 +23407,7 @@ $x })b"#,
                 _text: &str,
                 _cur_pos: usize,
                 _start_byte: usize,
+                _mctx: &mut MatchContext,
             ) -> Result<Option<(usize, Vec<Option<(usize, usize)>>)>, String> {
                 Ok(None)
             }

@@ -146,6 +146,7 @@ pub struct RunConfig {
     pub disasm: bool,
     pub disable_jit: bool,
     pub hardened: bool,
+    pub sandboxed: bool,
     pub sysops: Arc<dyn SysOps>,
     pub budget: ResourceBudget,
     pub max_heap_bytes: usize,
@@ -193,6 +194,7 @@ impl Default for RunConfig {
             disasm: false,
             disable_jit: false,
             hardened: false,
+            sandboxed: false,
             sysops: Arc::new(HostSysOps),
             budget: ResourceBudget::default(),
             max_heap_bytes: 0,
@@ -242,6 +244,7 @@ impl fmt::Debug for RunConfig {
             .field("disasm", &self.disasm)
             .field("disable_jit", &self.disable_jit)
             .field("hardened", &self.hardened)
+            .field("sandboxed", &self.sandboxed)
             .field("sysops", &"<dyn SysOps>")
             .field("budget", &self.budget)
             .field("max_heap_bytes", &self.max_heap_bytes)
@@ -262,6 +265,7 @@ impl RunConfig {
             max_heap_bytes: HARDENED_MAX_HEAP_BYTES,
             disable_jit: true,
             hardened: true,
+            sandboxed: true,
             taint_mode: 1,
             ..Self::default()
         }
@@ -276,6 +280,7 @@ impl RunConfig {
             max_heap_bytes: SANDBOXED_MAX_HEAP_BYTES,
             disable_jit: true,
             hardened: true,
+            sandboxed: true,
             taint_mode: 1,
             ..Self::default()
         }
@@ -797,7 +802,10 @@ fn parse_long_switch_cold(
         "--hardened" => {
             cfg.hardened = true;
             cfg.disable_jit = true;
-            cfg.sysops = Arc::new(RestrictedSysOps);
+            // Never downgrade DenyAllSysOps back to RestrictedSysOps if --sandboxed was already set.
+            if !cfg.sandboxed {
+                cfg.sysops = Arc::new(RestrictedSysOps);
+            }
             let hb = hardened_resource_budget();
             cfg.budget.max_steps = cfg.budget.max_steps.min(hb.max_steps);
             cfg.budget.max_str_bytes = cfg.budget.max_str_bytes.min(hb.max_str_bytes);
@@ -813,6 +821,7 @@ fn parse_long_switch_cold(
             return Ok(true);
         }
         "--sandboxed" => {
+            cfg.sandboxed = true;
             cfg.hardened = true;
             cfg.disable_jit = true;
             cfg.sysops = Arc::new(DenyAllSysOps);
@@ -1967,24 +1976,16 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
     }
 
     // 4. Sync hash seed configuration lazily only when permitted by SysOps.
-    let has_hash_env = cfg
-        .sysops
-        .env_var("PERL_HASH_SEED")
-        .ok()
-        .flatten()
-        .is_some()
-        || cfg
-            .sysops
-            .env_var("PERL_PERTURB_KEYS")
-            .ok()
-            .flatten()
-            .is_some();
-    if has_hash_env {
-        let _ = active_hash_seed_config();
+    let raw_seed = cfg.sysops.env_var("PERL_HASH_SEED").ok().flatten();
+    let raw_perturb = cfg.sysops.env_var("PERL_PERTURB_KEYS").ok().flatten();
+    if raw_seed.is_some() || raw_perturb.is_some() {
+        let hcfg = parse_hash_seed_config(raw_seed.as_deref(), raw_perturb.as_deref());
+        crate::gc::set_hash_seed_config(hcfg.seed, hcfg.perturb_mode);
+        let _ = ACTIVE_HASH_SEED.set(hcfg);
     }
     if let Ok(Some(dbg)) = cfg.sysops.env_var("PERL_HASH_SEED_DEBUG") {
         if !dbg.is_empty() && dbg != "0" {
-            emit_hash_seed_debug();
+            emit_hash_seed_debug_with_sysops(cfg.sysops.as_ref());
         }
     }
 
@@ -2080,8 +2081,12 @@ pub fn parse_hash_seed_config(
         }
         digits
     } else {
-        let pid = std::process::id();
-        format!("{:08x}", pid.wrapping_mul(0x9e37_79b9) ^ 0x1234_abcd)
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let rs = RandomState::new();
+        let mut h = rs.build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        format!("{:08x}", (h.finish() as u32))
     };
     let seed = u64::from_str_radix(&seed_hex, 16).unwrap_or(0);
     let perturb_mode: u8 = if let Some(p) = raw_perturb {
@@ -2113,18 +2118,42 @@ pub fn parse_hash_seed_config(
 #[inline(never)]
 pub fn active_hash_seed_config() -> &'static HashSeedConfig {
     ACTIVE_HASH_SEED.get_or_init(|| {
-        let raw_seed = std::env::var("PERL_HASH_SEED").ok();
-        let raw_perturb = std::env::var("PERL_PERTURB_KEYS").ok();
-        let cfg = parse_hash_seed_config(raw_seed.as_deref(), raw_perturb.as_deref());
+        let cfg = parse_hash_seed_config(None, None);
         crate::gc::set_hash_seed_config(cfg.seed, cfg.perturb_mode);
         cfg
     })
 }
 
+/// Resolve the active hash seed configuration strictly through `sysops`.
+/// When `sysops.env_var` is denied (e.g. `DenyAllSysOps` under `--sandboxed`),
+/// returns a fresh CSPRNG-derived config and NEVER leaks host `PERL_HASH_SEED`.
 #[cold]
 #[inline(never)]
-fn emit_hash_seed_debug() {
-    let cfg = active_hash_seed_config();
+pub fn active_hash_seed_config_for_sysops(sysops: &dyn SysOps) -> HashSeedConfig {
+    let raw_seed = match sysops.env_var("PERL_HASH_SEED") {
+        Ok(v) => v,
+        Err(_) => return parse_hash_seed_config(None, None),
+    };
+    let raw_perturb = match sysops.env_var("PERL_PERTURB_KEYS") {
+        Ok(v) => v,
+        Err(_) => return parse_hash_seed_config(None, None),
+    };
+    if raw_seed.is_some() || raw_perturb.is_some() {
+        return parse_hash_seed_config(raw_seed.as_deref(), raw_perturb.as_deref());
+    }
+    let c = active_hash_seed_config();
+    HashSeedConfig {
+        seed: c.seed,
+        seed_hex: c.seed_hex.clone(),
+        perturb_mode: c.perturb_mode,
+        mode_name: c.mode_name,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_hash_seed_debug_with_sysops(sysops: &dyn SysOps) {
+    let cfg = active_hash_seed_config_for_sysops(sysops);
     eprintln!("HASH_FUNCTION = {}", actual_hash_name());
     eprintln!("HASH_SEED = 0x{}", cfg.seed_hex);
     eprintln!("PERTURB_KEYS = {} ({})", cfg.perturb_mode, cfg.mode_name);
@@ -3029,6 +3058,7 @@ pub fn execute_captured_sandboxed(
     };
     cfg.disable_jit = true;
     cfg.hardened = true;
+    cfg.sandboxed = true;
     if cfg.taint_mode <= 0 {
         cfg.taint_mode = 1;
     }

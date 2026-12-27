@@ -916,4 +916,71 @@ fn r4_zero_width_regex_budget_cli_sandbox_clamping_and_semctl_g9_g10_g11() {
         let r_bad_cmd = perlrs::perlfunc_ext::os_semctl(0, 0, 99999, 0x1234, None);
         assert!(r_bad_cmd.is_err(), "unknown semctl cmd must fail");
     }
+
+    // R5 G9a: Scalar /g eval-group regex shares cumulative pos_map.g_budget across loop iterations
+    // and advances past zero-width matches cleanly.
+    let t_eval_scalar = Instant::now();
+    let r_eval_scalar = run_deny_all(
+        "my $s = (('a' x 15) . 'x') x 40; my $c = 0; $c++ while $s =~ /(?{})(a+)+\\1b|x/g; print $c;",
+    );
+    assert!(
+        t_eval_scalar.elapsed() < Duration::from_secs(2),
+        "scalar /g eval-group bypassed cumulative RegexBudget: {:?}",
+        t_eval_scalar.elapsed()
+    );
+    assert_eq!(r_eval_scalar.exit_code, 0, "stderr={}", r_eval_scalar.stderr);
+    let cnt: usize = r_eval_scalar.stdout.trim().parse().unwrap_or(999);
+    assert!(
+        cnt < 40,
+        "scalar /g eval-group should exhaust cumulative budget before 40 chunks, got {cnt}"
+    );
+
+    let r_eval_zw = run_deny_all(
+        "my $s = 'aa'; my @hits; while ($s =~ /(?{})|a/g) { push @hits, $&; last if @hits > 20; } print scalar(@hits), ':', join(',', @hits);",
+    );
+    assert_eq!(r_eval_zw.exit_code, 0, "stderr={}", r_eval_zw.stderr);
+    assert_eq!(r_eval_zw.stdout.trim(), "5:,a,,a,");
+
+    // R5 G9b: Postponed (??{...}) regex shares cumulative RegexBudget with outer match.
+    let t_post = Instant::now();
+    let r_post = run_deny_all(
+        "my $s = (('a' x 20) . 'x') x 15; my @m = ($s =~ /(??{q((a+)+\\1b)})|x/g); print scalar(@m);",
+    );
+    assert!(
+        t_post.elapsed() < Duration::from_secs(2),
+        "postponed (??{{...}}) regex bypassed cumulative RegexBudget: {:?}",
+        t_post.elapsed()
+    );
+    assert_eq!(r_post.exit_code, 0, "stderr={}", r_post.stderr);
+
+    // R5 G10a: `--sandboxed --hardened` MUST NOT downgrade DenyAllSysOps to RestrictedSysOps.
+    let (_out_sh, _err_sh, code_sh) = run_bin_env(
+        &[
+            "--sandboxed",
+            "--hardened",
+            "-e",
+            "my $ok = open(my $fh, '<', '/etc/hosts') ? 1 : 0; exit($ok);",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        code_sh, 0,
+        "--sandboxed --hardened downgraded DenyAllSysOps and opened /etc/hosts"
+    );
+
+    // R5 G10b: `PERL_HASH_SEED=0xdeadbeef --sandboxed` MUST NOT leak host PERL_HASH_SEED via Hash::Util::hash_seed().
+    let (_out_hs, err_hs, code_hs) = run_bin_env(
+        &[
+            "--sandboxed",
+            "-e",
+            "use Hash::Util qw(hash_seed); exit(hash_seed() eq 'deadbeef' ? 42 : 0);",
+        ],
+        None,
+        &[("PERL_HASH_SEED", Some("0xdeadbeef"))],
+    );
+    assert_eq!(
+        code_hs, 0,
+        "--sandboxed leaked host PERL_HASH_SEED via Hash::Util::hash_seed() (stderr={err_hs})"
+    );
 }

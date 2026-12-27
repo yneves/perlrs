@@ -3789,42 +3789,12 @@ pub fn hash_seed_config() -> (u64, u8) {
 #[cold]
 #[inline(never)]
 fn ensure_hash_seed_config_cold() {
+    // Never read host `std::env::var` directly from core GC (which would bypass
+    // `SysOps` sandboxing). CLI startup applies `PERL_HASH_SEED` / `PERL_PERTURB_KEYS`
+    // via `set_hash_seed_config` only when permitted by `cfg.sysops`.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let raw_seed = std::env::var("PERL_HASH_SEED").ok();
-        let is_literal_zero = raw_seed.as_deref() == Some("0");
-        let seed: u64 = if let Some(ref raw) = raw_seed {
-            let s = raw.trim();
-            let hex_part = s
-                .strip_prefix("0x")
-                .or_else(|| s.strip_prefix("0X"))
-                .unwrap_or(s);
-            let mut digits: String = hex_part
-                .chars()
-                .filter(|c| c.is_ascii_hexdigit())
-                .map(|c| c.to_ascii_lowercase())
-                .take(8)
-                .collect();
-            while digits.len() < 8 {
-                digits.push('0');
-            }
-            u64::from_str_radix(&digits, 16).unwrap_or(0)
-        } else {
-            gen_hash_random_salt()
-        };
-        let perturb_mode: u8 = if let Ok(p) = std::env::var("PERL_PERTURB_KEYS") {
-            match p.trim() {
-                "0" | "NO" | "DISABLED" => 0,
-                "1" | "RANDOM" => 1,
-                "2" | "DETERMINISTIC" => 2,
-                _ => 2,
-            }
-        } else if raw_seed.is_some() {
-            if is_literal_zero { 0 } else { 2 }
-        } else {
-            1
-        };
-        set_hash_seed_config(seed, perturb_mode);
+        set_hash_seed_config(gen_hash_random_salt(), 1);
     }
     #[cfg(target_arch = "wasm32")]
     {
