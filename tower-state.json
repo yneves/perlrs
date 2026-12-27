@@ -1,39 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T06:03:23.846Z",
-  "seq": 57,
-  "clearances": [
-    {
-      "id": "clr-109733347bc2",
-      "flightId": "land-r9-cold-split",
-      "flightName": "land-r9-cold-split",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T06:03:23.846Z",
-      "initialAcquiredAtMs": 1798351403846,
-      "renewCount": 0,
-      "ownerPid": 92385,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T06:08:23.846Z",
-      "expiresAtMs": 1798351703846,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T06:03:43.719Z",
+  "seq": 58,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -125,6 +95,26 @@
         "src/cli.rs"
       ],
       "summary": "Flight land-r9-lexfile landed 414d27bb touching zones [src/cli.rs]"
+    },
+    {
+      "id": "ntm-51186bca4f",
+      "ts": "2026-12-27T06:03:43.719Z",
+      "kind": "LANDED",
+      "flightId": "land-r9-cold-split",
+      "headSha": "6bbc179212ac0c86d4b078b5e0bcf94c1e85f57a",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/perlfunc_ext.rs",
+        "src/platform.rs",
+        "src/regex_engine.rs",
+        "src/regex_vm.rs",
+        "src/stdlib.rs",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-r9-cold-split landed 6bbc1792 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/perlfunc_ext.rs, src/platform.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm_hot.rs]"
     }
   ],
   "waiters": []
