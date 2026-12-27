@@ -1,4 +1,6 @@
-use rustc_hash::FxHashMap;
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SymId(pub u32);
@@ -228,7 +230,7 @@ fn lookup_builtin_sym(s: &str) -> Option<SymId> {
 
 pub struct Interner {
     strings: Vec<String>,
-    map: FxHashMap<String, SymId>,
+    map: HashMap<String, SymId>,
 }
 
 impl Default for Interner {
@@ -238,11 +240,10 @@ impl Default for Interner {
 }
 
 impl Interner {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn new() -> Self {
         Self {
             strings: Vec::new(),
-            map: FxHashMap::default(),
+            map: HashMap::new(),
         }
     }
 
@@ -288,7 +289,7 @@ impl Interner {
     #[cold]
     #[inline(never)]
     pub fn from_dynamic_strings(strings: Vec<String>) -> Self {
-        let mut map = FxHashMap::with_capacity_and_hasher(strings.len(), Default::default());
+        let mut map = HashMap::with_capacity(strings.len());
         for (idx, s) in strings.iter().enumerate() {
             let id = SymId((BUILTIN_NAMES_LEN + idx) as u32);
             map.insert(s.clone(), id);
