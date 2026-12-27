@@ -343,22 +343,50 @@ mod posix_imp {
 
     #[inline]
     pub fn os_getuid() -> u32 {
-        unsafe { libc::getuid() }
+        #[cfg(not(miri))]
+        {
+            unsafe { libc::getuid() }
+        }
+        #[cfg(miri)]
+        {
+            0
+        }
     }
 
     #[inline]
     pub fn os_geteuid() -> u32 {
-        unsafe { libc::geteuid() }
+        #[cfg(not(miri))]
+        {
+            unsafe { libc::geteuid() }
+        }
+        #[cfg(miri)]
+        {
+            0
+        }
     }
 
     #[inline]
     pub fn os_getgid() -> u32 {
-        unsafe { libc::getgid() }
+        #[cfg(not(miri))]
+        {
+            unsafe { libc::getgid() }
+        }
+        #[cfg(miri)]
+        {
+            0
+        }
     }
 
     #[inline]
     pub fn os_getegid() -> u32 {
-        unsafe { libc::getegid() }
+        #[cfg(not(miri))]
+        {
+            unsafe { libc::getegid() }
+        }
+        #[cfg(miri)]
+        {
+            0
+        }
     }
 
     #[inline(never)]
