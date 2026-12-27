@@ -1,44 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:28:12.148Z",
-  "seq": 343,
-  "clearances": [
-    {
-      "id": "clr-5ae217c45afe",
-      "flightId": "portability-core",
-      "flightName": "portability-core",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "Cargo.toml",
-        "build.rs",
-        "crates/perlrs-compiler/Cargo.toml",
-        "crates/perlrs-core/Cargo.toml",
-        "crates/perlrs-frontend/Cargo.toml",
-        "crates/perlrs-regex-vm/Cargo.toml",
-        "crates/perlrs-sys/Cargo.toml",
-        "crates/perlrs-vm-hot/Cargo.toml",
-        "crates/perlrs-vm/Cargo.toml",
-        "src/builtins.rs",
-        "src/cli.rs",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:28:12.148Z",
-      "initialAcquiredAtMs": 1798388892148,
-      "renewCount": 0,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:33:12.148Z",
-      "expiresAtMs": 1798389192148,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T16:30:03.807Z",
+  "seq": 344,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
