@@ -2574,6 +2574,7 @@ pub struct SmallKeyMap {
     mask: usize,
     shift: u32,
     len: usize,
+    seed: u64,
 }
 
 impl SmallKeyMap {
@@ -2584,6 +2585,7 @@ impl SmallKeyMap {
             mask: 0,
             shift: 64,
             len: 0,
+            seed: 0x9E37_79B9_7F4A_7C15,
         }
     }
 
@@ -2595,6 +2597,7 @@ impl SmallKeyMap {
             mask: p - 1,
             shift: 64 - p.trailing_zeros(),
             len: 0,
+            seed: proc_hash_seed(),
         }
     }
 
@@ -2610,7 +2613,7 @@ impl SmallKeyMap {
 
     #[inline]
     fn hash_idx(&self, k: Value) -> usize {
-        let seed = proc_hash_seed();
+        let seed = self.seed;
         ((k.to_bits() ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
@@ -2620,7 +2623,7 @@ impl SmallKeyMap {
         let new_cap = self.slots.len() * 2;
         let new_mask = new_cap - 1;
         let new_shift = 64 - new_cap.trailing_zeros();
-        let seed = proc_hash_seed();
+        let seed = self.seed;
         let mut next = vec![(Value::UNDEF, Value::UNDEF); new_cap];
         for &(k, v) in &self.slots {
             if !k.is_undef() {
@@ -2893,6 +2896,7 @@ pub struct MedKeyMap {
     mask: usize,
     shift: u32,
     len: usize,
+    seed: u64,
     last_idx: std::cell::Cell<usize>,
 }
 
@@ -2904,6 +2908,7 @@ impl MedKeyMap {
             mask: 0,
             shift: 64,
             len: 0,
+            seed: 0x9E37_79B9_7F4A_7C15,
             last_idx: std::cell::Cell::new(0),
         }
     }
@@ -2916,6 +2921,7 @@ impl MedKeyMap {
             mask: p - 1,
             shift: 64 - p.trailing_zeros(),
             len: 0,
+            seed: proc_hash_seed(),
             last_idx: std::cell::Cell::new(0),
         }
     }
@@ -2932,7 +2938,7 @@ impl MedKeyMap {
 
     #[inline(always)]
     fn hash_idx_key(&self, k: MedKey) -> usize {
-        let seed = proc_hash_seed();
+        let seed = self.seed;
         (((k[0] ^ seed) ^ (k[1] ^ seed.rotate_left(31)).wrapping_mul(0x517c_c1b7_2722_0a95))
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             >> self.shift) as usize
@@ -2944,7 +2950,7 @@ impl MedKeyMap {
         let new_cap = self.slots.len() * 2;
         let new_mask = new_cap - 1;
         let new_shift = 64 - new_cap.trailing_zeros();
-        let seed = proc_hash_seed();
+        let seed = self.seed;
         let mut next = vec![MedSlot { key: [0, 0], val: Value::UNDEF }; new_cap];
         for &e in &self.slots {
             if e.key[0] != 0 {
@@ -3221,8 +3227,7 @@ unsafe fn bytes_eq_fast(a: *const u8, b: *const u8, len: usize) -> bool {
 
 /// Fast unrolled CSPRNG-seeded byte hasher returning a guaranteed non-zero 64-bit hash (`h | 1`).
 #[inline(always)]
-fn hash_bytes_fast(b: &[u8]) -> u64 {
-    let seed = proc_hash_seed();
+fn hash_bytes_fast(b: &[u8], seed: u64) -> u64 {
     let len = b.len();
     let p = b.as_ptr();
     unsafe {
@@ -3280,8 +3285,8 @@ fn hash_bytes_fast(b: &[u8]) -> u64 {
 }
 
 #[inline(always)]
-fn hash_bytes_fast32(b: &[u8]) -> u32 {
-    let h = hash_bytes_fast(b);
+fn hash_bytes_fast32(b: &[u8], seed: u64) -> u32 {
+    let h = hash_bytes_fast(b, seed);
     ((h ^ (h >> 32)) as u32) | 1
 }
 
@@ -3332,6 +3337,7 @@ pub struct ArenaStrMap {
     shift: u32,
     len: usize,
     dead_bytes: usize,
+    seed: u64,
 }
 
 impl ArenaStrMap {
@@ -3345,6 +3351,7 @@ impl ArenaStrMap {
             shift: 64 - p.trailing_zeros(),
             len: 0,
             dead_bytes: 0,
+            seed: proc_hash_seed(),
         }
     }
 
@@ -3448,7 +3455,7 @@ impl ArenaStrMap {
     #[inline]
     pub fn get(&self, k: &str) -> Option<&Value> {
         let kb = k.as_bytes();
-        let h32 = hash_bytes_fast32(kb);
+        let h32 = hash_bytes_fast32(kb, self.seed);
         let mut i = self.idx(h32);
         loop {
             let entry = unsafe { *self.slots.get_unchecked(i) };
@@ -3465,7 +3472,7 @@ impl ArenaStrMap {
     #[inline]
     pub fn get_mut(&mut self, k: &str) -> Option<&mut Value> {
         let kb = k.as_bytes();
-        let h32 = hash_bytes_fast32(kb);
+        let h32 = hash_bytes_fast32(kb, self.seed);
         let mut i = self.idx(h32);
         loop {
             let entry = unsafe { *self.slots.get_unchecked(i) };
@@ -3509,7 +3516,7 @@ impl ArenaStrMap {
     #[inline]
     pub fn insert(&mut self, k: &str, v: Value) -> Option<Value> {
         let kb = k.as_bytes();
-        let h32 = hash_bytes_fast32(kb);
+        let h32 = hash_bytes_fast32(kb, self.seed);
         let mut i = self.idx(h32);
         loop {
             let entry = unsafe { *self.slots.get_unchecked(i) };
@@ -3530,7 +3537,7 @@ impl ArenaStrMap {
     #[inline(always)]
     pub fn try_inc_int(&mut self, k: &str, delta: i64) -> Value {
         let kb = k.as_bytes();
-        let h32 = hash_bytes_fast32(kb);
+        let h32 = hash_bytes_fast32(kb, self.seed);
         let mask = self.mask;
         let mut i = self.idx(h32);
         let slots_ptr = self.slots.as_mut_ptr();
@@ -3568,7 +3575,7 @@ impl ArenaStrMap {
 
     pub fn remove(&mut self, k: &str) -> Option<Value> {
         let kb = k.as_bytes();
-        let h32 = hash_bytes_fast32(kb);
+        let h32 = hash_bytes_fast32(kb, self.seed);
         let mut i = self.idx(h32);
         loop {
             let entry = self.slots[i];
@@ -3683,36 +3690,29 @@ fn gen_hash_random_salt() -> u64 {
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let c = COUNTER.fetch_add(1, Ordering::Relaxed);
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
-    let os_entropy = {
-        let mut buf = [0u8; 8];
-        if let Ok(mut f) = File::open("/dev/urandom") {
-            if f.read_exact(&mut buf).is_ok() {
-                u64::from_le_bytes(buf)
-            } else {
-                0u64
-            }
-        } else {
-            0u64
-        }
-    };
-    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
-    let os_entropy = 0u64;
+    // Rust std `RandomState::new()` draws fresh OS CSPRNG entropy directly via
+    // getrandom/SecRandomCopyBytes/arc4random without opening `/dev/urandom`.
     let rs1 = RandomState::new();
     let mut h1 = rs1.build_hasher();
-    h1.write_u64(os_entropy);
     h1.write_u64(c);
     let s1 = h1.finish();
     let rs2 = RandomState::new();
     let mut h2 = rs2.build_hasher();
-    h2.write_u64(s1);
+    h2.write_u64(s1 ^ c.rotate_left(29));
     let s2 = h2.finish();
-    mix64(os_entropy ^ s1 ^ s2.rotate_left(17))
+    mix64(s1 ^ s2.rotate_left(17))
 }
 
 #[cold]
 #[inline(never)]
 fn init_proc_hash_seed() -> u64 {
+    if !HASH_SEED_CONFIGURED.load(Ordering::Acquire) {
+        ensure_hash_seed_config_cold();
+    }
+    let existing = PROC_HASH_SEED.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing;
+    }
     let mut candidate = gen_hash_random_salt();
     if candidate == 0 {
         candidate = 0x9E37_79B9_7F4A_7C15;
@@ -3738,7 +3738,14 @@ fn proc_hash_seed() -> u64 {
     }
 }
 
-/// Configure global `PerlHash` key-iteration seed and perturbation mode:
+/// Returns the active non-zero per-process hash table seed (honoring `PERL_HASH_SEED`
+/// and `set_hash_seed_config`).
+#[inline]
+pub fn active_table_hash_seed() -> u64 {
+    proc_hash_seed()
+}
+
+/// Configure global `PerlHash` key-iteration seed, table hash seed, and perturbation mode:
 /// - `perturb_mode == 0`: disabled / deterministic for `seed` (`seed == 0` uses natural order)
 /// - `perturb_mode == 1`: random per-run perturbation (independent of repeated `PERL_HASH_SEED`)
 /// - `perturb_mode == 2`: deterministic permutation derived solely from `seed`
@@ -3753,6 +3760,14 @@ pub fn set_hash_seed_config(seed: u64, perturb_mode: u8) {
     } else {
         HASH_RANDOM_SALT.store(0, Ordering::Relaxed);
     }
+    let table_seed = if seed != 0 || mode != 1 {
+        let m = mix64(seed ^ 0x9E37_79B9_7F4A_7C15);
+        if m == 0 { 1 } else { m }
+    } else {
+        let r = gen_hash_random_salt();
+        if r == 0 { 0x9E37_79B9_7F4A_7C15 } else { r }
+    };
+    PROC_HASH_SEED.store(table_seed, Ordering::Release);
     HASH_SEED_CONFIGURED.store(true, Ordering::Release);
 }
 
@@ -4987,12 +5002,14 @@ impl PerlHash {
                 mask: m.mask,
                 shift: m.shift,
                 len: m.len,
+                seed: m.seed,
             }),
             PerlHash::MedKeys(m) => PerlHash::MedKeys(MedKeyMap {
                 slots: m.slots.clone(),
                 mask: m.mask,
                 shift: m.shift,
                 len: m.len,
+                seed: m.seed,
                 last_idx: std::cell::Cell::new(m.last_idx.get()),
             }),
             PerlHash::Map(m) => PerlHash::Map(ArenaStrMap {
@@ -5002,6 +5019,7 @@ impl PerlHash {
                 shift: m.shift,
                 len: m.len,
                 dead_bytes: m.dead_bytes,
+                seed: m.seed,
             }),
         }
     }

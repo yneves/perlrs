@@ -78,9 +78,39 @@ impl Value {
         self.0
     }
 
+    /// Construct a `Value` from raw NaN-boxed 64-bit representation.
+    ///
+    /// # Safety
+    /// Callers MUST ensure `bits` represents a valid NaN-boxed `Value`:
+    /// - If `bits` encodes a small string (`TAG_SSTR`), its payload bytes `0..len`
+    ///   MUST be valid UTF-8 and `len <= 6`.
+    /// - If `bits` encodes a heap reference (`TAG_HEAP`), the embedded `GcId` MUST
+    ///   point to a live slot with properly maintained reference counts.
     #[inline(always)]
-    pub const fn from_raw_bits(bits: u64) -> Self {
+    pub const unsafe fn from_raw_bits(bits: u64) -> Self {
         Self(bits)
+    }
+
+    /// Construct a compile-time inline small-string `Value` from ASCII bytes (`len <= 6`).
+    ///
+    /// Panics at compile time (or runtime) if `bytes.len() > 6` or any byte is non-ASCII,
+    /// preserving the small-string UTF-8 invariant without `unsafe`.
+    #[inline(always)]
+    pub const fn from_ascii_small_str_const(bytes: &[u8]) -> Self {
+        let len = bytes.len();
+        assert!(len <= 6);
+        let mut raw = [0u8; 8];
+        let mut i = 0;
+        while i < len {
+            assert!(bytes[i] < 0x80);
+            raw[i] = bytes[i];
+            i += 1;
+        }
+        let tag = (TAG_SSTR_TOP_BASE as u16) + (len as u16);
+        let tb = tag.to_le_bytes();
+        raw[6] = tb[0];
+        raw[7] = tb[1];
+        Self(u64::from_le_bytes(raw))
     }
 
     #[inline]
@@ -1394,7 +1424,10 @@ mod tests {
 
     #[test]
     fn value_bits_and_i48_bounds() {
-        assert_eq!(Value::from_raw_bits(Value::ONE.to_bits()), Value::ONE);
+        assert_eq!(unsafe { Value::from_raw_bits(Value::ONE.to_bits()) }, Value::ONE);
+        let arr = Value::from_ascii_small_str_const(b"ARRAY");
+        let (buf, len) = arr.as_small_str().expect("ascii small str");
+        assert_eq!(&buf[..len], b"ARRAY");
         assert_eq!(Value::from_i48(INT48_MIN).and_then(Value::as_inline_int), Some(INT48_MIN));
         assert_eq!(Value::from_i48(INT48_MAX).and_then(Value::as_inline_int), Some(INT48_MAX));
         assert_eq!(Value::from_i48(INT48_MIN - 1), None);

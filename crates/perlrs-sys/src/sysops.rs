@@ -163,6 +163,7 @@ pub struct FileOpenOptions {
     pub truncate: bool,
     pub create: bool,
     pub create_new: bool,
+    pub mode: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -616,6 +617,20 @@ fn sanitize_temp_prefix(prefix: &str) -> String {
     }
 }
 
+/// Generate a 128-bit unpredictable hex token backed by OS CSPRNG via `RandomState::new()`.
+fn random_temp_hex_128() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    let a = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(a ^ seq.rotate_left(17));
+    let b = h2.finish();
+    format!("{a:016x}{b:016x}")
+}
+
 // ============================================================================
 // 1. HostSysOps — Full Host OS Implementation
 // ============================================================================
@@ -789,15 +804,15 @@ impl SysOps for HostSysOps {
         if key.is_empty() || key.as_bytes().contains(&0) || key.contains('=') {
             return Err(SysError::einval("invalid environment variable key"));
         }
-        match val {
-            Some(v) => {
-                if v.as_bytes().contains(&0) {
-                    return Err(SysError::einval("environment variable value contains NUL"));
-                }
-                std::env::set_var(key, v);
+        if let Some(v) = val {
+            if v.as_bytes().contains(&0) {
+                return Err(SysError::einval("environment variable value contains NUL"));
             }
-            None => std::env::remove_var(key),
         }
+        // Never call `std::env::set_var` / `std::env::remove_var`: mutating host `environ`
+        // is Undefined Behavior in multi-threaded processes (`threads->create` or Rust
+        // embedding). `%ENV` mutations remain per-VM and are forwarded to child processes
+        // via `CommandSpawnRequest::env_overrides`.
         Ok(())
     }
 
@@ -811,15 +826,19 @@ impl SysOps for HostSysOps {
     }
 
     fn open_file(&self, path: &Path, opts: FileOpenOptions) -> SysResult<fs::File> {
-        fs::OpenOptions::new()
-            .read(opts.read)
+        let mut oo = fs::OpenOptions::new();
+        oo.read(opts.read)
             .write(opts.write)
             .append(opts.append)
             .truncate(opts.truncate)
             .create(opts.create)
-            .create_new(opts.create_new)
-            .open(path)
-            .map_err(SysError::from)
+            .create_new(opts.create_new);
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let Some(m) = opts.mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            oo.mode(m);
+        }
+        oo.open(path).map_err(SysError::from)
     }
 
     fn is_file(&self, path: &Path) -> bool {
@@ -897,13 +916,18 @@ impl SysOps for HostSysOps {
 
     fn create_temp_dir(&self, prefix: &str) -> SysResult<PathBuf> {
         let base = std::env::temp_dir();
-        let pid = crate::platform::process_id();
         let clean = sanitize_temp_prefix(prefix);
         for _ in 0..128 {
-            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let nanos = crate::platform::unix_time_nanos();
-            let candidate = base.join(format!("{clean}_{pid}_{nanos}_{seq}"));
-            match fs::create_dir(&candidate) {
+            let rand_hex = random_temp_hex_128();
+            let candidate = base.join(format!("{clean}_{rand_hex}"));
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            let res = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&candidate)
+            };
+            #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+            let res = fs::create_dir(&candidate);
+            match res {
                 Ok(()) => return Ok(candidate),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(SysError::from(e)),
@@ -914,18 +938,18 @@ impl SysOps for HostSysOps {
 
     fn create_temp_file(&self, prefix: &str) -> SysResult<(PathBuf, fs::File)> {
         let base = std::env::temp_dir();
-        let pid = crate::platform::process_id();
         let clean = sanitize_temp_prefix(prefix);
         for _ in 0..128 {
-            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let nanos = crate::platform::unix_time_nanos();
-            let candidate = base.join(format!("{clean}_{pid}_{nanos}_{seq}.tmp"));
-            match fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
+            let rand_hex = random_temp_hex_128();
+            let candidate = base.join(format!("{clean}_{rand_hex}.tmp"));
+            let mut oo = fs::OpenOptions::new();
+            oo.read(true).write(true).create_new(true);
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                oo.mode(0o600);
+            }
+            match oo.open(&candidate) {
                 Ok(file) => return Ok((candidate, file)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(SysError::from(e)),

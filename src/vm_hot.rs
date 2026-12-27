@@ -16,19 +16,7 @@ use crate::value::{Value, INT48_MAX, INT48_MIN};
 use crate::vm::*;
 
 const fn small_str_const(bytes: &[u8]) -> Value {
-    let len = bytes.len();
-    assert!(len <= 6);
-    let mut raw = [0u8; 8];
-    let mut i = 0;
-    while i < len {
-        raw[i] = bytes[i];
-        i += 1;
-    }
-    let tag = (crate::value::TAG_SSTR_TOP_BASE as u16) + (len as u16);
-    let tb = tag.to_le_bytes();
-    raw[6] = tb[0];
-    raw[7] = tb[1];
-    Value::from_raw_bits(u64::from_le_bytes(raw))
+    Value::from_ascii_small_str_const(bytes)
 }
 
 const SMALL_EMPTY: Value = small_str_const(b"");
@@ -8331,10 +8319,10 @@ fn heap_hash_inc_concat2(
                 2
             };
             let total = off + lb;
-            let tb = ((crate::value::TAG_SSTR_TOP_BASE as u16) + (total as u16)).to_le_bytes();
-            raw[6] = tb[0];
-            raw[7] = tb[1];
-            return m.try_inc_small_key(Value::from_raw_bits(u64::from_le_bytes(raw)), delta);
+            let Some(kv) = Value::from_small_bytes(&raw[..total]) else {
+                return Value::UNDEF;
+            };
+            return m.try_inc_small_key(kv, delta);
         }
         if na >= 0 && nb >= 0 && sep.len() <= 4 {
             if let (Ok(ua), Ok(ub)) = (usize::try_from(na), usize::try_from(nb)) {
@@ -8351,12 +8339,10 @@ fn heap_hash_inc_concat2(
                     let lb = write_usize_at_ptr(ub, buf[off..].as_mut_ptr());
                     let total = off + lb;
                     if total <= 6 {
-                        let mut raw = [0u8; 8];
-                        raw[..total].copy_from_slice(&buf[..total]);
-                        let tb = ((crate::value::TAG_SSTR_TOP_BASE as u16) + (total as u16)).to_le_bytes();
-                        raw[6] = tb[0];
-                        raw[7] = tb[1];
-                        return m.try_inc_small_key(Value::from_raw_bits(u64::from_le_bytes(raw)), delta);
+                        let Some(kv) = Value::from_small_bytes(&buf[..total]) else {
+                            return Value::UNDEF;
+                        };
+                        return m.try_inc_small_key(kv, delta);
                     } else if total <= 15 {
                         let mk = pack_med_key(&buf[..total]);
                         return m.try_inc_med_key(mk, delta);
@@ -8479,10 +8465,7 @@ fn fmt_prefix_num_sstr(prefix: &[u8], n: usize) -> Option<Value> {
             raw[plen + 4..plen + 6].copy_from_slice(&D2[lo..lo + 2]);
         }
     }
-    let tb = ((crate::value::TAG_SSTR_TOP_BASE as u16) + (total as u16)).to_le_bytes();
-    raw[6] = tb[0];
-    raw[7] = tb[1];
-    Some(Value::from_raw_bits(u64::from_le_bytes(raw)))
+    Value::from_small_bytes(&raw[..total])
 }
 
 
