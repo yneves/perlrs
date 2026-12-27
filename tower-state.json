@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:33:55.780Z",
-  "seq": 349,
+  "updatedAt": "2026-12-27T16:34:06.479Z",
+  "seq": 350,
   "clearances": [
     {
       "id": "clr-abc565ddc41a",
@@ -35,6 +35,28 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T16:38:02.694Z",
       "expiresAtMs": 1798389482694,
+      "missionId": null
+    },
+    {
+      "id": "clr-e78324893946",
+      "flightId": "portability-disjoint",
+      "flightName": "portability-disjoint",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "docs/portability.md",
+        "scripts/check-targets.sh",
+        "src/vm_hot.rs",
+        "tests/portability.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T16:34:06.479Z",
+      "initialAcquiredAtMs": 1798389246479,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T16:39:06.479Z",
+      "expiresAtMs": 1798389546479,
       "missionId": null
     }
   ],
@@ -756,24 +778,5 @@
       "summary": "Flight land-r3-g7-g8 landed 08282ef3 touching zones [src/builtins.rs, src/cli.rs, src/vm.rs, tests/security_parity.rs]"
     }
   ],
-  "waiters": [
-    {
-      "id": "wtr-cd34d35696",
-      "flightId": "portability-finish",
-      "zones": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/release.yml",
-        "README.md",
-        "docs/portability.md",
-        "scripts/check-targets.sh",
-        "src/vm_hot.rs",
-        "tests/portability.rs"
-      ],
-      "pid": 91155,
-      "host": "Yuris-MacBook-Pro.local",
-      "since": "2026-12-27T16:33:38.110Z",
-      "sinceMs": 1798389218110,
-      "expiresAtMs": 1798389280780
-    }
-  ]
+  "waiters": []
 }
