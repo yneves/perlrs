@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:17:51.331Z",
-  "seq": 277,
+  "updatedAt": "2026-12-27T15:18:02.357Z",
+  "seq": 278,
   "clearances": [
     {
       "id": "clr-2466dc789466",
@@ -80,26 +80,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T15:28:51.434Z",
       "expiresAtMs": 1798385331434,
-      "missionId": null
-    },
-    {
-      "id": "clr-78a0187e8f82",
-      "flightId": "land-gc-wasm-warn",
-      "flightName": "land-gc-wasm-warn",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/gc.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:17:51.331Z",
-      "initialAcquiredAtMs": 1798384671331,
-      "renewCount": 0,
-      "ownerPid": 53044,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:22:51.331Z",
-      "expiresAtMs": 1798384971331,
       "missionId": null
     }
   ],
@@ -582,6 +562,17 @@
         "src/vm.rs"
       ],
       "summary": "Flight sec-11 landed 6cc559f3 touching zones [crates/perlrs-vm/Cargo.toml, src/vm.rs]"
+    },
+    {
+      "id": "ntm-8ef2ad5a09",
+      "ts": "2026-12-27T15:18:02.357Z",
+      "kind": "LANDED",
+      "flightId": "land-gc-wasm-warn",
+      "headSha": "105b936596bfcd094c5fcb9707976f1931b4541f",
+      "zones": [
+        "src/gc.rs"
+      ],
+      "summary": "Flight land-gc-wasm-warn landed 105b9365 touching zones [src/gc.rs]"
     }
   ],
   "waiters": []
