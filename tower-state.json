@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:55:48.914Z",
-  "seq": 424,
-  "clearances": [],
+  "updatedAt": "2026-12-27T18:56:36.009Z",
+  "seq": 425,
+  "clearances": [
+    {
+      "id": "clr-455eebaf52cb",
+      "flightId": "land-verus-formal-proof-fix",
+      "flightName": "land-verus-formal-proof-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "proofs/verus/gc_slot_invariants.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T18:56:36.009Z",
+      "initialAcquiredAtMs": 1798397796009,
+      "renewCount": 0,
+      "ownerPid": 14374,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T19:01:36.009Z",
+      "expiresAtMs": 1798398096009,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
