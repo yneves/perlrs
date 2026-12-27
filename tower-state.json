@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:23:48.683Z",
-  "seq": 201,
+  "updatedAt": "2026-12-27T14:23:57.575Z",
+  "seq": 202,
   "clearances": [
     {
       "id": "clr-ffd10a816946",
@@ -23,27 +23,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:28:14.854Z",
       "expiresAtMs": 1798381694854,
-      "missionId": null
-    },
-    {
-      "id": "clr-7bd4432453ad",
-      "flightId": "land-sec-plan-r14",
-      "flightName": "land-sec-plan-r14",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".spec/tasks.jsonl",
-        "docs/security/MASTER_PLAN.md"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:23:48.683Z",
-      "initialAcquiredAtMs": 1798381428683,
-      "renewCount": 0,
-      "ownerPid": 1364,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:28:48.683Z",
-      "expiresAtMs": 1798381728683,
       "missionId": null
     }
   ],
@@ -320,6 +299,18 @@
         "web/style.css"
       ],
       "summary": "Flight land-perl-bg-colors landed 8f85a6fc touching zones [docs/design/manifest.json, docs/design/variations.html, web/index.html, web/style.css]"
+    },
+    {
+      "id": "ntm-0ea947e5b6",
+      "ts": "2026-12-27T14:23:57.575Z",
+      "kind": "LANDED",
+      "flightId": "land-sec-plan-r14",
+      "headSha": "f85ce8ed6c12adc0a683b78dc258bd1e48073e87",
+      "zones": [
+        ".spec/tasks.jsonl",
+        "docs/security/MASTER_PLAN.md"
+      ],
+      "summary": "Flight land-sec-plan-r14 landed f85ce8ed touching zones [.spec/tasks.jsonl, docs/security/MASTER_PLAN.md]"
     }
   ],
   "waiters": []
