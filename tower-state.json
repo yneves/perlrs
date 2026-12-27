@@ -1,33 +1,26 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:35:03.693Z",
-  "seq": 410,
+  "updatedAt": "2026-12-27T18:45:08.992Z",
+  "seq": 411,
   "clearances": [
     {
-      "id": "clr-f13eaadc42e2",
-      "flightId": "sec-g5-g6-g7",
-      "flightName": "sec-g5-g6-g7",
+      "id": "clr-551fd183b922",
+      "flightId": "sec-g5-fix",
+      "flightName": "sec-g5-fix",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
       "zones": [
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/builtins.rs",
-        "src/gc.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
+        "src/regex_engine.rs"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-27T18:35:03.693Z",
-      "initialAcquiredAtMs": 1798396503693,
+      "acquiredAt": "2026-12-27T18:45:08.992Z",
+      "initialAcquiredAtMs": 1798397108992,
       "renewCount": 0,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T18:40:03.693Z",
-      "expiresAtMs": 1798396803693,
+      "expiresAt": "2026-12-27T18:50:08.992Z",
+      "expiresAtMs": 1798397408992,
       "missionId": null
     }
   ],
