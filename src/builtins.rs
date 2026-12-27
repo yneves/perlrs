@@ -1089,19 +1089,24 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
                     }
                 }
                 vm.heap.retain(new_val);
-                let max_arr_len = vm.budget.max_arr_len;
-                let old = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(container) {
+                let u_opt = if let Some(HeapObj::Array(arr)) = vm.heap.get(container) {
                     if idx < 0 {
                         idx += arr.len() as i64;
                     }
                     if idx >= 0 {
-                        let u = idx as usize;
-                        if u >= arr.len()
-                            && Vm::try_resize_array(arr, u + 1, max_arr_len).is_err()
-                        {
-                            vm.heap.release(new_val);
-                            return;
-                        }
+                        Some(idx as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let old = if let Some(u) = u_opt {
+                    if vm.resize_array_checked(container, u + 1, false).is_err() {
+                        vm.heap.release(new_val);
+                        return;
+                    }
+                    if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(container) {
                         let prev = arr[u];
                         arr[u] = new_val;
                         Some(prev)
@@ -7219,18 +7224,39 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.write_stderr(slice)?;
         return Ok(Value::from_i64(slice.len() as i64, &mut vm.heap));
     }
-    let sysops = std::sync::Arc::clone(&vm.sysops);
-    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-        match io.syswrite_with(slice, &SysOpsIoHost(sysops.as_ref())) {
-            Ok(n) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
-            Err(e) => {
-                let errno = e.raw_os_error().unwrap_or_else(crate::platform::os_last_errno);
-                set_os_errno(vm, errno);
-                Ok(Value::UNDEF)
-            }
+    if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+        if let Some(proj) = io.in_memory_projected_len(slice.len()) {
+            vm.check_str_budget(proj)?;
+            vm.check_heap_budget_add(slice.len())?;
         }
+    }
+    let old_io_bytes = match vm.heap.get(io_id) {
+        Some(HeapObj::Io(io)) => io.in_memory_bytes(),
+        _ => 0,
+    };
+    let sysops = std::sync::Arc::clone(&vm.sysops);
+    let mut new_io_bytes = old_io_bytes;
+    let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+        let r = io.syswrite_with(slice, &SysOpsIoHost(sysops.as_ref()));
+        new_io_bytes = io.in_memory_bytes();
+        Some(r)
     } else {
-        Ok(Value::UNDEF)
+        None
+    };
+    if new_io_bytes != old_io_bytes {
+        vm.heap.record_container_delta(old_io_bytes, new_io_bytes);
+    }
+    match res {
+        Some(Ok(n)) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
+        Some(Err(e)) => {
+            if e.kind() == std::io::ErrorKind::OutOfMemory {
+                return Err("Out of memory during string extend\n".to_owned());
+            }
+            let errno = e.raw_os_error().unwrap_or_else(crate::platform::os_last_errno);
+            set_os_errno(vm, errno);
+            Ok(Value::UNDEF)
+        }
+        None => Ok(Value::UNDEF),
     }
 }
 
@@ -8135,17 +8161,38 @@ fn builtin_send(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
         }
     }
-    let sysops = std::sync::Arc::clone(&vm.sysops);
-    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-        match io.syswrite_with(&bytes, &SysOpsIoHost(sysops.as_ref())) {
-            Ok(n) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
-            Err(e) => {
-                set_os_errno(vm, e.raw_os_error().unwrap_or(22));
-                Ok(Value::UNDEF)
-            }
+    if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+        if let Some(proj) = io.in_memory_projected_len(bytes.len()) {
+            vm.check_str_budget(proj)?;
+            vm.check_heap_budget_add(bytes.len())?;
         }
+    }
+    let old_io_bytes = match vm.heap.get(io_id) {
+        Some(HeapObj::Io(io)) => io.in_memory_bytes(),
+        _ => 0,
+    };
+    let sysops = std::sync::Arc::clone(&vm.sysops);
+    let mut new_io_bytes = old_io_bytes;
+    let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
+        let r = io.syswrite_with(&bytes, &SysOpsIoHost(sysops.as_ref()));
+        new_io_bytes = io.in_memory_bytes();
+        Some(r)
     } else {
-        Ok(Value::UNDEF)
+        None
+    };
+    if new_io_bytes != old_io_bytes {
+        vm.heap.record_container_delta(old_io_bytes, new_io_bytes);
+    }
+    match res {
+        Some(Ok(n)) => Ok(Value::from_i64(n as i64, &mut vm.heap)),
+        Some(Err(e)) => {
+            if e.kind() == std::io::ErrorKind::OutOfMemory {
+                return Err("Out of memory during string extend\n".to_owned());
+            }
+            set_os_errno(vm, e.raw_os_error().unwrap_or(22));
+            Ok(Value::UNDEF)
+        }
+        None => Ok(Value::UNDEF),
     }
 }
 

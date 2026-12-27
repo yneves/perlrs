@@ -1595,3 +1595,137 @@ fn final_r5_parser_chain_depth_heap_container_accounting_and_list_sinks_g10_g11(
         );
     }
 }
+
+#[test]
+fn final_closure_sparse_array_lvalue_hash_and_in_memory_io_g12_g13() {
+    // G12(1): Sparse array resize & deleted_array_slots accounting under --sandboxed (32 MiB limit).
+    for (label, code) in [
+        (
+            "sparse_index_set",
+            r#"my @a; for my $i (1..40) { my @b; $b[900000] = 1; push @a, \@b; } print "OK=", scalar(@a);"#,
+        ),
+        (
+            "sparse_last_idx",
+            r#"my @a; for my $i (1..40) { my @b; $#b = 900000; push @a, \@b; } print "OK=", scalar(@a);"#,
+        ),
+        (
+            "sparse_slice_assign",
+            r#"my @a; for my $i (1..40) { my @b; @b[900000] = (1); push @a, \@b; } print "OK=", scalar(@a);"#,
+        ),
+        (
+            "sparse_leaf_inc",
+            r#"sub inc { $_[0][900000]++ } my @a; for my $i (1..40) { my @b; inc(\@b); push @a, \@b; } print "OK=", scalar(@a);"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run.exit_code, 0,
+            "G12(1) {label} bypassed 32 MiB sandbox heap budget (stdout={})",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G12(1) {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G12(2): Lvalue/inc/slice hash insertions under --sandboxed (32 MiB limit).
+    for (label, code) in [
+        (
+            "lvalue_sub_alias",
+            r#"my %h; my $k = "a" x 15000000; sub setv { $_[0] = 1 } for my $i (1..20) { setv($h{"$k$i"}); } print "OK=", scalar(keys %h);"#,
+        ),
+        (
+            "lvalue_foreach_alias",
+            r#"my %h; my $k = "a" x 15000000; for my $i (1..20) { for ($h{"$k$i"}) { $_ = 1 } } print "OK=", scalar(keys %h);"#,
+        ),
+        (
+            "hash_inc",
+            r#"my %h; my $k = "a" x 15000000; for my $i (1..10) { $h{"$k$i"}++; } print "OK=", scalar(keys %h);"#,
+        ),
+        (
+            "hash_add_val",
+            r#"my %h; my $k = "a" x 15000000; for my $i (1..10) { $h{"$k$i"} += 1; } print "OK=", scalar(keys %h);"#,
+        ),
+        (
+            "hash_slice_assign",
+            r#"my %h; my $k = "a" x 15000000; for my $i (1..10) { @h{"$k$i"} = (1); } print "OK=", scalar(keys %h);"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run.exit_code, 0,
+            "G12(2) {label} bypassed 32 MiB sandbox heap budget (stdout={})",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G12(2) {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G13: In-memory scalar-ref filehandles (> / >:perlio / +>:perlio / printf / syswrite)
+    // must enforce both max_str_bytes (16 MiB) and max_heap_bytes in --sandboxed and --hardened.
+    for (label, code) in [
+        (
+            "inmem_perlio_print",
+            r#"my $buf = ""; open(my $fh, ">:perlio", \$buf); my $c = "a" x 10000000; for (1..30) { print $fh $c; } print "PERLIO_OK";"#,
+        ),
+        (
+            "inmem_perlio_printf",
+            r#"my $buf = ""; open(my $fh, ">:perlio", \$buf); my $c = "a" x 10000000; for (1..30) { printf $fh "%s", $c; } print "PERLIO_OK";"#,
+        ),
+        (
+            "inmem_rw_perlio",
+            r#"my $buf = ""; open(my $fh, "+>:perlio", \$buf); my $c = "a" x 10000000; for (1..30) { print $fh $c; } print "PERLIO_OK";"#,
+        ),
+        (
+            "inmem_plain_scalar_ref",
+            r#"my $buf = ""; open(my $fh, ">", \$buf); my $c = "a" x 10000000; for (1..3) { print $fh $c; } print "LEN=", length($buf);"#,
+        ),
+        (
+            "inmem_syswrite",
+            r#"my $buf = ""; open(my $fh, ">", \$buf); my $c = "a" x 10000000; for (1..3) { syswrite($fh, $c); } print "LEN=", length($buf);"#,
+        ),
+    ] {
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run_sb.exit_code, 0,
+            "G13 sandboxed {label} bypassed budget (stdout={})",
+            run_sb.stdout
+        );
+        assert!(
+            run_sb.stderr.contains("Out of memory"),
+            "G13 sandboxed {label} unexpected stderr={}",
+            run_sb.stderr
+        );
+
+        let mut hcfg = RunConfig::hardened().with_eval(code);
+        hcfg.taint_mode = 0;
+        let run_h = execute_captured_with_config(hcfg, b"", Some(65536));
+        assert_ne!(
+            run_h.exit_code, 0,
+            "G13 hardened {label} bypassed budget (stdout={})",
+            run_h.stdout
+        );
+        assert!(
+            run_h.stderr.contains("Out of memory"),
+            "G13 hardened {label} unexpected stderr={}",
+            run_h.stderr
+        );
+    }
+}

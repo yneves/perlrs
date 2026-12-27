@@ -1351,6 +1351,31 @@ impl IoObj {
         Self::read_inner_once_with(&mut self.inner, buf, &SysOpsIoHost(policy))
     }
 
+    /// Current heap capacity in bytes owned by an in-memory `IoInner` buffer (0 for OS handles).
+    #[inline]
+    pub fn in_memory_bytes(&self) -> usize {
+        match &self.inner {
+            IoInner::InMemoryRead(c) => c.get_ref().capacity(),
+            IoInner::InMemoryWrite(buf, _) => buf.capacity(),
+            IoInner::InMemoryRw(c, _) => c.get_ref().capacity(),
+            _ => 0,
+        }
+    }
+
+    /// Projected byte length of an in-memory writable handle after appending `write_len` bytes.
+    #[inline]
+    pub fn in_memory_projected_len(&self, write_len: usize) -> Option<usize> {
+        match &self.inner {
+            IoInner::InMemoryWrite(buf, _) => Some(buf.len().saturating_add(write_len)),
+            IoInner::InMemoryRw(c, _) => Some(
+                (c.position() as usize)
+                    .saturating_add(write_len)
+                    .max(c.get_ref().len()),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let sysops = self.sysops.clone();
         let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {
@@ -1379,10 +1404,29 @@ impl IoObj {
                 Ok(data.len())
             }
             IoInner::InMemoryWrite(buf, _) => {
+                buf.try_reserve(data.len()).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "Out of memory during string extend",
+                    )
+                })?;
                 buf.extend_from_slice(data);
                 Ok(data.len())
             }
             IoInner::InMemoryRw(cursor, _) => {
+                let end = (cursor.position() as usize).saturating_add(data.len());
+                let cur_len = cursor.get_ref().len();
+                if end > cur_len {
+                    cursor
+                        .get_mut()
+                        .try_reserve(end - cur_len)
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::OutOfMemory,
+                                "Out of memory during string extend",
+                            )
+                        })?;
+                }
                 cursor.write_all(data)?;
                 Ok(data.len())
             }
@@ -1547,10 +1591,29 @@ impl IoObj {
             IoInner::File(f) => f.write(data),
             IoInner::PipeWrite(p, _) => p.write(data),
             IoInner::InMemoryWrite(buf, _) => {
+                buf.try_reserve(data.len()).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "Out of memory during string extend",
+                    )
+                })?;
                 buf.extend_from_slice(data);
                 Ok(data.len())
             }
             IoInner::InMemoryRw(cursor, _) => {
+                let end = (cursor.position() as usize).saturating_add(data.len());
+                let cur_len = cursor.get_ref().len();
+                if end > cur_len {
+                    cursor
+                        .get_mut()
+                        .try_reserve(end - cur_len)
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::OutOfMemory,
+                                "Out of memory during string extend",
+                            )
+                        })?;
+                }
                 cursor.write_all(data)?;
                 Ok(data.len())
             }
@@ -5488,6 +5551,9 @@ impl Heap {
                 HeapObj::Hash(h) => {
                     total = total.saturating_add(h.estimated_bytes() as u64);
                 }
+                HeapObj::Io(io) => {
+                    total = total.saturating_add(io.in_memory_bytes() as u64);
+                }
                 _ => {}
             }
         }
@@ -5508,6 +5574,7 @@ impl Heap {
                 HeapObj::Str(s) => s.capacity(),
                 HeapObj::Array(a) => a.capacity().saturating_mul(std::mem::size_of::<Value>()),
                 HeapObj::Hash(h) => h.estimated_bytes(),
+                HeapObj::Io(io) => io.in_memory_bytes(),
                 _ => 0,
             });
             if self.estimated_heap_bytes().saturating_add(add_bytes) > self.max_heap_bytes {
@@ -5566,6 +5633,10 @@ impl Heap {
                     .saturating_add(h.estimated_bytes() as u64);
             }
             HeapObj::Io(ref mut io) => {
+                self.stats.live_container_bytes = self
+                    .stats
+                    .live_container_bytes
+                    .saturating_add(io.in_memory_bytes() as u64);
                 if io.sysops.is_none() {
                     io.sysops = Some(std::sync::Arc::clone(&self.sysops));
                 }
@@ -7078,6 +7149,12 @@ impl Heap {
                                 .saturating_sub(hbox.estimated_bytes() as u64);
                             self.recycle_hash_box(hbox);
                         }
+                        HeapObj::Io(io) => {
+                            self.stats.live_container_bytes = self
+                                .stats
+                                .live_container_bytes
+                                .saturating_sub(io.in_memory_bytes() as u64);
+                        }
                         _ => {}
                     }
                     self.generations[id.0 as usize] =
@@ -7190,6 +7267,12 @@ impl Heap {
                         .live_container_bytes
                         .saturating_sub(hbox.estimated_bytes() as u64);
                     self.recycle_hash_box(hbox);
+                }
+                HeapObj::Io(io) => {
+                    self.stats.live_container_bytes = self
+                        .stats
+                        .live_container_bytes
+                        .saturating_sub(io.in_memory_bytes() as u64);
                 }
                 _ => {}
             }
@@ -8180,7 +8263,11 @@ impl Heap {
                         package,
                     },
                     SnapObj::Glob(g) => HeapObj::Glob(Box::new(g)),
-                    SnapObj::Io(io) => HeapObj::Io(io),
+                    SnapObj::Io(io) => {
+                        live_container_bytes = live_container_bytes
+                            .saturating_add(io.in_memory_bytes() as u64);
+                        HeapObj::Io(io)
+                    }
                     SnapObj::Regex { pattern, flags } => {
                         let compiled = CompiledRegex::compile(&pattern, flags).unwrap_or_else(|_| {
                             CompiledRegex::compile("", RegexFlags::default())

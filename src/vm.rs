@@ -1527,11 +1527,28 @@ impl Vm {
     }
 
     #[inline]
+    pub fn deleted_array_slots_bytes(&self) -> usize {
+        if self.deleted_array_slots.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        for slots in self.deleted_array_slots.values() {
+            total = total.saturating_add(
+                slots
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>() * 2),
+            );
+        }
+        total
+    }
+
+    #[inline]
     pub fn check_heap_budget_add(&self, extra_bytes: usize) -> VmResult<()> {
         if self.heap.max_heap_bytes != 0
             && self
                 .heap
                 .estimated_heap_bytes()
+                .saturating_add(self.deleted_array_slots_bytes())
                 .saturating_add(extra_bytes)
                 > self.heap.max_heap_bytes
         {
@@ -1549,14 +1566,59 @@ impl Vm {
     #[inline]
     pub fn effective_str_budget(&self) -> usize {
         if self.heap.max_heap_bytes != 0 {
-            let rem = self
+            let used = self
                 .heap
-                .max_heap_bytes
-                .saturating_sub(self.heap.estimated_heap_bytes());
+                .estimated_heap_bytes()
+                .saturating_add(self.deleted_array_slots_bytes());
+            let rem = self.heap.max_heap_bytes.saturating_sub(used);
             self.budget.max_str_bytes.min(rem)
         } else {
             self.budget.max_str_bytes
         }
+    }
+
+    /// Budget-checked in-place array growth enforcing `max_arr_len`, `max_heap_bytes`
+    /// (including sparse gap `deleted_array_slots` overhead when `track_gaps` is true),
+    /// and updating `Heap::live_container_bytes`. Returns `Ok(Some((old_len, new_len)))`
+    /// if the array grew.
+    #[inline]
+    pub fn resize_array_checked(
+        &mut self,
+        id: GcId,
+        new_len: usize,
+        track_gaps: bool,
+    ) -> VmResult<Option<(usize, usize)>> {
+        let (old_len, old_cap) = match self.heap.get(id) {
+            Some(HeapObj::Array(a)) => (a.len(), a.capacity()),
+            _ => return Ok(None),
+        };
+        if new_len <= old_len {
+            return Ok(None);
+        }
+        let vec_add = new_len
+            .saturating_sub(old_cap)
+            .saturating_mul(std::mem::size_of::<Value>());
+        let gap_add = if track_gaps {
+            new_len
+                .saturating_sub(old_len)
+                .saturating_mul(std::mem::size_of::<usize>() * 2)
+        } else {
+            0
+        };
+        self.check_arr_and_heap_budget(new_len, vec_add.saturating_add(gap_add))?;
+        let max_arr_len = self.budget.max_arr_len;
+        let mut new_cap = old_cap;
+        if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
+            Self::try_resize_array(arr, new_len, max_arr_len)?;
+            new_cap = arr.capacity();
+        }
+        if new_cap != old_cap {
+            self.heap.record_container_delta(
+                old_cap.saturating_mul(std::mem::size_of::<Value>()),
+                new_cap.saturating_mul(std::mem::size_of::<Value>()),
+            );
+        }
+        Ok(Some((old_len, new_len)))
     }
 
     #[inline]
@@ -2362,21 +2424,16 @@ impl Vm {
                     let fsym = self.interner.intern(&fsym_name);
                     let faid = self.get_global_array(SymId::MAIN, fsym);
                     let sv = self.heap.alloc_str(s.clone());
-                    let max_arr_len = self.budget.max_arr_len;
-                    let mut release_sv = false;
-                    if let Some(HeapObj::Array(farr)) = self.heap.get_mut(faid) {
-                        if farr.len() <= *lnum
-                            && Self::try_resize_array(farr, *lnum + 1, max_arr_len).is_err()
-                        {
-                            release_sv = true;
-                        } else {
+                    let mut release_sv = self.resize_array_checked(faid, *lnum + 1, false).is_err();
+                    if !release_sv {
+                        if let Some(HeapObj::Array(farr)) = self.heap.get_mut(faid) {
                             let old = std::mem::replace(&mut farr[*lnum], sv);
                             if old.is_heap() {
                                 self.heap.release(old);
                             }
+                        } else {
+                            release_sv = true;
                         }
-                    } else {
-                        release_sv = true;
                     }
                     if release_sv {
                         self.heap.release(sv);
@@ -5627,15 +5684,12 @@ impl Vm {
                         self.heap.release(lv);
                     } else {
                         let mut removed = Vec::new();
-                        let mut extended_range: Option<(usize, usize)> = None;
-                        let max_arr_len = self.budget.max_arr_len;
-                        if let Some(HeapObj::Array(arr)) = self.heap.get_mut(container) {
-                            if new_len > arr.len() {
-                                let old_len = arr.len();
-                                Self::try_resize_array(arr, new_len, max_arr_len)?;
-                                extended_range = Some((old_len, new_len));
-                            } else if new_len < arr.len() {
-                                removed = arr.split_off(new_len);
+                        let extended_range = self.resize_array_checked(container, new_len, true)?;
+                        if extended_range.is_none() {
+                            if let Some(HeapObj::Array(arr)) = self.heap.get_mut(container) {
+                                if new_len < arr.len() {
+                                    removed = arr.split_off(new_len);
+                                }
                             }
                         }
                         if let Some((old_len, nl)) = extended_range {
@@ -5673,13 +5727,28 @@ impl Vm {
                     {
                         return Err(self.err_at("Modification of a read-only value attempted"));
                     }
+                    self.check_hash_insert_budget(container, ks.len())?;
+                    let old_hbytes = match self.heap.get(container) {
+                        Some(HeapObj::Hash(m)) => m.estimated_bytes(),
+                        _ => 0,
+                    };
+                    let mut new_hbytes = old_hbytes;
                     self.heap.retain(new_val);
-                    if let Some(HeapObj::Hash(m)) = self.heap.get_mut(container) {
-                        if let Some(old) = m.insert(ks, new_val) {
-                            if old.is_heap() { self.heap.release(old); }
-                        }
+                    let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(container) {
+                        let prev = m.insert(ks, new_val);
+                        new_hbytes = m.estimated_bytes();
+                        prev
                     } else {
                         self.heap.release(new_val);
+                        None
+                    };
+                    if new_hbytes != old_hbytes {
+                        self.heap.record_container_delta(old_hbytes, new_hbytes);
+                    }
+                    if let Some(ov) = old {
+                        if ov.is_heap() {
+                            self.heap.release(ov);
+                        }
                     }
                 } else {
                     let raw_idx = key.to_i64(&self.heap);
@@ -5743,30 +5812,23 @@ impl Vm {
                         self.write_lvalue_target(Value::from_heap(lv_id), new_val)?;
                         return Ok(());
                     }
+                    let gap_range = match self.resize_array_checked(container, u + 1, true)? {
+                        Some((old_len, _)) if u > old_len => Some((old_len, u)),
+                        _ => None,
+                    };
                     self.heap.retain(new_val);
-                    let mut gap_range: Option<(usize, usize)> = None;
-                    let max_arr_len = self.budget.max_arr_len;
-                    let mut resize_err: Option<String> = None;
-                    if let Some(HeapObj::Array(a)) = self.heap.get_mut(container) {
-                        if u >= a.len() {
-                            let old_len = a.len();
-                            if let Err(e) = Self::try_resize_array(a, u + 1, max_arr_len) {
-                                resize_err = Some(e);
-                            } else if u > old_len {
-                                gap_range = Some((old_len, u));
-                            }
-                        }
-                        if resize_err.is_none() {
-                            let old = a[u];
-                            a[u] = new_val;
-                            if old.is_heap() { self.heap.release(old); }
-                        }
+                    let old = if let Some(HeapObj::Array(a)) = self.heap.get_mut(container) {
+                        let prev = a[u];
+                        a[u] = new_val;
+                        Some(prev)
                     } else {
                         self.heap.release(new_val);
-                    }
-                    if let Some(e) = resize_err {
-                        self.heap.release(new_val);
-                        return Err(e);
+                        None
+                    };
+                    if let Some(ov) = old {
+                        if ov.is_heap() {
+                            self.heap.release(ov);
+                        }
                     }
                     if let Some((old_len, uu)) = gap_range {
                         let slots = self.deleted_array_slots.entry(container).or_default();
@@ -7229,16 +7291,33 @@ impl Vm {
                     return Ok(true);
                 }
                 TargetKind::Other => {
+                    if let Some(HeapObj::Io(io)) = self.heap.get(io_id) {
+                        if let Some(proj) = io.in_memory_projected_len(data.len()) {
+                            self.check_str_budget(proj)?;
+                            self.check_heap_budget_add(data.len())?;
+                        }
+                    }
+                    let old_io_bytes = match self.heap.get(io_id) {
+                        Some(HeapObj::Io(io)) => io.in_memory_bytes(),
+                        _ => 0,
+                    };
+                    let mut new_io_bytes = old_io_bytes;
                     let mut write_err: Option<i32> = None;
+                    let mut oom_err = false;
                     let sync = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
                         if let Err(e) = io.write_bytes(data) {
-                            write_err = Some(e.raw_os_error().unwrap_or(32));
+                            if e.kind() == std::io::ErrorKind::OutOfMemory {
+                                oom_err = true;
+                            } else {
+                                write_err = Some(e.raw_os_error().unwrap_or(32));
+                            }
                         }
+                        new_io_bytes = io.in_memory_bytes();
                         let defer_perlio = !io.utf8_layer
                             && !io.binmode
                             && !io.crlf_layer
                             && io.layers.iter().any(|(l, _, _)| l == "perlio");
-                        if defer_perlio {
+                        if oom_err || defer_perlio {
                             None
                         } else if let IoInner::InMemoryWrite(ref buf, Some(cell_id)) = io.inner {
                             Some((cell_id, String::from_utf8_lossy(buf).into_owned()))
@@ -7250,11 +7329,19 @@ impl Vm {
                     } else {
                         None
                     };
+                    if new_io_bytes != old_io_bytes {
+                        self.heap.record_container_delta(old_io_bytes, new_io_bytes);
+                    }
+                    if oom_err {
+                        return Err("Out of memory during string extend\n".to_owned());
+                    }
                     if let Some(eno) = write_err {
                         crate::builtins::set_os_errno(self, eno);
                         return Ok(false);
                     }
                     if let Some((cell_id, data_str)) = sync {
+                        self.check_str_budget(data_str.len())?;
+                        self.check_heap_budget_add(data_str.len())?;
                         let sv = self.heap.alloc_str(data_str);
                         self.heap.cell_set(cell_id, sv);
                         self.heap.release(sv);
@@ -9006,22 +9093,13 @@ impl Vm {
                         let mut gap_range: Option<(usize, usize)> = None;
                         let mut prev_val = Value::UNDEF;
                         let mut wrote = false;
-                        let max_arr_len = self.budget.max_arr_len;
-                        if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
-                            let resize_ok = if idx >= arr.len() {
-                                let old_len = arr.len();
-                                if Self::try_resize_array(arr, idx + 1, max_arr_len).is_ok() {
-                                    if idx > old_len {
-                                        gap_range = Some((old_len, idx));
-                                    }
-                                    true
-                                } else {
-                                    false
+                        if let Ok(grew) = self.resize_array_checked(id, idx + 1, true) {
+                            if let Some((old_len, _)) = grew {
+                                if idx > old_len {
+                                    gap_range = Some((old_len, idx));
                                 }
-                            } else {
-                                true
-                            };
-                            if resize_ok {
+                            }
+                            if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
                                 prev_val = arr[idx];
                                 arr[idx] = ov;
                                 wrote = true;
@@ -13067,14 +13145,25 @@ impl Vm {
                     Some(HeapObj::Hash(m)) => m.get_str(&key_s).unwrap_or(Value::UNDEF),
                     _ => Value::UNDEF,
                 };
+                self.check_hash_insert_budget(id, key_s.len())?;
+                let old_hbytes = match self.heap.get(id) {
+                    Some(HeapObj::Hash(m)) => m.estimated_bytes(),
+                    _ => 0,
+                };
+                let mut new_hbytes = old_hbytes;
                 let new_v = self.num_to_value(old_v.to_f64(&self.heap) + rv.to_f64(&self.heap));
                 self.heap.retain(new_v);
                 let prev = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
-                    m.insert(key_s, new_v)
+                    let p = m.insert(key_s, new_v);
+                    new_hbytes = m.estimated_bytes();
+                    p
                 } else {
                     self.heap.release(new_v);
                     None
                 };
+                if new_hbytes != old_hbytes {
+                    self.heap.record_container_delta(old_hbytes, new_hbytes);
+                }
                 if want_val {
                     self.set_reg(base, dst, new_v);
                 }
@@ -13084,7 +13173,7 @@ impl Vm {
                 }
             }
             Op::HashIncConcatConst { target, str_idx, src, delta, dst, is_post, want_val, magic_str, is_suffix } => {
-                self.exec_hash_inc_concat_const_op(base, target, str_idx, src, delta, dst, is_post, want_val, magic_str, is_suffix);
+                self.exec_hash_inc_concat_const_op(base, target, str_idx, src, delta, dst, is_post, want_val, magic_str, is_suffix)?;
             }
             Op::IndexExists { dst, target, key, is_hash } => {
                 self.exec_index_exists_op(base, dst, target, key, is_hash)?;
@@ -13853,7 +13942,7 @@ impl Vm {
                 self.set_reg_owned(base, dst, nv);
             }
             Op::HashIncConcat2 { target, a, sep_idx, b, delta, dst, is_post, want_val, magic_str } => {
-                self.exec_hash_inc_concat2_op(base, target, a, sep_idx, b, delta, dst, is_post, want_val, magic_str);
+                self.exec_hash_inc_concat2_op(base, target, a, sep_idx, b, delta, dst, is_post, want_val, magic_str)?;
             }
             Op::ConcatConst { dst, str_idx, src, is_suffix } => {
                 let fid = self.frame_at(self.frames.len() - 1).func_id as usize;
@@ -18936,13 +19025,35 @@ impl Vm {
                         if let Some(cid) = existing_cell {
                             self.write_cell_maybe_tied(cid, vv)?;
                         } else {
+                            if let Err(e) = self.check_hash_insert_budget(id, k.len()) {
+                                for rv in rhs_vals {
+                                    self.heap.release(rv);
+                                }
+                                for ov in out_vals {
+                                    self.heap.release(ov);
+                                }
+                                if let Some(ov) = ov_opt {
+                                    self.heap.release(ov);
+                                }
+                                return Err(e);
+                            }
+                            let old_hbytes = match self.heap.get(id) {
+                                Some(HeapObj::Hash(m)) => m.estimated_bytes(),
+                                _ => 0,
+                            };
+                            let mut new_hbytes = old_hbytes;
                             self.heap.retain(vv);
                             let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
-                                m.insert(k, vv)
+                                let prev = m.insert(k, vv);
+                                new_hbytes = m.estimated_bytes();
+                                prev
                             } else {
                                 self.heap.release(vv);
                                 None
                             };
+                            if new_hbytes != old_hbytes {
+                                self.heap.record_container_delta(old_hbytes, new_hbytes);
+                            }
                             if let Some(ov) = old {
                                 self.heap.release(ov);
                             }
@@ -18994,43 +19105,49 @@ impl Vm {
                         self.write_cell_maybe_tied(cid, vv)?;
                         continue;
                     }
-                    self.heap.retain(vv);
+                    let norm_u: Option<usize> = match self.heap.get(id) {
+                        Some(HeapObj::Array(arr)) => {
+                            if idx < 0 { idx += arr.len() as i64; }
+                            if idx >= 0 { Some(idx as usize) } else { None }
+                        }
+                        _ => None,
+                    };
                     let mut gap_range: Option<(usize, usize)> = None;
                     let mut written_u: Option<usize> = None;
-                    let max_arr_len = self.budget.max_arr_len;
-                    let mut resize_err: Option<String> = None;
-                    let old = if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
-                        if idx < 0 { idx += arr.len() as i64; }
-                        if idx >= 0 {
-                            let u = idx as usize;
-                            if u >= arr.len() {
-                                let old_len = arr.len();
-                                if let Err(e) = Self::try_resize_array(arr, u + 1, max_arr_len) {
-                                    resize_err = Some(e);
-                                } else if u > old_len {
-                                    gap_range = Some((old_len, u));
+                    let old = if let Some(u) = norm_u {
+                        let grew = match self.resize_array_checked(id, u + 1, true) {
+                            Ok(g) => g,
+                            Err(e) => {
+                                for rv in rhs_vals {
+                                    self.heap.release(rv);
                                 }
+                                for ov in out_vals {
+                                    self.heap.release(ov);
+                                }
+                                if let Some(ov) = ov_opt {
+                                    self.heap.release(ov);
+                                }
+                                return Err(e);
                             }
-                            if resize_err.is_none() {
-                                let prev = arr[u];
-                                arr[u] = vv;
-                                written_u = Some(u);
-                                Some(prev)
-                            } else {
-                                None
+                        };
+                        if let Some((old_len, _)) = grew {
+                            if u > old_len {
+                                gap_range = Some((old_len, u));
                             }
+                        }
+                        self.heap.retain(vv);
+                        if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
+                            let prev = arr[u];
+                            arr[u] = vv;
+                            written_u = Some(u);
+                            Some(prev)
                         } else {
                             self.heap.release(vv);
                             None
                         }
                     } else {
-                        self.heap.release(vv);
                         None
                     };
-                    if let Some(e) = resize_err {
-                        self.heap.release(vv);
-                        return Err(e);
-                    }
                     if let Some((old_len, u)) = gap_range {
                         let slots = self.deleted_array_slots.entry(id).or_default();
                         for s in old_len..u {
@@ -26022,15 +26139,12 @@ impl Vm {
                         self.heap.release(lv);
                     } else {
                         let mut removed = Vec::new();
-                        let mut extended_range: Option<(usize, usize)> = None;
-                        let max_arr_len = self.budget.max_arr_len;
-                        if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
-                            if new_len > arr.len() {
-                                let old_len = arr.len();
-                                Self::try_resize_array(arr, new_len, max_arr_len)?;
-                                extended_range = Some((old_len, new_len));
-                            } else if new_len < arr.len() {
-                                removed = arr.split_off(new_len);
+                        let extended_range = self.resize_array_checked(id, new_len, true)?;
+                        if extended_range.is_none() {
+                            if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
+                                if new_len < arr.len() {
+                                    removed = arr.split_off(new_len);
+                                }
                             }
                         }
                         if let Some((old_len, nl)) = extended_range {
@@ -26377,40 +26491,35 @@ impl Vm {
                         return Ok(());
                     }
                 }
-                self.heap.retain(vv);
                 let mut gap_range: Option<(usize, usize)> = None;
-                let max_arr_len = self.budget.max_arr_len;
-                let mut resize_err: Option<String> = None;
-                let old = if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
-                    if idx >= 0 {
-                        let u = idx as usize;
-                        if u >= arr.len() {
-                            let old_len = arr.len();
-                            if let Err(e) = Self::try_resize_array(arr, u + 1, max_arr_len) {
-                                resize_err = Some(e);
-                            } else if u > old_len {
-                                gap_range = Some((old_len, u));
+                let old = if idx >= 0 {
+                    let u = idx as usize;
+                    let grew = match self.resize_array_checked(id, u + 1, true) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            if let Some(ov) = ov_opt {
+                                self.heap.release(ov);
                             }
+                            return Err(e);
                         }
-                        if resize_err.is_none() {
-                            let prev = arr[u];
-                            arr[u] = vv;
-                            Some(prev)
-                        } else {
-                            None
+                    };
+                    if let Some((old_len, _)) = grew {
+                        if u > old_len {
+                            gap_range = Some((old_len, u));
                         }
+                    }
+                    self.heap.retain(vv);
+                    if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
+                        let prev = arr[u];
+                        arr[u] = vv;
+                        Some(prev)
                     } else {
                         self.heap.release(vv);
                         None
                     }
                 } else {
-                    self.heap.release(vv);
                     None
                 };
-                if let Some(e) = resize_err {
-                    self.heap.release(vv);
-                    return Err(e);
-                }
                 if let Some((old_len, u)) = gap_range {
                     let slots = self.deleted_array_slots.entry(id).or_default();
                     for s in old_len..u {
@@ -26470,7 +26579,7 @@ impl Vm {
         want_val: bool,
         magic_str: bool,
         is_suffix: bool,
-    ) {
+    ) -> VmResult<()> {
         let mut tv = self.reg_at(base + target as usize);
         if tv.is_undef() {
             let rv = self.heap.alloc_hash_ref(PerlHash::new());
@@ -26482,7 +26591,7 @@ impl Vm {
             if want_val {
                 self.set_reg_owned(base, dst, Value::from_i48_unchecked(delta as i64));
             }
-            return;
+            return Ok(());
         };
         let fid = self.frame_at(self.frames.len() - 1).func_id as usize;
         let vb = self.reg_at(base + src as usize);
@@ -26519,9 +26628,16 @@ impl Vm {
             None
         };
         let k_owned_opt = if stack_len.is_none() {
+            let affix_len = self.subs[fid].const_strs[str_idx as usize].len();
+            let sb_len = vb.to_perl_string(&self.heap, &self.interner).len();
+            let total = affix_len.saturating_add(sb_len);
+            self.check_str_budget(total)?;
+            self.check_hash_insert_budget(id, total)?;
             let affix = &self.subs[fid].const_strs[str_idx as usize];
             let sb = vb.to_perl_string(&self.heap, &self.interner);
-            let mut out = String::with_capacity(affix.len() + sb.len());
+            let mut out = String::new();
+            out.try_reserve(total)
+                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
             if is_suffix {
                 out.push_str(&sb);
                 out.push_str(affix);
@@ -26538,9 +26654,15 @@ impl Vm {
         } else {
             k_owned_opt.as_deref().unwrap()
         };
+        self.check_hash_insert_budget(id, k_str.len())?;
+        let old_hbytes = match self.heap.get(id) {
+            Some(HeapObj::Hash(m)) => m.estimated_bytes(),
+            _ => 0,
+        };
+        let mut new_hbytes = old_hbytes;
         let fast_old = match self.heap.get_mut(id) {
             Some(HeapObj::Hash(m)) => {
-                if k_str.len() <= 15 {
+                let res = if k_str.len() <= 15 {
                     m.try_inc_int(Value::UNDEF, Some(k_str), delta as i64)
                 } else if !matches!(m.as_ref(), PerlHash::Map(_)) {
                     let old_v = m.get_str(k_str).unwrap_or(Value::UNDEF);
@@ -26562,10 +26684,15 @@ impl Vm {
                     }
                 } else {
                     m.try_inc_long_str(k_str, delta as i64)
-                }
+                };
+                new_hbytes = m.estimated_bytes();
+                res
             }
             _ => Value::UNDEF,
         };
+        if new_hbytes != old_hbytes {
+            self.heap.record_container_delta(old_hbytes, new_hbytes);
+        }
         if !fast_old.is_undef() {
             if want_val {
                 let rv = if is_post {
@@ -26575,7 +26702,7 @@ impl Vm {
                 };
                 self.set_reg(base, dst, rv);
             }
-            return;
+            return Ok(());
         }
         let k_owned = if let Some(sl) = stack_len {
             std::str::from_utf8(&stack_buf[..sl]).unwrap_or("").to_owned()
@@ -26602,13 +26729,23 @@ impl Vm {
         } else {
             self.num_to_value(old_v.to_f64(&self.heap) + delta as f64)
         };
+        let old_hbytes2 = match self.heap.get(id) {
+            Some(HeapObj::Hash(m)) => m.estimated_bytes(),
+            _ => 0,
+        };
+        let mut new_hbytes2 = old_hbytes2;
         self.heap.retain(new_v);
         let prev = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
-            m.insert(k_owned, new_v)
+            let p = m.insert(k_owned, new_v);
+            new_hbytes2 = m.estimated_bytes();
+            p
         } else {
             self.heap.release(new_v);
             None
         };
+        if new_hbytes2 != old_hbytes2 {
+            self.heap.record_container_delta(old_hbytes2, new_hbytes2);
+        }
         if want_val {
             self.set_reg(base, dst, if is_post { old_v } else { new_v });
         }
@@ -26616,6 +26753,7 @@ impl Vm {
         if let Some(ov) = prev {
             self.heap.release(ov);
         }
+        Ok(())
     }
 
     #[inline(never)]
@@ -27168,27 +27306,17 @@ impl Vm {
                                     args[0] = Value::from_heap(cell);
                                 }
                             } else if bid == BuiltinId::Tie && idx >= 0 {
-                                let cell = self.heap.alloc_cell(Value::UNDEF);
-                                let max_arr_len = self.budget.max_arr_len;
-                                let mut resize_err: Option<String> = None;
-                                if let Some(HeapObj::Array(a)) = self.heap.get_mut(container) {
-                                    let u = idx as usize;
-                                    if u >= a.len() {
-                                        if let Err(e) = Self::try_resize_array(a, u + 1, max_arr_len) {
-                                            resize_err = Some(e);
-                                        }
-                                    }
-                                    if resize_err.is_none() {
-                                        a[u] = Value::from_heap(cell);
-                                        self.heap.retain_id(cell);
-                                    }
-                                }
-                                if let Some(e) = resize_err {
-                                    self.heap.release_id(cell);
+                                let u = idx as usize;
+                                if let Err(e) = self.resize_array_checked(container, u + 1, false) {
                                     for a in args {
                                         self.heap.release(a);
                                     }
                                     return Err(e);
+                                }
+                                let cell = self.heap.alloc_cell(Value::UNDEF);
+                                if let Some(HeapObj::Array(a)) = self.heap.get_mut(container) {
+                                    a[u] = Value::from_heap(cell);
+                                    self.heap.retain_id(cell);
                                 }
                                 self.heap.release(arg0);
                                 args[0] = Value::from_heap(cell);
@@ -35438,38 +35566,29 @@ impl Vm {
                         return Ok(());
                     }
                 }
-                self.heap.retain(vv);
-                let mut gap_range: Option<(usize, usize)> = None;
-                let max_arr_len = self.budget.max_arr_len;
-                let mut resize_err: Option<String> = None;
-                let old = if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
-                    let u = idx as usize;
-                    if u >= arr.len() {
-                        let old_len = arr.len();
-                        if let Err(e) = Self::try_resize_array(arr, u + 1, max_arr_len) {
-                            resize_err = Some(e);
-                        } else if u > old_len {
-                            gap_range = Some((old_len, u));
+                let u = idx as usize;
+                let grew = match self.resize_array_checked(id, u + 1, true) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        if let Some(ov) = ov_opt {
+                            self.heap.release(ov);
                         }
+                        return Err(e);
                     }
-                    if resize_err.is_none() {
-                        let prev = arr[u];
-                        arr[u] = vv;
-                        Some(prev)
-                    } else {
-                        None
-                    }
+                };
+                let gap_range = match grew {
+                    Some((old_len, _)) if u > old_len => Some((old_len, u)),
+                    _ => None,
+                };
+                self.heap.retain(vv);
+                let old = if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
+                    let prev = arr[u];
+                    arr[u] = vv;
+                    Some(prev)
                 } else {
                     self.heap.release(vv);
                     None
                 };
-                if let Some(e) = resize_err {
-                    self.heap.release(vv);
-                    if let Some(ov) = ov_opt {
-                        self.heap.release(ov);
-                    }
-                    return Err(e);
-                }
                 if let Some((old_len, u)) = gap_range {
                     let slots = self.deleted_array_slots.entry(id).or_default();
                     for s in old_len..u {
@@ -35788,9 +35907,26 @@ impl Vm {
                 return Err(self.err_at("Modification of a read-only value attempted"));
             }
         }
+        if self.heap.max_heap_bytes != 0 {
+            let key_len = if let Some((_, l)) = kv.as_small_str() {
+                l
+            } else {
+                kv.to_perl_string(&self.heap, &self.interner).len()
+            };
+            self.check_hash_insert_budget(id, key_len)?;
+        }
+        let old_hbytes = match self.heap.get(id) {
+            Some(HeapObj::Hash(m)) => m.estimated_bytes(),
+            _ => 0,
+        };
+        let mut new_hbytes = old_hbytes;
         let fast_old = if kv.is_small_str() {
             match self.heap.get_mut(id) {
-                Some(HeapObj::Hash(m)) => m.try_inc_int(kv, None, delta as i64),
+                Some(HeapObj::Hash(m)) => {
+                    let r = m.try_inc_int(kv, None, delta as i64);
+                    new_hbytes = m.estimated_bytes();
+                    r
+                }
                 _ => Value::UNDEF,
             }
         } else {
@@ -35807,17 +35943,28 @@ impl Vm {
             if let Some(sl) = stack_len {
                 let k_str = std::str::from_utf8(&stack_buf[..sl]).unwrap_or("");
                 match self.heap.get_mut(id) {
-                    Some(HeapObj::Hash(m)) => m.try_inc_int(kv, Some(k_str), delta as i64),
+                    Some(HeapObj::Hash(m)) => {
+                        let r = m.try_inc_int(kv, Some(k_str), delta as i64);
+                        new_hbytes = m.estimated_bytes();
+                        r
+                    }
                     _ => Value::UNDEF,
                 }
             } else {
                 let k_owned = kv.to_perl_string(&self.heap, &self.interner).into_owned();
                 match self.heap.get_mut(id) {
-                    Some(HeapObj::Hash(m)) => m.try_inc_int(kv, Some(&k_owned), delta as i64),
+                    Some(HeapObj::Hash(m)) => {
+                        let r = m.try_inc_int(kv, Some(&k_owned), delta as i64);
+                        new_hbytes = m.estimated_bytes();
+                        r
+                    }
                     _ => Value::UNDEF,
                 }
             }
         };
+        if new_hbytes != old_hbytes {
+            self.heap.record_container_delta(old_hbytes, new_hbytes);
+        }
         if !fast_old.is_undef() {
             if want_val {
                 let rv = if is_post {
@@ -35830,6 +35977,7 @@ impl Vm {
             return Ok(());
         }
         let k_owned = kv.to_perl_string(&self.heap, &self.interner).into_owned();
+        self.check_hash_insert_budget(id, k_owned.len())?;
         let old_v = match self.heap.get(id) {
             Some(HeapObj::Hash(m)) => m.get_str(&k_owned).unwrap_or(Value::UNDEF),
             _ => Value::UNDEF,
@@ -35850,13 +35998,23 @@ impl Vm {
         } else {
             self.num_to_value(old_v.to_f64(&self.heap) + delta as f64)
         };
+        let old_hbytes2 = match self.heap.get(id) {
+            Some(HeapObj::Hash(m)) => m.estimated_bytes(),
+            _ => 0,
+        };
+        let mut new_hbytes2 = old_hbytes2;
         self.heap.retain(new_v);
         let prev = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
-            m.insert(k_owned, new_v)
+            let p = m.insert(k_owned, new_v);
+            new_hbytes2 = m.estimated_bytes();
+            p
         } else {
             self.heap.release(new_v);
             None
         };
+        if new_hbytes2 != old_hbytes2 {
+            self.heap.record_container_delta(old_hbytes2, new_hbytes2);
+        }
         if want_val {
             self.set_reg(base, dst, if is_post { old_v } else { new_v });
         }
@@ -35974,7 +36132,7 @@ impl Vm {
         is_post: bool,
         want_val: bool,
         magic_str: bool,
-    ) {
+    ) -> VmResult<()> {
         let mut tv = self.reg_at(base + target as usize);
         if tv.is_undef() {
             let rv = self.heap.alloc_hash_ref(PerlHash::new());
@@ -35986,9 +36144,21 @@ impl Vm {
             if want_val {
                 self.set_reg_owned(base, dst, Value::from_i48_unchecked(delta as i64));
             }
-            return;
+            return Ok(());
         };
         let fid = self.frame_at(self.frames.len() - 1).func_id as usize;
+        let k_len = {
+            let sa = self.reg_at(base + a as usize).to_perl_string(&self.heap, &self.interner);
+            let sb = self.reg_at(base + b as usize).to_perl_string(&self.heap, &self.interner);
+            let sep_len = if sep_idx == u16::MAX {
+                0
+            } else {
+                self.sub_at(fid).const_strs[sep_idx as usize].len()
+            };
+            sa.len().saturating_add(sep_len).saturating_add(sb.len())
+        };
+        self.check_str_budget(k_len)?;
+        self.check_hash_insert_budget(id, k_len)?;
         let sa = self.reg_at(base + a as usize).to_perl_string(&self.heap, &self.interner);
         let sb = self.reg_at(base + b as usize).to_perl_string(&self.heap, &self.interner);
         let sep = if sep_idx == u16::MAX {
@@ -35996,7 +36166,10 @@ impl Vm {
         } else {
             self.sub_at(fid).const_strs[sep_idx as usize].as_str()
         };
-        let mut k_owned = String::with_capacity(sa.len() + sep.len() + sb.len());
+        let mut k_owned = String::new();
+        k_owned
+            .try_reserve(k_len)
+            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
         k_owned.push_str(&sa);
         k_owned.push_str(sep);
         k_owned.push_str(&sb);
@@ -36020,13 +36193,23 @@ impl Vm {
         } else {
             self.num_to_value(old_v.to_f64(&self.heap) + delta as f64)
         };
+        let old_hbytes = match self.heap.get(id) {
+            Some(HeapObj::Hash(m)) => m.estimated_bytes(),
+            _ => 0,
+        };
+        let mut new_hbytes = old_hbytes;
         self.heap.retain(new_v);
         let prev = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
-            m.insert(k_owned, new_v)
+            let p = m.insert(k_owned, new_v);
+            new_hbytes = m.estimated_bytes();
+            p
         } else {
             self.heap.release(new_v);
             None
         };
+        if new_hbytes != old_hbytes {
+            self.heap.record_container_delta(old_hbytes, new_hbytes);
+        }
         if want_val {
             self.set_reg(base, dst, if is_post { old_v } else { new_v });
         }
@@ -36034,6 +36217,7 @@ impl Vm {
         if let Some(ov) = prev {
             self.heap.release(ov);
         }
+        Ok(())
     }
 }
 

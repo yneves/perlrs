@@ -154,6 +154,7 @@ fn check_limits_cold(
     max_heap_bytes: usize,
     heap: &mut Heap,
     list_buf_cap: usize,
+    extra_vm_bytes: usize,
 ) -> Option<&'static str> {
     *local_steps = local_steps.saturating_add(1);
     if *local_steps > max_steps {
@@ -165,7 +166,8 @@ fn check_limits_cold(
         }
         let total = heap
             .estimated_heap_bytes()
-            .saturating_add(list_buf_cap.saturating_mul(std::mem::size_of::<Value>()));
+            .saturating_add(list_buf_cap.saturating_mul(std::mem::size_of::<Value>()))
+            .saturating_add(extra_vm_bytes);
         if total > max_heap_bytes {
             return Some("Out of memory: heap byte limit exceeded\n");
         }
@@ -245,6 +247,14 @@ impl VmHotExt for Vm {
                 let sysops = self.sysops.as_ref();
                 let max_arr_len = self.budget.max_arr_len;
                 let max_str_bytes = self.budget.max_str_bytes;
+                let deleted_slots_bytes = if max_heap_bytes != 0 && !self.deleted_array_slots.is_empty() {
+                    self.deleted_array_slots
+                        .values()
+                        .map(|s| s.capacity().saturating_mul(std::mem::size_of::<usize>() * 2))
+                        .fold(0usize, usize::saturating_add)
+                } else {
+                    0
+                };
                 let vm_ext_state = &mut self.vm_ext_state;
                 let mut last_non_jit_back_ip: usize = usize::MAX;
                 let nl_val = SMALL_NL;
@@ -293,6 +303,7 @@ impl VmHotExt for Vm {
                             max_heap_bytes,
                             heap,
                             list_buf.capacity(),
+                            deleted_slots_bytes,
                         ) {
                             budget_err = Some(err);
                             break None;
@@ -1866,7 +1877,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashInc { target, key, delta, dst, is_post, want_val, .. } => {
-                            if has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes {
+                            if max_heap_bytes != 0 || has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -1907,7 +1918,8 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashAddVal { target, key, rhs, dst, want_val } => {
-                            if !has_tied_containers
+                            if max_heap_bytes == 0
+                                && !has_tied_containers
                                 && !has_tied_scalars
                                 && !has_overloads
                                 && !has_stash_hashes
@@ -1918,7 +1930,8 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashIncConcatConst { target, str_idx, src, delta, dst, is_post, want_val, is_suffix, .. } => {
-                            if !has_tied_containers
+                            if max_heap_bytes == 0
+                                && !has_tied_containers
                                 && !has_tied_scalars
                                 && !has_overloads
                                 && !has_stash_hashes
@@ -1941,7 +1954,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashIncConcat2 { target, a, sep_idx, b, delta, dst, is_post, want_val, .. } => {
-                            if has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes {
+                            if max_heap_bytes != 0 || has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -11518,6 +11531,9 @@ fn exec_leaf_method_general(
     max_arr_len: usize,
 ) -> Option<Value> {
     let leaf_len = leaf.len as usize;
+    if heap.max_heap_bytes != 0 {
+        return None;
+    }
     match heap.get_mut(tid) {
         Some(HeapObj::Hash(m)) => {
             let mut all_ok = true;
