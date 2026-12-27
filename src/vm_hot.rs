@@ -11300,6 +11300,12 @@ fn fast_match_regex_op(
                             re: crate::regex_engine::TrailingNlRe::Bytes(re),
                             ..
                         } if !bytes.ends_with(b"\n") => Some(re),
+                        RegexBackend::FastTrailingNl {
+                            re: crate::regex_engine::TrailingNlRe::LazyBytes { .. },
+                            ..
+                        } if !bytes.ends_with(b"\n") => {
+                            rx.get_or_upgrade_trailing_nl_bytes_re(bytes.len())
+                        }
                         RegexBackend::AsciiFast { .. } => rx.get_or_upgrade_ascii_bytes_re(bytes.len()),
                         _ => None,
                     };
@@ -12263,6 +12269,10 @@ fn try_fast_match_regex_with_vars(
                             re: crate::regex_engine::TrailingNlRe::Bytes(re),
                             ..
                         } => Some(re),
+                        RegexBackend::FastTrailingNl {
+                            re: crate::regex_engine::TrailingNlRe::LazyBytes { .. },
+                            ..
+                        } => rx.get_or_upgrade_trailing_nl_bytes_re(bytes.len()),
                         RegexBackend::AsciiFast { .. } => rx.get_or_upgrade_ascii_bytes_re(bytes.len()),
                         _ => None,
                     }
@@ -13059,7 +13069,6 @@ pub fn exec_match_scalar_borrowed_hot(
             && !text.ends_with('\n')
             && (unicode_norm.is_none() || known_ascii.unwrap_or_else(|| text.is_ascii())) =>
         {
-            handled = true;
             let skip = if start == 0 {
                 if let Some(fb) = start_first_bytes {
                     let bytes = text.as_bytes();
@@ -13072,9 +13081,12 @@ pub fn exec_match_scalar_borrowed_hot(
             } else {
                 false
             };
-            if !skip {
+            if skip {
+                handled = true;
+            } else {
             match re {
                 crate::regex_engine::TrailingNlRe::Str(re) => {
+                    handled = true;
                     let ncaps = re.captures_len();
                     if ncaps == 1 && rx.capture_names.is_empty() {
                         if let Some(m) = re.find_at(text, start) {
@@ -13106,7 +13118,10 @@ pub fn exec_match_scalar_borrowed_hot(
                         }
                     }
                 }
-                crate::regex_engine::TrailingNlRe::Bytes(re) => {
+                crate::regex_engine::TrailingNlRe::Bytes(_)
+                | crate::regex_engine::TrailingNlRe::LazyBytes { .. } => {
+                    if let Some(re) = rx.get_or_upgrade_trailing_nl_bytes_re(0) {
+                    handled = true;
                     let bytes = text.as_bytes();
                     let ncaps = re.captures_len();
                     if ncaps == 1 && rx.capture_names.is_empty() {
@@ -13143,6 +13158,7 @@ pub fn exec_match_scalar_borrowed_hot(
                             }
                             matched_span = Some((m.start(), m.end()));
                         }
+                    }
                     }
                 }
             }

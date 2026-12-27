@@ -125,7 +125,7 @@ pub enum Utf8Fallback {
 impl Utf8Fallback {
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn build(pat: &str) -> Self {
         if pat.len() <= 32 && !pat.contains('|') && !pat.contains("(?i") {
             if let Some(mini) = try_compile_mini(pat, (false, false, false, false, false), false) {
@@ -286,6 +286,11 @@ impl Utf8Fallback {
 pub enum TrailingNlRe {
     Str(regex::Regex),
     Bytes(regex::bytes::Regex),
+    LazyBytes {
+        re: std::cell::OnceCell<Option<regex::bytes::Regex>>,
+        mini: Box<MiniProg>,
+        scanned_bytes: std::cell::Cell<usize>,
+    },
 }
 
 pub enum RegexBackend {
@@ -1581,7 +1586,7 @@ fn parse_literal_alts(s: &str) -> Option<Vec<Box<[u8]>>> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn extract_alt_repeat(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -2614,7 +2619,7 @@ fn find_matching_paren(s: &[u8], open: usize) -> Option<usize> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn parse_lexer_atoms(s: &[u8], consumed_prior: bool) -> Option<(Vec<LexerAtom>, bool)> {
     let mut atoms: Vec<LexerAtom> = Vec::new();
     let mut lit_buf: Vec<u8> = Vec::new();
@@ -2839,7 +2844,7 @@ fn atoms_first_bytes(atoms: &[LexerAtom], out: &mut [bool; 256]) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn parse_lexer_branch(branch: &[u8], cap_counter: &mut usize) -> Option<LexerBranch> {
     if branch.is_empty() {
         return None;
@@ -2960,7 +2965,7 @@ fn parse_lexer_branch(branch: &[u8], cap_counter: &mut usize) -> Option<LexerBra
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn try_compile_multi_branch_lexer(
     pattern: &str,
     skip_ws: bool,
@@ -3970,7 +3975,7 @@ fn extract_word_alt_class(pattern: &str, flags: RegexFlags) -> Option<RegexBacke
 /// without triggering DFA state explosion (e.g., 20,000-way Unicode tries in `re/pat_psycho.t`).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn extract_literal_alt_set(
     pattern: &str,
     flags: RegexFlags,
@@ -4021,7 +4026,7 @@ fn extract_literal_alt_set(
 /// Intentionally excludes groups/alternations so `(a|b){1,50000}` still hits the security size limit.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn extract_bounded_quant_seq(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -4197,7 +4202,7 @@ fn extract_bounded_quant_seq(pattern: &str, flags: RegexFlags) -> Option<RegexBa
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn match_bounded_seq_from(
     text: &str,
     hay: &[u8],
@@ -4270,7 +4275,7 @@ fn match_bounded_seq_from(
 /// Returns true if the pattern contains `{m}` or `{m,n}` outside `[...]` with `m > max_allowed` or `n > max_allowed`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn has_large_brace_quant(pattern: &str, max_allowed: usize) -> bool {
     let bytes = pattern.as_bytes();
     let mut i = 0usize;
@@ -4316,7 +4321,7 @@ fn has_large_brace_quant(pattern: &str, max_allowed: usize) -> bool {
 /// because every `^` is followed by a non-empty non-newline atom (so it can never match at EOF after `\n`).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn can_skip_perl_vm_for_multiline_caret(pattern: &str, flags: RegexFlags) -> bool {
     if !flags.multiline
         || flags.is_ascii_aa()
@@ -4377,7 +4382,7 @@ fn can_skip_perl_vm_for_multiline_caret(pattern: &str, flags: RegexFlags) -> boo
 /// from `MiniProg` to `regex::Regex` / `fancy_regex::Regex` (which don't understand `(?aa...)`).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn strip_aa_inline_flags(norm: &str) -> std::borrow::Cow<'_, str> {
     if !norm.contains("(?") || !norm.contains('a') {
         return std::borrow::Cow::Borrowed(norm);
@@ -4472,7 +4477,7 @@ fn strip_aa_inline_flags(norm: &str) -> std::borrow::Cow<'_, str> {
 /// - `(?|...)` branch-reset groups -> `(?:...)` + capture-slot remap table
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn find_named_group_index(pattern: &str, target: &str) -> Option<usize> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -5544,7 +5549,7 @@ fn preprocess_perl_pattern(
 /// Return the zero code point for a Unicode decimal digit (`\p{Nd}`), or `None` if not a decimal digit.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn decimal_digit_zero(ch: char) -> Option<u32> {
     let cp = ch as u32;
     if cp < 0x80 {
@@ -5633,7 +5638,7 @@ fn decimal_digit_zero(ch: char) -> Option<u32> {
 /// - `Err(())` for `Unknown` (unassigned code point)
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn char_script_ext_mask(ch: char) -> Result<Option<u128>, ()> {
     const S_LATIN: u128 = 1 << 0;
     const S_GREEK: u128 = 1 << 1;
@@ -5821,7 +5826,7 @@ fn char_script_ext_mask(ch: char) -> Result<Option<u128>, ()> {
 /// UTS #39 / Perl 5 `(*script_run:...)` validator.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_valid_script_run(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
@@ -5868,7 +5873,7 @@ fn is_valid_script_run(s: &str) -> bool {
 /// `RegexBackend::ScriptRun`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn try_compile_script_run(
     pattern: &str,
     flags: RegexFlags,
@@ -6033,7 +6038,7 @@ fn try_compile_script_run(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_pattern_ws(ch: char) -> bool {
     ch.is_ascii_whitespace()
         || matches!(ch, '\u{0085}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}')
@@ -6041,7 +6046,7 @@ fn is_pattern_ws(ch: char) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn contains_active_code_eval(pattern: &str, flags: RegexFlags) -> bool {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -6217,7 +6222,7 @@ fn contains_active_code_eval(pattern: &str, flags: RegexFlags) -> bool {
 /// Never permits compilation or execution of any code block.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn check_code_eval_syntax_error(pattern: &str, flags: RegexFlags) -> Result<(), String> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -6449,7 +6454,7 @@ fn check_code_eval_syntax_error(pattern: &str, flags: RegexFlags) -> Result<(), 
 /// by `')'`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn scan_balanced_code_brace(pattern: &str, open_brace: usize) -> Option<usize> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -6545,7 +6550,7 @@ fn scan_balanced_code_brace(pattern: &str, open_brace: usize) -> Option<usize> {
 /// Strictly pure check for simple Perl identifier `[A-Za-z_][A-Za-z0-9_]*`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_simple_perl_ident(s: &str) -> bool {
     let mut bytes = s.bytes();
     let Some(first) = bytes.next() else {
@@ -6562,7 +6567,7 @@ fn is_simple_perl_ident(s: &str) -> bool {
 /// Never matches `(?{ 1 })`, sub calls, or arbitrary expressions (preserving `tests/security.rs`).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_pure_noop_code_block(body: &str) -> bool {
     let s = body.trim().trim_end_matches(';').trim();
     if s.is_empty() {
@@ -6595,7 +6600,7 @@ fn is_pure_noop_code_block(body: &str) -> bool {
 /// ONLY accepts `0`, `1`, `return 0`, `return 1`, or `{ <digits>; return 0|1 }`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn eval_pure_cond_bool(body: &str) -> Option<bool> {
     let mut s = body.trim();
     if let Some(inner) = s.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
@@ -6629,7 +6634,7 @@ fn eval_pure_cond_bool(body: &str) -> Option<bool> {
 /// Returns `(subpattern, optional_qr_flags)`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn eval_pure_postpone_expr(body: &str) -> Option<(String, Option<String>)> {
     let mut s = body.trim();
     if s.is_empty() {
@@ -6873,7 +6878,7 @@ fn eval_pure_postpone_expr(body: &str) -> Option<(String, Option<String>)> {
 /// Returns `None` if the subpattern uses backreferences, named captures, or recursion.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn strip_inner_captures_for_postpone(subpat: &str) -> Option<String> {
     let bytes = subpat.as_bytes();
     let len = bytes.len();
@@ -6954,7 +6959,7 @@ fn strip_inner_captures_for_postpone(subpat: &str) -> Option<String> {
 /// Returns `true` if a regex fragment contains any capturing group `(`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn fragment_has_captures(frag: &str) -> bool {
     let bytes = frag.as_bytes();
     let len = bytes.len();
@@ -7009,7 +7014,7 @@ fn fragment_has_captures(frag: &str) -> bool {
 /// even when sibling `(?{...})` blocks require dynamic eval mode.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn fold_pure_verb_postpones(pattern: &str) -> std::borrow::Cow<'_, str> {
     if !pattern.contains("(??{") {
         return std::borrow::Cow::Borrowed(pattern);
@@ -7110,7 +7115,7 @@ fn fold_pure_verb_postpones(pattern: &str) -> std::borrow::Cow<'_, str> {
 /// and NEVER folds arbitrary `(?{ 1 })`, variable mutations, or function calls.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn fold_static_pure_code_blocks(pattern: &str, flags: RegexFlags) -> Option<String> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -7418,7 +7423,7 @@ fn fold_static_pure_code_blocks(pattern: &str, flags: RegexFlags) -> Option<Stri
 
 /// Normalize a Unicode property name/value for loose matching (strip `_`, `-`, ASCII whitespace, lowercase).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn loose_norm_uniprop(s: &str, buf: &mut [u8; 64]) -> usize {
     let mut n = 0usize;
     for b in s.bytes() {
@@ -7437,7 +7442,7 @@ fn loose_norm_uniprop(s: &str, buf: &mut [u8; 64]) -> usize {
 /// (`\p{Hyphen}`, `\p{Hyphen=...}`, `\p{Is_Hyphen=...}`, `\p{Line_Break=surrogate}`, `\p{Lb=sg}`).
 /// Does not trigger on non-deprecated `\p{Line_Break=hyphen}` / `\p{Lb=hy}`.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn collect_deprecated_uniprop_warnings(pattern: &str) -> Vec<String> {
     let mut out = Vec::new();
     if !pattern.contains(r"\p{") && !pattern.contains(r"\P{") {
@@ -7515,7 +7520,7 @@ pub fn collect_deprecated_uniprop_warnings(pattern: &str) -> Vec<String> {
 /// Collect Perl 5 `Useless (?c)/(?g)/(?o)` compile-time warnings for inline modifiers
 /// (with `c`-before-`g` suppression in the same modifier group, matching Perl 5 `regcomp.c`).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
     let mut out = Vec::new();
     if !pattern.contains("(?") {
@@ -7676,7 +7681,7 @@ fn next_char_idx(pattern: &str, idx: usize) -> usize {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn format_warn_snippet(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains(r"\N{") {
         return std::borrow::Cow::Borrowed(s);
@@ -7717,7 +7722,7 @@ fn format_warn_snippet(s: &str) -> std::borrow::Cow<'_, str> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn warn_here(pattern: &str, pos: usize, msg: &str) -> String {
     let mut p = pos.min(pattern.len());
     while p > 0 && !pattern.is_char_boundary(p) {
@@ -7733,7 +7738,7 @@ fn warn_here(pattern: &str, pos: usize, msg: &str) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn posix_edit_dist_le1(a: &[u8], b: &[u8]) -> bool {
     let (la, lb) = (a.len(), b.len());
     if la.abs_diff(lb) > 1 {
@@ -7769,7 +7774,7 @@ fn posix_edit_dist_le1(a: &[u8], b: &[u8]) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_posix_name_or_typo(lower_compact: &str) -> bool {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
     static POSIX_NAMES_PACKED: [u8; 84] = *b"\
@@ -7804,7 +7809,7 @@ enum PosixScanResult {
 /// or `false` when `pattern.as_bytes()[pos]` is `b':'` or `b';'` (missing leading `[`).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn scan_posix_in_class(
     pattern: &str,
     pos: usize,
@@ -8145,7 +8150,7 @@ fn scan_posix_in_class(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn format_ctrl_c_replacement(ctrl: u8) -> String {
     match ctrl {
         b' ' => r"\ ".to_owned(),
@@ -8162,7 +8167,7 @@ fn format_ctrl_c_replacement(ctrl: u8) -> String {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_known_perl_escape_outside(b: u8) -> bool {
     matches!(
         b,
@@ -8175,7 +8180,7 @@ fn is_known_perl_escape_outside(b: u8) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_known_perl_escape_in_class(b: u8) -> bool {
     matches!(
         b,
@@ -8196,7 +8201,7 @@ enum ClassAtomKind {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn parse_warn_class_atom(
     pattern: &str,
     pos: usize,
@@ -8311,7 +8316,7 @@ fn parse_warn_class_atom(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn check_strict_range_warnings(
     pattern: &str,
     lo: (Option<u32>, ClassAtomKind, &str),
@@ -8427,7 +8432,7 @@ fn check_strict_range_warnings(
 /// Collect Perl 5 regex compile-time warnings with their warning category
 /// (`"syntax"`, `"deprecated"`, `"digit"`, `"regexp"`, `"experimental::regex_sets"`, `"experimental::uniprop_wildcards"`).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(&'static str, String)> {
     if validate_perl_regex_syntax(pattern, flags).is_err() {
         return Vec::new();
@@ -9308,7 +9313,7 @@ pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn collect_deferred_user_props(pattern: &str) -> Option<Box<[String]>> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -9351,7 +9356,7 @@ fn collect_deferred_user_props(pattern: &str) -> Option<Box<[String]>> {
 /// user-defined property syntax) whose name is illegal in Perl 5 (final component
 /// does not start with `Is` or `In`, or package/name segments are malformed).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_illegal_user_defined_prop(inner: &str) -> bool {
     let s = inner.trim().strip_prefix('^').unwrap_or(inner.trim()).trim();
     if !s.contains("::") || s.contains('=') {
@@ -9378,7 +9383,7 @@ fn is_illegal_user_defined_prop(inner: &str) -> bool {
 /// `[[:digit:]-b]`, `[[:alpha:]-[:digit:]]`) for `use re 'strict'`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn validate_strict_false_posix_range(pattern: &str) -> Result<(), String> {
     if !pattern.contains("-[:") && !pattern.contains(":]-") {
         return Ok(());
@@ -9474,7 +9479,7 @@ pub fn validate_strict_false_posix_range(pattern: &str) -> Result<(), String> {
 /// or contributory `Is_Other_*` property together with a `=value` / `:value`
 /// specification, which Perl 5 rejects, while allowing valid `Is_*=...` properties.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_invalid_is_in_prop_with_value(inner: &str) -> bool {
     let Some(sep) = inner.find(['=', ':']) else {
         return false;
@@ -9525,7 +9530,7 @@ fn is_invalid_is_in_prop_with_value(inner: &str) -> bool {
 /// runtime `/$pat/`, or `\N{DEL}`/`\N{SOH}` inside regex patterns) to their Unicode scalar value.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_regex_charname(name: &str) -> Option<char> {
     let norm: String = name
         .split_whitespace()
@@ -9620,7 +9625,7 @@ fn lookup_regex_charname(name: &str) -> Option<char> {
 /// their canonical `U+...` dotted hex form for Perl 5 diagnostics inside `(?[...])`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_multi_char_named_sequence(name: &str) -> Option<&'static str> {
     let norm: String = name
         .split_whitespace()
@@ -9879,7 +9884,7 @@ fn classify_non_m_dollar(pattern: &str, flags: RegexFlags) -> NonMDollar {
 /// for `fancy_regex`, which otherwise treats `$` as `\z` when `(?m)` is off.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn rewrite_non_m_dollar_for_fancy(norm: &str, flags: RegexFlags) -> String {
     let bytes = norm.as_bytes();
     let len = bytes.len();
@@ -10018,7 +10023,7 @@ fn rewrite_non_m_dollar_for_fancy(norm: &str, flags: RegexFlags) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn validate_uniprop_wildcard_subpat(subpat: &str) -> Result<(), String> {
     let bytes = subpat.as_bytes();
     let len = bytes.len();
@@ -10180,14 +10185,14 @@ fn validate_uniprop_wildcard_subpat(subpat: &str) -> Result<(), String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn pattern_brace_end(s: &str, after_open: usize) -> Option<usize> {
     s[after_open..].find('}').map(|r| after_open + r + 1)
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn perl_re_err(msg: &str, pattern: &str, pos: usize) -> String {
     let mut p = pos.min(pattern.len());
     while p > 0 && !pattern.is_char_boundary(p) {
@@ -10203,7 +10208,7 @@ fn perl_re_err(msg: &str, pattern: &str, pos: usize) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_valid_posix_class(name: &str) -> bool {
     matches!(
         name,
@@ -10245,7 +10250,7 @@ fn is_valid_group_name_cont(b: u8) -> bool {
 /// continuation character (leading digit/space/symbol, comma, non-letter symbol, etc.).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn find_invalid_charname_char(name: &str) -> Option<usize> {
     let mut it = name.char_indices();
     let (_, first) = it.next()?;
@@ -10265,7 +10270,7 @@ fn find_invalid_charname_char(name: &str) -> Option<usize> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn validate_n_uplus_in_pattern(
     pattern: &str,
     inner_start: usize,
@@ -10402,7 +10407,7 @@ fn validate_n_uplus_in_pattern(
 /// Validate Perl 5 `use re 'strict'` fatal rules cleanly without adding hot-path cost.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), String> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -11132,7 +11137,7 @@ fn validate_perl_regex_strict(pattern: &str, flags: RegexFlags) -> Result<(), St
 /// (`Too many nested open parens in regex; marked by <-- HERE in m/.../`).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn check_paren_nesting_limit(
     pattern: &str,
     flags: RegexFlags,
@@ -13276,7 +13281,7 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
 /// Compute the maximum character length matched by a lookbehind body, used to enforce
 /// Perl 5's 255-character lookbehind limit (`Lookbehind longer than 255 not implemented`).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookbehind_max_fixed_len(body: &str, mut x_mode: bool) -> usize {
     let bytes = body.as_bytes();
     let len = bytes.len();
@@ -13628,7 +13633,7 @@ fn lookbehind_max_fixed_len(body: &str, mut x_mode: bool) -> usize {
 /// Validate Perl 5.18+ extended bracketed character class `(?[ ... ])` syntax errors.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn validate_regex_set_expr(pattern: &str, start: usize) -> Result<(), String> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -14449,7 +14454,7 @@ pub fn with_charname_resolver<R, F: FnOnce() -> R>(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn resolve_custom_charname_str(name: &str) -> Result<Option<String>, String> {
     let ptr_opt = CHARNAME_RESOLVER.with(|slot| slot.get());
     let Some(mut ptr) = ptr_opt else {
@@ -14461,7 +14466,7 @@ fn resolve_custom_charname_str(name: &str) -> Result<Option<String>, String> {
     CHARNAME_RESOLVER.with(|slot| slot.set(None));
     struct ReinstallGuard(std::ptr::NonNull<CharnameResolverFn<'static>>);
     impl Drop for ReinstallGuard {
-        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
         fn drop(&mut self) {
             CHARNAME_RESOLVER.with(|slot| slot.set(Some(self.0)));
         }
@@ -14536,7 +14541,7 @@ pub fn compute_last_closed_capture(captures: &[Option<(usize, usize)>]) -> Optio
 /// with 100% Perl 5 exactness.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn compute_capture_close_order(pattern: &str, flags: RegexFlags) -> Vec<u32> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -14804,7 +14809,7 @@ fn compute_last_closed_for_pattern(
 /// while preserving any surrounding inline flags.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn strip_inline_preserve_flag(pattern: &str) -> (std::borrow::Cow<'_, str>, bool) {
     if !pattern.contains("(?") || !pattern.contains('p') {
         return (std::borrow::Cow::Borrowed(pattern), false);
@@ -14902,7 +14907,7 @@ fn strip_inline_preserve_flag(pattern: &str) -> (std::borrow::Cow<'_, str>, bool
 /// on everyday valid regexes (keeping stress RSS <= 5.00 MB).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_non_ascii_ci_cold(pattern: &str, normalized: &str, case_insensitive: bool) -> bool {
     (case_insensitive
         || pattern.contains("(?i")
@@ -15073,7 +15078,7 @@ impl CompiledRegex {
     /// executes the `BEGIN` block and reports `BEGIN failed--compilation aborted`.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn scan_unclosed_begin_code_body(pattern: &str, open_brace: usize) -> Option<(String, usize)> {
         let tail = &pattern[open_brace + 1..];
         if !tail.contains("BEGIN") {
@@ -15086,7 +15091,7 @@ impl CompiledRegex {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn extract_raw_code_evals(
         pattern: &str,
         flags: RegexFlags,
@@ -15469,7 +15474,7 @@ impl CompiledRegex {
     /// Compile a static pattern that may contain code-eval placeholders or raw `(?{...})` blocks.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     pub fn raw_compile_static_with_placeholders(
         pattern: &str,
         flags: RegexFlags,
@@ -15482,7 +15487,7 @@ impl CompiledRegex {
     /// pre-compiled `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:` placeholders are supplied.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     pub fn compile_static(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
         if crate::regex_vm::has_code_eval_sentinel(pattern) {
             return Self::compile_with_eval(pattern, flags, false);
@@ -16110,24 +16115,57 @@ impl CompiledRegex {
 
         // Tier 1: Try linear-time `regex::Regex` first unless the pattern requires backtracking (`needs_fancy`) or Perl VM semantics (`needs_perl_vm`).
         if !needs_fancy && !needs_perl_vm {
-            // ASCII-first fast path: compile compact `unicode(false)` regex (~0.04ms, zero Unicode tables)
-            // for ASCII patterns with `/i` or shorthands (`\w`/`\d`/`\s`/`\b`), lazily upgrading on non-ASCII input.
+            // ASCII-first fast path: use compact `MiniProg` lazily up to 4 KiB, then `unicode(false)`
+            // `regex::bytes::Regex` (zero Unicode tables), falling back to Unicode only on non-ASCII input.
             let can_ascii_first = pattern.is_ascii()
+                && normalized.is_ascii()
                 && !is_non_ascii_ci
                 && !normalized.contains(r"\p{")
                 && !normalized.contains(r"\P{")
-                && (flags.case_insensitive
-                    || flags.is_ascii_a()
-                    || normalized.contains(r"\w")
-                    || normalized.contains(r"\W")
-                    || normalized.contains(r"\d")
-                    || normalized.contains(r"\D")
-                    || normalized.contains(r"\s")
-                    || normalized.contains(r"\S")
-                    || normalized.contains(r"\b")
-                    || normalized.contains(r"\B"));
+                && !pattern.contains(r"\x{")
+                && !pattern.contains(r"\N{")
+                && !pattern.contains(r"\o{")
+                && !flags.is_locale();
             let start_first_bytes = compute_start_first_bytes(pattern, flags);
             if can_ascii_first && non_m_dollar == NonMDollar::Terminal {
+                if normalized.len() <= 160 && !pattern.starts_with(r"\G") {
+                    if let Some(mini) = try_compile_mini(
+                        &normalized,
+                        (
+                            flags.case_insensitive,
+                            flags.multiline,
+                            flags.singleline,
+                            flags.extended,
+                            flags.is_ascii_aa(),
+                        ),
+                        true,
+                    ) {
+                        let capture_names = if perl_capture_names.len() == mini.num_caps {
+                            perl_capture_names
+                        } else {
+                            vec![None; mini.num_caps]
+                        };
+                        return Ok(Self {
+                            pattern: pattern.to_owned(),
+                            flags,
+                            backend: RegexBackend::FastTrailingNl {
+                                re: TrailingNlRe::LazyBytes {
+                                    re: std::cell::OnceCell::new(),
+                                    mini: Box::new(mini),
+                                    scanned_bytes: std::cell::Cell::new(0),
+                                },
+                                unicode_norm: Some(normalized.into_boxed_str()),
+                                fallback: std::cell::RefCell::new(None),
+                                has_lazy: has_lazy_quant,
+                                start_first_bytes,
+                            },
+                            capture_names,
+                            literal_needle,
+                            capture_locs: std::cell::RefCell::new(None),
+                            deferred_user_props: None,
+                        });
+                    }
+                }
                 if let Some(ascii_re) = build_ascii_bytes_re(&normalized) {
                     let capture_names = if perl_capture_names.len() == ascii_re.captures_len().saturating_sub(1) {
                         perl_capture_names
@@ -18607,9 +18645,9 @@ impl CompiledRegex {
                     if !self.flags.case_insensitive {
                         if let Some(prog) = mini.as_deref() {
                             let cur = scanned_bytes.get();
-                            if cur < 4096 && fallback.borrow().is_none() {
+                            if cur < 512 && fallback.borrow().is_none() {
                                 let next = cur.saturating_add(text.len().saturating_sub(start_byte));
-                                if next <= 4096 {
+                                if next <= 512 {
                                     scanned_bytes.set(next);
                                     *has_vm_last_closed = true;
                                     let (m_opt, err) = prog.find_from_with_error(text, start_byte, &self.capture_names);
@@ -18647,9 +18685,9 @@ impl CompiledRegex {
                 }
                 if let Some(prog) = mini.as_deref() {
                     let cur = scanned_bytes.get();
-                    if cur < 4096 && re.get().is_none() {
+                    if cur < 512 && re.get().is_none() {
                         let next = cur.saturating_add(text.len().saturating_sub(start_byte));
-                        if next <= 4096 {
+                        if next <= 512 {
                             scanned_bytes.set(next);
                             *has_vm_last_closed = true;
                             let (m_opt, err) = prog.find_from_with_error(text, start_byte, &self.capture_names);
@@ -18858,6 +18896,85 @@ impl CompiledRegex {
                             })
                         }
                         TrailingNlRe::Bytes(r) => {
+                            let bytes = hay.as_bytes();
+                            if r.captures_len() == 1 {
+                                let m = r.find_at(bytes, sb)?;
+                                return Some(MatchResult {
+                                    full_span: (m.start(), m.end()),
+                                    captures: Vec::new(),
+                                    named: Vec::new(),
+                                });
+                            }
+                            let caps = r.captures_at(bytes, sb)?;
+                            let m0 = caps.get(0)?;
+                            let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
+                            let mut named = Vec::new();
+                            for i in 1..caps.len() {
+                                let span = caps.get(i).map(|m| (m.start(), m.end()));
+                                if let Some(Some(name)) = self.capture_names.get(i - 1) {
+                                    named.push((
+                                        name.clone(),
+                                        span.map(|sp| hay[sp.0..sp.1].to_owned()),
+                                    ));
+                                }
+                                captures.push(span);
+                            }
+                            Some(MatchResult {
+                                full_span: (m0.start(), m0.end()),
+                                captures,
+                                named,
+                            })
+                        }
+                        TrailingNlRe::LazyBytes {
+                            re,
+                            mini,
+                            scanned_bytes,
+                        } => {
+                            let cur = scanned_bytes.get();
+                            if cur < 512 && re.get().is_none() {
+                                let next = cur.saturating_add(hay.len().saturating_sub(sb));
+                                if next <= 512 {
+                                    scanned_bytes.set(next);
+                                    *out_vm = true;
+                                    let (m_opt, err) =
+                                        mini.find_from_with_error(hay, sb, &self.capture_names);
+                                    if let Some(m) = m_opt {
+                                        out_meta.last_closed_capture = m.last_closed_capture;
+                                        out_meta.regmark = m.regmark;
+                                        out_meta.failed_regerror = None;
+                                        return Some(MatchResult {
+                                            full_span: m.full_span,
+                                            captures: m.captures,
+                                            named: m.named,
+                                        });
+                                    } else {
+                                        out_meta.failed_regerror = err;
+                                        return None;
+                                    }
+                                }
+                                scanned_bytes.set(usize::MAX);
+                            }
+                            let built_opt = re.get_or_init(|| {
+                                build_ascii_bytes_re(unicode_norm.as_deref().unwrap())
+                            });
+                            let Some(r) = built_opt.as_ref() else {
+                                *out_vm = true;
+                                let (m_opt, err) =
+                                    mini.find_from_with_error(hay, sb, &self.capture_names);
+                                if let Some(m) = m_opt {
+                                    out_meta.last_closed_capture = m.last_closed_capture;
+                                    out_meta.regmark = m.regmark;
+                                    out_meta.failed_regerror = None;
+                                    return Some(MatchResult {
+                                        full_span: m.full_span,
+                                        captures: m.captures,
+                                        named: m.named,
+                                    });
+                                } else {
+                                    out_meta.failed_regerror = err;
+                                    return None;
+                                }
+                            };
                             let bytes = hay.as_bytes();
                             if r.captures_len() == 1 {
                                 let m = r.find_at(bytes, sb)?;
@@ -19203,9 +19320,9 @@ impl CompiledRegex {
                 }
                 if mini.is_some() {
                     let cur = scanned_bytes.get();
-                    if cur < 4096 {
+                    if cur < 512 {
                         let next = cur.saturating_add(text_len);
-                        if next <= 4096 {
+                        if next <= 512 {
                             scanned_bytes.set(next);
                             return None;
                         }
@@ -19213,6 +19330,48 @@ impl CompiledRegex {
                 }
                 scanned_bytes.set(usize::MAX);
                 re.get_or_init(|| build_ascii_bytes_re(unicode_norm)).as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the ASCII-only `regex::bytes::Regex` for `FastTrailingNl`,
+    /// lazily upgrading `TrailingNlRe::LazyBytes` from `MiniProg` once >4 KiB has been scanned.
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn get_or_upgrade_trailing_nl_bytes_re(
+        &self,
+        text_len: usize,
+    ) -> Option<&regex::bytes::Regex> {
+        match &self.backend {
+            RegexBackend::FastTrailingNl {
+                re: TrailingNlRe::Bytes(r),
+                ..
+            } => Some(r),
+            RegexBackend::FastTrailingNl {
+                re:
+                    TrailingNlRe::LazyBytes {
+                        re,
+                        scanned_bytes,
+                        ..
+                    },
+                unicode_norm,
+                ..
+            } => {
+                if let Some(opt) = re.get() {
+                    return opt.as_ref();
+                }
+                let cur = scanned_bytes.get();
+                if cur < 512 {
+                    let next = cur.saturating_add(text_len);
+                    if next <= 512 {
+                        scanned_bytes.set(next);
+                        return None;
+                    }
+                }
+                scanned_bytes.set(usize::MAX);
+                re.get_or_init(|| build_ascii_bytes_re(unicode_norm.as_deref().unwrap()))
+                    .as_ref()
             }
             _ => None,
         }
@@ -19461,7 +19620,7 @@ impl CompiledRegex {
     /// stripping trailing empty fields when `limit == 0`).
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     pub fn split_perl(&self, text: &str, limit: i64) -> Vec<String> {
         if text.is_empty() && limit <= 0 {
             return Vec::new();
@@ -19775,7 +19934,7 @@ pub fn count_tr_only(input: &str, search: &str, flags: RegexFlags) -> usize {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn decode_tr_escape_cps(cps: &[u64], i: &mut usize) -> u64 {
     *i += 1;
     let c = cps[*i];
@@ -19814,7 +19973,7 @@ fn decode_tr_escape_cps(cps: &[u64], i: &mut usize) -> u64 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn expand_tr_spec_cps(spec: &str) -> Vec<u64> {
     let hay = spec.as_bytes();
     let mut cps = Vec::with_capacity(spec.len());
@@ -19854,7 +20013,7 @@ fn expand_tr_spec_cps(spec: &str) -> Vec<u64> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn apply_tr_ext_utf8(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
     let s_cps = expand_tr_spec_cps(search);
     let r_cps = expand_tr_spec_cps(replace);
@@ -19938,7 +20097,7 @@ fn apply_tr_ext_utf8(input: &str, search: &str, replace: &str, flags: RegexFlags
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
     // Fast ASCII stack-table path: zero FxHashMap / Vec<char> allocation.
     if input.is_ascii() && search.is_ascii() && replace.is_ascii() {
@@ -20127,7 +20286,7 @@ enum ReDbgNode {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_strip_modifiers(raw_pat: &str, flags: RegexFlags) -> (&str, bool, char) {
     let mut s = raw_pat;
     let mut fold = flags.case_insensitive;
@@ -20246,7 +20405,7 @@ fn re_dbg_strip_modifiers(raw_pat: &str, flags: RegexFlags) -> (&str, bool, char
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_parse_one_cp(bytes: &[u8], i: &mut usize) -> Option<u64> {
     if *i >= bytes.len() {
         return None;
@@ -20354,7 +20513,7 @@ fn re_dbg_parse_one_cp(bytes: &[u8], i: &mut usize) -> Option<u64> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_parse_uniprop<'a>(s: &'a str, i: &mut usize) -> Option<(String, bool)> {
     let bytes = s.as_bytes();
     if *i + 2 > bytes.len() || bytes[*i] != b'\\' {
@@ -20397,7 +20556,7 @@ fn re_dbg_parse_uniprop<'a>(s: &'a str, i: &mut usize) -> Option<(String, bool)>
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_is_multifold_component(cp: u64) -> bool {
     matches!(
         cp,
@@ -20417,7 +20576,7 @@ fn re_dbg_is_multifold_component(cp: u64) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_is_simple_two_way_high_pair(c1: u64, c2: u64) -> Option<u64> {
     if c1 < 0x100 || c2 < 0x100 || c1 == c2 {
         return None;
@@ -20465,7 +20624,7 @@ fn re_dbg_is_simple_two_way_high_pair(c1: u64, c2: u64) -> Option<u64> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_fold_single_cp(cp: u64, charset: char) -> (bool, Vec<u64>, bool) {
     // Returns (participates_in_fold, folded_cps, is_locale_below_256_fold)
     if cp > RE_DBG_UNICODE_MAX_CP {
@@ -20515,14 +20674,14 @@ fn re_dbg_fold_single_cp(cp: u64, charset: char) -> (bool, Vec<u64>, bool) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_has_ss(cps: &[u64]) -> bool {
     cps.windows(2).any(|w| w[0] == b's' as u64 && w[1] == b's' as u64)
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_make_exact_node_for_cps(
     raw_cps: &[u64],
     fold: bool,
@@ -20641,7 +20800,7 @@ fn re_dbg_make_exact_node_for_cps(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_fmt_exact_cp_str(cps: &[u64]) -> String {
     let mut out = String::new();
     for &cp in cps {
@@ -20658,7 +20817,7 @@ fn re_dbg_fmt_exact_cp_str(cps: &[u64]) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_finalize_exact_node(node: &ReDbgExactNode, charset: char) -> String {
     let mut kind = node.kind;
     if kind == ReDbgExactKind::ExactFUSEdge {
@@ -20694,7 +20853,7 @@ fn re_dbg_finalize_exact_node(node: &ReDbgExactNode, charset: char) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_join_exact_nodes(
     nodes: &[ReDbgExactNode],
     charset: char,
@@ -20799,7 +20958,7 @@ fn re_dbg_join_exact_nodes(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_fmt_latin1_byte(b: u8) -> String {
     match b {
         0x07 => "\\a".to_owned(),
@@ -20821,7 +20980,7 @@ fn re_dbg_fmt_latin1_byte(b: u8) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_byte_range_class(b: u8) -> u8 {
     if b.is_ascii_digit() {
         1
@@ -20842,7 +21001,7 @@ fn re_dbg_byte_range_class(b: u8) -> u8 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_fmt_latin1_set(bits: &[bool; 256], neg: bool) -> String {
     let mut out = String::new();
     if neg {
@@ -20904,7 +21063,7 @@ fn re_dbg_fmt_latin1_set(bits: &[bool; 256], neg: bool) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_utf8_first_byte(cp: u64) -> u8 {
     if cp < 0x80 {
         cp as u8
@@ -20927,7 +21086,7 @@ fn re_dbg_utf8_first_byte(cp: u64) -> u8 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_merge_ranges(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     v.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::new();
@@ -20950,7 +21109,7 @@ fn re_dbg_merge_ranges(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_invert_high_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut inv = Vec::new();
     let mut cur = 0x100u64;
@@ -20973,7 +21132,7 @@ fn re_dbg_invert_high_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_fmt_high_ranges(ranges: &[(u64, u64)]) -> String {
     let mut parts = Vec::with_capacity(ranges.len());
     for &(lo, hi) in ranges {
@@ -20998,7 +21157,7 @@ fn re_dbg_fmt_high_ranges(ranges: &[(u64, u64)]) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_posix_label(pname: &str) -> String {
     match pname {
         "digit" => "\\d".to_owned(),
@@ -21011,7 +21170,7 @@ fn re_dbg_posix_label(pname: &str) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_posix_locale_token(pname: &str, neg: bool) -> String {
     match (pname, neg) {
         ("digit", false) => "\\d".to_owned(),
@@ -21029,7 +21188,7 @@ fn re_dbg_posix_locale_token(pname: &str, neg: bool) -> String {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_posix_sort_key(pname: &str, neg: bool) -> u8 {
     // Perl 5 ANYOF_POSIXL canonical display order (`\w` before `\D`, etc.)
     let base = match pname {
@@ -21055,7 +21214,7 @@ fn re_dbg_posix_sort_key(pname: &str, neg: bool) -> u8 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_posix_bitmaps_and_high(
     pname: &str,
     charset: char,
@@ -21135,7 +21294,7 @@ fn re_dbg_posix_bitmaps_and_high(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_cp_in_posix_positive(pname: &str, cp: u64, charset: char, as_utf8: bool) -> bool {
     if cp > RE_DBG_UNICODE_MAX_CP {
         return false;
@@ -21211,7 +21370,7 @@ fn re_dbg_cp_in_posix_positive(pname: &str, cp: u64, charset: char, as_utf8: boo
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_cp_absorbed_by_posix(
     pname: &str,
     pneg: bool,
@@ -21243,7 +21402,7 @@ fn re_dbg_cp_absorbed_by_posix(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_compile_bracket_class(
     inner: &str,
     inverted: bool,
@@ -21912,7 +22071,7 @@ fn re_dbg_compile_bracket_class(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_find_bracket_end(s: &str, open_idx: usize) -> Option<(usize, bool, usize)> {
     let bytes = s.as_bytes();
     if open_idx >= bytes.len() || bytes[open_idx] != b'[' {
@@ -21950,7 +22109,7 @@ fn re_dbg_find_bracket_end(s: &str, open_idx: usize) -> Option<(usize, bool, usi
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn re_dbg_pattern_has_high_cp(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -21984,7 +22143,7 @@ fn re_dbg_pattern_has_high_cp(s: &str) -> bool {
 /// Format the first compiled regex node for `use re qw(Debug COMPILE);` output (Perl 5 `re/anyof.t`).
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn format_re_debug_first_node(
     raw_pat: &str,
     flags: RegexFlags,
@@ -23551,16 +23710,20 @@ $x })b"#,
         let g = RegexFlags::from_str("g");
         let a = RegexFlags::from_str("a");
 
-        // 05_apache hot regex -> FastTrailingNl(TrailingNlRe::Bytes)
+        // 05_apache hot regex -> FastTrailingNl(Bytes or LazyBytes)
         let apache_pat = r#"^(\S+) - - \[[^\]]+\] "([A-Z]+) (\S+) HTTP\/1\.1" (\d{3}) (\d+) (\d+)ms$"#;
         let rx_apache = CompiledRegex::compile(apache_pat, empty).unwrap();
         assert!(
             matches!(
                 &rx_apache.backend,
-                RegexBackend::FastTrailingNl { re: TrailingNlRe::Bytes(_), .. }
+                RegexBackend::FastTrailingNl {
+                    re: TrailingNlRe::Bytes(_) | TrailingNlRe::LazyBytes { .. },
+                    ..
+                }
             ),
-            "expected FastTrailingNl::Bytes for 05_apache"
+            "expected FastTrailingNl::Bytes or LazyBytes for 05_apache"
         );
+        assert!(rx_apache.get_or_upgrade_trailing_nl_bytes_re(4097).is_some());
         let line = r#"10.0.0.1 - - [24/Dec/2026:12:00:00 +0000] "GET /api/v1/users HTTP/1.1" 200 1024 12ms"#;
         let m = rx_apache.find_from_ascii(line, 0, Some(true)).unwrap();
         assert_eq!(m.captures.len(), 6);
@@ -23574,12 +23737,12 @@ $x })b"#,
         let m_nl = rx_apache.find_from_ascii(&line_nl, 0, Some(true)).unwrap();
         assert_eq!(&line_nl[m_nl.full_span.0..m_nl.full_span.1], line);
 
-        // 14_markdown hot regexes -> FastTrailingNl::Bytes / AsciiFast(regex::bytes::Regex)
+        // 14_markdown hot regexes -> FastTrailingNl::Bytes / LazyBytes / AsciiFast
         for pat in [r"^\s*$", r"^(#{1,3})\s+(.+)$", r"^>\s*(.+)$", r"^[-*]\s+(.+)$"] {
             let rx = CompiledRegex::compile(pat, empty).unwrap();
             match &rx.backend {
                 RegexBackend::FastTrailingNl {
-                    re: TrailingNlRe::Bytes(_),
+                    re: TrailingNlRe::Bytes(_) | TrailingNlRe::LazyBytes { .. },
                     start_first_bytes,
                     ..
                 } => {
@@ -23588,8 +23751,9 @@ $x })b"#,
                     } else {
                         assert!(start_first_bytes.is_some(), "expected Some for {pat}");
                     }
+                    assert!(rx.get_or_upgrade_trailing_nl_bytes_re(4097).is_some());
                 }
-                _ => panic!("expected FastTrailingNl::Bytes for 14_markdown {pat}"),
+                _ => panic!("expected FastTrailingNl::Bytes or LazyBytes for 14_markdown {pat}"),
             }
         }
         let rx_fence = CompiledRegex::compile(r"^```(\w*)", empty).unwrap();

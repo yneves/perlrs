@@ -176,7 +176,7 @@ pub fn current_eval_last_closed_capture() -> Option<usize> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn record_non_unicode_prop_warning_cold(cp: u64) {
     MATCH_WARNINGS.with(|slot| {
         let mut buf = slot.borrow_mut();
@@ -474,7 +474,7 @@ fn in_u16_ranges(cp: u32, ranges: &[(u16, u16)]) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn match_unicode_script(cp: u32, kind: MiniPropKind) -> bool {
     static LAO_BMP: [(u16, u16); 11] = [
         (0x0E81, 0x0E82), (0x0E84, 0x0E84), (0x0E86, 0x0E8A), (0x0E8C, 0x0EA3),
@@ -761,7 +761,7 @@ const EXT_UTF8_SUFFIX: char = '\u{10FFFF}';
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn parse_ext_utf8_sentinel_cold(s: &str) -> Option<(u64, usize)> {
     let rest = s.strip_prefix(EXT_UTF8_PREFIX)?;
     let end = rest.find(EXT_UTF8_SUFFIX)?;
@@ -808,7 +808,7 @@ pub fn decode_perl_cp_at(text: &str, hay: &[u8], pos: usize) -> Option<(u64, usi
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn encode_perl_cp(cp: u64, out: &mut String) {
     if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
         if let Some(ch) = char::from_u32(cp as u32) {
@@ -970,7 +970,7 @@ fn parse_mini_prop_name(prop: &str) -> Option<MiniPropKind> {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn simple_casefold_non_ascii(ch: char) -> char {
     let cp = ch as u32;
@@ -1262,7 +1262,7 @@ impl MiniClass {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn full_casefold_char(ch: char, out: &mut Vec<char>) {
     if ch.is_ascii() {
@@ -1348,7 +1348,7 @@ fn full_casefold_char(ch: char, out: &mut Vec<char>) {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
     if ch.is_ascii() {
@@ -1369,7 +1369,7 @@ fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn full_casefold_char_locale(ch: char, out: &mut Vec<char>) {
     if is_locale_utf8() {
         full_casefold_char(ch, out);
@@ -1396,7 +1396,7 @@ fn full_casefold_char_locale(ch: char, out: &mut Vec<char>) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn full_casefold_char_perl_default(ch: char, out: &mut Vec<char>) {
     if is_default_match_utf8() {
         full_casefold_char(ch, out);
@@ -1421,7 +1421,7 @@ fn full_casefold_char_perl_default(ch: char, out: &mut Vec<char>) {
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> Option<usize> {
     let mut sub_folded: Vec<char> = Vec::with_capacity(sub.len());
@@ -1456,7 +1456,7 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> O
     Some(cur)
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_peer_for_cp(cp: u32, mode: FoldMode) -> Option<&'static str> {
     if (is_ascii_only_latin1_fold(mode) || mode == FoldMode::PerlDefault)
@@ -1479,7 +1479,7 @@ fn multifold_peer_for_cp(cp: u32, mode: FoldMode) -> Option<&'static str> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn multifold_expansion_for_cp_perl_default(cp: u32) -> Option<(&'static str, &'static str)> {
     match cp {
         0x00DF => Some(("(?@DU)(?:ss|\u{1E9E})", "(?:(?@DU)(?:ss|\u{1E9E})|\u{00DF})")),
@@ -1490,7 +1490,7 @@ fn multifold_expansion_for_cp_perl_default(cp: u32) -> Option<(&'static str, &'s
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn multifold_expansion_for_cp_locale(cp: u32) -> Option<(&'static str, &'static str)> {
     if is_locale_utf8() {
         return multifold_expansion_for_cp(cp);
@@ -1507,7 +1507,7 @@ fn multifold_expansion_for_cp_locale(cp: u32) -> Option<(&'static str, &'static 
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_expansion_for_cp_aa(cp: u32) -> Option<(&'static str, &'static str)> {
     match cp {
@@ -1518,7 +1518,7 @@ fn multifold_expansion_for_cp_aa(cp: u32) -> Option<(&'static str, &'static str)
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
     match cp {
@@ -1599,7 +1599,7 @@ fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
     let bytes = pattern.as_bytes();
@@ -1689,7 +1689,7 @@ fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static str> {
     let f = |cp: u32| -> u32 {
         char::from_u32(cp)
@@ -1788,7 +1788,7 @@ fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Option<(&'static str, usize)> {
     let bytes = pattern.as_bytes();
@@ -1890,7 +1890,7 @@ fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Optio
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) -> Option<(String, usize)> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'[') {
@@ -2039,7 +2039,7 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) ->
 }
 
 #[cold]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 #[inline(never)]
 fn simple_casefold_peers(cp: u32) -> &'static [u32] {
     match cp {
@@ -2386,7 +2386,7 @@ pub(crate) fn parse_code_sentinel_at(pat: &str, pos: usize) -> Option<(&'static 
 /// Balance-scan a `{ ... }` code block starting at `open_brace` (`bytes[open_brace] == b'{'`),
 /// respecting nested braces, `# ... \n` comments, `'...'`, `"..."`, escapes, and `q`/`qr` quotes.
 /// Returns `Some(close_brace)` ONLY when balanced AND immediately followed by `')'`.
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub(crate) fn scan_mini_code_brace(pat: &str, open_brace: usize) -> Option<usize> {
     let bytes = pat.as_bytes();
     let len = bytes.len();
@@ -2825,7 +2825,7 @@ fn is_perl_x_ws(ch: char) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn precollect_group_names(pat: &str) -> FxHashMap<String, usize> {
     let mut map = FxHashMap::default();
     let bytes = pat.as_bytes();
@@ -3321,7 +3321,7 @@ impl<'a> MiniCompiler<'a> {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn build_posix_class(&self, pname: &str, pneg: bool, ci: bool, ascii_only: bool, fold_mode: FoldMode) -> Option<MiniClass> {
         if !is_valid_posix_name(pname) {
             return None;
@@ -3446,7 +3446,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn skip_set_ws(&mut self) {
         loop {
             if self.pos >= self.bytes.len() {
@@ -3499,7 +3499,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn parse_regex_set(&mut self) -> Option<MiniSetExpr> {
         // `self.pos` points right after `(?[`
         // Under `/l`, Perl 5 `(?[...])` still applies Unicode simple folding
@@ -3529,7 +3529,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn parse_set_expr(&mut self) -> Option<MiniSetExpr> {
         let mut lhs = self.parse_set_inter()?;
         loop {
@@ -3554,7 +3554,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn parse_set_inter(&mut self) -> Option<MiniSetExpr> {
         let mut lhs = self.parse_set_unary()?;
         loop {
@@ -3572,7 +3572,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn parse_set_unary(&mut self) -> Option<MiniSetExpr> {
         self.skip_set_ws();
         if self.bytes.get(self.pos) == Some(&b'!') {
@@ -3585,7 +3585,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn parse_set_primary(&mut self) -> Option<MiniSetExpr> {
         self.skip_set_ws();
         let b = *self.bytes.get(self.pos)?;
@@ -3732,7 +3732,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn parse_set_escape(&mut self) -> Option<MiniSetExpr> {
         let cur = self.cur_flags();
         let ascii_mode = cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA;
@@ -3954,7 +3954,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn parse_set_bracket_class(&mut self) -> Option<MiniClass> {
         let cur = self.cur_flags();
         let ascii_mode = cur.ascii_a || cur.fold_mode == FoldMode::AsciiAA;
@@ -4694,7 +4694,7 @@ impl<'a> MiniCompiler<'a> {
 
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     fn parse_conditional(&mut self) -> Option<Vec<MiniInst>> {
         let cur = self.cur_flags();
         // `self.pos` points right after `(?(`
@@ -5561,7 +5561,7 @@ enum MiniOutcome {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_u32_trans(cp: u32, table: &[u32]) -> u8 {
     let idx = table.partition_point(|&e| (e >> 8) <= cp);
     if idx == 0 {
@@ -5573,7 +5573,7 @@ fn lookup_u32_trans(cp: u32, table: &[u32]) -> u8 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn in_u32_packed_ranges(cp: u32, data: &[u32]) -> bool {
     let mut k = 0usize;
     while k < data.len() {
@@ -5617,7 +5617,7 @@ const GCB_LVT: u8 = 13;
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn gcb_class_u8(ch: char) -> u8 {
     let cp = ch as u32;
     if (0xAC00..=0xD7A3).contains(&cp) {
@@ -5631,14 +5631,14 @@ fn gcb_class_u8(ch: char) -> u8 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_gcb_extpict(ch: char) -> bool {
     in_u32_packed_ranges(ch as u32, &EXTPICT_PACKED_RANGES)
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_gcb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(prev_ch) = text[..pos].chars().next_back() else {
         return true;
@@ -5734,14 +5734,14 @@ const WB_WSEGSPACE: u8 = 18;
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_wb_vspace(ch: char) -> bool {
     matches!(ch as u32, 0x0A..=0x0D | 0x85 | 0x2028 | 0x2029)
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_wb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(prev_ch) = text[..pos].chars().next_back() else {
         return true;
@@ -5932,7 +5932,7 @@ const SB_CLOSE: u8 = 14;
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_sb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(prev_ch) = text[..pos].chars().next_back() else {
         return true;
@@ -6099,7 +6099,7 @@ const LB_ZWJ: u8 = 42;
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lb1_class_u8(ch: char) -> u8 {
     let cp = ch as u32;
     if (0xAC00..=0xD7A3).contains(&cp) {
@@ -6122,7 +6122,7 @@ fn lb1_class_u8(ch: char) -> u8 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_lb_break_unicode(text: &str, pos: usize) -> bool {
     let Some(prev_ch) = text[..pos].chars().next_back() else {
         return false;
@@ -6647,7 +6647,7 @@ impl MiniProg {
     /// across `SubCall` / `SubCallNamed` instructions (`[perl #126182]`).
     #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     pub fn has_left_recursion(&self) -> bool {
         let has_calls = self
             .code
@@ -8896,7 +8896,7 @@ fn emit_backref_num(out: &mut String, num: usize, next_is_digit: bool) {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_named_backref(
     out: &mut String,
     name: &str,
@@ -8928,7 +8928,7 @@ fn emit_named_backref(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_numbered_backref(
     out: &mut String,
     num: usize,
@@ -9054,7 +9054,7 @@ impl CharsetMode {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_posix_unicode_class(name: &str, neg: bool, out: &mut String) -> bool {
     let mut body = String::with_capacity(64);
     let mut invert = neg;
@@ -9171,7 +9171,7 @@ struct NormFlagFrame {
 /// returning `(normalized_pattern, perl_capture_names, needs_fancy, needs_perl_vm, has_huge_quant)`.
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
     if after.starts_with("pla:") {
         Some(("(?=", 4))
@@ -9198,7 +9198,7 @@ fn match_alpha_assertion_prefix(after: &str) -> Option<(&'static str, usize)> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_unicode_xid_cont_non_ascii(ch: char) -> bool {
     let cp = ch as u32;
     let Some(data) = crate::unidata::lookup_bin_prop("xidc") else {
@@ -9268,7 +9268,7 @@ fn strip_pdup_prefix(name: &str) -> &str {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_quantifier_brace(bytes: &[u8], start: usize) -> bool {
     if bytes.get(start) != Some(&b'{') {
         return false;
@@ -9307,7 +9307,7 @@ fn is_quantifier_brace(bytes: &[u8], start: usize) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn parse_octal_str(raw: &str) -> Option<char> {
     let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
     if cleaned.is_empty() || !cleaned.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
@@ -9319,7 +9319,7 @@ fn parse_octal_str(raw: &str) -> Option<char> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn parse_n_uplus_hex_part(part: &str) -> Option<u64> {
     let pb = part.as_bytes();
     if pb.is_empty() || pb[0] == b'_' || pb[pb.len() - 1] == b'_' {
@@ -9357,7 +9357,7 @@ fn parse_n_uplus_hex_part(part: &str) -> Option<u64> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn parse_n_uplus_cps(raw: &str) -> Option<Vec<u64>> {
     let inner = raw.trim();
     let body = inner.strip_prefix("U+").or_else(|| inner.strip_prefix("u+"))?;
@@ -9382,7 +9382,7 @@ fn parse_n_uplus_str(raw: &str) -> Option<char> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn scan_regex_set_end(pattern: &str, start: usize) -> Option<usize> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'(')
@@ -11600,7 +11600,7 @@ fn scan_braced_prop_end(pattern: &str, open_brace: usize) -> Option<usize> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn unescape_prop_hex(raw: &str) -> std::borrow::Cow<'_, str> {
     if !raw.contains(r"\x{") {
         return std::borrow::Cow::Borrowed(raw);
@@ -11633,7 +11633,7 @@ fn unescape_prop_hex(raw: &str) -> std::borrow::Cow<'_, str> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn canonicalize_prop_token(s: &str, allow_amp: bool) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -11656,7 +11656,7 @@ fn canonicalize_prop_token(s: &str, allow_amp: bool) -> Option<String> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
@@ -11668,7 +11668,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn parse_perl_nv(raw: &str) -> Option<(i64, i64)> {
     // Check NaN (allows loose whitespace, `_`, `-`)
     if let Some(c) = canonicalize_prop_token(raw, false) {
@@ -11921,7 +11921,7 @@ fn lookup_trans_cls(table: &[u32], cp: u32) -> Option<u8> {
 
 impl StandaloneUniProp {
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
     pub fn matches_cp(&self, cp: u64) -> bool {
         let hit = match self.kind {
             StandaloneUniPropKind::Always => true,
@@ -12052,7 +12052,7 @@ fn emit_class_body(body: &str, neg: bool, in_char_class: bool, out: &mut String)
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_class_body_sink(body: &str, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     match sink {
         UniPropSink::String(out) => emit_class_body(body, neg, in_char_class, out),
@@ -12094,7 +12094,7 @@ fn emit_class_body_sink(body: &str, neg: bool, in_char_class: bool, sink: &mut U
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_empty_class_sink(neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     match sink {
         UniPropSink::String(out) => {
@@ -12115,7 +12115,7 @@ fn emit_empty_class_sink(neg: bool, in_char_class: bool, sink: &mut UniPropSink<
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     // Surrogate-only blocks (D800..=DFFF): emit sentinel-aware MiniProg property names
     // so surrogates encoded via EXT_UTF8_PREFIX match accurately in MiniProg.
@@ -12164,7 +12164,7 @@ fn emit_single_range(lo: u32, hi: u32, neg: bool, in_char_class: bool, sink: &mu
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_packed_ranges(slice: (usize, usize), neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     let data = &NV_PACKED_RANGES[slice.0..slice.0 + slice.1];
     if let UniPropSink::Direct(slot) = sink {
@@ -12194,7 +12194,7 @@ fn emit_packed_ranges(slice: (usize, usize), neg: bool, in_char_class: bool, sin
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn append_u32_packed_body(data: &[u32], body: &mut String) {
     let mut k = 0usize;
     while k < data.len() {
@@ -12213,7 +12213,7 @@ fn append_u32_packed_body(data: &[u32], body: &mut String) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn append_gc_mask_body(mask: u32, body: &mut String) {
     let table = &crate::unidata::GC_TRANS[..];
     let mut run_lo: Option<u32> = None;
@@ -12254,7 +12254,7 @@ fn append_gc_mask_body(mask: u32, body: &mut String) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_gc_mask(mask: u32, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if mask == (1u32 << 27) {
         emit_prop_name("__PerlSurrogate", neg, sink);
@@ -12283,7 +12283,7 @@ fn emit_gc_mask(mask: u32, neg: bool, in_char_class: bool, sink: &mut UniPropSin
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_script_id(sc_id: u8, is_scx: bool, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if is_scx {
         if let Some(sl) = crate::unidata::lookup_scx_override(sc_id) {
@@ -12296,7 +12296,7 @@ fn emit_script_id(sc_id: u8, is_scx: bool, neg: bool, in_char_class: bool, sink:
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_native_prop(canon_name: &str, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) -> bool {
     match canon_name {
         "any" | "unicode" => {
@@ -12330,7 +12330,7 @@ fn emit_native_prop(canon_name: &str, neg: bool, in_char_class: bool, sink: &mut
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_prop_name(name: &str, neg: bool, sink: &mut UniPropSink<'_>) {
     match sink {
         UniPropSink::String(out) => {
@@ -12358,7 +12358,7 @@ fn emit_prop_name(name: &str, neg: bool, sink: &mut UniPropSink<'_>) {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn push_safe_cp_range(lo: u32, hi: u32, body: &mut String) {
     if lo > hi {
         return;
@@ -12383,7 +12383,7 @@ fn push_safe_cp_range(lo: u32, hi: u32, body: &mut String) {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_u32_packed_slice(data: &'static [u32], neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if let UniPropSink::Direct(slot) = sink {
         *slot = Some(StandaloneUniProp {
@@ -12424,7 +12424,7 @@ fn emit_u32_packed_slice(data: &'static [u32], neg: bool, in_char_class: bool, s
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_u32_packed_slice_filtered(
     data: &'static [u32],
     add: &'static [u32],
@@ -12488,7 +12488,7 @@ fn emit_u32_packed_slice_filtered(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_trans_class(
     table: &'static [u32],
     target_cls: u8,
@@ -12565,7 +12565,7 @@ fn emit_trans_class(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_present_in(target_age: u8, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if let UniPropSink::Direct(slot) = sink {
         *slot = Some(StandaloneUniProp {
@@ -12624,7 +12624,7 @@ fn emit_present_in(target_age: u8, neg: bool, in_char_class: bool, sink: &mut Un
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_id_type_bit(bit: u16, neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if let UniPropSink::Direct(slot) = sink {
         *slot = Some(StandaloneUniProp {
@@ -12679,7 +12679,7 @@ fn emit_id_type_bit(bit: u16, neg: bool, in_char_class: bool, sink: &mut UniProp
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn emit_dt_non_canonical(neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if let UniPropSink::Direct(slot) = sink {
         *slot = Some(StandaloneUniProp {
@@ -12733,7 +12733,7 @@ fn emit_dt_non_canonical(neg: bool, in_char_class: bool, sink: &mut UniPropSink<
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_perl_rejected_contributory_prop(name: &str) -> bool {
     matches!(
         name,
@@ -12758,7 +12758,7 @@ fn is_perl_rejected_contributory_prop(name: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_gcb_prop_val(vc: &str) -> Option<u8> {
     match vc {
         "xx" | "other" => Some(0),
@@ -12784,7 +12784,7 @@ fn lookup_gcb_prop_val(vc: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_wb_prop_val(vc: &str) -> Option<u8> {
     match vc {
         "xx" | "other" => Some(0),
@@ -12815,7 +12815,7 @@ fn lookup_wb_prop_val(vc: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_sb_prop_val(vc: &str) -> Option<u8> {
     match vc {
         "xx" | "other" => Some(0),
@@ -12839,7 +12839,7 @@ fn lookup_sb_prop_val(vc: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_lb_prop_val(vc: &str) -> Option<u8> {
     match vc {
         "xx" | "unknown" => Some(LB_XX),
@@ -12891,7 +12891,7 @@ fn lookup_lb_prop_val(vc: &str) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_titlecase_prop_name(raw: &str) -> bool {
     let mut norm = String::with_capacity(raw.len());
     for c in raw.chars() {
@@ -12912,14 +12912,14 @@ fn is_titlecase_prop_name(raw: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out: &mut String) -> bool {
     let mut sink = UniPropSink::String(out);
     normalize_perl_uniprop_sink(raw, is_upper_p, in_char_class, &mut sink)
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn try_compile_standalone_uniprop(pattern: &str, flags: RegexFlags) -> Option<StandaloneUniProp> {
     if flags.case_insensitive || flags.is_ascii_a() || flags.is_ascii_aa() || flags.extended {
         return None;
@@ -12961,7 +12961,7 @@ pub fn try_compile_standalone_uniprop(pattern: &str, flags: RegexFlags) -> Optio
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn normalize_perl_uniprop_sink(
     raw: &str,
     is_upper_p: bool,
@@ -13621,7 +13621,7 @@ fn normalize_perl_uniprop_sink(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 pub fn is_deferred_user_prop(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() || s.contains('=') || s == "Is_Is_Any" {
@@ -13899,7 +13899,7 @@ const NV_FRACTIONS: &[(i64, i64)] = &[
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_nv_slice(num: i64, den: i64) -> Option<(usize, usize)> {
     match (num, den) {
         (0, 1) => Some((445, 83)),
@@ -14049,7 +14049,7 @@ fn lookup_nv_slice(num: i64, den: i64) -> Option<(usize, usize)> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn is_block_colliding_name(canon: &str) -> bool {
     matches!(
         canon,
@@ -14208,7 +14208,7 @@ fn is_block_colliding_name(canon: &str) -> bool {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_re_c,regular,pure_instructions")]
 fn lookup_unicode_block(canon: &str) -> Option<(u32, u32)> {
     match canon {
         "ascii" | "basiclatin" => Some((0x0, 0x7F)),
