@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:25:55.302Z",
-  "seq": 289,
+  "updatedAt": "2026-12-27T15:26:06.474Z",
+  "seq": 290,
   "clearances": [
     {
       "id": "clr-2466dc789466",
@@ -60,26 +60,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T15:36:06.021Z",
       "expiresAtMs": 1798385766021,
-      "missionId": null
-    },
-    {
-      "id": "clr-39da2bd9e89b",
-      "flightId": "land-wasm-miri-prov",
-      "flightName": "land-wasm-miri-prov",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/wasm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:25:55.302Z",
-      "initialAcquiredAtMs": 1798385155302,
-      "renewCount": 0,
-      "ownerPid": 59746,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:30:55.302Z",
-      "expiresAtMs": 1798385455302,
       "missionId": null
     }
   ],
@@ -596,6 +576,17 @@
         "src/platform.rs"
       ],
       "summary": "Flight land-platform-miri-gid landed 50c4471a touching zones [src/platform.rs]"
+    },
+    {
+      "id": "ntm-11dbb859e9",
+      "ts": "2026-12-27T15:26:06.474Z",
+      "kind": "LANDED",
+      "flightId": "land-wasm-miri-prov",
+      "headSha": "93a38a177dc3ce42b17d818796116e4717c31d8f",
+      "zones": [
+        "src/wasm.rs"
+      ],
+      "summary": "Flight land-wasm-miri-prov landed 93a38a17 touching zones [src/wasm.rs]"
     }
   ],
   "waiters": []
