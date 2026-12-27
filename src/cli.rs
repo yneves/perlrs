@@ -2240,7 +2240,17 @@ fn format_run_error(err: &str, file_name: &str) -> String {
     } else {
         format!("{}\n", err)
     };
+    let is_regex_mod_err = out.contains("Unknown regexp modifier ")
+        || out.contains("Regexp modifier ")
+        || out.contains("Regexp modifiers ");
+    if file_name != "-" && !out.contains(" at (eval ") && is_regex_mod_err {
+        let target_marker = format!(" at {} line ", file_name);
+        out = out.replace(" at - line ", &target_marker);
+        let target_too_many = format!("{} has too many errors.", file_name);
+        out = out.replace("- has too many errors.", &target_too_many);
+    }
     let already_has_footer = out.contains("aborted due to compilation errors.")
+        || out.contains("has too many errors.")
         || out.contains("Compilation failed in require")
         || out.contains("BEGIN failed--compilation aborted")
         || out.contains("CHECK failed--call queue aborted")
@@ -2264,7 +2274,8 @@ fn format_run_error(err: &str, file_name: &str) -> String {
                 || out.contains("Can't find string terminator ")
                 || out.contains("No digits found for ")
                 || out.contains("Unmatched [ in regex")
-                || out.contains("Unmatched ( in regex"));
+                || out.contains("Unmatched ( in regex")
+                || is_regex_mod_err);
         if is_top_level_compile_err {
             out.push_str(&format!(
                 "Execution of {} aborted due to compilation errors.\n",
@@ -2458,6 +2469,7 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
     }
     let mut out = format_run_error(err, file_name);
     let already_has_footer = out.contains("aborted due to compilation errors.")
+        || out.contains("has too many errors.")
         || out.contains("Compilation failed in require")
         || out.contains("BEGIN failed--compilation aborted")
         || out.contains("UNITCHECK failed--compilation aborted")
@@ -4000,5 +4012,44 @@ mod tests {
         );
         assert_eq!(r_ts.exit_code, 0, "stderr: {}", r_ts.stderr);
         assert_eq!(r_ts.stdout, "bar:1");
+    }
+
+    #[test]
+    fn format_run_error_rewrites_regex_modifier_filename_and_footer() {
+        // 1. File with < 10 unknown regexp modifiers -> rewrites filename and appends abort footer
+        let err_few = "Unknown regexp modifier \"/k\" at - line 1, at end of line\n\
+                       Unknown regexp modifier \"/h\" at - line 1, at end of line";
+        let out_few = format_run_error(err_few, "foo.pl");
+        assert_eq!(
+            out_few,
+            "Unknown regexp modifier \"/k\" at foo.pl line 1, at end of line\n\
+             Unknown regexp modifier \"/h\" at foo.pl line 1, at end of line\n\
+             Execution of foo.pl aborted due to compilation errors.\n"
+        );
+
+        // 2. File with >= 10 errors -> rewrites filename + "has too many errors." with NO abort footer
+        let err_many = "Unknown regexp modifier \"/k\" at - line 1, at end of line\n\
+                        - has too many errors.";
+        let out_many = format_run_error(err_many, "foo.pl");
+        assert_eq!(
+            out_many,
+            "Unknown regexp modifier \"/k\" at foo.pl line 1, at end of line\n\
+             foo.pl has too many errors.\n"
+        );
+
+        // 3. -e rewrites to -e
+        let out_e_few = format_run_error(err_few, "-e");
+        assert!(out_e_few.contains("at -e line 1"));
+        assert!(out_e_few.ends_with("Execution of -e aborted due to compilation errors.\n"));
+
+        let out_e_many = format_run_error(err_many, "-e");
+        assert!(out_e_many.contains("at -e line 1"));
+        assert!(out_e_many.ends_with("-e has too many errors.\n"));
+        assert!(!out_e_many.contains("aborted due to compilation errors."));
+
+        // 4. (eval N) left untouched
+        let err_eval = "Unknown regexp modifier \"/k\" at (eval 1) line 1, at end of line";
+        let out_eval = format_run_error(err_eval, "foo.pl");
+        assert_eq!(out_eval, format!("{err_eval}\n"));
     }
 }
