@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:23:33.370Z",
-  "seq": 283,
+  "updatedAt": "2026-12-27T15:23:39.692Z",
+  "seq": 284,
   "clearances": [
     {
       "id": "clr-2466dc789466",
@@ -60,26 +60,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T15:36:06.021Z",
       "expiresAtMs": 1798385766021,
-      "missionId": null
-    },
-    {
-      "id": "clr-5b891daa2bf1",
-      "flightId": "sec-12",
-      "flightName": "sec-12",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "6cc559f3a229c23ee54b2fa8acd7de83252430ae",
-      "zones": [
-        "src/cli.rs",
-        "src/lib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:23:33.370Z",
-      "initialAcquiredAtMs": 1798384431434,
-      "renewCount": 2,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:28:33.370Z",
-      "expiresAtMs": 1798385313370,
       "missionId": null
     }
   ],
@@ -573,6 +553,18 @@
         "src/gc.rs"
       ],
       "summary": "Flight land-gc-wasm-warn landed 105b9365 touching zones [src/gc.rs]"
+    },
+    {
+      "id": "ntm-c4980af01f",
+      "ts": "2026-12-27T15:23:39.692Z",
+      "kind": "LANDED",
+      "flightId": "sec-12",
+      "headSha": "42bc032d15464584f4e9e608cfeb9a67d6051f2b",
+      "zones": [
+        "src/cli.rs",
+        "src/lib.rs"
+      ],
+      "summary": "Flight sec-12 landed 42bc032d touching zones [src/cli.rs, src/lib.rs]"
     }
   ],
   "waiters": []
