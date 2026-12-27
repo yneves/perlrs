@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:37:16.402Z",
-  "seq": 356,
+  "updatedAt": "2026-12-27T16:37:59.329Z",
+  "seq": 357,
   "clearances": [
     {
       "id": "clr-20e84b95f3c5",
@@ -27,26 +27,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T16:46:11.336Z",
       "expiresAtMs": 1798389971336,
-      "missionId": null
-    },
-    {
-      "id": "clr-b08c844dee0a",
-      "flightId": "land-fbw-map",
-      "flightName": "land-fbw-map",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "fbw/repo.map.fbw"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:37:16.402Z",
-      "initialAcquiredAtMs": 1798389436402,
-      "renewCount": 0,
-      "ownerPid": 96601,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:42:16.402Z",
-      "expiresAtMs": 1798389736402,
       "missionId": null
     }
   ],
@@ -766,6 +746,17 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-r3-g7-g8 landed 08282ef3 touching zones [src/builtins.rs, src/cli.rs, src/vm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-46b2d1a5b6",
+      "ts": "2026-12-27T16:37:59.329Z",
+      "kind": "LANDED",
+      "flightId": "land-fbw-map",
+      "headSha": "7f54cd306937de3b7dabe2ebd6ca11f9710b2364",
+      "zones": [
+        "fbw/repo.map.fbw"
+      ],
+      "summary": "Flight land-fbw-map landed 7f54cd30 touching zones [fbw/repo.map.fbw]"
     }
   ],
   "waiters": []
