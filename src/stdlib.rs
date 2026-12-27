@@ -1,10 +1,8 @@
-use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::fs;
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-#[cfg(all(unix, not(target_arch = "wasm32")))]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::{Ipv4Addr, Shutdown};
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
@@ -13,12 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::builtins::{
     pack_sockaddr_in_bytes, pack_sockaddr_un_bytes, perl_str_to_raw_bytes, raw_bytes_to_perl_str,
@@ -35,7 +31,11 @@ use crate::intern::Interner;
 use crate::intern::SymId;
 use crate::regex_engine::{CompiledRegex, RegexBackend, RegexFlags};
 use crate::value::Value;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::vm::ResourceBudget;
 use crate::vm::{NativeFn, SubEntry, Vm, VmResult};
+#[cfg(not(target_arch = "wasm32"))]
+use perlrs_sys::sysops::SysOps;
 
 static GENSYM_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -74,36 +74,24 @@ struct ThreadSnapshot {
     hashes: Vec<(GcId, u32, Vec<(String, Value)>)>,
 }
 
-thread_local! {
-    static UTF8_FLAGGED: RefCell<FxHashSet<(usize, u32, u32)>> =
-        RefCell::new(FxHashSet::default());
-    static ATTR_REGISTRY: RefCell<FxHashMap<(usize, u32, u32), Vec<String>>> =
-        RefCell::new(FxHashMap::default());
-    static SHARED_IDS: RefCell<FxHashSet<(usize, u32, u32)>> =
-        RefCell::new(FxHashSet::default());
-    static THREAD_LOCK_STACK: RefCell<Vec<Vec<(usize, u32, u32)>>> =
-        const { RefCell::new(Vec::new()) };
-    static THREAD_TID_STACK: RefCell<Vec<i64>> =
-        const { RefCell::new(Vec::new()) };
-    static THREADS_INTERNAL_GLOBS: RefCell<FxHashSet<(usize, u32, u32)>> =
-        RefCell::new(FxHashSet::default());
-    static THREAD_SNAPS: RefCell<Vec<ThreadSnapshot>> =
-        const { RefCell::new(Vec::new()) };
-    static CHARNAMES_CACHE: RefCell<Option<CharnamesTable>> = const { RefCell::new(None) };
-}
+const EXT_KEY_CHARNAMES_CACHE: &str = "stdlib.charnames_cache";
+const EXT_KEY_THREAD_SNAPS: &str = "stdlib.thread_snaps";
+const EXT_KEY_THREAD_LOCK_STACK: &str = "stdlib.thread_lock_stack";
+const EXT_KEY_THREAD_TID_STACK: &str = "stdlib.thread_tid_stack";
+const EXT_KEY_THREADS_INTERNAL_GLOBS: &str = "stdlib.threads_internal_globs";
+const EXT_KEY_FILTER_UTIL_STREAMS: &str = "stdlib.filter_util_streams";
+const EXT_KEY_THREAD_RUNTIME: &str = "stdlib.thread_runtime";
 
 pub fn mark_utf8_str_val(vm: &Vm, v: Value) {
     if let Some(id) = v.as_heap() {
         if matches!(vm.heap.get(id), Some(HeapObj::Str(_))) {
             let gen = vm.heap.slot_gen(id);
-            let vm_addr = vm as *const Vm as usize;
-            UTF8_FLAGGED.with(|set| {
-                let mut s = set.borrow_mut();
-                if s.len() > 256 {
-                    s.retain(|&(va, gid, g)| va != vm_addr || vm.heap.is_alive_gen(GcId(gid), g));
-                }
-                s.insert((vm_addr, id.0, gen));
-            });
+            let mut ce = vm.cold_extra.borrow_mut();
+            if ce.glob_ref_taken.len() > 512 {
+                ce.glob_ref_taken
+                    .retain(|&(gid, g)| vm.heap.is_alive_gen(gid, g));
+            }
+            ce.glob_ref_taken.insert((id, gen));
         }
     }
 }
@@ -134,17 +122,17 @@ pub fn is_utf8_flagged(vm: &Vm, v: Value) -> bool {
     let HeapObj::Str(ref s) = slot.obj else {
         return false;
     };
+    if slot.header.is_utf8() {
+        return true;
+    }
     let ast = slot.header.ascii_state();
     if ast == 2 {
         return true;
     }
-    let vm_addr = vm as *const Vm as usize;
     let gen = slot.header.gen;
-    let flagged = UTF8_FLAGGED.with(|set| {
-        let set = set.borrow();
-        !set.is_empty() && set.contains(&(vm_addr, inner_id.0, gen))
-    });
-    if flagged {
+    if (!vm.utf8_flagged.is_empty() && vm.utf8_flagged.contains(&(inner_id.0, gen)))
+        || vm.cold_extra.borrow().glob_ref_taken.contains(&(inner_id, gen))
+    {
         return true;
     }
     match ast {
@@ -588,10 +576,10 @@ fn load_module_slow(
                     None
                 };
                 let chosen = pmc_path
-                    .filter(|p| Path::new(p).is_file())
-                    .or_else(|| Path::new(&pm_path).is_file().then_some(pm_path));
+                    .filter(|p| vm.sysops.is_file(Path::new(p)))
+                    .or_else(|| vm.sysops.is_file(Path::new(&pm_path)).then_some(pm_path));
                 if let Some(path) = chosen {
-                    let code = match fs::read(&path) {
+                    let code = match vm.sysops.read_file(Path::new(&path)) {
                         Ok(b) => vm.decode_require_source_bytes(&b),
                         Err(e) => {
                             for &v in &inc_entries {
@@ -644,7 +632,7 @@ fn load_module_slow(
             if !loaded && !is_non_searchable && register_builtin_pragma_module(vm, mod_name, &inc_key) {
                 loaded = true;
             }
-            if !loaded && mod_name == "AnyDBM_File" && !inc_entries.is_empty() {
+            if !loaded && mod_name == "AnyDBM_File" && !is_non_searchable {
                 let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
                 vm.set_inc(&inc_key, val);
                 vm.heap.release(val);
@@ -827,22 +815,14 @@ fn find_in_inc(vm: &Vm, rel: &str) -> Option<String> {
         let base = if d.len() > 1 { d.trim_end_matches('/') } else { d.as_str() };
         if let Some(ref pmc) = pmc_rel {
             let cand_pmc = Path::new(base).join(pmc);
-            if cand_pmc.is_file() {
+            if vm.sysops.is_file(&cand_pmc) {
                 return Some(cand_pmc.to_string_lossy().into_owned());
             }
         }
         let candidate = Path::new(base).join(rel);
-        if candidate.is_file() {
+        if vm.sysops.is_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
         }
-    }
-    if let Some(ref pmc) = pmc_rel {
-        if Path::new(pmc).is_file() {
-            return Some(pmc.clone());
-        }
-    }
-    if Path::new(rel).is_file() {
-        return Some(rel.to_owned());
     }
     None
 }
@@ -850,6 +830,25 @@ fn find_in_inc(vm: &Vm, rel: &str) -> Option<String> {
 #[cold]
 #[inline(never)]
 fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Value]) {
+    let max_depth = vm.budget.max_depth;
+    let mut seen: HashSet<String> = HashSet::new();
+    export_symbols_inner(vm, from_pkg, to_pkg, requested, 0, max_depth, &mut seen);
+}
+
+#[cold]
+#[inline(never)]
+fn export_symbols_inner(
+    vm: &mut Vm,
+    from_pkg: SymId,
+    to_pkg: SymId,
+    requested: &[Value],
+    depth: usize,
+    max_depth: usize,
+    seen: &mut HashSet<String>,
+) {
+    if depth >= max_depth {
+        return;
+    }
     let names: Vec<String> = if requested.is_empty() {
         if let Some(exp_id) = vm.get_global_array_opt(from_pkg, SymId::EXPORT) {
             match vm.heap.get(exp_id) {
@@ -872,7 +871,9 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
     for n in names {
         let short = n.strip_prefix('&').unwrap_or(&n);
         if short == ":DEFAULT" {
-            export_symbols(vm, from_pkg, to_pkg, &[]);
+            if seen.insert(":DEFAULT".to_owned()) {
+                export_symbols_inner(vm, from_pkg, to_pkg, &[], depth + 1, max_depth, seen);
+            }
             continue;
         }
         let tag_opt = if let Some(t) = short.strip_prefix(':') {
@@ -886,6 +887,9 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
             None
         };
         if let Some(tag) = tag_opt {
+            if !seen.insert(format!(":{}", tag)) {
+                continue;
+            }
             // Export tag from `%EXPORT_TAGS` (supports both `:tag` and bare POSIX `*_h` tags)
             if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
                 let tag_vals: Vec<String> = match vm.heap.get(tags_id) {
@@ -3596,6 +3600,7 @@ fn su_write_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
                     return;
                 }
                 let mut idx = key.to_i64(&vm.heap);
+                let max_arr_len = vm.budget.max_arr_len;
                 vm.heap.retain(new_val);
                 let old = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(container) {
                     if idx < 0 {
@@ -3604,7 +3609,10 @@ fn su_write_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
                     if idx >= 0 {
                         let u = idx as usize;
                         if u >= arr.len() {
-                            arr.resize(u + 1, Value::UNDEF);
+                            if Vm::try_resize_array(arr, u + 1, max_arr_len).is_err() {
+                                vm.heap.release(new_val);
+                                return;
+                            }
                         }
                         let prev = arr[u];
                         arr[u] = new_val;
@@ -3783,7 +3791,7 @@ fn su_tainted(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     };
     let cur = vm.deref_lvalue_elem(v);
     let slot_v = su_read_slot(vm, cur);
-    let is_t = vm.is_value_tainted(v) || vm.is_value_tainted(cur) || vm.is_value_tainted(slot_v);
+    let is_t = vm.is_tainted(v) || vm.is_tainted(cur) || vm.is_tainted(slot_v);
     Ok(if is_t { Value::ONE } else { Value::ZERO })
 }
 
@@ -3996,7 +4004,7 @@ fn lu_none(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 fn lu_uniq(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for v in args {
         let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -4015,7 +4023,7 @@ fn lu_uniq(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
 }
 
 fn lu_uniqnum(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for v in args {
         let bits = v.to_f64(&vm.heap).to_bits();
@@ -4104,8 +4112,11 @@ fn hr_tv_interval(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 
 fn hr_sleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let secs = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
-    crate::platform::sleep_secs(secs);
-    Ok(Value::from_f64(secs))
+    let slept = vm
+        .sysops
+        .sleep(secs)
+        .map_err(|e| format!("Time::HiRes::sleep failed: {}\n", e))?;
+    Ok(Value::from_f64(slept))
 }
 
 fn fcntl_s_imode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -4124,7 +4135,9 @@ fn fcntl_s_ifmt(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 fn hr_usleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let us = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
     if us > 0.0 {
-        crate::platform::sleep_secs(us / 1_000_000.0);
+        vm.sysops
+            .sleep(us / 1_000_000.0)
+            .map_err(|e| format!("Time::HiRes::usleep failed: {}\n", e))?;
     }
     Ok(Value::from_f64(us))
 }
@@ -4144,22 +4157,10 @@ fn posix_ceil(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 fn posix_exit(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let code = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
     vm.heap.flush_all_io();
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let _ = std::io::Write::flush(&mut std::io::stderr());
-    crate::platform::os_flush_stdio();
-    #[cfg(unix)]
-    unsafe {
-        extern "C" {
-            fn _exit(status: i32) -> !;
-        }
-        _exit(code);
-    }
-    #[cfg(not(unix))]
-    std::process::exit(code);
-}
-
-thread_local! {
-    static POSIX_CTYPE_LOCALE: std::cell::RefCell<String> = std::cell::RefCell::new("C".to_owned());
+    vm.sysops
+        ._exit(code)
+        .map_err(|e| format!("POSIX::_exit failed: {}\n", e))?;
+    Ok(Value::UNDEF)
 }
 
 fn posix_setlocale(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -4167,7 +4168,11 @@ fn posix_setlocale(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     let loc = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned());
     match loc {
         None => {
-            let cur = POSIX_CTYPE_LOCALE.with(|c| c.borrow().clone());
+            let cur = if vm.posix_ctype_locale.is_empty() {
+                "C".to_owned()
+            } else {
+                vm.posix_ctype_locale.clone()
+            };
             Ok(vm.heap.alloc_str(cur))
         }
         Some(ref s)
@@ -4182,7 +4187,7 @@ fn posix_setlocale(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
                 let lower = new_loc.to_ascii_lowercase();
                 let is_utf8 = lower.contains("utf-8") || lower.contains("utf8");
                 crate::regex_engine::set_locale_is_utf8(is_utf8);
-                POSIX_CTYPE_LOCALE.with(|c| *c.borrow_mut() = new_loc.clone());
+                vm.posix_ctype_locale = new_loc.clone();
             }
             Ok(vm.heap.alloc_str(new_loc))
         }
@@ -4237,7 +4242,8 @@ fn json_chain_pretty(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
 fn json_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let mut out = String::with_capacity(1024);
-    write_json(vm, v, &mut out, false, false, 0);
+    let mut seen = HashSet::new();
+    write_json(vm, v, &mut out, false, false, 0, &mut seen)?;
     Ok(vm.heap.alloc_str(out))
 }
 
@@ -4257,7 +4263,8 @@ fn json_obj_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         (false, false)
     };
     let mut out = String::with_capacity(1024);
-    write_json(vm, val, &mut out, canonical, pretty, 0);
+    let mut seen = HashSet::new();
+    write_json(vm, val, &mut out, canonical, pretty, 0, &mut seen)?;
     if pretty {
         out.push('\n');
     }
@@ -4286,23 +4293,36 @@ fn push_i64_dec(n: i64, out: &mut String) {
     out.push_str(std::str::from_utf8(&buf[pos..20]).unwrap_or(""));
 }
 
-fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool, depth: usize) {
+fn write_json(
+    vm: &Vm,
+    v: Value,
+    out: &mut String,
+    canonical: bool,
+    pretty: bool,
+    depth: usize,
+    seen: &mut HashSet<GcId>,
+) -> VmResult<()> {
+    let max_depth = vm.budget.max_depth;
+    if depth > max_depth {
+        return Err("JSON encoding exceeded maximum nesting depth\n".to_owned());
+    }
+    vm.check_str_budget(out.len())?;
     if v.is_undef() {
         out.push_str("null");
-        return;
+        return Ok(());
     }
     if let Some((b, l)) = v.as_small_str() {
         let s = String::from_utf8_lossy(&b[..l]);
         write_json_str(&s, out);
-        return;
+        return Ok(());
     }
     if let Some(i) = v.as_inline_int() {
         push_i64_dec(i, out);
-        return;
+        return Ok(());
     }
     if let Some(f) = v.as_float() {
         out.push_str(&crate::value::format_perl_float(f));
-        return;
+        return Ok(());
     }
     if let Some(id) = v.as_heap() {
         match vm.heap.get(id) {
@@ -4310,21 +4330,44 @@ fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool
                 use std::fmt::Write as _;
                 let _ = write!(out, "{}", i.get());
             }
-            Some(HeapObj::ScalarCell(inner)) => write_json(vm, *inner, out, canonical, pretty, depth),
+            Some(HeapObj::ScalarCell(inner)) => {
+                write_json(vm, *inner, out, canonical, pretty, depth + 1, seen)?;
+            }
             Some(HeapObj::Str(s)) => write_json_str(s, out),
-                    Some(HeapObj::DualVar(dv)) => write_json_str(&dv.str_val, out),
-            Some(HeapObj::Ref(t)) => write_json_container(vm, *t, out, canonical, pretty, depth),
+            Some(HeapObj::DualVar(dv)) => write_json_str(&dv.str_val, out),
+            Some(HeapObj::Ref(t)) => {
+                if !seen.insert(*t) {
+                    return Err("Circular reference encountered in JSON encoding\n".to_owned());
+                }
+                let res = write_json_container(vm, *t, out, canonical, pretty, depth, seen);
+                seen.remove(t);
+                res?;
+            }
             Some(HeapObj::WeakRef(t, g)) if vm.heap.is_alive_gen(*t, *g) => {
-                write_json_container(vm, *t, out, canonical, pretty, depth);
+                if !seen.insert(*t) {
+                    return Err("Circular reference encountered in JSON encoding\n".to_owned());
+                }
+                let res = write_json_container(vm, *t, out, canonical, pretty, depth, seen);
+                seen.remove(t);
+                res?;
             }
             _ => out.push_str("null"),
         }
     }
+    Ok(())
 }
 
 #[cold]
 #[inline(never)]
-fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonical: bool, pretty: bool, depth: usize) {
+fn write_json_container(
+    vm: &Vm,
+    id: crate::gc::GcId,
+    out: &mut String,
+    canonical: bool,
+    pretty: bool,
+    depth: usize,
+    seen: &mut HashSet<GcId>,
+) -> VmResult<()> {
     match vm.heap.get(id) {
         Some(HeapObj::Array(arr)) => {
             out.push('[');
@@ -4334,7 +4377,7 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
                     out.push('\n');
                     for _ in 0..depth + 1 { out.push_str("   "); }
                 }
-                write_json(vm, item, out, canonical, pretty, depth + 1);
+                write_json(vm, item, out, canonical, pretty, depth + 1, seen)?;
             }
             if pretty && !arr.is_empty() {
                 out.push('\n');
@@ -4356,7 +4399,7 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
                     write_json_str(k, out);
                     out.push(':');
                     if pretty { out.push(' '); }
-                    write_json(vm, *val, out, canonical, pretty, depth + 1);
+                    write_json(vm, *val, out, canonical, pretty, depth + 1, seen)?;
                 }
                 if pretty && !entries.is_empty() {
                     out.push('\n');
@@ -4364,7 +4407,11 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
                 }
             } else {
                 let mut count = 0usize;
+                let mut err: Option<String> = None;
                 map.for_each_str_entry(|k, val| {
+                    if err.is_some() {
+                        return;
+                    }
                     if count > 0 { out.push(','); }
                     count += 1;
                     if pretty {
@@ -4374,8 +4421,13 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
                     write_json_str(k, out);
                     out.push(':');
                     if pretty { out.push(' '); }
-                    write_json(vm, val, out, false, pretty, depth + 1);
+                    if let Err(e) = write_json(vm, val, out, false, pretty, depth + 1, seen) {
+                        err = Some(e);
+                    }
                 });
+                if let Some(e) = err {
+                    return Err(e);
+                }
                 if pretty && count > 0 {
                     out.push('\n');
                     for _ in 0..depth { out.push_str("   "); }
@@ -4385,6 +4437,7 @@ fn write_json_container(vm: &Vm, id: crate::gc::GcId, out: &mut String, canonica
         }
         _ => out.push_str("null"),
     }
+    Ok(())
 }
 
 #[inline]
@@ -4423,19 +4476,20 @@ fn write_json_str(s: &str, out: &mut String) {
 
 fn json_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let s = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
-    let mut p = JsonParser { bytes: s.as_bytes(), pos: 0 };
+    let mut p = JsonParser { bytes: s.as_bytes(), pos: 0, depth: 0 };
     p.parse_value(vm)
 }
 
 fn json_obj_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let s = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
-    let mut p = JsonParser { bytes: s.as_bytes(), pos: 0 };
+    let mut p = JsonParser { bytes: s.as_bytes(), pos: 0, depth: 0 };
     p.parse_value(vm)
 }
 
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -4448,6 +4502,10 @@ impl<'a> JsonParser<'a> {
     #[cold]
     #[inline(never)]
     fn parse_value(&mut self, vm: &mut Vm) -> VmResult<Value> {
+        let max_depth = vm.budget.max_depth;
+        if self.depth >= max_depth {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
         self.skip_ws();
         if self.pos >= self.bytes.len() {
             return Err("malformed JSON string".to_owned());
@@ -4458,8 +4516,9 @@ impl<'a> JsonParser<'a> {
                 Ok(vm.heap.alloc_str(s))
             }
             b'{' => {
+                self.depth += 1;
                 self.pos += 1;
-                let mut map = FxHashMap::default();
+                let mut map = HashMap::new();
                 self.skip_ws();
                 if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
                     self.pos += 1;
@@ -4469,10 +4528,17 @@ impl<'a> JsonParser<'a> {
                         let k = self.parse_string()?;
                         self.skip_ws();
                         if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
+                            self.depth -= 1;
                             return Err("expected ':' in JSON object".to_owned());
                         }
                         self.pos += 1;
-                        let v = self.parse_value(vm)?;
+                        let v = match self.parse_value(vm) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.depth -= 1;
+                                return Err(e);
+                            }
+                        };
                         map.insert(k, v);
                         self.skip_ws();
                         if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
@@ -4481,16 +4547,19 @@ impl<'a> JsonParser<'a> {
                             self.pos += 1;
                             break;
                         } else {
+                            self.depth -= 1;
                             return Err("expected ',' or '}' in JSON object".to_owned());
                         }
                     }
                 }
+                self.depth -= 1;
                 let hid = vm.heap.alloc_hash_from(PerlHash::from_fx_map(map));
                 let r = vm.heap.alloc_ref(hid);
                 vm.heap.release_id(hid);
                 Ok(r)
             }
             b'[' => {
+                self.depth += 1;
                 self.pos += 1;
                 let mut arr = Vec::new();
                 self.skip_ws();
@@ -4498,7 +4567,14 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                 } else {
                     loop {
-                        let v = self.parse_value(vm)?;
+                        let v = match self.parse_value(vm) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.depth -= 1;
+                                return Err(e);
+                            }
+                        };
+                        vm.check_arr_budget(arr.len() + 1)?;
                         arr.push(v);
                         self.skip_ws();
                         if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
@@ -4507,10 +4583,12 @@ impl<'a> JsonParser<'a> {
                             self.pos += 1;
                             break;
                         } else {
+                            self.depth -= 1;
                             return Err("expected ',' or ']' in JSON array".to_owned());
                         }
                     }
                 }
+                self.depth -= 1;
                 let aid = vm.heap.alloc(HeapObj::Array(arr));
                 let r = vm.heap.alloc_ref(aid);
                 vm.heap.release_id(aid);
@@ -4825,14 +4903,16 @@ fn fs_rel2abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     }
     let base = if let Some(b) = args.get(idx + 1) {
         if b.is_undef() {
-            std::env::current_dir()
+            vm.sysops
+                .current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_owned())
         } else {
             b.to_perl_string(&vm.heap, &vm.interner).into_owned()
         }
     } else {
-        std::env::current_dir()
+        vm.sysops
+            .current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| ".".to_owned())
     };
@@ -4861,14 +4941,16 @@ fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         .unwrap_or_default();
     let base = if let Some(b) = args.get(idx + 1) {
         if b.is_undef() {
-            std::env::current_dir()
+            vm.sysops
+                .current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_owned())
         } else {
             b.to_perl_string(&vm.heap, &vm.interner).into_owned()
         }
     } else {
-        std::env::current_dir()
+        vm.sysops
+            .current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| ".".to_owned())
     };
@@ -4897,8 +4979,11 @@ fn config_non_bincompat(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResul
 fn fp_make_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut n = 0i64;
     for a in args {
+        vm.require_untainted(a, "File::Path::make_path")?;
         let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-        if fs::create_dir_all(&p).is_ok() { n += 1; }
+        if vm.sysops.create_dir_all(Path::new(&p)).is_ok() {
+            n += 1;
+        }
     }
     Ok(Value::from_i48_unchecked(n))
 }
@@ -4906,22 +4991,30 @@ fn fp_make_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 fn fp_remove_tree(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut n = 0i64;
     for a in args {
+        vm.require_untainted(a, "File::Path::remove_tree")?;
         let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-        if fs::remove_dir_all(&p).is_ok() { n += 1; }
+        if vm.sysops.remove_dir_all(Path::new(&p)).is_ok() {
+            n += 1;
+        }
     }
     Ok(Value::from_i48_unchecked(n))
 }
 
 fn cwd_getcwd(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let s = std::env::current_dir()
+    let s = vm
+        .sysops
+        .current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     Ok(vm.heap.alloc_str(s))
 }
 
 fn cwd_abs_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(&a) = args.first() {
+        vm.require_untainted(a, "Cwd::abs_path")?;
+    }
     let p = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_else(|| ".".to_owned());
-    match fs::canonicalize(&p) {
+    match vm.sysops.canonicalize(Path::new(&p)) {
         Ok(c) => Ok(vm.heap.alloc_str(c.to_string_lossy().into_owned())),
         Err(_) => Ok(Value::UNDEF),
     }
@@ -4931,7 +5024,8 @@ fn dd_dumper(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut out = String::new();
     for (i, &v) in args.iter().enumerate() {
         out.push_str(&format!("$VAR{} = ", i + 1));
-        format_dump(vm, v, &mut out, 0);
+        let mut seen = HashSet::new();
+        format_dump(vm, v, &mut out, 0, &mut seen);
         out.push_str(";\n");
     }
     Ok(vm.heap.alloc_str(out))
@@ -4939,7 +5033,12 @@ fn dd_dumper(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
-fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
+fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize, seen: &mut HashSet<GcId>) {
+    let max_depth = vm.budget.max_depth;
+    if indent > max_depth {
+        out.push_str("'...'");
+        return;
+    }
     if v.is_undef() {
         out.push_str("undef");
         return;
@@ -4967,8 +5066,12 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
                 out.push('\'');
             }
             Some(HeapObj::BigInt(i)) => out.push_str(&i.get().to_string()),
-            Some(HeapObj::ScalarCell(inner)) => format_dump(vm, *inner, out, indent),
+            Some(HeapObj::ScalarCell(inner)) => format_dump(vm, *inner, out, indent + 1, seen),
             Some(HeapObj::Ref(t)) => {
+                if !seen.insert(*t) {
+                    out.push_str("$VAR_CYCLE");
+                    return;
+                }
                 let pad = "  ".repeat(indent + 1);
                 let end_pad = "  ".repeat(indent);
                 match vm.heap.get(*t) {
@@ -4976,7 +5079,7 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
                         out.push_str("[\n");
                         for &item in a {
                             out.push_str(&pad);
-                            format_dump(vm, item, out, indent + 1);
+                            format_dump(vm, item, out, indent + 1, seen);
                             out.push_str(",\n");
                         }
                         out.push_str(&end_pad);
@@ -4991,7 +5094,7 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
                             out.push('\'');
                             out.push_str(&k);
                             out.push_str("' => ");
-                            format_dump(vm, val, out, indent + 1);
+                            format_dump(vm, val, out, indent + 1, seen);
                             out.push_str(",\n");
                         }
                         out.push_str(&end_pad);
@@ -4999,6 +5102,7 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
                     }
                     _ => out.push_str(&v.to_perl_string(&vm.heap, &vm.interner)),
                 }
+                seen.remove(t);
             }
             _ => out.push_str(&v.to_perl_string(&vm.heap, &vm.interner)),
         }
@@ -5420,19 +5524,54 @@ fn tm_cmp_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 fn deep_eq(vm: &Vm, a: Value, b: Value) -> bool {
-    if a == b { return true; }
+    let max_depth = vm.budget.max_depth;
+    let mut seen: HashSet<(GcId, GcId)> = HashSet::new();
+    deep_eq_inner(vm, a, b, 0, max_depth, &mut seen)
+}
+
+fn deep_eq_inner(
+    vm: &Vm,
+    a: Value,
+    b: Value,
+    depth: usize,
+    max_depth: usize,
+    seen: &mut HashSet<(GcId, GcId)>,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    if depth > max_depth {
+        return false;
+    }
     match (a.as_ref_target(&vm.heap), b.as_ref_target(&vm.heap)) {
-        (Some(ta), Some(tb)) => match (vm.heap.get(ta), vm.heap.get(tb)) {
-            (Some(HeapObj::Array(aa)), Some(HeapObj::Array(ab))) => {
-                aa.len() == ab.len() && aa.iter().zip(ab.iter()).all(|(&x, &y)| deep_eq(vm, x, y))
+        (Some(ta), Some(tb)) => {
+            if !seen.insert((ta, tb)) {
+                return true;
             }
-            (Some(HeapObj::Hash(ha)), Some(HeapObj::Hash(hb))) => {
-                ha.len() == hb.len()
-                    && ha.entries_vec().iter().all(|(k, v)| hb.get_str(k).map(|bv| deep_eq(vm, *v, bv)).unwrap_or(false))
-            }
-            _ => false,
-        },
-        (None, None) => a.to_perl_string(&vm.heap, &vm.interner) == b.to_perl_string(&vm.heap, &vm.interner),
+            let eq = match (vm.heap.get(ta), vm.heap.get(tb)) {
+                (Some(HeapObj::Array(aa)), Some(HeapObj::Array(ab))) => {
+                    aa.len() == ab.len()
+                        && aa
+                            .iter()
+                            .zip(ab.iter())
+                            .all(|(&x, &y)| deep_eq_inner(vm, x, y, depth + 1, max_depth, seen))
+                }
+                (Some(HeapObj::Hash(ha)), Some(HeapObj::Hash(hb))) => {
+                    ha.len() == hb.len()
+                        && ha.entries_vec().iter().all(|(k, v)| {
+                            hb.get_str(k)
+                                .map(|bv| deep_eq_inner(vm, *v, bv, depth + 1, max_depth, seen))
+                                .unwrap_or(false)
+                        })
+                }
+                _ => false,
+            };
+            seen.remove(&(ta, tb));
+            eq
+        }
+        (None, None) => {
+            a.to_perl_string(&vm.heap, &vm.interner) == b.to_perl_string(&vm.heap, &vm.interner)
+        }
         _ => false,
     }
 }
@@ -5470,7 +5609,11 @@ fn tm_diag(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         m.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
     }
     m.push('\n');
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), m.as_bytes());
+    if let Some(io_id) = vm.get_std_io(SymId::STDERR) {
+        let _ = vm.write_to_handle(Some(Value::from_heap(io_id)), m.as_bytes());
+    } else {
+        let _ = vm.write_stderr(m.as_bytes());
+    }
     Ok(Value::ONE)
 }
 
@@ -6087,7 +6230,7 @@ fn posix_wstopsig(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 // =========================================================================
 
 #[inline(never)]
-fn parse_ipv4_host(host: &str) -> Option<[u8; 4]> {
+fn parse_ipv4_host(vm: &Vm, host: &str) -> Option<[u8; 4]> {
     let h = host.trim();
     if h.eq_ignore_ascii_case("localhost") {
         return Some([127, 0, 0, 1]);
@@ -6100,7 +6243,7 @@ fn parse_ipv4_host(host: &str) -> Option<[u8; 4]> {
         if let Ok(ip) = h.parse::<Ipv4Addr>() {
             return Some(ip.octets());
         }
-        if let Ok(addrs) = (h, 0u16).to_socket_addrs() {
+        if let Ok(addrs) = vm.sysops.dns_resolve(h, 0) {
             for sa in addrs {
                 if let std::net::SocketAddr::V4(v4) = sa {
                     return Some(v4.ip().octets());
@@ -6108,6 +6251,7 @@ fn parse_ipv4_host(host: &str) -> Option<[u8; 4]> {
             }
         }
     }
+    let _ = vm;
     let parts: Vec<&str> = h.split('.').collect();
     if parts.len() == 4 {
         let mut oct = [0u8; 4];
@@ -6124,7 +6268,7 @@ fn sock_inet_aton(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
         return Ok(Value::UNDEF);
     };
     let host = host_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    match parse_ipv4_host(&host) {
+    match parse_ipv4_host(vm, &host) {
         Some(oct) => Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&oct))),
         None => Ok(Value::UNDEF),
     }
@@ -6289,6 +6433,7 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 
         let rest = if args.len() > 1 { &args[1..] } else { &[] };
         if rest.len() == 1 {
+            vm.require_untainted(rest[0], "IO::Socket::INET::new")?;
             let spec = rest[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
             let (h, p) = split_host_port(&spec);
             peer_addr = Some(h);
@@ -6300,6 +6445,7 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                 let v = rest[i + 1];
                 match k.as_str() {
                     "LocalAddr" | "LocalHost" => {
+                        vm.require_untainted(v, "IO::Socket::INET::new")?;
                         let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
                         let (h, p) = split_host_port(&s);
                         local_addr = Some(h);
@@ -6308,9 +6454,11 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                         }
                     }
                     "LocalPort" => {
+                        vm.require_untainted(v, "IO::Socket::INET::new")?;
                         local_port = Some(v.to_i64(&vm.heap).max(0) as u16);
                     }
                     "PeerAddr" | "PeerHost" => {
+                        vm.require_untainted(v, "IO::Socket::INET::new")?;
                         let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
                         let (h, p) = split_host_port(&s);
                         peer_addr = Some(h);
@@ -6319,6 +6467,7 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                         }
                     }
                     "PeerPort" => {
+                        vm.require_untainted(v, "IO::Socket::INET::new")?;
                         peer_port = Some(v.to_i64(&vm.heap).max(0) as u16);
                     }
                     "Listen" => {
@@ -6342,29 +6491,30 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 
         if listen.is_some() || (peer_addr.is_none() && (local_addr.is_some() || local_port.is_some())) {
             let host = local_addr.unwrap_or_else(|| "0.0.0.0".to_owned());
-            let ip = parse_ipv4_host(&host).unwrap_or([0, 0, 0, 0]);
+            let ip = parse_ipv4_host(vm, &host).unwrap_or([0, 0, 0, 0]);
             let port = local_port.unwrap_or(0);
-            match TcpListener::bind((Ipv4Addr::from(ip), port)) {
+            let bind_addr = format!("{}:{}", Ipv4Addr::from(ip), port);
+            match vm.sysops.tcp_bind(&bind_addr) {
                 Ok(listener) => Ok(wrap_blessed_io(vm, &cls, IoObj::from_tcp_listener(listener))),
                 Err(e) => {
-                    set_os_errno(vm, e.raw_os_error().unwrap_or(98));
+                    set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
             }
         } else {
             let host = peer_addr.unwrap_or_else(|| "127.0.0.1".to_owned());
             let port = peer_port.unwrap_or(0);
-            let connect_res = if let Some(ip) = parse_ipv4_host(&host) {
-                TcpStream::connect((Ipv4Addr::from(ip), port))
+            let connect_addr = if let Some(ip) = parse_ipv4_host(vm, &host) {
+                format!("{}:{}", Ipv4Addr::from(ip), port)
             } else {
-                TcpStream::connect((host.as_str(), port))
+                format!("{}:{}", host, port)
             };
-            match connect_res {
+            match vm.sysops.tcp_connect(&connect_addr) {
                 Ok(stream) => {
                     Ok(wrap_blessed_io(vm, &cls, IoObj::from_tcp_stream(stream)))
                 }
                 Err(e) => {
-                    set_os_errno(vm, e.raw_os_error().unwrap_or(111));
+                    set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
             }
@@ -6509,6 +6659,7 @@ fn io_unix_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         let mut listen: Option<i64> = None;
         let rest = if args.len() > 1 { &args[1..] } else { &[] };
         if rest.len() == 1 {
+            vm.require_untainted(rest[0], "IO::Socket::UNIX::new")?;
             peer = Some(rest[0].to_perl_string(&vm.heap, &vm.interner).into_owned());
         } else {
             let mut i = 0;
@@ -6516,8 +6667,14 @@ fn io_unix_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                 let k = rest[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
                 let v = rest[i + 1];
                 match k.as_str() {
-                    "Local" => local = Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned()),
-                    "Peer" => peer = Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned()),
+                    "Local" => {
+                        vm.require_untainted(v, "IO::Socket::UNIX::new")?;
+                        local = Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                    }
+                    "Peer" => {
+                        vm.require_untainted(v, "IO::Socket::UNIX::new")?;
+                        peer = Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                    }
                     "Listen" => {
                         if v.is_defined(&vm.heap) {
                             listen = Some(v.to_i64(&vm.heap));
@@ -6534,27 +6691,27 @@ fn io_unix_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
             .unwrap_or_else(|| "IO::Socket::UNIX".to_owned());
         if listen.is_some() || (peer.is_none() && local.is_some()) {
             let path = local.unwrap_or_default();
-            match UnixListener::bind(&path) {
+            match vm.sysops.unix_bind(Path::new(&path)) {
                 Ok(listener) => {
                     let mut io = IoObj::from_unix_listener(listener);
                     io.name = path;
                     Ok(wrap_blessed_io(vm, &cls, io))
                 }
                 Err(e) => {
-                    set_os_errno(vm, e.raw_os_error().unwrap_or(2));
+                    set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
             }
         } else {
             let path = peer.unwrap_or_default();
-            match UnixStream::connect(&path) {
+            match vm.sysops.unix_connect(Path::new(&path)) {
                 Ok(stream) => {
                     let mut io = IoObj::from_unix_stream(stream);
                     io.name = path;
                     Ok(wrap_blessed_io(vm, &cls, io))
                 }
                 Err(e) => {
-                    set_os_errno(vm, e.raw_os_error().unwrap_or(111));
+                    set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
             }
@@ -6779,7 +6936,7 @@ fn io_sock_blocking(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
             _ => None,
         };
         if let Some(fd) = fd_opt {
-            let _ = crate::platform::os_set_nonblock(fd, nonblock);
+            let _ = vm.sysops.set_nonblock(fd, nonblock);
         }
         Ok(Value::ONE)
     }
@@ -6825,101 +6982,30 @@ fn devel_peek_dump(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 
 #[cold]
 #[inline(never)]
-fn temp_entropy_hex() -> String {
-    let mut bytes = [0u8; 16];
-    let mut got_os_rand = false;
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut bytes).is_ok() {
-                got_os_rand = true;
-            }
-        }
+fn file_temp_tempdir(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    for &a in &args {
+        vm.require_untainted(a, "File::Temp::tempdir")?;
     }
-    if !got_os_rand {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher as _, Hasher as _};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id() as u64;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let mut h1 = RandomState::new().build_hasher();
-        h1.write_u64(pid);
-        h1.write_u64(nanos);
-        h1.write_u64(seq);
-        let a = h1.finish();
-        let mut h2 = RandomState::new().build_hasher();
-        h2.write_u64(a);
-        h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        h2.write_u64(nanos ^ pid);
-        let b = h2.finish();
-        bytes[..8].copy_from_slice(&a.to_le_bytes());
-        bytes[8..].copy_from_slice(&b.to_le_bytes());
-    }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(32);
-    for &b in &bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    let dir = vm
+        .sysops
+        .create_temp_dir("perlrs_tmp")
+        .map_err(|e| format!("File::Temp::tempdir failed: {}", e))?;
+    let _ = vm.sysops.set_permissions(&dir, 0o700);
+    let s = dir.to_string_lossy().into_owned();
+    Ok(vm.heap.alloc_str(s))
 }
 
 #[cold]
 #[inline(never)]
-fn file_temp_tempdir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let base = std::env::temp_dir();
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+fn file_temp_tempfile(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    for &a in &args {
+        vm.require_untainted(a, "File::Temp::tempfile")?;
     }
-    for _ in 0..64 {
-        let dir = base.join(format!("perlrs_tmp_{}", temp_entropy_hex()));
-        match builder.create(&dir) {
-            Ok(()) => {
-                let s = dir.to_string_lossy().into_owned();
-                return Ok(vm.heap.alloc_str(s));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("File::Temp::tempdir failed: {}", e)),
-        }
-    }
-    Err("File::Temp::tempdir failed: could not allocate unique directory after 64 attempts".to_owned())
-}
-
-#[cold]
-#[inline(never)]
-fn file_temp_tempfile(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    let base = std::env::temp_dir();
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut created = None;
-    for _ in 0..64 {
-        let path = base.join(format!("perlrs_tmpf_{}", temp_entropy_hex()));
-        match opts.open(&path) {
-            Ok(f) => {
-                created = Some((f, path));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("File::Temp::tempfile failed: {}", e)),
-        }
-    }
-    let (f, path) = created.ok_or_else(|| {
-        "File::Temp::tempfile failed: could not allocate unique file after 64 attempts".to_owned()
-    })?;
+    let (path, f) = vm
+        .sysops
+        .create_temp_file("perlrs_tmpf")
+        .map_err(|e| format!("File::Temp::tempfile failed: {}", e))?;
+    let _ = vm.sysops.set_permissions(&path, 0o600);
     let pstr = path.to_string_lossy().into_owned();
     let io_id = vm.heap.alloc(HeapObj::Io(Box::new(IoObj::from_file(f, pstr.clone(), "+>".to_owned()))));
     let fh_val = Value::from_heap(io_id);
@@ -7583,11 +7669,10 @@ fn encode_utf8_off(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     }
     let was_utf8 = is_utf8_flagged(vm, cur);
     if let Some(id) = cur.as_heap() {
-        let vm_addr = vm as *const Vm as usize;
         let gen = vm.heap.slot_gen(id);
-        UTF8_FLAGGED.with(|set| {
-            set.borrow_mut().remove(&(vm_addr, id.0, gen));
-        });
+        vm.utf8_flagged.remove(&(id.0, gen));
+        vm.cold_extra.borrow_mut().glob_ref_taken.remove(&(id, gen));
+        vm.heap.set_utf8_flag(id, false);
     }
     let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
     // Turning off UTF-8 flag exposes raw UTF-8 octets as Latin-1 code points when wide/utf8-flagged
@@ -8795,11 +8880,6 @@ struct FilterStream {
     next_layer_id: u64,
 }
 
-thread_local! {
-    static FILTER_UTIL_STREAMS: RefCell<FxHashMap<usize, Vec<FilterStream>>> =
-        RefCell::new(FxHashMap::default());
-}
-
 #[cold]
 #[inline(never)]
 fn split_lines_deque(source: &str) -> VecDeque<String> {
@@ -8831,7 +8911,6 @@ fn filter_release_stream(vm: &mut Vm, stream: FilterStream) {
 #[cold]
 #[inline(never)]
 pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
-    let key = vm as *const Vm as usize;
     let lines = split_lines_deque(&remaining_source);
     let base_eof = lines.is_empty();
     let inc_residual_flush = lines.len() > 1 && !remaining_source.contains("BEGIN");
@@ -8844,9 +8923,8 @@ pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
         active_depth: 0,
         next_layer_id: 1,
     };
-    FILTER_UTIL_STREAMS.with(|m| {
-        m.borrow_mut().entry(key).or_default().push(stream);
-    });
+    vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .push(stream);
 }
 
 /// Push a new source filter stream backed by `@INC` filehandle lines plus an
@@ -8859,7 +8937,6 @@ pub fn filter_util_push_inc_stream(
     filter_code: Option<Value>,
     state: Option<Value>,
 ) {
-    let key = vm as *const Vm as usize;
     let deque: VecDeque<String> = fh_lines.into_iter().collect();
     let base_eof = deque.is_empty();
     let source = if let Some(code) = filter_code {
@@ -8884,16 +8961,14 @@ pub fn filter_util_push_inc_stream(
         active_depth: 0,
         next_layer_id: 1,
     };
-    FILTER_UTIL_STREAMS.with(|m| {
-        m.borrow_mut().entry(key).or_default().push(stream);
-    });
+    vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .push(stream);
 }
 
 /// Push a new source filter stream backed by an `@INC` generator coderef.
 #[cold]
 #[inline(never)]
 pub fn filter_util_push_inc_generator(vm: &mut Vm, gen_code: Value, state: Option<Value>) {
-    let key = vm as *const Vm as usize;
     vm.heap.retain(gen_code);
     if let Some(st) = state {
         vm.heap.retain(st);
@@ -8911,24 +8986,17 @@ pub fn filter_util_push_inc_generator(vm: &mut Vm, gen_code: Value, state: Optio
         active_depth: 0,
         next_layer_id: 1,
     };
-    FILTER_UTIL_STREAMS.with(|m| {
-        m.borrow_mut().entry(key).or_default().push(stream);
-    });
+    vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .push(stream);
 }
 
 /// Pop the active source filter stream and release all retained `Value`s.
 #[cold]
 #[inline(never)]
 pub fn filter_util_pop_stream(vm: &mut Vm) {
-    let key = vm as *const Vm as usize;
-    let popped = FILTER_UTIL_STREAMS.with(|m| {
-        let mut map = m.borrow_mut();
-        let res = map.get_mut(&key).and_then(|v| v.pop());
-        if map.get(&key).is_some_and(|v| v.is_empty()) {
-            map.remove(&key);
-        }
-        res
-    });
+    let popped = vm
+        .ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .pop();
     if let Some(stream) = popped {
         filter_release_stream(vm, stream);
     }
@@ -8938,13 +9006,9 @@ pub fn filter_util_pop_stream(vm: &mut Vm) {
 #[cold]
 #[inline(never)]
 pub fn filter_util_has_active_filters(vm: &Vm) -> bool {
-    let key = vm as *const Vm as usize;
-    FILTER_UTIL_STREAMS.with(|m| {
-        m.borrow()
-            .get(&key)
-            .and_then(|v| v.last())
-            .is_some_and(|s| !s.layers.is_empty())
-    })
+    vm.ext_state::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .and_then(|v| v.last())
+        .is_some_and(|s| !s.layers.is_empty())
 }
 
 /// Extract either one line (`size == None`, up to and including the first `\n`)
@@ -8991,7 +9055,6 @@ fn filter_take_chunk(buf: &mut String, size: Option<usize>) -> Option<String> {
 #[cold]
 #[inline(never)]
 fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
-    let key = vm as *const Vm as usize;
     enum BaseAction {
         Done(bool),
         RunIncFilter {
@@ -9006,58 +9069,59 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
     }
 
     loop {
-        let action = FILTER_UTIL_STREAMS.with(|m| {
-            let mut map = m.borrow_mut();
-            let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                return BaseAction::Done(false);
+        let action = {
+            let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+            let Some(stream) = stack.last_mut() else {
+                return Ok(false);
             };
             if stream.base_eof {
-                return BaseAction::Done(false);
-            }
-            match &mut stream.source {
-                FilterSource::RawLines(lines) => {
-                    if let Some(line) = lines.pop_front() {
-                        stream.base_pending.push_str(&line);
-                        if lines.is_empty() {
+                BaseAction::Done(false)
+            } else {
+                match &mut stream.source {
+                    FilterSource::RawLines(lines) => {
+                        if let Some(line) = lines.pop_front() {
+                            stream.base_pending.push_str(&line);
+                            if lines.is_empty() {
+                                stream.base_eof = true;
+                            }
+                            BaseAction::Done(true)
+                        } else {
                             stream.base_eof = true;
+                            BaseAction::Done(false)
                         }
-                        BaseAction::Done(true)
-                    } else {
-                        stream.base_eof = true;
-                        BaseAction::Done(false)
                     }
-                }
-                FilterSource::IncFilter {
-                    fh_lines,
-                    code,
-                    state,
-                } => {
-                    if let Some(line) = fh_lines.pop_front() {
-                        let c = *code;
-                        let s = *state;
-                        BaseAction::RunIncFilter {
-                            line,
-                            code: c,
-                            state: s,
+                    FilterSource::IncFilter {
+                        fh_lines,
+                        code,
+                        state,
+                    } => {
+                        if let Some(line) = fh_lines.pop_front() {
+                            let c = *code;
+                            let s = *state;
+                            BaseAction::RunIncFilter {
+                                line,
+                                code: c,
+                                state: s,
+                            }
+                        } else {
+                            stream.base_eof = true;
+                            BaseAction::Done(false)
                         }
-                    } else {
-                        stream.base_eof = true;
-                        BaseAction::Done(false)
                     }
-                }
-                FilterSource::IncGenerator { code, state, eof } => {
-                    if *eof {
-                        stream.base_eof = true;
-                        BaseAction::Done(false)
-                    } else {
-                        BaseAction::RunIncGen {
-                            code: *code,
-                            state: *state,
+                    FilterSource::IncGenerator { code, state, eof } => {
+                        if *eof {
+                            stream.base_eof = true;
+                            BaseAction::Done(false)
+                        } else {
+                            BaseAction::RunIncGen {
+                                code: *code,
+                                state: *state,
+                            }
                         }
                     }
                 }
             }
-        });
+        };
 
         match action {
             BaseAction::Done(got) => return Ok(got),
@@ -9098,10 +9162,10 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                 vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
                 vm.heap.release(saved_topic);
 
-                let has_data = FILTER_UTIL_STREAMS.with(|m| {
-                    let mut map = m.borrow_mut();
-                    let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                        return Some(false);
+                let has_data = {
+                    let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+                    let Some(stream) = stack.last_mut() else {
+                        return Ok(false);
                     };
                     match produced {
                         Some(chunk) => {
@@ -9117,7 +9181,7 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                             Some(false)
                         }
                     }
-                });
+                };
                 if let Some(done) = has_data {
                     return Ok(done);
                 }
@@ -9125,7 +9189,7 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
             BaseAction::RunIncGen { code, state } => {
                 let saved_topic = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
                 vm.heap.retain(saved_topic);
-                let empty = Value::from_small_str("").unwrap();
+                let empty = Value::from_small_str("").unwrap_or(Value::UNDEF);
                 vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, empty);
                 let mut call_args = vec![Value::ZERO];
                 if let Some(st) = state {
@@ -9158,10 +9222,10 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                 vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
                 vm.heap.release(saved_topic);
 
-                let has_data = FILTER_UTIL_STREAMS.with(|m| {
-                    let mut map = m.borrow_mut();
-                    let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                        return Some(false);
+                let has_data = {
+                    let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+                    let Some(stream) = stack.last_mut() else {
+                        return Ok(false);
                     };
                     match produced {
                         Some(chunk) => {
@@ -9180,7 +9244,7 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                             Some(false)
                         }
                     }
-                });
+                };
                 if let Some(done) = has_data {
                     return Ok(done);
                 }
@@ -9241,48 +9305,54 @@ fn filter_read_at_depth(
     depth: usize,
     size: Option<usize>,
 ) -> VmResult<(i64, Option<String>)> {
-    let key = vm as *const Vm as usize;
     if depth == 0 {
         loop {
-            let taken = FILTER_UTIL_STREAMS.with(|m| {
-                let mut map = m.borrow_mut();
-                let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                    return (None, true);
-                };
-                if let Some(size_n) = size {
-                    if !stream.base_pending.is_empty() {
-                        let chunk = filter_take_chunk(&mut stream.base_pending, Some(size_n));
+            let taken = {
+                let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+                if let Some(stream) = stack.last_mut() {
+                    if let Some(size_n) = size {
+                        if !stream.base_pending.is_empty() {
+                            let chunk = filter_take_chunk(&mut stream.base_pending, Some(size_n));
+                            if !stream.base_pending.is_empty() {
+                                stream.inc_residual_flush = true;
+                            }
+                            (chunk, false)
+                        } else {
+                            (None, stream.base_eof)
+                        }
+                    } else if stream.base_pending.contains('\n')
+                        || (!stream.base_pending.is_empty() && stream.base_eof)
+                    {
+                        let chunk = filter_take_chunk(&mut stream.base_pending, None);
                         if !stream.base_pending.is_empty() {
                             stream.inc_residual_flush = true;
                         }
-                        return (chunk, false);
+                        (chunk, false)
+                    } else {
+                        (None, stream.base_eof)
                     }
-                } else if stream.base_pending.contains('\n')
-                    || (!stream.base_pending.is_empty() && stream.base_eof)
-                {
-                    let chunk = filter_take_chunk(&mut stream.base_pending, None);
-                    if !stream.base_pending.is_empty() {
-                        stream.inc_residual_flush = true;
-                    }
-                    return (chunk, false);
+                } else {
+                    (None, true)
                 }
-                (None, stream.base_eof)
-            });
+            };
             if let Some(chunk) = taken.0 {
                 let status = if chunk.is_empty() { 0 } else { chunk.len() as i64 };
                 return Ok((status, Some(chunk)));
             }
             if taken.1 {
-                let flush_empty = FILTER_UTIL_STREAMS.with(|m| {
-                    let mut map = m.borrow_mut();
-                    if let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) {
+                let flush_empty = {
+                    let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+                    if let Some(stream) = stack.last_mut() {
                         if stream.inc_residual_flush {
                             stream.inc_residual_flush = false;
-                            return true;
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
                     }
-                    false
-                });
+                };
                 if flush_empty {
                     return Ok((1, Some(String::new())));
                 }
@@ -9291,21 +9361,22 @@ fn filter_read_at_depth(
             let got = filter_refill_base(vm)?;
             if !got {
                 // Flush any remaining partial line without trailing '\n'
-                let (tail, flush_empty) = FILTER_UTIL_STREAMS.with(|m| {
-                    let mut map = m.borrow_mut();
-                    let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                        return (None, false);
-                    };
-                    let t = filter_take_chunk(&mut stream.base_pending, size);
-                    if t.is_some() {
-                        return (t, false);
+                let (tail, flush_empty) = {
+                    let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+                    if let Some(stream) = stack.last_mut() {
+                        let t = filter_take_chunk(&mut stream.base_pending, size);
+                        if t.is_some() {
+                            (t, false)
+                        } else if stream.inc_residual_flush {
+                            stream.inc_residual_flush = false;
+                            (None, true)
+                        } else {
+                            (None, false)
+                        }
+                    } else {
+                        (None, false)
                     }
-                    if stream.inc_residual_flush {
-                        stream.inc_residual_flush = false;
-                        return (None, true);
-                    }
-                    (None, false)
-                });
+                };
                 if let Some(chunk) = tail {
                     let status = if chunk.is_empty() { 0 } else { chunk.len() as i64 };
                     return Ok((status, Some(chunk)));
@@ -9320,26 +9391,32 @@ fn filter_read_at_depth(
 
     let layer_idx = depth - 1;
     loop {
-        let ready = FILTER_UTIL_STREAMS.with(|m| {
-            let mut map = m.borrow_mut();
-            let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                return Err(0i64);
-            };
-            let Some(layer) = stream.layers.get_mut(layer_idx) else {
-                return Err(-2i64);
-            };
-            if let Some(size_n) = size {
-                if !layer.pending.is_empty() {
-                    return Ok(filter_take_chunk(&mut layer.pending, Some(size_n)));
+        let ready = {
+            let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+            if let Some(stream) = stack.last_mut() {
+                if let Some(layer) = stream.layers.get_mut(layer_idx) {
+                    if let Some(size_n) = size {
+                        if !layer.pending.is_empty() {
+                            Ok(filter_take_chunk(&mut layer.pending, Some(size_n)))
+                        } else if layer.eof {
+                            Err(0i64)
+                        } else {
+                            Ok(None)
+                        }
+                    } else if layer.pending.contains('\n') || (!layer.pending.is_empty() && layer.eof) {
+                        Ok(filter_take_chunk(&mut layer.pending, None))
+                    } else if layer.eof {
+                        Err(0i64)
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Err(-2i64)
                 }
-            } else if layer.pending.contains('\n') || (!layer.pending.is_empty() && layer.eof) {
-                return Ok(filter_take_chunk(&mut layer.pending, None));
+            } else {
+                Err(0i64)
             }
-            if layer.eof {
-                return Err(0i64);
-            }
-            Ok(None)
-        });
+        };
 
         match ready {
             Ok(Some(chunk)) => {
@@ -9354,23 +9431,25 @@ fn filter_read_at_depth(
 
         // Pull next chunk from `layers[layer_idx]` with `active_depth = layer_idx`
         // so that `filter_read()` inside the callback reads from `layer_idx` (upstream).
-        let (cb, layer_id, prev_depth) = match FILTER_UTIL_STREAMS.with(|m| {
-            let mut map = m.borrow_mut();
-            let stream = map.get_mut(&key)?.last_mut()?;
-            let layer = stream.layers.get(layer_idx)?;
-            let cb = layer.callback;
-            let lid = layer.id;
-            let pd = stream.active_depth;
-            stream.active_depth = layer_idx;
-            Some((cb, lid, pd))
-        }) {
-            Some(triple) => triple,
-            None => return Ok((0, None)),
+        let (cb, layer_id, prev_depth) = {
+            let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+            let triple = stack.last_mut().and_then(|stream| {
+                let layer = stream.layers.get(layer_idx)?;
+                let cb = layer.callback;
+                let lid = layer.id;
+                let pd = stream.active_depth;
+                stream.active_depth = layer_idx;
+                Some((cb, lid, pd))
+            });
+            match triple {
+                Some(t) => t,
+                None => return Ok((0, None)),
+            }
         };
 
         let saved_topic = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
         vm.heap.retain(saved_topic);
-        let empty = Value::from_small_str("").unwrap();
+        let empty = Value::from_small_str("").unwrap_or(Value::UNDEF);
         vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, empty);
 
         let call_res = filter_invoke_callback(vm, cb);
@@ -9387,43 +9466,45 @@ fn filter_read_at_depth(
         vm.heap.release(saved_topic);
 
         // Restore `active_depth` even on error
-        FILTER_UTIL_STREAMS.with(|m| {
-            if let Some(stream) = m.borrow_mut().get_mut(&key).and_then(|v| v.last_mut()) {
-                stream.active_depth = prev_depth.min(stream.layers.len());
-            }
-        });
+        if let Some(stream) = vm
+            .ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+            .last_mut()
+        {
+            stream.active_depth = prev_depth.min(stream.layers.len());
+        }
 
         let status = call_res?;
         if status < 0 {
             return Ok((status, None));
         }
 
-        let (after_eof, deleted_self) = FILTER_UTIL_STREAMS.with(|m| {
-            let mut map = m.borrow_mut();
-            let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-                return (true, false);
-            };
-            if let Some(layer) = stream.layers.iter_mut().find(|l| l.id == layer_id) {
-                if !produced.is_empty() {
-                    layer.pending.push_str(&produced);
-                }
-                if status == 0 {
-                    layer.eof = true;
-                }
-                (layer.eof && layer.pending.is_empty(), false)
-            } else {
-                // Filter removed itself via `filter_del()` during invocation;
-                // deliver any text it already placed in `$_` to its upstream layer.
-                if !produced.is_empty() {
-                    if layer_idx == 0 {
-                        stream.base_pending.insert_str(0, &produced);
-                    } else if let Some(prev_l) = stream.layers.get_mut(layer_idx - 1) {
-                        prev_l.pending.insert_str(0, &produced);
+        let (after_eof, deleted_self) = {
+            let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+            if let Some(stream) = stack.last_mut() {
+                if let Some(layer) = stream.layers.iter_mut().find(|l| l.id == layer_id) {
+                    if !produced.is_empty() {
+                        layer.pending.push_str(&produced);
                     }
+                    if status == 0 {
+                        layer.eof = true;
+                    }
+                    (layer.eof && layer.pending.is_empty(), false)
+                } else {
+                    // Filter removed itself via `filter_del()` during invocation;
+                    // deliver any text it already placed in `$_` to its upstream layer.
+                    if !produced.is_empty() {
+                        if layer_idx == 0 {
+                            stream.base_pending.insert_str(0, &produced);
+                        } else if let Some(prev_l) = stream.layers.get_mut(layer_idx - 1) {
+                            prev_l.pending.insert_str(0, &produced);
+                        }
+                    }
+                    (false, true)
                 }
-                (false, true)
+            } else {
+                (true, false)
             }
-        });
+        };
         if after_eof {
             return Ok((0, None));
         }
@@ -9439,16 +9520,14 @@ fn filter_read_at_depth(
 #[cold]
 #[inline(never)]
 pub fn filter_util_read_chunk(vm: &mut Vm, size: Option<usize>) -> VmResult<Option<String>> {
-    let key = vm as *const Vm as usize;
-    let top_depth = FILTER_UTIL_STREAMS.with(|m| {
-        let mut map = m.borrow_mut();
-        let Some(stream) = map.get_mut(&key).and_then(|v| v.last_mut()) else {
-            return None;
-        };
-        let d = stream.layers.len();
-        stream.active_depth = d;
-        Some(d)
-    });
+    let top_depth = {
+        let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+        stack.last_mut().map(|stream| {
+            let d = stream.layers.len();
+            stream.active_depth = d;
+            d
+        })
+    };
     let Some(depth) = top_depth else {
         return Ok(None);
     };
@@ -9481,11 +9560,9 @@ fn filter_util_add(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     if !cb.is_defined(&vm.heap) {
         return Ok(Value::UNDEF);
     }
-    let key = vm as *const Vm as usize;
     vm.heap.retain(cb);
-    FILTER_UTIL_STREAMS.with(|m| {
-        let mut map = m.borrow_mut();
-        let stack = map.entry(key).or_default();
+    {
+        let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
         if stack.is_empty() {
             stack.push(FilterStream {
                 source: FilterSource::RawLines(VecDeque::new()),
@@ -9497,17 +9574,18 @@ fn filter_util_add(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
                 next_layer_id: 1,
             });
         }
-        let stream = stack.last_mut().unwrap();
-        let lid = stream.next_layer_id;
-        stream.next_layer_id = lid.wrapping_add(1);
-        stream.layers.push(FilterLayer {
-            id: lid,
-            callback: cb,
-            pending: String::new(),
-            eof: false,
-        });
-        stream.active_depth = stream.layers.len();
-    });
+        if let Some(stream) = stack.last_mut() {
+            let lid = stream.next_layer_id;
+            stream.next_layer_id = lid.wrapping_add(1);
+            stream.layers.push(FilterLayer {
+                id: lid,
+                callback: cb,
+                pending: String::new(),
+                eof: false,
+            });
+            stream.active_depth = stream.layers.len();
+        }
+    }
     vm.heap.retain(cb);
     Ok(cb)
 }
@@ -9515,24 +9593,24 @@ fn filter_util_add(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 #[cold]
 #[inline(never)]
 fn filter_util_del(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let key = vm as *const Vm as usize;
-    let removed = FILTER_UTIL_STREAMS.with(|m| {
-        let mut map = m.borrow_mut();
-        let stream = map.get_mut(&key)?.last_mut()?;
-        if stream.layers.is_empty() {
-            return None;
-        }
-        let idx = if stream.active_depth < stream.layers.len() {
-            stream.active_depth
-        } else {
-            stream.layers.len() - 1
-        };
-        let layer = stream.layers.remove(idx);
-        if stream.active_depth > stream.layers.len() {
-            stream.active_depth = stream.layers.len();
-        }
-        Some(layer)
-    });
+    let removed = {
+        let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
+        stack.last_mut().and_then(|stream| {
+            if stream.layers.is_empty() {
+                return None;
+            }
+            let idx = if stream.active_depth < stream.layers.len() {
+                stream.active_depth
+            } else {
+                stream.layers.len() - 1
+            };
+            let layer = stream.layers.remove(idx);
+            if stream.active_depth > stream.layers.len() {
+                stream.active_depth = stream.layers.len();
+            }
+            Some(layer)
+        })
+    };
     if let Some(layer) = removed {
         vm.heap.release(layer.callback);
         Ok(Value::ONE)
@@ -9550,13 +9628,10 @@ fn filter_util_read(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
         .map(|v| v.to_i64(&vm.heap))
         .filter(|&n| n > 0)
         .map(|n| n as usize);
-    let key = vm as *const Vm as usize;
-    let depth = FILTER_UTIL_STREAMS.with(|m| {
-        m.borrow()
-            .get(&key)
-            .and_then(|v| v.last())
-            .map(|s| s.active_depth)
-    });
+    let depth = vm
+        .ext_state::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .and_then(|v| v.last())
+        .map(|s| s.active_depth);
     let Some(read_depth) = depth else {
         return Ok(Value::ZERO);
     };
@@ -9587,13 +9662,10 @@ fn filter_util_read_exact(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
     if target <= 0 {
         return Ok(Value::ZERO);
     }
-    let key = vm as *const Vm as usize;
-    let depth = FILTER_UTIL_STREAMS.with(|m| {
-        m.borrow()
-            .get(&key)
-            .and_then(|v| v.last())
-            .map(|s| s.active_depth)
-    });
+    let depth = vm
+        .ext_state::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .and_then(|v| v.last())
+        .map(|s| s.active_depth);
     let Some(read_depth) = depth else {
         return Ok(Value::ZERO);
     };
@@ -9639,8 +9711,8 @@ fn filter_util_read_exact(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
 // =========================================================================
 
 struct CharnamesTable {
-    by_code: FxHashMap<u32, String>,
-    by_name: FxHashMap<String, Vec<u32>>,
+    by_code: HashMap<u32, String>,
+    by_name: HashMap<String, Vec<u32>>,
 }
 
 #[cold]
@@ -9680,14 +9752,16 @@ fn algorithmic_unicode_name(cp: u32) -> Option<String> {
 
 #[cold]
 #[inline(never)]
-fn ensure_charnames_table(vm: &Vm) {
-    let already = CHARNAMES_CACHE.with(|c| c.borrow().is_some());
-    if already {
+fn ensure_charnames_table(vm: &mut Vm) {
+    if vm
+        .ext_state::<Option<CharnamesTable>>(EXT_KEY_CHARNAMES_CACHE)
+        .is_some_and(|c| c.is_some())
+    {
         return;
     }
     let mut tbl = CharnamesTable {
-        by_code: FxHashMap::default(),
-        by_name: FxHashMap::default(),
+        by_code: HashMap::new(),
+        by_name: HashMap::new(),
     };
     let mut inc_dirs: Vec<String> = Vec::new();
     if let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) {
@@ -9702,7 +9776,12 @@ fn ensure_charnames_table(vm: &Vm) {
     }
     for dir in &inc_dirs {
         let ud_path = Path::new(dir).join("unicore").join("UnicodeData.txt");
-        if let Ok(content) = fs::read_to_string(&ud_path) {
+        if let Some(content) = vm
+            .sysops
+            .read_file(&ud_path)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+        {
             for line in content.lines() {
                 let mut parts = line.split(';');
                 let Some(hex_s) = parts.next() else { continue };
@@ -9717,7 +9796,12 @@ fn ensure_charnames_table(vm: &Vm) {
                 }
             }
             let na_path = Path::new(dir).join("unicore").join("NameAliases.txt");
-            if let Ok(na) = fs::read_to_string(&na_path) {
+            if let Some(na) = vm
+                .sysops
+                .read_file(&na_path)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+            {
                 for line in na.lines() {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') {
@@ -9737,7 +9821,12 @@ fn ensure_charnames_table(vm: &Vm) {
                 }
             }
             let ns_path = Path::new(dir).join("unicore").join("NamedSequences.txt");
-            if let Ok(ns) = fs::read_to_string(&ns_path) {
+            if let Some(ns) = vm
+                .sysops
+                .read_file(&ns_path)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+            {
                 for line in ns.lines() {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') {
@@ -9757,9 +9846,7 @@ fn ensure_charnames_table(vm: &Vm) {
             break;
         }
     }
-    CHARNAMES_CACHE.with(|c| {
-        *c.borrow_mut() = Some(tbl);
-    });
+    *vm.ext_state_mut::<Option<CharnamesTable>>(EXT_KEY_CHARNAMES_CACHE) = Some(tbl);
 }
 
 #[cold]
@@ -9797,11 +9884,10 @@ fn charnames_viacode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
         return Ok(Value::UNDEF);
     };
     ensure_charnames_table(vm);
-    let found = CHARNAMES_CACHE.with(|c| {
-        c.borrow()
-            .as_ref()
-            .and_then(|t| t.by_code.get(&cp).cloned())
-    });
+    let found = vm
+        .ext_state::<Option<CharnamesTable>>(EXT_KEY_CHARNAMES_CACHE)
+        .and_then(|c| c.as_ref())
+        .and_then(|t| t.by_code.get(&cp).cloned());
     if let Some(name) = found.or_else(|| algorithmic_unicode_name(cp)) {
         return Ok(vm.heap.alloc_str(name));
     }
@@ -9810,7 +9896,7 @@ fn charnames_viacode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
 
 #[cold]
 #[inline(never)]
-fn lookup_charnames_cps(vm: &Vm, raw_name: &str) -> Option<Vec<u32>> {
+fn lookup_charnames_cps(vm: &mut Vm, raw_name: &str) -> Option<Vec<u32>> {
     let name = raw_name.trim();
     if let Some(hex) = name.strip_prefix("U+").or_else(|| name.strip_prefix("u+")) {
         if let Ok(cp) = u32::from_str_radix(hex, 16) {
@@ -9827,11 +9913,9 @@ fn lookup_charnames_cps(vm: &Vm, raw_name: &str) -> Option<Vec<u32>> {
         }
     }
     ensure_charnames_table(vm);
-    CHARNAMES_CACHE.with(|c| {
-        c.borrow()
-            .as_ref()
-            .and_then(|t| t.by_name.get(name).cloned())
-    })
+    vm.ext_state::<Option<CharnamesTable>>(EXT_KEY_CHARNAMES_CACHE)
+        .and_then(|c| c.as_ref())
+        .and_then(|t| t.by_name.get(name).cloned())
 }
 
 #[cold]
@@ -9946,48 +10030,84 @@ fn hash_util_hash_seed(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResul
 
 #[allow(dead_code)]
 static NEXT_THREAD_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_LOCK_OWNER_UID: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
-    #[allow(dead_code)]
-    static VM_THREAD_GROUP_IDS: RefCell<FxHashMap<usize, u64>> =
-        RefCell::new(FxHashMap::default());
-    static CURRENT_OS_TID: RefCell<i64> = const { RefCell::new(0) };
-    static THREAD_LOCK_OWNER_UID: u64 = NEXT_LOCK_OWNER_UID.fetch_add(1, Ordering::Relaxed);
-    static THREAD_HELD_SHARED_LOCKS: RefCell<Vec<SharedId>> = const { RefCell::new(Vec::new()) };
+#[derive(Clone)]
+struct VmThreadRuntime {
+    group_id: u64,
+    current_os_tid: i64,
+    lock_owner_uid: u64,
+    held_shared_locks: Vec<SharedId>,
+    shared_store: Arc<SharedStore>,
+    #[cfg(not(target_arch = "wasm32"))]
+    thread_group: Arc<ThreadGroupState>,
+    user_prop_registry: Arc<UserPropRegistry>,
+    builtin_prop_ranges: Arc<Mutex<HashMap<String, Vec<(u32, u32)>>>>,
 }
 
-static NEXT_LOCK_OWNER_UID: AtomicU64 = AtomicU64::new(1);
+impl VmThreadRuntime {
+    #[cold]
+    #[inline(never)]
+    fn new_root() -> Self {
+        Self {
+            group_id: NEXT_THREAD_GROUP_ID.fetch_add(1, Ordering::Relaxed),
+            current_os_tid: 0,
+            lock_owner_uid: NEXT_LOCK_OWNER_UID.fetch_add(1, Ordering::Relaxed),
+            held_shared_locks: Vec::new(),
+            shared_store: Arc::new(SharedStore::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            thread_group: Arc::new(ThreadGroupState::new()),
+            user_prop_registry: Arc::new(UserPropRegistry::new()),
+            builtin_prop_ranges: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    fn for_child(
+        group_id: u64,
+        tid: i64,
+        shared_store: Arc<SharedStore>,
+        thread_group: Arc<ThreadGroupState>,
+        user_prop_registry: Arc<UserPropRegistry>,
+        builtin_prop_ranges: Arc<Mutex<HashMap<String, Vec<(u32, u32)>>>>,
+    ) -> Self {
+        Self {
+            group_id,
+            current_os_tid: tid,
+            lock_owner_uid: NEXT_LOCK_OWNER_UID.fetch_add(1, Ordering::Relaxed),
+            held_shared_locks: Vec::new(),
+            shared_store,
+            thread_group,
+            user_prop_registry,
+            builtin_prop_ranges,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn vm_thread_runtime(vm: &mut Vm) -> &mut VmThreadRuntime {
+    let slot = vm.ext_state_mut::<Option<VmThreadRuntime>>(EXT_KEY_THREAD_RUNTIME);
+    if slot.is_none() {
+        *slot = Some(VmThreadRuntime::new_root());
+    }
+    slot.as_mut().expect("VmThreadRuntime initialized")
+}
+
+#[cold]
+#[inline(never)]
+fn vm_thread_runtime_opt(vm: &Vm) -> Option<&VmThreadRuntime> {
+    vm.ext_state::<Option<VmThreadRuntime>>(EXT_KEY_THREAD_RUNTIME)
+        .and_then(|o| o.as_ref())
+}
 
 #[cold]
 #[inline(never)]
 #[allow(dead_code)]
-pub(crate) fn current_thread_group_id(vm: &Vm) -> u64 {
-    let vm_addr = vm as *const Vm as usize;
-    VM_THREAD_GROUP_IDS.with(|map| {
-        let mut m = map.borrow_mut();
-        *m.entry(vm_addr)
-            .or_insert_with(|| NEXT_THREAD_GROUP_ID.fetch_add(1, Ordering::Relaxed))
-    })
-}
-
-#[cold]
-#[inline(never)]
-#[cfg(not(target_arch = "wasm32"))]
-fn set_vm_thread_group_id(vm: &Vm, gid: u64) {
-    let vm_addr = vm as *const Vm as usize;
-    VM_THREAD_GROUP_IDS.with(|map| {
-        map.borrow_mut().insert(vm_addr, gid);
-    });
-}
-
-#[cold]
-#[inline(never)]
-#[cfg(not(target_arch = "wasm32"))]
-fn clear_vm_thread_group_id(vm: &Vm) {
-    let vm_addr = vm as *const Vm as usize;
-    VM_THREAD_GROUP_IDS.with(|map| {
-        map.borrow_mut().remove(&vm_addr);
-    });
+pub(crate) fn current_thread_group_id(vm: &mut Vm) -> u64 {
+    vm_thread_runtime(vm).group_id
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -10033,21 +10153,19 @@ impl Drop for PropDefineGuard {
 /// Thread-safe, per-key synchronized registry for Perl 5 user-defined regex properties
 /// (`\p{Is*}` / `\p{In*}`), shared across a thread group and ready to be called by `src/vm.rs`.
 pub(crate) struct UserPropRegistry {
-    entries: Mutex<FxHashMap<UserPropKey, Arc<PropEntry>>>,
-    deferred: Mutex<FxHashSet<(u64, String)>>,
+    entries: Mutex<HashMap<UserPropKey, Arc<PropEntry>>>,
+    deferred: Mutex<HashSet<(u64, String)>>,
 }
 
-#[allow(dead_code)]
-static USER_PROP_CACHE: OnceLock<UserPropRegistry> = OnceLock::new();
-
-#[cold]
-#[inline(never)]
-#[allow(dead_code)]
-pub(crate) fn user_prop_cache() -> &'static UserPropRegistry {
-    USER_PROP_CACHE.get_or_init(|| UserPropRegistry {
-        entries: Mutex::new(FxHashMap::default()),
-        deferred: Mutex::new(FxHashSet::default()),
-    })
+impl UserPropRegistry {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            deferred: Mutex::new(HashSet::new()),
+        }
+    }
 }
 
 #[cold]
@@ -10202,8 +10320,6 @@ impl UserPropRegistry {
 // =========================================================================
 // GAP-04: User-Defined Unicode Properties Runtime Expansion (`\p{Is*}`/`\p{In*}`)
 // =========================================================================
-
-static BUILTIN_PROP_RANGES: OnceLock<Mutex<FxHashMap<String, Vec<(u32, u32)>>>> = OnceLock::new();
 
 #[cold]
 #[inline(never)]
@@ -10554,12 +10670,14 @@ fn parse_normalized_bracket_class(norm: &str) -> Option<Vec<(u32, u32)>> {
 
 #[cold]
 #[inline(never)]
-fn resolve_builtin_uniprop_ranges(prop: &str) -> Option<Vec<(u32, u32)>> {
+fn resolve_builtin_uniprop_ranges(
+    cache: &Mutex<HashMap<String, Vec<(u32, u32)>>>,
+    prop: &str,
+) -> Option<Vec<(u32, u32)>> {
     let key = prop.trim();
     if key.is_empty() {
         return None;
     }
-    let cache = BUILTIN_PROP_RANGES.get_or_init(|| Mutex::new(FxHashMap::default()));
     if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
         return Some(hit.clone());
     }
@@ -10698,13 +10816,20 @@ fn resolve_user_prop_ranges(
     }
 
     visited.push(fq_name.clone());
-    let gid = current_thread_group_id(vm);
-    let exp_label = if display_name.contains("::") || user_prop_cache().is_deferred(gid, &fq_name) {
+    let (gid, reg, builtin_cache) = {
+        let rt = vm_thread_runtime(vm);
+        (
+            rt.group_id,
+            Arc::clone(&rt.user_prop_registry),
+            Arc::clone(&rt.builtin_prop_ranges),
+        )
+    };
+    let exp_label = if display_name.contains("::") || reg.is_deferred(gid, &fq_name) {
         fq_name.as_str()
     } else {
         display_name
     };
-    let res = user_prop_cache().resolve_or_compute(
+    let res = reg.resolve_or_compute(
         gid,
         &fq_name,
         display_name,
@@ -10752,7 +10877,7 @@ fn resolve_user_prop_ranges(
                 }
 
                 let rhs: Vec<(u32, u32)> = if let Some(builtin) = rest.strip_prefix("utf8::") {
-                    match resolve_builtin_uniprop_ranges(builtin) {
+                    match resolve_builtin_uniprop_ranges(&builtin_cache, builtin) {
                         Some(r) => r,
                         None => {
                             return Err(format!(
@@ -10983,7 +11108,9 @@ pub fn expand_user_props(
                 in_quotemeta = false;
                 continue;
             }
-            let ch = pat[i..].chars().next().unwrap();
+            let Some(ch) = pat[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -11056,9 +11183,10 @@ pub fn expand_user_props(
                                 Some(p) => vm.interner.intern(p),
                                 None => frame_pkg.unwrap_or(default_pkg),
                             };
-                            let gid = current_thread_group_id(vm);
                             let fq = format!("{}::{}", vm.interner.resolve(def_pkg), short_name);
-                            user_prop_cache().mark_deferred(gid, &fq);
+                            let rt = vm_thread_runtime(vm);
+                            let gid = rt.group_id;
+                            rt.user_prop_registry.mark_deferred(gid, &fq);
                         }
                     }
                     // Not a defined user property: emit verbatim.
@@ -11069,7 +11197,9 @@ pub fn expand_user_props(
             }
             // Any other escape sequence: emit backslash + next char verbatim.
             out.push('\\');
-            let ch = pat[i + 1..].chars().next().unwrap();
+            let Some(ch) = pat[i + 1..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += 1 + ch.len_utf8();
             continue;
@@ -11096,7 +11226,9 @@ pub fn expand_user_props(
             if b == b']' && i > class_first_pos {
                 in_char_class = false;
             }
-            let ch = pat[i..].chars().next().unwrap();
+            let Some(ch) = pat[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -11185,7 +11317,9 @@ pub fn expand_user_props(
             continue;
         }
 
-        let ch = pat[i..].chars().next().unwrap();
+        let Some(ch) = pat[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -11215,7 +11349,7 @@ enum SharedVal {
 enum SharedSlotData {
     Scalar(SharedVal),
     Array(Vec<SharedVal>),
-    Hash(FxHashMap<String, SharedVal>),
+    Hash(HashMap<String, SharedVal>),
 }
 
 struct SharedLockState {
@@ -11467,23 +11601,19 @@ impl SharedSlot {
 
 struct SharedStore {
     next_id: AtomicU64,
-    slots: RwLock<FxHashMap<SharedId, Arc<SharedSlot>>>,
-}
-
-static SHARED_STORE: OnceLock<Arc<SharedStore>> = OnceLock::new();
-
-#[cold]
-#[inline(never)]
-fn shared_store() -> &'static Arc<SharedStore> {
-    SHARED_STORE.get_or_init(|| {
-        Arc::new(SharedStore {
-            next_id: AtomicU64::new(1),
-            slots: RwLock::new(FxHashMap::default()),
-        })
-    })
+    slots: RwLock<HashMap<SharedId, Arc<SharedSlot>>>,
 }
 
 impl SharedStore {
+    #[cold]
+    #[inline(never)]
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            slots: RwLock::new(HashMap::new()),
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn alloc_slot(&self, data: SharedSlotData) -> Arc<SharedSlot> {
@@ -11509,19 +11639,30 @@ impl SharedStore {
 
 #[cold]
 #[inline(never)]
-fn current_lock_owner_uid() -> u64 {
-    THREAD_LOCK_OWNER_UID.with(|&uid| uid)
+fn vm_shared_store(vm: &mut Vm) -> Arc<SharedStore> {
+    Arc::clone(&vm_thread_runtime(vm).shared_store)
 }
 
 #[cold]
 #[inline(never)]
-fn drain_thread_held_shared_locks() {
-    let owner = current_lock_owner_uid();
-    let held: Vec<SharedId> = THREAD_HELD_SHARED_LOCKS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+fn current_lock_owner_uid(vm: &mut Vm) -> u64 {
+    vm_thread_runtime(vm).lock_owner_uid
+}
+
+#[cold]
+#[inline(never)]
+fn drain_thread_held_shared_locks(vm: &mut Vm) {
+    let (owner, held, store) = {
+        let rt = vm_thread_runtime(vm);
+        (
+            rt.lock_owner_uid,
+            std::mem::take(&mut rt.held_shared_locks),
+            Arc::clone(&rt.shared_store),
+        )
+    };
     if held.is_empty() {
         return;
     }
-    let store = shared_store();
     for sid in held.into_iter().rev() {
         if let Some(slot) = store.get_slot(sid) {
             slot.unlock_all_for_owner(owner);
@@ -11606,7 +11747,7 @@ fn sync_shared_scalar_cell(vm: &mut Vm, tid: GcId) {
     let Some(sid) = shared_id_of_gc_id(vm, tid) else {
         return;
     };
-    let Some(slot) = shared_store().get_slot(sid) else {
+    let Some(slot) = vm_shared_store(vm).get_slot(sid) else {
         return;
     };
     let sv = {
@@ -11718,7 +11859,7 @@ fn share_gc_id(vm: &mut Vm, tid: GcId, clear_existing: bool) -> Option<SharedId>
             SharedSlotData::Array(init)
         }
         Some(HeapObj::Hash(m)) => {
-            let mut init = FxHashMap::default();
+            let mut init = HashMap::new();
             if !clear_existing {
                 for (k, v) in m.entries_vec() {
                     let sv = value_to_shared_val(vm, v).unwrap_or(SharedVal::Undef);
@@ -11729,7 +11870,7 @@ fn share_gc_id(vm: &mut Vm, tid: GcId, clear_existing: bool) -> Option<SharedId>
         }
         _ => return None,
     };
-    let slot = shared_store().alloc_slot(data);
+    let slot = vm_shared_store(vm).alloc_slot(data);
     if let Some(bpkg) = vm.heap.blessed(tid) {
         let bname = vm.interner.resolve(bpkg).to_owned();
         *slot.blessed.lock().unwrap_or_else(|e| e.into_inner()) = Some(bname);
@@ -11822,7 +11963,7 @@ fn shared_val_to_value(vm: &mut Vm, sv: &SharedVal) -> Value {
             v
         }
         SharedVal::Ref(sid) => {
-            let Some(slot) = shared_store().get_slot(*sid) else {
+            let Some(slot) = vm_shared_store(vm).get_slot(*sid) else {
                 return Value::UNDEF;
             };
             let tid = {
@@ -11887,7 +12028,7 @@ fn ensure_shared_proxy_packages(vm: &mut Vm) {
 fn proxy_slot(vm: &Vm, args: &[Value]) -> Option<Arc<SharedSlot>> {
     let self_val = *args.first()?;
     let sid = extract_shared_id_from_tie_obj(vm, self_val)?;
-    shared_store().get_slot(sid)
+    vm_thread_runtime_opt(vm)?.shared_store.get_slot(sid)
 }
 
 #[cold]
@@ -12425,16 +12566,14 @@ fn ts_proxy_hash_scalar(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
 
 #[cold]
 #[inline(never)]
-fn mark_shared_id(vm: &Vm, id: GcId) {
-    let vm_addr = vm as *const Vm as usize;
+fn mark_shared_id(vm: &mut Vm, id: GcId) {
     let gen = vm.heap.slot_gen(id);
-    SHARED_IDS.with(|set| {
-        let mut s = set.borrow_mut();
-        if s.len() > 512 {
-            s.retain(|&(va, gid, g)| va != vm_addr || vm.heap.is_alive_gen(GcId(gid), g));
-        }
-        s.insert((vm_addr, id.0, gen));
-    });
+    if vm.shared_ids.len() > 512 {
+        let heap = &vm.heap;
+        vm.shared_ids
+            .retain(|&(gid, g)| heap.is_alive_gen(GcId(gid), g));
+    }
+    vm.shared_ids.insert((id.0, gen));
 }
 
 #[cold]
@@ -12443,12 +12582,11 @@ fn is_shared_id(vm: &Vm, id: GcId) -> bool {
     if shared_id_of_gc_id(vm, id).is_some() {
         return true;
     }
-    let vm_addr = vm as *const Vm as usize;
+    if vm.shared_ids.is_empty() {
+        return false;
+    }
     let gen = vm.heap.slot_gen(id);
-    SHARED_IDS.with(|set| {
-        let s = set.borrow();
-        !s.is_empty() && s.contains(&(vm_addr, id.0, gen))
-    })
+    vm.shared_ids.contains(&(id.0, gen))
 }
 
 #[cold]
@@ -12549,7 +12687,7 @@ fn ts_bless_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     if let Some(tid) = ref_val.as_ref_target(&vm.heap) {
         vm.heap.set_blessed(tid, Some(pkg_sym));
         if let Some(sid) = shared_id_of_gc_id(vm, tid) {
-            if let Some(slot) = shared_store().get_slot(sid) {
+            if let Some(slot) = vm_shared_store(vm).get_slot(sid) {
                 *slot.blessed.lock().unwrap_or_else(|e| e.into_inner()) = Some(pkg_name);
             }
         }
@@ -12571,14 +12709,14 @@ fn ts_mark_shared(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 
 #[cold]
 #[inline(never)]
-fn resolve_shared_slot_for_sync(vm: &Vm, v: Value) -> VmResult<Arc<SharedSlot>> {
+fn resolve_shared_slot_for_sync(vm: &mut Vm, v: Value) -> VmResult<Arc<SharedSlot>> {
     let Some(tid) = resolve_share_target(vm, v) else {
         return Err(vm.err_at_cur("lock can only be used on shared values"));
     };
     let Some(sid) = shared_id_of_gc_id(vm, tid) else {
         return Err(vm.err_at_cur("lock can only be used on shared values"));
     };
-    shared_store()
+    vm_shared_store(vm)
         .get_slot(sid)
         .ok_or_else(|| vm.err_at_cur("lock can only be used on shared values"))
 }
@@ -12586,7 +12724,7 @@ fn resolve_shared_slot_for_sync(vm: &Vm, v: Value) -> VmResult<Arc<SharedSlot>> 
 #[cold]
 #[inline(never)]
 fn sync_ts_locked_global(vm: &mut Vm) {
-    let held_shared = THREAD_HELD_SHARED_LOCKS.with(|v| v.borrow().len() as i64);
+    let held_shared = vm_thread_runtime(vm).held_shared_locks.len() as i64;
     let pkg = vm.interner.intern("threads::shared");
     let sym = vm.interner.intern("LOCKED");
     vm.set_global_scalar(pkg, sym, Value::from_i48_unchecked(held_shared));
@@ -12605,10 +12743,10 @@ fn ts_lock_impl(vm: &mut Vm, args: Vec<Value>, _guarded: bool) -> VmResult<Value
     let create_sym = vm.interner.intern("create");
     let threads_loaded = vm.find_sub_in_pkg(threads_pkg, create_sym).is_some();
     if let Some(sid) = shared_id_of_gc_id(vm, tid) {
-        if let Some(slot) = shared_store().get_slot(sid) {
-            let owner = current_lock_owner_uid();
+        if let Some(slot) = vm_shared_store(vm).get_slot(sid) {
+            let owner = current_lock_owner_uid(vm);
             slot.lock_reentrant(owner);
-            THREAD_HELD_SHARED_LOCKS.with(|st| st.borrow_mut().push(sid));
+            vm_thread_runtime(vm).held_shared_locks.push(sid);
             sync_ts_locked_global(vm);
         }
         sync_shared_scalar_cell(vm, tid);
@@ -12641,16 +12779,14 @@ fn ts_lock_release(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     if let Some(&v) = args.first() {
         if let Some(tid) = resolve_share_target(vm, v) {
             if let Some(sid) = shared_id_of_gc_id(vm, tid) {
-                let owner = current_lock_owner_uid();
-                if let Some(slot) = shared_store().get_slot(sid) {
+                let owner = current_lock_owner_uid(vm);
+                if let Some(slot) = vm_shared_store(vm).get_slot(sid) {
                     rem = slot.unlock_one(owner);
                 }
-                THREAD_HELD_SHARED_LOCKS.with(|st| {
-                    let mut list = st.borrow_mut();
-                    if let Some(pos) = list.iter().rposition(|&x| x == sid) {
-                        list.remove(pos);
-                    }
-                });
+                let list = &mut vm_thread_runtime(vm).held_shared_locks;
+                if let Some(pos) = list.iter().rposition(|&x| x == sid) {
+                    list.remove(pos);
+                }
                 sync_ts_locked_global(vm);
             }
         }
@@ -12664,7 +12800,7 @@ fn ts_lock_count(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     if let Some(&v) = args.first() {
         if let Some(tid) = resolve_share_target(vm, v) {
             if let Some(sid) = shared_id_of_gc_id(vm, tid) {
-                if let Some(slot) = shared_store().get_slot(sid) {
+                if let Some(slot) = vm_shared_store(vm).get_slot(sid) {
                     return Ok(Value::from_i48_unchecked(slot.lock_depth() as i64));
                 }
             }
@@ -12681,8 +12817,9 @@ fn ts_cond_unlock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     };
     if let Some(tid) = resolve_share_target(vm, v) {
         if let Some(sid) = shared_id_of_gc_id(vm, tid) {
-            if let Some(slot) = shared_store().get_slot(sid) {
-                let prev = slot.unlock_all_for_owner(current_lock_owner_uid());
+            let owner = current_lock_owner_uid(vm);
+            if let Some(slot) = vm_shared_store(vm).get_slot(sid) {
+                let prev = slot.unlock_all_for_owner(owner);
                 return Ok(Value::from_i48_unchecked(prev as i64));
             }
         }
@@ -12699,8 +12836,9 @@ fn ts_cond_relock(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     let count = args.get(1).copied().map(|x| x.to_i64(&vm.heap)).unwrap_or(1).max(1) as u32;
     if let Some(tid) = resolve_share_target(vm, v) {
         if let Some(sid) = shared_id_of_gc_id(vm, tid) {
-            if let Some(slot) = shared_store().get_slot(sid) {
-                slot.relock_with_depth(current_lock_owner_uid(), count);
+            let owner = current_lock_owner_uid(vm);
+            if let Some(slot) = vm_shared_store(vm).get_slot(sid) {
+                slot.relock_with_depth(owner, count);
             }
         }
     }
@@ -12716,7 +12854,7 @@ fn ts_cond_wait_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
     let lock_v = args.get(1).copied().unwrap_or(cond_v);
     let cond_slot = resolve_shared_slot_for_sync(vm, cond_v)?;
     let lock_slot = resolve_shared_slot_for_sync(vm, lock_v)?;
-    let owner = current_lock_owner_uid();
+    let owner = current_lock_owner_uid(vm);
     cond_slot
         .cond_wait(&lock_slot, owner)
         .map_err(|msg| vm.err_at_cur(&msg))?;
@@ -12743,7 +12881,7 @@ fn ts_cond_timedwait_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
     let lock_v = args.get(2).copied().unwrap_or(cond_v);
     let cond_slot = resolve_shared_slot_for_sync(vm, cond_v)?;
     let lock_slot = resolve_shared_slot_for_sync(vm, lock_v)?;
-    let owner = current_lock_owner_uid();
+    let owner = current_lock_owner_uid(vm);
     let signaled = cond_slot
         .cond_timedwait(&lock_slot, owner, abs_secs)
         .map_err(|msg| vm.err_at_cur(&msg))?;
@@ -12987,14 +13125,20 @@ struct ThreadClonePacket {
     parent_dyn_intern_len: usize,
     parent_subs_len: usize,
     capture_io: bool,
+    sysops: Arc<dyn SysOps>,
+    budget: ResourceBudget,
+    shared_store: Arc<SharedStore>,
+    thread_group: Arc<ThreadGroupState>,
+    user_prop_registry: Arc<UserPropRegistry>,
+    builtin_prop_ranges: Arc<Mutex<HashMap<String, Vec<(u32, u32)>>>>,
 
     heap_snap: HeapSnapshot,
     intern_dyn_strings: Vec<String>,
     subs: Vec<SnapCompiledSub>,
-    stashes: FxHashMap<(SymId, SymId), GcId>,
-    stash_hashes: FxHashMap<GcId, (SymId, u32)>,
-    detached_globs: FxHashMap<(SymId, SymId), GcId>,
-    detached_stashes: FxHashMap<GcId, Vec<(String, SymId, GcId)>>,
+    stashes: HashMap<(SymId, SymId), GcId>,
+    stash_hashes: HashMap<GcId, (SymId, u32)>,
+    detached_globs: HashMap<(SymId, SymId), GcId>,
+    detached_stashes: HashMap<GcId, Vec<(String, SymId, GcId)>>,
     stash_alias_groups: Vec<Vec<String>>,
     sig_hash_id: GcId,
     plus_hash_id: GcId,
@@ -13014,13 +13158,13 @@ struct ThreadClonePacket {
     exec_name_loaded: bool,
     perl_ver_loaded: bool,
     isa_epoch: u64,
-    pkg_gens: FxHashMap<SymId, u64>,
-    isa_array_pkgs: FxHashMap<GcId, Vec<SymId>>,
+    pkg_gens: HashMap<SymId, u64>,
+    isa_array_pkgs: HashMap<GcId, Vec<SymId>>,
     taint_mode: i8,
     unicode_flags: u32,
     main_file_name: String,
     disable_jit: bool,
-    inc_loaded: FxHashMap<String, Value>,
+    inc_loaded: HashMap<String, Value>,
     uses_match_vars: bool,
     env_loaded: bool,
     sig_loaded: bool,
@@ -13035,33 +13179,33 @@ struct ThreadClonePacket {
     argv_io: Option<GcId>,
     inplace_ext: Option<String>,
     current_pkg: SymId,
-    overloads: FxHashMap<(SymId, String), Value>,
+    overloads: HashMap<(SymId, String), Value>,
     tied_scalars: Vec<(GcId, Value)>,
     tied_arrays: Vec<(GcId, Value)>,
     tied_hashes: Vec<(GcId, Value)>,
-    tied_handles: FxHashMap<GcId, Value>,
-    imported_cvs: FxHashSet<(SymId, SymId)>,
+    tied_handles: HashMap<GcId, Value>,
+    imported_cvs: HashSet<(SymId, SymId)>,
     hint_snapshots: Vec<(i64, Vec<(String, Value)>)>,
-    mro_c3_pkgs: FxHashSet<SymId>,
-    regex_scalars: FxHashMap<GcId, Value>,
-    formats: FxHashMap<(SymId, SymId), Value>,
-    const_subs: FxHashSet<(SymId, SymId)>,
+    mro_c3_pkgs: HashSet<SymId>,
+    regex_scalars: HashMap<GcId, Value>,
+    formats: HashMap<(SymId, SymId), Value>,
+    const_subs: HashSet<(SymId, SymId)>,
     eval_seq: u64,
     has_sig_handlers: bool,
     next_method_sym: SymId,
     maybe_next_method_sym: SymId,
-    isa_array_ids: FxHashSet<GcId>,
+    isa_array_ids: HashSet<GcId>,
     isa_array_mask: u64,
-    deleted_array_slots: FxHashMap<GcId, FxHashSet<usize>>,
-    readonly_ids: FxHashMap<GcId, u32>,
-    readonly_hash_keys: FxHashSet<(GcId, u32, String)>,
+    deleted_array_slots: HashMap<GcId, HashSet<usize>>,
+    readonly_ids: HashMap<GcId, u32>,
+    readonly_hash_keys: HashSet<(GcId, u32, String)>,
     os_err_hash_id: GcId,
     sv_yes_cell: Option<GcId>,
     sv_no_cell: Option<GcId>,
     sv_undef_cell: Option<GcId>,
     has_arg_lvalue_writer: bool,
-    anonymized_stashes: FxHashSet<SymId>,
-    materialized_gvs: FxHashSet<(SymId, SymId)>,
+    anonymized_stashes: HashSet<SymId>,
+    materialized_gvs: HashSet<(SymId, SymId)>,
     initial_current_sub: bool,
     initial_bitwise: bool,
     initial_mro_c3: bool,
@@ -13070,9 +13214,9 @@ struct ThreadClonePacket {
     open_out_layer: Option<String>,
     taint_latch: bool,
     taint_env_seeded: bool,
-    format_ids: FxHashSet<(GcId, u32)>,
-    elem_ref_cells: FxHashMap<(GcId, u32, u64), (GcId, u32)>,
-    sub_proto_cache: FxHashMap<(SymId, SymId), String>,
+    format_ids: HashSet<(GcId, u32)>,
+    elem_ref_cells: HashMap<(GcId, u32, u64), (GcId, u32)>,
+    sub_proto_cache: HashMap<(SymId, SymId), String>,
     re_debug: bool,
 
     utf8_flagged: Vec<(u32, u32)>,
@@ -13176,48 +13320,33 @@ struct OsThreadState {
     joined: AtomicBool,
     finished: AtomicBool,
     error: Mutex<Option<String>>,
-    join_handle: Mutex<Option<std::thread::JoinHandle<ThreadOutcome>>>,
+    outcome: Mutex<Option<ThreadOutcome>>,
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 struct ThreadGroupState {
     next_tid: AtomicI64,
-    threads: RwLock<FxHashMap<i64, Arc<OsThreadState>>>,
+    threads: RwLock<HashMap<i64, Arc<OsThreadState>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct ThreadRegistry {
-    groups: RwLock<FxHashMap<u64, Arc<ThreadGroupState>>>,
+impl ThreadGroupState {
+    #[cold]
+    #[inline(never)]
+    fn new() -> Self {
+        Self {
+            next_tid: AtomicI64::new(1),
+            threads: RwLock::new(HashMap::new()),
+        }
+    }
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-static THREAD_REGISTRY: OnceLock<ThreadRegistry> = OnceLock::new();
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
-fn thread_registry() -> &'static ThreadRegistry {
-    THREAD_REGISTRY.get_or_init(|| ThreadRegistry {
-        groups: RwLock::new(FxHashMap::default()),
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ThreadRegistry {
-    #[cold]
-    #[inline(never)]
-    fn group(&self, group_id: u64) -> Arc<ThreadGroupState> {
-        if let Some(g) = self.groups.read().unwrap_or_else(|e| e.into_inner()).get(&group_id) {
-            return Arc::clone(g);
-        }
-        let mut map = self.groups.write().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(map.entry(group_id).or_insert_with(|| {
-            Arc::new(ThreadGroupState {
-                next_tid: AtomicI64::new(1),
-                threads: RwLock::new(FxHashMap::default()),
-            })
-        }))
-    }
+fn vm_thread_group(vm: &mut Vm) -> Arc<ThreadGroupState> {
+    Arc::clone(&vm_thread_runtime(vm).thread_group)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13239,8 +13368,16 @@ fn snapshot_vm_for_thread(
         vm.heap.retain(a);
     }
 
-    let vm_addr = vm as *const Vm as usize;
-    let group_id = current_thread_group_id(vm);
+    let (group_id, shared_store, thread_group, user_prop_registry, builtin_prop_ranges) = {
+        let rt = vm_thread_runtime(vm);
+        (
+            rt.group_id,
+            Arc::clone(&rt.shared_store),
+            Arc::clone(&rt.thread_group),
+            Arc::clone(&rt.user_prop_registry),
+            Arc::clone(&rt.builtin_prop_ranges),
+        )
+    };
     let intern_dyn_strings = vm.interner.snapshot_dynamic_strings();
     let parent_dyn_intern_len = intern_dyn_strings.len();
     let parent_subs_len = vm.subs.len();
@@ -13331,29 +13468,33 @@ fn snapshot_vm_for_thread(
         }
     }
 
-    let utf8_flagged: Vec<(u32, u32)> = UTF8_FLAGGED.with(|set| {
-        set.borrow()
-            .iter()
-            .filter(|&&(va, gid, g)| va == vm_addr && vm.heap.is_alive_gen(GcId(gid), g))
-            .map(|&(_, gid, g)| (gid, g))
-            .collect()
-    });
-    let attr_registry: Vec<((u32, u32), Vec<String>)> = ATTR_REGISTRY.with(|map| {
-        map.borrow()
-            .iter()
-            .filter(|(&(va, gid, g), _)| {
-                va == vm_addr && (gid == u32::MAX || vm.heap.is_alive_gen(GcId(gid), g))
-            })
-            .map(|(&(_, gid, g), attrs)| ((gid, g), attrs.clone()))
-            .collect()
-    });
-    let threads_internal_globs: Vec<(u32, u32)> = THREADS_INTERNAL_GLOBS.with(|set| {
-        set.borrow()
-            .iter()
-            .filter(|&&(va, gid, g)| va == vm_addr && vm.heap.is_alive_gen(GcId(gid), g))
-            .map(|&(_, gid, g)| (gid, g))
-            .collect()
-    });
+    let mut utf8_flagged_set: HashSet<(u32, u32)> = vm
+        .utf8_flagged
+        .iter()
+        .copied()
+        .filter(|&(gid, g)| vm.heap.is_alive_gen(GcId(gid), g))
+        .collect();
+    for &(gid, g) in &vm.cold_extra.borrow().glob_ref_taken {
+        if vm.heap.is_alive_gen(gid, g) && matches!(vm.heap.get(gid), Some(HeapObj::Str(_))) {
+            utf8_flagged_set.insert((gid.0, g));
+        }
+    }
+    let utf8_flagged: Vec<(u32, u32)> = utf8_flagged_set.into_iter().collect();
+    let attr_registry: Vec<((u32, u32), Vec<String>)> = vm
+        .attr_registry
+        .iter()
+        .filter(|(&(gid, g), _)| gid == u32::MAX || vm.heap.is_alive_gen(GcId(gid), g))
+        .map(|(&(gid, g), attrs)| ((gid, g), attrs.clone()))
+        .collect();
+    let threads_internal_globs: Vec<(u32, u32)> = vm
+        .ext_state::<HashSet<(u32, u32)>>(EXT_KEY_THREADS_INTERNAL_GLOBS)
+        .map(|set| {
+            set.iter()
+                .copied()
+                .filter(|&(gid, g)| vm.heap.is_alive_gen(GcId(gid), g))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let heap_snap = vm.heap.snapshot_cold();
 
@@ -13374,13 +13515,19 @@ fn snapshot_vm_for_thread(
         parent_dyn_intern_len,
         parent_subs_len,
         capture_io: vm.capture_stdout.is_some() || vm.capture_stderr.is_some(),
+        sysops: Arc::clone(&vm.sysops),
+        budget: vm.budget.clone(),
+        shared_store,
+        thread_group,
+        user_prop_registry,
+        builtin_prop_ranges,
         heap_snap,
         intern_dyn_strings,
         subs,
-        stashes: vm.stashes.clone(),
-        stash_hashes: vm.stash_hashes.clone(),
-        detached_globs: vm.detached_globs.clone(),
-        detached_stashes: vm.detached_stashes.clone(),
+        stashes: vm.stashes.iter().map(|(&k, &v)| (k, v)).collect(),
+        stash_hashes: vm.stash_hashes.iter().map(|(&k, &v)| (k, v)).collect(),
+        detached_globs: vm.detached_globs.iter().map(|(&k, &v)| (k, v)).collect(),
+        detached_stashes: vm.detached_stashes.iter().map(|(&k, v)| (k, v.clone())).collect(),
         stash_alias_groups: vm.stash_alias_groups.clone(),
         sig_hash_id: vm.sig_hash_id,
         plus_hash_id: vm.plus_hash_id,
@@ -13400,13 +13547,13 @@ fn snapshot_vm_for_thread(
         exec_name_loaded: vm.exec_name_loaded,
         perl_ver_loaded: vm.perl_ver_loaded,
         isa_epoch: vm.isa_epoch,
-        pkg_gens: vm.pkg_gens.clone(),
-        isa_array_pkgs: vm.isa_array_pkgs.clone(),
+        pkg_gens: vm.pkg_gens.iter().map(|(&k, &v)| (k, v)).collect(),
+        isa_array_pkgs: vm.isa_array_pkgs.iter().map(|(&k, v)| (k, v.clone())).collect(),
         taint_mode: vm.taint_mode,
         unicode_flags: vm.unicode_flags,
         main_file_name: vm.main_file_name.clone(),
         disable_jit: vm.disable_jit,
-        inc_loaded: vm.inc_loaded.clone(),
+        inc_loaded: vm.inc_loaded.iter().map(|(k, &v)| (k.clone(), v)).collect(),
         uses_match_vars: vm.uses_match_vars,
         env_loaded: vm.env_loaded,
         sig_loaded: vm.sig_loaded,
@@ -13421,33 +13568,37 @@ fn snapshot_vm_for_thread(
         argv_io: vm.argv_io,
         inplace_ext: vm.inplace_ext.clone(),
         current_pkg: vm.current_pkg,
-        overloads: vm.overloads.clone(),
+        overloads: vm.overloads.iter().map(|(k, &v)| (k.clone(), v)).collect(),
         tied_scalars,
         tied_arrays,
         tied_hashes,
-        tied_handles: vm.tied_handles.clone(),
-        imported_cvs: vm.imported_cvs.clone(),
+        tied_handles: vm.tied_handles.iter().map(|(&k, &v)| (k, v)).collect(),
+        imported_cvs: vm.imported_cvs.iter().copied().collect(),
         hint_snapshots: vm.hint_snapshots.clone(),
-        mro_c3_pkgs: vm.mro_c3_pkgs.clone(),
-        regex_scalars: vm.regex_scalars.clone(),
-        formats: vm.formats.clone(),
-        const_subs: vm.const_subs.clone(),
+        mro_c3_pkgs: vm.mro_c3_pkgs.iter().copied().collect(),
+        regex_scalars: vm.regex_scalars.iter().map(|(&k, &v)| (k, v)).collect(),
+        formats: vm.formats.iter().map(|(&k, &v)| (k, v)).collect(),
+        const_subs: vm.const_subs.iter().copied().collect(),
         eval_seq: vm.eval_seq,
         has_sig_handlers: vm.has_sig_handlers,
         next_method_sym: vm.next_method_sym,
         maybe_next_method_sym: vm.maybe_next_method_sym,
-        isa_array_ids: vm.isa_array_ids.clone(),
+        isa_array_ids: vm.isa_array_ids.iter().copied().collect(),
         isa_array_mask: vm.isa_array_mask,
-        deleted_array_slots: vm.deleted_array_slots.clone(),
-        readonly_ids: vm.readonly_ids.clone(),
-        readonly_hash_keys: vm.readonly_hash_keys.clone(),
+        deleted_array_slots: vm
+            .deleted_array_slots
+            .iter()
+            .map(|(&k, v)| (k, v.iter().copied().collect()))
+            .collect(),
+        readonly_ids: vm.readonly_ids.iter().map(|(&k, &v)| (k, v)).collect(),
+        readonly_hash_keys: vm.readonly_hash_keys.iter().cloned().collect(),
         os_err_hash_id: vm.os_err_hash_id,
         sv_yes_cell: vm.sv_yes_cell,
         sv_no_cell: vm.sv_no_cell,
         sv_undef_cell: vm.sv_undef_cell,
         has_arg_lvalue_writer: vm.has_arg_lvalue_writer,
-        anonymized_stashes: vm.anonymized_stashes.clone(),
-        materialized_gvs: vm.materialized_gvs.clone(),
+        anonymized_stashes: vm.anonymized_stashes.iter().copied().collect(),
+        materialized_gvs: vm.materialized_gvs.iter().copied().collect(),
         initial_current_sub: vm.initial_current_sub,
         initial_bitwise: vm.initial_bitwise,
         initial_mro_c3: vm.initial_mro_c3,
@@ -13456,9 +13607,9 @@ fn snapshot_vm_for_thread(
         open_out_layer: vm.open_out_layer.clone(),
         taint_latch: vm.taint_latch,
         taint_env_seeded: vm.taint_env_seeded,
-        format_ids: vm.format_ids.clone(),
-        elem_ref_cells: vm.elem_ref_cells.clone(),
-        sub_proto_cache: vm.sub_proto_cache.clone(),
+        format_ids: vm.format_ids.iter().copied().collect(),
+        elem_ref_cells: vm.elem_ref_cells.iter().map(|(&k, &v)| (k, v)).collect(),
+        sub_proto_cache: vm.sub_proto_cache.iter().map(|(&k, v)| (k, v.clone())).collect(),
         re_debug: vm.re_debug,
         utf8_flagged,
         attr_registry,
@@ -13472,12 +13623,14 @@ fn snapshot_vm_for_thread(
 fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, Vec<Value>, usize, usize) {
     let interner = Interner::from_dynamic_strings(pkt.intern_dyn_strings);
     let mut vm = Vm::new_with_interner(interner);
+    vm.sysops = pkt.sysops;
+    vm.budget = pkt.budget;
     vm.heap = Heap::from_snapshot_cold(pkt.heap_snap);
     vm.subs = pkt.subs.into_iter().map(SnapCompiledSub::into_sub).collect();
-    vm.stashes = pkt.stashes;
-    vm.stash_hashes = pkt.stash_hashes;
-    vm.detached_globs = pkt.detached_globs;
-    vm.detached_stashes = pkt.detached_stashes;
+    vm.stashes = pkt.stashes.into_iter().collect();
+    vm.stash_hashes = pkt.stash_hashes.into_iter().collect();
+    vm.detached_globs = pkt.detached_globs.into_iter().collect();
+    vm.detached_stashes = pkt.detached_stashes.into_iter().collect();
     vm.stash_alias_groups = pkt.stash_alias_groups;
     vm.sig_hash_id = pkt.sig_hash_id;
     vm.plus_hash_id = pkt.plus_hash_id;
@@ -13497,13 +13650,13 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     vm.exec_name_loaded = pkt.exec_name_loaded;
     vm.perl_ver_loaded = pkt.perl_ver_loaded;
     vm.isa_epoch = pkt.isa_epoch;
-    vm.pkg_gens = pkt.pkg_gens;
-    vm.isa_array_pkgs = pkt.isa_array_pkgs;
+    vm.pkg_gens = pkt.pkg_gens.into_iter().collect();
+    vm.isa_array_pkgs = pkt.isa_array_pkgs.into_iter().collect();
     vm.taint_mode = pkt.taint_mode;
     vm.unicode_flags = pkt.unicode_flags;
     vm.main_file_name = pkt.main_file_name;
     vm.disable_jit = pkt.disable_jit;
-    vm.inc_loaded = pkt.inc_loaded;
+    vm.inc_loaded = pkt.inc_loaded.into_iter().collect();
     vm.uses_match_vars = pkt.uses_match_vars;
     vm.env_loaded = pkt.env_loaded;
     vm.sig_loaded = pkt.sig_loaded;
@@ -13518,7 +13671,7 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     vm.argv_io = pkt.argv_io;
     vm.inplace_ext = pkt.inplace_ext;
     vm.current_pkg = pkt.current_pkg;
-    vm.overloads = pkt.overloads;
+    vm.overloads = pkt.overloads.into_iter().collect();
     for (id, obj) in pkt.tied_scalars {
         vm.tied_scalars.insert_live(id, obj, &vm.heap);
     }
@@ -13528,29 +13681,33 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     for (id, obj) in pkt.tied_hashes {
         vm.tied_hashes.insert_live(id, obj, &vm.heap);
     }
-    vm.tied_handles = pkt.tied_handles;
-    vm.imported_cvs = pkt.imported_cvs;
+    vm.tied_handles = pkt.tied_handles.into_iter().collect();
+    vm.imported_cvs = pkt.imported_cvs.into_iter().collect();
     vm.hint_snapshots = pkt.hint_snapshots;
-    vm.mro_c3_pkgs = pkt.mro_c3_pkgs;
-    vm.regex_scalars = pkt.regex_scalars;
-    vm.formats = pkt.formats;
-    vm.const_subs = pkt.const_subs;
+    vm.mro_c3_pkgs = pkt.mro_c3_pkgs.into_iter().collect();
+    vm.regex_scalars = pkt.regex_scalars.into_iter().collect();
+    vm.formats = pkt.formats.into_iter().collect();
+    vm.const_subs = pkt.const_subs.into_iter().collect();
     vm.eval_seq = pkt.eval_seq;
     vm.has_sig_handlers = pkt.has_sig_handlers;
     vm.next_method_sym = pkt.next_method_sym;
     vm.maybe_next_method_sym = pkt.maybe_next_method_sym;
-    vm.isa_array_ids = pkt.isa_array_ids;
+    vm.isa_array_ids = pkt.isa_array_ids.into_iter().collect();
     vm.isa_array_mask = pkt.isa_array_mask;
-    vm.deleted_array_slots = pkt.deleted_array_slots;
-    vm.readonly_ids = pkt.readonly_ids;
-    vm.readonly_hash_keys = pkt.readonly_hash_keys;
+    vm.deleted_array_slots = pkt
+        .deleted_array_slots
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
+    vm.readonly_ids = pkt.readonly_ids.into_iter().collect();
+    vm.readonly_hash_keys = pkt.readonly_hash_keys.into_iter().collect();
     vm.os_err_hash_id = pkt.os_err_hash_id;
     vm.sv_yes_cell = pkt.sv_yes_cell;
     vm.sv_no_cell = pkt.sv_no_cell;
     vm.sv_undef_cell = pkt.sv_undef_cell;
     vm.has_arg_lvalue_writer = pkt.has_arg_lvalue_writer;
-    vm.anonymized_stashes = pkt.anonymized_stashes;
-    vm.materialized_gvs = pkt.materialized_gvs;
+    vm.anonymized_stashes = pkt.anonymized_stashes.into_iter().collect();
+    vm.materialized_gvs = pkt.materialized_gvs.into_iter().collect();
     vm.initial_current_sub = pkt.initial_current_sub;
     vm.initial_bitwise = pkt.initial_bitwise;
     vm.initial_mro_c3 = pkt.initial_mro_c3;
@@ -13559,14 +13716,33 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     vm.open_out_layer = pkt.open_out_layer;
     vm.taint_latch = pkt.taint_latch;
     vm.taint_env_seeded = pkt.taint_env_seeded;
-    vm.format_ids = pkt.format_ids;
-    vm.elem_ref_cells = pkt.elem_ref_cells;
-    vm.sub_proto_cache = pkt.sub_proto_cache;
+    vm.format_ids = pkt.format_ids.into_iter().collect();
+    vm.elem_ref_cells = pkt.elem_ref_cells.into_iter().collect();
+    vm.sub_proto_cache = pkt.sub_proto_cache.into_iter().collect();
     vm.re_debug = pkt.re_debug;
     if pkt.capture_io {
         vm.capture_stdout = Some(Vec::new());
         vm.capture_stderr = Some(Vec::new());
     }
+    for (gid, g) in pkt.utf8_flagged {
+        vm.utf8_flagged.insert((gid, g));
+    }
+    for ((gid, g), attrs) in pkt.attr_registry {
+        vm.attr_registry.insert((gid, g), attrs);
+    }
+    let internal_globs = vm.ext_state_mut::<HashSet<(u32, u32)>>(EXT_KEY_THREADS_INTERNAL_GLOBS);
+    for (gid, g) in pkt.threads_internal_globs {
+        internal_globs.insert((gid, g));
+    }
+    *vm.ext_state_mut::<Option<VmThreadRuntime>>(EXT_KEY_THREAD_RUNTIME) =
+        Some(VmThreadRuntime::for_child(
+            pkt.thread_group_id,
+            pkt.tid,
+            pkt.shared_store,
+            pkt.thread_group,
+            pkt.user_prop_registry,
+            pkt.builtin_prop_ranges,
+        ));
 
     (
         vm,
@@ -13580,54 +13756,10 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
-fn register_child_vm_tls(
-    vm: &Vm,
-    thread_group_id: u64,
-    utf8_flagged: Vec<(u32, u32)>,
-    attr_registry: Vec<((u32, u32), Vec<String>)>,
-    threads_internal_globs: Vec<(u32, u32)>,
-) {
-    set_vm_thread_group_id(vm, thread_group_id);
-    let child_addr = vm as *const Vm as usize;
-    UTF8_FLAGGED.with(|set| {
-        let mut s = set.borrow_mut();
-        for (gid, g) in utf8_flagged {
-            s.insert((child_addr, gid, g));
-        }
-    });
-    ATTR_REGISTRY.with(|map| {
-        let mut m = map.borrow_mut();
-        for ((gid, g), attrs) in attr_registry {
-            m.insert((child_addr, gid, g), attrs);
-        }
-    });
-    THREADS_INTERNAL_GLOBS.with(|set| {
-        let mut s = set.borrow_mut();
-        for (gid, g) in threads_internal_globs {
-            s.insert((child_addr, gid, g));
-        }
-    });
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[cold]
-#[inline(never)]
-fn cleanup_child_vm_tls(vm: &Vm) {
-    let vm_addr = vm as *const Vm as usize;
-    clear_vm_thread_group_id(vm);
-    UTF8_FLAGGED.with(|set| set.borrow_mut().retain(|&(va, _, _)| va != vm_addr));
-    ATTR_REGISTRY.with(|map| map.borrow_mut().retain(|&(va, _, _), _| va != vm_addr));
-    SHARED_IDS.with(|set| set.borrow_mut().retain(|&(va, _, _)| va != vm_addr));
-    THREADS_INTERNAL_GLOBS.with(|set| set.borrow_mut().retain(|&(va, _, _)| va != vm_addr));
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[cold]
-#[inline(never)]
 fn serialize_ret_val(
     vm: &Vm,
     v: Value,
-    visited: &mut FxHashMap<GcId, usize>,
+    visited: &mut HashMap<GcId, usize>,
     nodes: &mut Vec<RetNode>,
 ) -> RetVal {
     let Some(id) = v.as_heap() else {
@@ -13643,7 +13775,7 @@ fn serialize_ret_val(
 fn serialize_ret_gc_id(
     vm: &Vm,
     id: GcId,
-    visited: &mut FxHashMap<GcId, usize>,
+    visited: &mut HashMap<GcId, usize>,
     nodes: &mut Vec<RetNode>,
 ) -> usize {
     if let Some(&idx) = visited.get(&id) {
@@ -13802,7 +13934,7 @@ fn build_return_packet(
     } else {
         Vec::new()
     };
-    let mut visited = FxHashMap::default();
+    let mut visited = HashMap::new();
     let mut nodes = Vec::new();
     let roots = ret_vals
         .iter()
@@ -13830,7 +13962,7 @@ fn build_return_packet(
 #[inline(never)]
 fn remap_sym_in_sub(
     sub: &mut CompiledSub,
-    sym_map: &FxHashMap<SymId, SymId>,
+    sym_map: &HashMap<SymId, SymId>,
     parent_subs_len: u32,
     base_fid: u32,
 ) {
@@ -13906,7 +14038,7 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
     }
 
     // Build SymId remap table for any strings newly interned in child.
-    let mut sym_map: FxHashMap<SymId, SymId> = FxHashMap::default();
+    let mut sym_map: HashMap<SymId, SymId> = HashMap::new();
     if !pkt.new_intern_strings.is_empty() {
         let base_dyn = pkt.parent_dyn_intern_len;
         let builtin_len = Interner::new()
@@ -14038,8 +14170,11 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                 } else {
                     CompiledRegex::compile(pattern, *flags)
                 }
-                .unwrap_or_else(|_| CompiledRegex::compile("", RegexFlags::default()).unwrap());
-                let id = vm.heap.alloc(HeapObj::Regex(Rc::new(compiled)));
+                .or_else(|_| CompiledRegex::compile("", RegexFlags::default()));
+                let id = match compiled {
+                    Ok(rx) => vm.heap.alloc(HeapObj::Regex(Rc::new(rx))),
+                    Err(_) => vm.heap.alloc(HeapObj::Str(pattern.clone())),
+                };
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
                     vm.heap.set_blessed(id, Some(sym));
@@ -14202,7 +14337,7 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
 fn invoke_clone_methods(vm: &mut Vm) {
     let clone_sym = vm.interner.intern("CLONE");
     let mut pkgs: Vec<SymId> = Vec::new();
-    let mut seen: FxHashSet<SymId> = FxHashSet::default();
+    let mut seen: HashSet<SymId> = HashSet::new();
     for (&(pkg, name), &gid) in &vm.stashes {
         if name != clone_sym || !seen.insert(pkg) {
             continue;
@@ -14229,23 +14364,11 @@ fn invoke_clone_methods(vm: &mut Vm) {
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
-fn run_child_os_thread(mut pkt: ThreadClonePacket, state: Arc<OsThreadState>) -> ThreadOutcome {
+fn run_child_os_thread(pkt: ThreadClonePacket, state: Arc<OsThreadState>) -> ThreadOutcome {
     let tid = pkt.tid;
     let ctx = pkt.ctx;
-    let thread_group_id = pkt.thread_group_id;
-    let utf8_flagged = std::mem::take(&mut pkt.utf8_flagged);
-    let attr_registry = std::mem::take(&mut pkt.attr_registry);
-    let threads_internal_globs = std::mem::take(&mut pkt.threads_internal_globs);
-    CURRENT_OS_TID.with(|c| *c.borrow_mut() = tid);
     let (mut vm, entry_code, entry_args, parent_dyn_len, parent_subs_len) =
         restore_vm_from_clone_packet(pkt);
-    register_child_vm_tls(
-        &vm,
-        thread_group_id,
-        utf8_flagged,
-        attr_registry,
-        threads_internal_globs,
-    );
 
     invoke_clone_methods(&mut vm);
 
@@ -14331,13 +14454,10 @@ fn run_child_os_thread(mut pkt: ThreadClonePacket, state: Arc<OsThreadState>) ->
         }
     };
 
-    drain_thread_held_shared_locks();
-    cleanup_child_vm_tls(&vm);
-    CURRENT_OS_TID.with(|c| *c.borrow_mut() = 0);
+    drain_thread_held_shared_locks(&mut vm);
     // Avoid running parent's END/DESTROY hooks twice on dropped child heap clones.
     vm.skip_exit_gc = true;
     drop(vm);
-    state.finished.store(true, Ordering::Release);
     outcome
 }
 
@@ -14356,8 +14476,8 @@ fn threads_use_os_threads_native(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context)
 
 #[cold]
 #[inline(never)]
-fn threads_current_tid_native(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let tid = CURRENT_OS_TID.with(|c| *c.borrow());
+fn threads_current_tid_native(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let tid = vm_thread_runtime(vm).current_os_tid;
     Ok(Value::from_i48_unchecked(tid))
 }
 
@@ -14378,7 +14498,7 @@ fn threads_os_is_running_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) ->
         if tid == 0 {
             return Ok(Value::ONE);
         }
-        let group = thread_registry().group(current_thread_group_id(vm));
+        let group = vm_thread_group(vm);
         let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
         let running = map
             .get(&tid)
@@ -14398,7 +14518,7 @@ fn threads_os_is_joinable_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -
     #[cfg(not(target_arch = "wasm32"))]
     {
         let tid = args.first().copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
-        let group = thread_registry().group(current_thread_group_id(vm));
+        let group = vm_thread_group(vm);
         let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
         let joinable = map.get(&tid).is_some_and(|st| {
             st.finished.load(Ordering::Acquire)
@@ -14420,7 +14540,7 @@ fn threads_os_is_detached_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -
     #[cfg(not(target_arch = "wasm32"))]
     {
         let tid = args.first().copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
-        let group = thread_registry().group(current_thread_group_id(vm));
+        let group = vm_thread_group(vm);
         let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
         let detached = map
             .get(&tid)
@@ -14440,7 +14560,7 @@ fn threads_os_error_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRe
     #[cfg(not(target_arch = "wasm32"))]
     {
         let tid = args.first().copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
-        let group = thread_registry().group(current_thread_group_id(vm));
+        let group = vm_thread_group(vm);
         let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = map.get(&tid) {
             if let Some(ref err) = *st.error.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -14462,7 +14582,7 @@ fn threads_os_ctx_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
     #[cfg(not(target_arch = "wasm32"))]
     {
         let tid = args.first().copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
-        let group = thread_registry().group(current_thread_group_id(vm));
+        let group = vm_thread_group(vm);
         let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
         let s = map
             .get(&tid)
@@ -14483,7 +14603,7 @@ fn threads_os_list_tids_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> V
     #[cfg(not(target_arch = "wasm32"))]
     {
         let which = args.first().copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
-        let group = thread_registry().group(current_thread_group_id(vm));
+        let group = vm_thread_group(vm);
         let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
         let mut tids: Vec<i64> = map
             .values()
@@ -14694,13 +14814,24 @@ fn threads_create_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
             None => None,
         };
 
-        let group_id = current_thread_group_id(vm);
-        let group = thread_registry().group(group_id);
+        let group = vm_thread_group(vm);
+        let active_threads = {
+            let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .filter(|st| !st.finished.load(Ordering::Acquire))
+                .count()
+        };
+        if active_threads >= vm.budget.max_threads {
+            let _ = vm.emit_runtime_warning(format!(
+                "Thread creation failed: thread limit ({}) exceeded\n",
+                vm.budget.max_threads
+            ));
+            return Ok(Value::UNDEF);
+        }
         let tid = group.next_tid.fetch_add(1, Ordering::Relaxed);
 
         // Flush parent stdio before spawning so child never duplicates buffered parent output.
         vm.heap.flush_all_io();
-        crate::platform::os_flush_stdio();
 
         let pkt = snapshot_vm_for_thread(vm, entry_code, entry_args, tid, thread_ctx);
 
@@ -14711,6 +14842,7 @@ fn threads_create_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
             joined: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             error: Mutex::new(None),
+            outcome: Mutex::new(None),
             join_handle: Mutex::new(None),
         });
         group
@@ -14719,13 +14851,16 @@ fn threads_create_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
             .unwrap_or_else(|e| e.into_inner())
             .insert(tid, Arc::clone(&state));
 
-        let spawn_stack = user_stack.max(4 * 1024 * 1024);
         let state_child = Arc::clone(&state);
-        match std::thread::Builder::new()
-            .name(format!("perlrs-thr-{}", tid))
-            .stack_size(spawn_stack)
-            .spawn(move || run_child_os_thread(pkt, state_child))
-        {
+        let thr_name = format!("perlrs-thr-{}", tid);
+        match vm.sysops.spawn_thread(
+            &thr_name,
+            Box::new(move || {
+                let out = run_child_os_thread(pkt, Arc::clone(&state_child));
+                *state_child.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+                state_child.finished.store(true, Ordering::Release);
+            }),
+        ) {
             Ok(handle) => {
                 *state.join_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             }
@@ -14736,7 +14871,7 @@ fn threads_create_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
                     .unwrap_or_else(|e2| e2.into_inner())
                     .remove(&tid);
                 let _ = vm.emit_runtime_warning(format!(
-                    "Thread creation failed: pthread_create returned {}\n",
+                    "Thread creation failed: {}\n",
                     e
                 ));
                 return Ok(Value::UNDEF);
@@ -14799,8 +14934,7 @@ fn threads_join_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<
         let Some(tid) = extract_thread_tid_from_obj(vm, self_val) else {
             return Err("Thread already joined\n".to_owned());
         };
-        let group_id = current_thread_group_id(vm);
-        let group = thread_registry().group(group_id);
+        let group = vm_thread_group(vm);
         let state = {
             let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
             map.get(&tid).cloned()
@@ -14822,17 +14956,30 @@ fn threads_join_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<
             .take();
         let outcome = match handle {
             Some(jh) => match jh.join() {
-                Ok(out) => out,
+                Ok(()) => state
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or_else(|| ThreadOutcome::ExitedCleanly {
+                        captured_stdout: Vec::new(),
+                        captured_stderr: Vec::new(),
+                    }),
                 Err(_) => ThreadOutcome::Died {
                     err: "Thread panicked\n".to_owned(),
                     captured_stdout: Vec::new(),
                     captured_stderr: Vec::new(),
                 },
             },
-            None => ThreadOutcome::ExitedCleanly {
-                captured_stdout: Vec::new(),
-                captured_stderr: Vec::new(),
-            },
+            None => state
+                .outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| ThreadOutcome::ExitedCleanly {
+                    captured_stdout: Vec::new(),
+                    captured_stderr: Vec::new(),
+                }),
         };
 
         group
@@ -14935,8 +15082,7 @@ fn threads_detach_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
             return Ok(Value::UNDEF);
         };
         if let Some(tid) = extract_thread_tid_from_obj(vm, self_val) {
-            let group_id = current_thread_group_id(vm);
-            let group = thread_registry().group(group_id);
+            let group = vm_thread_group(vm);
             let state = {
                 let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
                 map.get(&tid).cloned()
@@ -15009,8 +15155,8 @@ fn should_snapshot_pkg(vm: &Vm, pkg_sym: SymId) -> bool {
 
 #[cold]
 #[inline(never)]
-fn snapshot_internal_plex_globs(vm: &Vm) -> FxHashSet<GcId> {
-    let mut set = FxHashSet::default();
+fn snapshot_internal_plex_globs(vm: &Vm) -> HashSet<GcId> {
+    let mut set = HashSet::new();
     let limit = (vm.heap.stats.peak_live_objects as u32).saturating_add(16);
     for idx in 0..limit {
         let id = GcId(idx);
@@ -15025,39 +15171,51 @@ fn snapshot_internal_plex_globs(vm: &Vm) -> FxHashSet<GcId> {
 
 #[cold]
 #[inline(never)]
-fn record_new_threads_internal_globs(vm: &Vm, before: &FxHashSet<GcId>) {
-    let vm_addr = vm as *const Vm as usize;
+fn record_new_threads_internal_globs(vm: &mut Vm, before: &HashSet<GcId>) {
     let limit = (vm.heap.stats.peak_live_objects as u32).saturating_add(16);
-    THREADS_INTERNAL_GLOBS.with(|set| {
-        let mut s = set.borrow_mut();
-        if s.len() > 512 {
-            s.retain(|&(va, gid, g)| va != vm_addr || vm.heap.is_alive_gen(GcId(gid), g));
+    let mut newly_added = Vec::new();
+    for idx in 0..limit {
+        let id = GcId(idx);
+        if before.contains(&id) {
+            continue;
         }
-        for idx in 0..limit {
-            let id = GcId(idx);
-            if before.contains(&id) {
-                continue;
-            }
-            if let Some(slot) = vm.heap.slot(id) {
-                if let HeapObj::Glob(g) = &slot.obj {
-                    if vm.interner.resolve(g.name).starts_with("__perlrs_") {
-                        s.insert((vm_addr, id.0, slot.header.gen));
-                    }
+        if let Some(slot) = vm.heap.slot(id) {
+            if let HeapObj::Glob(g) = &slot.obj {
+                if vm.interner.resolve(g.name).starts_with("__perlrs_") {
+                    newly_added.push((id.0, slot.header.gen));
                 }
             }
         }
-    });
+    }
+    let live_filter: Vec<(u32, u32)> = {
+        let existing = vm.ext_state::<HashSet<(u32, u32)>>(EXT_KEY_THREADS_INTERNAL_GLOBS);
+        if let Some(s) = existing {
+            if s.len() > 512 {
+                s.iter()
+                    .copied()
+                    .filter(|&(gid, g)| vm.heap.is_alive_gen(GcId(gid), g))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    };
+    let set = vm.ext_state_mut::<HashSet<(u32, u32)>>(EXT_KEY_THREADS_INTERNAL_GLOBS);
+    if !live_filter.is_empty() {
+        set.clear();
+        set.extend(live_filter);
+    }
+    set.extend(newly_added);
 }
 
 #[cold]
 #[inline(never)]
 fn is_threads_internal_glob(vm: &Vm, id: GcId) -> bool {
-    let vm_addr = vm as *const Vm as usize;
     let gen = vm.heap.slot_gen(id);
-    THREADS_INTERNAL_GLOBS.with(|set| {
-        let s = set.borrow();
-        !s.is_empty() && s.contains(&(vm_addr, id.0, gen))
-    })
+    vm.ext_state::<HashSet<(u32, u32)>>(EXT_KEY_THREADS_INTERNAL_GLOBS)
+        .is_some_and(|s| !s.is_empty() && s.contains(&(id.0, gen)))
 }
 
 #[cold]
@@ -15106,8 +15264,8 @@ fn should_snapshot_glob(vm: &Vm, glob_id: GcId, pkg_sym: SymId, name_sym: SymId)
 
 #[cold]
 #[inline(never)]
-fn collect_threads_internal_excludes(vm: &Vm, self_val: Option<Value>, args_ref: Option<Value>, limit: u32) -> FxHashSet<GcId> {
-    let mut exclude = FxHashSet::default();
+fn collect_threads_internal_excludes(vm: &Vm, self_val: Option<Value>, args_ref: Option<Value>, limit: u32) -> HashSet<GcId> {
+    let mut exclude = HashSet::new();
     let mut work = Vec::new();
 
     if let Some(sv) = self_val {
@@ -15216,8 +15374,10 @@ fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
     let args_ref = args.get(2).copied();
     let cur_tid = args.get(3).copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(1);
 
-    THREAD_TID_STACK.with(|st| st.borrow_mut().push(cur_tid));
-    THREAD_LOCK_STACK.with(|st| st.borrow_mut().push(Vec::new()));
+    vm.ext_state_mut::<Vec<i64>>(EXT_KEY_THREAD_TID_STACK)
+        .push(cur_tid);
+    vm.ext_state_mut::<Vec<Vec<(u32, u32)>>>(EXT_KEY_THREAD_LOCK_STACK)
+        .push(Vec::new());
 
     let limit = (vm.heap.stats.peak_live_objects as u32).saturating_add(16);
     let threads_pkg = vm.interner.intern("threads");
@@ -15230,10 +15390,10 @@ fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
     let mut array_ids: Vec<(GcId, u32)> = Vec::new();
     let mut hash_ids: Vec<(GcId, u32)> = Vec::new();
 
-    let mut visited = FxHashSet::default();
+    let mut visited = HashSet::new();
     let mut worklist: Vec<GcId> = Vec::new();
 
-    let enqueue = |id: GcId, exclude: &FxHashSet<GcId>, visited: &mut FxHashSet<GcId>, worklist: &mut Vec<GcId>| {
+    let enqueue = |id: GcId, exclude: &HashSet<GcId>, visited: &mut HashSet<GcId>, worklist: &mut Vec<GcId>| {
         if !exclude.contains(&id) && visited.insert(id) {
             worklist.push(id);
         }
@@ -15400,27 +15560,30 @@ fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
         }
     }
 
-    THREAD_SNAPS.with(|st| {
-        st.borrow_mut().push(ThreadSnapshot {
+    vm.ext_state_mut::<Vec<ThreadSnapshot>>(EXT_KEY_THREAD_SNAPS)
+        .push(ThreadSnapshot {
             dir_positions,
             scalars,
             empty_glob_scalars,
             arrays,
             hashes,
         });
-    });
     Ok(Value::ONE)
 }
 
 #[cold]
 #[inline(never)]
 fn threads_restore_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let _ = THREAD_TID_STACK.with(|st| st.borrow_mut().pop());
-    let _ = THREAD_LOCK_STACK.with(|st| st.borrow_mut().pop());
-    drain_thread_held_shared_locks();
+    let _ = vm.ext_state_mut::<Vec<i64>>(EXT_KEY_THREAD_TID_STACK).pop();
+    let _ = vm
+        .ext_state_mut::<Vec<Vec<(u32, u32)>>>(EXT_KEY_THREAD_LOCK_STACK)
+        .pop();
+    drain_thread_held_shared_locks(vm);
     sync_ts_locked_global(vm);
 
-    let snap = THREAD_SNAPS.with(|st| st.borrow_mut().pop());
+    let snap = vm
+        .ext_state_mut::<Vec<ThreadSnapshot>>(EXT_KEY_THREAD_SNAPS)
+        .pop();
     let Some(snap) = snap else {
         return Ok(Value::ONE);
     };
@@ -16318,14 +16481,12 @@ fn attributes_get(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value
     let Some(tid) = attributes_resolve_target(vm, v) else {
         return Err("Usage: attributes::get $ref\n".to_owned());
     };
-    let vm_addr = vm as *const Vm as usize;
     let gen = vm.heap.slot_gen(tid);
-    let reg_attrs: Vec<String> = ATTR_REGISTRY.with(|reg| {
-        reg.borrow()
-            .get(&(vm_addr, tid.0, gen))
-            .cloned()
-            .unwrap_or_default()
-    });
+    let reg_attrs: Vec<String> = vm
+        .attr_registry
+        .get(&(tid.0, gen))
+        .cloned()
+        .unwrap_or_default();
     let mut attrs: Vec<String> = reg_attrs
         .iter()
         .filter(|a| a.as_str() != "!lvalue" && a.as_str() != "!method")
@@ -16334,11 +16495,10 @@ fn attributes_get(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value
     if !reg_attrs.iter().any(|a| a == "!method") && !attrs.iter().any(|a| a == "method") {
         if let Some(HeapObj::Closure { func_id, .. }) = vm.heap.get(tid) {
             if *func_id != u32::MAX && (*func_id & 0x8000_0000) == 0 {
-                let has_func_method = ATTR_REGISTRY.with(|reg| {
-                    reg.borrow()
-                        .get(&(vm_addr, u32::MAX, *func_id))
-                        .is_some_and(|v| v.iter().any(|a| a == "method"))
-                });
+                let has_func_method = vm
+                    .attr_registry
+                    .get(&(u32::MAX, *func_id))
+                    .is_some_and(|v| v.iter().any(|a| a == "method"));
                 if has_func_method {
                     attrs.push("method".to_owned());
                 }
@@ -16403,7 +16563,6 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
     }
     if args.len() >= 3 {
         if let Some(tid) = attributes_resolve_target(vm, args[2]) {
-            let vm_addr = vm as *const Vm as usize;
             let gen = vm.heap.slot_gen(tid);
             let home_pkg_str = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
             let svref = args[2];
@@ -16454,12 +16613,11 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                 if reftype == "CODE" {
                     match (name, param_opt) {
                         ("lvalue", None) => {
-                            let cur_reg: Vec<String> = ATTR_REGISTRY.with(|reg| {
-                                reg.borrow()
-                                    .get(&(vm_addr, tid.0, gen))
-                                    .cloned()
-                                    .unwrap_or_default()
-                            });
+                            let cur_reg: Vec<String> = vm
+                                .attr_registry
+                                .get(&(tid.0, gen))
+                                .cloned()
+                                .unwrap_or_default();
                             let was_lv = attributes_sub_has_lvalue(vm, tid, &cur_reg);
                             let is_defined = match vm.heap.get(tid) {
                                 Some(HeapObj::Closure { func_id, .. }) => {
@@ -16479,14 +16637,11 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                         file, line
                                     ))?;
                                 }
-                                ATTR_REGISTRY.with(|reg| {
-                                    let mut map = reg.borrow_mut();
-                                    let entry = map.entry((vm_addr, tid.0, gen)).or_default();
-                                    entry.retain(|x| x != "!lvalue");
-                                    if !entry.iter().any(|x| x == "lvalue") {
-                                        entry.push("lvalue".to_owned());
-                                    }
-                                });
+                                let entry = vm.attr_registry.entry((tid.0, gen)).or_default();
+                                entry.retain(|x| x != "!lvalue");
+                                if !entry.iter().any(|x| x == "lvalue") {
+                                    entry.push("lvalue".to_owned());
+                                }
                             } else {
                                 if was_lv && is_defined && misc_warn_on {
                                     vm.emit_runtime_warning(format!(
@@ -16494,14 +16649,11 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                         file, line
                                     ))?;
                                 }
-                                ATTR_REGISTRY.with(|reg| {
-                                    let mut map = reg.borrow_mut();
-                                    let entry = map.entry((vm_addr, tid.0, gen)).or_default();
-                                    entry.retain(|x| x != "lvalue");
-                                    if !entry.iter().any(|x| x == "!lvalue") {
-                                        entry.push("!lvalue".to_owned());
-                                    }
-                                });
+                                let entry = vm.attr_registry.entry((tid.0, gen)).or_default();
+                                entry.retain(|x| x != "lvalue");
+                                if !entry.iter().any(|x| x == "!lvalue") {
+                                    entry.push("!lvalue".to_owned());
+                                }
                             }
                             continue;
                         }
@@ -16520,35 +16672,31 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                 }
                                 _ => None,
                             };
-                            ATTR_REGISTRY.with(|reg| {
-                                let mut map = reg.borrow_mut();
-                                let entry = map.entry((vm_addr, tid.0, gen)).or_default();
-                                if !negated {
-                                    entry.retain(|x| x != "!method");
-                                    if !entry.iter().any(|x| x == "method") {
-                                        entry.push("method".to_owned());
-                                    }
-                                    if let Some(fid) = named_func_id {
-                                        let fentry = map.entry((vm_addr, u32::MAX, fid)).or_default();
-                                        if !fentry.iter().any(|x| x == "method") {
-                                            fentry.push("method".to_owned());
-                                        }
-                                    }
-                                } else {
-                                    entry.retain(|x| x != "method");
-                                    if !entry.iter().any(|x| x == "!method") {
-                                        entry.push("!method".to_owned());
+                            let entry = vm.attr_registry.entry((tid.0, gen)).or_default();
+                            if !negated {
+                                entry.retain(|x| x != "!method");
+                                if !entry.iter().any(|x| x == "method") {
+                                    entry.push("method".to_owned());
+                                }
+                                if let Some(fid) = named_func_id {
+                                    let fentry = vm.attr_registry.entry((u32::MAX, fid)).or_default();
+                                    if !fentry.iter().any(|x| x == "method") {
+                                        fentry.push("method".to_owned());
                                     }
                                 }
-                            });
+                            } else {
+                                entry.retain(|x| x != "method");
+                                if !entry.iter().any(|x| x == "!method") {
+                                    entry.push("!method".to_owned());
+                                }
+                            }
                             continue;
                         }
                         ("const", None) => {
-                            let was_const = ATTR_REGISTRY.with(|reg| {
-                                reg.borrow()
-                                    .get(&(vm_addr, tid.0, gen))
-                                    .is_some_and(|v| v.iter().any(|x| x == "const"))
-                            });
+                            let was_const = vm
+                                .attr_registry
+                                .get(&(tid.0, gen))
+                                .is_some_and(|v| v.iter().any(|x| x == "const"));
                             if !negated {
                                 if !was_const {
                                     let anon_info = match vm.heap.get(tid) {
@@ -16581,10 +16729,9 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                             vm.heap.release(svref);
                                             let rv = res?;
                                             vm.heap.release(rv);
-                                            let entry = if items.len() == 1 {
-                                                SubEntry::Constant(items.into_iter().next().unwrap())
-                                            } else {
-                                                SubEntry::ConstantList(items)
+                                            let entry = match items.as_slice() {
+                                                [single] => SubEntry::Constant(*single),
+                                                _ => SubEntry::ConstantList(items),
                                             };
                                             let new_idx = vm.native_entries.len();
                                             vm.native_entries.push(entry);
@@ -16606,13 +16753,10 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                             file, line
                                         ))?;
                                     }
-                                    ATTR_REGISTRY.with(|reg| {
-                                        let mut map = reg.borrow_mut();
-                                        let entry = map.entry((vm_addr, tid.0, gen)).or_default();
-                                        if !entry.iter().any(|x| x == "const") {
-                                            entry.push("const".to_owned());
-                                        }
-                                    });
+                                    let entry = vm.attr_registry.entry((tid.0, gen)).or_default();
+                                    if !entry.iter().any(|x| x == "const") {
+                                        entry.push("const".to_owned());
+                                    }
                                 }
                             } else {
                                 if let Some(HeapObj::Closure { func_id, .. }) = vm.heap.get(tid) {
@@ -16623,11 +16767,9 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                         }
                                     }
                                 }
-                                ATTR_REGISTRY.with(|reg| {
-                                    if let Some(entry) = reg.borrow_mut().get_mut(&(vm_addr, tid.0, gen)) {
-                                        entry.retain(|x| x != "const");
-                                    }
-                                });
+                                if let Some(entry) = vm.attr_registry.get_mut(&(tid.0, gen)) {
+                                    entry.retain(|x| x != "const");
+                                }
                             }
                             continue;
                         }
@@ -16673,13 +16815,10 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                 ensure_shared_proxy_packages(vm);
                                 let _ = share_gc_id(vm, tid, false);
                             }
-                            ATTR_REGISTRY.with(|reg| {
-                                let mut map = reg.borrow_mut();
-                                let entry = map.entry((vm_addr, tid.0, gen)).or_default();
-                                if !entry.iter().any(|x| x == "shared") {
-                                    entry.push("shared".to_owned());
-                                }
-                            });
+                            let entry = vm.attr_registry.entry((tid.0, gen)).or_default();
+                            if !entry.iter().any(|x| x == "shared") {
+                                entry.push("shared".to_owned());
+                            }
                             continue;
                         }
                         _ => {
@@ -16988,7 +17127,9 @@ fn re_parse_alt(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) -> 
         branches.push(re_parse_seq(bytes, pos, multiline, icase));
     }
     if branches.len() == 1 {
-        return branches.pop().unwrap();
+        if let Some(single) = branches.pop() {
+            return single;
+        }
     }
     let min_len = branches.iter().map(|b| b.min_len).min().unwrap_or(0);
     let min_len_ret = branches.iter().map(|b| b.min_len_ret).min().unwrap_or(0);
@@ -17003,77 +17144,83 @@ fn re_parse_alt(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) -> 
     let mut stclass: Option<String> = None;
 
     if all_exact {
-        let first = branches[0].exact.as_ref().unwrap();
-        if branches.iter().all(|b| b.exact.as_ref().unwrap() == first) {
-            exact = Some(first.clone());
-            if !first.is_empty() {
-                anchored = Some((0, first.clone()));
-            }
-        } else {
-            // Common prefix -> anchored at 0
-            let mut pfx = first.clone();
-            for b in &branches[1..] {
-                pfx = common_prefix(&pfx, b.exact.as_ref().unwrap());
-            }
-            if !pfx.is_empty() {
-                anchored = Some((0, pfx));
+        if let Some(first) = branches.first().and_then(|b| b.exact.as_ref()) {
+            if branches.iter().all(|b| b.exact.as_deref() == Some(first.as_str())) {
+                exact = Some(first.clone());
+                if !first.is_empty() {
+                    anchored = Some((0, first.clone()));
+                }
             } else {
-                // Check common aligned substring or common suffix
-                let min_ch = branches
-                    .iter()
-                    .map(|b| b.exact.as_ref().unwrap().chars().count())
-                    .min()
-                    .unwrap_or(0);
-                // First char class if all branches start with single distinct chars
-                let mut first_chars: Vec<char> = Vec::new();
-                for b in &branches {
-                    if let Some(ch) = b.exact.as_ref().unwrap().chars().next() {
-                        if !first_chars.contains(&ch) {
-                            first_chars.push(ch);
-                        }
+                // Common prefix -> anchored at 0
+                let mut pfx = first.clone();
+                for b in &branches[1..] {
+                    if let Some(ex) = b.exact.as_deref() {
+                        pfx = common_prefix(&pfx, ex);
                     }
                 }
-                if !first_chars.is_empty() {
-                    first_chars.sort_unstable();
-                    let cls: String = first_chars.into_iter().collect();
-                    stclass = Some(format!("ANYOF[{}]", cls));
-                }
-                // Check fixed-offset common substring (e.g. acde|bcde -> offset 1, "cde")
-                let mut best_off = 0usize;
-                let mut best_sub = String::new();
-                let first_chars_v: Vec<char> = first.chars().collect();
-                for off in 0..min_ch {
-                    let mut len = 0usize;
-                    while off + len < min_ch {
-                        let ch = first_chars_v[off + len];
-                        if branches
-                            .iter()
-                            .skip(1)
-                            .all(|b| b.exact.as_ref().unwrap().chars().nth(off + len) == Some(ch))
-                        {
-                            len += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if len > best_sub.len() {
-                        best_off = off;
-                        best_sub = first_chars_v[off..off + len].iter().collect();
-                    }
-                }
-                if !best_sub.is_empty() {
-                    anchored = Some((best_off, best_sub));
+                if !pfx.is_empty() {
+                    anchored = Some((0, pfx));
                 } else {
-                    // Common suffix -> floating
-                    let mut sfx = first.clone();
-                    for b in &branches[1..] {
-                        sfx = common_suffix(&sfx, b.exact.as_ref().unwrap());
+                    // Check common aligned substring or common suffix
+                    let min_ch = branches
+                        .iter()
+                        .filter_map(|b| b.exact.as_deref())
+                        .map(|s| s.chars().count())
+                        .min()
+                        .unwrap_or(0);
+                    // First char class if all branches start with single distinct chars
+                    let mut first_chars: Vec<char> = Vec::new();
+                    for b in &branches {
+                        if let Some(ch) = b.exact.as_deref().and_then(|s| s.chars().next()) {
+                            if !first_chars.contains(&ch) {
+                                first_chars.push(ch);
+                            }
+                        }
                     }
-                    if !sfx.is_empty() {
-                        let sfx_len = sfx.chars().count();
-                        let fmin = min_len.saturating_sub(sfx_len);
-                        let fmax = max_len.map(|m| m.saturating_sub(sfx_len));
-                        floating = Some((fmin, fmax, sfx));
+                    if !first_chars.is_empty() {
+                        first_chars.sort_unstable();
+                        let cls: String = first_chars.into_iter().collect();
+                        stclass = Some(format!("ANYOF[{}]", cls));
+                    }
+                    // Check fixed-offset common substring (e.g. acde|bcde -> offset 1, "cde")
+                    let mut best_off = 0usize;
+                    let mut best_sub = String::new();
+                    let first_chars_v: Vec<char> = first.chars().collect();
+                    for off in 0..min_ch {
+                        let mut len = 0usize;
+                        while off + len < min_ch {
+                            let ch = first_chars_v[off + len];
+                            if branches
+                                .iter()
+                                .skip(1)
+                                .all(|b| b.exact.as_deref().and_then(|s| s.chars().nth(off + len)) == Some(ch))
+                            {
+                                len += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if len > best_sub.len() {
+                            best_off = off;
+                            best_sub = first_chars_v[off..off + len].iter().collect();
+                        }
+                    }
+                    if !best_sub.is_empty() {
+                        anchored = Some((best_off, best_sub));
+                    } else {
+                        // Common suffix -> floating
+                        let mut sfx = first.clone();
+                        for b in &branches[1..] {
+                            if let Some(ex) = b.exact.as_deref() {
+                                sfx = common_suffix(&sfx, ex);
+                            }
+                        }
+                        if !sfx.is_empty() {
+                            let sfx_len = sfx.chars().count();
+                            let fmin = min_len.saturating_sub(sfx_len);
+                            let fmax = max_len.map(|m| m.saturating_sub(sfx_len));
+                            floating = Some((fmin, fmax, sfx));
+                        }
                     }
                 }
             }
@@ -17112,7 +17259,9 @@ fn re_parse_seq(bytes: &[u8], pos: &mut usize, multiline: bool, icase: bool) -> 
         return ReOptNode::empty();
     }
     if items.len() == 1 {
-        return items.pop().unwrap();
+        if let Some(single) = items.pop() {
+            return single;
+        }
     }
     let mut cur_min = 0usize;
     let mut cur_max: Option<usize> = Some(0);
@@ -17258,6 +17407,19 @@ fn re_apply_quant(atom: ReOptNode, qmin: usize, qmax: Option<usize>) -> ReOptNod
     if qmin == 1 && qmax == Some(1) {
         return atom;
     }
+    let max_str_bytes: usize = 64 * 1024;
+    let safe_repeat = |s: &str, n: usize| -> Option<String> {
+        let total = s.len().checked_mul(n)?;
+        if total > max_str_bytes {
+            return None;
+        }
+        let mut buf = String::new();
+        buf.try_reserve(total).ok()?;
+        for _ in 0..n {
+            buf.push_str(s);
+        }
+        Some(buf)
+    };
     let min_len = atom.min_len.saturating_mul(qmin);
     let min_len_ret = atom.min_len_ret.saturating_mul(qmin);
     let max_len = match (atom.max_len, qmax) {
@@ -17266,47 +17428,49 @@ fn re_apply_quant(atom: ReOptNode, qmin: usize, qmax: Option<usize>) -> ReOptNod
     };
     if let Some(ref ex) = atom.exact {
         if qmax == Some(qmin) {
-            let rep = ex.repeat(qmin);
-            return ReOptNode {
-                min_len,
-                max_len,
-                exact: Some(rep.clone()),
-                anchored: if rep.is_empty() { None } else { Some((0, rep)) },
-                floating: None,
-                stclass: None,
-                has_capture: atom.has_capture,
-                anchor_sbol: false,
-                anchor_mbol: false,
-                anchor_gpos: false,
-                min_len_ret,
-            };
+            if let Some(rep) = safe_repeat(ex, qmin) {
+                return ReOptNode {
+                    min_len,
+                    max_len,
+                    exact: Some(rep.clone()),
+                    anchored: if rep.is_empty() { None } else { Some((0, rep)) },
+                    floating: None,
+                    stclass: None,
+                    has_capture: atom.has_capture,
+                    anchor_sbol: false,
+                    anchor_mbol: false,
+                    anchor_gpos: false,
+                    min_len_ret,
+                };
+            }
         }
         if qmin >= 1 && !ex.is_empty() {
-            let rep = ex.repeat(qmin);
-            let flt_min = 0;
-            let flt_max = qmax.map(|qm| qm.saturating_sub(qmin) * ex.chars().count());
-            return ReOptNode {
-                min_len,
-                max_len,
-                exact: None,
-                anchored: Some((0, rep.clone())),
-                floating: Some((flt_min, flt_max, rep)),
-                stclass: None,
-                has_capture: atom.has_capture,
-                anchor_sbol: false,
-                anchor_mbol: false,
-                anchor_gpos: false,
-                min_len_ret,
-            };
+            if let Some(rep) = safe_repeat(ex, qmin) {
+                let flt_min = 0;
+                let flt_max = qmax.map(|qm| qm.saturating_sub(qmin).saturating_mul(ex.chars().count()));
+                return ReOptNode {
+                    min_len,
+                    max_len,
+                    exact: None,
+                    anchored: Some((0, rep.clone())),
+                    floating: Some((flt_min, flt_max, rep)),
+                    stclass: None,
+                    has_capture: atom.has_capture,
+                    anchor_sbol: false,
+                    anchor_mbol: false,
+                    anchor_gpos: false,
+                    min_len_ret,
+                };
+            }
         }
     }
     // Non-exact atom repeated `qmin` times (e.g. `(b|bb){2}`)
     let anchored = if qmin >= 1 {
-        atom.anchored.as_ref().map(|(off, lit)| {
+        atom.anchored.as_ref().and_then(|(off, lit)| {
             if *off == 0 && qmin > 1 {
-                (0, lit.repeat(qmin))
+                safe_repeat(lit, qmin).map(|rep| (0, rep))
             } else {
-                (*off, lit.clone())
+                Some((*off, lit.clone()))
             }
         })
     } else {
@@ -17315,7 +17479,9 @@ fn re_apply_quant(atom: ReOptNode, qmin: usize, qmax: Option<usize>) -> ReOptNod
     let floating = if qmin >= 1 {
         atom.anchored.as_ref().and_then(|(off, lit)| {
             if *off == 0 && qmin >= 2 && atom.max_len != Some(atom.min_len) {
-                Some((0, max_len.map(|m| m.saturating_sub(lit.len() * qmin)), lit.repeat(qmin)))
+                safe_repeat(lit, qmin).map(|rep| {
+                    (0, max_len.map(|m| m.saturating_sub(lit.len().saturating_mul(qmin))), rep)
+                })
             } else {
                 None
             }
@@ -17646,7 +17812,7 @@ mod gap04_tests {
 
     #[test]
     fn user_prop_registry_dedup_nonblocking_and_timeout() {
-        let reg = user_prop_cache();
+        let reg = Arc::new(UserPropRegistry::new());
         let gid = NEXT_THREAD_GROUP_ID.fetch_add(1, Ordering::Relaxed);
         let calls = Arc::new(AtomicU64::new(0));
 
@@ -17654,8 +17820,9 @@ mod gap04_tests {
         let mut handles = Vec::new();
         for _ in 0..4 {
             let calls_c = Arc::clone(&calls);
+            let reg_c = Arc::clone(&reg);
             handles.push(std::thread::spawn(move || {
-                reg.resolve_or_compute_with_timeout(
+                reg_c.resolve_or_compute_with_timeout(
                     gid,
                     "main::IsA",
                     "main::IsA",
@@ -17678,8 +17845,9 @@ mod gap04_tests {
         // 2. Disjoint prop (`InQuick`) is NOT blocked by slow prop (`InLongSleep`).
         let started = Arc::new((Mutex::new(false), Condvar::new()));
         let started_c = Arc::clone(&started);
+        let reg_slow = Arc::clone(&reg);
         let slow = std::thread::spawn(move || {
-            reg.resolve_or_compute_with_timeout(
+            reg_slow.resolve_or_compute_with_timeout(
                 gid,
                 "main::InLongSleep",
                 "InLongSleep",
@@ -18033,8 +18201,11 @@ mod gap04_tests {
         );
 
         // Deferred forward-reference uses package-qualified name (`main::IsOverflow`)
-        let gid = current_thread_group_id(&vm);
-        user_prop_cache().mark_deferred(gid, "main::IsOverflow");
+        {
+            let rt = vm_thread_runtime(&mut vm);
+            let gid = rt.group_id;
+            rt.user_prop_registry.mark_deferred(gid, "main::IsOverflow");
+        }
         let ov_def_err =
             expand_user_props(&mut vm, "\\p{IsOverflow}", false, SymId::MAIN).unwrap_err();
         assert!(
@@ -18071,15 +18242,18 @@ mod gap04_tests {
     #[test]
     fn expand_user_props_concurrent_nonblocking_and_timeout() {
         ensure_hooks();
-        let gid = NEXT_THREAD_GROUP_ID.fetch_add(1, Ordering::Relaxed);
+        let shared_rt = VmThreadRuntime::new_root();
+        let gid = shared_rt.group_id;
+        let reg = Arc::clone(&shared_rt.user_prop_registry);
         let started = Arc::new((Mutex::new(false), Condvar::new()));
         let started_c = Arc::clone(&started);
+        let rt1 = shared_rt.clone();
 
         // Thread 1 holds `main::InLongSleep` in `Defining` state via `expand_user_props`
         // (simulated by holding the shared registry slot while a second VM in the same thread group runs).
         let slow_thr = std::thread::spawn(move || {
             let mut vm1 = crate::Vm::new();
-            set_vm_thread_group_id(&vm1, gid);
+            *vm1.ext_state_mut::<Option<VmThreadRuntime>>(EXT_KEY_THREAD_RUNTIME) = Some(rt1);
             vm1.run_source(
                 r#"
                 sub InLongSleep {
@@ -18095,9 +18269,7 @@ mod gap04_tests {
                 *g = true;
                 started_c.1.notify_all();
             }
-            let r = expand_user_props(&mut vm1, "\\p{InLongSleep}", false, SymId::MAIN);
-            clear_vm_thread_group_id(&vm1);
-            r
+            expand_user_props(&mut vm1, "\\p{InLongSleep}", false, SymId::MAIN)
         });
 
         {
@@ -18110,7 +18282,7 @@ mod gap04_tests {
 
         // Thread 2 expands `InQuick` in the same thread group: must NOT block on `InLongSleep`.
         let mut vm2 = crate::Vm::new();
-        set_vm_thread_group_id(&vm2, gid);
+        *vm2.ext_state_mut::<Option<VmThreadRuntime>>(EXT_KEY_THREAD_RUNTIME) = Some(shared_rt);
         vm2.run_source(r#"sub InQuick { return "0043"; }"#, "-e").unwrap();
         let t0 = Instant::now();
         let quick = expand_user_props(&mut vm2, "\\p{InQuick}", false, SymId::MAIN)
@@ -18120,7 +18292,7 @@ mod gap04_tests {
         assert!(t0.elapsed() < Duration::from_millis(150));
 
         // Timeout check against the same `InLongSleep` entry while still defining.
-        let timeout_err = user_prop_cache()
+        let timeout_err = reg
             .resolve_or_compute_with_timeout(
                 gid,
                 "main::InLongSleep",
@@ -18137,7 +18309,6 @@ mod gap04_tests {
             timeout_err
         );
 
-        clear_vm_thread_group_id(&vm2);
         let slow_res = slow_thr.join().unwrap().unwrap().unwrap();
         assert_eq!(slow_res, "[\\x{0042}]");
     }
