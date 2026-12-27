@@ -1,0 +1,101 @@
+name: Security & Formal Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-formal-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  security-parity:
+    name: Security Parity & Zero-JIT Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run security & security_parity integration tests
+        run: |
+          cargo test --test security
+          cargo test --test security_parity
+          cargo test --test unit_core
+          cargo test --test memory_leaks
+      - name: Verify default release build has zero JIT/RWX code
+        run: |
+          cargo build --release
+          if nm target/release/perlrs 2>/dev/null | grep -E 'emit_mmap_exec|jit_compile|FloatForLoop'; then
+            echo "ERROR: JIT symbols found in default zero-JIT release build" >&2
+            exit 1
+          fi
+      - name: Verify opt-in JIT build and hardened unwind profile
+        run: |
+          cargo build --release --features jit
+          cargo build --profile hardened
+
+  miri:
+    name: Miri UB Check (Core TCB + Host WASM ABI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Miri on perlrs-core (value, gc) and host wasm C-ABI tests
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          cargo +nightly miri test -p perlrs-core --lib -- value gc
+          cargo +nightly miri test --lib wasm
+
+  z3-jit-tv:
+    name: Z3 ARM64 JIT Translation Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install z3-solver and run ARM64 JIT SMT proofs
+        run: |
+          python3 -m pip install --upgrade pip z3-solver
+          python3 proofs/z3/jit_arm64_tv.py
+
+  kani:
+    name: Kani Bounded Model Checking
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Kani and verify TCB harnesses
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+          kani proofs/kani/value_nanbox.rs
+          kani proofs/kani/gc_hash_bounds.rs
+          kani proofs/kani/ipc_bounds.rs
+
+  supply-chain:
+    name: Supply Chain Audit (cargo deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

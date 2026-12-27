@@ -22,6 +22,10 @@ crate-type = ["cdylib", "rlib"]
 name = "perlrs"
 path = "src/main.rs"
 
+[features]
+default = []
+jit = ["perlrs-core/jit"]
+
 [dependencies]
 perlrs-frontend = { path = "crates/perlrs-frontend" }
 perlrs-sys = { path = "crates/perlrs-sys" }
@@ -30,7 +34,6 @@ perlrs-compiler = { path = "crates/perlrs-compiler" }
 perlrs-vm = { path = "crates/perlrs-vm" }
 perlrs-vm-hot = { path = "crates/perlrs-vm-hot" }
 regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-backtrack", "perf-onepass"] }
-rustc-hash = "2"
 memchr = "2"
 
 [profile.release]
@@ -39,6 +42,10 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[profile.hardened]
+inherits = "release"
+panic = "unwind"
 
 [profile.release.package.perlrs-core]
 opt-level = 2
@@ -56,9 +63,6 @@ opt-level = "s"
 opt-level = "s"
 
 [profile.release.package.memchr]
-opt-level = 2
-
-[profile.release.package.rustc-hash]
 opt-level = 2
 
 [profile.release.package.perlrs-frontend]

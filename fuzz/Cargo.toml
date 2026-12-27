@@ -1,0 +1,19 @@
+[package]
+name = "perlrs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+perlrs = { path = ".." }
+
+[[bin]]
+name = "diff_perl5"
+path = "fuzz_targets/diff_perl5.rs"
+test = false
+doc = false
+bench = false

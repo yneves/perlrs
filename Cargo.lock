@@ -12,6 +12,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -29,7 +35,6 @@ dependencies = [
  "perlrs-vm",
  "perlrs-vm-hot",
  "regex",
- "rustc-hash",
 ]
 
 [[package]]
@@ -38,7 +43,6 @@ version = "0.4.0"
 dependencies = [
  "perlrs-core",
  "perlrs-frontend",
- "rustc-hash",
 ]
 
 [[package]]
@@ -50,15 +54,11 @@ dependencies = [
  "perlrs-regex-vm",
  "perlrs-sys",
  "regex",
- "rustc-hash",
 ]
 
 [[package]]
 name = "perlrs-frontend"
 version = "0.4.0"
-dependencies = [
- "rustc-hash",
-]
 
 [[package]]
 name = "perlrs-regex-vm"
@@ -67,12 +67,14 @@ dependencies = [
  "memchr",
  "perlrs-frontend",
  "regex",
- "rustc-hash",
 ]
 
 [[package]]
 name = "perlrs-sys"
 version = "0.4.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "perlrs-vm"
@@ -84,7 +86,6 @@ dependencies = [
  "perlrs-frontend",
  "perlrs-sys",
  "regex",
- "rustc-hash",
 ]
 
 [[package]]
@@ -97,7 +98,6 @@ dependencies = [
  "perlrs-frontend",
  "perlrs-vm",
  "regex",
- "rustc-hash",
 ]
 
 [[package]]
@@ -128,9 +128,3 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
-
-[[package]]
-name = "rustc-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
