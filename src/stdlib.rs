@@ -4283,7 +4283,7 @@ fn push_i64_dec(n: i64, out: &mut String) {
         pos -= 1;
         buf[pos] = b'-';
     }
-    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[pos..20]) });
+    out.push_str(std::str::from_utf8(&buf[pos..20]).unwrap_or(""));
 }
 
 fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool, depth: usize) {
@@ -4292,8 +4292,8 @@ fn write_json(vm: &Vm, v: Value, out: &mut String, canonical: bool, pretty: bool
         return;
     }
     if let Some((b, l)) = v.as_small_str() {
-        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
-        write_json_str(s, out);
+        let s = String::from_utf8_lossy(&b[..l]);
+        write_json_str(&s, out);
         return;
     }
     if let Some(i) = v.as_inline_int() {
@@ -4407,15 +4407,9 @@ fn write_json_str(s: &str, out: &mut String) {
                 0x0c => out.push_str("\\f"),
                 other => {
                     const HEX: &[u8; 16] = b"0123456789abcdef";
-                    let esc = [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[(other >> 4) as usize],
-                        HEX[(other & 0x0f) as usize],
-                    ];
-                    out.push_str(unsafe { std::str::from_utf8_unchecked(&esc) });
+                    out.push_str("\\u00");
+                    out.push(HEX[(other >> 4) as usize] as char);
+                    out.push(HEX[(other & 0x0f) as usize] as char);
                 }
             }
             last = i + 1;
@@ -4951,7 +4945,7 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize) {
         return;
     }
     if let Some((b, l)) = v.as_small_str() {
-        let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+        let s = String::from_utf8_lossy(&b[..l]);
         out.push('\'');
         out.push_str(&s.replace('\\', "\\\\").replace('\'', "\\'"));
         out.push('\'');
@@ -6831,32 +6825,101 @@ fn devel_peek_dump(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 
 #[cold]
 #[inline(never)]
+fn temp_entropy_hex() -> String {
+    let mut bytes = [0u8; 16];
+    let mut got_os_rand = false;
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut bytes).is_ok() {
+                got_os_rand = true;
+            }
+        }
+    }
+    if !got_os_rand {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher as _, Hasher as _};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id() as u64;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u64(pid);
+        h1.write_u64(nanos);
+        h1.write_u64(seq);
+        let a = h1.finish();
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(a);
+        h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        h2.write_u64(nanos ^ pid);
+        let b = h2.finish();
+        bytes[..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..].copy_from_slice(&b.to_le_bytes());
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
 fn file_temp_tempdir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let pid = std::process::id();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("perlrs_tmp_{}_{}", pid, seq));
-    let _ = std::fs::create_dir_all(&dir);
-    let s = dir.to_string_lossy().into_owned();
-    Ok(vm.heap.alloc_str(s))
+    let base = std::env::temp_dir();
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for _ in 0..64 {
+        let dir = base.join(format!("perlrs_tmp_{}", temp_entropy_hex()));
+        match builder.create(&dir) {
+            Ok(()) => {
+                let s = dir.to_string_lossy().into_owned();
+                return Ok(vm.heap.alloc_str(s));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("File::Temp::tempdir failed: {}", e)),
+        }
+    }
+    Err("File::Temp::tempdir failed: could not allocate unique directory after 64 attempts".to_owned())
 }
 
 #[cold]
 #[inline(never)]
 fn file_temp_tempfile(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let pid = std::process::id();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("perlrs_tmpf_{}_{}", pid, seq));
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| format!("File::Temp::tempfile failed: {}", e))?;
+    let base = std::env::temp_dir();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut created = None;
+    for _ in 0..64 {
+        let path = base.join(format!("perlrs_tmpf_{}", temp_entropy_hex()));
+        match opts.open(&path) {
+            Ok(f) => {
+                created = Some((f, path));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("File::Temp::tempfile failed: {}", e)),
+        }
+    }
+    let (f, path) = created.ok_or_else(|| {
+        "File::Temp::tempfile failed: could not allocate unique file after 64 attempts".to_owned()
+    })?;
     let pstr = path.to_string_lossy().into_owned();
     let io_id = vm.heap.alloc(HeapObj::Io(Box::new(IoObj::from_file(f, pstr.clone(), "+>".to_owned()))));
     let fh_val = Value::from_heap(io_id);
