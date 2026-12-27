@@ -1,43 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T19:18:18.227Z",
-  "seq": 450,
-  "clearances": [
-    {
-      "id": "clr-0901a3b99786",
-      "flightId": "land-docs-governance",
-      "flightName": "land-docs-governance",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".github/workflows/ci.yml",
-        "AGENTS.md",
-        "CONTRIBUTING.md",
-        "README.md",
-        "SECURITY.md",
-        "docs/README.md",
-        "docs/architecture",
-        "docs/code",
-        "docs/guides",
-        "docs/iso",
-        "docs/spec",
-        "fbw/repo.map.fbw",
-        "scripts/check-docs.mjs",
-        "scripts/verify-iso.sh"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T19:18:18.227Z",
-      "initialAcquiredAtMs": 1798399098227,
-      "renewCount": 0,
-      "ownerPid": 41645,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T19:23:18.227Z",
-      "expiresAtMs": 1798399398227,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T19:18:47.889Z",
+  "seq": 451,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -976,6 +942,30 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-r4-g5-g8-g9 landed 539f4066 touching zones [src/builtins.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-56638a25a2",
+      "ts": "2026-12-27T19:18:47.889Z",
+      "kind": "LANDED",
+      "flightId": "land-docs-governance",
+      "headSha": "72a24ce666973bd977d6e0b95f529c404e617f70",
+      "zones": [
+        ".github/workflows/ci.yml",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "README.md",
+        "SECURITY.md",
+        "docs/README.md",
+        "docs/architecture",
+        "docs/code",
+        "docs/guides",
+        "docs/iso",
+        "docs/spec",
+        "fbw/repo.map.fbw",
+        "scripts/check-docs.mjs",
+        "scripts/verify-iso.sh"
+      ],
+      "summary": "Flight land-docs-governance landed 72a24ce6 touching zones [.github/workflows/ci.yml, AGENTS.md, CONTRIBUTING.md, README.md, SECURITY.md, docs/README.md, docs/architecture, docs/code, docs/guides, docs/iso, docs/spec, fbw/repo.map.fbw, scripts/check-docs.mjs, scripts/verify-iso.sh]"
     }
   ],
   "waiters": []
