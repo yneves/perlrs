@@ -174,7 +174,7 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn blessed(&self) -> Option<SymId> {
         if self.blessed_raw == u32::MAX {
             None
@@ -184,7 +184,7 @@ impl ObjHeader {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_blessed(&mut self, pkg: Option<SymId>) {
         self.blessed_raw = match pkg {
             Some(sym) => sym.0,
@@ -2250,7 +2250,7 @@ pub struct SmallKeyMap {
 
 impl SmallKeyMap {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn with_capacity(cap: usize) -> Self {
         let p = cap.max(8).next_power_of_two();
         Self {
@@ -2262,13 +2262,13 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -2302,7 +2302,7 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get(&self, k: &Value) -> Option<&Value> {
         let mut i = self.hash_idx(*k);
         loop {
@@ -2318,7 +2318,7 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_mut(&mut self, k: &Value) -> Option<&mut Value> {
         let mut i = self.hash_idx(*k);
         loop {
@@ -2356,7 +2356,7 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert(&mut self, k: Value, v: Value) -> Option<Value> {
         let mut i = self.hash_idx(k);
         loop {
@@ -2377,7 +2377,7 @@ impl SmallKeyMap {
     /// Single-probe increment/insert for `SmallKeyMap` (ZERO redundant re-hash on insert,
     /// grow check only on new-key insertion!). Returns old inline-int `Value` on success, `Value::UNDEF` on fallback.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_int(&mut self, kv: Value, delta: i64) -> Value {
         let mut i = self.hash_idx(kv);
         loop {
@@ -2439,19 +2439,19 @@ impl SmallKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn iter(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
         self.slots.iter().copied().filter(|e| !e.0.is_undef())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn keys(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| !e.0.is_undef()).map(|e| e.0)
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| !e.0.is_undef()).map(|e| e.1)
     }
@@ -2577,7 +2577,7 @@ pub struct MedKeyMap {
 
 impl MedKeyMap {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn with_capacity(cap: usize) -> Self {
         let p = cap.max(8).next_power_of_two();
         Self {
@@ -2590,13 +2590,13 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -2634,7 +2634,7 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get(&self, k: MedKey) -> Option<&Value> {
         let mut i = self.hash_idx_key(k);
         loop {
@@ -2651,7 +2651,7 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_mut(&mut self, k: MedKey) -> Option<&mut Value> {
         let mru = self.last_idx.get();
         let mru_hit = unsafe { self.slots.get_unchecked(mru).key == k };
@@ -2701,7 +2701,7 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert(&mut self, k: MedKey, v: Value) -> Option<Value> {
         let mru = self.last_idx.get();
         {
@@ -2793,7 +2793,7 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn iter(&self) -> impl Iterator<Item = (MedKey, Value)> + '_ {
         self.slots
             .iter()
@@ -2802,7 +2802,7 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn keys(&self) -> impl Iterator<Item = MedKey> + '_ {
         self.slots
             .iter()
@@ -2811,7 +2811,7 @@ impl MedKeyMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| e.key[0] != 0).map(|e| e.val)
     }
@@ -3016,7 +3016,7 @@ pub struct ArenaStrMap {
 
 impl ArenaStrMap {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn with_capacity(cap: usize) -> Self {
         let p = cap.max(8).next_power_of_two();
         Self {
@@ -3030,13 +3030,13 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -3132,7 +3132,7 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get(&self, k: &str) -> Option<&Value> {
         let kb = k.as_bytes();
         let h32 = hash_bytes_fast32(kb);
@@ -3150,7 +3150,7 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_mut(&mut self, k: &str) -> Option<&mut Value> {
         let kb = k.as_bytes();
         let h32 = hash_bytes_fast32(kb);
@@ -3191,7 +3191,7 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert(&mut self, k: &str, v: Value) -> Option<Value> {
         let kb = k.as_bytes();
         let h32 = hash_bytes_fast32(kb);
@@ -3287,7 +3287,7 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn iter(&self) -> impl Iterator<Item = (&str, Value)> + '_ {
         self.slots.iter().filter(|e| e.hash32 != 0).map(|e| {
             let (s, _) = unsafe { arena_entry_parts(&self.arena, e.off) };
@@ -3296,7 +3296,7 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
         self.slots.iter().filter(|e| e.hash32 != 0).map(|e| {
             unsafe { arena_entry_parts(&self.arena, e.off).0 }
@@ -3304,7 +3304,7 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.slots.iter().filter(|e| e.hash32 != 0).map(|e| e.val)
     }
@@ -3477,7 +3477,7 @@ fn ensure_hash_seed_config_cold() {
 }
 
 #[inline]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
 fn active_iter_seed() -> Option<u64> {
     if !HASH_SEED_CONFIGURED.load(Ordering::Acquire) {
         ensure_hash_seed_config_cold();
@@ -3600,7 +3600,7 @@ pub enum PerlHash {
 
 impl Default for PerlHash {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn default() -> Self {
         Self::new()
     }
@@ -3608,7 +3608,7 @@ impl Default for PerlHash {
 
 impl PerlHash {
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub const fn new() -> Self {
         PerlHash::Small {
             entries: [(Value::UNDEF, Value::UNDEF); 4],
@@ -3687,7 +3687,7 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn with_capacity(cap: usize) -> Self {
         if cap <= 4 {
             Self::new()
@@ -3697,7 +3697,7 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn len(&self) -> usize {
         match self {
             PerlHash::Small { len, .. } => *len as usize,
@@ -3708,13 +3708,13 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_str(&self, key: &str) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3740,7 +3740,7 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3766,14 +3766,14 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn contains_key(&self, key: &str) -> bool {
         self.get_str(key).is_some()
     }
 
     /// Fast lookup by `Value` key when caller already has a `TAG_SSTR` or string value.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_by_val(&self, kv: Value, key_fallback: &str) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3818,7 +3818,7 @@ impl PerlHash {
 
     /// Insert using a `String` key, updating existing keys in place without allocating.
     /// Returns the replaced old value (if any) for the caller to release.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert(&mut self, key: String, val: Value) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3923,7 +3923,7 @@ impl PerlHash {
 
     /// Ultra-fast insert when key is already a 6-byte `TAG_SSTR` (zero byte copy, zero re-pack).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert_small_key(&mut self, kv: Value, val: Value) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -3965,7 +3965,7 @@ impl PerlHash {
 
     /// Fast insert taking borrowed `&str` — ZERO `String` allocation on update or <= 15B key!
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn insert_borrowed(&mut self, key: &str, val: Value) -> Option<Value> {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4025,7 +4025,7 @@ impl PerlHash {
 
     /// Fast lookup by already-packed `MedKey` (`<= 15` bytes).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn get_med_key(&self, mk: MedKey) -> Option<Value> {
         match self {
             PerlHash::MedKeys(m) => m.get(mk).copied(),
@@ -4212,7 +4212,7 @@ impl PerlHash {
     /// Fast single-lookup integer increment/decrement (`$h{$k}++`, `$_[0]->{n}++`)!
     /// Returns old inline-int `Value` on success (`Value::ZERO` if inserted/undef), or `Value::UNDEF` on fallback.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn try_inc_int(&mut self, key_val: Value, key_str: Option<&str>, delta: i64) -> Value {
         if key_val.is_small_str() {
             return self.try_inc_small_key(key_val, delta);
@@ -4585,7 +4585,7 @@ impl PerlHash {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn for_each_child(&self, mut f: impl FnMut(GcId)) {
         match self {
             PerlHash::Small { entries, len } => {
@@ -4726,7 +4726,7 @@ impl HeapObj {
         )
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn for_each_child(&self, mut f: impl FnMut(GcId)) {
         match self {
             HeapObj::ScalarCell(v) => {
@@ -4794,7 +4794,7 @@ impl HeapObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn reftype_str(&self) -> &'static str {
         match self {
             HeapObj::Str(_) | HeapObj::DualVar { .. } | HeapObj::BigInt(_) | HeapObj::ScalarCell(_) => "SCALAR",
@@ -4915,7 +4915,7 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn take_gcid_vec(&mut self, cap: usize) -> Vec<GcId> {
         if let Some(mut v) = self.free_gcid_vecs.pop() {
             v.clear();
@@ -4963,7 +4963,7 @@ impl Heap {
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn resolve_blessed_id_and_pkg(&self, inv: Value) -> Option<(GcId, SymId)> {
         let id = inv.as_heap()?;
         let slot = self.slots.get(id.0 as usize)?.as_ref()?;
@@ -5054,7 +5054,7 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn resolve_hash_id(&self, id: GcId) -> Option<GcId> {
         match self.slots.get(id.0 as usize)?.as_ref()? {
             Slot { obj: HeapObj::Hash(_), .. } => Some(id),
@@ -5070,7 +5070,7 @@ impl Heap {
     }
 
     #[inline(always)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn resolve_hash_mut(&mut self, id: GcId) -> Option<&mut PerlHash> {
         let len = self.slots.len();
         let idx = id.0 as usize;
@@ -5244,7 +5244,7 @@ impl Heap {
 
     /// Allocate a `{ ... }` hash owned directly by its `Ref` with `rc = 1` (zero bounce, zero false purple root!).
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     pub fn alloc_hash_ref(&mut self, hash: PerlHash) -> Value {
         if self.free_list.len() >= 2 {
             let hidx = self.free_list.pop().unwrap();
@@ -5352,7 +5352,7 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_alive_gen(&self, id: GcId, gen: u32) -> bool {
         if let Some(Some(slot)) = self.slots.get(id.0 as usize) {
             slot.header.gen == gen
@@ -5362,7 +5362,7 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn gen_of(&self, id: GcId) -> u32 {
         self.slots
             .get(id.0 as usize)
@@ -5705,13 +5705,13 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn blessed(&self, id: GcId) -> Option<SymId> {
         self.slot(id).and_then(|s| s.header.blessed())
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_blessed(&mut self, id: GcId, pkg: Option<SymId>) {
         if let Some(slot) = self.slot_mut(id) {
             slot.header.set_blessed(pkg);
@@ -5741,7 +5741,7 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn reftype_str(&self, id: GcId) -> &'static str {
         let Some(slot) = self.slot(id) else {
             return "SCALAR";
@@ -5768,7 +5768,7 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn reftype_scalar_inner(&self, inner: Value) -> &'static str {
         if let Some(inner_id) = inner.as_heap() {
             if let Some(islot) = self.slot(inner_id) {
