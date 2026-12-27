@@ -1,38 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:18:11.880Z",
-  "seq": 329,
-  "clearances": [
-    {
-      "id": "clr-0a8f2a41c1d5",
-      "flightId": "land-research-web-v2",
-      "flightName": "land-research-web-v2",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "research/REDACTION_AUDIT.md",
-        "research/data",
-        "research/paper.md",
-        "research/report.md",
-        "research/scripts/build_corpus.py",
-        "web/app.js",
-        "web/data/research.json",
-        "web/index.html",
-        "web/style.css"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:18:11.880Z",
-      "initialAcquiredAtMs": 1798388291880,
-      "renewCount": 0,
-      "ownerPid": 38930,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:23:11.880Z",
-      "expiresAtMs": 1798388591880,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T16:19:00.427Z",
+  "seq": 330,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -700,6 +671,25 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-r2-vmhot-cold-budget landed 3a404f29 touching zones [src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-0e75d05341",
+      "ts": "2026-12-27T16:19:00.427Z",
+      "kind": "LANDED",
+      "flightId": "land-research-web-v2",
+      "headSha": "761bf9e99b41a30d96b18f5964ddee00bb09cde5",
+      "zones": [
+        "research/REDACTION_AUDIT.md",
+        "research/data",
+        "research/paper.md",
+        "research/report.md",
+        "research/scripts/build_corpus.py",
+        "web/app.js",
+        "web/data/research.json",
+        "web/index.html",
+        "web/style.css"
+      ],
+      "summary": "Flight land-research-web-v2 landed 761bf9e9 touching zones [research/REDACTION_AUDIT.md, research/data, research/paper.md, research/report.md, research/scripts/build_corpus.py, web/app.js, web/data/research.json, web/index.html, web/style.css]"
     }
   ],
   "waiters": []
