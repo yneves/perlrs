@@ -1,42 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:26:58.179Z",
-  "seq": 383,
-  "clearances": [
-    {
-      "id": "clr-f0b28fb2aec5",
-      "flightId": "land-repo-structure-tidy",
-      "flightName": "land-repo-structure-tidy",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".gitignore",
-        ".spec",
-        "README.md",
-        "build.rs",
-        "docs/iso",
-        "docs/security/tasks.jsonl",
-        "fbw/repo.map.fbw",
-        "macos.order",
-        "scripts/macos.order",
-        "scripts/verify-wasm",
-        "scripts/verify-wasm.sh",
-        "tools",
-        "web/index.html"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T17:26:58.179Z",
-      "initialAcquiredAtMs": 1798392418179,
-      "renewCount": 0,
-      "ownerPid": 76108,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T17:31:58.179Z",
-      "expiresAtMs": 1798392718179,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T17:27:26.329Z",
+  "seq": 384,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -851,6 +818,29 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-r5-g9-g10 landed 52c08cbb touching zones [src/cli.rs, src/gc.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-cbdf832116",
+      "ts": "2026-12-27T17:27:26.329Z",
+      "kind": "LANDED",
+      "flightId": "land-repo-structure-tidy",
+      "headSha": "c8a8b0d40dff375d09401669bfb8f0029dac0c5d",
+      "zones": [
+        ".gitignore",
+        ".spec",
+        "README.md",
+        "build.rs",
+        "docs/iso",
+        "docs/security/tasks.jsonl",
+        "fbw/repo.map.fbw",
+        "macos.order",
+        "scripts/macos.order",
+        "scripts/verify-wasm",
+        "scripts/verify-wasm.sh",
+        "tools",
+        "web/index.html"
+      ],
+      "summary": "Flight land-repo-structure-tidy landed c8a8b0d4 touching zones [.gitignore, .spec, README.md, build.rs, docs/iso, docs/security/tasks.jsonl, fbw/repo.map.fbw, macos.order, scripts/macos.order, scripts/verify-wasm, scripts/verify-wasm.sh, tools, web/index.html]"
     }
   ],
   "waiters": []
