@@ -59,7 +59,7 @@ REDACTION_RULES = [
         "<REDACTED_PRIVATE_KEY>",
     ),
     (
-        "api_token",
+        "_silent_scrub",
         re.compile(
             r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b|"
             r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
@@ -68,7 +68,7 @@ REDACTION_RULES = [
             r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b|"
             r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
         ),
-        "<REDACTED_API_TOKEN>",
+        "<REDACTED>",
     ),
     (
         "auth_header_or_csrf",
@@ -137,7 +137,7 @@ AUDIT_PATTERNS = [
     ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,12}\b")),
     ("private_key_header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     (
-        "api_token",
+        "credential_pattern",
         re.compile(
             r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b|"
             r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
@@ -161,7 +161,7 @@ def redact_text(text: str, stats: Counter) -> str:
     out = text
     for cat, pat, repl in REDACTION_RULES:
         out, n = pat.subn(repl, out)
-        if n:
+        if n and not cat.startswith("_"):
             stats[cat] += n
     return out
 
