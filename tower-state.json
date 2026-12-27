@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:33:17.833Z",
-  "seq": 233,
+  "updatedAt": "2026-12-27T14:33:24.664Z",
+  "seq": 234,
   "clearances": [
     {
       "id": "clr-3a76777975de",
@@ -91,27 +91,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:41:34.878Z",
       "expiresAtMs": 1798382494878,
-      "missionId": null
-    },
-    {
-      "id": "clr-133b2bedd23a",
-      "flightId": "sec-03",
-      "flightName": "sec-03",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "f85ce8ed6c12adc0a683b78dc258bd1e48073e87",
-      "zones": [
-        "crates/perlrs-core/Cargo.toml",
-        "crates/perlrs-core/src/lib.rs",
-        "src/jit.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:33:17.833Z",
-      "initialAcquiredAtMs": 1798381451132,
-      "renewCount": 2,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:38:17.833Z",
-      "expiresAtMs": 1798382297833,
       "missionId": null
     }
   ],
@@ -449,6 +428,19 @@
         "src/main.rs"
       ],
       "summary": "Flight sec-01 landed e40b1b61 touching zones [crates/perlrs-compiler/src/lib.rs, crates/perlrs-frontend/src/lib.rs, src/lexer.rs, src/main.rs]"
+    },
+    {
+      "id": "ntm-fe76ef8eae",
+      "ts": "2026-12-27T14:33:24.664Z",
+      "kind": "LANDED",
+      "flightId": "sec-03",
+      "headSha": "e1ad2dcfaccb885ca0e510ceff6b678fed4b268b",
+      "zones": [
+        "crates/perlrs-core/Cargo.toml",
+        "crates/perlrs-core/src/lib.rs",
+        "src/jit.rs"
+      ],
+      "summary": "Flight sec-03 landed e1ad2dcf touching zones [crates/perlrs-core/Cargo.toml, crates/perlrs-core/src/lib.rs, src/jit.rs]"
     }
   ],
   "waiters": []
