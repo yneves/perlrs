@@ -1,9 +1,41 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:24:45.364Z",
-  "seq": 381,
-  "clearances": [],
+  "updatedAt": "2026-12-27T17:26:01.712Z",
+  "seq": 382,
+  "clearances": [
+    {
+      "id": "clr-c458ede3af77",
+      "flightId": "repo-structure-tidy",
+      "flightName": "repo-structure-tidy",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".gitignore",
+        ".spec",
+        "README.md",
+        "build.rs",
+        "docs/iso",
+        "docs/security/tasks.jsonl",
+        "fbw/repo.map.fbw",
+        "macos.order",
+        "scripts/macos.order",
+        "scripts/verify-wasm",
+        "scripts/verify-wasm.sh",
+        "tools",
+        "web/index.html"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T17:26:01.712Z",
+      "initialAcquiredAtMs": 1798392361712,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T17:31:01.712Z",
+      "expiresAtMs": 1798392661712,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
