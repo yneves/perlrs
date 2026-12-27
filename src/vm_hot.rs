@@ -1980,6 +1980,7 @@ impl VmHotExt for Vm {
                                     self.last_paren_cell,
                                     self.caret_n_cell,
                                     self.capture_arr_id,
+                                    bytes_capture_locs,
                                 ) {
                                     let slot = &mut regs[dst as usize];
                                     let old = *slot;
@@ -10841,6 +10842,16 @@ fn fast_match_regex_op(
     ascii_str_cache: &mut Option<(GcId, u32, usize)>,
     bytes_capture_locs: &mut Option<(usize, regex::bytes::CaptureLocations)>,
 ) -> Option<Value> {
+    if !rx.flags.global
+        && !rx.flags.match_once
+        && !rx.flags.preserve_match
+        && !rx.flags.keep_pos
+        && !rx.has_code_eval()
+        && !rx.pattern.contains("(*")
+        && fast_start_first_bytes_reject(rx, regs[target as usize], heap)
+    {
+        return Some(if negated { Value::ONE } else { Value::FALSE });
+    }
     if rx.flags.global && !rx.capture_names.iter().any(|n| n.is_some()) {
         if !rx.flags.keep_pos {
             if let RegexBackend::BytesFast { re, .. } = &rx.backend {
@@ -11922,6 +11933,7 @@ fn try_fast_match_regex_with_vars(
     last_paren_cell: GcId,
     caret_n_cell: GcId,
     capture_arr_id: GcId,
+    bytes_capture_locs: &mut Option<(usize, regex::bytes::CaptureLocations)>,
 ) -> Option<Value> {
     let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) else {
         return None;
@@ -11936,6 +11948,53 @@ fn try_fast_match_regex_with_vars(
     }
     if !rx.flags.global && fast_start_first_bytes_reject(rx, regs[target as usize], heap) {
         return Some(if negated { Value::ONE } else { Value::FALSE });
+    }
+    let is_space_only = !rx.flags.global
+        && !rx.flags.multiline
+        && !rx.flags.extended
+        && !rx.flags.is_locale()
+        && rx.pattern == r"^\s*$";
+    if is_space_only {
+        let tv = regs[target as usize];
+        let mut sbuf = [0u8; 8];
+        let s_opt: Option<&str> = if let Some((b, l)) = tv.as_small_str() {
+            sbuf[..l].copy_from_slice(&b[..l]);
+            Some(unsafe { std::str::from_utf8_unchecked(&sbuf[..l]) })
+        } else if let Some(id) = tv.as_heap() {
+            match heap.get(id) {
+                Some(HeapObj::Str(s)) => Some(s.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(text) = s_opt {
+            let bytes = text.as_bytes();
+            let is_ascii = if tv.is_small_str() {
+                text.is_ascii()
+            } else if let Some(sid) = tv.as_heap() {
+                let sgen = heap.slot_gen(sid);
+                let slen = bytes.len();
+                if *ascii_str_cache == Some((sid, sgen, slen)) {
+                    true
+                } else if text.is_ascii() {
+                    *ascii_str_cache = Some((sid, sgen, slen));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_ascii {
+                let all_ws = bytes
+                    .iter()
+                    .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'));
+                if !all_ws {
+                    return Some(if negated { Value::ONE } else { Value::FALSE });
+                }
+            }
+        }
     }
     let scope_already_saved = (frames.len() <= 1 && local_marks_len == 0)
         || (((frames.len() << 16) | local_marks_len) <= match_saved_depth);
@@ -12017,6 +12076,188 @@ fn try_fast_match_regex_with_vars(
                 } else {
                     Value::FALSE
                 });
+            }
+        } else if is_space_only
+            && last_paren_cell == GcId(u32::MAX)
+            && caret_n_cell == GcId(u32::MAX)
+            && capture_arr_id == GcId(u32::MAX)
+        {
+            let tv = regs[target as usize];
+            let mut sbuf = [0u8; 8];
+            let s_opt: Option<&str> = if let Some((b, l)) = tv.as_small_str() {
+                sbuf[..l].copy_from_slice(&b[..l]);
+                Some(unsafe { std::str::from_utf8_unchecked(&sbuf[..l]) })
+            } else if let Some(id) = tv.as_heap() {
+                match heap.get(id) {
+                    Some(HeapObj::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(text) = s_opt {
+                let bytes = text.as_bytes();
+                let is_ascii = if tv.is_small_str() {
+                    text.is_ascii()
+                } else if let Some(sid) = tv.as_heap() {
+                    let sgen = heap.slot_gen(sid);
+                    *ascii_str_cache == Some((sid, sgen, bytes.len()))
+                } else {
+                    false
+                };
+                if is_ascii
+                    && bytes
+                        .iter()
+                        .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'))
+                {
+                    let blen = bytes.len();
+                    *last_dyn_match_site = None;
+                    if let Some(ref mut pm) = *pending_match_vars {
+                        if pm.text_val != tv {
+                            let prev = pm.text_val;
+                            if tv.is_heap() {
+                                heap.retain(tv);
+                            }
+                            pm.text_val = tv;
+                            if prev.is_heap() {
+                                heap.release(prev);
+                            }
+                        }
+                        pm.full_span = (0, blen);
+                        pm.cap_spans.clear();
+                        pm.preserve_match = false;
+                    } else {
+                        if tv.is_heap() {
+                            heap.retain(tv);
+                        }
+                        *pending_match_vars = Some(crate::vm::PendingMatchVars {
+                            text_val: tv,
+                            full_span: (0, blen),
+                            cap_spans: Vec::new(),
+                            preserve_match: false,
+                        });
+                    }
+                    if last_captures.len > 0 {
+                        last_captures.clear();
+                    }
+                    if !last_successful_regex.as_ref().is_some_and(|p| Rc::ptr_eq(p, rx)) {
+                        *last_successful_regex = Some(Rc::clone(rx));
+                    }
+                    return Some(if !negated { Value::ONE } else { Value::FALSE });
+                }
+            }
+        } else if last_paren_cell == GcId(u32::MAX)
+            && caret_n_cell == GcId(u32::MAX)
+            && capture_arr_id == GcId(u32::MAX)
+            && rx.capture_names.iter().all(|n| n.is_none())
+        {
+            let tv = regs[target as usize];
+            let mut sbuf = [0u8; 8];
+            let s_opt: Option<&str> = if let Some((b, l)) = tv.as_small_str() {
+                sbuf[..l].copy_from_slice(&b[..l]);
+                Some(unsafe { std::str::from_utf8_unchecked(&sbuf[..l]) })
+            } else if let Some(id) = tv.as_heap() {
+                match heap.get(id) {
+                    Some(HeapObj::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(text) = s_opt {
+                let bytes = text.as_bytes();
+                let is_trailing_nl = matches!(&rx.backend, RegexBackend::FastTrailingNl { .. });
+                let bytes_re_opt = if is_trailing_nl && bytes.ends_with(b"\n") {
+                    None
+                } else {
+                    match &rx.backend {
+                        RegexBackend::FastTrailingNl {
+                            re: crate::regex_engine::TrailingNlRe::Bytes(re),
+                            ..
+                        } => Some(re),
+                        RegexBackend::AsciiFast { .. } => rx.get_or_upgrade_ascii_bytes_re(bytes.len()),
+                        _ => None,
+                    }
+                };
+                if let Some(re) = bytes_re_opt {
+                    let is_ascii = if tv.is_small_str() {
+                        text.is_ascii()
+                    } else if let Some(sid) = tv.as_heap() {
+                        let sgen = heap.slot_gen(sid);
+                        let slen = bytes.len();
+                        if *ascii_str_cache == Some((sid, sgen, slen)) {
+                            true
+                        } else if text.is_ascii() {
+                            *ascii_str_cache = Some((sid, sgen, slen));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if is_ascii {
+                        let ncaps = re.captures_len();
+                        let re_ptr = re as *const regex::bytes::Regex as usize;
+                        let locs = match bytes_capture_locs {
+                            Some((p, l)) if *p == re_ptr && l.len() == ncaps => l,
+                            slot => {
+                                *slot = Some((re_ptr, re.capture_locations()));
+                                &mut slot.as_mut().unwrap().1
+                            }
+                        };
+                        let Some(m) = re.captures_read_at(locs, bytes, 0) else {
+                            return Some(if negated { Value::ONE } else { Value::FALSE });
+                        };
+                        let (ms, me) = (m.start(), m.end());
+                        let nc = ncaps.saturating_sub(1);
+                        last_captures.set_len(nc);
+                        for i in 0..nc {
+                            set_capture_in_place(
+                                last_captures,
+                                i,
+                                locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
+                            );
+                        }
+                        *last_dyn_match_site = None;
+                        if let Some(ref mut pm) = *pending_match_vars {
+                            if pm.text_val != tv {
+                                let prev = pm.text_val;
+                                if tv.is_heap() {
+                                    heap.retain(tv);
+                                }
+                                pm.text_val = tv;
+                                if prev.is_heap() {
+                                    heap.release(prev);
+                                }
+                            }
+                            pm.full_span = (ms, me);
+                            pm.cap_spans.clear();
+                            for i in 1..ncaps {
+                                pm.cap_spans.push(locs.get(i));
+                            }
+                            pm.preserve_match = false;
+                        } else {
+                            if tv.is_heap() {
+                                heap.retain(tv);
+                            }
+                            let mut cap_spans = Vec::with_capacity(nc);
+                            for i in 1..ncaps {
+                                cap_spans.push(locs.get(i));
+                            }
+                            *pending_match_vars = Some(crate::vm::PendingMatchVars {
+                                text_val: tv,
+                                full_span: (ms, me),
+                                cap_spans,
+                                preserve_match: false,
+                            });
+                        }
+                        if !last_successful_regex.as_ref().is_some_and(|p| Rc::ptr_eq(p, rx)) {
+                            *last_successful_regex = Some(Rc::clone(rx));
+                        }
+                        return Some(if !negated { Value::ONE } else { Value::FALSE });
+                    }
+                }
             }
         }
         return None;
