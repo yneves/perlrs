@@ -1,0 +1,20 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r4-g9-g10-g11",
+  "clearanceId": "clr-723eda2c2983",
+  "zones": [
+    "src/vm.rs",
+    "src/vm_hot.rs",
+    "src/cli.rs",
+    "src/builtins.rs",
+    "src/perlfunc_ext.rs",
+    "crates/perlrs-sys/src/sysops.rs",
+    "tests/security_parity.rs"
+  ],
+  "mapHash": "4ec8c41d5878bc46f32d477a3da92c063054d9f269d0bbcc3a4c2751443da2bb",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T16:48:45.772Z"
+}
