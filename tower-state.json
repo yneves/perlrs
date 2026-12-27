@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:27:08.102Z",
-  "seq": 405,
+  "updatedAt": "2026-12-27T18:29:47.345Z",
+  "seq": 406,
   "clearances": [
     {
-      "id": "clr-e6be0ddb2a51",
-      "flightId": "video-studio",
-      "flightName": "video-studio",
+      "id": "clr-ba993c122f22",
+      "flightId": "land-video-studio",
+      "flightName": "land-video-studio",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -16,12 +16,13 @@
         "research/scripts/render_trajectory.py"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-27T18:27:08.102Z",
-      "initialAcquiredAtMs": 1798396028102,
+      "acquiredAt": "2026-12-27T18:29:47.345Z",
+      "initialAcquiredAtMs": 1798396187345,
       "renewCount": 0,
+      "ownerPid": 92980,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T18:32:08.102Z",
-      "expiresAtMs": 1798396328102,
+      "expiresAt": "2026-12-27T18:34:47.345Z",
+      "expiresAtMs": 1798396487345,
       "missionId": null
     }
   ],
