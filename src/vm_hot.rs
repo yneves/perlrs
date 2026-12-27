@@ -1616,6 +1616,8 @@ impl VmHotExt for Vm {
                                         && !has_sig_handlers
                                         && self.taint_mode == 0
                                         && readonly_ids.is_empty(),
+                                    sig_hash_id,
+                                    env_hash_id,
                                 };
                                 if let Some(next_ip) = fast_readline_argv_op(
                                     dst,
@@ -8091,12 +8093,20 @@ fn heap_hash_inc_affix_gt15(
     let ptr = sbuf.as_mut_ptr() as *mut u8;
     let total = unsafe {
         if is_suffix {
-            let dl = write_i64_at_ptr(n, ptr);
+            let dl = if n >= 0 {
+                write_usize_at_ptr(n as usize, ptr)
+            } else {
+                write_i64_at_ptr(n, ptr)
+            };
             crate::gc::copy_short_bytes_le24(affix.as_ptr(), ptr.add(dl), plen);
             dl + plen
         } else {
             crate::gc::copy_short_bytes_le24(affix.as_ptr(), ptr, plen);
-            let dl = write_i64_at_ptr(n, ptr.add(plen));
+            let dl = if n >= 0 {
+                write_usize_at_ptr(n as usize, ptr.add(plen))
+            } else {
+                write_i64_at_ptr(n, ptr.add(plen))
+            };
             plen + dl
         }
     };
@@ -8377,6 +8387,8 @@ struct FastReadlineCtx<'a> {
     taint_sym: Option<SymId>,
     allow_lit_match: bool,
     allow_na_batch: bool,
+    sig_hash_id: GcId,
+    env_hash_id: GcId,
 }
 
 #[derive(Copy, Clone)]
@@ -8424,6 +8436,162 @@ fn parse_ascii_i48_bytes(bytes: &[u8]) -> Option<i64> {
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 #[allow(clippy::too_many_arguments)]
+fn try_na_batch_hash_agg_io(
+    io_id: GcId,
+    hash_id: GcId,
+    k_field: usize,
+    v_field: usize,
+    sep_byte_opt: Option<u8>,
+    heap: &mut Heap,
+    lineno_cell: GcId,
+) {
+    let need_fields = k_field.max(v_field) + 1;
+    if need_fields > 16 || io_id == hash_id {
+        return;
+    }
+    let mut total_lines: u64 = 0;
+    let mut final_lineno: u64 = 0;
+    let mut stop = false;
+    while !stop {
+        let (raw_buf, mut pos, raw_is_ascii, cur_lineno) = match heap.get_container_mut_fast(io_id) {
+            Some(HeapObj::Io(io)) => {
+                if io.raw_pos >= io.raw_buf.len() {
+                    if io.is_eof_reached {
+                        break;
+                    }
+                    if !matches!(io.fill_raw_buf(), Ok(n) if n > 0) {
+                        break;
+                    }
+                }
+                let buf = std::mem::take(&mut io.raw_buf);
+                (buf, io.raw_pos, io.raw_is_ascii, io.lineno)
+            }
+            _ => break,
+        };
+        let buf_len = raw_buf.len();
+        let mut lines_done: u64 = 0;
+        let mut fields: [&[u8]; 16] = [&[]; 16];
+        {
+            let Some(HeapObj::Hash(hash)) = heap.get_container_mut_fast(hash_id) else {
+                if let Some(HeapObj::Io(io)) = heap.get_container_mut_fast(io_id) {
+                    io.raw_buf = raw_buf;
+                }
+                break;
+            };
+            while pos < buf_len {
+                let rem = &raw_buf[pos..buf_len];
+                let Some(nl_rel) = memchr::memchr(b'\n', rem) else {
+                    stop = true;
+                    break;
+                };
+                let line_len = nl_rel + 1;
+                // Keep trailing line at end of buffer for the normal 1-line path
+                // (preserves $_, @F, $., and EOF semantics).
+                if line_len >= rem.len() {
+                    break;
+                }
+                let line = &rem[..line_len];
+                if !raw_is_ascii && !line.is_ascii() {
+                    stop = true;
+                    break;
+                }
+                let mut nf = 0usize;
+                if let Some(sb) = sep_byte_opt {
+                    let mut start = 0usize;
+                    while nf < need_fields {
+                        let mut q = start;
+                        while q < line_len && unsafe { *line.get_unchecked(q) } != sb {
+                            q += 1;
+                        }
+                        fields[nf] = &line[start..q];
+                        nf += 1;
+                        if q >= line_len {
+                            break;
+                        }
+                        start = q + 1;
+                    }
+                } else {
+                    let mut i = 0usize;
+                    while i < line_len && nf < need_fields {
+                        while i < line_len && is_perl_ws_inline(unsafe { *line.get_unchecked(i) }) {
+                            i += 1;
+                        }
+                        if i >= line_len {
+                            break;
+                        }
+                        let st = i;
+                        while i < line_len && !is_perl_ws_inline(unsafe { *line.get_unchecked(i) }) {
+                            i += 1;
+                        }
+                        fields[nf] = &line[st..i];
+                        nf += 1;
+                    }
+                }
+                if nf < need_fields {
+                    stop = true;
+                    break;
+                }
+                let Some(delta) = parse_ascii_i48_bytes(fields[v_field]) else {
+                    stop = true;
+                    break;
+                };
+                let key = fields[k_field];
+                let old_v = if key.len() <= 6 {
+                    let kv = unsafe { Value::from_small_bytes_unchecked(key) };
+                    hash.try_inc_small_key(kv, delta)
+                } else if key.len() <= 15 {
+                    let mut mk = [0u64; 2];
+                    unsafe {
+                        let p = mk.as_mut_ptr() as *mut u8;
+                        *p = (key.len() + 1) as u8;
+                        std::ptr::copy_nonoverlapping(key.as_ptr(), p.add(1), key.len());
+                    }
+                    hash.try_inc_med_key(mk, delta)
+                } else {
+                    let ks = unsafe { std::str::from_utf8_unchecked(key) };
+                    hash.try_inc_long_str(ks, delta)
+                };
+                if old_v.is_undef() {
+                    stop = true;
+                    break;
+                }
+                pos += line_len;
+                lines_done += 1;
+            }
+        }
+        let had_remaining_line = pos < buf_len;
+        if let Some(HeapObj::Io(io)) = heap.get_container_mut_fast(io_id) {
+            io.raw_buf = raw_buf;
+            io.raw_pos = pos;
+            if lines_done > 0 {
+                io.lineno = cur_lineno + lines_done;
+                final_lineno = io.lineno;
+            }
+            if lines_done == 0 {
+                stop = true;
+            } else if had_remaining_line && !stop {
+                // Only refill past the held trailing line if we can swap to a fresh chunk without losing it.
+                stop = true;
+            }
+        } else {
+            break;
+        }
+        total_lines += lines_done;
+    }
+    if total_lines > 0 {
+        if let Some(HeapObj::ScalarCell(ref mut lv)) = heap.get_container_mut_fast(lineno_cell) {
+            let old_lv = *lv;
+            *lv = Value::from_i48_unchecked(final_lineno as i64);
+            if old_lv.is_heap() {
+                heap.release(old_lv);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
+#[allow(clippy::too_many_arguments)]
 fn try_na_batch_agg_io(
     io_id: GcId,
     read_ip: usize,
@@ -8436,6 +8604,9 @@ fn try_na_batch_agg_io(
     heap: &mut Heap,
     hot_cells: [GcId; 3],
     scalar_ic4: &[(SymId, SymId, GcId); 4],
+    container_ic4: &[(GlobalSigil, SymId, SymId, GcId); 4],
+    sig_hash_id: GcId,
+    env_hash_id: GcId,
 ) {
     if sep_byte_opt == Some(b'\n') {
         return;
@@ -8452,6 +8623,55 @@ fn try_na_batch_agg_io(
         tgt == read_ip
             || matches!(ops.get(tgt), Some(&Op::Jump { target }) if target as usize == read_ip)
     };
+    // Fast check: `$h{$F[k]} += $F[v]` (7 ops)
+    if p + 7 <= ops_len {
+        if let (
+            Op::GetGlobalContainer { dst: rh, sigil: GlobalSigil::Hash, pkg: hp, name: hn },
+            Op::GetGlobalContainer { dst: ra1, sigil: GlobalSigil::Array, pkg: a1p, name: a1n },
+            Op::ArrayGetImm { dst: rk, target: t1, idx: kidx },
+            Op::GetGlobalContainer { dst: ra2, sigil: GlobalSigil::Array, pkg: a2p, name: a2n },
+            Op::ArrayGetImm { dst: rv, target: t2, idx: vidx },
+            Op::HashAddVal { target: rh2, key: rk2, rhs: rv2, want_val: false, .. },
+            Op::Jump { target: jtgt },
+        ) = (ops[p], ops[p + 1], ops[p + 2], ops[p + 3], ops[p + 4], ops[p + 5], ops[p + 6])
+        {
+            if a1p == arr_pkg
+                && a1n == arr_name
+                && a2p == arr_pkg
+                && a2n == arr_name
+                && t1 == ra1
+                && t2 == ra2
+                && rh2 == rh
+                && rk2 == rk
+                && rv2 == rv
+                && leads_to_read(jtgt as usize)
+            {
+                if let Some(hash_id) = container_ic4.iter().find_map(|e| {
+                    if e.0 == GlobalSigil::Hash
+                        && e.1 == hp
+                        && e.2 == hn
+                        && e.3 != sig_hash_id
+                        && e.3 != env_hash_id
+                    {
+                        Some(e.3)
+                    } else {
+                        None
+                    }
+                }) {
+                    try_na_batch_hash_agg_io(
+                        io_id,
+                        hash_id,
+                        kidx as usize,
+                        vidx as usize,
+                        sep_byte_opt,
+                        heap,
+                        hot_cells[2],
+                    );
+                    return;
+                }
+            }
+        }
+    }
     let mut max_field = 0usize;
     // 1. Optional guard condition on `$F[k]`
     let cond = if p + 4 <= ops_len {
@@ -9004,6 +9224,9 @@ fn fast_readline_argv_op(
                             heap,
                             ctx.hot_cells,
                             ctx.scalar_ic4,
+                            ctx.container_ic4,
+                            ctx.sig_hash_id,
+                            ctx.env_hash_id,
                         );
                     }
                     if ascii_str_cache.is_some() {
@@ -9534,6 +9757,105 @@ fn fast_readline_argv_op(
                                                 && rx.capture_names.is_empty()
                                             {
                                                 if let RegexBackend::Literal(finder) = &rx.backend {
+                                                    // Batch `$c++ if /lit/` directly across `io.raw_buf` without
+                                                    // copying lines into `$_` or returning to the VM loop.
+                                                    if ctx.allow_na_batch && ip + 9 < ops_len {
+                                                        if let (
+                                                            Op::LoadGlobal { dst: r_c, sigil: GlobalSigil::Scalar, pkg: c_pkg, name: c_name },
+                                                            Op::Inc { reg: r_inc },
+                                                            Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg: c_pkg2, name: c_name2, src: r_st },
+                                                            Op::Jump { target: back_ip },
+                                                        ) = (ops[ip + 6], ops[ip + 7], ops[ip + 8], ops[ip + 9])
+                                                        {
+                                                            if r_inc == r_c
+                                                                && r_st == r_c
+                                                                && c_pkg2 == c_pkg
+                                                                && c_name2 == c_name
+                                                                && c_name != SymId::WARNING_FLAG
+                                                                && back_ip as usize == read_ip
+                                                            {
+                                                                if let Some(c_cell) = ctx.scalar_ic4.iter().find_map(|e| {
+                                                                    if e.0 == c_pkg
+                                                                        && e.1 == c_name
+                                                                        && e.2 != ctx.hot_cells[0]
+                                                                        && e.2 != ctx.hot_cells[1]
+                                                                        && e.2 != ctx.hot_cells[2]
+                                                                    {
+                                                                        Some(e.2)
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                }) {
+                                                                    let cur_v = heap.cell_get(c_cell);
+                                                                    let base_opt = if cur_v.is_undef() {
+                                                                        Some((0i64, true))
+                                                                    } else {
+                                                                        cur_v.as_inline_int().map(|i| (i, false))
+                                                                    };
+                                                                    if let Some((base, was_undef)) = base_opt {
+                                                                        let mut lines_done: u64 = 0;
+                                                                        let mut matched: i64 = 0;
+                                                                        let mut final_lineno: u64 = 0;
+                                                                        if let Some(HeapObj::Io(io)) = heap.get_container_mut_fast(io_id) {
+                                                                            loop {
+                                                                                if io.raw_pos >= io.raw_buf.len() {
+                                                                                    if io.is_eof_reached {
+                                                                                        break;
+                                                                                    }
+                                                                                    if !matches!(io.fill_raw_buf(), Ok(n) if n > 0) {
+                                                                                        break;
+                                                                                    }
+                                                                                }
+                                                                                let avail = &io.raw_buf[io.raw_pos..];
+                                                                                let Some(nl_rel) = memchr::memchr(b'\n', avail) else {
+                                                                                    break;
+                                                                                };
+                                                                                let line_len = nl_rel + 1;
+                                                                                if line_len > 512
+                                                                                    || (!io.raw_is_ascii && !avail[..line_len].is_ascii())
+                                                                                {
+                                                                                    break;
+                                                                                }
+                                                                                // Keep final line of the last chunk for normal EOF/$. path.
+                                                                                if line_len >= avail.len() && io.is_eof_reached {
+                                                                                    break;
+                                                                                }
+                                                                                let line = &avail[..line_len];
+                                                                                let hit = finder.find(line).is_some() ^ negated;
+                                                                                if hit {
+                                                                                    if base.checked_add(matched + 1).is_none_or(|v| v > INT48_MAX) {
+                                                                                        break;
+                                                                                    }
+                                                                                    matched += 1;
+                                                                                }
+                                                                                io.raw_pos += line_len;
+                                                                                io.lineno += 1;
+                                                                                lines_done += 1;
+                                                                                final_lineno = io.lineno;
+                                                                                if io.raw_pos >= io.raw_buf.len() && !io.is_eof_reached {
+                                                                                    let _ = io.fill_raw_buf();
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        if lines_done > 0 {
+                                                                            if let Some(HeapObj::ScalarCell(ref mut lv)) = heap.get_container_mut_fast(lineno_cell) {
+                                                                                let old_lv = *lv;
+                                                                                *lv = Value::from_i48_unchecked(final_lineno as i64);
+                                                                                if old_lv.is_heap() {
+                                                                                    heap.release(old_lv);
+                                                                                }
+                                                                            }
+                                                                            if matched > 0 || !was_undef {
+                                                                                if let Some(HeapObj::ScalarCell(ref mut cv)) = heap.get_container_mut_fast(c_cell) {
+                                                                                    *cv = Value::from_i48_unchecked(base + matched);
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                     let mut stack_buf = std::mem::MaybeUninit::<[u8; 512]>::uninit();
                                                     let mut matched_line: Option<(usize, u64)> = None;
                                                     let mut advanced_lineno: Option<u64> = None;
