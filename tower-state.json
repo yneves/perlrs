@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:01:20.531Z",
-  "seq": 364,
-  "clearances": [
-    {
-      "id": "clr-5475c4d44f78",
-      "flightId": "portability-release-lld",
-      "flightName": "portability-release-lld",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".github/workflows/release.yml"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T17:01:20.531Z",
-      "initialAcquiredAtMs": 1798390880531,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T17:06:20.531Z",
-      "expiresAtMs": 1798391180531,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T17:01:48.081Z",
+  "seq": 365,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
