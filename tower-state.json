@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T12:55:07.173Z",
-  "seq": 157,
-  "clearances": [
-    {
-      "id": "clr-ac7d11d18a46",
-      "flightId": "land-w3-vmhot-flatten",
-      "flightName": "land-w3-vmhot-flatten",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "macos.order",
-        "src/vm_hot.rs",
-        "web/pkg/perlrs.wasm"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T12:55:07.173Z",
-      "initialAcquiredAtMs": 1798376107173,
-      "renewCount": 0,
-      "ownerPid": 38780,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T13:00:07.173Z",
-      "expiresAtMs": 1798376407173,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T12:55:29.187Z",
+  "seq": 158,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -213,6 +190,19 @@
         "web/pkg/perlrs.wasm"
       ],
       "summary": "Flight land-w3-gap19-gap02 landed ca353d4d touching zones [Cargo.lock, Cargo.toml, crates/perlrs-core/Cargo.toml, crates/perlrs-regex-vm/Cargo.toml, crates/perlrs-regex-vm/src/lib.rs, crates/perlrs-regex-vm/src/unidata.rs, crates/perlrs-vm-hot/Cargo.toml, crates/perlrs-vm/Cargo.toml, crates/perlrs-vm/src/stdlib.rs, macos.order, scripts/parity.sh, src/builtins.rs, src/bytecode.rs, src/cli.rs, src/compiler.rs, src/gc.rs, src/intern.rs, src/jit.rs, src/lexer.rs, src/lib.rs, src/parser.rs, src/perlfunc_ext.rs, src/platform.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/value.rs, src/vm.rs, src/vm_hot.rs, tests/unit_core.rs, web/pkg/perlrs.wasm]"
+    },
+    {
+      "id": "ntm-9c5f4f31ab",
+      "ts": "2026-12-27T12:55:29.187Z",
+      "kind": "LANDED",
+      "flightId": "land-w3-vmhot-flatten",
+      "headSha": "ef359ec863e9ff28ccfdc60e23b21bfd20459189",
+      "zones": [
+        "macos.order",
+        "src/vm_hot.rs",
+        "web/pkg/perlrs.wasm"
+      ],
+      "summary": "Flight land-w3-vmhot-flatten landed ef359ec8 touching zones [macos.order, src/vm_hot.rs, web/pkg/perlrs.wasm]"
     }
   ],
   "waiters": []
