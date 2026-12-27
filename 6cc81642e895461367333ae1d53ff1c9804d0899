@@ -1,0 +1,14 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-builtins-wasm32",
+  "clearanceId": "clr-2f51f80e7110",
+  "zones": [
+    "src/builtins.rs"
+  ],
+  "mapHash": "a161526a8c027fcd764440eb564d0eb1422608b172732d17a264c1e49022e2e9",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T15:40:17.118Z"
+}
