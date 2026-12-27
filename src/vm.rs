@@ -1092,6 +1092,7 @@ pub struct Vm {
     pub inplace_ext: Option<String>,
     pub current_pkg: SymId,
     pub overloads: HashMap<(SymId, String), Value>,
+    pub overloads_bytes: usize,
     pub tied_scalars: TiedMap,
     pub tied_arrays: TiedMap,
     pub tied_hashes: TiedMap,
@@ -1116,6 +1117,7 @@ pub struct Vm {
     pub deleted_array_slots: HashMap<GcId, HashSet<usize>>,
     pub readonly_ids: HashMap<GcId, u32>,
     pub readonly_hash_keys: HashSet<(GcId, u32, String)>,
+    pub readonly_hash_keys_bytes: usize,
     pub os_err_hash_id: GcId,
     pub match_saved_depth: usize,
     pub sv_yes_cell: Option<GcId>,
@@ -1150,6 +1152,7 @@ pub struct Vm {
     pub re_debug_last_dyn: Option<Box<HashMap<(usize, usize), (String, String, bool)>>>,
     pub elem_ref_cells: HashMap<(GcId, u32, u64), (GcId, u32)>,
     pub sub_proto_cache: HashMap<(SymId, SymId), String>,
+    pub sub_proto_cache_bytes: usize,
     pub require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>)>>>>,
     pub utf8_regex_ids: Option<Box<HashSet<(GcId, u32)>>>,
     pub eval_utf8_subs: Option<Box<HashSet<usize>>>,
@@ -1334,6 +1337,7 @@ impl Vm {
             inplace_ext: None,
             current_pkg: SymId::MAIN,
             overloads: HashMap::default(),
+            overloads_bytes: 0,
             tied_scalars: TiedMap::default(),
             tied_arrays: TiedMap::default(),
             tied_hashes: TiedMap::default(),
@@ -1358,6 +1362,7 @@ impl Vm {
             deleted_array_slots: HashMap::default(),
             readonly_ids: HashMap::default(),
             readonly_hash_keys: HashSet::default(),
+            readonly_hash_keys_bytes: 0,
             os_err_hash_id: GcId(u32::MAX),
             match_saved_depth: 0,
             sv_yes_cell: None,
@@ -1392,6 +1397,7 @@ impl Vm {
             re_debug_last_dyn: None,
             elem_ref_cells: HashMap::default(),
             sub_proto_cache: HashMap::default(),
+            sub_proto_cache_bytes: 0,
             require_compile_hints: None,
             utf8_regex_ids: None,
             eval_utf8_subs: None,
@@ -1725,6 +1731,96 @@ impl Vm {
             .saturating_add(self.subs_estimated_bytes)
             .saturating_add(self.pack_ptr_table_bytes)
             .saturating_add(self.local_undo_bytes())
+            .saturating_add(self.readonly_hash_keys_bytes)
+            .saturating_add(self.overloads_bytes)
+            .saturating_add(self.sub_proto_cache_bytes)
+    }
+
+    /// Reclaim stale `(GcId, gen)` entries in `readonly_hash_keys` for freed hashes and
+    /// resync `readonly_hash_keys_bytes`.
+    #[cold]
+    #[inline(never)]
+    pub fn prune_readonly_hash_keys(&mut self) {
+        let heap = &self.heap;
+        self.readonly_hash_keys
+            .retain(|(c, g, _)| heap.is_alive_gen(*c, *g));
+        let mut total = 0usize;
+        for (_, _, k) in &self.readonly_hash_keys {
+            total = total.saturating_add(k.capacity().saturating_add(64));
+        }
+        self.readonly_hash_keys_bytes = total;
+    }
+
+    #[inline(never)]
+    pub fn insert_readonly_hash_key(&mut self, hid: GcId, gen: u32, key: String) -> VmResult<()> {
+        let add = key.capacity().saturating_add(64);
+        if self.readonly_hash_keys_bytes.saturating_add(add) > 64 * 1024 {
+            self.prune_readonly_hash_keys();
+        }
+        self.check_heap_budget_add(add)?;
+        if self.readonly_hash_keys.insert((hid, gen, key)) {
+            self.readonly_hash_keys_bytes = self.readonly_hash_keys_bytes.saturating_add(add);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn remove_readonly_hash_key(&mut self, hid: GcId, gen: u32, key: String) {
+        let sub = key.capacity().saturating_add(64);
+        if self.readonly_hash_keys.remove(&(hid, gen, key)) {
+            self.readonly_hash_keys_bytes = self.readonly_hash_keys_bytes.saturating_sub(sub);
+        }
+    }
+
+    #[inline(never)]
+    pub fn set_sub_proto_cache(&mut self, pkg: SymId, name: SymId, proto: String) {
+        let add = proto.capacity().saturating_add(64);
+        if let Some(old) = self.sub_proto_cache.insert((pkg, name), proto) {
+            let old_bytes = old.capacity().saturating_add(64);
+            self.sub_proto_cache_bytes = self
+                .sub_proto_cache_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(add);
+        } else {
+            self.sub_proto_cache_bytes = self.sub_proto_cache_bytes.saturating_add(add);
+        }
+    }
+
+    #[inline(never)]
+    pub fn set_sub_proto_cache_checked(
+        &mut self,
+        pkg: SymId,
+        name: SymId,
+        proto: String,
+    ) -> VmResult<()> {
+        let add = proto.capacity().saturating_add(64);
+        self.check_heap_budget_add(add)?;
+        self.set_sub_proto_cache(pkg, name, proto);
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn set_sub_proto_checked(&mut self, fid: usize, new_proto: String) -> VmResult<()> {
+        let old_cap = self
+            .subs
+            .get(fid)
+            .and_then(|s| s.proto.as_ref())
+            .map_or(0, |p| p.capacity());
+        let new_cap = new_proto.capacity();
+        if new_cap > old_cap {
+            self.check_heap_budget_add(new_cap - old_cap)?;
+        }
+        if let Some(sub) = self.subs.get_mut(fid) {
+            sub.proto = Some(new_proto);
+            if new_cap >= old_cap {
+                self.subs_estimated_bytes =
+                    self.subs_estimated_bytes.saturating_add(new_cap - old_cap);
+            } else {
+                self.subs_estimated_bytes =
+                    self.subs_estimated_bytes.saturating_sub(old_cap - new_cap);
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2874,6 +2970,12 @@ impl Vm {
         utf8_mode: bool,
         eval_ctx: Context,
     ) -> VmResult<u32> {
+        if self.heap.max_heap_bytes != 0 {
+            // Bound transient lex/parse/compile amplification (Tokens + AST + bytecode can
+            // expand ~48x per byte of source) before allocating token/AST vectors.
+            let compile_peak = code.len().saturating_mul(48);
+            self.check_heap_budget_add(compile_peak)?;
+        }
         let mut extra_subs = Vec::new();
         for (&(spkg, sname), &gid) in &self.stashes {
             if matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
@@ -5090,10 +5192,36 @@ impl Vm {
 
     #[inline(never)]
     pub fn set_overload(&mut self, pkg: SymId, op: String, handler: Value) {
+        let add = op.capacity().saturating_add(64);
         self.heap.retain(handler);
         if let Some(old) = self.overloads.insert((pkg, op), handler) {
             self.heap.release(old);
+        } else {
+            self.overloads_bytes = self.overloads_bytes.saturating_add(add);
         }
+    }
+
+    #[inline(never)]
+    pub fn set_overload_checked(
+        &mut self,
+        pkg: SymId,
+        op: String,
+        handler: Value,
+    ) -> VmResult<()> {
+        let add = op.capacity().saturating_add(64);
+        self.check_heap_budget_add(add)?;
+        self.set_overload(pkg, op, handler);
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn remove_overload(&mut self, pkg: SymId, op: String) -> Option<Value> {
+        let sub = op.capacity().saturating_add(64);
+        let removed = self.overloads.remove(&(pkg, op));
+        if removed.is_some() {
+            self.overloads_bytes = self.overloads_bytes.saturating_sub(sub);
+        }
+        removed
     }
 
     #[inline(never)]
@@ -8075,9 +8203,9 @@ impl Vm {
             if let Some((c, g, ks)) = lv_hash_key {
                 if let Some(&flag) = args.get(1) {
                     if flag.is_truthy(&vm.heap) {
-                        vm.readonly_hash_keys.insert((c, g, ks.clone()));
+                        vm.insert_readonly_hash_key(c, g, ks.clone())?;
                     } else {
-                        vm.readonly_hash_keys.remove(&(c, g, ks.clone()));
+                        vm.remove_readonly_hash_key(c, g, ks.clone());
                     }
                 }
                 return Ok(if vm.readonly_hash_keys.contains(&(c, g, ks)) {
@@ -11055,7 +11183,7 @@ impl Vm {
             let stub_v = Value::from_heap(stub);
             self.set_sub_val(stash_pkg, sym, stub_v);
             self.heap.release(stub_v);
-            self.sub_proto_cache.insert((stash_pkg, sym), proto_s);
+            self.set_sub_proto_cache(stash_pkg, sym, proto_s);
             return;
         }
         if let Some(id) = vv.as_heap() {

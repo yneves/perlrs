@@ -517,6 +517,8 @@ pub const PAT_FLAG_HAS_WIDE_UTF8: u8 = 1 << 1;
 pub const PAT_FLAG_HAS_WIDE_ESCAPE: u8 = 1 << 2;
 pub const PAT_FLAG_HAS_X_OR_N_ESCAPE: u8 = 1 << 3;
 pub const PAT_FLAG_HAS_CAPTURE_NAME: u8 = 1 << 4;
+pub const PAT_FLAG_TIER_256K: u8 = 1 << 5;
+pub const PAT_FLAG_TIER_4M: u8 = 1 << 6;
 
 fn regex_pat_has_wide_escape(pat: &str) -> bool {
     let bytes = pat.as_bytes();
@@ -611,8 +613,47 @@ pub struct CompiledRegex {
     pub pat_flags: u8,
 }
 
+/// Estimate NFA/DFA footprint for a `regex::Regex` compiled inside the 64 KiB Tier-1a cap.
+fn estimate_fast_tier1_bytes(pattern: &str) -> usize {
+    let bytes = pattern.as_bytes();
+    let mut quant_weight = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut j = i + 1;
+            let mut n = 0usize;
+            let mut has_digit = false;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                has_digit = true;
+                n = n.saturating_mul(10).saturating_add((bytes[j] - b'0') as usize);
+                j += 1;
+            }
+            if has_digit && j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b',') {
+                quant_weight = quant_weight.saturating_add(n.min(1024));
+            }
+        }
+        i += 1;
+    }
+    pattern
+        .len()
+        .saturating_mul(8)
+        .saturating_add(quant_weight.saturating_mul(512))
+        .clamp(16 * 1024, 64 * 1024)
+}
+
+impl Utf8Fallback {
+    #[inline]
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            Utf8Fallback::Fast(_) => 2 * 1024 * 1024,
+            Utf8Fallback::Mini(m) => m.estimated_bytes(),
+            Utf8Fallback::Failed => 0,
+        }
+    }
+}
+
 impl CompiledRegex {
-    /// Conservative memory estimate for the compiled regex object and its backing DFA/NFA.
+    /// Conservative memory estimate for the compiled regex object and its backing DFA/NFA/VM.
     #[inline]
     pub fn estimated_bytes(&self) -> usize {
         let pat_cap = self.pattern.capacity().max(self.pattern.len());
@@ -628,10 +669,128 @@ impl CompiledRegex {
                     .fold(0usize, usize::saturating_add),
             );
         let needle = self.literal_needle.as_ref().map_or(0, |b| b.len());
+        let tier_fast_bytes = if (self.pat_flags & PAT_FLAG_TIER_4M) != 0 {
+            4 * 1024 * 1024
+        } else if (self.pat_flags & PAT_FLAG_TIER_256K) != 0 {
+            256 * 1024
+        } else {
+            estimate_fast_tier1_bytes(&self.pattern)
+        };
+        let backend_bytes: usize = match &self.backend {
+            RegexBackend::Fast(_) => tier_fast_bytes,
+            RegexBackend::FastTrailingNl {
+                unicode_norm,
+                fallback,
+                ..
+            } => tier_fast_bytes
+                .saturating_add(unicode_norm.as_ref().map_or(0, |s| s.len()))
+                .saturating_add(
+                    fallback
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, |fb| fb.estimated_bytes()),
+                ),
+            RegexBackend::BytesFast {
+                normalized,
+                fallback,
+                ..
+            } => tier_fast_bytes
+                .saturating_add(normalized.len())
+                .saturating_add(
+                    fallback
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, |fb| fb.estimated_bytes()),
+                ),
+            RegexBackend::AnchoredGBytes {
+                unicode_norm,
+                fallback,
+                ..
+            } => tier_fast_bytes
+                .saturating_add(unicode_norm.len())
+                .saturating_add(
+                    fallback
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, |fb| fb.estimated_bytes()),
+                ),
+            RegexBackend::AsciiFast {
+                re,
+                mini,
+                unicode_norm,
+                fallback,
+                ..
+            } => mini
+                .as_ref()
+                .map_or(0, |m| m.estimated_bytes())
+                .saturating_add(if re.get().is_some() { tier_fast_bytes } else { 0 })
+                .saturating_add(unicode_norm.len())
+                .saturating_add(
+                    fallback
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, |fb| fb.estimated_bytes()),
+                ),
+            RegexBackend::Mini(m) | RegexBackend::AnchoredGMini(m) => m.estimated_bytes(),
+            RegexBackend::Remapped(r) => r
+                .inner
+                .estimated_bytes()
+                .saturating_add(r.remap.len().saturating_mul(std::mem::size_of::<usize>())),
+            RegexBackend::ScriptRun(s) => s.inner.estimated_bytes().saturating_add(
+                s.sr_cap_indices
+                    .len()
+                    .saturating_add(s.user_cap_map.len())
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            ),
+            RegexBackend::LiteralAltSet(p) => p
+                .buckets
+                .values()
+                .map(|v| {
+                    v.capacity()
+                        .saturating_mul(std::mem::size_of::<Box<str>>())
+                        .saturating_add(
+                            v.iter()
+                                .map(|s| s.len())
+                                .fold(0usize, usize::saturating_add),
+                        )
+                })
+                .fold(0usize, usize::saturating_add),
+            RegexBackend::BoundedQuantSeq(p) => p
+                .atoms
+                .capacity()
+                .saturating_mul(std::mem::size_of::<BoundedSeqAtom>().saturating_add(256)),
+            RegexBackend::SingleClass { fallback, .. }
+            | RegexBackend::TwoClassCapture { fallback, .. } => fallback
+                .borrow()
+                .as_ref()
+                .map_or(0, |fb| fb.estimated_bytes()),
+            RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                kind:
+                    AnchoredTokenKind::MultiBranchLexer {
+                        branches,
+                        fallback_pat,
+                        fallback,
+                        ..
+                    },
+                ..
+            }) => branches
+                .capacity()
+                .saturating_mul(std::mem::size_of::<LexerBranch>().saturating_add(128))
+                .saturating_add(fallback_pat.len())
+                .saturating_add(
+                    fallback
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, |fb| fb.estimated_bytes()),
+                ),
+            RegexBackend::CodeEval { code } => code.capacity(),
+            _ => 0,
+        };
         pat_cap
             .saturating_mul(4)
             .saturating_add(cap_names)
             .saturating_add(needle)
+            .saturating_add(backend_bytes)
             .saturating_add(512)
     }
 }
@@ -16301,16 +16460,19 @@ impl CompiledRegex {
                     });
                 }
             }
-            let tier1_res = match regex::RegexBuilder::new(&normalized)
+            let (tier1_res, tier1_flag) = match regex::RegexBuilder::new(&normalized)
                 .dfa_size_limit(2 * 1024)
                 .size_limit(64 * 1024)
                 .build()
             {
-                Err(regex::Error::CompiledTooBig(_)) => regex::RegexBuilder::new(&normalized)
-                    .dfa_size_limit(32 * 1024)
-                    .size_limit(256 * 1024)
-                    .build(),
-                other => other,
+                Err(regex::Error::CompiledTooBig(_)) => (
+                    regex::RegexBuilder::new(&normalized)
+                        .dfa_size_limit(32 * 1024)
+                        .size_limit(256 * 1024)
+                        .build(),
+                    PAT_FLAG_TIER_256K,
+                ),
+                other => (other, 0u8),
             };
             match tier1_res {
                 Ok(fast) => {
@@ -16340,7 +16502,7 @@ impl CompiledRegex {
                         capture_names,
                         literal_needle,
                         capture_locs: std::cell::RefCell::new(None),
-                        pat_flags: 0,
+                        pat_flags: tier1_flag,
         deferred_user_props: None,
                     });
                 }
@@ -16398,7 +16560,7 @@ impl CompiledRegex {
                                     capture_names,
                                     literal_needle,
                                     capture_locs: std::cell::RefCell::new(None),
-                                    pat_flags: 0,
+                                    pat_flags: PAT_FLAG_TIER_4M,
         deferred_user_props: None,
                                 });
                             }
@@ -20041,44 +20203,6 @@ pub fn count_tr_only(input: &str, search: &str, flags: RegexFlags) -> usize {
     count
 }
 
-#[cold]
-#[inline(never)]
-fn decode_tr_escape_cps(cps: &[u64], i: &mut usize) -> u64 {
-    *i += 1;
-    let c = cps[*i];
-    match c {
-        0x6E /* 'n' */ => b'\n' as u64,
-        0x72 /* 'r' */ => b'\r' as u64,
-        0x74 /* 't' */ => b'\t' as u64,
-        0x66 /* 'f' */ => 0x0c,
-        0x62 /* 'b' */ => 0x08,
-        0x61 /* 'a' */ => 0x07,
-        0x65 /* 'e' */ => 0x1b,
-        0x30 /* '0' */ => {
-            let mut val = 0u64;
-            let mut count = 0usize;
-            while count < 3 && *i + 1 < cps.len() && (0x30..=0x37).contains(&cps[*i + 1]) {
-                *i += 1;
-                val = (val << 3) | (cps[*i] - 0x30);
-                count += 1;
-            }
-            val
-        }
-        0x78 /* 'x' */ => {
-            if *i + 2 < cps.len() {
-                let d1 = char::from_u32(cps[*i + 1] as u32).and_then(|ch| ch.to_digit(16));
-                let d2 = char::from_u32(cps[*i + 2] as u32).and_then(|ch| ch.to_digit(16));
-                if let (Some(h1), Some(h2)) = (d1, d2) {
-                    *i += 2;
-                    return ((h1 << 4) | h2) as u64;
-                }
-            }
-            0
-        }
-        other => other,
-    }
-}
-
 /// Compact O(spec.len()) range table for Perl `tr///` specs so wide Unicode ranges
 /// such as `\x{0}-\x{10ffff}` never expand into multi-megabyte `Vec<char>`/`HashMap` tables.
 struct TrRanges {
@@ -20132,18 +20256,6 @@ impl TrRanges {
     }
 
     #[inline]
-    fn first_index_of(&self, cp: u64) -> Option<u64> {
-        let mut base = 0u64;
-        for (i, &(lo, hi)) in self.ranges.iter().enumerate() {
-            if cp >= lo && cp <= hi {
-                return Some(base.saturating_add(cp - lo));
-            }
-            base = self.prefix_end[i];
-        }
-        None
-    }
-
-    #[inline]
     fn get(&self, idx: u64) -> Option<u64> {
         if idx >= self.total {
             return None;
@@ -20152,6 +20264,80 @@ impl TrRanges {
         let (lo, _) = self.ranges.get(i).copied()?;
         let base = if i == 0 { 0 } else { self.prefix_end[i - 1] };
         Some(lo.saturating_add(idx - base))
+    }
+
+    /// Build a sorted disjoint first-occurrence index in amortized O(R log R) time and O(R) space.
+    /// Every interval `(lo, hi, base_at_lo)` maps `cp in lo..=hi` to `base_at_lo + (cp - lo)`
+    /// via O(log R) binary search, eliminating quadratic scans on repeated/overlapping specs.
+    fn build_first_index(&self) -> TrFirstIndexMap {
+        if self.ranges.is_empty() {
+            return TrFirstIndexMap {
+                intervals: Vec::new(),
+            };
+        }
+        // `covered_spans` merges adjacent covered ranges `[a, b]` + `[b+1, c]` -> `[a, c]` so
+        // repeated ranges (e.g. `("a-b" x 80000)`) are skipped in O(log R) with zero inserts.
+        let mut covered_spans: std::collections::BTreeMap<u64, u64> =
+            std::collections::BTreeMap::new();
+        let mut pieces: std::collections::BTreeMap<u64, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        let mut base = 0u64;
+        for (i, &(lo, hi)) in self.ranges.iter().enumerate() {
+            let mut cur = lo;
+            while cur <= hi {
+                if let Some((&_slo, &shi)) = covered_spans.range(..=cur).next_back() {
+                    if shi >= cur {
+                        if shi == u64::MAX {
+                            break;
+                        }
+                        cur = shi + 1;
+                        continue;
+                    }
+                }
+                let next_lo = covered_spans
+                    .range((std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded))
+                    .next()
+                    .map(|(&k, _)| k);
+                let seg_hi = match next_lo {
+                    Some(nlo) => hi.min(nlo - 1),
+                    None => hi,
+                };
+                let seg_base = base.saturating_add(cur - lo);
+                pieces.insert(cur, (seg_hi, seg_base));
+
+                // Insert `[cur, seg_hi]` into `covered_spans` and coalesce with adjacent spans.
+                let mut m_lo = cur;
+                let mut m_hi = seg_hi;
+                if let Some((&plo, &phi)) = covered_spans.range(..cur).next_back() {
+                    if phi.saturating_add(1) >= m_lo {
+                        m_lo = plo;
+                        if phi > m_hi {
+                            m_hi = phi;
+                        }
+                    }
+                }
+                if m_hi < u64::MAX {
+                    if let Some(&nhi) = covered_spans.get(&(m_hi + 1)) {
+                        covered_spans.remove(&(m_hi + 1));
+                        if nhi > m_hi {
+                            m_hi = nhi;
+                        }
+                    }
+                }
+                covered_spans.insert(m_lo, m_hi);
+
+                if seg_hi == u64::MAX {
+                    break;
+                }
+                cur = seg_hi + 1;
+            }
+            base = self.prefix_end[i];
+        }
+        let intervals = pieces
+            .into_iter()
+            .map(|(lo, (hi, base_at_lo))| (lo, hi, base_at_lo))
+            .collect();
+        TrFirstIndexMap { intervals }
     }
 
     fn build_merged(&self) -> TrMergedRanges {
@@ -20190,6 +20376,25 @@ impl TrRanges {
     }
 }
 
+struct TrFirstIndexMap {
+    /// Sorted disjoint intervals `(lo, hi, first_base_idx)` preserving first-occurrence wins.
+    intervals: Vec<(u64, u64, u64)>,
+}
+
+impl TrFirstIndexMap {
+    #[inline]
+    fn first_index_of(&self, cp: u64) -> Option<u64> {
+        let i = self.intervals.partition_point(|&(_, hi, _)| hi < cp);
+        if i < self.intervals.len() {
+            let (lo, _, base) = self.intervals[i];
+            if cp >= lo {
+                return Some(base.saturating_add(cp - lo));
+            }
+        }
+        None
+    }
+}
+
 struct TrMergedRanges {
     intervals: Vec<(u64, u64)>,
     prefix_before: Vec<u64>,
@@ -20220,70 +20425,148 @@ impl TrMergedRanges {
     }
 }
 
+/// Stream-decode one escaped char directly from a `str` byte cursor (zero `Vec<char>` alloc).
+#[inline]
+fn next_char_at(s: &str, pos: &mut usize) -> Option<char> {
+    let ch = s.get(*pos..)?.chars().next()?;
+    *pos += ch.len_utf8();
+    Some(ch)
+}
+
+#[inline]
+fn decode_tr_escape_str(s: &str, pos: &mut usize) -> char {
+    let Some(esc) = next_char_at(s, pos) else {
+        return '\\';
+    };
+    match esc {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'f' => '\x0c',
+        'b' => '\x08',
+        'a' => '\x07',
+        'e' => '\x1b',
+        'x' => {
+            let save = *pos;
+            if let (Some(c1), Some(c2)) = (next_char_at(s, pos), next_char_at(s, pos)) {
+                if let (Some(h1), Some(h2)) = (c1.to_digit(16), c2.to_digit(16)) {
+                    return char::from_u32((h1 << 4) | h2).unwrap_or('\0');
+                }
+            }
+            *pos = save;
+            '\0'
+        }
+        other => other,
+    }
+}
+
 fn parse_tr_spec_ranges_char(spec: &str) -> TrRanges {
     let mut out = TrRanges::new();
-    let chars: Vec<char> = spec.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = if chars[i] == '\\' && i + 1 < chars.len() {
-            decode_tr_escape_chars(&chars, &mut i)
+    let mut pos = 0usize;
+    while let Some(raw_c) = next_char_at(spec, &mut pos) {
+        let c = if raw_c == '\\' && pos < spec.len() {
+            decode_tr_escape_str(spec, &mut pos)
         } else {
-            chars[i]
+            raw_c
         };
-
-        if i + 2 < chars.len() && chars[i + 1] == '-' {
-            let end_c = if chars[i + 2] == '\\' && i + 3 < chars.len() {
-                i += 2;
-                decode_tr_escape_chars(&chars, &mut i)
+        if spec.as_bytes().get(pos) == Some(&b'-') && pos + 1 < spec.len() {
+            pos += 1; // consume '-'
+            let raw_end = next_char_at(spec, &mut pos).unwrap();
+            let end_c = if raw_end == '\\' && pos < spec.len() {
+                decode_tr_escape_str(spec, &mut pos)
             } else {
-                i += 2;
-                chars[i]
+                raw_end
             };
-            let start_u = c as u32;
-            let end_u = end_c as u32;
-            out.push_unicode_scalar_range(start_u, end_u);
+            out.push_unicode_scalar_range(c as u32, end_c as u32);
         } else {
-            let u = c as u32;
-            out.push_range(u as u64, u as u64);
+            let u = c as u32 as u64;
+            out.push_range(u, u);
         }
-        i += 1;
     }
     out
 }
 
 #[cold]
 #[inline(never)]
+fn decode_tr_escape_cps_stream(spec: &str, hay: &[u8], pos: &mut usize) -> u64 {
+    let Some((c, clen)) = decode_perl_cp_at(spec, hay, *pos) else {
+        return b'\\' as u64;
+    };
+    *pos += clen;
+    match c {
+        0x6E /* 'n' */ => b'\n' as u64,
+        0x72 /* 'r' */ => b'\r' as u64,
+        0x74 /* 't' */ => b'\t' as u64,
+        0x66 /* 'f' */ => 0x0c,
+        0x62 /* 'b' */ => 0x08,
+        0x61 /* 'a' */ => 0x07,
+        0x65 /* 'e' */ => 0x1b,
+        0x30 /* '0' */ => {
+            let mut val = 0u64;
+            let mut count = 0usize;
+            while count < 3 {
+                if let Some((nc, nlen)) = decode_perl_cp_at(spec, hay, *pos) {
+                    if (0x30..=0x37).contains(&nc) {
+                        *pos += nlen;
+                        val = (val << 3) | (nc - 0x30);
+                        count += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            val
+        }
+        0x78 /* 'x' */ => {
+            let save = *pos;
+            if let Some((c1, l1)) = decode_perl_cp_at(spec, hay, *pos) {
+                *pos += l1;
+                if let Some((c2, l2)) = decode_perl_cp_at(spec, hay, *pos) {
+                    let d1 = char::from_u32(c1 as u32).and_then(|ch| ch.to_digit(16));
+                    let d2 = char::from_u32(c2 as u32).and_then(|ch| ch.to_digit(16));
+                    if let (Some(h1), Some(h2)) = (d1, d2) {
+                        *pos += l2;
+                        return ((h1 << 4) | h2) as u64;
+                    }
+                }
+            }
+            *pos = save;
+            0
+        }
+        other => other,
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn parse_tr_spec_ranges_cps(spec: &str) -> TrRanges {
     let hay = spec.as_bytes();
-    let mut cps = Vec::with_capacity(spec.len());
-    let mut pos = 0usize;
-    while let Some((cp, clen)) = decode_perl_cp_at(spec, hay, pos) {
-        cps.push(cp);
-        pos += clen;
-    }
     let mut out = TrRanges::new();
-    let mut i = 0usize;
-    while i < cps.len() {
-        let c = if cps[i] == b'\\' as u64 && i + 1 < cps.len() {
-            decode_tr_escape_cps(&cps, &mut i)
+    let mut pos = 0usize;
+    while let Some((raw_c, clen)) = decode_perl_cp_at(spec, hay, pos) {
+        pos += clen;
+        let c = if raw_c == b'\\' as u64 && pos < hay.len() {
+            decode_tr_escape_cps_stream(spec, hay, &mut pos)
         } else {
-            cps[i]
+            raw_c
         };
-        if i + 2 < cps.len() && cps[i + 1] == b'-' as u64 {
-            let end_c = if cps[i + 2] == b'\\' as u64 && i + 3 < cps.len() {
-                i += 2;
-                decode_tr_escape_cps(&cps, &mut i)
-            } else {
-                i += 2;
-                cps[i]
-            };
-            if c <= end_c {
-                out.push_range(c, end_c);
+        if let Some((dash, dlen)) = decode_perl_cp_at(spec, hay, pos) {
+            if dash == b'-' as u64 && pos + dlen < hay.len() {
+                pos += dlen;
+                let (raw_end, elen) = decode_perl_cp_at(spec, hay, pos).unwrap();
+                pos += elen;
+                let end_c = if raw_end == b'\\' as u64 && pos < hay.len() {
+                    decode_tr_escape_cps_stream(spec, hay, &mut pos)
+                } else {
+                    raw_end
+                };
+                if c <= end_c {
+                    out.push_range(c, end_c);
+                }
+                continue;
             }
-        } else {
-            out.push_range(c, c);
         }
-        i += 1;
+        out.push_range(c, c);
     }
     out
 }
@@ -20299,9 +20582,16 @@ fn apply_tr_ext_utf8_checked(
 ) -> Result<(String, usize), &'static str> {
     let s_ranges = parse_tr_spec_ranges_cps(search);
     let r_ranges = parse_tr_spec_ranges_cps(replace);
-    let merged_s = s_ranges.build_merged();
-    let mut memo: HashMap<u64, Option<u64>> = HashMap::default();
-    const TR_MEMO_CAP: usize = 4096;
+    let merged_s = if flags.translit_comp {
+        Some(s_ranges.build_merged())
+    } else {
+        None
+    };
+    let first_idx_s = if !flags.translit_comp {
+        Some(s_ranges.build_first_index())
+    } else {
+        None
+    };
 
     let mut out = String::new();
     out.try_reserve(input.len().min(max_bytes))
@@ -20313,8 +20603,9 @@ fn apply_tr_ext_utf8_checked(
 
     while let Some((cp, clen)) = decode_perl_cp_at(input, hay, pos) {
         pos += clen;
-        let in_search = merged_s.contains(cp);
         if flags.translit_comp {
+            let ms = merged_s.as_ref().unwrap();
+            let in_search = ms.contains(cp);
             if !in_search {
                 count += 1;
                 let replacement = if r_ranges.is_empty() {
@@ -20323,7 +20614,7 @@ fn apply_tr_ext_utf8_checked(
                     }
                     cp
                 } else {
-                    let less_in_s = merged_s.count_less(cp);
+                    let less_in_s = ms.count_less(cp);
                     let comp_idx = cp.saturating_sub(less_in_s);
                     if let Some(rc) = r_ranges.get(comp_idx) {
                         rc
@@ -20348,23 +20639,14 @@ fn apply_tr_ext_utf8_checked(
                 }
                 last_translit = None;
             }
-        } else if in_search {
+        } else if let Some(idx) = first_idx_s.as_ref().unwrap().first_index_of(cp) {
             count += 1;
-            let replacement_opt = if let Some(&cached) = memo.get(&cp) {
-                cached
+            let replacement_opt = if let Some(rc) = r_ranges.get(idx) {
+                Some(rc)
+            } else if flags.translit_del {
+                None
             } else {
-                let idx = s_ranges.first_index_of(cp).unwrap_or(0);
-                let val = if let Some(rc) = r_ranges.get(idx) {
-                    Some(rc)
-                } else if flags.translit_del {
-                    None
-                } else {
-                    r_ranges.last.or(Some(cp))
-                };
-                if memo.len() < TR_MEMO_CAP {
-                    memo.insert(cp, val);
-                }
-                val
+                r_ranges.last.or(Some(cp))
             };
             match replacement_opt {
                 None => continue,
@@ -20490,9 +20772,16 @@ pub fn apply_tr_checked(
 
     let s_ranges = parse_tr_spec_ranges_char(search);
     let r_ranges = parse_tr_spec_ranges_char(replace);
-    let merged_s = s_ranges.build_merged();
-    let mut memo: HashMap<char, Option<char>> = HashMap::default();
-    const TR_MEMO_CAP: usize = 4096;
+    let merged_s = if flags.translit_comp {
+        Some(s_ranges.build_merged())
+    } else {
+        None
+    };
+    let first_idx_s = if !flags.translit_comp {
+        Some(s_ranges.build_first_index())
+    } else {
+        None
+    };
 
     let mut out = String::new();
     out.try_reserve(input.len().min(max_bytes))
@@ -20502,8 +20791,9 @@ pub fn apply_tr_checked(
 
     for ch in input.chars() {
         let cp = ch as u32 as u64;
-        let in_search = merged_s.contains(cp);
         if flags.translit_comp {
+            let ms = merged_s.as_ref().unwrap();
+            let in_search = ms.contains(cp);
             if !in_search {
                 count += 1;
                 let replacement = if r_ranges.is_empty() {
@@ -20512,7 +20802,7 @@ pub fn apply_tr_checked(
                     }
                     ch
                 } else {
-                    let less_in_s = merged_s.count_less(cp);
+                    let less_in_s = ms.count_less(cp);
                     let comp_idx = cp.saturating_sub(less_in_s);
                     if let Some(rc) = r_ranges.get(comp_idx) {
                         char::from_u32(rc as u32).unwrap_or(ch)
@@ -20540,28 +20830,19 @@ pub fn apply_tr_checked(
                 out.push(ch);
                 last_translit = None;
             }
-        } else if in_search {
+        } else if let Some(idx) = first_idx_s.as_ref().unwrap().first_index_of(cp) {
             count += 1;
-            let replacement_opt = if let Some(&cached) = memo.get(&ch) {
-                cached
+            let replacement_opt = if let Some(rc) = r_ranges.get(idx) {
+                Some(char::from_u32(rc as u32).unwrap_or(ch))
+            } else if flags.translit_del {
+                None
             } else {
-                let idx = s_ranges.first_index_of(cp).unwrap_or(0);
-                let val = if let Some(rc) = r_ranges.get(idx) {
-                    Some(char::from_u32(rc as u32).unwrap_or(ch))
-                } else if flags.translit_del {
-                    None
-                } else {
-                    Some(
-                        r_ranges
-                            .last
-                            .and_then(|v| char::from_u32(v as u32))
-                            .unwrap_or(ch),
-                    )
-                };
-                if memo.len() < TR_MEMO_CAP {
-                    memo.insert(ch, val);
-                }
-                val
+                Some(
+                    r_ranges
+                        .last
+                        .and_then(|v| char::from_u32(v as u32))
+                        .unwrap_or(ch),
+                )
             };
             match replacement_opt {
                 None => continue, // /d delete

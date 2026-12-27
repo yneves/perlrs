@@ -338,7 +338,7 @@ fn load_module_inner(
                 while i + 1 < import_args.len() {
                     let op = import_args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
                     let handler = import_args[i + 1];
-                    vm.set_overload(caller_pkg, op, handler);
+                    vm.set_overload_checked(caller_pkg, op, handler)?;
                     i += 2;
                 }
             }
@@ -718,7 +718,7 @@ fn load_module_slow(
                 while i + 1 < import_args.len() {
                     let op = import_args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
                     let handler = import_args[i + 1];
-                    vm.set_overload(caller_pkg, op, handler);
+                    vm.set_overload_checked(caller_pkg, op, handler)?;
                     i += 2;
                 }
                 return Ok(());
@@ -923,7 +923,7 @@ fn export_symbols_inner(
                             vm.const_subs.insert((to_pkg, sym));
                         }
                         if let Some(proto) = vm.sub_proto_cache.get(&(from_pkg, sym)).cloned() {
-                            vm.sub_proto_cache.insert((to_pkg, sym), proto);
+                            vm.set_sub_proto_cache(to_pkg, sym, proto);
                         }
                         if to_pkg != from_pkg {
                             vm.imported_cvs.insert((to_pkg, sym));
@@ -940,7 +940,7 @@ fn export_symbols_inner(
                 vm.const_subs.insert((to_pkg, sym));
             }
             if let Some(proto) = vm.sub_proto_cache.get(&(from_pkg, sym)).cloned() {
-                vm.sub_proto_cache.insert((to_pkg, sym), proto);
+                vm.set_sub_proto_cache(to_pkg, sym, proto);
             }
             if to_pkg != from_pkg {
                 vm.imported_cvs.insert((to_pkg, sym));
@@ -7595,11 +7595,11 @@ fn hash_util_lock_hash_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmResu
         let gen = vm.heap.gen_of(hid);
         if lock {
             for k in keys {
-                vm.readonly_hash_keys.insert((hid, gen, k));
+                vm.insert_readonly_hash_key(hid, gen, k)?;
             }
         } else {
             for k in keys {
-                vm.readonly_hash_keys.remove(&(hid, gen, k));
+                vm.remove_readonly_hash_key(hid, gen, k);
             }
         }
     }
@@ -7628,9 +7628,9 @@ fn hash_util_lock_value_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmRes
             let k = kv.to_perl_string(&vm.heap, &vm.interner).into_owned();
             let gen = vm.heap.gen_of(hid);
             if lock {
-                vm.readonly_hash_keys.insert((hid, gen, k));
+                vm.insert_readonly_hash_key(hid, gen, k)?;
             } else {
-                vm.readonly_hash_keys.remove(&(hid, gen, k));
+                vm.remove_readonly_hash_key(hid, gen, k);
             }
         }
     }
@@ -15936,7 +15936,7 @@ fn overload_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     while i + 1 < args.len() {
         let op = args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
         let handler = args[i + 1];
-        vm.set_overload(caller_pkg, op, handler);
+        vm.set_overload_checked(caller_pkg, op, handler)?;
         i += 2;
     }
     Ok(Value::ONE)
@@ -15956,14 +15956,14 @@ fn overload_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
             .map(|(_, k)| k.clone())
             .collect();
         for k in to_remove {
-            if let Some(old) = vm.overloads.remove(&(caller_pkg, k)) {
+            if let Some(old) = vm.remove_overload(caller_pkg, k) {
                 vm.heap.release(old);
             }
         }
     } else {
         for &a in &args[1..] {
             let op = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            if let Some(old) = vm.overloads.remove(&(caller_pkg, op)) {
+            if let Some(old) = vm.remove_overload(caller_pkg, op) {
                 vm.heap.release(old);
             }
         }
@@ -16859,9 +16859,7 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                                             }
                                         }
                                     }
-                                    if let Some(sub) = vm.subs.get_mut(fid as usize) {
-                                        sub.proto = Some(new_proto.to_owned());
-                                    }
+                                    vm.set_sub_proto_checked(fid as usize, new_proto.to_owned())?;
                                 }
                             }
                             continue;

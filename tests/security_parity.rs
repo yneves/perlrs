@@ -1881,3 +1881,134 @@ fn final_closure_r2_interner_regex_cache_lvalue_tr_and_eval_subs_g14_to_g18() {
         );
     }
 }
+
+#[test]
+fn final_closure_r3_regex_backend_tr_index_vm_tables_and_eval_compile_g15_g19_g20_g21() {
+    // G15: CompiledRegex::estimated_bytes accounts for compiled Fast (256 KiB / 4 MiB tiers)
+    // and MiniProg backends in both RegexCache and HeapObj::Regex.
+    {
+        let cache_code = r#"for my $i (1..256) { my $p = "[\x{0}-\x{ffff}]{200}$i"; "b" =~ /$p/; } print "OK\n";"#;
+        let run_cache = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(cache_code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(
+            run_cache.exit_code, 0,
+            "G15 short-pattern RegexCache eviction failed: stderr={}",
+            run_cache.stderr
+        );
+
+        for (label, code) in [
+            (
+                "retained_fast_qr",
+                r#"my @a; for my $i (1..3000) { my $p = "[\x{0}-\x{ffff}]{200}$i"; push @a, qr/$p/; } die "N=", scalar(@a), "\n";"#,
+            ),
+            (
+                "retained_backtrack_qr",
+                r#"my @a; for my $i (1..1000) { my $p = "([\\x{0}-\\x{ffff}]{100})\\1$i"; push @a, qr/$p/; } die "N=", scalar(@a), "\n";"#,
+            ),
+        ] {
+            let run = execute_captured_with_config(
+                RunConfig::sandboxed().with_eval(code),
+                b"",
+                Some(65536),
+            );
+            assert_ne!(run.exit_code, 0, "G15 {label} bypassed heap budget");
+            assert!(
+                run.stderr.contains("Out of memory"),
+                "G15 {label} unexpected stderr={}",
+                run.stderr
+            );
+        }
+    }
+
+    // G19: TrFirstIndexMap avoids O(R * N) quadratic CPU stall on repeated tr/// ranges.
+    {
+        let t0 = std::time::Instant::now();
+        let code = r#"my $s = join("", map { chr(0x100 + $_) } 0..9999); my $spec = ("a-b" x 20000) . "\x{100}-\x{c450}"; my $n = eval "\$s =~ tr/$spec/c/"; die "ERR=$@ N=$n" if $@ || $n != 10000;"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G19 tr/// index failed: stderr={}", run.stderr);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "G19 tr/// took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    // G20: readonly_hash_keys (prunes freed hashes & accounts live entries), overloads,
+    // attributes prototype(...), and sub_proto_cache enforce max_heap_bytes.
+    {
+        // Freed hashes must not leak in readonly_hash_keys.
+        let ro_freed = r#"my $k = "a" x 1000000; for my $i (1..50) { my %h = ("$k$i" => 1); Internals::SvREADONLY($h{"$k$i"}, 1); } print "OK\n";"#;
+        let run_freed = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(ro_freed),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(
+            run_freed.exit_code, 0,
+            "G20 readonly_hash_keys dead-hash pruning failed: stderr={}",
+            run_freed.stderr
+        );
+
+        for (label, code) in [
+            (
+                "overloads_table",
+                r#"use overload; my $k = "a" x 1000000; for my $i (1..100) { package Foo; overload->import("$k$i" => sub { 1 }); } die "DONE\n";"#,
+            ),
+            (
+                "attributes_prototype",
+                r#"use attributes; my $p = '$' x 1000000; for my $i (1..100) { eval "sub f$i {}"; attributes->import("main", \&{"f$i"}, "prototype($p)"); } die "DONE\n";"#,
+            ),
+            (
+                "sub_proto_cache_stash",
+                r#"my $p = '$' x 1000000; for my $i (1..60) { $main::{"f$i"} = $p; } die "DONE\n";"#,
+            ),
+        ] {
+            let run = execute_captured_with_config(
+                RunConfig::sandboxed().with_eval(code),
+                b"",
+                Some(65536),
+            );
+            assert_ne!(run.exit_code, 0, "G20 {label} bypassed heap budget");
+            assert!(
+                run.stderr.contains("Out of memory"),
+                "G20 {label} unexpected stderr={}",
+                run.stderr
+            );
+        }
+    }
+
+    // G21: Dynamic eval source amplification is bounded before lexing/parsing/compiling.
+    for (label, code) in [
+        (
+            "eval_token_amp",
+            r#"my $s = "1+" x 3000000 . "1"; eval $s; die "DONE:$@\n";"#,
+        ),
+        (
+            "eval_tr_spec_amp",
+            r#"my $spec = "a" x 12000000; my $s = "a"; eval "\$s =~ tr/$spec/b/"; die "DONE\n";"#,
+        ),
+        (
+            "eval_str_lit_amp",
+            r#"my $s = q(") . ("a" x 15000000) . q("); eval $s; die "DONE:$@\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G21 {label} bypassed heap budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G21 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+}

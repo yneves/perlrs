@@ -261,6 +261,9 @@ impl VmHotExt for Vm {
                         .saturating_add(self.regex_cache.estimated_bytes())
                         .saturating_add(self.subs_estimated_bytes)
                         .saturating_add(self.pack_ptr_table_bytes)
+                        .saturating_add(self.readonly_hash_keys_bytes)
+                        .saturating_add(self.overloads_bytes)
+                        .saturating_add(self.sub_proto_cache_bytes)
                         .saturating_add(
                             self.local_undo
                                 .capacity()

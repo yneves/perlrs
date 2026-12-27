@@ -2347,6 +2347,90 @@ pub struct MiniProg {
     pub raw_code_blocks: Vec<(String, bool, bool)>,
 }
 
+impl MiniProg {
+    /// Conservative heap footprint estimate covering bytecode instructions,
+    /// boxed character classes/tries, and captured metadata tables.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(
+                self.code
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<MiniInst>()),
+            )
+            .saturating_add(
+                self.named_groups
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, usize)>()),
+            )
+            .saturating_add(
+                self.mark_names
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            )
+            .saturating_add(
+                self.raw_code_blocks
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, bool, bool)>()),
+            );
+        for (s, _) in &self.named_groups {
+            total = total.saturating_add(s.capacity());
+        }
+        for s in &self.mark_names {
+            total = total.saturating_add(s.capacity());
+        }
+        for (s, _, _) in &self.raw_code_blocks {
+            total = total.saturating_add(s.capacity());
+        }
+        for inst in &self.code {
+            match inst {
+                MiniInst::Class(c) => {
+                    // Each `MiniClass` owns a boxed 256-byte ASCII bitmap plus range/atom vecs
+                    // and macOS/allocator slab overhead; account generously so repeated `{N}`
+                    // classes stay tightly bounded under `--sandboxed` / `--hardened`.
+                    let extra = std::mem::size_of::<MiniClass>()
+                        .saturating_add(1024)
+                        .saturating_add(
+                            c.ranges
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+                        )
+                        .saturating_add(
+                            c.atoms
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<MiniClassAtom>()),
+                        );
+                    total = total.saturating_add(extra);
+                }
+                MiniInst::LiteralTrie(t) => {
+                    total = total
+                        .saturating_add(std::mem::size_of::<LiteralTrie>())
+                        .saturating_add(
+                            t.nodes
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<LiteralTrieNode>()),
+                        )
+                        .saturating_add(
+                            t.edges
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<(u8, u32)>()),
+                        );
+                }
+                MiniInst::SetExpr(_) => {
+                    total = total.saturating_add(1024);
+                }
+                MiniInst::SubCallNamed(b) => {
+                    total = total.saturating_add(b.0.capacity().saturating_add(32));
+                }
+                MiniInst::LoopStep(_) | MiniInst::Lookbehind(_) | MiniInst::CondAssert(_) => {
+                    total = total.saturating_add(64);
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+}
+
 /// Detect cross-lane code-eval sentinel placeholders (`\x01REEVAL:`, `\x01REPOST:`, `\x01RECOND:`).
 #[inline]
 pub fn has_code_eval_sentinel(pat: &str) -> bool {
