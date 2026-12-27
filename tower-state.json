@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:54:39.601Z",
-  "seq": 421,
-  "clearances": [
-    {
-      "id": "clr-86c773492305",
-      "flightId": "sec-verus-trigger",
-      "flightName": "sec-verus-trigger",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "proofs/verus/gc_slot_invariants.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T18:54:39.601Z",
-      "initialAcquiredAtMs": 1798397679601,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T18:59:39.601Z",
-      "expiresAtMs": 1798397979601,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T18:55:04.744Z",
+  "seq": 422,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
