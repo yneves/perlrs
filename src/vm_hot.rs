@@ -183,7 +183,6 @@ impl VmHotExt for Vm {
                 let sig_hash_id = self.sig_hash_id;
                 let env_hash_id = self.env_hash_id;
                 let isa_array_mask = self.isa_array_mask;
-                let taint_sym = self.interner.get("^TAINT");
                 let mut ops_len = ops.len();
                 loop {
                     if ip >= ops_len {
@@ -1603,7 +1602,7 @@ impl VmHotExt for Vm {
                                     has_tied_containers,
                                     isa_array_mask,
                                     cached_split_arr,
-                                    taint_sym,
+                                    taint_sym: self.interner.get("^TAINT"),
                                     allow_lit_match: !vm_uses_match_vars
                                         && !has_overloads
                                         && !has_tied_containers
@@ -2151,54 +2150,63 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::Concat { dst, a, b } => {
-                            if has_overloads {
-                                break Some(cur_op);
-                            }
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
                             // Zero-copy in-place append: `$s .= $rhs` / `$s = $s . $rhs` when `dst == a` and `rc == 1`!
-                            if dst == a && a != b && va.is_heap() {
+                            // Unblessed `HeapObj::Str` + ASCII `TAG_SSTR` cannot be overloaded, undef, or regex-interp.
+                            if dst == a && a != b && va.is_heap() && self.taint_mode == 0 {
                                 if let Some((bb, bl)) = vb.as_small_str() {
                                     if let Some(aid) = va.as_heap() {
                                         if heap.rc_of(aid) == 1 && bb[..bl].is_ascii() {
-                                            let prev_st = heap
-                                                .slot(aid)
-                                                .map_or(0, |sl| sl.header.ascii_state());
-                                            if let Some(slot) = heap.slot_mut(aid) {
-                                                if let HeapObj::Str(ref mut s) = slot.obj {
-                                                    *ascii_str_cache = None;
-                                                    let old_cap = s.capacity();
-                                                    let was_empty = s.is_empty();
-                                                    s.push_str(unsafe {
-                                                        std::str::from_utf8_unchecked(&bb[..bl])
-                                                    });
-                                                    let new_cap = s.capacity();
-                                                    let next_st = if prev_st == 1 || was_empty {
-                                                        1
-                                                    } else if prev_st == 4 {
-                                                        3
-                                                    } else {
-                                                        prev_st
-                                                    };
-                                                    if next_st != 0 {
-                                                        slot.header.set_ascii_state(next_st);
+                                            let prev_st = heap.slot(aid).and_then(|sl| {
+                                                if sl.header.blessed().is_none() {
+                                                    Some(sl.header.ascii_state())
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                            if let Some(prev_st) = prev_st {
+                                                if let Some(slot) = heap.slot_mut(aid) {
+                                                    if let HeapObj::Str(ref mut s) = slot.obj {
+                                                        *ascii_str_cache = None;
+                                                        let old_cap = s.capacity();
+                                                        let was_empty = s.is_empty();
+                                                        s.push_str(unsafe {
+                                                            std::str::from_utf8_unchecked(&bb[..bl])
+                                                        });
+                                                        let new_cap = s.capacity();
+                                                        let next_st = if prev_st == 1 || was_empty {
+                                                            1
+                                                        } else if prev_st == 4 {
+                                                            3
+                                                        } else {
+                                                            prev_st
+                                                        };
+                                                        if next_st != 0 {
+                                                            slot.header.set_ascii_state(next_st);
+                                                        }
+                                                        if new_cap != old_cap {
+                                                            heap.update_str_bytes(old_cap, new_cap);
+                                                        }
+                                                        continue;
                                                     }
-                                                    if new_cap != old_cap {
-                                                        heap.update_str_bytes(old_cap, new_cap);
-                                                    }
-                                                    continue;
                                                 }
                                             }
                                         }
                                     }
-                                } else if fast_concat_inplace_same_dst_heap(
-                                    heap,
-                                    ascii_str_cache,
-                                    va,
-                                    vb,
-                                ) {
+                                } else if !has_overloads
+                                    && fast_concat_inplace_same_dst_heap(
+                                        heap,
+                                        ascii_str_cache,
+                                        va,
+                                        vb,
+                                    )
+                                {
                                     continue;
                                 }
+                            }
+                            if has_overloads {
+                                break Some(cur_op);
                             }
                             // Ultra-fast path: (0..=5-byte TAG_SSTR) . (non-negative inline int) -> packed <= 6-byte TAG_SSTR using D2!
                             if let Some(ib) = vb.as_inline_int() {

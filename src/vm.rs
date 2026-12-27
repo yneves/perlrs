@@ -13483,6 +13483,50 @@ impl Vm {
                     && (self.is_value_tainted(va) || self.is_value_tainted(vb));
                 let utf8_out = crate::stdlib::is_utf8_flagged(self, va)
                     || crate::stdlib::is_utf8_flagged(self, vb);
+                if dst == a && a != b {
+                    if let Some(aid) = va.as_heap() {
+                        if self.heap.rc_of(aid) == 1
+                            && vb.as_heap() != Some(aid)
+                            && matches!(self.heap.get(aid), Some(HeapObj::Str(_)))
+                        {
+                            let mut sbuf = [0u8; 64];
+                            let owned_sb: Option<String>;
+                            let (sb_ref, tail_hint): (&str, u8) =
+                                if let Some(len_b) = write_val_fast(vb, &self.heap, &mut sbuf) {
+                                    (
+                                        unsafe { std::str::from_utf8_unchecked(&sbuf[..len_b]) },
+                                        str_bytes_encoding_state(&sbuf[..len_b]),
+                                    )
+                                } else {
+                                    let s = vb.to_perl_string(&self.heap, &self.interner).into_owned();
+                                    let h = value_encoding_state(&self.heap, vb);
+                                    owned_sb = Some(s);
+                                    (owned_sb.as_deref().unwrap(), h)
+                                };
+                            if let Some((is_ascii, new_len)) =
+                                append_str_preserve_state_hint(&mut self.heap, aid, sb_ref, tail_hint)
+                            {
+                                if !self.pos_map.is_empty() {
+                                    self.pos_map.remove(&PosKey::Local(base + a as usize));
+                                }
+                                if utf8_out {
+                                    crate::stdlib::mark_utf8_str_val(self, va);
+                                }
+                                if tainted {
+                                    self.heap.set_tainted(aid, true);
+                                }
+                                if is_ascii {
+                                    self.ascii_str_cache =
+                                        Some((aid, self.heap.slot_gen(aid), new_len));
+                                } else if self.ascii_str_cache.is_some_and(|(cid, _, _)| cid == aid)
+                                {
+                                    self.ascii_str_cache = None;
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 if !tainted && dst != a && a != b {
                     let fidx = self.frames.len() - 1;
                     let fid = self.frame_at(fidx).func_id as usize;
@@ -13515,14 +13559,10 @@ impl Vm {
                 out.push_str(&sa);
                 out.push_str(&sb);
                 let nv_st = {
-                    let c = if self.overloads.is_empty() {
-                        combine_encoding_state(
-                            value_encoding_state(&self.heap, va),
-                            value_encoding_state(&self.heap, vb),
-                        )
-                    } else {
-                        0
-                    };
+                    let c = combine_encoding_state(
+                        value_encoding_state(&self.heap, va),
+                        value_encoding_state(&self.heap, vb),
+                    );
                     if c != 0 { c } else { str_bytes_encoding_state(out.as_bytes()) }
                 };
                 let mut nv = if utf8_out {
@@ -13607,14 +13647,10 @@ impl Vm {
                 out.push_str(&sa);
                 out.push_str(&sb);
                 let nv_st = {
-                    let c = if self.overloads.is_empty() {
-                        combine_encoding_state(
-                            value_encoding_state(&self.heap, first_v),
-                            value_encoding_state(&self.heap, second_v),
-                        )
-                    } else {
-                        0
-                    };
+                    let c = combine_encoding_state(
+                        value_encoding_state(&self.heap, first_v),
+                        value_encoding_state(&self.heap, second_v),
+                    );
                     if c != 0 { c } else { str_bytes_encoding_state(out.as_bytes()) }
                 };
                 let mut nv = if utf8_out {
@@ -13655,11 +13691,7 @@ impl Vm {
                     .into_owned();
                 if let Some(id) = dst_v.as_heap() {
                     if self.heap.rc_of(id) == 1 {
-                        let tail_hint = if self.overloads.is_empty() {
-                            value_encoding_state(&self.heap, src_v)
-                        } else {
-                            0
-                        };
+                        let tail_hint = value_encoding_state(&self.heap, src_v);
                         if let Some((is_ascii, new_len)) =
                             append_str_preserve_state_hint(&mut self.heap, id, &sb, tail_hint)
                         {
@@ -13681,14 +13713,10 @@ impl Vm {
                 let mut out = dst_v.to_perl_string(&self.heap, &self.interner).into_owned();
                 out.push_str(&sb);
                 let nv_st = {
-                    let c = if self.overloads.is_empty() {
-                        combine_encoding_state(
-                            value_encoding_state(&self.heap, dst_v),
-                            value_encoding_state(&self.heap, src_v),
-                        )
-                    } else {
-                        0
-                    };
+                    let c = combine_encoding_state(
+                        value_encoding_state(&self.heap, dst_v),
+                        value_encoding_state(&self.heap, src_v),
+                    );
                     if c != 0 { c } else { str_bytes_encoding_state(out.as_bytes()) }
                 };
                 let mut nv = self.heap.alloc_str(out);
@@ -13775,9 +13803,16 @@ impl Vm {
                         }
                     }
                 }
+                let nv_st = {
+                    let c = combine_encoding_state(
+                        value_encoding_state(&self.heap, dst_v),
+                        str_bytes_encoding_state(suffix.as_bytes()),
+                    );
+                    c
+                };
                 let mut out = dst_v.to_perl_string(&self.heap, &self.interner).into_owned();
                 out.push_str(&suffix);
-                let nv_st = str_bytes_encoding_state(out.as_bytes());
+                let nv_st = if nv_st != 0 { nv_st } else { str_bytes_encoding_state(out.as_bytes()) };
                 let mut nv = self.heap.alloc_str(out);
                 if utf8_out {
                     crate::stdlib::mark_utf8_str_val(self, nv);
@@ -17170,11 +17205,7 @@ impl Vm {
         let sb = rhs_v
             .to_perl_string(&self.heap, &self.interner)
             .into_owned();
-        let tail_hint = if self.overloads.is_empty() {
-            value_encoding_state(&self.heap, rhs_v)
-        } else {
-            0
-        };
+        let tail_hint = value_encoding_state(&self.heap, rhs_v);
         let Some((is_ascii, new_len)) =
             append_str_preserve_state_hint(&mut self.heap, aid, &sb, tail_hint)
         else {
