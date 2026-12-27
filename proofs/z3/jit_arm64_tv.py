@@ -26,6 +26,9 @@ try:
         RotateRight,
         SignExt,
         Solver,
+        UGT,
+        ULE,
+        ULT,
         ZeroExt,
         unsat,
     )
@@ -64,10 +67,10 @@ def prove_ldst_imm_bijection() -> None:
     rn = BitVec("rn", 32)
     byte_off = BitVec("byte_off", 32)
 
-    valid_regs = And(rt <= BitVecVal(31, 32), rn <= BitVecVal(31, 32))
+    valid_regs = And(ULE(rt, BitVecVal(31, 32)), ULE(rn, BitVecVal(31, 32)))
     aligned = (byte_off & BitVecVal(7, 32)) == BitVecVal(0, 32)
     imm12 = LShR(byte_off, 3)
-    in_range = imm12 <= BitVecVal(0xFFF, 32)
+    in_range = ULE(imm12, BitVecVal(0xFFF, 32))
 
     encoded_words = {}
     for name, base in opcodes.items():
@@ -98,7 +101,7 @@ def prove_ldst_imm_bijection() -> None:
         accepted = And(aligned, in_range)
         s_guard = Solver()
         s_guard.add(accepted)
-        s_guard.add(Or((byte_off & BitVecVal(7, 32)) != 0, byte_off > BitVecVal(0x7FF8, 32)))
+        s_guard.add(Or((byte_off & BitVecVal(7, 32)) != 0, UGT(byte_off, BitVecVal(0x7FF8, 32))))
         assert_unsat(f"{name}_rejects_unaligned_or_overflow_offset", s_guard)
 
     # 1c. Pairwise opcode disjointness across all four load/store encoders.
@@ -119,11 +122,11 @@ def prove_bitmask_imm_encoding() -> None:
     bit = BitVec("bit", 32)
 
     valid_regs = And(
-        rd <= BitVecVal(31, 32),
-        rn <= BitVecVal(31, 32),
-        rm <= BitVecVal(31, 32),
+        ULE(rd, BitVecVal(31, 32)),
+        ULE(rn, BitVecVal(31, 32)),
+        ULE(rm, BitVecVal(31, 32)),
     )
-    valid_bit = bit < BitVecVal(64, 32)
+    valid_bit = ULT(bit, BitVecVal(64, 32))
 
     # 2a. `orr_x_bit`: N=1, imms=0, immr=(64 - bit) & 63 => DecodeBitMasks == (1 << bit).
     immr_orr = (BitVecVal(64, 32) - bit) & BitVecVal(63, 32)
@@ -280,16 +283,16 @@ def prove_arr_slot_disjoint_aliasing_guard() -> None:
 
     # Guard condition from `src/jit.rs:350-355`: for each active slot `k < n`,
     # `aids[k]` is not contained in `aids[0..k]`.
-    guard_clauses = [n <= BitVecVal(MAX_ARRAY_SLOTS, 32)]
+    guard_clauses = [ULE(n, BitVecVal(MAX_ARRAY_SLOTS, 32))]
     for k in range(MAX_ARRAY_SLOTS):
         for prev in range(k):
-            guard_clauses.append(Or(n <= BitVecVal(k, 32), aids[k] != aids[prev]))
+            guard_clauses.append(Or(ULE(n, BitVecVal(k, 32)), aids[k] != aids[prev]))
 
     # Negation of pairwise disjointness: exists active pair (i < j < n) with aids[i] == aids[j].
     aliasing_pairs = []
     for i in range(MAX_ARRAY_SLOTS):
         for j in range(i + 1, MAX_ARRAY_SLOTS):
-            aliasing_pairs.append(And(n > BitVecVal(j, 32), aids[i] == aids[j]))
+            aliasing_pairs.append(And(UGT(n, BitVecVal(j, 32)), aids[i] == aids[j]))
 
     s = Solver()
     s.add(*guard_clauses)
