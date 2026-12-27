@@ -1,9 +1,38 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T05:54:48.977Z",
-  "seq": 52,
-  "clearances": [],
+  "updatedAt": "2026-12-27T05:54:53.416Z",
+  "seq": 53,
+  "clearances": [
+    {
+      "id": "clr-3c6a13adbd77",
+      "flightId": "r9-cold-split",
+      "flightName": "r9-cold-split",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/perlfunc_ext.rs",
+        "src/platform.rs",
+        "src/regex_engine.rs",
+        "src/regex_vm.rs",
+        "src/stdlib.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T05:54:53.416Z",
+      "initialAcquiredAtMs": 1798350893416,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T05:59:53.416Z",
+      "expiresAtMs": 1798351193416,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
