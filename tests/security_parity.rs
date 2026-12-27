@@ -1452,3 +1452,146 @@ fn final_r4_regex_set_flat_chain_budget_sinks_and_glob_recursion_g5_g8_g9() {
         );
     }
 }
+
+#[test]
+fn final_r5_parser_chain_depth_heap_container_accounting_and_list_sinks_g10_g11() {
+    // G10: Flat left-associative binary/postfix chains must fail catchably inside eval
+    // with zero native stack overflow (SIGABRT/rc=134) in both default and --sandboxed.
+    for (label, code) in [
+        ("add_chain", r#"my $c = ("1+" x 50000) . "1"; eval $c; print "OK:", ($@ ? 1 : 0), "\n";"#),
+        ("dot_chain", r#"my $c = ('"a".' x 50000) . '"a"'; eval $c; print "OK:", ($@ ? 1 : 0), "\n";"#),
+        ("comma_chain", r#"my $c = ("1," x 50000) . "1"; eval $c; print "OK:", ($@ ? 1 : 0), "\n";"#),
+        ("and_chain", r#"my $c = ("1&&" x 50000) . "1"; eval $c; print "OK:", ($@ ? 1 : 0), "\n";"#),
+        ("cmp_chain", r#"my $c = ("1<" x 50000) . "1"; eval $c; print "OK:", ($@ ? 1 : 0), "\n";"#),
+        ("arrow_hash_chain", r#"my $c = '$a' . ('->{k}' x 50000); eval $c; print "OK:", ($@ ? 1 : 0), "\n";"#),
+        ("arrow_method_chain", r#"my $c = '$a' . ('->m()' x 50000); eval $c; print "OK:", ($@ ? 1 : 0), "\n";"#),
+        ("array_idx_chain", r#"my $c = '$a' . ('[0]' x 50000); eval $c; print "OK:", ($@ ? 1 : 0), "\n";"#),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(
+            run.exit_code, 0,
+            "G10 {label} crashed or failed unexpectedly: stderr={}",
+            run.stderr
+        );
+        assert_eq!(run.stdout, "OK:1\n", "G10 {label} unexpected stdout: {}", run.stdout);
+    }
+
+    // G11 Part A: Heap container byte accounting enforces max_heap_bytes across hash keys,
+    // nested arrays, and high-cardinality hashes under --sandboxed (32 MiB limit).
+    for (label, code) in [
+        (
+            "big_hash_keys",
+            r#"my %h; my $k = "a" x 15000000; for my $i (1..20) { $h{"$k$i"} = 1; } print "BIGKEY_OK=", scalar(keys %h);"#,
+        ),
+        (
+            "nested_arrays",
+            r#"my @a; for my $i (1..100) { push(@a, [1..500000]); } print "NESTED_OK=", scalar(@a);"#,
+        ),
+        (
+            "large_hash_cardinality",
+            r#"my %h; for my $i (1..1000000) { $h{"k$i"} = 1; } print "HASH_OK=", scalar(keys %h);"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run.exit_code, 0,
+            "G11A {label} bypassed 32 MiB sandbox heap budget (stdout={})",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G11A {label} expected Out of memory error, got stderr={}",
+            run.stderr
+        );
+    }
+
+    // G11 Part B: All 6 list/array/string growth sinks must fail cleanly under BOTH
+    // --sandboxed AND --hardened (taint_mode = 0) budgets.
+    for (label, code, expected) in [
+        (
+            "match_g_list",
+            r#"my @m = (("a" x 5000000) =~ /a/g); print "LEN=", scalar(@m);"#,
+            "Out of memory",
+        ),
+        (
+            "split_empty",
+            r#"my @a = split(//, "a" x 5000000); print "LEN=", scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_c_star",
+            r#"my @a = unpack("C*", "a" x 5000000); print "LEN=", scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_group_repeat",
+            r#"my @a = unpack("(.)2000000", ""); print "LEN=", scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "pack_counted_prefix",
+            r#"my $s = pack("N/a* N/a*", "a" x 10000000, "a" x 10000000); print "LEN=", length($s);"#,
+            "Out of memory",
+        ),
+        (
+            "push_loop",
+            r#"my @a; for my $i (1..5) { push(@a, 1..300000); } print "LEN=", scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "map_expand",
+            r#"my @a = map { (1) x 40 } (1..50000); print "LEN=", scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "tr_expand",
+            r#"my $s = "a" x 10000000; $s =~ tr/a/\x{10000}/; print "LEN=", length($s);"#,
+            "Out of memory",
+        ),
+        (
+            "uc_expand",
+            r#"my $s = uc("\x{0149}" x 7000000); print "LEN=", length($s);"#,
+            "Out of memory",
+        ),
+    ] {
+        // Sandboxed check
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run_sb.exit_code, 0,
+            "G11B sandboxed {label} bypassed budget (stdout={})",
+            run_sb.stdout
+        );
+        assert!(
+            run_sb.stderr.contains(expected),
+            "G11B sandboxed {label} unexpected stderr={}",
+            run_sb.stderr
+        );
+
+        // Hardened check (taint_mode = 0 exercises vm_hot fast paths)
+        let mut hcfg = RunConfig::hardened().with_eval(code);
+        hcfg.taint_mode = 0;
+        let run_h = execute_captured_with_config(hcfg, b"", Some(65536));
+        assert_ne!(
+            run_h.exit_code, 0,
+            "G11B hardened {label} bypassed budget (stdout={})",
+            run_h.stdout
+        );
+        assert!(
+            run_h.stderr.contains(expected),
+            "G11B hardened {label} unexpected stderr={}",
+            run_h.stderr
+        );
+    }
+}

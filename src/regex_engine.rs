@@ -20071,7 +20071,13 @@ fn expand_tr_spec_cps(spec: &str) -> Vec<u64> {
 
 #[cold]
 #[inline(never)]
-fn apply_tr_ext_utf8(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
+fn apply_tr_ext_utf8_checked(
+    input: &str,
+    search: &str,
+    replace: &str,
+    flags: RegexFlags,
+    max_bytes: usize,
+) -> Result<(String, usize), &'static str> {
     let s_cps = expand_tr_spec_cps(search);
     let r_cps = expand_tr_spec_cps(replace);
     let mut map: HashMap<u64, Option<u64>> = HashMap::default();
@@ -20096,7 +20102,9 @@ fn apply_tr_ext_utf8(input: &str, search: &str, replace: &str, flags: RegexFlags
         Vec::new()
     };
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::new();
+    out.try_reserve(input.len().min(max_bytes))
+        .map_err(|_| "Out of memory during string extend\n")?;
     let mut count = 0usize;
     let mut last_translit: Option<u64> = None;
     let hay = input.as_bytes();
@@ -20128,9 +20136,15 @@ fn apply_tr_ext_utf8(input: &str, search: &str, replace: &str, flags: RegexFlags
                     continue;
                 }
                 encode_perl_cp(replacement, &mut out);
+                if out.len() > max_bytes {
+                    return Err("Out of memory during string extend\n");
+                }
                 last_translit = Some(replacement);
             } else {
                 encode_perl_cp(cp, &mut out);
+                if out.len() > max_bytes {
+                    return Err("Out of memory during string extend\n");
+                }
                 last_translit = None;
             }
         } else if let Some(&replacement_opt) = map.get(&cp) {
@@ -20142,19 +20156,37 @@ fn apply_tr_ext_utf8(input: &str, search: &str, replace: &str, flags: RegexFlags
                         continue;
                     }
                     encode_perl_cp(replacement, &mut out);
+                    if out.len() > max_bytes {
+                        return Err("Out of memory during string extend\n");
+                    }
                     last_translit = Some(replacement);
                 }
             }
         } else {
             encode_perl_cp(cp, &mut out);
+            if out.len() > max_bytes {
+                return Err("Out of memory during string extend\n");
+            }
             last_translit = None;
         }
     }
-    (out, count)
+    Ok((out, count))
 }
 
 #[inline(never)]
 pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
+    apply_tr_checked(input, search, replace, flags, usize::MAX)
+        .unwrap_or_else(|_| (String::new(), 0))
+}
+
+#[inline(never)]
+pub fn apply_tr_checked(
+    input: &str,
+    search: &str,
+    replace: &str,
+    flags: RegexFlags,
+    max_bytes: usize,
+) -> Result<(String, usize), &'static str> {
     // Fast ASCII stack-table path: zero HashMap / Vec<char> allocation.
     if input.is_ascii() && search.is_ascii() && replace.is_ascii() {
         let mut s_buf = [0u8; 256];
@@ -20198,7 +20230,9 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
                     }
                 }
             }
-            let mut out = Vec::with_capacity(input.len());
+            let mut out = Vec::new();
+            out.try_reserve(input.len().min(max_bytes))
+                .map_err(|_| "Out of memory during string extend\n")?;
             let mut count = 0usize;
             let mut last_translit: u8 = 0xFF;
             for &b in input.as_bytes() {
@@ -20211,16 +20245,22 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
                     if flags.translit_squash && last_translit == m {
                         continue;
                     }
+                    if out.len() >= max_bytes {
+                        return Err("Out of memory during string extend\n");
+                    }
                     out.push(m);
                     last_translit = m;
                 } else {
+                    if out.len() >= max_bytes {
+                        return Err("Out of memory during string extend\n");
+                    }
                     out.push(b);
                     last_translit = 0xFF;
                 }
             }
             let s = String::from_utf8(out)
                 .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-            return (s, count);
+            return Ok((s, count));
         }
     }
 
@@ -20228,7 +20268,7 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
         || contains_ext_utf8_sentinel(search)
         || contains_ext_utf8_sentinel(replace)
     {
-        return apply_tr_ext_utf8(input, search, replace, flags);
+        return apply_tr_ext_utf8_checked(input, search, replace, flags, max_bytes);
     }
 
     let s_chars = expand_tr_spec(search);
@@ -20255,7 +20295,9 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
         Vec::new()
     };
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::new();
+    out.try_reserve(input.len().min(max_bytes))
+        .map_err(|_| "Out of memory during string extend\n")?;
     let mut count = 0usize;
     let mut last_translit: Option<char> = None;
 
@@ -20284,9 +20326,15 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
                 if flags.translit_squash && last_translit == Some(replacement) {
                     continue;
                 }
+                if out.len().saturating_add(replacement.len_utf8()) > max_bytes {
+                    return Err("Out of memory during string extend\n");
+                }
                 out.push(replacement);
                 last_translit = Some(replacement);
             } else {
+                if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                    return Err("Out of memory during string extend\n");
+                }
                 out.push(ch);
                 last_translit = None;
             }
@@ -20298,17 +20346,23 @@ pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> 
                     if flags.translit_squash && last_translit == Some(replacement) {
                         continue;
                     }
+                    if out.len().saturating_add(replacement.len_utf8()) > max_bytes {
+                        return Err("Out of memory during string extend\n");
+                    }
                     out.push(replacement);
                     last_translit = Some(replacement);
                 }
             }
         } else {
+            if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                return Err("Out of memory during string extend\n");
+            }
             out.push(ch);
             last_translit = None;
         }
     }
 
-    (out, count)
+    Ok((out, count))
 }
 
 const RE_DBG_INFTY_CP: u64 = u64::MAX;

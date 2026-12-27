@@ -152,14 +152,23 @@ fn check_limits_cold(
     local_steps: &mut u64,
     max_steps: u64,
     max_heap_bytes: usize,
-    heap: &Heap,
+    heap: &mut Heap,
+    list_buf_cap: usize,
 ) -> Option<&'static str> {
     *local_steps = local_steps.saturating_add(1);
     if *local_steps > max_steps {
         return Some("Execution step limit exceeded\n");
     }
-    if max_heap_bytes != 0 && heap.is_heap_limit_exceeded() {
-        return Some("Out of memory: heap byte limit exceeded\n");
+    if max_heap_bytes != 0 {
+        if (*local_steps & 0x7FF) == 0 {
+            heap.resync_container_bytes();
+        }
+        let total = heap
+            .estimated_heap_bytes()
+            .saturating_add(list_buf_cap.saturating_mul(std::mem::size_of::<Value>()));
+        if total > max_heap_bytes {
+            return Some("Out of memory: heap byte limit exceeded\n");
+        }
     }
     None
 }
@@ -278,9 +287,13 @@ impl VmHotExt for Vm {
                         break None;
                     }
                     if enforce_limits {
-                        if let Some(err) =
-                            check_limits_cold(&mut local_steps, max_steps, max_heap_bytes, heap)
-                        {
+                        if let Some(err) = check_limits_cold(
+                            &mut local_steps,
+                            max_steps,
+                            max_heap_bytes,
+                            heap,
+                            list_buf.capacity(),
+                        ) {
                             budget_err = Some(err);
                             break None;
                         }
@@ -412,6 +425,11 @@ impl VmHotExt for Vm {
                             }
                         }
                         Op::PushList { src } => {
+                            if list_buf.len() >= max_arr_len
+                                || (max_heap_bytes != 0 && list_buf.len() == list_buf.capacity())
+                            {
+                                break Some(cur_op);
+                            }
                             let v = regs[src as usize];
                             if v.is_heap() {
                                 heap.retain(v);
@@ -634,7 +652,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::IndexSet { target, key, val, is_hash: false } => {
-                            if key == u16::MAX || has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
+                            if key == u16::MAX || max_heap_bytes != 0 || has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -643,7 +661,7 @@ impl VmHotExt for Vm {
                                 if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0 {
                                     break Some(cur_op);
                                 }
-                                if idx >= 0 && (idx as usize) < 1_048_576 {
+                                if idx >= 0 && (idx as usize) < 1_048_576 && (idx as usize) < max_arr_len {
                                     let u = idx as usize;
                                     let is_lv = match heap.get(tid) {
                                         Some(HeapObj::Array(arr)) => arr.get(u).and_then(|v| v.as_heap()).map(|eid| matches!(heap.get(eid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. }))).unwrap_or(false),
@@ -680,7 +698,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ArraySetImm { target, idx, val } => {
-                            if has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
+                            if max_heap_bytes != 0 || (idx as usize) >= max_arr_len || has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -735,7 +753,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::HashSetConst { target, key_idx, val } => {
-                            if has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes || !pos_map.is_empty() {
+                            if max_heap_bytes != 0 || has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let kv = sub.const_str_vals[key_idx as usize];
@@ -853,7 +871,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::IndexSet { target, key, val, is_hash: true } => {
-                            if has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes || !pos_map.is_empty() {
+                            if max_heap_bytes != 0 || has_tied_containers || has_tied_scalars || has_overloads || has_stash_hashes || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let kv = regs[key as usize];
@@ -2522,7 +2540,7 @@ impl VmHotExt for Vm {
                                 || id == BuiltinId::Join as u16;
                             if ctx != Context::List || allow_list {
                                 let warn_uninit = (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on;
-                                if let Some(rv) = fast_common_builtin(heap, list_buf, id, can_fast, warn_uninit, readonly_ids, max_str_bytes) {
+                                if let Some(rv) = fast_common_builtin(heap, list_buf, id, can_fast, warn_uninit, readonly_ids, max_str_bytes, max_arr_len, max_heap_bytes) {
                                     if ctx == Context::List {
                                         let eff_ctx = resolve_effective_call_ctx(ops, ip, dst, ctx, frames[fidx].call_ctx);
                                         if eff_ctx == Context::List {
@@ -2550,7 +2568,7 @@ impl VmHotExt for Vm {
                                 && !has_overloads
                                 && !has_tied_scalars =>
                         {
-                            if let Some(cnt) = try_fast_split_chars_list(heap, list_buf) {
+                            if let Some(cnt) = try_fast_split_chars_list(heap, list_buf, max_arr_len, max_heap_bytes) {
                                 list_written_out = true;
                                 let slot = &mut regs[dst as usize];
                                 let old = *slot;
@@ -2956,7 +2974,9 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ArrayExtendList { arr } => {
-                            if !has_tied_containers
+                            if max_heap_bytes == 0
+                                && max_arr_len == usize::MAX
+                                && !has_tied_containers
                                 && !has_overloads
                                 && fast_array_extend_list(regs, arr, list_buf, heap, isa_array_mask, readonly_ids)
                             {
@@ -2965,7 +2985,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ArrayPush { arr, val } => {
-                            if has_tied_containers || has_overloads {
+                            if max_heap_bytes != 0 || max_arr_len != usize::MAX || has_tied_containers || has_overloads {
                                 break Some(cur_op);
                             }
                             let av = regs[arr as usize];
@@ -3520,7 +3540,8 @@ impl VmHotExt for Vm {
                         }
                     }
                     Op::AssignListToHash { dst } => {
-                        if self.overloads.is_empty()
+                        if self.heap.max_heap_bytes == 0
+                            && self.overloads.is_empty()
                             && self.tied_hashes.is_empty()
                             && self.tied_arrays.is_empty()
                             && self.stash_hashes.is_empty()
@@ -3538,7 +3559,9 @@ impl VmHotExt for Vm {
                         }
                     }
                     Op::PushListFlatten { src, sigil } => {
-                        if matches!(sigil, GlobalSigil::Array | GlobalSigil::Hash)
+                        if self.heap.max_heap_bytes == 0
+                            && self.budget.max_arr_len == usize::MAX
+                            && matches!(sigil, GlobalSigil::Array | GlobalSigil::Hash)
                             && self.overloads.is_empty()
                             && self.tied_hashes.is_empty()
                             && self.tied_arrays.is_empty()
@@ -7583,6 +7606,8 @@ fn fast_common_builtin<S: BuildHasher>(
     warn_uninit: bool,
     readonly_ids: &HashMap<GcId, u32, S>,
     max_str_bytes: usize,
+    max_arr_len: usize,
+    max_heap_bytes: usize,
 ) -> Option<Value> {
     if id == BuiltinId::Ref as u16 {
         if list_buf.len() != 1 {
@@ -8039,6 +8064,17 @@ fn fast_common_builtin<S: BuildHasher>(
         return None;
     }
     if id == BuiltinId::Push as u16 {
+        if max_heap_bytes != 0 {
+            return None;
+        }
+        let add_len = list_buf.len().saturating_sub(1);
+        let cur_len = match heap.get(arr_id) {
+            Some(HeapObj::Array(arr)) => arr.len(),
+            _ => return None,
+        };
+        if cur_len.saturating_add(add_len) > max_arr_len {
+            return None;
+        }
         let len = if let Some(HeapObj::Array(arr)) = heap.get_mut(arr_id) {
             if list_buf.len() > 1 {
                 arr.extend(list_buf.drain(1..));
@@ -14196,7 +14232,12 @@ pub fn fast_push_elem_by_val(
 }
 
 #[inline(never)]
-pub fn try_fast_split_chars_list(heap: &mut Heap, list_buf: &mut Vec<Value>) -> Option<i64> {
+pub fn try_fast_split_chars_list(
+    heap: &mut Heap,
+    list_buf: &mut Vec<Value>,
+    max_arr_len: usize,
+    max_heap_bytes: usize,
+) -> Option<i64> {
     let pv = list_buf[0];
     let is_empty_pat = pv
         .as_small_str()
@@ -14239,6 +14280,16 @@ pub fn try_fast_split_chars_list(heap: &mut Heap, list_buf: &mut Vec<Value>) -> 
             let Some(HeapObj::Str(s)) = heap.get(sid) else {
                 return None;
             };
+            let slen = s.len();
+            if slen > max_arr_len
+                || (max_heap_bytes != 0
+                    && heap
+                        .estimated_heap_bytes()
+                        .saturating_add(slen.saturating_mul(std::mem::size_of::<Value>()))
+                        > max_heap_bytes)
+            {
+                return None;
+            }
             list_buf.clear();
             if st == 1 {
                 let bytes = s.as_bytes();

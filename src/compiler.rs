@@ -684,6 +684,7 @@ pub struct Compiler<'a> {
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
     suppress_debug_line_ptr: usize,
+    compile_depth: usize,
     begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
 }
 
@@ -755,6 +756,7 @@ impl<'a> Compiler<'a> {
             allow_bareword_expr: false,
             emit_debug_lines: false,
             suppress_debug_line_ptr: 0,
+            compile_depth: 0,
             bareword_fh_ptrs: HashSet::new(),
             vars_declared: HashSet::new(),
             strict_vars_errors: Vec::new(),
@@ -10745,6 +10747,17 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_expr(&mut self, expr: &Expr, ctx: Context, dst: Reg) -> Result<(), String> {
+        self.compile_depth += 1;
+        if self.compile_depth > 512 {
+            self.compile_depth -= 1;
+            return Err("Expression nested too deeply".to_owned());
+        }
+        let res = self.compile_expr_inner(expr, ctx, dst);
+        self.compile_depth -= 1;
+        res
+    }
+
+    fn compile_expr_inner(&mut self, expr: &Expr, ctx: Context, dst: Reg) -> Result<(), String> {
         let line = expr.line;
         if line != 0 {
             self.cur().current_line = line;

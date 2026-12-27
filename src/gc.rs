@@ -2718,6 +2718,13 @@ impl SmallKeyMap {
     }
 
     #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Value, Value)>())
+    }
+
+    #[inline]
     fn hash_idx(&self, k: Value) -> usize {
         let seed = self.seed;
         ((k.to_bits() ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
@@ -3040,6 +3047,13 @@ impl MedKeyMap {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<MedSlot>())
     }
 
     #[inline(always)]
@@ -3469,6 +3483,14 @@ impl ArenaStrMap {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ArenaSlot>())
+            .saturating_add(self.arena.capacity())
     }
 
     #[inline(always)]
@@ -4052,6 +4074,77 @@ impl PerlHash {
         PerlHash::Small {
             entries: [(Value::UNDEF, Value::UNDEF); 4],
             len: 0,
+        }
+    }
+
+    /// Estimated heap footprint in bytes for this `PerlHash` (boxed header + buckets + key arena).
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<PerlHash>().saturating_add(match self {
+            PerlHash::Small { .. } => 0,
+            PerlHash::SmallKeys(m) => m.estimated_bytes(),
+            PerlHash::MedKeys(m) => m.estimated_bytes(),
+            PerlHash::Map(m) => m.estimated_bytes(),
+        })
+    }
+
+    /// Conservative upper bound on additional heap bytes that inserting a key of `key_len` bytes
+    /// into this hash may allocate (covering tier promotions, bucket doubling, and arena storage).
+    #[inline]
+    pub fn estimated_insert_growth(&self, key_len: usize) -> usize {
+        let key_need = key_len.saturating_add(5);
+        match self {
+            PerlHash::Small { .. } => {
+                if key_len > 15 {
+                    8usize
+                        .saturating_mul(std::mem::size_of::<ArenaSlot>())
+                        .saturating_add(key_need)
+                } else {
+                    8usize.saturating_mul(std::mem::size_of::<MedSlot>())
+                }
+            }
+            PerlHash::SmallKeys(m) => {
+                if key_len > 15 {
+                    let cap = (m.len.saturating_add(1) * 2).max(8).next_power_of_two();
+                    cap.saturating_mul(std::mem::size_of::<ArenaSlot>())
+                        .saturating_add(key_need)
+                        .saturating_add(m.len.saturating_mul(8))
+                } else if key_len > 6 {
+                    let cap = (m.len.saturating_add(1) * 2).max(8).next_power_of_two();
+                    cap.saturating_mul(std::mem::size_of::<MedSlot>())
+                } else if (m.len + 1) * 12 >= (m.mask + 1) * 7 {
+                    m.estimated_bytes()
+                } else {
+                    0
+                }
+            }
+            PerlHash::MedKeys(m) => {
+                if key_len > 15 {
+                    let cap = (m.len.saturating_add(1) * 2).max(8).next_power_of_two();
+                    cap.saturating_mul(std::mem::size_of::<ArenaSlot>())
+                        .saturating_add(key_need)
+                        .saturating_add(m.len.saturating_mul(16))
+                } else if (m.len + 1) * 10 >= (m.mask + 1) * 7 {
+                    m.estimated_bytes()
+                } else {
+                    0
+                }
+            }
+            PerlHash::Map(m) => {
+                let mut add = if m.arena.len().saturating_add(key_need) > m.arena.capacity() {
+                    m.arena.capacity().max(key_need)
+                } else {
+                    key_need
+                };
+                if (m.len + 1) * 4 >= (m.mask + 1) * 3 {
+                    add = add.saturating_add(
+                        m.slots
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<ArenaSlot>()),
+                    );
+                }
+                add
+            }
         }
     }
 
@@ -5267,6 +5360,7 @@ pub struct GcStats {
     pub cycle_runs: u64,
     pub destroys_run: u64,
     pub live_string_bytes: u64,
+    pub live_container_bytes: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -5354,12 +5448,50 @@ impl Heap {
         }
     }
 
-    /// Estimated live heap footprint in bytes (slots + string buffers).
+    /// Estimated live heap footprint in bytes (slots + string buffers + array/hash containers).
     #[inline]
     pub fn estimated_heap_bytes(&self) -> usize {
         (self.stats.live_objects as usize)
             .saturating_mul(std::mem::size_of::<Slot>())
             .saturating_add(self.stats.live_string_bytes as usize)
+            .saturating_add(self.stats.live_container_bytes as usize)
+    }
+
+    /// Update `live_container_bytes` after an in-place container capacity change.
+    #[inline]
+    pub fn record_container_delta(&mut self, old_bytes: usize, new_bytes: usize) {
+        if new_bytes >= old_bytes {
+            self.stats.live_container_bytes = self
+                .stats
+                .live_container_bytes
+                .saturating_add((new_bytes - old_bytes) as u64);
+        } else {
+            self.stats.live_container_bytes = self
+                .stats
+                .live_container_bytes
+                .saturating_sub((old_bytes - new_bytes) as u64);
+        }
+    }
+
+    /// Exact resync of `live_container_bytes` across all live `Array` and `Hash` slots.
+    #[cold]
+    #[inline(never)]
+    pub fn resync_container_bytes(&mut self) {
+        let mut total = 0u64;
+        for slot in self.slots.iter().flatten() {
+            match &slot.obj {
+                HeapObj::Array(a) => {
+                    total = total.saturating_add(
+                        a.capacity().saturating_mul(std::mem::size_of::<Value>()) as u64,
+                    );
+                }
+                HeapObj::Hash(h) => {
+                    total = total.saturating_add(h.estimated_bytes() as u64);
+                }
+                _ => {}
+            }
+        }
+        self.stats.live_container_bytes = total;
     }
 
     /// Returns `true` if `max_heap_bytes` is non-zero and exceeded.
@@ -5374,6 +5506,8 @@ impl Heap {
         if self.max_heap_bytes != 0 {
             let add_bytes = std::mem::size_of::<Slot>().saturating_add(match &obj {
                 HeapObj::Str(s) => s.capacity(),
+                HeapObj::Array(a) => a.capacity().saturating_mul(std::mem::size_of::<Value>()),
+                HeapObj::Hash(h) => h.estimated_bytes(),
                 _ => 0,
             });
             if self.estimated_heap_bytes().saturating_add(add_bytes) > self.max_heap_bytes {
@@ -5419,6 +5553,17 @@ impl Heap {
         match obj {
             HeapObj::Str(ref s) => {
                 self.stats.live_string_bytes += s.capacity() as u64;
+            }
+            HeapObj::Array(ref a) => {
+                self.stats.live_container_bytes = self.stats.live_container_bytes.saturating_add(
+                    a.capacity().saturating_mul(std::mem::size_of::<Value>()) as u64,
+                );
+            }
+            HeapObj::Hash(ref h) => {
+                self.stats.live_container_bytes = self
+                    .stats
+                    .live_container_bytes
+                    .saturating_add(h.estimated_bytes() as u64);
             }
             HeapObj::Io(ref mut io) => {
                 if io.sysops.is_none() {
@@ -6904,6 +7049,12 @@ impl Heap {
                         }
                         HeapObj::Array(mut arr) => {
                             let cap = arr.capacity();
+                            self.stats.live_container_bytes = self
+                                .stats
+                                .live_container_bytes
+                                .saturating_sub(
+                                    cap.saturating_mul(std::mem::size_of::<Value>()) as u64,
+                                );
                             if cap > 0
                                 && ((cap <= 8 && self.free_vecs.len() < 10_000)
                                     || (cap <= 64 && self.free_vecs.len() < 16))
@@ -6921,6 +7072,10 @@ impl Heap {
                             }
                         }
                         HeapObj::Hash(hbox) => {
+                            self.stats.live_container_bytes = self
+                                .stats
+                                .live_container_bytes
+                                .saturating_sub(hbox.estimated_bytes() as u64);
                             self.recycle_hash_box(hbox);
                         }
                         _ => {}
@@ -7009,6 +7164,10 @@ impl Heap {
                 }
                 HeapObj::Array(mut arr) => {
                     let cap = arr.capacity();
+                    self.stats.live_container_bytes = self
+                        .stats
+                        .live_container_bytes
+                        .saturating_sub(cap.saturating_mul(std::mem::size_of::<Value>()) as u64);
                     if cap > 0
                         && ((cap <= 8 && self.free_vecs.len() < 10_000)
                             || (cap <= 64 && self.free_vecs.len() < 16))
@@ -7026,6 +7185,10 @@ impl Heap {
                     }
                 }
                 HeapObj::Hash(hbox) => {
+                    self.stats.live_container_bytes = self
+                        .stats
+                        .live_container_bytes
+                        .saturating_sub(hbox.estimated_bytes() as u64);
                     self.recycle_hash_box(hbox);
                 }
                 _ => {}
@@ -7981,6 +8144,7 @@ impl Heap {
     pub fn from_snapshot_cold(snap: HeapSnapshot) -> Self {
         let mut slots = Vec::with_capacity(snap.slots.len());
         let mut live_string_bytes = 0u64;
+        let mut live_container_bytes = 0u64;
         for snap_opt in snap.slots {
             let slot_opt = snap_opt.map(|ss| {
                 let obj = match ss.obj {
@@ -7995,8 +8159,17 @@ impl Heap {
                     SnapObj::ScalarCell(v) => HeapObj::ScalarCell(v),
                     SnapObj::Ref(t) => HeapObj::Ref(t),
                     SnapObj::WeakRef(t, gen) => HeapObj::WeakRef(t, gen),
-                    SnapObj::Array(arr) => HeapObj::Array(arr),
-                    SnapObj::Hash(h) => HeapObj::Hash(Box::new(h)),
+                    SnapObj::Array(arr) => {
+                        live_container_bytes = live_container_bytes.saturating_add(
+                            arr.capacity().saturating_mul(std::mem::size_of::<Value>()) as u64,
+                        );
+                        HeapObj::Array(arr)
+                    }
+                    SnapObj::Hash(h) => {
+                        live_container_bytes =
+                            live_container_bytes.saturating_add(h.estimated_bytes() as u64);
+                        HeapObj::Hash(Box::new(h))
+                    }
                     SnapObj::Closure {
                         func_id,
                         upvalues,
@@ -8045,6 +8218,7 @@ impl Heap {
         }
         let mut stats = snap.stats;
         stats.live_string_bytes = live_string_bytes;
+        stats.live_container_bytes = live_container_bytes;
         Self {
             slots,
             free_list: snap.free_list,

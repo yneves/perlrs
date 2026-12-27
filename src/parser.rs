@@ -3582,9 +3582,18 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[inline]
+    fn bump_expr_depth(&mut self) -> Result<(), String> {
+        self.expr_depth += 1;
+        if self.expr_depth > 200 {
+            return Err(self.expr_depth_overflow_err());
+        }
+        Ok(())
+    }
+
     pub fn parse_expr(&mut self, min_bp: u8) -> Result<Expr, String> {
         self.expr_depth += 1;
-        if self.expr_depth > 128 {
+        if self.expr_depth > 200 {
             self.expr_depth -= 1;
             return Err(self.expr_depth_overflow_err());
         }
@@ -3598,16 +3607,25 @@ impl<'a> Parser<'a> {
         self.parse_expr_rest(lhs, min_bp)
     }
 
-    fn parse_expr_rest(&mut self, mut lhs: Expr, min_bp: u8) -> Result<Expr, String> {
+    fn parse_expr_rest(&mut self, lhs: Expr, min_bp: u8) -> Result<Expr, String> {
+        let saved_depth = self.expr_depth;
+        let res = self.parse_expr_rest_inner(lhs, min_bp);
+        self.expr_depth = saved_depth;
+        res
+    }
+
+    fn parse_expr_rest_inner(&mut self, mut lhs: Expr, min_bp: u8) -> Result<Expr, String> {
 
         loop {
             let line = self.line();
             // Postfix operators (arrow, indexing, call, ++, --)
             if self.eat(&TokenKind::Arrow) {
+                self.bump_expr_depth()?;
                 lhs = self.parse_arrow_postfix(lhs, line)?;
                 continue;
             }
             if self.eat(&TokenKind::PlusPlus) {
+                self.bump_expr_depth()?;
                 lhs = Expr {
                     kind: ExprKind::Unary {
                         op: UnOp::PostInc,
@@ -3618,6 +3636,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.eat(&TokenKind::MinusMinus) {
+                self.bump_expr_depth()?;
                 lhs = Expr {
                     kind: ExprKind::Unary {
                         op: UnOp::PostDec,
@@ -3643,6 +3662,7 @@ impl<'a> Parser<'a> {
                         | ExprKind::Call { .. }
                 )
             {
+                self.bump_expr_depth()?;
                 self.bump();
                 let idx = self.parse_expr(0)?;
                 self.expect_token(&TokenKind::RBracket, "']'")?;
@@ -3759,6 +3779,7 @@ impl<'a> Parser<'a> {
                     ExprKind::Call { callee, .. } if !matches!(callee.kind, ExprKind::Bareword(_))
                 ))
             {
+                self.bump_expr_depth()?;
                 self.bump();
                 let is_hash_slice = matches!(
                     lhs.kind,
@@ -3873,6 +3894,7 @@ impl<'a> Parser<'a> {
                     ExprKind::Call { callee, .. } if !matches!(callee.kind, ExprKind::Bareword(_))
                 ))
             {
+                self.bump_expr_depth()?;
                 let args = self.parse_paren_args()?;
                 if !args.is_empty()
                     && matches!(
@@ -3900,6 +3922,7 @@ impl<'a> Parser<'a> {
                 if l_bp < min_bp {
                     break;
                 }
+                self.bump_expr_depth()?;
                 self.bump();
                 let then_expr = self.parse_expr(0)?;
                 self.expect_token(&TokenKind::Colon, "':'")?;
@@ -4033,6 +4056,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let rhs = self.parse_expr(r_bp)?;
+                self.bump_expr_depth()?;
                 lhs = Expr {
                     kind: ExprKind::Binary {
                         op: BinOp::Comma,
@@ -4088,6 +4112,8 @@ impl<'a> Parser<'a> {
             {
                 continue;
             }
+
+            self.bump_expr_depth()?;
 
             // Special handling for `=~` / `!~` with regex/subst/translit
             if matches!(op, BinOp::Match | BinOp::NotMatch) {
@@ -4255,6 +4281,9 @@ impl<'a> Parser<'a> {
             }
             if !is_chainable(next_op) {
                 return Err(format!("syntax error at line {}", self.line()));
+            }
+            if self.expr_depth + chain.len() >= 200 {
+                return Err(self.expr_depth_overflow_err());
             }
             self.bump();
             let next_rhs = self.parse_expr(next_r_bp)?;
@@ -4437,6 +4466,9 @@ impl<'a> Parser<'a> {
                 let start_idx = frames.last().map(|&(idx, _)| idx).unwrap_or(0);
                 let cur_line = frames.last().map(|&(_, l)| l).unwrap_or(line);
                 let frame_items: Vec<Expr> = items.drain(start_idx..).collect();
+                if self.expr_depth + frame_items.len() > 200 {
+                    return Err(self.expr_depth_overflow_err());
+                }
                 let mut folded = frame_items
                     .into_iter()
                     .reduce(|acc, e| Expr {

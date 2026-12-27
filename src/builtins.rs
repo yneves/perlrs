@@ -3281,7 +3281,14 @@ fn call_builtin_rest(
                 }
             }
             if ctx == Context::List {
+                vm.check_arr_and_heap_budget(
+                    args.len(),
+                    args.len().saturating_mul(std::mem::size_of::<Value>()),
+                )?;
                 vm.list_buf.clear();
+                vm.list_buf
+                    .try_reserve(args.len())
+                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                 for v in args.into_iter().rev() {
                     vm.heap.retain(v);
                     vm.list_buf.push(v);
@@ -3323,13 +3330,21 @@ fn call_builtin_rest(
                     let res = vm.heap.alloc_str(rev);
                     return Ok(maybe_taint_result(vm, res, &args));
                 }
+                let max_bytes = vm.effective_str_budget();
                 let mut joined = String::new();
                 for &a in &args {
-                    if !vm.overloads.is_empty() && vm.is_overloaded(a) {
-                        joined.push_str(&vm.overload_to_perl_string(a)?);
+                    let part = if !vm.overloads.is_empty() && vm.is_overloaded(a) {
+                        std::borrow::Cow::Owned(vm.overload_to_perl_string(a)?)
                     } else {
-                        joined.push_str(&a.to_perl_string(&vm.heap, &vm.interner));
+                        a.to_perl_string(&vm.heap, &vm.interner)
+                    };
+                    if joined.len().saturating_add(part.len()) > max_bytes {
+                        return Err("Out of memory during string extend\n".to_owned());
                     }
+                    joined
+                        .try_reserve(part.len())
+                        .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                    joined.push_str(&part);
                 }
                 let rev = if joined.is_ascii() {
                     let mut bytes = joined.into_bytes();
@@ -3521,7 +3536,13 @@ fn call_builtin_rest(
                         let raw = perl_str_to_raw_bytes(&s, is_u);
                         let count = raw.len() as i64;
                         if ctx == Context::List {
-                            vm.list_buf.reserve(raw.len());
+                            vm.check_arr_and_heap_budget(
+                                raw.len(),
+                                raw.len().saturating_mul(std::mem::size_of::<Value>()),
+                            )?;
+                            vm.list_buf
+                                .try_reserve(raw.len())
+                                .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                             for &b in &raw {
                                 let ch = b as char;
                                 let mut u = [0u8; 4];
@@ -3561,15 +3582,43 @@ fn call_builtin_rest(
                                     let bytes = s.as_bytes();
                                     count = bytes.len() as i64;
                                     if ctx == Context::List {
-                                        vm.list_buf.reserve(bytes.len());
+                                        let blen = bytes.len();
+                                        if blen > vm.budget.max_arr_len {
+                                            return Err("Out of memory during array extend\n".to_owned());
+                                        }
+                                        if vm.heap.max_heap_bytes != 0
+                                            && vm
+                                                .heap
+                                                .estimated_heap_bytes()
+                                                .saturating_add(blen.saturating_mul(std::mem::size_of::<Value>()))
+                                                > vm.heap.max_heap_bytes
+                                        {
+                                            return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+                                        }
+                                        vm.list_buf
+                                            .try_reserve(blen)
+                                            .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                                         for &ch in bytes {
                                             vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(&[ch]) });
                                         }
                                     }
                                 } else {
+                                    let max_arr = vm.budget.max_arr_len;
+                                    let max_heap = vm.heap.max_heap_bytes;
+                                    let base_heap = vm.heap.estimated_heap_bytes();
                                     for ch in s.chars() {
                                         count += 1;
                                         if ctx == Context::List {
+                                            let c = count as usize;
+                                            if c > max_arr {
+                                                return Err("Out of memory during array extend\n".to_owned());
+                                            }
+                                            if max_heap != 0
+                                                && base_heap.saturating_add(c.saturating_mul(std::mem::size_of::<Value>()))
+                                                    > max_heap
+                                            {
+                                                return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+                                            }
                                             let mut u = [0u8; 4];
                                             let enc = ch.encode_utf8(&mut u);
                                             vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
@@ -3585,6 +3634,11 @@ fn call_builtin_rest(
                     for ch in text.chars() {
                         count += 1;
                         if ctx == Context::List {
+                            let c = count as usize;
+                            vm.check_arr_and_heap_budget(
+                                c,
+                                c.saturating_mul(std::mem::size_of::<Value>()),
+                            )?;
                             let mut u = [0u8; 4];
                             let enc = ch.encode_utf8(&mut u);
                             vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
@@ -3601,6 +3655,13 @@ fn call_builtin_rest(
                     let mut parts: Vec<String> = Vec::new();
                     if limit < 0 {
                         for ch in text.chars() {
+                            if ctx == Context::List {
+                                let nl = parts.len().saturating_add(1);
+                                vm.check_arr_and_heap_budget(
+                                    nl,
+                                    nl.saturating_mul(std::mem::size_of::<Value>()),
+                                )?;
+                            }
                             parts.push(ch.to_string());
                         }
                         parts.push(String::new());
@@ -3609,6 +3670,13 @@ fn call_builtin_rest(
                         let mut char_iter = text.char_indices().peekable();
                         while parts.len() + 1 < lim {
                             if let Some((bi, ch)) = char_iter.next() {
+                                if ctx == Context::List {
+                                    let nl = parts.len().saturating_add(1);
+                                    vm.check_arr_and_heap_budget(
+                                        nl,
+                                        nl.saturating_mul(std::mem::size_of::<Value>()),
+                                    )?;
+                                }
                                 parts.push(text[bi..bi + ch.len_utf8()].to_owned());
                             } else {
                                 break;
@@ -3622,6 +3690,10 @@ fn call_builtin_rest(
                     }
                     let count = parts.len() as i64;
                     if ctx == Context::List {
+                        vm.check_arr_and_heap_budget(
+                            parts.len(),
+                            parts.len().saturating_mul(std::mem::size_of::<Value>()),
+                        )?;
                         for p in parts {
                             let sv = vm.heap.alloc_str_val(&p);
                             vm.list_buf.push(sv);
@@ -3662,6 +3734,11 @@ fn call_builtin_rest(
                     for tok in text.split_whitespace() {
                         count += 1;
                         if ctx == Context::List {
+                            let c = count as usize;
+                            vm.check_arr_and_heap_budget(
+                                c,
+                                c.saturating_mul(std::mem::size_of::<Value>()),
+                            )?;
                             let sv = vm.heap.alloc_str_val(tok);
                             vm.list_buf.push(sv);
                         }
@@ -3672,13 +3749,35 @@ fn call_builtin_rest(
             }
 
             let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let split_max_parts = if ctx == Context::List {
+                if vm.heap.max_heap_bytes != 0 {
+                    let rem = vm
+                        .heap
+                        .max_heap_bytes
+                        .saturating_sub(vm.heap.estimated_heap_bytes());
+                    vm.budget
+                        .max_arr_len
+                        .min(rem / std::mem::size_of::<Value>().max(8))
+                } else {
+                    vm.budget.max_arr_len
+                }
+            } else {
+                usize::MAX
+            };
 
             let parts: Vec<Option<String>> = match pat_val {
                 None => {
                     if text.is_empty() {
                         Vec::new()
                     } else {
-                        text.split_whitespace().map(|s| Some(s.to_owned())).collect()
+                        let mut res = Vec::new();
+                        for s in text.split_whitespace() {
+                            if res.len() >= split_max_parts {
+                                return Err("Out of memory during array extend\n".to_owned());
+                            }
+                            res.push(Some(s.to_owned()));
+                        }
+                        res
                     }
                 }
                 Some(pv) => {
@@ -3697,10 +3796,10 @@ fn call_builtin_rest(
                             fl.multiline = true;
                             let mrx = vm.regex_cache.get_or_compile("^", fl)?;
                             let mut mctx = vm.make_match_context();
-                            split_regex_vals(&mrx, &text, limit, &mut mctx)
+                            split_regex_vals(&mrx, &text, limit, &mut mctx, split_max_parts)?
                         } else {
                             let mut mctx = vm.make_match_context();
-                            split_regex_vals(&rx, &text, limit, &mut mctx)
+                            split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?
                         }
                     } else {
                         let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -3713,6 +3812,9 @@ fn call_builtin_rest(
                                 let mut rem = trimmed;
                                 while res.len() + 1 < limit as usize {
                                     if let Some(ws) = rem.find(char::is_whitespace) {
+                                        if res.len() >= split_max_parts {
+                                            return Err("Out of memory during array extend\n".to_owned());
+                                        }
                                         res.push(Some(rem[..ws].to_owned()));
                                         rem = rem[ws..].trim_start();
                                     } else {
@@ -3727,16 +3829,26 @@ fn call_builtin_rest(
                                 res
                             } else if limit < 0 {
                                 let trimmed = text.trim_start();
-                                let mut res: Vec<Option<String>> = trimmed
-                                    .split_whitespace()
-                                    .map(|s| Some(s.to_owned()))
-                                    .collect();
+                                let mut res: Vec<Option<String>> = Vec::new();
+                                for s in trimmed.split_whitespace() {
+                                    if res.len() >= split_max_parts {
+                                        return Err("Out of memory during array extend\n".to_owned());
+                                    }
+                                    res.push(Some(s.to_owned()));
+                                }
                                 if !trimmed.is_empty() && text.chars().last().is_some_and(char::is_whitespace) {
                                     res.push(Some(String::new()));
                                 }
                                 res
                             } else {
-                                text.split_whitespace().map(|s| Some(s.to_owned())).collect()
+                                let mut res = Vec::new();
+                                for s in text.split_whitespace() {
+                                    if res.len() >= split_max_parts {
+                                        return Err("Out of memory during array extend\n".to_owned());
+                                    }
+                                    res.push(Some(s.to_owned()));
+                                }
+                                res
                             }
                         } else {
                             let mut fl = crate::regex_engine::RegexFlags::default();
@@ -3753,7 +3865,7 @@ fn call_builtin_rest(
                             } else {
                                 let rx = vm.regex_cache.get_or_compile(&ps, fl)?;
                                 let mut mctx = vm.make_match_context();
-                                split_regex_vals(&rx, &text, limit, &mut mctx)
+                                split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?
                             }
                         }
                     }
@@ -3763,6 +3875,13 @@ fn call_builtin_rest(
             vm.list_buf.clear();
             let count = parts.len() as i64;
             if ctx == Context::List {
+                vm.check_arr_and_heap_budget(
+                    parts.len(),
+                    parts.len().saturating_mul(std::mem::size_of::<Value>()),
+                )?;
+                vm.list_buf
+                    .try_reserve(parts.len())
+                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                 for p in parts {
                     let sv = match p {
                         Some(s) => vm.heap.alloc_str_val(&s),
@@ -4043,15 +4162,37 @@ fn call_builtin_rest(
             if args.len() > 1 && vm.is_readonly(arr_id) {
                 return Err(vm.err_at("Modification of a read-only value attempted"));
             }
-            for &v in &args[1..] {
-                vm.heap.retain(v);
-            }
+            let added = args.len().saturating_sub(1);
+            let (cur_len, old_cap) = match vm.heap.get(arr_id) {
+                Some(HeapObj::Array(arr)) => (arr.len(), arr.capacity()),
+                _ => (0, 0),
+            };
+            let new_len = cur_len.saturating_add(added);
+            let extra_bytes = new_len
+                .saturating_sub(old_cap)
+                .saturating_mul(std::mem::size_of::<Value>());
+            vm.check_arr_and_heap_budget(new_len, extra_bytes)?;
+            let mut new_cap = old_cap;
             let len = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
-                arr.extend_from_slice(&args[1..]);
+                arr.try_reserve(added)
+                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
+                for &v in &args[1..] {
+                    arr.push(v);
+                }
+                new_cap = arr.capacity();
                 arr.len()
             } else {
                 0
             };
+            for &v in &args[1..] {
+                vm.heap.retain(v);
+            }
+            if new_cap != old_cap {
+                vm.heap.record_container_delta(
+                    old_cap.saturating_mul(std::mem::size_of::<Value>()),
+                    new_cap.saturating_mul(std::mem::size_of::<Value>()),
+                );
+            }
             Ok(Value::from_i48_unchecked(len as i64))
         }
         BuiltinId::Pop => {
@@ -4105,18 +4246,39 @@ fn call_builtin_rest(
             if vm.is_readonly(arr_id) {
                 return Err("Modification of a read-only value attempted\n".to_owned());
             }
+            let added = args.len().saturating_sub(1);
+            let (cur_len, old_cap) = match vm.heap.get(arr_id) {
+                Some(HeapObj::Array(arr)) => (arr.len(), arr.capacity()),
+                _ => (0, 0),
+            };
+            let new_len = cur_len.saturating_add(added);
+            vm.check_arr_and_heap_budget(
+                new_len,
+                new_len.saturating_mul(std::mem::size_of::<Value>()),
+            )?;
+            let mut new_vec = Vec::new();
+            new_vec
+                .try_reserve(new_len)
+                .map_err(|_| "Out of memory during array extend\n".to_owned())?;
             for &v in &args[1..] {
                 vm.heap.retain(v);
             }
+            let mut new_cap = old_cap;
             let len = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
-                let mut new_vec = Vec::with_capacity(args.len() - 1 + arr.len());
                 new_vec.extend_from_slice(&args[1..]);
                 new_vec.append(arr);
                 *arr = new_vec;
+                new_cap = arr.capacity();
                 arr.len()
             } else {
                 0
             };
+            if new_cap != old_cap {
+                vm.heap.record_container_delta(
+                    old_cap.saturating_mul(std::mem::size_of::<Value>()),
+                    new_cap.saturating_mul(std::mem::size_of::<Value>()),
+                );
+            }
             Ok(Value::from_i48_unchecked(len as i64))
         }
         BuiltinId::Splice => {
@@ -4172,14 +4334,32 @@ fn call_builtin_rest(
             } else {
                 Vec::new()
             };
+            let old_cap = match vm.heap.get(arr_id) {
+                Some(HeapObj::Array(arr)) => arr.capacity(),
+                _ => 0,
+            };
+            let new_len = arr_len.saturating_sub(count).saturating_add(repl.len());
+            let extra_bytes = new_len
+                .saturating_sub(old_cap)
+                .saturating_mul(std::mem::size_of::<Value>());
+            vm.check_arr_and_heap_budget(new_len, extra_bytes)?;
             for &r in &repl {
                 vm.heap.retain(r);
             }
+            let mut new_cap = old_cap;
             let removed = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
-                arr.splice(off..off + count, repl).collect::<Vec<_>>()
+                let rem = arr.splice(off..off + count, repl).collect::<Vec<_>>();
+                new_cap = arr.capacity();
+                rem
             } else {
                 Vec::new()
             };
+            if new_cap != old_cap {
+                vm.heap.record_container_delta(
+                    old_cap.saturating_mul(std::mem::size_of::<Value>()),
+                    new_cap.saturating_mul(std::mem::size_of::<Value>()),
+                );
+            }
             if ctx == Context::List {
                 let n = removed.len() as i64;
                 vm.list_buf.clear();
@@ -10049,10 +10229,14 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
     let in_utf8 = crate::stdlib::is_utf8_flagged(vm, eff_v);
     let tainted = vm.taint_mode != 0
         && (vm.cur_use_locale() || vm.is_value_tainted(orig_v) || vm.is_value_tainted(eff_v));
-    let out = {
+    let max_bytes = vm.effective_str_budget();
+    let out_res: VmResult<String> = (|| {
         let raw = eff_v.to_perl_string(&vm.heap, &vm.interner);
+        if raw.len() > max_bytes {
+            return Err("Out of memory during string extend\n".to_owned());
+        }
         if raw.is_ascii() {
-            match mode {
+            Ok(match mode {
                 0 | 1 => raw.to_ascii_lowercase(),
                 2 => raw.to_ascii_uppercase(),
                 3 => {
@@ -10060,7 +10244,9 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                     match chars.next() {
                         None => String::new(),
                         Some(c) => {
-                            let mut s = String::with_capacity(raw.len());
+                            let mut s = String::new();
+                            s.try_reserve(raw.len())
+                                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                             s.push(c.to_ascii_lowercase());
                             s.push_str(chars.as_str());
                             s
@@ -10072,14 +10258,16 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                     match chars.next() {
                         None => String::new(),
                         Some(c) => {
-                            let mut s = String::with_capacity(raw.len());
+                            let mut s = String::new();
+                            s.try_reserve(raw.len())
+                                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                             s.push(c.to_ascii_uppercase());
                             s.push_str(chars.as_str());
                             s
                         }
                     }
                 }
-            }
+            })
         } else if is_cur_bytes_mode(vm) {
             let bm = match mode {
                 0 | 1 => 0,
@@ -10087,9 +10275,13 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                 3 => 2,
                 _ => 3,
             };
-            case_convert_bytes_mode(vm, eff_v, &raw, bm)
+            let s = case_convert_bytes_mode(vm, eff_v, &raw, bm);
+            if s.len() > max_bytes {
+                return Err("Out of memory during string extend\n".to_owned());
+            }
+            Ok(s)
         } else if is_ascii_locale_mode(vm, eff_v, &raw) {
-            match mode {
+            Ok(match mode {
                 0 | 1 => raw.to_ascii_lowercase(),
                 2 => raw.to_ascii_uppercase(),
                 3 => {
@@ -10098,7 +10290,9 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                         None => String::new(),
                         Some(c) if !c.is_ascii() => raw.into_owned(),
                         Some(c) => {
-                            let mut s = String::with_capacity(raw.len());
+                            let mut s = String::new();
+                            s.try_reserve(raw.len())
+                                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                             s.push(c.to_ascii_lowercase());
                             s.push_str(chars.as_str());
                             s
@@ -10111,25 +10305,36 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                         None => String::new(),
                         Some(c) if !c.is_ascii() => raw.into_owned(),
                         Some(c) => {
-                            let mut s = String::with_capacity(raw.len());
+                            let mut s = String::new();
+                            s.try_reserve(raw.len())
+                                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                             s.push(c.to_ascii_uppercase());
                             s.push_str(chars.as_str());
                             s
                         }
                     }
                 }
-            }
+            })
         } else if vm.cur_use_locale() && !vm.is_posix_locale_utf8() {
             // Non-UTF-8 locale (e.g. C) with mixed <=0xFF and >0xFF chars:
             // characters <= 0xFF use ASCII-only rules, while > 0xFF use Unicode rules.
-            let mut res = String::with_capacity(raw.len());
+            let mut res = String::new();
+            res.try_reserve(raw.len())
+                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
             match mode {
                 0 => {
                     for c in raw.chars() {
                         if (c as u32) <= 0xFF {
-                            res.push(c.to_ascii_lowercase());
+                            let lc = c.to_ascii_lowercase();
+                            if res.len().saturating_add(lc.len_utf8()) > max_bytes {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            res.push(lc);
                         } else {
                             for lc in c.to_lowercase() {
+                                if res.len().saturating_add(lc.len_utf8()) > max_bytes {
+                                    return Err("Out of memory during string extend\n".to_owned());
+                                }
                                 res.push(lc);
                             }
                         }
@@ -10138,19 +10343,34 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                 1 => {
                     for c in raw.chars() {
                         if (c as u32) <= 0xFF {
-                            res.push(c.to_ascii_lowercase());
+                            let lc = c.to_ascii_lowercase();
+                            if res.len().saturating_add(lc.len_utf8()) > max_bytes {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            res.push(lc);
                         } else {
                             let mut buf = [0u8; 4];
-                            res.push_str(&crate::value::perl_fc(c.encode_utf8(&mut buf)));
+                            let fc = crate::value::perl_fc(c.encode_utf8(&mut buf));
+                            if res.len().saturating_add(fc.len()) > max_bytes {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            res.push_str(&fc);
                         }
                     }
                 }
                 2 => {
                     for c in raw.chars() {
                         if (c as u32) <= 0xFF {
-                            res.push(c.to_ascii_uppercase());
+                            let uc = c.to_ascii_uppercase();
+                            if res.len().saturating_add(uc.len_utf8()) > max_bytes {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            res.push(uc);
                         } else {
                             for uc in c.to_uppercase() {
+                                if res.len().saturating_add(uc.len_utf8()) > max_bytes {
+                                    return Err("Out of memory during string extend\n".to_owned());
+                                }
                                 res.push(uc);
                             }
                         }
@@ -10166,7 +10386,11 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                                 res.push(lc);
                             }
                         }
-                        res.push_str(chars.as_str());
+                        let rest = chars.as_str();
+                        if res.len().saturating_add(rest.len()) > max_bytes {
+                            return Err("Out of memory during string extend\n".to_owned());
+                        }
+                        res.push_str(rest);
                     }
                 }
                 _ => {
@@ -10177,61 +10401,140 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                         } else {
                             res.push_str(&crate::stdlib::titlecase_char_string(c));
                         }
-                        res.push_str(chars.as_str());
+                        let rest = chars.as_str();
+                        if res.len().saturating_add(rest.len()) > max_bytes {
+                            return Err("Out of memory during string extend\n".to_owned());
+                        }
+                        res.push_str(rest);
                     }
                 }
             }
-            res
+            Ok(res)
         } else {
             match mode {
-                0 => raw.chars().flat_map(|c| c.to_lowercase()).collect(),
-                1 => crate::value::perl_fc(&raw),
+                0 => {
+                    let mut res = String::new();
+                    res.try_reserve(raw.len())
+                        .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                    for c in raw.chars() {
+                        for lc in c.to_lowercase() {
+                            if res.len().saturating_add(lc.len_utf8()) > max_bytes {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            res.push(lc);
+                        }
+                    }
+                    Ok(res)
+                }
+                1 => {
+                    let mut res = String::new();
+                    res.try_reserve(raw.len())
+                        .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                    for c in raw.chars() {
+                        let mut buf = [0u8; 4];
+                        let fc = crate::value::perl_fc(c.encode_utf8(&mut buf));
+                        if res.len().saturating_add(fc.len()) > max_bytes {
+                            return Err("Out of memory during string extend\n".to_owned());
+                        }
+                        res.push_str(&fc);
+                    }
+                    Ok(res)
+                }
                 2 => {
                     if raw.contains('\u{0345}') {
                         let chars: Vec<char> = raw.chars().collect();
-                        let mut res = String::with_capacity(raw.len() + 8);
+                        let mut res = String::new();
+                        res.try_reserve(raw.len())
+                            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                         let mut i = 0;
                         while i < chars.len() {
                             if chars[i] == '\u{0345}' {
                                 let mut j = i + 1;
                                 while j < chars.len() && is_combining_mark(chars[j]) {
+                                    if res.len().saturating_add(chars[j].len_utf8()) > max_bytes {
+                                        return Err("Out of memory during string extend\n".to_owned());
+                                    }
                                     res.push(chars[j]);
                                     j += 1;
+                                }
+                                if res.len().saturating_add('\u{0399}'.len_utf8()) > max_bytes {
+                                    return Err("Out of memory during string extend\n".to_owned());
                                 }
                                 res.push('\u{0399}');
                                 i = j;
                             } else {
                                 for uc in chars[i].to_uppercase() {
+                                    if res.len().saturating_add(uc.len_utf8()) > max_bytes {
+                                        return Err("Out of memory during string extend\n".to_owned());
+                                    }
                                     res.push(uc);
                                 }
                                 i += 1;
                             }
                         }
-                        res
+                        Ok(res)
                     } else {
-                        raw.to_uppercase()
+                        let mut res = String::new();
+                        res.try_reserve(raw.len())
+                            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                        for c in raw.chars() {
+                            for uc in c.to_uppercase() {
+                                if res.len().saturating_add(uc.len_utf8()) > max_bytes {
+                                    return Err("Out of memory during string extend\n".to_owned());
+                                }
+                                res.push(uc);
+                            }
+                        }
+                        Ok(res)
                     }
                 }
                 3 => {
                     let mut chars = raw.chars();
                     match chars.next() {
-                        None => String::new(),
-                        Some(c) => c.to_lowercase().to_string() + chars.as_str(),
+                        None => Ok(String::new()),
+                        Some(c) => {
+                            let head = c.to_lowercase().to_string();
+                            let rest = chars.as_str();
+                            let total = head.len().saturating_add(rest.len());
+                            if total > max_bytes {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            let mut s = String::new();
+                            s.try_reserve(total)
+                                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                            s.push_str(&head);
+                            s.push_str(rest);
+                            Ok(s)
+                        }
                     }
                 }
                 _ => {
                     let mut chars = raw.chars();
                     match chars.next() {
-                        None => String::new(),
-                        Some(c) => crate::stdlib::titlecase_char_string(c) + chars.as_str(),
+                        None => Ok(String::new()),
+                        Some(c) => {
+                            let head = crate::stdlib::titlecase_char_string(c);
+                            let rest = chars.as_str();
+                            let total = head.len().saturating_add(rest.len());
+                            if total > max_bytes {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            let mut s = String::new();
+                            s.try_reserve(total)
+                                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                            s.push_str(&head);
+                            s.push_str(rest);
+                            Ok(s)
+                        }
                     }
                 }
             }
         }
-    };
+    })();
     if eff_owned {
         vm.heap.release(eff_v);
     }
+    let out = out_res?;
     let out_utf8 = in_utf8 || out.chars().any(|c| (c as u32) > 0xFF);
     let mut res = if out_utf8 {
         let sid = vm.heap.alloc(HeapObj::Str(out));
@@ -13979,8 +14282,36 @@ fn perl_pack_slice(
             let _ = (star, count, has_count);
             let mut pfx = Vec::new();
             pack_int_for_len(ch, endian, pfx_len, &mut pfx);
+            let cur_len = if *is_utf8 { out_chars.len() } else { out_bytes.len() };
+            let item_len = if item_utf8 {
+                item_chars.len()
+            } else {
+                item_bytes.len()
+            };
+            let add_len = pfx.len().saturating_add(item_len);
+            let total_len = cur_len.saturating_add(add_len);
+            vm.check_str_budget(total_len)?;
+            vm.check_heap_budget_add(total_len)?;
             if *is_utf8 || item_utf8 {
                 promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
+                let utf8_add = pfx
+                    .iter()
+                    .map(|&b| (b as char).len_utf8())
+                    .sum::<usize>()
+                    .saturating_add(if item_utf8 {
+                        item_chars.len()
+                    } else {
+                        item_bytes
+                            .iter()
+                            .map(|&b| (b as char).len_utf8())
+                            .sum::<usize>()
+                    });
+                let utf8_total = out_chars.len().saturating_add(utf8_add);
+                vm.check_str_budget(utf8_total)?;
+                vm.check_heap_budget_add(utf8_total)?;
+                out_chars
+                    .try_reserve(utf8_add)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                 for b in pfx {
                     out_chars.push(b as char);
                 }
@@ -13992,6 +14323,9 @@ fn perl_pack_slice(
                     }
                 }
             } else {
+                out_bytes
+                    .try_reserve(add_len)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                 out_bytes.extend_from_slice(&pfx);
                 out_bytes.extend_from_slice(&item_bytes);
             }
@@ -15457,6 +15791,11 @@ fn perl_unpack_slice(
 
         match ch {
             '.' => {
+                let new_len = out.len().saturating_add(1);
+                vm.check_arr_and_heap_budget(
+                    new_len,
+                    new_len.saturating_mul(std::mem::size_of::<Value>()),
+                )?;
                 let off: i64 = if count == 0 && !star {
                     0
                 } else {
@@ -15483,6 +15822,11 @@ fn perl_unpack_slice(
                 out.push(Value::from_i48_unchecked(off));
             }
             'a' | 'A' | 'Z' => {
+                let new_len = out.len().saturating_add(1);
+                vm.check_arr_and_heap_budget(
+                    new_len,
+                    new_len.saturating_mul(std::mem::size_of::<Value>()),
+                )?;
                 let n = if star {
                     bytes.len().saturating_sub(*pos)
                 } else {
@@ -15552,11 +15896,15 @@ fn perl_unpack_slice(
                     'q' | 'Q' | 'j' | 'J' => 8,
                     _ => 1,
                 };
-                let limit = if star {
-                    bytes.len().saturating_sub(*pos) / step
-                } else {
-                    count
-                };
+                let avail = bytes.len().saturating_sub(*pos) / step;
+                let limit = if star { avail } else { count.min(avail) };
+                let target_len = out.len().saturating_add(limit);
+                vm.check_arr_and_heap_budget(
+                    target_len,
+                    target_len.saturating_mul(std::mem::size_of::<Value>()),
+                )?;
+                out.try_reserve(limit)
+                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                 for _ in 0..limit {
                     if eff_ch == 'w' {
                         match unpack_ber_value(vm, bytes, pos)? {
@@ -15572,7 +15920,15 @@ fn perl_unpack_slice(
                 }
             }
             'f' => {
-                let limit = if star { bytes.len().saturating_sub(*pos) / 4 } else { count };
+                let avail = bytes.len().saturating_sub(*pos) / 4;
+                let limit = if star { avail } else { count.min(avail) };
+                let target_len = out.len().saturating_add(limit);
+                vm.check_arr_and_heap_budget(
+                    target_len,
+                    target_len.saturating_mul(std::mem::size_of::<Value>()),
+                )?;
+                out.try_reserve(limit)
+                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                 for _ in 0..limit {
                     if *pos + 4 > bytes.len() { break; }
                     let b = [bytes[*pos], bytes[*pos + 1], bytes[*pos + 2], bytes[*pos + 3]];
@@ -15586,7 +15942,15 @@ fn perl_unpack_slice(
                 }
             }
             'd' | 'F' | 'D' => {
-                let limit = if star { bytes.len().saturating_sub(*pos) / 8 } else { count };
+                let avail = bytes.len().saturating_sub(*pos) / 8;
+                let limit = if star { avail } else { count.min(avail) };
+                let target_len = out.len().saturating_add(limit);
+                vm.check_arr_and_heap_budget(
+                    target_len,
+                    target_len.saturating_mul(std::mem::size_of::<Value>()),
+                )?;
+                out.try_reserve(limit)
+                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                 for _ in 0..limit {
                     if *pos + 8 > bytes.len() { break; }
                     let mut b = [0u8; 8];
@@ -15605,6 +15969,11 @@ fn perl_unpack_slice(
                     let mut taken = 0usize;
                     while *pos < raw_bytes.len() && (star || taken < count) {
                         if let Some(cp) = decode_one_perl_utf8(vm, raw_bytes, pos) {
+                            let nl = out.len().saturating_add(1);
+                            vm.check_arr_and_heap_budget(
+                                nl,
+                                nl.saturating_mul(std::mem::size_of::<Value>()),
+                            )?;
                             out.push(Value::from_i128(cp as i128, &mut vm.heap));
                             taken += 1;
                         } else {
@@ -15615,6 +15984,11 @@ fn perl_unpack_slice(
                     let mut taken = 0usize;
                     while *pos < utf8_bytes.len() && (star || taken < count) {
                         if let Some(cp) = decode_one_perl_utf8(vm, utf8_bytes, pos) {
+                            let nl = out.len().saturating_add(1);
+                            vm.check_arr_and_heap_budget(
+                                nl,
+                                nl.saturating_mul(std::mem::size_of::<Value>()),
+                            )?;
                             out.push(Value::from_i128(cp as i128, &mut vm.heap));
                             taken += 1;
                         } else {
@@ -15624,6 +15998,11 @@ fn perl_unpack_slice(
                 } else {
                     let mut taken = 0usize;
                     while *pos < data_chars.len() && (star || taken < count) {
+                        let nl = out.len().saturating_add(1);
+                        vm.check_arr_and_heap_budget(
+                            nl,
+                            nl.saturating_mul(std::mem::size_of::<Value>()),
+                        )?;
                         if data_chars[*pos] == '\u{10FFFE}' {
                             if let Some(cp) = decode_ext_utf8_from_chars(data_chars, pos) {
                                 out.push(Value::from_i128(cp as i128, &mut vm.heap));
@@ -15643,6 +16022,11 @@ fn perl_unpack_slice(
                     let mut taken = 0usize;
                     while *pos < utf8_bytes.len() && (star || taken < count) {
                         if let Some(cp) = decode_one_perl_utf8(vm, utf8_bytes, pos) {
+                            let nl = out.len().saturating_add(1);
+                            vm.check_arr_and_heap_budget(
+                                nl,
+                                nl.saturating_mul(std::mem::size_of::<Value>()),
+                            )?;
                             out.push(Value::from_i128(cp as i128, &mut vm.heap));
                             taken += 1;
                         } else {
@@ -15652,6 +16036,11 @@ fn perl_unpack_slice(
                 } else {
                     let mut taken = 0usize;
                     while *pos < data_chars.len() && (star || taken < count) {
+                        let nl = out.len().saturating_add(1);
+                        vm.check_arr_and_heap_budget(
+                            nl,
+                            nl.saturating_mul(std::mem::size_of::<Value>()),
+                        )?;
                         if data_chars[*pos] == '\u{10FFFE}' {
                             if let Some(cp) = decode_ext_utf8_from_chars(data_chars, pos) {
                                 out.push(Value::from_i128(cp as i128, &mut vm.heap));
@@ -15724,7 +16113,15 @@ fn perl_unpack_slice(
             }
             'p' => {
                 let psz = std::mem::size_of::<usize>();
-                let limit = if star { bytes.len().saturating_sub(*pos) / psz } else { count };
+                let avail = bytes.len().saturating_sub(*pos) / psz;
+                let limit = if star { avail } else { count.min(avail) };
+                let target_len = out.len().saturating_add(limit);
+                vm.check_arr_and_heap_budget(
+                    target_len,
+                    target_len.saturating_mul(std::mem::size_of::<Value>()),
+                )?;
+                out.try_reserve(limit)
+                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                 for _ in 0..limit {
                     if *pos + psz > bytes.len() { break; }
                     let mut b = [0u8; std::mem::size_of::<usize>()];
@@ -20569,15 +20966,19 @@ fn split_regex_vals(
     text: &str,
     limit: i64,
     mctx: &mut crate::regex_engine::MatchContext,
-) -> Vec<Option<String>> {
+    max_parts_cap: usize,
+) -> VmResult<Vec<Option<String>>> {
     if text.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if rx.pattern.is_empty() {
         let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
         let mut parts = Vec::new();
         let mut pos = 0usize;
         while parts.len() + 1 < max_parts && pos < text.len() {
+            if parts.len() >= max_parts_cap {
+                return Err("Out of memory during array extend\n".to_owned());
+            }
             let Some(ch) = text[pos..].chars().next() else {
                 break;
             };
@@ -20585,11 +20986,17 @@ fn split_regex_vals(
             pos += ch.len_utf8();
         }
         if pos < text.len() {
+            if parts.len() >= max_parts_cap {
+                return Err("Out of memory during array extend\n".to_owned());
+            }
             parts.push(Some(text[pos..].to_owned()));
         } else if limit < 0 || (limit > 0 && parts.len() < limit as usize) {
+            if parts.len() >= max_parts_cap {
+                return Err("Out of memory during array extend\n".to_owned());
+            }
             parts.push(Some(String::new()));
         }
-        return parts;
+        return Ok(parts);
     }
     let mut parts: Vec<Option<String>> = Vec::new();
     let mut field_start = 0usize;
@@ -20616,6 +21023,9 @@ fn split_regex_vals(
                 .unwrap_or(1);
             continue;
         }
+        if parts.len().saturating_add(1 + m.captures.len()) > max_parts_cap {
+            return Err("Out of memory during array extend\n".to_owned());
+        }
         parts.push(Some(text[field_start..m.full_span.0].to_owned()));
         for cap in &m.captures {
             if let Some((cs, ce)) = cap {
@@ -20641,6 +21051,9 @@ fn split_regex_vals(
     }
 
     if field_start <= text.len() {
+        if parts.len() >= max_parts_cap {
+            return Err("Out of memory during array extend\n".to_owned());
+        }
         parts.push(Some(text[field_start..].to_owned()));
     }
 
@@ -20653,7 +21066,7 @@ fn split_regex_vals(
             parts.pop();
         }
     }
-    parts
+    Ok(parts)
 }
 
 #[inline(never)]
