@@ -1,36 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:24:32.725Z",
-  "seq": 380,
-  "clearances": [
-    {
-      "id": "clr-f06b2fe9f7ea",
-      "flightId": "land-r5-g9-g10",
-      "flightName": "land-r5-g9-g10",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.rs",
-        "src/gc.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T17:24:32.725Z",
-      "initialAcquiredAtMs": 1798392272725,
-      "renewCount": 0,
-      "ownerPid": 74330,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T17:29:32.725Z",
-      "expiresAtMs": 1798392572725,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T17:24:45.364Z",
+  "seq": 381,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -828,6 +801,23 @@
         "web/pkg/perlrs.wasm"
       ],
       "summary": "Flight land-web-wasm-urls landed 952a5a4d touching zones [web/app.js, web/pkg/perlrs.wasm]"
+    },
+    {
+      "id": "ntm-c4d8e197a6",
+      "ts": "2026-12-27T17:24:45.364Z",
+      "kind": "LANDED",
+      "flightId": "land-r5-g9-g10",
+      "headSha": "52c08cbbdd02316eed3c8302cbb0043fe9406008",
+      "zones": [
+        "src/cli.rs",
+        "src/gc.rs",
+        "src/regex_engine.rs",
+        "src/regex_vm.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-r5-g9-g10 landed 52c08cbb touching zones [src/cli.rs, src/gc.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
