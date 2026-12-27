@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T19:08:10.462Z",
-  "seq": 436,
+  "updatedAt": "2026-12-27T19:10:41.725Z",
+  "seq": 437,
   "clearances": [
     {
       "id": "clr-fbb6e5c5fafa",
@@ -26,6 +26,30 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-27T19:13:10.462Z",
       "expiresAtMs": 1798398790462,
+      "missionId": null
+    },
+    {
+      "id": "clr-50b0a17f02d8",
+      "flightId": "docs-round2-fixes",
+      "flightName": "docs-round2-fixes",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "docs/architecture/memory-and-runtime.md",
+        "docs/architecture/overview.md",
+        "docs/iso/architecture.json",
+        "docs/spec/register.md",
+        "scripts/check-docs.mjs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T19:10:41.725Z",
+      "initialAcquiredAtMs": 1798398641725,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T19:15:41.725Z",
+      "expiresAtMs": 1798398941725,
       "missionId": null
     }
   ],
