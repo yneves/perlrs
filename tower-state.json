@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:41:34.717Z",
-  "seq": 247,
+  "updatedAt": "2026-12-27T14:41:45.654Z",
+  "seq": 248,
   "clearances": [
     {
       "id": "clr-63e61031a567",
@@ -48,26 +48,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:47:45.499Z",
       "expiresAtMs": 1798382865499,
-      "missionId": null
-    },
-    {
-      "id": "clr-d3dfe5bc2ba7",
-      "flightId": "land-bytecode-linksec",
-      "flightName": "land-bytecode-linksec",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/bytecode.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:41:34.717Z",
-      "initialAcquiredAtMs": 1798382494717,
-      "renewCount": 0,
-      "ownerPid": 80472,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:46:34.717Z",
-      "expiresAtMs": 1798382794717,
       "missionId": null
     }
   ],
@@ -445,6 +425,17 @@
         "src/intern.rs"
       ],
       "summary": "Flight sec-07 landed 4b8a61f0 touching zones [src/gc.rs, src/intern.rs]"
+    },
+    {
+      "id": "ntm-a2f1e0e19d",
+      "ts": "2026-12-27T14:41:45.654Z",
+      "kind": "LANDED",
+      "flightId": "land-bytecode-linksec",
+      "headSha": "6d61b6230a8cd05fdd015ab5157080022eeb54bc",
+      "zones": [
+        "src/bytecode.rs"
+      ],
+      "summary": "Flight land-bytecode-linksec landed 6d61b623 touching zones [src/bytecode.rs]"
     }
   ],
   "waiters": []
