@@ -11239,7 +11239,17 @@ impl Vm {
                     self.flush_pending_match_vars();
                 }
                 let id = match sigil {
-                    GlobalSigil::Scalar => self.ensure_global_scalar_cell(pkg, name),
+                    GlobalSigil::Scalar => {
+                        if pkg == SymId::MAIN
+                            && self.interner.resolve(name).as_bytes().first() == Some(&b'^')
+                        {
+                            if let Some(cid) = self.get_magic_global_scalar_cell_cold(base, dst, name) {
+                                self.set_reg_owned(base, dst, Value::from_heap(cid));
+                                return Ok(());
+                            }
+                        }
+                        self.ensure_global_scalar_cell(pkg, name)
+                    }
                     GlobalSigil::Array => {
                         if pkg == SymId::MAIN
                             && name == SymId::UNDERSCORE
@@ -31416,6 +31426,45 @@ impl Vm {
             sub.ops.get(ip - 2),
             Some(Op::GetGlobalContainer { dst, sigil: GlobalSigil::Array, pkg: SymId::MAIN, name: SymId::UNDERSCORE }) if *dst == arr
         )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn get_magic_global_scalar_cell_cold(&mut self, base: usize, dst: Reg, name: SymId) -> Option<GcId> {
+        match self.interner.resolve(name) {
+            "^F" if !self.stashes.contains_key(&(SymId::MAIN, name)) => {
+                self.set_global_scalar(SymId::MAIN, name, Value::from_i48_unchecked(2));
+                None
+            }
+            "^T" if !self.stashes.contains_key(&(SymId::MAIN, name)) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                self.set_global_scalar(SymId::MAIN, name, Value::from_i48_unchecked(now));
+                None
+            }
+            "^S" => {
+                let sv = self.compute_caret_s();
+                Some(self.heap.alloc_cell(sv))
+            }
+            "^TAINT" => {
+                let tv = Value::from_i48_unchecked(self.taint_mode as i64);
+                Some(self.heap.alloc_cell(tv))
+            }
+            "^LAST_FH" => {
+                // Release any prior ref in dst before checking weak liveness.
+                self.set_reg_owned(base, dst, Value::UNDEF);
+                let v = self.resolve_last_fh_value();
+                let cid = self.heap.alloc_cell(v);
+                if v.is_heap() {
+                    self.heap.release(v);
+                }
+                Some(cid)
+            }
+            _ => None,
+        }
     }
 
     #[cold]
