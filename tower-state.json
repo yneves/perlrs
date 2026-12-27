@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:10:51.517Z",
-  "seq": 191,
-  "clearances": [],
+  "updatedAt": "2026-12-27T14:11:39.842Z",
+  "seq": 192,
+  "clearances": [
+    {
+      "id": "clr-372f0be180f4",
+      "flightId": "iso-scope",
+      "flightName": "iso-scope",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "docs/iso/README.md",
+        "scripts/verify-iso.sh"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T14:11:39.842Z",
+      "initialAcquiredAtMs": 1798380699842,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T14:16:39.842Z",
+      "expiresAtMs": 1798380999842,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
