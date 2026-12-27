@@ -1,0 +1,14 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-gc-wasm-warn",
+  "clearanceId": "clr-78a0187e8f82",
+  "zones": [
+    "src/gc.rs"
+  ],
+  "mapHash": "a161526a8c027fcd764440eb564d0eb1422608b172732d17a264c1e49022e2e9",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T15:18:02.344Z"
+}
