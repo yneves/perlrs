@@ -98,6 +98,10 @@ impl VmHotExt for Vm {
         let mut last_ret = Value::UNDEF;
         if self.has_arg_lvalue_writer && !vm_actually_may_write_arg_lvalue_cold(self) {
             self.has_arg_lvalue_writer = false;
+            self.has_perl_arg_lvalue_writer = false;
+            detect_forward_methods_for_safe_args_cold(self);
+        } else if self.has_perl_arg_lvalue_writer && !vm_perl_subs_may_write_arg_lvalue_cold(self) {
+            self.has_perl_arg_lvalue_writer = false;
             detect_forward_methods_for_safe_args_cold(self);
         }
 
@@ -179,6 +183,7 @@ impl VmHotExt for Vm {
                 let has_sig_handlers = self.has_sig_handlers;
                 let db_sub_active = self.db_sub_active;
                 let has_arg_lvalue_writer = self.has_arg_lvalue_writer;
+                let has_perl_arg_lvalue_writer = self.has_perl_arg_lvalue_writer;
                 let try_stack = &self.try_stack;
                 let sig_hash_id = self.sig_hash_id;
                 let env_hash_id = self.env_hash_id;
@@ -1711,7 +1716,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ShiftArg { dst } => {
-                            if !has_arg_lvalue_writer && !has_lvalue_substr && frames[fidx].args_id.is_none() {
+                            if !has_perl_arg_lvalue_writer && !has_lvalue_substr && frames[fidx].args_id.is_none() {
                                 let v = if *arg_len > 0 {
                                     let val = arg_stack[*arg_base];
                                     if val.is_heap() {
@@ -2586,7 +2591,7 @@ impl VmHotExt for Vm {
                             if frames[fidx].args_id.is_none()
                                 && !has_tied_containers
                                 && !has_overloads
-                                && !has_arg_lvalue_writer
+                                && !has_perl_arg_lvalue_writer
                                 && !has_lvalue_substr
                             {
                                 if list_buf.is_empty()
@@ -3564,6 +3569,63 @@ fn vm_actually_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
                                 if arr == dst && d2 == dst
                         );
                     let safe_sub_arg = i + 2 < ops.len()
+                        && matches!(
+                            (ops[i + 1], ops[i + 2]),
+                            (
+                                Op::LoadConst { dst: k, .. }
+                                | Op::LoadStr { dst: k, .. }
+                                | Op::Move { dst: k, .. }
+                                | Op::LoadArgElem { dst: k, .. },
+                                Op::PushLvalueElem { target, key, is_hash: false, for_sub_call: true }
+                            ) if target == dst && key == k && k != dst && k != Reg::MAX
+                        );
+                    if !safe_copy && !safe_len && !safe_sub_arg {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.cold")]
+fn vm_perl_subs_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
+    let allow_safe_sub_arg = !vm.has_arg_lvalue_writer;
+    for sub in &vm.subs {
+        let ops = &sub.ops;
+        for (i, op) in ops.iter().enumerate() {
+            match *op {
+                Op::EvalString { .. } | Op::GotoSub { .. } | Op::LoadLvalueCtx { .. } => {
+                    return true;
+                }
+                Op::LoadArgsArray { dst } => {
+                    let safe_copy = i + 2 < ops.len()
+                        && matches!(ops[i + 1], Op::ArrayToList { arr } if arr == dst)
+                        && matches!(ops[i + 2], Op::AssignListToArray { dst: t } if t != dst)
+                        && (i + 3 == ops.len()
+                            || matches!(
+                                ops[i + 3],
+                                Op::NewHash { dst: d }
+                                    | Op::NewArray { dst: d }
+                                    | Op::LoadConst { dst: d, .. }
+                                    | Op::LoadUndef { dst: d }
+                                    | Op::LoadStr { dst: d, .. }
+                                    | Op::LoadVStr { dst: d, .. }
+                                    | Op::ClearReg { reg: d }
+                                    if d == dst
+                            ));
+                    let safe_len = i + 1 < ops.len()
+                        && matches!(
+                            ops[i + 1],
+                            Op::ArrayLen { dst: d2, arr } | Op::ArrayLastIdx { dst: d2, arr }
+                                if arr == dst && d2 == dst
+                        );
+                    let safe_sub_arg = allow_safe_sub_arg
+                        && i + 2 < ops.len()
                         && matches!(
                             (ops[i + 1], ops[i + 2]),
                             (
@@ -14235,7 +14297,7 @@ fn fast_call_method_stash_hot(
             return false;
         };
         p
-    } else if !vm.has_arg_lvalue_writer {
+    } else if !vm.has_perl_arg_lvalue_writer {
         let (pkg_sym, qual_fh) = if let Some((b, l)) = inv.as_small_str() {
             if l == 0 || !b[..l].is_ascii() {
                 return false;
