@@ -1,0 +1,20 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r2-vm-wasm-tests",
+  "clearanceId": "clr-9ef903296a17",
+  "zones": [
+    "src/vm.rs",
+    "src/vm_hot.rs",
+    "src/stdlib.rs",
+    "src/cli.rs",
+    "src/lib.rs",
+    "src/wasm.rs",
+    "tests/security_parity.rs"
+  ],
+  "mapHash": "46af217f212341e2eb2b9f19ebe2245bef5c943b4eafc0b8ebbaaa08f037a2e3",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T16:05:05.057Z"
+}
