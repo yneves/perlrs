@@ -1248,6 +1248,7 @@ fn unescape_literal_str(pattern: &str) -> Option<String> {
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>> {
     let mut inner_pat = pattern;
+    let mut wrapper_is_non_d = false;
     if !flags.case_insensitive {
         // Strip empty `(?:)` wrappers (e.g. `qr_embed`: `/(?:)$RE(?:)/`)
         let mut p = pattern;
@@ -1292,12 +1293,21 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
                         }
                         a_cnt += 1;
                         has_charset_override = true;
+                        wrapper_is_non_d = true;
                     }
-                    b'u' | b'd' | b'l' => {
+                    b'u' => {
                         if in_off {
                             return None;
                         }
                         has_charset_override = true;
+                        wrapper_is_non_d = true;
+                    }
+                    b'd' | b'l' => {
+                        if in_off {
+                            return None;
+                        }
+                        has_charset_override = true;
+                        wrapper_is_non_d = false;
                     }
                     b'n' | b'p' => {
                         if in_off {
@@ -1328,8 +1338,13 @@ fn extract_literal_casefold(pattern: &str, flags: RegexFlags) -> Option<Box<str>
     // Latin-1 vs UTF-8 casefolding diverges for `ss`/`sS`/`Ss`/`SS` <-> `\xDF`/`\u{1E9E}`
     // and any non-ASCII code point (e.g. `"a\xDF" !~ /ass/di`).
     // Bail out to the full Perl VM whenever the literal contains such a character/sequence.
-    let is_d_mode = (!flags.is_unicode_u() && !flags.is_locale() && !flags.is_ascii_a() && !flags.is_ascii_aa() && !crate::regex_vm::pattern_promotes_d_to_u(pattern))
-        || (!flags.case_insensitive && {
+    let is_d_mode = (!wrapper_is_non_d
+        && !flags.is_unicode_u()
+        && !flags.is_locale()
+        && !flags.is_ascii_a()
+        && !flags.is_ascii_aa()
+        && !crate::regex_vm::pattern_promotes_d_to_u(pattern))
+        || (!flags.case_insensitive && !wrapper_is_non_d && {
             let p = pattern.trim_start_matches("(?:").trim_end_matches("(?:)");
             p.strip_prefix("(?")
                 .and_then(|r| r.split_once(':'))

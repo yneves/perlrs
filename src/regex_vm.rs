@@ -3044,7 +3044,23 @@ impl<'a> MiniCompiler<'a> {
                     | MiniInst::UnicodeProp(..)
             );
         let quant_cap = if is_simple_atom { 65534 } else { 32766 };
-        if min_rep > quant_cap || max_opt.map(|m| m > quant_cap || m < min_rep).unwrap_or(false) {
+        if max_opt.is_some_and(|m| m < min_rep) {
+            // Impossible quantifier `{m,n}` with `m > n` (Perl 5.34+ RT #130561):
+            // fail immediately without entering the body, while keeping any
+            // GroupEntry markers inside callable by `(?N)`.
+            if atom.is_empty() {
+                return Some(vec![MiniInst::VerbFail]);
+            }
+            let mut body = atom;
+            shift_mini_pcs(&mut body, 1);
+            let fail_pc = 1 + body.len();
+            let mut out = Vec::with_capacity(fail_pc + 1);
+            out.push(MiniInst::Jump(fail_pc));
+            out.extend(body);
+            out.push(MiniInst::VerbFail);
+            return Some(out);
+        }
+        if min_rep > quant_cap || max_opt.map(|m| m > quant_cap).unwrap_or(false) {
             return None;
         }
         if atom.is_empty() {
@@ -3462,7 +3478,22 @@ impl<'a> MiniCompiler<'a> {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_regex_set(&mut self) -> Option<MiniSetExpr> {
         // `self.pos` points right after `(?[`
-        let expr = self.parse_set_expr()?;
+        // Under `/l`, Perl 5 `(?[...])` still applies Unicode simple folding
+        // for above-Latin-1 code points (e.g. `\N{KELVIN SIGN}` matches `K`/`k`
+        // even in C locale).
+        let pushed_locale_fold = if self.cur_flags().fold_mode == FoldMode::Locale {
+            let mut f = self.cur_flags();
+            f.fold_mode = FoldMode::Default;
+            self.flag_stack.push(f);
+            true
+        } else {
+            false
+        };
+        let expr = self.parse_set_expr();
+        if pushed_locale_fold {
+            self.flag_stack.pop();
+        }
+        let expr = expr?;
         self.skip_set_ws();
         if self.bytes.get(self.pos) == Some(&b']') && self.bytes.get(self.pos + 1) == Some(&b')') {
             self.pos += 2;
@@ -3578,9 +3609,11 @@ impl<'a> MiniCompiler<'a> {
                                     new_f.ascii_a = true;
                                     new_f.perl_d = false;
                                     new_f.perl_l = false;
-                                    if a_cnt >= 2 {
-                                        new_f.fold_mode = FoldMode::AsciiAA;
-                                    }
+                                    new_f.fold_mode = if a_cnt >= 2 {
+                                        FoldMode::AsciiAA
+                                    } else {
+                                        FoldMode::Default
+                                    };
                                 }
                                 b'u' if !in_off => {
                                     new_f.ascii_a = false;
@@ -4233,39 +4266,67 @@ impl<'a> MiniCompiler<'a> {
         let mut ranges: Vec<(u32, u32)> = Vec::new();
         let mut atoms: Vec<MiniClassAtom> = Vec::new();
         let mut first = true;
-        // (escaped, char)
-        let mut tokens: Vec<(bool, char)> = Vec::new();
+        enum ClsTok {
+            Ch(bool, char),
+            Ext(u64),
+        }
+        let mut tokens: Vec<ClsTok> = Vec::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b']' && !first {
                 self.pos += 1;
                 let mut ti = 0usize;
                 while ti < tokens.len() {
-                    if ti + 2 < tokens.len() && !tokens[ti + 1].0 && tokens[ti + 1].1 == '-' {
-                        let lo = tokens[ti].1 as u32;
-                        let hi = tokens[ti + 2].1 as u32;
+                    if ti + 2 < tokens.len() && matches!(tokens[ti + 1], ClsTok::Ch(false, '-')) {
+                        let lo: u64 = match tokens[ti] {
+                            ClsTok::Ch(_, c) => c as u64,
+                            ClsTok::Ext(cp) => cp,
+                        };
+                        let hi: u64 = match tokens[ti + 2] {
+                            ClsTok::Ch(_, c) => c as u64,
+                            ClsTok::Ext(cp) => cp,
+                        };
                         if lo > hi {
                             return None;
                         }
-                        if hi < 128 {
-                            for c in lo..=hi {
-                                table[c as usize] = true;
+                        if hi > 0x10_FFFF || lo > 0x10_FFFF {
+                            if lo < 128 {
+                                let ascii_hi = hi.min(127) as u32;
+                                for c in lo as u32..=ascii_hi {
+                                    table[c as usize] = true;
+                                }
+                                atoms.push(MiniClassAtom::ExtRange(128, hi));
+                            } else {
+                                atoms.push(MiniClassAtom::ExtRange(lo, hi));
                             }
-                        } else if lo < 128 {
-                            for c in lo..128 {
-                                table[c as usize] = true;
-                            }
-                            ranges.push((128, hi));
                         } else {
-                            ranges.push((lo, hi));
+                            let lo32 = lo as u32;
+                            let hi32 = hi as u32;
+                            if hi32 < 128 {
+                                for c in lo32..=hi32 {
+                                    table[c as usize] = true;
+                                }
+                            } else if lo32 < 128 {
+                                for c in lo32..128 {
+                                    table[c as usize] = true;
+                                }
+                                ranges.push((128, hi32));
+                            } else {
+                                ranges.push((lo32, hi32));
+                            }
                         }
                         ti += 3;
                     } else {
-                        let cp = tokens[ti].1 as u32;
-                        if cp < 128 {
-                            table[cp as usize] = true;
-                        } else {
-                            ranges.push((cp, cp));
+                        match tokens[ti] {
+                            ClsTok::Ext(cp) => atoms.push(MiniClassAtom::ExtRange(cp, cp)),
+                            ClsTok::Ch(_, c) => {
+                                let cp = c as u32;
+                                if cp < 128 {
+                                    table[cp as usize] = true;
+                                } else {
+                                    ranges.push((cp, cp));
+                                }
+                            }
                         }
                         ti += 1;
                     }
@@ -4408,33 +4469,33 @@ impl<'a> MiniCompiler<'a> {
                             return None;
                         };
                         if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
-                            atoms.push(MiniClassAtom::ExtRange(cp, cp));
+                            tokens.push(ClsTok::Ext(cp));
                         } else {
                             let ch = char::from_u32(cp as u32)?;
-                            tokens.push((true, ch));
+                            tokens.push(ClsTok::Ch(true, ch));
                         }
                     }
-                    b'n' => tokens.push((true, '\n')),
-                    b'r' => tokens.push((true, '\r')),
-                    b't' => tokens.push((true, '\t')),
-                    b'f' => tokens.push((true, '\x0c')),
-                    b'a' => tokens.push((true, '\x07')),
-                    b'e' => tokens.push((true, '\x1b')),
+                    b'n' => tokens.push(ClsTok::Ch(true, '\n')),
+                    b'r' => tokens.push(ClsTok::Ch(true, '\r')),
+                    b't' => tokens.push(ClsTok::Ch(true, '\t')),
+                    b'f' => tokens.push(ClsTok::Ch(true, '\x0c')),
+                    b'a' => tokens.push(ClsTok::Ch(true, '\x07')),
+                    b'e' => tokens.push(ClsTok::Ch(true, '\x1b')),
                     other => {
                         if other < 0x80 {
-                            tokens.push((true, other as char));
+                            tokens.push(ClsTok::Ch(true, other as char));
                         } else {
                             self.pos -= 1;
                             let ch = self.pat[self.pos..].chars().next()?;
                             self.pos += ch.len_utf8();
-                            tokens.push((true, ch));
+                            tokens.push(ClsTok::Ch(true, ch));
                         }
                     }
                 }
             } else {
                 let ch = self.pat[self.pos..].chars().next()?;
                 self.pos += ch.len_utf8();
-                tokens.push((false, ch));
+                tokens.push(ClsTok::Ch(false, ch));
             }
         }
         None
@@ -5220,9 +5281,11 @@ impl<'a> MiniCompiler<'a> {
                                     new_f.ascii_a = true;
                                     new_f.perl_d = false;
                                     new_f.perl_l = false;
-                                    if a_cnt >= 2 {
-                                        new_f.fold_mode = FoldMode::AsciiAA;
-                                    }
+                                    new_f.fold_mode = if a_cnt >= 2 {
+                                        FoldMode::AsciiAA
+                                    } else {
+                                        FoldMode::Default
+                                    };
                                 }
                                 b'u' if !in_off => {
                                     new_f.ascii_a = false;
@@ -6712,9 +6775,83 @@ impl MiniProg {
             }
         }
 
+        // Only check groups reachable from pc=0 (so unreachable groups inside
+        // impossible quantifiers like `((?1)){8,0}` do not trigger compile-time
+        // infinite-recursion errors; RT #130561).
+        let mut reachable_groups = vec![false; n_groups];
+        reachable_groups[0] = true;
+        {
+            let mut rvis = vec![false; self.code.len()];
+            let mut rstack = vec![0usize];
+            while let Some(pc) = rstack.pop() {
+                if pc >= self.code.len() || rvis[pc] {
+                    continue;
+                }
+                rvis[pc] = true;
+                match &self.code[pc] {
+                    MiniInst::Match | MiniInst::VerbFail => {}
+                    MiniInst::Jump(t) => rstack.push(*t),
+                    MiniInst::Split(a, b) | MiniInst::AltSplit(a, b) => {
+                        rstack.push(*a);
+                        rstack.push(*b);
+                    }
+                    MiniInst::LoopStep(ls) => {
+                        if ls.max != Some(0) {
+                            rstack.push(ls.body_pc);
+                        }
+                        rstack.push(ls.exit_pc);
+                    }
+                    MiniInst::SubCall { group, target_pc } => {
+                        if *group < n_groups {
+                            reachable_groups[*group] = true;
+                        }
+                        rstack.push(*target_pc);
+                        rstack.push(pc + 1);
+                    }
+                    MiniInst::SubCallNamed(sc) => {
+                        if let Some(MiniInst::GroupEntry(g)) =
+                            self.code.get(sc.1.saturating_sub(1))
+                        {
+                            if *g < n_groups {
+                                reachable_groups[*g] = true;
+                            }
+                        }
+                        rstack.push(sc.1);
+                        rstack.push(pc + 1);
+                    }
+                    MiniInst::GroupEntry(g) => {
+                        if *g < n_groups {
+                            reachable_groups[*g] = true;
+                        }
+                        rstack.push(pc + 1);
+                    }
+                    MiniInst::CondCap { no_pc, .. }
+                    | MiniInst::CondRec { no_pc, .. }
+                    | MiniInst::CondCode { no_pc, .. } => {
+                        rstack.push(pc + 1);
+                        rstack.push(*no_pc);
+                    }
+                    MiniInst::CondAssert(ca) => {
+                        rstack.push(pc + 1);
+                        rstack.push(ca.cond_end_pc);
+                        rstack.push(ca.no_pc);
+                    }
+                    MiniInst::Lookahead { end_pc, .. } | MiniInst::Atomic { end_pc } => {
+                        rstack.push(pc + 1);
+                        rstack.push(*end_pc);
+                    }
+                    MiniInst::Lookbehind(lb) => {
+                        rstack.push(pc + 1);
+                        rstack.push(lb.end_pc);
+                    }
+                    _ => rstack.push(pc + 1),
+                }
+            }
+        }
+
         let mut color = vec![0u8; n_groups];
         for start in 0..n_groups {
-            if color[start] != 0 || edges[start].is_empty() {
+            if !reachable_groups[start] || color[start] != 0 || edges[start].is_empty() {
                 continue;
             }
             let mut dfs: Vec<(usize, usize)> = vec![(start, 0)];
@@ -9599,6 +9736,12 @@ pub fn normalize_perl_regex(
                                 .chars()
                                 .filter(|c| !matches!(c, '_' | ' ' | '\t'))
                                 .collect();
+                            if let Ok(cp) = u64::from_str_radix(&cleaned, 16) {
+                                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                                    needs_fancy = true;
+                                    needs_perl_vm = true;
+                                }
+                            }
                             out.push_str("\\x{");
                             out.push_str(&cleaned);
                             out.push('}');
@@ -10673,6 +10816,12 @@ pub fn normalize_perl_regex(
                                 needs_perl_vm = true;
                                 on.push('d');
                             } else if new_charset == CharsetMode::Unicode && saw_u {
+                                if on.contains('i')
+                                    || flags.case_insensitive
+                                    || pattern.contains("(?i")
+                                {
+                                    needs_perl_vm = true;
+                                }
                                 on.push('u');
                             } else if new_charset == CharsetMode::Locale
                                 && (on.contains('i')
@@ -10683,7 +10832,12 @@ pub fn normalize_perl_regex(
                                 needs_perl_vm = true;
                                 on.push('l');
                             } else if new_charset == CharsetMode::Ascii
-                                && (has_regex_set || has_locale_sensitive || pattern.contains("[:"))
+                                && (has_regex_set
+                                    || has_locale_sensitive
+                                    || pattern.contains("[:")
+                                    || on.contains('i')
+                                    || flags.case_insensitive
+                                    || pattern.contains("(?i"))
                             {
                                 needs_perl_vm = true;
                                 on.push('a');
@@ -10977,6 +11131,9 @@ pub fn normalize_perl_regex(
                                     needs_perl_vm = true;
                                     on.push('d');
                                 } else if new_charset == CharsetMode::Unicode && saw_u {
+                                    if eff_i || pattern.contains("(?i") {
+                                        needs_perl_vm = true;
+                                    }
                                     on.push('u');
                                 } else if new_charset == CharsetMode::Locale
                                     && (eff_i
@@ -10987,7 +11144,11 @@ pub fn normalize_perl_regex(
                                     needs_perl_vm = true;
                                     on.push('l');
                                 } else if new_charset == CharsetMode::Ascii
-                                    && (has_regex_set || has_locale_sensitive || pattern.contains("[:"))
+                                    && (has_regex_set
+                                        || has_locale_sensitive
+                                        || pattern.contains("[:")
+                                        || eff_i
+                                        || pattern.contains("(?i"))
                                 {
                                     needs_perl_vm = true;
                                     on.push('a');
@@ -11249,14 +11410,15 @@ pub fn normalize_perl_regex(
                 if let Some(mn) = min_v {
                     if let Some(mx) = max_v {
                         if mn > mx {
-                            // Perl treats `{m,n}` with m > n (e.g. `{37,17}`) as literal text!
+                            // Impossible quantifier `{m,n}` with `m > n` (Perl 5.34+ RT #130561):
+                            // route to MiniProg where `wrap_quant` emits Jump+body+Fail (OPFAIL)
+                            // so subpattern calls `(?N)` stay callable without entering the atom.
+                            needs_perl_vm = true;
                             last_closed_cap = false;
                             last_closed_had_opt_cap = false;
-                            last_was_quant = false;
+                            last_was_quant = true;
                             last_was_keep = false;
-                            out.push_str("\\{");
-                            out.push_str(&pattern[i + 1..j]);
-                            out.push_str("\\}");
+                            out.push_str(&pattern[i..=j]);
                             i = j + 1;
                             continue;
                         }
