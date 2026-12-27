@@ -6028,6 +6028,28 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn release_qr_code_closures_cold(
+        &mut self,
+        cur: GcId,
+        stack_buf: &mut [GcId; 64],
+        sp: &mut usize,
+        overflow: &mut Vec<GcId>,
+    ) {
+        if let Some(closures) = self.qr_code_closures.remove(&cur) {
+            for (cid, _, _) in closures {
+                if *sp < 64 {
+                    stack_buf[*sp] = cid;
+                    *sp += 1;
+                } else {
+                    overflow.push(cid);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hash,regular,pure_instructions")]
     fn release_id_slow(&mut self, id: GcId) {
         let mut stack_buf = [GcId(0); 64];
@@ -6141,16 +6163,12 @@ impl Heap {
                             }
                             HeapObj::Regex(_) => {
                                 if !self.qr_code_closures.is_empty() {
-                                    if let Some(closures) = self.qr_code_closures.remove(&cur) {
-                                        for (cid, _, _) in closures {
-                                            if sp < 64 {
-                                                stack_buf[sp] = cid;
-                                                sp += 1;
-                                            } else {
-                                                overflow.push(cid);
-                                            }
-                                        }
-                                    }
+                                    self.release_qr_code_closures_cold(
+                                        cur,
+                                        &mut stack_buf,
+                                        &mut sp,
+                                        &mut overflow,
+                                    );
                                 }
                             }
                             other => {

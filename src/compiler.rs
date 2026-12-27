@@ -4577,7 +4577,9 @@ impl<'a> Compiler<'a> {
             let j_nonlist = self.cur().sub.emit(Op::JumpIfFalse { cond: wr, target: 0 }, eline);
             self.cur().sub.emit(Op::ClearList, eline);
             self.compile_stmt(branch_stmt, Context::List, dst)?;
-            self.emit_warn_undef_return_if_needed(dst, eline);
+            if self.cur().warn_undef_return {
+                self.emit_warn_undef_return_if_needed(dst, eline);
+            }
             self.cur().sub.emit(Op::DrainDestroys, eline);
             self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: true }, eline);
             let pc_nonlist = self.cur().sub.ops.len() as u32;
@@ -4590,7 +4592,9 @@ impl<'a> Compiler<'a> {
             let pc_scalar = self.cur().sub.ops.len() as u32;
             self.cur().sub.patch_jump(j_scalar, pc_scalar);
             self.compile_stmt(branch_stmt, Context::Scalar, dst)?;
-            self.emit_warn_undef_return_if_needed(dst, eline);
+            if self.cur().warn_undef_return {
+                self.emit_warn_undef_return_if_needed(dst, eline);
+            }
             self.cur().sub.emit(Op::DrainDestroys, eline);
             self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: false }, eline);
             if li + 1 < body.len() {
@@ -4714,7 +4718,7 @@ impl<'a> Compiler<'a> {
                     ExprKind::Binary { op: BinOp::Assign, lhs, .. } if is_list_like_lvalue(lhs)
                 )
         );
-        if last_rt_idx.is_some() {
+        if last_rt_idx.is_some() && self.cur().warn_undef_return {
             self.emit_warn_undef_return_if_needed(dst, line);
         }
         self.cur().sub.emit(Op::DrainDestroys, line);
@@ -11866,7 +11870,13 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<(), String> {
-        let target = target.map(|t| unwrap_const_utf8_mark_str(t).unwrap_or(t));
+        let target = target.map(|t| {
+            if matches!(t.kind, ExprKind::DoBlock(_)) {
+                unwrap_const_utf8_mark_str(t).unwrap_or(t)
+            } else {
+                t
+            }
+        });
         if let Some(parts) = &regex.interp_parts {
             let tr = self.cur().alloc_reg();
             if let Some(t) = target {
@@ -12080,6 +12090,18 @@ impl<'a> Compiler<'a> {
         if !self.has_qr_overload {
             return self.compile_interp_str(parts, dst, line);
         }
+        self.compile_regex_interp_parts_qr_overload_cold(parts, dst, line)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn compile_regex_interp_parts_qr_overload_cold(
+        &mut self,
+        parts: &[InterpPart],
+        dst: Reg,
+        line: u32,
+    ) -> Result<(), String> {
         let mut rewritten = Vec::with_capacity(parts.len());
         let mut quote_depth = 0u32;
         for p in parts {
@@ -22505,8 +22527,9 @@ impl<'a> Compiler<'a> {
         self.cur().free_to(def_r);
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn emit_warn_undef_return_if_needed(&mut self, val_reg: Reg, line: u32) {
         if !self.cur().warn_undef_return
             || !self.cur().uses_warnings
@@ -22517,8 +22540,9 @@ impl<'a> Compiler<'a> {
         self.emit_uninit_warn_msg(val_reg, "Use of uninitialized value".to_owned(), false, line);
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn compile_re_code_blocks(
         &mut self,
         code_blocks: &[ReCodeBlock],
@@ -22652,8 +22676,9 @@ impl<'a> Compiler<'a> {
     /// `exec_match_with_eval_cold` only populates `vm.list_buf` for `/g` list matches;
     /// for non-global matches with embedded code blocks, evaluate in scalar context and
     /// push either the match truth value (when there are no captures or negated) or `$1..$N`.
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn compile_list_re_eval_match(
         &mut self,
         expr: &Expr,
@@ -22703,11 +22728,18 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn ensure_re_eval_outer_env(&mut self) {
-        if !self.cur().re_eval_mode && !self.cur().sub.is_eval {
-            return;
+        if self.cur().re_eval_mode || self.cur().sub.is_eval {
+            self.ensure_re_eval_outer_env_cold();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn ensure_re_eval_outer_env_cold(&mut self) {
         let mut seen: FxHashSet<(VarSigil, String)> = FxHashSet::default();
         for existing in &self.cur().sub.eval_envs {
             for d in existing {
@@ -22726,7 +22758,9 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn collect_outer_eval_env_descs(
         &mut self,
         seen: &mut FxHashSet<(VarSigil, String)>,
@@ -22995,7 +23029,13 @@ impl<'a> Compiler<'a> {
                 regex,
                 negated,
             } => {
-                let target = target.as_deref().map(|t| unwrap_const_utf8_mark_str(t).unwrap_or(t));
+                let target = target.as_deref().map(|t| {
+                    if matches!(t.kind, ExprKind::DoBlock(_)) {
+                        unwrap_const_utf8_mark_str(t).unwrap_or(t)
+                    } else {
+                        t
+                    }
+                });
                 // Compile-time literal `/(?{ ... })/` code block (never allowed in MatchRegexDyn!).
                 // Strictly require `interp_parts.is_none()` and a single balanced `(?{...})` wrapper,
                 // and always evaluate `target` first so side effects are preserved.
@@ -28985,8 +29025,9 @@ fn scan_stmt_refs(
         _ => {}
     }
 }
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn scan_re_code_blocks_for_closures(
     code_blocks: &[ReCodeBlock],
     inside: bool,
@@ -32158,7 +32199,9 @@ fn ops_may_leave_heap_in_reg(ops: &[Op], reg: Reg) -> bool {
     dirty
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn subst_replace_needs_per_match_eval(subst: &SubstLit) -> bool {
     if let Some(rparts) = subst.replace_interp.as_ref() {
         rparts.iter().any(|p| match p {
@@ -34332,8 +34375,9 @@ fn expr_mentions_caret_p(e: &Expr) -> bool {
     }
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn unwrap_const_utf8_mark_str(expr: &Expr) -> Option<&Expr> {
     let ExprKind::DoBlock(stmts) = &expr.kind else {
         return None;
@@ -34432,7 +34476,7 @@ fn fold_const_repost_verbs(regex: &RegexLit) -> Option<RegexLit> {
         return None;
     }
     let mut remap: Vec<Option<usize>> = Vec::with_capacity(folded.len());
-    let mut new_blocks = Vec::with_capacity(folded.len());
+    let mut new_blocks = Vec::with_capacity(folded.len().saturating_sub(1));
     for (i, verb) in folded.iter().enumerate() {
         if verb.is_some() {
             remap.push(None);

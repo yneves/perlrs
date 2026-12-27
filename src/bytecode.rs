@@ -998,21 +998,21 @@ pub struct CompiledSubSnapshot {
 impl CompiledSubSnapshot {
     /// True if this sub snapshot represents an inline `/(?{...})/` / `s/(?{...})//` code block.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code_inline(&self, interner: &Interner) -> bool {
         interner.resolve(self.name) == RE_CODE_SUB_NAME
     }
 
     /// True if this sub snapshot represents a `qr/(?{...})/` code block.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code_qr(&self, interner: &Interner) -> bool {
         interner.resolve(self.name) == RE_CODE_QR_SUB_NAME
     }
 
     /// True if this sub snapshot represents any regex code block closure.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code(&self, interner: &Interner) -> bool {
         matches!(interner.resolve(self.name), RE_CODE_SUB_NAME | RE_CODE_QR_SUB_NAME)
     }
@@ -1097,21 +1097,21 @@ impl CompiledSub {
 
     /// True if this compiled sub represents an inline `/(?{...})/` / `s/(?{...})//` code block.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code_inline(&self, interner: &Interner) -> bool {
         interner.resolve(self.name) == RE_CODE_SUB_NAME
     }
 
     /// True if this compiled sub represents a `qr/(?{...})/` code block.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code_qr(&self, interner: &Interner) -> bool {
         interner.resolve(self.name) == RE_CODE_QR_SUB_NAME
     }
 
     /// True if this compiled sub represents any regex code block closure.
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_re_code(&self, interner: &Interner) -> bool {
         matches!(interner.resolve(self.name), RE_CODE_SUB_NAME | RE_CODE_QR_SUB_NAME)
     }
@@ -2268,8 +2268,9 @@ impl CompiledSub {
     /// Invariant: each `ReCodeSubDesc::func_id` is a program-relative index into
     /// `CompiledProgram::subs` (NOT registered in `sub_protos`). The VM shifts all
     /// `desc.func_id` values by `offset` inside `install_compiled_program`.
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_re_code_subs(&mut self, rx_idx: u16, subs: Vec<ReCodeSubDesc>) {
         let table = self.re_code_subs.get_or_insert_with(|| Box::new(Vec::new()));
         let need = rx_idx as usize + 1;
@@ -2286,8 +2287,9 @@ impl CompiledSub {
     /// Reserves a unique `rx_idx` in `regex_specs` with placeholder pattern `"\x01DYN"`
     /// and the real `flags`, stores `subs` at `re_code_subs[rx_idx]`, and returns a
     /// `const_strs` index containing `"\x01RECODE:{rx_idx}:{flags}"`.
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn add_dyn_re_code_spec(&mut self, flags: String, subs: Vec<ReCodeSubDesc>) -> u32 {
         let rx_idx = self.add_regex_spec("\x01DYN".to_owned(), flags.clone());
         self.set_re_code_subs(rx_idx, subs);
