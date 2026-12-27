@@ -1,9 +1,50 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:12:07.963Z",
-  "seq": 193,
-  "clearances": [],
+  "updatedAt": "2026-12-27T14:12:25.253Z",
+  "seq": 194,
+  "clearances": [
+    {
+      "id": "clr-d208aee0c387",
+      "flightId": "land-iso-monograph",
+      "flightName": "land-iso-monograph",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "docs/design/manifest.json",
+        "docs/design/variations.html",
+        "docs/iso/README.md",
+        "docs/iso/accessibility.json",
+        "docs/iso/ai-safety.json",
+        "docs/iso/architecture.json",
+        "docs/iso/glossary.json",
+        "docs/iso/plain-writing.json",
+        "docs/iso/requirements.json",
+        "docs/iso/risk.json",
+        "docs/iso/software-quality.json",
+        "docs/iso/test-design.json",
+        "docs/iso/usability.json",
+        "docs/iso/user-docs.json",
+        "scripts/export-web-benchmarks.mjs",
+        "scripts/verify-iso.sh",
+        "web/app.js",
+        "web/data/benchmarks.json",
+        "web/index.html",
+        "web/style.css"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T14:12:25.253Z",
+      "initialAcquiredAtMs": 1798380745253,
+      "renewCount": 0,
+      "ownerPid": 57589,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T14:17:25.253Z",
+      "expiresAtMs": 1798381045253,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
