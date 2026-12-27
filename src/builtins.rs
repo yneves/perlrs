@@ -3634,9 +3634,11 @@ fn call_builtin_rest(
                             let mut fl = rx.flags;
                             fl.multiline = true;
                             let mrx = vm.regex_cache.get_or_compile("^", fl)?;
-                            split_regex_vals(&mrx, &text, limit)
+                            let mut mctx = vm.make_match_context();
+                            split_regex_vals(&mrx, &text, limit, &mut mctx)
                         } else {
-                            split_regex_vals(&rx, &text, limit)
+                            let mut mctx = vm.make_match_context();
+                            split_regex_vals(&rx, &text, limit, &mut mctx)
                         }
                     } else {
                         let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -3688,7 +3690,8 @@ fn call_builtin_rest(
                                 vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?
                             } else {
                                 let rx = vm.regex_cache.get_or_compile(&ps, fl)?;
-                                split_regex_vals(&rx, &text, limit)
+                                let mut mctx = vm.make_match_context();
+                                split_regex_vals(&rx, &text, limit, &mut mctx)
                             }
                         }
                     }
@@ -9877,7 +9880,7 @@ fn builtin_chop_impl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 #[inline(never)]
 fn is_ascii_locale_mode(vm: &Vm, v: Value, s: &str) -> bool {
     if vm.cur_use_locale() {
-        !crate::regex_engine::is_locale_utf8() && !s.chars().any(|c| (c as u32) > 0xFF)
+        !vm.is_posix_locale_utf8() && !s.chars().any(|c| (c as u32) > 0xFF)
     } else if !vm.cur_unicode_strings() {
         !crate::stdlib::is_utf8_flagged(vm, v) && !s.chars().any(|c| (c as u32) > 0xFF)
     } else {
@@ -9987,7 +9990,7 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
                     }
                 }
             }
-        } else if vm.cur_use_locale() && !crate::regex_engine::is_locale_utf8() {
+        } else if vm.cur_use_locale() && !vm.is_posix_locale_utf8() {
             // Non-UTF-8 locale (e.g. C) with mixed <=0xFF and >0xFF chars:
             // characters <= 0xFF use ASCII-only rules, while > 0xFF use Unicode rules.
             let mut res = String::with_capacity(raw.len());
@@ -20226,6 +20229,7 @@ fn split_regex_vals(
     rx: &crate::regex_engine::CompiledRegex,
     text: &str,
     limit: i64,
+    mctx: &mut crate::regex_engine::MatchContext,
 ) -> Vec<Option<String>> {
     if text.is_empty() {
         return Vec::new();
@@ -20254,7 +20258,10 @@ fn split_regex_vals(
     let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
 
     while parts.len() + 1 < max_parts && search_pos <= text.len() {
-        let Some(m) = rx.find_from(text, search_pos) else {
+        if mctx.budget.is_exhausted() {
+            break;
+        }
+        let Some(m) = rx.find_from_with_ctx(text, search_pos, mctx) else {
             break;
         };
         if m.full_span.0 == m.full_span.1 && m.full_span.0 == field_start {

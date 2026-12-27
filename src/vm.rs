@@ -16671,12 +16671,24 @@ impl Vm {
         };
         let zw_retry = rx.flags.global
             && pos_info.is_some_and(|(k, sig)| self.pos_map.zero_width == Some((k, start, sig)));
-        let found = if zw_retry {
-            find_global_nonempty_retry_cold(rx, text, start, None)
-        } else if has_floating_g {
-            rx.find_from_with_gpos_ascii(text, 0, start, None)
+        if !rx.flags.global || start == 0 {
+            self.pos_map.g_budget.reset();
+        }
+        let found = if self.pos_map.g_budget.is_exhausted() {
+            None
         } else {
-            rx.find_from_ascii(text, start, None)
+            let mut mctx = self
+                .make_match_context()
+                .with_budget(std::mem::take(&mut self.pos_map.g_budget));
+            let res = if zw_retry {
+                find_global_nonempty_retry_cold_ctx(rx, text, start, None, &mut mctx)
+            } else if has_floating_g {
+                rx.find_from_with_gpos_ctx(text, 0, start, None, &mut mctx)
+            } else {
+                rx.find_from_ascii_with_ctx(text, start, None, &mut mctx)
+            };
+            self.pos_map.g_budget = mctx.budget;
+            res
         };
         if let Some(m) = found {
             self.last_successful_regex = Some(Rc::clone(rx));
@@ -36094,9 +36106,24 @@ pub fn find_global_nonempty_retry_cold(
     start: usize,
     known_ascii: Option<bool>,
 ) -> Option<crate::regex_engine::MatchResult> {
+    let mut mctx = crate::regex_engine::MatchContext::default();
+    find_global_nonempty_retry_cold_ctx(rx, text, start, known_ascii, &mut mctx)
+}
+
+#[inline(never)]
+pub fn find_global_nonempty_retry_cold_ctx(
+    rx: &CompiledRegex,
+    text: &str,
+    start: usize,
+    known_ascii: Option<bool>,
+    mctx: &mut crate::regex_engine::MatchContext,
+) -> Option<crate::regex_engine::MatchResult> {
+    if mctx.budget.is_exhausted() {
+        return None;
+    }
     let is_floating_g = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
     if rx.has_g_anchor() && !is_floating_g {
-        return match rx.find_from_ascii(text, start, known_ascii) {
+        return match rx.find_from_ascii_with_ctx(text, start, known_ascii, mctx) {
             None => None,
             Some(m) if m.full_span.1 > start => Some(m),
             Some(_) => find_nonempty_at_cold(rx, text, start),
@@ -36105,14 +36132,14 @@ pub fn find_global_nonempty_retry_cold(
     if let Some(m) = find_nonempty_at_cold(rx, text, start) {
         return Some(m);
     }
-    if start >= text.len() {
+    if start >= text.len() || mctx.budget.is_exhausted() {
         return None;
     }
     let step = text[start..].chars().next().map_or(1, |c| c.len_utf8());
     if is_floating_g {
-        rx.find_from_with_gpos_ascii(text, 0, start + step, known_ascii)
+        rx.find_from_with_gpos_ctx(text, 0, start + step, known_ascii, mctx)
     } else {
-        rx.find_from_ascii(text, start + step, known_ascii)
+        rx.find_from_ascii_with_ctx(text, start + step, known_ascii, mctx)
     }
 }
 
@@ -39737,8 +39764,12 @@ impl Vm {
         let mut copy_from = 0usize;
         let mut count = 0usize;
         let mut err: Option<String> = None;
+        let mut mctx = self.make_match_context();
         loop {
-            let Some(m) = rx.find_from(text, pos) else {
+            if mctx.budget.is_exhausted() {
+                break;
+            }
+            let Some(m) = rx.find_from_with_ctx(text, pos, &mut mctx) else {
                 break;
             };
             let (ms, me) = m.full_span;

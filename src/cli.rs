@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-#[cfg(not(target_arch = "wasm32"))]
-use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -1138,7 +1136,7 @@ fn read_non_eval_source_cold(
             }
         } else {
             let resolved = if cfg.search_path && !p.contains('/') && !p.contains('\\') {
-                let r = resolve_script_on_path(p)?;
+                let r = resolve_script_on_path(p, cfg.sysops.as_ref())?;
                 cfg.script_path = Some(r.clone());
                 r
             } else {
@@ -1261,7 +1259,7 @@ fn finalize_source_cold(
         && matches!(cfg.debugger, Some(DebuggerSpec::Default))
         && cfg.perl5db_code.is_none()
     {
-        if let Ok(code) = std::env::var("PERL5DB") {
+        if let Ok(Some(code)) = cfg.sysops.env_var("PERL5DB") {
             if !code.is_empty() {
                 cfg.perl5db_code = Some(code);
             }
@@ -1305,22 +1303,25 @@ fn escape_line_filename(name: &str) -> String {
 
 #[cold]
 #[inline(never)]
-fn resolve_script_on_path(script: &str) -> Result<String, String> {
+fn resolve_script_on_path(script: &str, sysops: &dyn SysOps) -> Result<String, String> {
     let sep = if cfg!(windows) { ';' } else { ':' };
-    let path_var = std::env::var("PATH").unwrap_or_default();
+    let path_var = sysops.env_var("PATH").ok().flatten().unwrap_or_default();
     let mut dot_in_path = false;
     for dir in path_var.split(sep) {
+        if dir.is_empty() && path_var.is_empty() {
+            break;
+        }
         let dir_str = if dir.is_empty() { "." } else { dir };
         if dir_str == "." {
             dot_in_path = true;
         }
         let candidate = std::path::Path::new(dir_str).join(script);
-        if candidate.is_file() {
+        if sysops.is_file(&candidate) {
             let cand_str = candidate.to_string_lossy().into_owned();
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&candidate) {
+                if let Ok(meta) = sysops.metadata(&candidate) {
                     if (meta.permissions().mode() & 0o111) == 0 {
                         return Err(format!("Can't execute {}.", cand_str));
                     }
@@ -1329,7 +1330,7 @@ fn resolve_script_on_path(script: &str) -> Result<String, String> {
             return Ok(cand_str);
         }
     }
-    if !dot_in_path && std::path::Path::new(script).is_file() {
+    if !dot_in_path && sysops.is_file(std::path::Path::new(script)) {
         return Err(format!(
             "Can't find {} on PATH, '.' not in PATH.",
             script

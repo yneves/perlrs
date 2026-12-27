@@ -817,4 +817,38 @@ fn r2_atomic_csprng_temps_regex_g_budget_and_hash_seed_g1_g2_g7_g8() {
     assert_eq!(c1, 0, "err1={err1}");
     assert_eq!(c2, 0, "err2={err2}");
     assert_eq!(out1, out2, "PERL_HASH_SEED must be deterministic");
+
+    // G7 (Round 3): split /regex/ cumulative RegexBudget + POSIX::setlocale UTF-8 locale in uc/lc.
+    let t_split = Instant::now();
+    let r_split = run_deny_all(
+        r#"
+            use POSIX qw(setlocale LC_CTYPE);
+            my $s = join(" ", map { ("a" x 22) . "b" } 1..6);
+            my @parts = split(/(a+)+c/, $s);
+            setlocale(LC_CTYPE, "en_US.UTF-8");
+            my $u = do { use locale; uc("\x{e9}") };
+            print "parts=", scalar(@parts), ":utf8_uc=", (ord($u) == 0xC9 ? 1 : 0), "\n";
+        "#,
+    );
+    assert!(
+        t_split.elapsed() < Duration::from_secs(3),
+        "split /regex/ ReDoS exceeded budget: {:?}",
+        t_split.elapsed()
+    );
+    assert_eq!(r_split.exit_code, 0, "stderr={}", r_split.stderr);
+    assert_eq!(r_split.stdout.trim(), "parts=1:utf8_uc=1");
+
+    // G8 (Round 3): `-S <script>` under execute_captured_sandboxed MUST route through DenyAllSysOps
+    // and never probe host $PATH or host filesystem (e.g., `/bin/sh` must NOT be discovered/executed).
+    let r_dash_s = perlrs::execute_captured_sandboxed(
+        &["-S".to_owned(), "sh".to_owned()],
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r_dash_s.exit_code, 0);
+    assert!(
+        r_dash_s.stderr.contains("Can't open perl script \"sh\""),
+        "expected DenyAllSysOps -S denial without PATH leak, got stderr={}",
+        r_dash_s.stderr
+    );
 }
