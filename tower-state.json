@@ -1,7 +1,7 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:58:57.394Z",
+  "updatedAt": "2026-12-27T17:59:00.356Z",
   "seq": 397,
   "clearances": [],
   "notams": [
@@ -854,7 +854,7 @@
       "host": "host-664a173f0b81",
       "since": "2026-12-27T17:58:34.195Z",
       "sinceMs": 1798394314195,
-      "expiresAtMs": 1798394377165
+      "expiresAtMs": 1798394385356
     }
   ]
 }
