@@ -33,7 +33,7 @@ fn nan_boxing_ints_floats_undef_heap() {
 
     let nan_v = Value::from_f64(f64::NAN);
     assert!(nan_v.is_float());
-    assert_eq!(nan_v.0, CANON_NAN);
+    assert_eq!(nan_v.to_bits(), CANON_NAN);
     assert!(nan_v.as_float().unwrap().is_nan());
     assert_eq!(heap.stats.live_objects, 0);
 }

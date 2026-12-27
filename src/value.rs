@@ -39,7 +39,7 @@ pub const INT48_MAX: i64 = (1i64 << 47) - 1;
 /// - `0x7FFE_0000_xxxx_xxxx`: `GcId(u32)` heap slot index
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct Value(pub u64);
+pub struct Value(u64);
 
 impl Default for Value {
     #[inline]
