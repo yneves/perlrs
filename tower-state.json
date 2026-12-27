@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:12:19.776Z",
-  "seq": 270,
-  "clearances": [
-    {
-      "id": "clr-5877de65f328",
-      "flightId": "sec-11",
-      "flightName": "sec-11",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "dcc345a1a42fadbe6aaf63f690317eec0194f7ed",
-      "zones": [
-        "crates/perlrs-vm/Cargo.toml",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:12:19.776Z",
-      "initialAcquiredAtMs": 1798383141698,
-      "renewCount": 3,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:17:19.776Z",
-      "expiresAtMs": 1798384639776,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T15:12:26.156Z",
+  "seq": 271,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -492,6 +471,18 @@
         "proofs/z3/jit_arm64_tv.py"
       ],
       "summary": "Flight land-z3-unsigned-bv landed bcca9db3 touching zones [proofs/z3/jit_arm64_tv.py]"
+    },
+    {
+      "id": "ntm-8055399f87",
+      "ts": "2026-12-27T15:12:26.156Z",
+      "kind": "LANDED",
+      "flightId": "sec-11",
+      "headSha": "6cc559f3a229c23ee54b2fa8acd7de83252430ae",
+      "zones": [
+        "crates/perlrs-vm/Cargo.toml",
+        "src/vm.rs"
+      ],
+      "summary": "Flight sec-11 landed 6cc559f3 touching zones [crates/perlrs-vm/Cargo.toml, src/vm.rs]"
     }
   ],
   "waiters": []
