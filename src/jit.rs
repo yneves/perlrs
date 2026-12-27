@@ -20,9 +20,10 @@ use crate::value::Value;
 mod imp {
     use super::*;
     use crate::bytecode::{BuiltinId, Context};
-    use crate::gc::HeapObj;
+    use crate::gc::{GcId, HeapObj};
     use crate::value::{CANON_NAN, INT48_MAX, INT48_MIN};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
@@ -32,6 +33,39 @@ mod imp {
     const MAP_JIT: i32 = 0x0800;
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
     const PAGE_SIZE: usize = 16384;
+    const MAX_JIT_PAGES: usize = 64;
+    static JIT_PAGES_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+    /// RAII guard for `pthread_jit_write_protect_np` ensuring W^X execute protection
+    /// is unconditionally restored on drop, including across unwinds.
+    struct JitWriteGuard;
+
+    impl JitWriteGuard {
+        #[inline]
+        unsafe fn unlock() -> Self {
+            pthread_jit_write_protect_np(0);
+            Self
+        }
+    }
+
+    impl Drop for JitWriteGuard {
+        #[inline]
+        fn drop(&mut self) {
+            unsafe {
+                pthread_jit_write_protect_np(1);
+            }
+        }
+    }
+
+    #[inline]
+    fn unmap_jit_page(mem: *mut c_void, size: usize) {
+        if !mem.is_null() && mem != MAP_FAILED {
+            unsafe {
+                munmap(mem, size);
+            }
+            JIT_PAGES_ALLOCATED.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     /// Physical GP register pool: caller-saved `x9..=x15` (7) + callee-saved `x19..=x28` (10) = 17.
     /// Platform-reserved `x18` on macOS ARM64 is intentionally excluded.
@@ -124,31 +158,19 @@ mod imp {
 
     impl Drop for FloatForLoop {
         fn drop(&mut self) {
-            if !self.mem.is_null() && self.mem != MAP_FAILED {
-                unsafe {
-                    munmap(self.mem, self.size);
-                }
-            }
+            unmap_jit_page(self.mem, self.size);
         }
     }
 
     impl Drop for IntLoop {
         fn drop(&mut self) {
-            if !self.mem.is_null() && self.mem != MAP_FAILED {
-                unsafe {
-                    munmap(self.mem, self.size);
-                }
-            }
+            unmap_jit_page(self.mem, self.size);
         }
     }
 
     impl Drop for FloatWhileLoop {
         fn drop(&mut self) {
-            if !self.mem.is_null() && self.mem != MAP_FAILED {
-                unsafe {
-                    munmap(self.mem, self.size);
-                }
-            }
+            unmap_jit_page(self.mem, self.size);
         }
     }
 
@@ -314,15 +336,25 @@ mod imp {
                     return false;
                 }
             }
+            if self.arr_regs.len() > MAX_ARRAY_SLOTS {
+                return false;
+            }
             let mut arr_table = [ArrSlot {
                 ptr: std::ptr::null_mut(),
                 len: 0,
             }; MAX_ARRAY_SLOTS];
+            let mut seen_aids = [GcId(0); MAX_ARRAY_SLOTS];
+            let mut seen_len = 0usize;
             for (ai, &(areg, is_written)) in self.arr_regs.iter().enumerate() {
                 let av = regs[areg as usize];
                 let Some(aid) = av.as_ref_target(heap).or_else(|| av.as_heap()) else {
                     return false;
                 };
+                if seen_aids[..seen_len].contains(&aid) {
+                    return false;
+                }
+                seen_aids[seen_len] = aid;
+                seen_len += 1;
                 let Some(HeapObj::Array(vec)) = heap.get_mut(aid) else {
                     return false;
                 };
@@ -381,16 +413,26 @@ mod imp {
         0xA8C1_03E0 | (rt2 << 10) | rt1
     }
     #[inline]
-    fn ldr_x_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
+    fn ldr_x_imm(rt: u32, rn: u32, byte_off: u32) -> Option<u32> {
+        if (byte_off & 7) != 0 {
+            return None;
+        }
         let imm12 = byte_off >> 3;
-        debug_assert!(imm12 <= 0xFFF);
-        0xF940_0000 | (imm12 << 10) | (rn << 5) | rt
+        if imm12 > 0xFFF {
+            return None;
+        }
+        Some(0xF940_0000 | (imm12 << 10) | (rn << 5) | rt)
     }
     #[inline]
-    fn str_x_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
+    fn str_x_imm(rt: u32, rn: u32, byte_off: u32) -> Option<u32> {
+        if (byte_off & 7) != 0 {
+            return None;
+        }
         let imm12 = byte_off >> 3;
-        debug_assert!(imm12 <= 0xFFF);
-        0xF900_0000 | (imm12 << 10) | (rn << 5) | rt
+        if imm12 > 0xFFF {
+            return None;
+        }
+        Some(0xF900_0000 | (imm12 << 10) | (rn << 5) | rt)
     }
     #[inline]
     fn movz_x(rd: u32, imm16: u16, shift: u32) -> u32 {
@@ -468,23 +510,29 @@ mod imp {
     }
     /// `ORR Xd, Xn, #(1 << bit)` for `bit in 0..64` (1-cycle 64-bit logical immediate).
     #[inline]
-    fn orr_x_bit(rd: u32, rn: u32, bit: u32) -> u32 {
-        debug_assert!(bit < 64);
+    fn orr_x_bit(rd: u32, rn: u32, bit: u32) -> Option<u32> {
+        if bit >= 64 {
+            return None;
+        }
         let immr = (64 - bit) & 63;
-        0xB240_0000 | (immr << 16) | (rn << 5) | rd
+        Some(0xB240_0000 | (immr << 16) | (rn << 5) | rd)
     }
     /// `AND Xd, Xn, #~(1 << bit)` for `bit in 0..64` (1-cycle 64-bit logical immediate).
     #[inline]
-    fn and_x_not_bit(rd: u32, rn: u32, bit: u32) -> u32 {
-        debug_assert!(bit < 64);
+    fn and_x_not_bit(rd: u32, rn: u32, bit: u32) -> Option<u32> {
+        if bit >= 64 {
+            return None;
+        }
         let immr = (63 - bit) & 63;
-        0x9240_F800 | (immr << 16) | (rn << 5) | rd
+        Some(0x9240_F800 | (immr << 16) | (rn << 5) | rd)
     }
     /// `ORR Xd, Xn, Xm, LSL #shift` for `shift in 0..64`.
     #[inline]
-    fn orr_x_lsl(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
-        debug_assert!(shift < 64);
-        0xAA00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd
+    fn orr_x_lsl(rd: u32, rn: u32, rm: u32, shift: u32) -> Option<u32> {
+        if shift >= 64 {
+            return None;
+        }
+        Some(0xAA00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd)
     }
     #[inline]
     fn eor_x(rd: u32, rn: u32, rm: u32) -> u32 {
@@ -524,16 +572,26 @@ mod imp {
 
     // --- ARM64 FP (f64) encoding helpers ---
     #[inline]
-    fn ldr_d_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
+    fn ldr_d_imm(rt: u32, rn: u32, byte_off: u32) -> Option<u32> {
+        if (byte_off & 7) != 0 {
+            return None;
+        }
         let imm12 = byte_off >> 3;
-        debug_assert!(imm12 <= 0xFFF);
-        0xFD40_0000 | (imm12 << 10) | (rn << 5) | rt
+        if imm12 > 0xFFF {
+            return None;
+        }
+        Some(0xFD40_0000 | (imm12 << 10) | (rn << 5) | rt)
     }
     #[inline]
-    fn str_d_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
+    fn str_d_imm(rt: u32, rn: u32, byte_off: u32) -> Option<u32> {
+        if (byte_off & 7) != 0 {
+            return None;
+        }
         let imm12 = byte_off >> 3;
-        debug_assert!(imm12 <= 0xFFF);
-        0xFD00_0000 | (imm12 << 10) | (rn << 5) | rt
+        if imm12 > 0xFFF {
+            return None;
+        }
+        Some(0xFD00_0000 | (imm12 << 10) | (rn << 5) | rt)
     }
     #[inline]
     fn fmov_d_one(rd: u32) -> u32 {
@@ -629,6 +687,14 @@ mod imp {
         if byte_len > PAGE_SIZE {
             return None;
         }
+        if JIT_PAGES_ALLOCATED
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_JIT_PAGES).then_some(cur + 1)
+            })
+            .is_err()
+        {
+            return None;
+        }
         let mem = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -640,12 +706,14 @@ mod imp {
             )
         };
         if mem.is_null() || mem == MAP_FAILED {
+            JIT_PAGES_ALLOCATED.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
         unsafe {
-            pthread_jit_write_protect_np(0);
-            std::ptr::copy_nonoverlapping(code.as_ptr() as *const u8, mem as *mut u8, byte_len);
-            pthread_jit_write_protect_np(1);
+            {
+                let _guard = JitWriteGuard::unlock();
+                std::ptr::copy_nonoverlapping(code.as_ptr() as *const u8, mem as *mut u8, byte_len);
+            }
             sys_icache_invalidate(mem, byte_len);
         }
         Some(mem)
@@ -920,7 +988,7 @@ mod imp {
         for (i, &r) in regs_used.iter().enumerate() {
             let phys = PHYS_POOL[i];
             if (live_in_mask & (1u32 << i)) != 0 {
-                code.push(ldr_x_imm(phys, 0, (r as u32) * 8));
+                code.push(ldr_x_imm(phys, 0, (r as u32) * 8)?);
                 code.push(lsr_x(3, phys, 48));
                 code.push(cmp_x(3, 5));
                 deopt_ne_jumps.push(code.len());
@@ -935,13 +1003,14 @@ mod imp {
         let mut op_pcs: Vec<usize> = vec![0; body.len() + 1];
         let mut branch_patches: Vec<(usize, Option<u32>, usize)> = Vec::new();
 
-        let emit_mark_def = |code: &mut Vec<u32>, pos: usize, cleared_m: u32, track_wr: bool| {
+        let emit_mark_def = |code: &mut Vec<u32>, pos: usize, cleared_m: u32, track_wr: bool| -> Option<()> {
             if (cleared_m & (1u32 << pos)) != 0 {
-                code.push(and_x_not_bit(6, 6, pos as u32));
+                code.push(and_x_not_bit(6, 6, pos as u32)?);
             }
             if track_wr {
-                code.push(orr_x_bit(7, 7, pos as u32));
+                code.push(orr_x_bit(7, 7, pos as u32)?);
             }
+            Some(())
         };
 
         for (bi, &op) in body.iter().enumerate() {
@@ -968,7 +1037,7 @@ mod imp {
                 }
                 deopt_vs_jumps.push(code.len());
                 code.push(0);
-                emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch);
+                emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch)?;
                 continue;
             }
             match op {
@@ -976,13 +1045,13 @@ mod imp {
                     code.push(adds_x(phys_of(dst), phys_of(a), phys_of(b)));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::Sub { dst, a, b } => {
                     code.push(subs_x(phys_of(dst), phys_of(a), phys_of(b)));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::Mul { dst, a, b } => {
                     let pd = phys_of(dst);
@@ -994,27 +1063,27 @@ mod imp {
                     code.push(cmp_x(3, 4));
                     deopt_ne_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::BitAnd { dst, a, b } => {
                     code.push(and_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::BitOr { dst, a, b } => {
                     code.push(orr_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::BitXor { dst, a, b } => {
                     code.push(eor_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::Shr { dst, a, b } => {
                     code.push(asrv_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::Shl { dst, a, b } => {
                     code.push(lslv_x(phys_of(dst), phys_of(a), phys_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::AddImm { dst, src, imm } => {
                     let pd = phys_of(dst);
@@ -1030,7 +1099,7 @@ mod imp {
                     }
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::Move { dst, src } => {
                     let pd_pos = pos_of(dst);
@@ -1041,14 +1110,14 @@ mod imp {
                         code.push(orr_x(pd, 31, ps));
                     }
                     if pd_pos != ps_pos && (cleared_mask & ((1u32 << pd_pos) | (1u32 << ps_pos))) != 0 {
-                        code.push(and_x_not_bit(6, 6, pd_pos as u32));
+                        code.push(and_x_not_bit(6, 6, pd_pos as u32)?);
                         if (cleared_mask & (1u32 << ps_pos)) != 0 {
                             code.push(ubfx_x(3, 6, ps_pos as u32, 1));
-                            code.push(orr_x_lsl(6, 6, 3, pd_pos as u32));
+                            code.push(orr_x_lsl(6, 6, 3, pd_pos as u32)?);
                         }
                     }
                     if has_branch {
-                        code.push(orr_x_bit(7, 7, pd_pos as u32));
+                        code.push(orr_x_bit(7, 7, pd_pos as u32)?);
                     }
                 }
                 Op::Inc { reg } => {
@@ -1056,14 +1125,14 @@ mod imp {
                     code.push(adds_x_imm(pr, pr, 1));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch)?;
                 }
                 Op::Dec { reg } => {
                     let pr = phys_of(reg);
                     code.push(subs_x_imm(pr, pr, 1));
                     deopt_vs_jumps.push(code.len());
                     code.push(0);
-                    emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(reg), cleared_mask, has_branch)?;
                 }
                 Op::LoadConst { dst, idx: cidx } => {
                     let pd = phys_of(dst);
@@ -1073,14 +1142,14 @@ mod imp {
                     {
                         emit_mov_imm64(&mut code, pd, imm_val as u64);
                     } else {
-                        code.push(ldr_x_imm(pd, 1, (cidx as u32) * 8));
+                        code.push(ldr_x_imm(pd, 1, (cidx as u32) * 8)?);
                         code.push(lsr_x(3, pd, 48));
                         code.push(cmp_x(3, 5));
                         deopt_ne_jumps.push(code.len());
                         code.push(0);
                         code.push(sbfx_48(pd, pd));
                     }
-                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch);
+                    emit_mark_def(&mut code, pos_of(dst), cleared_mask, has_branch)?;
                 }
                 Op::Jump { target } => {
                     branch_patches.push((code.len(), None, target as usize - body_start));
@@ -1102,9 +1171,9 @@ mod imp {
                 Op::ClearReg { reg } => {
                     let p = pos_of(reg);
                     code.push(movz_x(PHYS_POOL[p], 0, 0));
-                    code.push(orr_x_bit(6, 6, p as u32));
+                    code.push(orr_x_bit(6, 6, p as u32)?);
                     if has_branch {
-                        code.push(orr_x_bit(7, 7, p as u32));
+                        code.push(orr_x_bit(7, 7, p as u32)?);
                     }
                 }
                 Op::ClearRegsKeepStr { start, count } => {
@@ -1135,10 +1204,10 @@ mod imp {
         deopt_vs_jumps.push(code.len());
         code.push(0);
         if has_clears {
-            code.push(and_x_not_bit(6, 6, 0)); // idx is now a defined integer
+            code.push(and_x_not_bit(6, 6, 0)?); // idx is now a defined integer
         }
         if has_branch {
-            code.push(orr_x_bit(7, 7, 0)); // idx was updated
+            code.push(orr_x_bit(7, 7, 0)?); // idx was updated
         }
         code.push(cmp_x(p_idx, p_limit));
         let back_cond = if step >= 0 {
@@ -1152,13 +1221,13 @@ mod imp {
         code.push(b_cond(back_cond, back_off));
 
         for i in 0..regs_used.len() {
-            code.push(str_x_imm(PHYS_POOL[i], 2, (i as u32) * 8));
+            code.push(str_x_imm(PHYS_POOL[i], 2, (i as u32) * 8)?);
         }
-        code.push(str_x_imm(6, 2, (MAX_JIT_REGS as u32) * 8));
+        code.push(str_x_imm(6, 2, (MAX_JIT_REGS as u32) * 8)?);
         if !has_branch {
             emit_mov_imm64(&mut code, 7, static_written_mask as u64);
         }
-        code.push(str_x_imm(7, 2, ((MAX_JIT_REGS + 1) as u32) * 8));
+        code.push(str_x_imm(7, 2, ((MAX_JIT_REGS + 1) as u32) * 8)?);
         for pair in (0..num_saved_pairs).rev() {
             let r1 = 19 + (pair as u32) * 2;
             code.push(ldp_post_sp(r1, r1 + 1));
@@ -1398,7 +1467,7 @@ mod imp {
         for i in 0..regs_used.len() {
             let d = FP_POOL[i];
             if (live_in_mask & (1u32 << i)) != 0 {
-                code.push(ldr_d_imm(d, 0, (i as u32) * 8));
+                code.push(ldr_d_imm(d, 0, (i as u32) * 8)?);
             } else {
                 code.push(fmov_d_from_x(d, 31)); // 0.0
             }
@@ -1461,51 +1530,53 @@ mod imp {
         let mut deopt_eq_jumps: Vec<usize> = Vec::new();
         let mut block_written: u64 = 0;
 
-        let flush_written = |code: &mut Vec<u32>, bw: &mut u64| {
+        let flush_written = |code: &mut Vec<u32>, bw: &mut u64| -> Option<()> {
             let m = *bw;
             if m != 0 {
                 if m.is_power_of_two() {
-                    code.push(orr_x_bit(5, 5, m.trailing_zeros()));
+                    code.push(orr_x_bit(5, 5, m.trailing_zeros())?);
                 } else {
                     emit_mov_imm64(code, 4, m);
                     code.push(orr_x(5, 5, 4));
                 }
                 *bw = 0;
             }
+            Some(())
         };
 
         // x6 lower 32 bits = undef_mask, upper 32 bits = false_mask (for Perl "" false from NumCmp).
         let emit_mark_def = |code: &mut Vec<u32>,
                              bw: &mut u64,
                              pos: usize,
-                             clear_false_if_cmp: bool| {
+                             clear_false_if_cmp: bool| -> Option<()> {
             let bit = 1u32 << pos;
             if (cleared_regs & bit) != 0 {
-                code.push(and_x_not_bit(6, 6, pos as u32));
+                code.push(and_x_not_bit(6, 6, pos as u32)?);
             }
             if clear_false_if_cmp && (cmp_regs & bit) != 0 {
-                code.push(and_x_not_bit(6, 6, (pos + 32) as u32));
+                code.push(and_x_not_bit(6, 6, (pos + 32) as u32)?);
             }
             *bw |= 1u64 << pos;
+            Some(())
         };
 
         for (bi, &op) in body.iter().enumerate() {
             if is_block_start[bi] {
-                flush_written(&mut code, &mut block_written);
+                flush_written(&mut code, &mut block_written)?;
             }
             op_pcs[bi] = code.len();
             match op {
                 Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b } => {
                     code.push(fadd_d(fp_of(dst), fp_of(a), fp_of(b)));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true)?;
                 }
                 Op::Sub { dst, a, b } => {
                     code.push(fsub_d(fp_of(dst), fp_of(a), fp_of(b)));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true)?;
                 }
                 Op::Mul { dst, a, b } => {
                     code.push(fmul_d(fp_of(dst), fp_of(a), fp_of(b)));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true)?;
                 }
                 Op::Div { dst, a, b } => {
                     let db = fp_of(b);
@@ -1513,17 +1584,17 @@ mod imp {
                     deopt_eq_jumps.push(code.len());
                     code.push(0); // b.eq deopt (div by zero)
                     code.push(fdiv_d(fp_of(dst), fp_of(a), db));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true)?;
                 }
                 Op::Neg { dst, src } => {
                     code.push(fneg_d(fp_of(dst), fp_of(src)));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true)?;
                 }
                 Op::AddImm { dst, src, imm } => {
                     emit_mov_imm64(&mut code, 4, imm as i64 as u64);
                     code.push(scvtf_d_x(0, 4));
                     code.push(fadd_d(fp_of(dst), fp_of(src), 0));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true)?;
                 }
                 Op::Move { dst, src } => {
                     let pd = pos_of(dst);
@@ -1535,18 +1606,18 @@ mod imp {
                     }
                     if pd != ps {
                         if (cleared_regs & (1u32 << ps)) != 0 {
-                            code.push(and_x_not_bit(6, 6, pd as u32));
+                            code.push(and_x_not_bit(6, 6, pd as u32)?);
                             code.push(ubfx_x(4, 6, ps as u32, 1));
-                            code.push(orr_x_lsl(6, 6, 4, pd as u32));
+                            code.push(orr_x_lsl(6, 6, 4, pd as u32)?);
                         } else if (cleared_regs & (1u32 << pd)) != 0 {
-                            code.push(and_x_not_bit(6, 6, pd as u32));
+                            code.push(and_x_not_bit(6, 6, pd as u32)?);
                         }
                         if (cmp_regs & (1u32 << ps)) != 0 {
-                            code.push(and_x_not_bit(6, 6, (pd + 32) as u32));
+                            code.push(and_x_not_bit(6, 6, (pd + 32) as u32)?);
                             code.push(ubfx_x(4, 6, (ps + 32) as u32, 1));
-                            code.push(orr_x_lsl(6, 6, 4, (pd + 32) as u32));
+                            code.push(orr_x_lsl(6, 6, 4, (pd + 32) as u32)?);
                         } else if (cmp_regs & (1u32 << pd)) != 0 {
-                            code.push(and_x_not_bit(6, 6, (pd + 32) as u32));
+                            code.push(and_x_not_bit(6, 6, (pd + 32) as u32)?);
                         }
                     }
                     block_written |= 1u64 << pd;
@@ -1554,17 +1625,17 @@ mod imp {
                 Op::Inc { reg } => {
                     let dr = fp_of(reg);
                     code.push(fadd_d(dr, dr, 7));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(reg), true);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(reg), true)?;
                 }
                 Op::Dec { reg } => {
                     let dr = fp_of(reg);
                     code.push(fsub_d(dr, dr, 7));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(reg), true);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(reg), true)?;
                 }
                 Op::LoadConst { dst, idx: cidx } => {
                     let slot = const_slot_of(cidx);
-                    code.push(ldr_d_imm(fp_of(dst), 1, (slot as u32) * 8));
-                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true);
+                    code.push(ldr_d_imm(fp_of(dst), 1, (slot as u32) * 8)?);
+                    emit_mark_def(&mut code, &mut block_written, pos_of(dst), true)?;
                 }
                 Op::NumEq { dst, a, b }
                 | Op::NumNe { dst, a, b }
@@ -1586,18 +1657,18 @@ mod imp {
                     code.push(scvtf_d_x(FP_POOL[pd], 4));
                     // Preserve Perl "" (Value::FALSE) in x6[pd+32] when comparison is false
                     // (NZCV flags from fcmp_d remain intact across cset/scvtf/and).
-                    code.push(and_x_not_bit(6, 6, (pd + 32) as u32));
+                    code.push(and_x_not_bit(6, 6, (pd + 32) as u32)?);
                     code.push(cset_x(4, cond ^ 1));
-                    code.push(orr_x_lsl(6, 6, 4, (pd + 32) as u32));
-                    emit_mark_def(&mut code, &mut block_written, pd, false);
+                    code.push(orr_x_lsl(6, 6, 4, (pd + 32) as u32)?);
+                    emit_mark_def(&mut code, &mut block_written, pd, false)?;
                 }
                 Op::Jump { target } => {
-                    flush_written(&mut code, &mut block_written);
+                    flush_written(&mut code, &mut block_written)?;
                     branch_patches.push((code.len(), None, target as usize - loop_start));
                     code.push(0);
                 }
                 Op::JumpUnlessNumCmp { cmp, a, b, target } => {
-                    flush_written(&mut code, &mut block_written);
+                    flush_written(&mut code, &mut block_written)?;
                     code.push(fcmp_d(fp_of(a), fp_of(b)));
                     let inv_cond = match cmp {
                         0 => COND_PL, // jump unless <
@@ -1611,13 +1682,13 @@ mod imp {
                     code.push(0);
                 }
                 Op::JumpIfFalse { cond, target } => {
-                    flush_written(&mut code, &mut block_written);
+                    flush_written(&mut code, &mut block_written)?;
                     code.push(fcmp_d_zero(fp_of(cond)));
                     branch_patches.push((code.len(), Some(COND_EQ), target as usize - loop_start));
                     code.push(0);
                 }
                 Op::JumpIfTrue { cond, target } => {
-                    flush_written(&mut code, &mut block_written);
+                    flush_written(&mut code, &mut block_written)?;
                     code.push(fcmp_d_zero(fp_of(cond)));
                     branch_patches.push((code.len(), Some(COND_NE), target as usize - loop_start));
                     code.push(0);
@@ -1625,9 +1696,9 @@ mod imp {
                 Op::ClearReg { reg } => {
                     let p = pos_of(reg);
                     code.push(fmov_d_from_x(FP_POOL[p], 31));
-                    code.push(orr_x_bit(6, 6, p as u32));
+                    code.push(orr_x_bit(6, 6, p as u32)?);
                     if (cmp_regs & (1u32 << p)) != 0 {
-                        code.push(and_x_not_bit(6, 6, (p + 32) as u32));
+                        code.push(and_x_not_bit(6, 6, (p + 32) as u32)?);
                     }
                     block_written |= 1u64 << p;
                 }
@@ -1652,14 +1723,14 @@ mod imp {
             }
         }
 
-        flush_written(&mut code, &mut block_written);
+        flush_written(&mut code, &mut block_written)?;
         // Exit label (index `n_ops` == `back_edge_ip + 1`)
         op_pcs[n_ops] = code.len();
         for i in 0..regs_used.len() {
-            code.push(str_d_imm(FP_POOL[i], 2, (i as u32) * 8));
+            code.push(str_d_imm(FP_POOL[i], 2, (i as u32) * 8)?);
         }
-        code.push(str_x_imm(6, 3, 0));
-        code.push(str_x_imm(5, 3, 8));
+        code.push(str_x_imm(6, 3, 0)?);
+        code.push(str_x_imm(5, 3, 8)?);
         code.push(movz_x(0, 0, 0));
         code.push(ret());
 
@@ -2168,7 +2239,7 @@ mod imp {
         for i in 0..regs_used.len() {
             let d = FP_POOL[i];
             if (live_in_mask & (1u32 << i)) != 0 {
-                code.push(ldr_d_imm(d, 0, (i as u32) * 8));
+                code.push(ldr_d_imm(d, 0, (i as u32) * 8)?);
             } else {
                 code.push(fmov_d_from_x(d, 31));
             }
@@ -2179,10 +2250,10 @@ mod imp {
             // Checkpoint ALL regs_used + undef_mask + written_mask so mid-run deopt (rc==2)
             // preserves both live_in and non-live-in updates from completed iterations!
             for i in 0..regs_used.len() {
-                code.push(str_d_imm(FP_POOL[i], 2, (i as u32) * 8));
+                code.push(str_d_imm(FP_POOL[i], 2, (i as u32) * 8)?);
             }
-            code.push(str_x_imm(5, 3, 0));
-            code.push(str_x_imm(14, 3, 8));
+            code.push(str_x_imm(5, 3, 0)?);
+            code.push(str_x_imm(14, 3, 8)?);
         }
 
         let mut op_pcs: Vec<usize> = vec![0; n_ops + 1];
@@ -2190,16 +2261,17 @@ mod imp {
         let mut deopt_jumps: Vec<(usize, u32)> = Vec::new(); // (pc, cond)
 
         let emit_mark_def =
-            |code: &mut Vec<u32>, pos: usize, track_undef: bool, clear_false: bool, track_wr: bool| {
+            |code: &mut Vec<u32>, pos: usize, track_undef: bool, clear_false: bool, track_wr: bool| -> Option<()> {
                 if track_undef {
-                    code.push(and_x_not_bit(5, 5, pos as u32));
+                    code.push(and_x_not_bit(5, 5, pos as u32)?);
                 }
                 if clear_false {
-                    code.push(and_x_not_bit(5, 5, (pos + 32) as u32));
+                    code.push(and_x_not_bit(5, 5, (pos + 32) as u32)?);
                 }
                 if track_wr {
-                    code.push(orr_x_bit(14, 14, pos as u32));
+                    code.push(orr_x_bit(14, 14, pos as u32)?);
                 }
+                Some(())
             };
 
         for bi in 0..n_ops {
@@ -2213,21 +2285,21 @@ mod imp {
                 deopt_jumps.push((code.len(), COND_MI)); // negative -> deopt
                 code.push(0);
                 code.push(fsqrt_d(fp_of(dst), ds));
-                emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 continue;
             }
             match body[bi] {
                 Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b } => {
                     code.push(fadd_d(fp_of(dst), fp_of(a), fp_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::Sub { dst, a, b } => {
                     code.push(fsub_d(fp_of(dst), fp_of(a), fp_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::Mul { dst, a, b } => {
                     code.push(fmul_d(fp_of(dst), fp_of(a), fp_of(b)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::Div { dst, a, b } => {
                     let db = fp_of(b);
@@ -2235,11 +2307,11 @@ mod imp {
                     deopt_jumps.push((code.len(), COND_EQ));
                     code.push(0);
                     code.push(fdiv_d(fp_of(dst), fp_of(a), db));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::Neg { dst, src } => {
                     code.push(fneg_d(fp_of(dst), fp_of(src)));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::AddImm { dst, src, imm } => {
                     if imm == 1 {
@@ -2251,7 +2323,7 @@ mod imp {
                         code.push(scvtf_d_x(0, 9));
                         code.push(fadd_d(fp_of(dst), fp_of(src), 0));
                     }
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::Move { dst, src } => {
                     let pd = pos_of(dst);
@@ -2262,33 +2334,33 @@ mod imp {
                         code.push(fmov_d_reg(dd, ds));
                     }
                     if has_clears && pd != ps {
-                        code.push(and_x_not_bit(5, 5, pd as u32));
+                        code.push(and_x_not_bit(5, 5, pd as u32)?);
                         code.push(ubfx_x(9, 5, ps as u32, 1));
-                        code.push(orr_x_lsl(5, 5, 9, pd as u32));
+                        code.push(orr_x_lsl(5, 5, 9, pd as u32)?);
                     }
                     if has_num_cmp && pd != ps {
-                        code.push(and_x_not_bit(5, 5, (pd + 32) as u32));
+                        code.push(and_x_not_bit(5, 5, (pd + 32) as u32)?);
                         code.push(ubfx_x(9, 5, (ps + 32) as u32, 1));
-                        code.push(orr_x_lsl(5, 5, 9, (pd + 32) as u32));
+                        code.push(orr_x_lsl(5, 5, 9, (pd + 32) as u32)?);
                     }
                     if track_written {
-                        code.push(orr_x_bit(14, 14, pd as u32));
+                        code.push(orr_x_bit(14, 14, pd as u32)?);
                     }
                 }
                 Op::Inc { reg } => {
                     let dr = fp_of(reg);
                     code.push(fadd_d(dr, dr, 7));
-                    emit_mark_def(&mut code, pos_of(reg), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(reg), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::Dec { reg } => {
                     let dr = fp_of(reg);
                     code.push(fsub_d(dr, dr, 7));
-                    emit_mark_def(&mut code, pos_of(reg), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(reg), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::LoadConst { dst, idx: cidx } => {
                     let slot = const_slot_of(cidx);
-                    code.push(ldr_d_imm(fp_of(dst), 1, (slot as u32) * 8));
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                    code.push(ldr_d_imm(fp_of(dst), 1, (slot as u32) * 8)?);
+                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::IndexGet {
                     dst,
@@ -2304,8 +2376,8 @@ mod imp {
                     deopt_jumps.push((code.len(), COND_VS));
                     code.push(0);
                     code.push(fcvtzs_x_d(11, dk)); // x11 = idx
-                    code.push(ldr_x_imm(9, 4, aslot * 16)); // x9 = ptr
-                    code.push(ldr_x_imm(10, 4, aslot * 16 + 8)); // x10 = len
+                    code.push(ldr_x_imm(9, 4, aslot * 16)?); // x9 = ptr
+                    code.push(ldr_x_imm(10, 4, aslot * 16 + 8)?); // x10 = len
                     code.push(cmp_x(11, 10));
                     deopt_jumps.push((code.len(), COND_HS)); // idx < 0 || idx >= len
                     code.push(0);
@@ -2322,7 +2394,7 @@ mod imp {
                     code.push(0);
                     code.push(sbfx_48(12, 12)); // +9
                     code.push(scvtf_d_x(dd, 12)); // +10
-                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written);
+                    emit_mark_def(&mut code, pos_of(dst), has_clears, has_num_cmp, track_written)?;
                 }
                 Op::IndexSet {
                     target,
@@ -2337,8 +2409,8 @@ mod imp {
                     deopt_jumps.push((code.len(), COND_VS));
                     code.push(0);
                     code.push(fcvtzs_x_d(11, dk)); // x11 = idx
-                    code.push(ldr_x_imm(9, 4, aslot * 16)); // x9 = ptr
-                    code.push(ldr_x_imm(10, 4, aslot * 16 + 8)); // x10 = len
+                    code.push(ldr_x_imm(9, 4, aslot * 16)?); // x9 = ptr
+                    code.push(ldr_x_imm(10, 4, aslot * 16 + 8)?); // x10 = len
                     code.push(cmp_x(11, 10));
                     deopt_jumps.push((code.len(), COND_HS));
                     code.push(0);
@@ -2366,10 +2438,10 @@ mod imp {
                     };
                     code.push(cset_x(9, cond));
                     code.push(scvtf_d_x(FP_POOL[pd], 9));
-                    code.push(and_x_not_bit(5, 5, (pd + 32) as u32));
+                    code.push(and_x_not_bit(5, 5, (pd + 32) as u32)?);
                     code.push(cset_x(9, cond ^ 1));
-                    code.push(orr_x_lsl(5, 5, 9, (pd + 32) as u32));
-                    emit_mark_def(&mut code, pd, has_clears, false, track_written);
+                    code.push(orr_x_lsl(5, 5, 9, (pd + 32) as u32)?);
+                    emit_mark_def(&mut code, pd, has_clears, false, track_written)?;
                 }
                 Op::Jump { target } => {
                     branch_patches.push((code.len(), None, target as usize - body_start));
@@ -2401,12 +2473,12 @@ mod imp {
                 Op::ClearReg { reg } => {
                     let p = pos_of(reg);
                     code.push(fmov_d_from_x(FP_POOL[p], 31));
-                    code.push(orr_x_bit(5, 5, p as u32));
+                    code.push(orr_x_bit(5, 5, p as u32)?);
                     if has_num_cmp {
-                        code.push(and_x_not_bit(5, 5, (p + 32) as u32));
+                        code.push(and_x_not_bit(5, 5, (p + 32) as u32)?);
                     }
                     if track_written {
-                        code.push(orr_x_bit(14, 14, p as u32));
+                        code.push(orr_x_bit(14, 14, p as u32)?);
                     }
                 }
                 Op::ClearRegs { start, count } | Op::ClearRegsKeepStr { start, count } => {
@@ -2444,17 +2516,17 @@ mod imp {
             code.push(fsub_d(d_idx, d_idx, 7));
         } else {
             let slot = step_const_slot.unwrap();
-            code.push(ldr_d_imm(0, 1, (slot as u32) * 8));
+            code.push(ldr_d_imm(0, 1, (slot as u32) * 8)?);
             code.push(fadd_d(d_idx, d_idx, 0));
         }
         if has_clears {
-            code.push(and_x_not_bit(5, 5, idx_pos as u32));
+            code.push(and_x_not_bit(5, 5, idx_pos as u32)?);
         }
         if has_num_cmp {
-            code.push(and_x_not_bit(5, 5, (idx_pos + 32) as u32));
+            code.push(and_x_not_bit(5, 5, (idx_pos + 32) as u32)?);
         }
         if track_written {
-            code.push(orr_x_bit(14, 14, idx_pos as u32));
+            code.push(orr_x_bit(14, 14, idx_pos as u32)?);
         }
         code.push(fcmp_d(d_idx, d_lim));
         let back_cond = if step >= 0 {
@@ -2469,13 +2541,13 @@ mod imp {
 
         // Normal loop completion: write all regs + undef_mask + written_mask, return 0.
         for i in 0..regs_used.len() {
-            code.push(str_d_imm(FP_POOL[i], 2, (i as u32) * 8));
+            code.push(str_d_imm(FP_POOL[i], 2, (i as u32) * 8)?);
         }
-        code.push(str_x_imm(5, 3, 0));
+        code.push(str_x_imm(5, 3, 0)?);
         if !track_written {
             emit_mov_imm64(&mut code, 14, static_written_mask as u64);
         }
-        code.push(str_x_imm(14, 3, 8));
+        code.push(str_x_imm(14, 3, 8)?);
         code.push(movz_x(0, 0, 0));
         code.push(ret());
 
@@ -2511,6 +2583,153 @@ mod imp {
             consts_f64,
             arr_regs,
         }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        static JIT_PAGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        #[test]
+        fn arm64_checked_encoders_reject_out_of_range_and_unaligned() {
+            assert!(ldr_x_imm(0, 1, 0).is_some());
+            assert!(ldr_x_imm(0, 1, 0xFFF * 8).is_some());
+            assert!(ldr_x_imm(0, 1, 0x1000 * 8).is_none());
+            assert!(ldr_x_imm(0, 1, 4).is_none());
+
+            assert!(str_x_imm(0, 1, 0xFFF * 8).is_some());
+            assert!(str_x_imm(0, 1, 0x1000 * 8).is_none());
+            assert!(str_x_imm(0, 1, 2).is_none());
+
+            assert!(ldr_d_imm(0, 1, 0xFFF * 8).is_some());
+            assert!(ldr_d_imm(0, 1, 0x1000 * 8).is_none());
+            assert!(ldr_d_imm(0, 1, 1).is_none());
+
+            assert!(str_d_imm(0, 1, 0xFFF * 8).is_some());
+            assert!(str_d_imm(0, 1, 0x1000 * 8).is_none());
+            assert!(str_d_imm(0, 1, 6).is_none());
+
+            assert!(orr_x_bit(6, 6, 0).is_some());
+            assert!(orr_x_bit(6, 6, 63).is_some());
+            assert!(orr_x_bit(6, 6, 64).is_none());
+
+            assert!(and_x_not_bit(6, 6, 63).is_some());
+            assert!(and_x_not_bit(6, 6, 64).is_none());
+
+            assert!(orr_x_lsl(6, 6, 3, 63).is_some());
+            assert!(orr_x_lsl(6, 6, 3, 64).is_none());
+        }
+
+        #[test]
+        fn jit_page_cap_enforced_and_reclaimed_on_drop() {
+            let _lock = JIT_PAGE_TEST_LOCK.lock().unwrap();
+            let ops = [
+                Op::AddImm {
+                    dst: 2,
+                    src: 2,
+                    imm: 1,
+                },
+                Op::ForIntStep {
+                    idx: 0,
+                    limit: 1,
+                    step: 1,
+                    inclusive: true,
+                    loop_target: 0,
+                },
+            ];
+            let before = JIT_PAGES_ALLOCATED.load(Ordering::Acquire);
+            let mut live = Vec::new();
+            for _ in before..MAX_JIT_PAGES {
+                let compiled = try_compile_for_loop(&ops, 0, 1)
+                    .expect("allocation under MAX_JIT_PAGES should succeed");
+                live.push(compiled);
+            }
+            assert_eq!(JIT_PAGES_ALLOCATED.load(Ordering::Acquire), MAX_JIT_PAGES);
+            assert!(
+                try_compile_for_loop(&ops, 0, 1).is_none(),
+                "allocation beyond MAX_JIT_PAGES must be rejected"
+            );
+            drop(live);
+            assert_eq!(JIT_PAGES_ALLOCATED.load(Ordering::Acquire), before);
+            assert!(try_compile_for_loop(&ops, 0, 1).is_some());
+        }
+
+        #[test]
+        fn float_for_loop_rejects_aliasing_array_gc_ids() {
+            let _lock = JIT_PAGE_TEST_LOCK.lock().unwrap();
+            // for my $i (0..2) { $b[$i] = $a[$i] + 1.0 }
+            let ops = [
+                Op::IndexGet {
+                    dst: 4,
+                    target: 2,
+                    key: 0,
+                    is_hash: false,
+                },
+                Op::AddImm {
+                    dst: 4,
+                    src: 4,
+                    imm: 1,
+                },
+                Op::IndexSet {
+                    target: 3,
+                    key: 0,
+                    val: 4,
+                    is_hash: false,
+                },
+                Op::ForIntStep {
+                    idx: 0,
+                    limit: 1,
+                    step: 1,
+                    inclusive: true,
+                    loop_target: 0,
+                },
+            ];
+            let compiled = try_compile_float_for_loop(&ops, 0, 3, &[])
+                .expect("float array loop should compile");
+            let mut heap = Heap::new();
+            let a_id = heap.alloc(HeapObj::Array(vec![
+                Value::from_f64(1.0),
+                Value::from_f64(2.0),
+                Value::from_f64(3.0),
+            ]));
+            let b_id = heap.alloc(HeapObj::Array(vec![
+                Value::from_f64(0.0),
+                Value::from_f64(0.0),
+                Value::from_f64(0.0),
+            ]));
+
+            // Aliased slots (reg 2 and reg 3 point to same GcId) must be rejected cleanly.
+            let mut aliased_regs = vec![
+                Value::from_i48_unchecked(0),
+                Value::from_i48_unchecked(2),
+                Value::from_heap(a_id),
+                Value::from_heap(a_id),
+                Value::UNDEF,
+            ];
+            assert!(
+                !compiled.run(&mut aliased_regs, &[], &mut heap, true),
+                "aliased ArrSlot GcIds must not run in FloatForLoop"
+            );
+
+            // Distinct GcIds execute normally.
+            let mut distinct_regs = vec![
+                Value::from_i48_unchecked(0),
+                Value::from_i48_unchecked(2),
+                Value::from_heap(a_id),
+                Value::from_heap(b_id),
+                Value::UNDEF,
+            ];
+            assert!(compiled.run(&mut distinct_regs, &[], &mut heap, true));
+            if let Some(HeapObj::Array(b_vec)) = heap.get(b_id) {
+                assert_eq!(b_vec[0].as_float(), Some(2.0));
+                assert_eq!(b_vec[1].as_float(), Some(3.0));
+                assert_eq!(b_vec[2].as_float(), Some(4.0));
+            } else {
+                panic!("expected Array");
+            }
+        }
     }
 }
 

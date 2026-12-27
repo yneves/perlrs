@@ -5,6 +5,10 @@ edition = "2021"
 description = "Core runtime types, GC, regex engine, bytecode, and JIT for perlrs"
 license = "MIT"
 
+[features]
+default = []
+jit = []
+
 [dependencies]
 perlrs-frontend = { path = "../perlrs-frontend" }
 perlrs-sys = { path = "../perlrs-sys" }
