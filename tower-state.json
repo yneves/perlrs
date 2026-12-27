@@ -1,7 +1,7 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:33:09.345Z",
+  "updatedAt": "2026-12-27T16:33:39.877Z",
   "seq": 349,
   "clearances": [
     {
@@ -756,5 +756,24 @@
       "summary": "Flight land-r3-g7-g8 landed 08282ef3 touching zones [src/builtins.rs, src/cli.rs, src/vm.rs, tests/security_parity.rs]"
     }
   ],
-  "waiters": []
+  "waiters": [
+    {
+      "id": "wtr-cd34d35696",
+      "flightId": "portability-finish",
+      "zones": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "README.md",
+        "docs/portability.md",
+        "scripts/check-targets.sh",
+        "src/vm_hot.rs",
+        "tests/portability.rs"
+      ],
+      "pid": 91155,
+      "host": "Yuris-MacBook-Pro.local",
+      "since": "2026-12-27T16:33:38.110Z",
+      "sinceMs": 1798389218110,
+      "expiresAtMs": 1798389264877
+    }
+  ]
 }
