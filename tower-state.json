@@ -1,9 +1,34 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T13:38:58.310Z",
-  "seq": 177,
-  "clearances": [],
+  "updatedAt": "2026-12-27T14:03:21.118Z",
+  "seq": 178,
+  "clearances": [
+    {
+      "id": "clr-2e94ed4383d7",
+      "flightId": "research-corpus",
+      "flightName": "research-corpus",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".gitignore",
+        "research/REDACTION_AUDIT.md",
+        "research/data",
+        "research/paper.md",
+        "research/report.md",
+        "research/scripts"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T14:03:21.118Z",
+      "initialAcquiredAtMs": 1798380201118,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T14:08:21.118Z",
+      "expiresAtMs": 1798380501118,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
