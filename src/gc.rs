@@ -94,7 +94,7 @@ impl ObjHeader {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_format(&self) -> bool {
         (self.ascii_state & Self::FLAG_FORMAT) != 0
     }
@@ -110,7 +110,7 @@ impl ObjHeader {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub const fn is_lvalue(&self) -> bool {
         (self.ascii_state & Self::FLAG_LVALUE) != 0
     }
@@ -132,7 +132,7 @@ impl ObjHeader {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_vstring(&mut self, v: bool) {
         if v {
             self.ascii_state |= Self::FLAG_VSTRING;
@@ -265,7 +265,7 @@ pub struct IoObj {
 }
 
 impl Drop for IoObj {
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     fn drop(&mut self) {
         let _ = self.close_io();
     }
@@ -285,14 +285,14 @@ impl IoObj {
     pub const PERLIO_F_UTF8: u32 = 0x0000_8000;
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn default_layers() -> Vec<(String, Option<String>, u32)> {
         vec![
             ("unix".to_owned(), None, Self::PERLIO_F_OPEN),
             ("perlio".to_owned(), None, Self::PERLIO_F_OPEN),
         ]
     }
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn stdin() -> Self {
         Self {
             inner: IoInner::Stdin,
@@ -318,7 +318,7 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn stdout() -> Self {
         Self {
             inner: IoInner::Stdout,
@@ -344,7 +344,7 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn stderr() -> Self {
         Self {
             inner: IoInner::Stderr,
@@ -370,7 +370,7 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn from_file(file: File, name: String, mode: String) -> Self {
         let utf8_layer = mode.contains(":utf8");
         let crlf_layer = mode.contains(":crlf");
@@ -400,13 +400,13 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_in_memory_read(data: Vec<u8>) -> Self {
         Self::from_in_memory_read_at(data, 0)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_in_memory_read_at(data: Vec<u8>, pos: u64) -> Self {
         let mut cursor = Cursor::new(data);
         cursor.set_position(pos);
@@ -435,7 +435,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_in_memory_write(target_cell: Option<GcId>) -> Self {
         Self {
             inner: IoInner::InMemoryWrite(Vec::new(), target_cell),
@@ -491,7 +491,7 @@ impl IoObj {
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_raw_fd(fd: i32, readable: bool, writable: bool) -> Self {
         let mode = match (readable, writable) {
             (true, true) => "+<",
@@ -529,7 +529,7 @@ impl IoObj {
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_raw_fd_borrowed(fd: i32, readable: bool, writable: bool) -> Self {
         let mut obj = Self::from_raw_fd(fd, readable, writable);
         if let IoInner::RawFd { ref mut owned, .. } = obj.inner {
@@ -540,7 +540,7 @@ impl IoObj {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_tcp_listener(listener: TcpListener) -> Self {
         Self {
             inner: IoInner::TcpListener(listener),
@@ -568,7 +568,7 @@ impl IoObj {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_tcp_stream(stream: TcpStream) -> Self {
         Self {
             inner: IoInner::TcpStream(stream),
@@ -596,7 +596,7 @@ impl IoObj {
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_unix_listener(listener: UnixListener) -> Self {
         Self {
             inner: IoInner::UnixListener(listener),
@@ -624,7 +624,7 @@ impl IoObj {
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn from_unix_stream(stream: UnixStream) -> Self {
         Self {
             inner: IoInner::UnixStream(stream),
@@ -651,7 +651,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn binmode_layer(&mut self, layer: &str) -> Result<(), (i32, String)> {
         let trimmed = layer.trim();
         if trimmed.is_empty() {
@@ -750,7 +750,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn fileno(&self) -> Option<i32> {
         match &self.inner {
             IoInner::Stdin => Some(0),
@@ -779,7 +779,7 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn flush_write(&mut self) -> std::io::Result<()> {
         match &mut self.inner {
             IoInner::Stdout => std::io::stdout().lock().flush(),
@@ -796,7 +796,7 @@ impl IoObj {
 
     /// Close the underlying handle cleanly (releasing owned FDs or reaping pipe children).
     /// Returns `Some((cell_id, buf))` when closing an `InMemoryWrite` bound to a scalar cell.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn close_io(&mut self) -> Option<(GcId, Vec<u8>)> {
         let _ = self.flush_write();
         self.raw_buf.clear();
@@ -845,7 +845,7 @@ impl IoObj {
 
     /// Duplicate this handle (`>&` / `<&`).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn dup_handle(&mut self, readable: bool, writable: bool) -> std::io::Result<Self> {
         let _ = (readable, writable);
         let _ = self.flush_write();
@@ -989,7 +989,7 @@ impl IoObj {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<usize> {
         match &mut self.inner {
             IoInner::Stdout => {
@@ -1079,7 +1079,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sysread_into_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -1164,7 +1164,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sysseek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
         let sf = match whence {
             0 => SeekFrom::Start(u64::try_from(pos).map_err(|_| {
@@ -1199,7 +1199,7 @@ impl IoObj {
 
     /// Buffered Perl `seek`: repositions stream and clears PerlIO EOF state on success.
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn seek(&mut self, pos: i64, whence: i32) -> std::io::Result<u64> {
         let adj_pos = if whence == 1 {
             pos.saturating_sub(self.buffered_len() as i64)
@@ -1214,7 +1214,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn tell_pos(&mut self) -> std::io::Result<u64> {
         let raw = match &mut self.inner {
             IoInner::File(f) => f.stream_position()?,
@@ -1237,7 +1237,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_at_eof(&mut self) -> bool {
         if matches!(self.inner, IoInner::Closed) {
             return true;
@@ -1334,7 +1334,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn read_some(&mut self, max: usize) -> std::io::Result<Vec<u8>> {
         if max == 0 {
             return Ok(Vec::new());
@@ -1381,13 +1381,13 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn is_raw_layer(&self) -> bool {
         !self.utf8_layer
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn decode_bytes_vec(&mut self, bytes: Vec<u8>) -> String {
         let s = if self.is_raw_layer() {
             if bytes.is_ascii() {
@@ -1418,7 +1418,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn decode_bytes_slice_parts(
         is_raw: bool,
         crlf_layer: bool,
@@ -1634,7 +1634,7 @@ impl IoObj {
 
     /// Read one record delimited by `irs` (`None` = slurp mode, `Some("")` = paragraph mode).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn read_record(&mut self, irs: Option<&str>) -> std::io::Result<Option<String>> {
         self.last_bad_utf8_byte = None;
         // Slurp mode ($/ = undef)
@@ -1800,7 +1800,7 @@ impl IoObj {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_delimited(&mut self, sep: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
         let mut result = Vec::new();
         loop {
@@ -2231,7 +2231,7 @@ impl IoObj {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() == 1 {
         return memchr::memchr(needle[0], haystack);
@@ -3617,7 +3617,7 @@ impl PerlHash {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn bucket_stats(&self) -> (usize, usize) {
         match self {
             PerlHash::Small { len, .. } => {
@@ -4834,16 +4834,8 @@ pub struct PendingDestroy {
     pub cyclic: bool,
 }
 
-/// Slab-backed heap with immediate reference counting, Bacon-Rajan cycle collection,
-/// generational weak references, and deterministic `DESTROY` scheduling.
-pub struct Heap {
-    slots: Vec<Option<Slot>>,
-    free_list: Vec<u32>,
-    generations: Vec<u32>,
-    free_strings: Vec<String>,
-    free_vecs: Vec<Vec<Value>>,
-    free_gcid_vecs: Vec<Vec<GcId>>,
-    purple_roots: Vec<GcId>,
+#[derive(Default)]
+struct CycleScratch {
     ring_refs: Vec<(GcId, GcColor)>,
     ring_containers: Vec<(GcId, GcColor)>,
     ring_leaves: Vec<GcId>,
@@ -4855,6 +4847,19 @@ pub struct Heap {
     gc_black: Vec<GcId>,
     gc_white: Vec<GcId>,
     gc_ext: Vec<GcId>,
+}
+
+/// Slab-backed heap with immediate reference counting, Bacon-Rajan cycle collection,
+/// generational weak references, and deterministic `DESTROY` scheduling.
+pub struct Heap {
+    slots: Vec<Option<Slot>>,
+    free_list: Vec<u32>,
+    generations: Vec<u32>,
+    free_strings: Vec<String>,
+    free_vecs: Vec<Vec<Value>>,
+    free_gcid_vecs: Vec<Vec<GcId>>,
+    purple_roots: Vec<GcId>,
+    cycle_scratch: Option<Box<CycleScratch>>,
     cycle_threshold: usize,
     dead_purple_hint: u32,
     utf8_cursor: (u32, u32, usize, usize),
@@ -4875,24 +4880,14 @@ impl Heap {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn new() -> Self {
         Self {
-            slots: Vec::with_capacity(96),
+            slots: Vec::with_capacity(32),
             free_list: Vec::new(),
-            generations: Vec::with_capacity(96),
+            generations: Vec::with_capacity(32),
             free_strings: Vec::new(),
             free_vecs: Vec::new(),
             free_gcid_vecs: Vec::new(),
             purple_roots: Vec::new(),
-            ring_refs: Vec::new(),
-            ring_containers: Vec::new(),
-            ring_leaves: Vec::new(),
-            ring_tmp: Vec::new(),
-            gc_live_roots: Vec::new(),
-            gc_deferred: Vec::new(),
-            gc_stack: Vec::new(),
-            gc_kids: Vec::new(),
-            gc_black: Vec::new(),
-            gc_white: Vec::new(),
-            gc_ext: Vec::new(),
+            cycle_scratch: None,
             cycle_threshold: 8_192,
             dead_purple_hint: 0,
             utf8_cursor: (u32::MAX, 0, 0, 0),
@@ -4904,12 +4899,12 @@ impl Heap {
     }
 
     #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn alloc_io(&mut self, io: IoObj) -> GcId {
         self.alloc(HeapObj::Io(Box::new(io)))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn flush_all_io(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
             if let HeapObj::Io(ref mut io) = slot.obj {
@@ -5337,7 +5332,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn alloc_weak_ref(&mut self, target: GcId) -> Value {
         let gen = self.slot_gen(target);
         Value::from_heap(self.alloc(HeapObj::WeakRef(target, gen)))
@@ -5454,7 +5449,7 @@ impl Heap {
     /// `len_c` on a `HeapObj::Str` slot without calling `s.chars().count()`, using a 1-slot
     /// per-id invalidated cursor cache and branchless Latin-1 stepping (`ascii_state == 3 | 4`).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn utf8_substr_range(
         &mut self,
         id: GcId,
@@ -5603,7 +5598,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn is_format(&self, id: GcId) -> bool {
         self.slot(id).is_some_and(|s| s.header.is_format())
     }
@@ -5659,7 +5654,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn set_vstring(&mut self, id: GcId, v: bool) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.header.set_vstring(v);
@@ -5667,7 +5662,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn alloc_vstring(&mut self, s: String) -> Value {
         let id = self.alloc(HeapObj::Str(s));
         self.set_vstring(id, true);
@@ -6244,7 +6239,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn prune_dead_purple_roots(&mut self) {
         self.dead_purple_hint = 0;
         let slots = &mut self.slots;
@@ -6266,7 +6261,7 @@ impl Heap {
 
     /// Automatically run cycle collection when live purple roots exceed threshold.
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn maybe_collect_cycles(&mut self) -> usize {
         if self.purple_roots.len() >= self.cycle_threshold {
             // Prune freed/blackened/duplicate roots only when a meaningful fraction (>= 25%)
@@ -6293,11 +6288,19 @@ impl Heap {
         }
     }
 
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn take_cycle_scratch(&mut self) -> Box<CycleScratch> {
+        self.cycle_scratch
+            .take()
+            .unwrap_or_else(|| Box::new(CycleScratch::default()))
+    }
+
     /// Run a full Bacon-Rajan 3-phase cycle collection pass.
     /// Includes a sound 1-pass fast path for pure N-node `Ref -> (Hash|Array) -> ... -> Ref` rings.
     /// Returns the number of cyclic objects reclaimed (or scheduled for `DESTROY`).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn collect_cycles(&mut self) -> usize {
         self.dead_purple_hint = 0;
         if self.purple_roots.is_empty() {
@@ -6305,22 +6308,16 @@ impl Heap {
         }
         self.stats.cycle_runs += 1;
 
-        // Take current purple roots + reusable scratch buffers (zero per-run Vec alloc!)
+        // Take current purple roots + lazily allocated scratch buffers (zero per-run Vec alloc!)
         let mut roots = std::mem::take(&mut self.purple_roots);
-        let mut live_roots = std::mem::take(&mut self.gc_live_roots);
-        let mut deferred_purple = std::mem::take(&mut self.gc_deferred);
-        let mut stack = std::mem::take(&mut self.gc_stack);
-        let mut kids = std::mem::take(&mut self.gc_kids);
-        let mut black_stack = std::mem::take(&mut self.gc_black);
-        let mut white_set = std::mem::take(&mut self.gc_white);
-        let mut external_releases = std::mem::take(&mut self.gc_ext);
-        live_roots.clear();
-        deferred_purple.clear();
-        stack.clear();
-        kids.clear();
-        black_stack.clear();
-        white_set.clear();
-        external_releases.clear();
+        let mut scratch = self.take_cycle_scratch();
+        scratch.gc_live_roots.clear();
+        scratch.gc_deferred.clear();
+        scratch.gc_stack.clear();
+        scratch.gc_kids.clear();
+        scratch.gc_black.clear();
+        scratch.gc_white.clear();
+        scratch.gc_ext.clear();
         let mut fast_collected = 0usize;
 
         // Fast 1-pass path: pure Ref -> (Hash|Array) -> ... -> Ref rings of any length
@@ -6340,7 +6337,7 @@ impl Heap {
                 continue;
             }
             if ring_fails < 32 {
-                if let Some(freed) = self.try_collect_ring(id) {
+                if let Some(freed) = self.try_collect_ring(id, &mut scratch) {
                     fast_collected += freed;
                     ring_fails = 0;
                     continue;
@@ -6348,39 +6345,48 @@ impl Heap {
                 ring_fails += 1;
             }
             if scc_fails < 16 {
-                if let Some(freed) = self.try_collect_closed_scc(id, &mut stack, &mut kids) {
+                if let Some(freed) = self.try_collect_closed_scc(
+                    id,
+                    &mut scratch.ring_refs,
+                    &mut scratch.gc_stack,
+                    &mut scratch.gc_kids,
+                ) {
                     fast_collected += freed;
                     scc_fails = 0;
                     continue;
                 }
                 scc_fails += 1;
             }
-            deferred_purple.push(id);
+            scratch.gc_deferred.push(id);
         }
 
-        if deferred_purple.is_empty() {
+        if scratch.gc_deferred.is_empty() {
             roots.clear();
-        if self.purple_roots.is_empty() {
-            self.purple_roots = roots;
-        }
-        self.gc_live_roots = live_roots;
-            self.gc_deferred = deferred_purple;
-            self.gc_stack = stack;
-            self.gc_kids = kids;
-            self.gc_black = black_stack;
-            self.gc_white = white_set;
-            self.gc_ext = external_releases;
+            if self.purple_roots.is_empty() {
+                self.purple_roots = roots;
+            }
+            self.cycle_scratch = Some(scratch);
             return fast_collected;
         }
 
+        let CycleScratch {
+            gc_live_roots: live_roots,
+            gc_deferred: deferred_purple,
+            gc_stack: stack,
+            gc_kids: kids,
+            gc_black: black_stack,
+            gc_white: white_set,
+            ..
+        } = &mut *scratch;
+
         // Phase 1: Mark Gray — tentatively subtract internal references in purple subgraphs.
-        for &id in &deferred_purple {
+        for &id in deferred_purple.iter() {
             let is_purple = match self.slots.get(id.0 as usize) {
                 Some(Some(s)) => s.header.color == GcColor::Purple,
                 _ => false,
             };
             if is_purple {
-                self.mark_gray(id, &mut stack, &mut kids);
+                self.mark_gray(id, stack, kids);
                 live_roots.push(id);
             } else if let Some(Some(s)) = self.slots.get_mut(id.0 as usize) {
                 s.header.buffered = false;
@@ -6388,30 +6394,24 @@ impl Heap {
         }
 
         // Phase 2: Scan — anything with rc > 0 after subtracting internal edges is externally live.
-        for &id in &live_roots {
-            self.scan(id, &mut stack, &mut kids, &mut black_stack);
+        for &id in live_roots.iter() {
+            self.scan(id, stack, kids, black_stack);
         }
 
         // Phase 3: Collect White set (mark gathered white slots as Gray temporarily — O(1), zero hashing!).
-        for &id in &live_roots {
+        for &id in live_roots.iter() {
             if let Some(s) = self.slot_mut(id) {
                 s.header.buffered = false;
             }
-            self.gather_white(id, &mut white_set, &mut stack);
+            self.gather_white(id, white_set, stack);
         }
 
         if white_set.is_empty() {
             roots.clear();
-        if self.purple_roots.is_empty() {
-            self.purple_roots = roots;
-        }
-        self.gc_live_roots = live_roots;
-            self.gc_deferred = deferred_purple;
-            self.gc_stack = stack;
-            self.gc_kids = kids;
-            self.gc_black = black_stack;
-            self.gc_white = white_set;
-            self.gc_ext = external_releases;
+            if self.purple_roots.is_empty() {
+                self.purple_roots = roots;
+            }
+            self.cycle_scratch = Some(scratch);
             return fast_collected;
         }
 
@@ -6429,7 +6429,7 @@ impl Heap {
             // Every edge `w -> ext` from `white_set` was ALREADY decremented during `mark_gray(w)`
             // and never restored by `scan_black` (since `w` is White). Therefore surviving external
             // targets already have their exact post-collection refcount — do NOT release them again.
-            for &id in &white_set {
+            for &id in white_set.iter() {
                 if let Some(slot) = self.slots[id.0 as usize].take() {
                     match slot.obj {
                         HeapObj::Str(s) => {
@@ -6474,14 +6474,14 @@ impl Heap {
             // Restore ALL outgoing refcounts (both internal white and external surviving children)
             // because `white_set` objects remain alive until `DESTROY` completes and releases them.
             let mut restore_edges = Vec::new();
-            for &id in &white_set {
+            for &id in white_set.iter() {
                 if let Some(Some(slot)) = self.slots.get(id.0 as usize) {
                     slot.obj.for_each_child(|child| {
                         restore_edges.push(child);
                     });
                 }
             }
-            for &id in &white_set {
+            for &id in white_set.iter() {
                 if let Some(slot) = self.slot_mut(id) {
                     slot.header.color = GcColor::Black;
                 }
@@ -6494,7 +6494,7 @@ impl Heap {
             // Schedule each undestroyed blessed object in the cycle for deterministic DESTROY.
             // Re-buffer non-blessed cycle candidates as Purple so separate unblessed cycles in the
             // same batch (e.g., self-referencing closures) are collected on the next pass.
-            for &id in &white_set {
+            for &id in white_set.iter() {
                 let mut action = 0u8;
                 if let Some(slot) = self.slot_mut(id) {
                     if slot.header.is_blessed() && !slot.header.destroying {
@@ -6525,18 +6525,12 @@ impl Heap {
         if self.purple_roots.is_empty() {
             self.purple_roots = roots;
         }
-        self.gc_live_roots = live_roots;
-        self.gc_deferred = deferred_purple;
-        self.gc_stack = stack;
-        self.gc_kids = kids;
-        self.gc_black = black_stack;
-        self.gc_white = white_set;
-        self.gc_ext = external_releases;
+        self.cycle_scratch = Some(scratch);
         fast_collected + collected_count
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn free_ref_slot_fast(&mut self, id: GcId) {
         self.slots[id.0 as usize] = None;
         self.generations[id.0 as usize] = self.generations[id.0 as usize].wrapping_add(1);
@@ -6547,7 +6541,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn free_slot_fast(&mut self, id: GcId, is_cyclic: bool) {
         if let Some(slot) = self.slots[id.0 as usize].take() {
             match slot.obj {
@@ -6597,14 +6591,14 @@ impl Heap {
     /// Returns `Some(freed)` iff the entire reachable subgraph from `r0` is unblessed (or `!has_any_destroy`)
     /// and has zero external incoming edges (`rc == 0` for every node after subtracting internal edges).
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn try_collect_closed_scc(
         &mut self,
         r0: GcId,
+        comp: &mut Vec<(GcId, GcColor)>,
         stack: &mut Vec<GcId>,
         kids: &mut Vec<GcId>,
     ) -> Option<usize> {
-        let mut comp = std::mem::take(&mut self.ring_refs);
         comp.clear();
         stack.clear();
         stack.push(r0);
@@ -6719,13 +6713,13 @@ impl Heap {
 
         let result = if is_closed {
             let freed = comp.len();
-            for &(u, _) in &comp {
+            for &(u, _) in comp.iter() {
                 self.free_slot_fast(u, true);
             }
             Some(freed)
         } else {
             // Exact 1-for-1 restore of decremented child refcounts and saved colors.
-            for &(u, _) in &comp {
+            for &(u, _) in comp.iter() {
                 kids.clear();
                 if let Some(Some(slot)) = self.slots.get(u.0 as usize) {
                     match &slot.obj {
@@ -6759,7 +6753,7 @@ impl Heap {
                     }
                 }
             }
-            for &(u, old_c) in &comp {
+            for &(u, old_c) in comp.iter() {
                 if let Some(Some(slot)) = self.slots.get_mut(u.0 as usize) {
                     slot.header.color = old_c;
                 }
@@ -6768,7 +6762,6 @@ impl Heap {
         };
 
         comp.clear();
-        self.ring_refs = comp;
         result
     }
 
@@ -6776,8 +6769,8 @@ impl Heap {
     /// Uses `GcColor::Gray` for O(1) cycle-duplicate detection and tentative `rc -= 1` for O(1) leaf
     /// refcount checks; restores all saved colors and leaf refcounts on any early bailout.
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
-    fn try_collect_ring(&mut self, r0: GcId) -> Option<usize> {
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_collect_ring(&mut self, r0: GcId, scratch: &mut CycleScratch) -> Option<usize> {
         // Fast O(1) 1-pass collector for pure 2-node `ScalarCell <-> Closure` self-cycles.
         if let Some(Some(s0)) = self.slots.get(r0.0 as usize) {
             if s0.header.rc == 1 && (!self.has_any_destroy || !s0.header.is_blessed()) {
@@ -6870,10 +6863,10 @@ impl Heap {
             }
         }
 
-        let mut ring_refs = std::mem::take(&mut self.ring_refs);
-        let mut ring_containers = std::mem::take(&mut self.ring_containers);
-        let mut ring_leaves = std::mem::take(&mut self.ring_leaves);
-        let mut ring_tmp = std::mem::take(&mut self.ring_tmp);
+        let ring_refs = &mut scratch.ring_refs;
+        let ring_containers = &mut scratch.ring_containers;
+        let ring_leaves = &mut scratch.ring_leaves;
+        let ring_tmp = &mut scratch.ring_tmp;
         ring_refs.clear();
         ring_containers.clear();
         ring_leaves.clear();
@@ -7014,7 +7007,7 @@ impl Heap {
 
             if !ring_tmp.is_empty() {
                 let mut leaf_ok = true;
-                for &cid in &ring_tmp {
+                for &cid in ring_tmp.iter() {
                     if let Some(Some(cs)) = self.slots.get_mut(cid.0 as usize) {
                         if cs.header.rc >= 1 {
                             cs.header.rc -= 1;
@@ -7042,14 +7035,14 @@ impl Heap {
 
         let result = if committed {
             let n_nodes = ring_refs.len();
-            for &(r, _) in &ring_refs {
+            for &(r, _) in ring_refs.iter() {
                 self.free_ref_slot_fast(r);
             }
-            for &(h, _) in &ring_containers {
+            for &(h, _) in ring_containers.iter() {
                 self.free_slot_fast(h, true);
             }
             let mut freed = n_nodes * 2;
-            for &cid in &ring_leaves {
+            for &cid in ring_leaves.iter() {
                 let should_free = match self.slots.get(cid.0 as usize).and_then(|o| o.as_ref()) {
                     Some(cs) => cs.header.rc == 0,
                     None => false,
@@ -7061,7 +7054,7 @@ impl Heap {
             }
             Some(freed)
         } else {
-            restore(&mut self.slots, &ring_refs, &ring_containers, &ring_leaves);
+            restore(&mut self.slots, ring_refs, ring_containers, ring_leaves);
             None
         };
 
@@ -7069,15 +7062,11 @@ impl Heap {
         ring_containers.clear();
         ring_leaves.clear();
         ring_tmp.clear();
-        self.ring_refs = ring_refs;
-        self.ring_containers = ring_containers;
-        self.ring_leaves = ring_leaves;
-        self.ring_tmp = ring_tmp;
         result
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn mark_gray(&mut self, root: GcId, stack: &mut Vec<GcId>, kids: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7170,7 +7159,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn scan(&mut self, root: GcId, stack: &mut Vec<GcId>, kids: &mut Vec<GcId>, black_stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7219,7 +7208,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn scan_black(&mut self, root: GcId, kids: &mut Vec<GcId>, stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7271,7 +7260,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn gather_white(&mut self, root: GcId, white_set: &mut Vec<GcId>, stack: &mut Vec<GcId>) {
         stack.clear();
         stack.push(root);
@@ -7499,17 +7488,7 @@ impl Heap {
             free_vecs: Vec::new(),
             free_gcid_vecs: Vec::new(),
             purple_roots: snap.purple_roots,
-            ring_refs: Vec::new(),
-            ring_containers: Vec::new(),
-            ring_leaves: Vec::new(),
-            ring_tmp: Vec::new(),
-            gc_live_roots: Vec::new(),
-            gc_deferred: Vec::new(),
-            gc_stack: Vec::new(),
-            gc_kids: Vec::new(),
-            gc_black: Vec::new(),
-            gc_white: Vec::new(),
-            gc_ext: Vec::new(),
+            cycle_scratch: None,
             cycle_threshold: snap.cycle_threshold,
             dead_purple_hint: snap.dead_purple_hint,
             utf8_cursor: (u32::MAX, 0, 0, 0),
