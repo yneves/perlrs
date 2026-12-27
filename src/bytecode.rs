@@ -1203,7 +1203,8 @@ impl CompiledSub {
 
     /// Detect 1..=4 straight-line leaf hash/array operations on `$_[0]` (or `my $self = $_[0]` / `my $self = shift`)
     /// (`HashInc`, `HashAddArg`, `HashGet`, `ArrayInc`, `ArrayGet`) for zero-frame inline dispatch.
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn detect_leaf_method(&mut self) {
         let mut active_buf = [Op::Nop; 24];
         let mut active_len = 0usize;
@@ -2163,38 +2164,10 @@ impl CompiledSub {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn add_const_val(&mut self, v: Value) -> u32 {
         debug_assert!(!v.is_heap(), "const_vals must only hold unboxed values");
-        if let Some(dedup) = self.const_dedup.as_mut() {
-            if !dedup.vals.is_empty() || self.const_vals.len() >= 64 {
-                if dedup.vals.is_empty() {
-                    dedup.vals.reserve(self.const_vals.len() + 16);
-                    for (i, &existing) in self.const_vals.iter().enumerate() {
-                        dedup.vals.insert(existing.0, i as u32);
-                    }
-                }
-                if let Some(&idx) = dedup.vals.get(&v.0) {
-                    return idx;
-                }
-                let idx = self.const_vals.len() as u32;
-                self.const_vals.push(v);
-                dedup.vals.insert(v.0, idx);
-                return idx;
-            }
-        } else if self.const_vals.len() >= 64 {
-            let mut dedup = Box::new(ConstDedup::default());
-            dedup.vals.reserve(self.const_vals.len() + 16);
-            for (i, &existing) in self.const_vals.iter().enumerate() {
-                dedup.vals.insert(existing.0, i as u32);
-            }
-            let idx = if let Some(&idx) = dedup.vals.get(&v.0) {
-                idx
-            } else {
-                let idx = self.const_vals.len() as u32;
-                self.const_vals.push(v);
-                dedup.vals.insert(v.0, idx);
-                idx
-            };
-            self.const_dedup = Some(dedup);
-            return idx;
+        if self.const_dedup.as_ref().is_some_and(|d| !d.vals.is_empty())
+            || self.const_vals.len() >= 64
+        {
+            return self.add_const_val_dedup_cold(v);
         }
         for (i, &existing) in self.const_vals.iter().enumerate() {
             if existing == v {
@@ -2206,40 +2179,32 @@ impl CompiledSub {
         idx
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn add_const_val_dedup_cold(&mut self, v: Value) -> u32 {
+        let dedup = self.const_dedup.get_or_insert_with(|| Box::new(ConstDedup::default()));
+        if dedup.vals.is_empty() {
+            dedup.vals.reserve(self.const_vals.len() + 16);
+            for (i, &existing) in self.const_vals.iter().enumerate() {
+                dedup.vals.insert(existing.0, i as u32);
+            }
+        }
+        if let Some(&idx) = dedup.vals.get(&v.0) {
+            return idx;
+        }
+        let idx = self.const_vals.len() as u32;
+        self.const_vals.push(v);
+        dedup.vals.insert(v.0, idx);
+        idx
+    }
+
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     pub fn add_const_str(&mut self, s: String) -> u32 {
-        if let Some(dedup) = self.const_dedup.as_mut() {
-            if !dedup.strs.is_empty() || self.const_strs.len() >= 64 {
-                if dedup.strs.is_empty() {
-                    dedup.strs.reserve(self.const_strs.len() + 16);
-                    for (i, existing) in self.const_strs.iter().enumerate() {
-                        dedup.strs.insert(existing.clone(), i as u32);
-                    }
-                }
-                if let Some(&idx) = dedup.strs.get(&s) {
-                    return idx;
-                }
-                let idx = self.const_strs.len() as u32;
-                dedup.strs.insert(s.clone(), idx);
-                self.const_strs.push(s);
-                return idx;
-            }
-        } else if self.const_strs.len() >= 64 {
-            let mut dedup = Box::new(ConstDedup::default());
-            dedup.strs.reserve(self.const_strs.len() + 16);
-            for (i, existing) in self.const_strs.iter().enumerate() {
-                dedup.strs.insert(existing.clone(), i as u32);
-            }
-            let idx = if let Some(&idx) = dedup.strs.get(&s) {
-                idx
-            } else {
-                let idx = self.const_strs.len() as u32;
-                dedup.strs.insert(s.clone(), idx);
-                self.const_strs.push(s);
-                idx
-            };
-            self.const_dedup = Some(dedup);
-            return idx;
+        if self.const_dedup.as_ref().is_some_and(|d| !d.strs.is_empty())
+            || self.const_strs.len() >= 64
+        {
+            return self.add_const_str_dedup_cold(s);
         }
         for (i, existing) in self.const_strs.iter().enumerate() {
             if existing == &s {
@@ -2247,6 +2212,26 @@ impl CompiledSub {
             }
         }
         let idx = self.const_strs.len() as u32;
+        self.const_strs.push(s);
+        idx
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn add_const_str_dedup_cold(&mut self, s: String) -> u32 {
+        let dedup = self.const_dedup.get_or_insert_with(|| Box::new(ConstDedup::default()));
+        if dedup.strs.is_empty() {
+            dedup.strs.reserve(self.const_strs.len() + 16);
+            for (i, existing) in self.const_strs.iter().enumerate() {
+                dedup.strs.insert(existing.clone(), i as u32);
+            }
+        }
+        if let Some(&idx) = dedup.strs.get(&s) {
+            return idx;
+        }
+        let idx = self.const_strs.len() as u32;
+        dedup.strs.insert(s.clone(), idx);
         self.const_strs.push(s);
         idx
     }

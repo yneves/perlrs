@@ -634,7 +634,7 @@ impl Lexer {
         s
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn collect_heredocs(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut self.pending_heredocs);
@@ -779,7 +779,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn set_collected_heredoc(
         &mut self,
         idx: usize,
@@ -2060,7 +2060,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn try_lex_double_lt_heredoc_cold(
         &mut self,
         expect: bool,
@@ -2123,7 +2123,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn try_lex_filetest_cold(&mut self) -> Option<TokenKind> {
         let c = self.peek_at(1)?;
         if matches!(
@@ -2296,7 +2296,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn lex_number_slow_cold(&mut self, expect: bool) -> Result<TokenKind, String> {
         let start = self.pos;
         if self.peek() == Some('0') {
@@ -3496,7 +3496,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_quotelike(&mut self, op: &str) -> Result<TokenKind, String> {
         if self.peek().map(|c| c.is_ascii_whitespace()).unwrap_or(false) {
             self.skip_ws_and_comments_no_heredoc();
@@ -3851,7 +3851,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn prev_token_is_not_match_cold(&self) -> bool {
         let mut idx = self.tokens.len();
         while idx > 0 {
@@ -3960,7 +3960,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn check_runaway_multiline_str_word_cold(&self, word: &str, word_start: usize) -> Option<String> {
         let (delim, start_line, end_line, ref tail) = self.last_multiline_str.as_ref()?;
         if *end_line != self.line {
@@ -4581,7 +4581,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_delimited_regex_body(
         &mut self,
         open: char,
@@ -4810,7 +4810,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_until_delim(&mut self, close: char, keep_escapes: bool) -> Result<String, String> {
         let start_line = self.line;
         let mut out = String::new();
@@ -4845,7 +4845,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_regex_literal(&mut self) -> Result<(String, String), String> {
         let rx_line = self.line;
         let pattern = self.read_delimited_regex_body('/', '/', false)?;
@@ -4861,7 +4861,8 @@ impl Lexer {
         Ok((pattern, flags))
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_regex_flags(&mut self) -> String {
         let mut flags = String::new();
         while let Some(ch) = self.peek() {
@@ -4876,7 +4877,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn looks_like_heredoc(&self) -> bool {
         let mut i = self.pos + 2;
         if self.chars.get(i) == Some(&'~') {
@@ -4896,7 +4897,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn maybe_lex_radix_float(&mut self, radix: u32, int_digits: &str) -> Option<f64> {
         let is_digit = |c: char| c.to_digit(radix).is_some();
         let is_frac = self.peek() == Some('.')
@@ -5080,7 +5081,7 @@ impl Lexer {
         false
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     #[inline(never)]
     fn read_heredoc_header(&mut self) -> Result<String, String> {
         let start_line = self.line;
@@ -5234,7 +5235,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_diamond(&mut self) -> Result<String, String> {
         let dline = self.line;
         self.bump(); // <
@@ -5272,7 +5273,7 @@ pub fn tokenize_interp_str(raw: &str) -> Vec<RawInterpPart> {
 /// Tokenize an interpolated regex pattern, avoiding greedy array subscript capture
 /// for regex character classes like `/$foo[:]/` or `/$foo[$A-Z]/`.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn tokenize_interp_regex(raw: &str) -> Vec<RawInterpPart> {
     tokenize_interp_impl(raw, true)
 }
@@ -6239,7 +6240,7 @@ fn escape_perl_heredoc_lit(body: &str, interpolate: bool) -> String {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_line_directive(comment: &str) -> Option<(u32, Option<String>)> {
     let rest = comment
         .strip_prefix('#')?
@@ -7708,9 +7709,61 @@ fn validate_interp_charname_cold(inner: &str, line: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[inline(never)]
+#[inline]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
 fn check_interp_str_syntax(
+    raw: &str,
+    line: u32,
+    utf8_mode: bool,
+    in_diamond: bool,
+) -> Result<(), String> {
+    let b = raw.as_bytes();
+    if !in_diamond {
+        let mut end = b.len();
+        while end > 0 && b[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end > 0 && b[end - 1] == b'$' {
+            return check_interp_str_syntax_cold(raw, line, utf8_mode, in_diamond);
+        }
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                if let Some(&next) = b.get(i + 1) {
+                    if next == b'L'
+                        || (!in_diamond && matches!(next, b'x' | b'o' | b'N' | b'c'))
+                    {
+                        return check_interp_str_syntax_cold(raw, line, utf8_mode, in_diamond);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            b'$' if !in_diamond => {
+                if let Some(&next) = b.get(i + 1) {
+                    if next == b'{' || (utf8_mode && next >= 0x80) {
+                        return check_interp_str_syntax_cold(raw, line, utf8_mode, in_diamond);
+                    }
+                }
+            }
+            b'@' if !in_diamond => {
+                if b.get(i + 1) == Some(&b'{') {
+                    return check_interp_str_syntax_cold(raw, line, utf8_mode, in_diamond);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn check_interp_str_syntax_cold(
     raw: &str,
     line: u32,
     utf8_mode: bool,
@@ -7917,7 +7970,7 @@ fn format_tr_range_char(c: char) -> String {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn push_tr_normalized_char(out: &mut String, c: char) {
     match c {
         '\\' => out.push_str("\\\\"),
@@ -7937,7 +7990,7 @@ fn push_tr_normalized_char(out: &mut String, c: char) {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn decode_one_tr_unit(chars: &[char], i: &mut usize, line: u32) -> Result<(char, bool), String> {
     let ch = chars[*i];
     if ch != '\\' || *i + 1 >= chars.len() {
@@ -8098,7 +8151,7 @@ fn decode_one_tr_unit(chars: &[char], i: &mut usize, line: u32) -> Result<(char,
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn normalize_and_validate_tr_spec(raw: &str, line: u32) -> Result<String, String> {
     if raw.is_empty() {
         return Ok(String::new());
@@ -8145,7 +8198,7 @@ fn normalize_and_validate_tr_spec(raw: &str, line: u32) -> Result<String, String
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn check_brace_codepoint_limit_cold(slice: &[char], radix: u32, line: u32) -> Result<(), String> {
     let mut j = 0usize;
     while j < slice.len() && slice[j].is_ascii_whitespace() {
@@ -8191,7 +8244,7 @@ fn check_brace_codepoint_limit_cold(slice: &[char], radix: u32, line: u32) -> Re
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn has_final_unescaped_dollar(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let mut end = bytes.len();
@@ -8227,7 +8280,7 @@ fn has_final_unescaped_dollar(raw: &str) -> bool {
 
 impl Lexer {
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn try_lex_braced_punct_var(&mut self, ch: char) -> Option<TokenKind> {
         if self.tokens.len() < 2
             || !matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::LBrace)
@@ -8262,7 +8315,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn starts_with_block_label(&self) -> bool {
         let mut i = self.pos;
         while let Some(&c) = self.chars.get(i) {
@@ -8305,7 +8358,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn try_lex_braced_ctrl_glob(&mut self) -> Option<String> {
         let saved_pos = self.pos;
         let saved_line = self.line;
@@ -8359,7 +8412,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn check_unclosed_or_invalid_dollar_brace(&self, line: u32, expect: bool) -> Result<(), String> {
         let mut i = self.pos;
         while let Some(&c) = self.chars.get(i) {
@@ -8589,7 +8642,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn inspect_begin_block_cold(&mut self, start_tok: usize) {
         let toks = &self.tokens[start_tok..];
         let mut saw_inc = false;
@@ -8865,7 +8918,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn is_attr_list_colon_cold(&self) -> bool {
         if self.in_attr_list {
             return true;
@@ -9046,7 +9099,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn check_tr_malformed_utf8_cold(
         &mut self,
         start: usize,
@@ -9172,7 +9225,7 @@ impl Lexer {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn starts_sub_proto_cold(&self) -> bool {
         let len = self.tokens.len();
         if len >= 1 && matches!(&self.tokens[len - 1].kind, TokenKind::Ident(w) if w == "sub") {
