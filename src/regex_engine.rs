@@ -13518,8 +13518,27 @@ fn lookbehind_max_fixed_len(body: &str, mut x_mode: bool) -> usize {
 fn validate_regex_set_expr(
     pattern: &str,
     start: usize,
-    mut resolver: Option<&mut CharnameResolverFn<'_>>,
+    resolver: Option<&mut CharnameResolverFn<'_>>,
 ) -> Result<(), String> {
+    validate_regex_set_expr_depth(pattern, start, resolver, 0)
+}
+
+#[cold]
+#[inline(never)]
+fn validate_regex_set_expr_depth(
+    pattern: &str,
+    start: usize,
+    mut resolver: Option<&mut CharnameResolverFn<'_>>,
+    set_depth: usize,
+) -> Result<(), String> {
+    const MAX_REGEX_SET_DEPTH: usize = 128;
+    if set_depth >= MAX_REGEX_SET_DEPTH {
+        return Err(perl_re_err(
+            "Regular expression nesting depth exceeded",
+            pattern,
+            start,
+        ));
+    }
     let bytes = pattern.as_bytes();
     let len = bytes.len();
     let mut i = start + 3;
@@ -13601,7 +13620,12 @@ fn validate_regex_set_expr(
                             i + 1,
                         ));
                     }
-                    validate_regex_set_expr(pattern, i, resolver.as_deref_mut())?;
+                    validate_regex_set_expr_depth(
+                        pattern,
+                        i,
+                        resolver.as_deref_mut(),
+                        set_depth + 1,
+                    )?;
                     // Advance past nested `(?[...])`
                     let mut j = i + 3;
                     let mut depth = 1usize;
@@ -14895,19 +14919,21 @@ fn has_non_trivial_paren_q(pattern: &str) -> bool {
     false
 }
 
-/// Iterative O(n) pre-check rejecting excessively nested regex parentheses before any
-/// recursive parser/normalizer runs (prevents native stack overflow on untrusted patterns).
+/// Iterative O(n) pre-check rejecting excessively nested regex parentheses and `(?[...])`
+/// expressions before any recursive parser/normalizer runs (prevents native stack overflow
+/// on untrusted patterns).
 fn check_regex_paren_nesting(pattern: &str, max_depth: usize) -> Result<(), String> {
     let bytes = pattern.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
+    let mut set_depth = 0usize;
     let mut in_class = false;
     let mut in_q = false;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
-            if next == b'Q' && !in_class {
+            if next == b'Q' && !in_class && set_depth == 0 {
                 in_q = true;
             } else if next == b'E' {
                 in_q = false;
@@ -14926,6 +14952,20 @@ fn check_regex_paren_nesting(pattern: &str, max_depth: usize) -> Result<(), Stri
             i += 1;
             continue;
         }
+        if set_depth > 0 {
+            if b == b'#' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b']' && bytes.get(i + 1) == Some(&b')') {
+                set_depth -= 1;
+                depth = depth.saturating_sub(1);
+                i += 2;
+                continue;
+            }
+        }
         match b {
             b'[' => {
                 in_class = true;
@@ -14936,6 +14976,27 @@ fn check_regex_paren_nesting(pattern: &str, max_depth: usize) -> Result<(), Stri
                 if i < bytes.len() && bytes[i] == b']' {
                     i += 1;
                 }
+            }
+            b'(' if bytes.get(i + 1) == Some(&b'?') && bytes.get(i + 2) == Some(&b'#') => {
+                i += 3;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else if bytes[i] == b')' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' if bytes.get(i + 1) == Some(&b'?') && bytes.get(i + 2) == Some(&b'[') => {
+                depth += 1;
+                set_depth += 1;
+                if depth > max_depth {
+                    return Err("Regular expression nesting depth exceeded".to_owned());
+                }
+                i += 3;
             }
             b'(' => {
                 depth += 1;

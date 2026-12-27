@@ -3353,23 +3353,46 @@ fn call_builtin_rest(
                 let res = maybe_taint_result(vm, res, &args);
                 return Ok(if sep_tainted { taint_fresh_str(vm, res) } else { res });
             }
-            let mut est = elems.len().saturating_sub(1).saturating_mul(sep.len());
+            let mut est = elems
+                .len()
+                .saturating_sub(1)
+                .checked_mul(sep.len())
+                .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
             for &v in elems {
-                if let Some((_, l)) = v.as_small_str() {
-                    est += l;
+                let piece_est = if let Some((_, l)) = v.as_small_str() {
+                    l
                 } else if v.is_inline_int() {
-                    est += 4;
+                    4
                 } else if let Some(id) = v.as_heap() {
                     if let Some(HeapObj::Str(s)) = vm.heap.get(id) {
-                        est += s.len();
+                        s.len()
+                    } else {
+                        0
                     }
-                }
+                } else {
+                    0
+                };
+                est = est
+                    .checked_add(piece_est)
+                    .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
             }
-            let mut out = String::with_capacity(est);
+            vm.check_str_budget(est)?;
+            let mut out = String::new();
+            out.try_reserve(est)
+                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
             let warn_uninit = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
                 || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap);
             for (i, &raw_v) in elems.iter().enumerate() {
                 if i > 0 && !sep.is_empty() {
+                    let next_len = out
+                        .len()
+                        .checked_add(sep.len())
+                        .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                    vm.check_str_budget(next_len)?;
+                    if out.capacity() - out.len() < sep.len() {
+                        out.try_reserve(sep.len())
+                            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                    }
                     out.push_str(&sep);
                 }
                 let mut owned_v = false;
@@ -3389,30 +3412,50 @@ fn call_builtin_rest(
                     }
                     continue;
                 }
-                if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-                    let s = vm.overload_to_perl_string(v)?;
-                    out.push_str(&s);
+                let push_checked = |out: &mut String, piece: &str, max_bytes: usize| -> VmResult<()> {
+                    let next_len = out
+                        .len()
+                        .checked_add(piece.len())
+                        .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                    if next_len > max_bytes {
+                        return Err("Out of memory during string extend\n".to_owned());
+                    }
+                    if out.capacity() - out.len() < piece.len() {
+                        out.try_reserve(piece.len())
+                            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                    }
+                    out.push_str(piece);
+                    Ok(())
+                };
+                let max_bytes = vm.budget.max_str_bytes;
+                let push_res: VmResult<()> = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                    match vm.overload_to_perl_string(v) {
+                        Ok(s) => push_checked(&mut out, &s, max_bytes),
+                        Err(e) => Err(e),
+                    }
                 } else if let Some((b, l)) = v.as_small_str() {
-                    out.push_str(unsafe { std::str::from_utf8_unchecked(&b[..l]) });
+                    push_checked(&mut out, unsafe { std::str::from_utf8_unchecked(&b[..l]) }, max_bytes)
                 } else if let Some(n) = v.as_inline_int() {
                     if (0..10).contains(&n) {
-                        out.push((b'0' + n as u8) as char);
+                        let buf = [b'0' + n as u8];
+                        push_checked(&mut out, unsafe { std::str::from_utf8_unchecked(&buf) }, max_bytes)
                     } else {
-                        use std::fmt::Write;
-                        let _ = write!(&mut out, "{}", n);
+                        let ns = n.to_string();
+                        push_checked(&mut out, &ns, max_bytes)
                     }
                 } else if let Some(id) = v.as_heap() {
                     if let Some(HeapObj::Str(s)) = vm.heap.get(id) {
-                        out.push_str(s);
+                        push_checked(&mut out, s, max_bytes)
                     } else {
-                        out.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+                        push_checked(&mut out, &v.to_perl_string(&vm.heap, &vm.interner), max_bytes)
                     }
                 } else {
-                    out.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
-                }
+                    push_checked(&mut out, &v.to_perl_string(&vm.heap, &vm.interner), max_bytes)
+                };
                 if owned_v {
                     vm.heap.release(v);
                 }
+                push_res?;
             }
             let res = vm.heap.alloc_str(out);
             let res = maybe_taint_result(vm, res, &args);
@@ -14306,6 +14349,15 @@ fn perl_pack_slice(
                     .filter_map(|b| (b as char).to_digit(16).map(|d| d as u8))
                     .collect();
                 let n = if star { nibs.len() } else { count };
+                let needed = n.div_ceil(2);
+                let new_len = target
+                    .len()
+                    .checked_add(needed)
+                    .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                vm.check_str_budget(new_len)?;
+                target
+                    .try_reserve(needed)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                 let mut k = 0usize;
                 while k < n {
                     let a = nibs.get(k).copied().unwrap_or(0);
@@ -14331,6 +14383,15 @@ fn perl_pack_slice(
                 *ai += 1;
                 let bits: Vec<u8> = s.bytes().map(|b| b & 1).collect();
                 let n = if star { bits.len() } else { count };
+                let needed = n.div_ceil(8);
+                let new_len = target
+                    .len()
+                    .checked_add(needed)
+                    .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                vm.check_str_budget(new_len)?;
+                target
+                    .try_reserve(needed)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                 let mut k = 0usize;
                 while k < n {
                     let mut byte = 0u8;
@@ -14358,6 +14419,23 @@ fn perl_pack_slice(
                     emit_pack_warning(vm, "Field too wide in 'u' format in pack");
                 }
                 let line_len = if !has_count || star { 45 } else { count };
+                let chunk_size = if line_len < 3 {
+                    45
+                } else {
+                    (line_len / 3).min(21) * 3
+                };
+                let lines = bs.len().div_ceil(chunk_size);
+                let needed = lines
+                    .saturating_mul(2)
+                    .saturating_add(bs.len().div_ceil(3).saturating_mul(4));
+                let new_len = target
+                    .len()
+                    .checked_add(needed)
+                    .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                vm.check_str_budget(new_len)?;
+                target
+                    .try_reserve(needed)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                 uuencode_bytes(&bs, line_len, target);
             }
             'p' | 'P' => {

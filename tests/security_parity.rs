@@ -1243,3 +1243,73 @@ fn structural_tcb_and_isolation_invariants_enforced_in_code() {
         assert!(root.join(rel).exists(), "missing formal/fuzz artifact {rel}");
     }
 }
+
+#[test]
+fn final_regex_set_depth_str_budget_and_lseek_sysops_g5_to_g7() {
+    // G5: deeply nested `(?[...])` patterns must not overflow the native stack.
+    for code in [
+        r#"my $p = "(?[" . ("(" x 20000) . "[a]" . (")" x 20000) . "])"; eval { "a" =~ /$p/ }; print "OK\n";"#,
+        r#"my $p = "(?[" . ("!" x 100000) . "[a]])"; eval { "a" =~ /$p/ }; print "OK\n";"#,
+        r#"my $p = ("(?[" x 20000) . "[a]" . ("])" x 20000); eval { "a" =~ /$p/ }; print "OK\n";"#,
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "regex-set failed ({code}): {}", run.stderr);
+        assert_eq!(run.stdout, "OK\n", "failed regex-set code: {code}");
+    }
+
+    // G6: `join`, `s///g`, `Concat`/`AppendStr`, and `pack 'u'/'H*'/'B*'` must obey `max_str_bytes`.
+    for (label, code) in [
+        (
+            "join",
+            r#"my $s = "a" x (1024 * 1024); my @a = ($s) x 32; my $x = join("", @a); print length($x);"#,
+        ),
+        (
+            "subst_global",
+            r#"my $s = "a" x 32; my $r = "b" x (1024 * 1024); $s =~ s/a/$r/g; print length($s);"#,
+        ),
+        (
+            "concat_loop",
+            r#"my $s = "a" x (1024 * 1024); for (1..20) { $s .= "b" x (1024 * 1024); } print length($s);"#,
+        ),
+        (
+            "pack_u",
+            r#"my $s = "a" x (13 * 1024 * 1024); my $p = pack("u", $s); print length($p);"#,
+        ),
+        (
+            "pack_H_star_repeat",
+            r#"my $s = "ab" x (6 * 1024 * 1024); my $p = pack("H*H*H*", $s, $s, $s); print length($p);"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run.exit_code, 0,
+            "{label} must fail cleanly under 16 MiB sandbox str budget (stdout={})",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("Out of memory during string extend"),
+            "{label} returned unexpected stderr: {}",
+            run.stderr
+        );
+    }
+
+    // G7: `lseek_fd` is mediated by `SysOps` (denied with EPERM in DenyAllSysOps & RestrictedSysOps),
+    // and `src/gc.rs` has zero direct `os_lseek_fd` / `os_flush_stdio` calls.
+    use perlrs_sys::sysops::{SysOps, EPERM};
+    assert_eq!(DenyAllSysOps.lseek_fd(0, 0, 1).unwrap_err().errno(), EPERM);
+    assert_eq!(RestrictedSysOps.lseek_fd(0, 0, 1).unwrap_err().errno(), EPERM);
+    let gc_src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gc.rs"),
+    )
+    .expect("read src/gc.rs");
+    assert!(!gc_src.contains("os_lseek_fd"), "src/gc.rs must route lseek via SysOps");
+    assert!(!gc_src.contains("os_flush_stdio"), "src/gc.rs must not flush host stdio directly");
+}

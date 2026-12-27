@@ -1510,6 +1510,15 @@ impl Vm {
     }
 
     #[inline]
+    fn try_alloc_str_with_capacity(&self, cap: usize) -> VmResult<String> {
+        self.check_str_budget(cap)?;
+        let mut s = String::new();
+        s.try_reserve(cap)
+            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+        Ok(s)
+    }
+
+    #[inline]
     pub fn check_arr_budget(&self, new_len: usize) -> VmResult<()> {
         if new_len > self.budget.max_arr_len {
             return Err("Out of memory during array extend\n".to_owned());
@@ -13520,6 +13529,11 @@ impl Vm {
                                     owned_sb = Some(s);
                                     (owned_sb.as_deref().unwrap(), h)
                                 };
+                            let cur_len = match self.heap.get(aid) {
+                                Some(HeapObj::Str(s)) => s.len(),
+                                _ => 0,
+                            };
+                            self.check_str_budget(cur_len.saturating_add(sb_ref.len()))?;
                             if let Some((is_ascii, new_len)) =
                                 append_str_preserve_state_hint(&mut self.heap, aid, sb_ref, tail_hint)
                             {
@@ -13572,7 +13586,11 @@ impl Vm {
                 }
                 let sa = va.to_perl_string(&self.heap, &self.interner);
                 let sb = vb.to_perl_string(&self.heap, &self.interner);
-                let mut out = String::with_capacity(sa.len() + sb.len());
+                let total = sa
+                    .len()
+                    .checked_add(sb.len())
+                    .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                let mut out = self.try_alloc_str_with_capacity(total)?;
                 out.push_str(&sa);
                 out.push_str(&sb);
                 let nv_st = {
@@ -13660,7 +13678,11 @@ impl Vm {
                 }
                 let sa = first_v.to_perl_string(&self.heap, &self.interner);
                 let sb = second_v.to_perl_string(&self.heap, &self.interner);
-                let mut out = String::with_capacity(sa.len() + sb.len());
+                let total = sa
+                    .len()
+                    .checked_add(sb.len())
+                    .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                let mut out = self.try_alloc_str_with_capacity(total)?;
                 out.push_str(&sa);
                 out.push_str(&sb);
                 let nv_st = {
@@ -13708,6 +13730,11 @@ impl Vm {
                     .into_owned();
                 if let Some(id) = dst_v.as_heap() {
                     if self.heap.rc_of(id) == 1 {
+                        let cur_len = match self.heap.get(id) {
+                            Some(HeapObj::Str(s)) => s.len(),
+                            _ => 0,
+                        };
+                        self.check_str_budget(cur_len.saturating_add(sb.len()))?;
                         let tail_hint = value_encoding_state(&self.heap, src_v);
                         if let Some((is_ascii, new_len)) =
                             append_str_preserve_state_hint(&mut self.heap, id, &sb, tail_hint)
@@ -13728,7 +13755,7 @@ impl Vm {
                     }
                 }
                 let mut out = dst_v.to_perl_string(&self.heap, &self.interner).into_owned();
-                out.push_str(&sb);
+                subst_try_push_str(&mut out, &sb, self.budget.max_str_bytes)?;
                 let nv_st = {
                     let c = combine_encoding_state(
                         value_encoding_state(&self.heap, dst_v),
@@ -13777,7 +13804,20 @@ impl Vm {
                         } else {
                             let sa = acc.to_perl_string(&self.heap, &self.interner);
                             let sb = rhs.to_perl_string(&self.heap, &self.interner);
-                            let mut tmp = String::with_capacity(sa.len() + sb.len());
+                            let total = match sa.len().checked_add(sb.len()) {
+                                Some(t) => t,
+                                None => {
+                                    self.heap.release(acc);
+                                    return Err("Out of memory during string extend\n".to_owned());
+                                }
+                            };
+                            let mut tmp = match self.try_alloc_str_with_capacity(total) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    self.heap.release(acc);
+                                    return Err(e);
+                                }
+                            };
                             tmp.push_str(&sa);
                             tmp.push_str(&sb);
                             self.heap.alloc_str(tmp)
@@ -13798,10 +13838,16 @@ impl Vm {
                     if !utf8_out && crate::stdlib::is_utf8_flagged(self, v) {
                         utf8_out = true;
                     }
-                    suffix.push_str(&v.to_perl_string(&self.heap, &self.interner));
+                    let piece = v.to_perl_string(&self.heap, &self.interner);
+                    subst_try_push_str(&mut suffix, &piece, self.budget.max_str_bytes)?;
                 }
                 if let Some(did) = dst_v.as_heap() {
                     if self.heap.rc_of(did) == 1 {
+                        let cur_len = match self.heap.get(did) {
+                            Some(HeapObj::Str(s)) => s.len(),
+                            _ => 0,
+                        };
+                        self.check_str_budget(cur_len.saturating_add(suffix.len()))?;
                         if let Some((is_ascii, new_len)) =
                             append_str_preserve_state_hint(&mut self.heap, did, &suffix, 0)
                         {
@@ -13828,7 +13874,7 @@ impl Vm {
                     c
                 };
                 let mut out = dst_v.to_perl_string(&self.heap, &self.interner).into_owned();
-                out.push_str(&suffix);
+                subst_try_push_str(&mut out, &suffix, self.budget.max_str_bytes)?;
                 let nv_st = if nv_st != 0 { nv_st } else { str_bytes_encoding_state(out.as_bytes()) };
                 let mut nv = self.heap.alloc_str(out);
                 if utf8_out {
@@ -13889,7 +13935,20 @@ impl Vm {
                             }
                             let sa = acc.to_perl_string(&self.heap, &self.interner);
                             let sb = rhs.to_perl_string(&self.heap, &self.interner);
-                            let mut tmp = String::with_capacity(sa.len() + sb.len());
+                            let total = match sa.len().checked_add(sb.len()) {
+                                Some(t) => t,
+                                None => {
+                                    self.heap.release(acc);
+                                    return Err("Out of memory during string extend\n".to_owned());
+                                }
+                            };
+                            let mut tmp = match self.try_alloc_str_with_capacity(total) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    self.heap.release(acc);
+                                    return Err(e);
+                                }
+                            };
                             tmp.push_str(&sa);
                             tmp.push_str(&sb);
                             self.heap.alloc_str(tmp)
@@ -13924,14 +13983,15 @@ impl Vm {
                             v.to_perl_string(&self.heap, &self.interner).into_owned()
                         };
                         for b in perl_raw_bytes(&sv) {
-                            out.push(b as char);
+                            subst_try_push_char(&mut out, b as char, self.budget.max_str_bytes)?;
                         }
                     } else if !self.overloads.is_empty() && self.is_overloaded(v) {
                         let (sv, t_ov) = self.overload_to_perl_string_tainted_cold(v)?;
                         any_ov_tainted |= t_ov;
-                        out.push_str(&sv);
+                        subst_try_push_str(&mut out, &sv, self.budget.max_str_bytes)?;
                     } else {
-                        out.push_str(&v.to_perl_string(&self.heap, &self.interner));
+                        let sv = v.to_perl_string(&self.heap, &self.interner);
+                        subst_try_push_str(&mut out, &sv, self.budget.max_str_bytes)?;
                     }
                 }
                 let nv_st = str_bytes_encoding_state(out.as_bytes());
@@ -17149,9 +17209,10 @@ impl Vm {
         ) {
             return false;
         }
-        if !matches!(self.heap.get(aid), Some(HeapObj::Str(_))) {
-            return false;
-        }
+        let cur_len = match self.heap.get(aid) {
+            Some(HeapObj::Str(s)) => s.len(),
+            _ => return false,
+        };
         if !self.pos_map.is_empty() {
             let pkey = PosKey::Local(base + lhs_reg as usize);
             self.pos_map.remove(&pkey);
@@ -17159,6 +17220,9 @@ impl Vm {
         let sb = rhs_v
             .to_perl_string(&self.heap, &self.interner)
             .into_owned();
+        if cur_len.saturating_add(sb.len()) > self.budget.max_str_bytes {
+            return false;
+        }
         let tail_hint = value_encoding_state(&self.heap, rhs_v);
         let Some((is_ascii, new_len)) =
             append_str_preserve_state_hint(&mut self.heap, aid, &sb, tail_hint)
@@ -18045,25 +18109,26 @@ impl Vm {
         self.update_match_caret_n_and_regmark();
     }
 
-    fn exec_subst(&mut self, rx: &CompiledRegex, text: &str, repl: &str) -> (String, usize) {
+    fn exec_subst(&mut self, rx: &CompiledRegex, text: &str, repl: &str) -> VmResult<(String, usize)> {
+        let max_str_bytes = self.budget.max_str_bytes;
         // Fast O(N) path for global literal replacements on the linear-time DFA engine.
         if rx.flags.global && !repl.contains('$') && !repl.contains('\\') && !rx.pattern.contains('|') {
             if let crate::regex_engine::RegexBackend::Literal(finder) = &rx.backend {
-                let mut out = String::with_capacity(text.len());
+                let mut out = self.try_alloc_str_with_capacity(text.len())?;
                 let mut pos = 0usize;
                 let mut count = 0usize;
                 let mut last_span: Option<(usize, usize)> = None;
                 let nlen = finder.needle().len();
                 while let Some(rel) = finder.find(&text.as_bytes()[pos..]) {
                     let s = pos + rel;
-                    out.push_str(&text[pos..s]);
-                    out.push_str(repl);
+                    subst_try_push_str(&mut out, &text[pos..s], max_str_bytes)?;
+                    subst_try_push_str(&mut out, repl, max_str_bytes)?;
                     pos = s + nlen;
                     count += 1;
                     last_span = Some((s, pos));
                 }
                 if pos < text.len() {
-                    out.push_str(&text[pos..]);
+                    subst_try_push_str(&mut out, &text[pos..], max_str_bytes)?;
                 }
                 if let Some((s, e)) = last_span {
                     let m = crate::regex_engine::MatchResult {
@@ -18073,7 +18138,7 @@ impl Vm {
                     };
                     self.record_match(text, &m, rx.flags.preserve_match);
                 }
-                return (out, count);
+                return Ok((out, count));
             }
             let fast_bytes_re: Option<&regex::bytes::Regex> = match &rx.backend {
                 crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => {
@@ -18085,19 +18150,19 @@ impl Vm {
                 _ => None,
             };
             if let Some(re) = fast_bytes_re {
-                let mut out = String::with_capacity(text.len());
+                let mut out = self.try_alloc_str_with_capacity(text.len())?;
                 let mut pos = 0usize;
                 let mut count = 0usize;
                 let mut last_span: Option<(usize, usize)> = None;
                 for m in re.find_iter(text.as_bytes()) {
-                    out.push_str(&text[pos..m.start()]);
-                    out.push_str(repl);
+                    subst_try_push_str(&mut out, &text[pos..m.start()], max_str_bytes)?;
+                    subst_try_push_str(&mut out, repl, max_str_bytes)?;
                     pos = m.end();
                     count += 1;
                     last_span = Some((m.start(), m.end()));
                 }
                 if pos < text.len() {
-                    out.push_str(&text[pos..]);
+                    subst_try_push_str(&mut out, &text[pos..], max_str_bytes)?;
                 }
                 if let Some((s, e)) = last_span {
                     if let Some(m) = rx.find_from(text, s) {
@@ -18111,26 +18176,26 @@ impl Vm {
                         self.record_match(text, &m, rx.flags.preserve_match);
                     }
                 }
-                return (out, count);
+                return Ok((out, count));
             }
             let fast_re: Option<&regex::Regex> = match &rx.backend {
                 crate::regex_engine::RegexBackend::Fast(re) => Some(re),
                 _ => None,
             };
             if let Some(re) = fast_re {
-                let mut out = String::with_capacity(text.len());
+                let mut out = self.try_alloc_str_with_capacity(text.len())?;
                 let mut pos = 0usize;
                 let mut count = 0usize;
                 let mut last_span: Option<(usize, usize)> = None;
                 for m in re.find_iter(text) {
-                    out.push_str(&text[pos..m.start()]);
-                    out.push_str(repl);
+                    subst_try_push_str(&mut out, &text[pos..m.start()], max_str_bytes)?;
+                    subst_try_push_str(&mut out, repl, max_str_bytes)?;
                     pos = m.end();
                     count += 1;
                     last_span = Some((m.start(), m.end()));
                 }
                 if pos < text.len() {
-                    out.push_str(&text[pos..]);
+                    subst_try_push_str(&mut out, &text[pos..], max_str_bytes)?;
                 }
                 if let Some((s, e)) = last_span {
                     if let Some(m) = rx.find_from(text, s) {
@@ -18144,11 +18209,11 @@ impl Vm {
                         self.record_match(text, &m, rx.flags.preserve_match);
                     }
                 }
-                return (out, count);
+                return Ok((out, count));
             }
         }
 
-        let mut out = String::with_capacity(text.len());
+        let mut out = self.try_alloc_str_with_capacity(text.len())?;
         let mut pos = 0usize;
         let mut count = 0usize;
         let mut last_m: Option<crate::regex_engine::MatchResult> = None;
@@ -18162,9 +18227,9 @@ impl Vm {
             let Some(m) = rx.find_from_with_ctx(text, pos, &mut mctx) else {
                 break;
             };
-            out.push_str(&text[pos..m.full_span.0]);
+            subst_try_push_str(&mut out, &text[pos..m.full_span.0], max_str_bytes)?;
             // Expand `$1`, `$2`, `${1}`, `$&` inside replacement string
-            expand_subst_repl_into(&mut out, repl, text, &m);
+            expand_subst_repl_into_checked(&mut out, repl, text, &m, max_str_bytes)?;
             count += 1;
 
             let end = m.full_span.1;
@@ -18183,7 +18248,7 @@ impl Vm {
                 // Perl 5 zero-width retry rule: after a zero-width match at `end`,
                 // retry at `end` requiring a non-empty match before advancing past `text[end]`.
                 if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, &mut mctx) {
-                    expand_subst_repl_into(&mut out, repl, text, &m2);
+                    expand_subst_repl_into_checked(&mut out, repl, text, &m2, max_str_bytes)?;
                     count += 1;
                     pos = m2.full_span.1;
                     last_m = Some(m2);
@@ -18194,7 +18259,7 @@ impl Vm {
                     pos = end;
                 } else {
                     let ch = text[end..].chars().next().unwrap();
-                    out.push(ch);
+                    subst_try_push_char(&mut out, ch, max_str_bytes)?;
                     pos = end + ch.len_utf8();
                 }
             } else {
@@ -18205,12 +18270,12 @@ impl Vm {
             }
         }
         if pos < text.len() {
-            out.push_str(&text[pos..]);
+            subst_try_push_str(&mut out, &text[pos..], max_str_bytes)?;
         }
         if let Some(m) = last_m {
             self.record_match(text, &m, rx.flags.preserve_match);
         }
-        (out, count)
+        Ok((out, count))
     }
 
     #[inline(never)]
@@ -18244,7 +18309,8 @@ impl Vm {
             None
         };
         let active_rx = g_rx_owned.as_ref().unwrap_or(rx);
-        let mut out = String::with_capacity(text.len());
+        let max_str_bytes = self.budget.max_str_bytes;
+        let mut out = self.try_alloc_str_with_capacity(text.len())?;
         let mut pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
         let mut g_pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
         let mut count = 0usize;
@@ -18278,7 +18344,7 @@ impl Vm {
                     self.pos_map.insert(pkey, (m.full_span.0, sig));
                 }
             }
-            out.push_str(&text[copy_from..m.full_span.0]);
+            subst_try_push_str(&mut out, &text[copy_from..m.full_span.0], max_str_bytes)?;
             for &u in upvals {
                 self.heap.retain_id(u);
             }
@@ -18297,8 +18363,8 @@ impl Vm {
                     self.taint_subst_eval_target_live_cold(base, target_reg);
                 }
             }
-            out.push_str(&repl_s);
             self.heap.release(val);
+            subst_try_push_str(&mut out, &repl_s, max_str_bytes)?;
             count += 1;
 
             if m.full_span.1 == m.full_span.0 {
@@ -18314,7 +18380,7 @@ impl Vm {
                     pos = end;
                 } else {
                     let ch = text[end..].chars().next().unwrap();
-                    out.push(ch);
+                    subst_try_push_char(&mut out, ch, max_str_bytes)?;
                     pos = end + ch.len_utf8();
                 }
             } else {
@@ -18329,7 +18395,7 @@ impl Vm {
             return Ok((text.to_owned(), 0, any_repl_tainted));
         }
         if pos < text.len() {
-            out.push_str(&text[pos..]);
+            subst_try_push_str(&mut out, &text[pos..], max_str_bytes)?;
         }
         Ok((out, count, any_repl_tainted))
     }
@@ -24675,16 +24741,18 @@ impl Vm {
         } else if subst_start_pos > 0 {
             let start_pos = subst_start_pos.min(text.len());
             let need_match_vars = self.uses_match_vars;
+            let max_str_bytes = self.budget.max_str_bytes;
             let mut mctx = self.make_match_context();
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let (new_opt, cnt, match_info) = exec_subst_pure_from(&rx, &text, &repl, start_pos, need_match_vars, &mut last_caps, &mut mctx);
+            let res = exec_subst_pure_from(&rx, &text, &repl, start_pos, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
             self.last_captures = last_caps;
+            let (new_opt, cnt, match_info) = res?;
             if let Some(info) = match_info {
                 self.apply_match_info(info);
             }
             (new_opt.unwrap_or_else(|| text.clone()), cnt)
         } else {
-            self.exec_subst(&rx, &text, &repl)
+            self.exec_subst(&rx, &text, &repl)?
         };
         self.sync_pos_match_flags(true);
         if count > 0 {
@@ -26177,21 +26245,23 @@ impl Vm {
             r
         } else if subst_start_pos > 0 {
             let start_pos = subst_start_pos.min(text_ref.len());
+            let max_str_bytes = self.budget.max_str_bytes;
             let mut mctx = crate::regex_engine::MatchContext::new()
                 .with_utf8(default_utf8)
                 .with_locale_utf8(locale_utf8);
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let r = exec_subst_pure_from(&rx, text_ref, repl_ref, start_pos, need_match_vars, &mut last_caps, &mut mctx);
+            let r = exec_subst_pure_from(&rx, text_ref, repl_ref, start_pos, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
             self.last_captures = last_caps;
-            r
+            r?
         } else {
+            let max_str_bytes = self.budget.max_str_bytes;
             let mut mctx = crate::regex_engine::MatchContext::new()
                 .with_utf8(default_utf8)
                 .with_locale_utf8(locale_utf8);
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let r = exec_subst_pure_ctx(&rx, text_ref, repl_ref, need_match_vars, &mut last_caps, &mut mctx);
+            let r = exec_subst_pure_ctx(&rx, text_ref, repl_ref, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
             self.last_captures = last_caps;
-            r
+            r?
         };
         self.sync_pos_match_flags(true);
         if count > 0 {
@@ -35391,22 +35461,86 @@ impl Vm {
     }
 }
 
-fn expand_subst_repl_into(
+#[inline]
+fn subst_try_push_str(out: &mut String, s: &str, max_str_bytes: usize) -> VmResult<()> {
+    let new_len = out
+        .len()
+        .checked_add(s.len())
+        .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+    if new_len > max_str_bytes {
+        return Err("Out of memory during string extend\n".to_owned());
+    }
+    if out.capacity() - out.len() < s.len() {
+        out.try_reserve(s.len())
+            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+#[inline]
+fn subst_try_push_char(out: &mut String, ch: char, max_str_bytes: usize) -> VmResult<()> {
+    let clen = ch.len_utf8();
+    let new_len = out
+        .len()
+        .checked_add(clen)
+        .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+    if new_len > max_str_bytes {
+        return Err("Out of memory during string extend\n".to_owned());
+    }
+    if out.capacity() - out.len() < clen {
+        out.try_reserve(clen)
+            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+    }
+    out.push(ch);
+    Ok(())
+}
+
+#[inline]
+fn subst_try_push_bytes(out: &mut Vec<u8>, s: &[u8], max_str_bytes: usize) -> VmResult<()> {
+    let new_len = out
+        .len()
+        .checked_add(s.len())
+        .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+    if new_len > max_str_bytes {
+        return Err("Out of memory during string extend\n".to_owned());
+    }
+    if out.capacity() - out.len() < s.len() {
+        out.try_reserve(s.len())
+            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+    }
+    out.extend_from_slice(s);
+    Ok(())
+}
+
+#[inline]
+fn subst_try_alloc_string(cap: usize, max_str_bytes: usize) -> VmResult<String> {
+    if cap > max_str_bytes {
+        return Err("Out of memory during string extend\n".to_owned());
+    }
+    let mut s = String::new();
+    s.try_reserve(cap)
+        .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+    Ok(s)
+}
+
+fn expand_subst_repl_into_checked(
     out: &mut String,
     repl: &str,
     text: &str,
     m: &crate::regex_engine::MatchResult,
-) {
+    max_str_bytes: usize,
+) -> VmResult<()> {
     let bytes = repl.as_bytes();
     let mut i = 0;
     while let Some(rel) = memchr::memchr(b'$', &bytes[i..]) {
         let dollar = i + rel;
         if dollar > i {
-            out.push_str(&repl[i..dollar]);
+            subst_try_push_str(out, &repl[i..dollar], max_str_bytes)?;
         }
         if dollar + 1 < bytes.len() {
             if bytes[dollar + 1] == b'&' {
-                out.push_str(&text[m.full_span.0..m.full_span.1]);
+                subst_try_push_str(out, &text[m.full_span.0..m.full_span.1], max_str_bytes)?;
                 i = dollar + 2;
                 continue;
             }
@@ -35418,19 +35552,20 @@ fn expand_subst_repl_into(
                 let idx: usize = repl[dollar + 1..j].parse().unwrap_or(0);
                 if idx >= 1 {
                     if let Some(Some((s, e))) = m.captures.get(idx - 1) {
-                        out.push_str(&text[*s..*e]);
+                        subst_try_push_str(out, &text[*s..*e], max_str_bytes)?;
                     }
                 }
                 i = j;
                 continue;
             }
         }
-        out.push('$');
+        subst_try_push_char(out, '$', max_str_bytes)?;
         i = dollar + 1;
     }
     if i < bytes.len() {
-        out.push_str(&repl[i..]);
+        subst_try_push_str(out, &repl[i..], max_str_bytes)?;
     }
+    Ok(())
 }
 
 #[cold]
@@ -36225,7 +36360,8 @@ fn exec_subst_two_class(
     global: bool,
     need_match_vars: bool,
     last_captures: &mut CaptureBuf,
-) -> (Option<String>, usize, Option<MatchInfo>) {
+    max_str_bytes: usize,
+) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
     let bytes = text.as_bytes();
     let sep_empty = sep.is_empty();
     let first = if sep_empty {
@@ -36234,7 +36370,7 @@ fn exec_subst_two_class(
         match_two_class_inline(bytes, 0, class1, sep, class2)
     };
     let Some(first) = first else {
-        return (None, 0, None);
+        return Ok((None, 0, None));
     };
     let rb = repl.as_bytes();
     let fast_swap_5b = if sep_empty
@@ -36277,8 +36413,16 @@ fn exec_subst_two_class(
             }
         }
         let len = bytes.len();
+        let max_out_cap = len
+            .checked_add(len >> 1)
+            .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+        if max_out_cap > max_str_bytes {
+            return Err("Out of memory during string extend\n".to_owned());
+        }
         let src_ptr = bytes.as_ptr();
-        let mut out = Vec::<u8>::with_capacity(len + (len >> 1));
+        let mut out = Vec::<u8>::new();
+        out.try_reserve(max_out_cap)
+            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
         let base_ptr = out.as_mut_ptr();
         let mut dst = base_ptr;
         let ((mut last_s, mut last_e), mut last_c1, mut last_c2) = cur;
@@ -36422,11 +36566,14 @@ fn exec_subst_two_class(
         } else {
             None
         };
-        return (Some(buf), count, info);
+        return Ok((Some(buf), count, info));
     }
     let parsed = parse_subst_repl(repl);
     let parts = parsed.as_slice();
-    let mut out = Vec::<u8>::with_capacity(text.len() + (text.len() >> 2));
+    let init_cap = text.len().saturating_add(text.len() >> 2).min(max_str_bytes);
+    let mut out = Vec::<u8>::new();
+    out.try_reserve(init_cap)
+        .map_err(|_| "Out of memory during string extend\n".to_owned())?;
     if let [ReplPart::Group(g1 @ 1..=2), ReplPart::Lit(lit), ReplPart::Group(g2 @ 1..=2)] = *parts {
         let lit_b = lit.as_bytes();
         let lit_len = lit_b.len();
@@ -36436,10 +36583,21 @@ fn exec_subst_two_class(
             let s1 = if g1 == 1 { &text[c1.0..c1.1] } else { &text[c2.0..c2.1] }.as_bytes();
             let s2 = if g2 == 1 { &text[c1.0..c1.1] } else { &text[c2.0..c2.1] }.as_bytes();
             let p_len = s - pos;
-            let need = p_len + s1.len() + lit_len + s2.len();
+            let need = p_len
+                .checked_add(s1.len())
+                .and_then(|v| v.checked_add(lit_len))
+                .and_then(|v| v.checked_add(s2.len()))
+                .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
             let cur_len = out.len();
+            let new_len = cur_len
+                .checked_add(need)
+                .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+            if new_len > max_str_bytes {
+                return Err("Out of memory during string extend\n".to_owned());
+            }
             if out.capacity() - cur_len < need {
-                out.reserve(need);
+                out.try_reserve(need)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
             }
             unsafe {
                 let mut dst = out.as_mut_ptr().add(cur_len);
@@ -36450,7 +36608,7 @@ fn exec_subst_two_class(
                 std::ptr::copy_nonoverlapping(lit_b.as_ptr(), dst, lit_len);
                 dst = dst.add(lit_len);
                 std::ptr::copy_nonoverlapping(s2.as_ptr(), dst, s2.len());
-                out.set_len(cur_len + need);
+                out.set_len(new_len);
             }
             count += 1;
             pos = e;
@@ -36471,13 +36629,13 @@ fn exec_subst_two_class(
         loop {
             let (full, c1, c2) = cur;
             let (s, e) = full;
-            out.extend_from_slice(text[pos..s].as_bytes());
+            subst_try_push_bytes(&mut out, text[pos..s].as_bytes(), max_str_bytes)?;
             for p in parts {
                 match *p {
-                    ReplPart::Lit(lit) => out.extend_from_slice(lit.as_bytes()),
-                    ReplPart::FullMatch => out.extend_from_slice(text[s..e].as_bytes()),
-                    ReplPart::Group(1) => out.extend_from_slice(text[c1.0..c1.1].as_bytes()),
-                    ReplPart::Group(2) => out.extend_from_slice(text[c2.0..c2.1].as_bytes()),
+                    ReplPart::Lit(lit) => subst_try_push_bytes(&mut out, lit.as_bytes(), max_str_bytes)?,
+                    ReplPart::FullMatch => subst_try_push_bytes(&mut out, text[s..e].as_bytes(), max_str_bytes)?,
+                    ReplPart::Group(1) => subst_try_push_bytes(&mut out, text[c1.0..c1.1].as_bytes(), max_str_bytes)?,
+                    ReplPart::Group(2) => subst_try_push_bytes(&mut out, text[c2.0..c2.1].as_bytes(), max_str_bytes)?,
                     ReplPart::Group(_) => {}
                 }
             }
@@ -36493,7 +36651,7 @@ fn exec_subst_two_class(
         }
     }
     if pos < text.len() {
-        out.extend_from_slice(text[pos..].as_bytes());
+        subst_try_push_bytes(&mut out, text[pos..].as_bytes(), max_str_bytes)?;
     }
     let buf = String::from_utf8(out).unwrap_or_default();
     let ((s, e), c1, c2) = cur;
@@ -36511,7 +36669,7 @@ fn exec_subst_two_class(
     } else {
         None
     };
-    (Some(buf), count, info)
+    Ok((Some(buf), count, info))
 }
 
 #[inline(never)]
@@ -36552,6 +36710,7 @@ fn rewrite_g_anchor_for_subst(pat: &str, rem_chars: usize) -> Option<String> {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn exec_subst_pure_from(
     rx: &CompiledRegex,
     text: &str,
@@ -36560,7 +36719,8 @@ fn exec_subst_pure_from(
     need_match_vars: bool,
     last_captures: &mut CaptureBuf,
     mctx: &mut crate::regex_engine::MatchContext,
-) -> (Option<String>, usize, Option<MatchInfo>) {
+    max_str_bytes: usize,
+) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
     let orig_pos = start_pos.min(text.len());
     let use_native_gpos = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
     let g_rx_owned = if orig_pos > 0 && !use_native_gpos {
@@ -36596,9 +36756,15 @@ fn exec_subst_pure_from(
         if m.full_span.0 < copy_from {
             break;
         }
-        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        buf.push_str(&text[copy_from..m.full_span.0]);
-        expand_subst_repl_into(buf, repl, text, &m);
+        let buf = match out.as_mut() {
+            Some(b) => b,
+            None => {
+                out = Some(subst_try_alloc_string(text.len().min(max_str_bytes), max_str_bytes)?);
+                out.as_mut().unwrap()
+            }
+        };
+        subst_try_push_str(buf, &text[copy_from..m.full_span.0], max_str_bytes)?;
+        expand_subst_repl_into_checked(buf, repl, text, &m, max_str_bytes)?;
         count += 1;
         let end = m.full_span.1;
         let start = m.full_span.0;
@@ -36613,7 +36779,7 @@ fn exec_subst_pure_from(
                 break;
             }
             if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, mctx) {
-                expand_subst_repl_into(buf, repl, text, &m2);
+                expand_subst_repl_into_checked(buf, repl, text, &m2, max_str_bytes)?;
                 count += 1;
                 pos = m2.full_span.1;
                 last_m = Some(m2);
@@ -36624,7 +36790,7 @@ fn exec_subst_pure_from(
                 pos = end;
             } else {
                 let ch = text[end..].chars().next().unwrap();
-                buf.push(ch);
+                subst_try_push_char(buf, ch, max_str_bytes)?;
                 pos = end + ch.len_utf8();
             }
         } else {
@@ -36636,11 +36802,11 @@ fn exec_subst_pure_from(
         }
     }
     if count == 0 {
-        return (None, 0, None);
+        return Ok((None, 0, None));
     }
     if let Some(ref mut buf) = out {
         if pos < text.len() {
-            buf.push_str(&text[pos..]);
+            subst_try_push_str(buf, &text[pos..], max_str_bytes)?;
         }
     }
     let info = last_m.and_then(|m| {
@@ -36673,7 +36839,7 @@ fn exec_subst_pure_from(
             None
         }
     });
-    (out, count, info)
+    Ok((out, count, info))
 }
 
 #[inline(never)]
@@ -36683,9 +36849,10 @@ pub fn exec_subst_pure(
     repl: &str,
     need_match_vars: bool,
     last_captures: &mut CaptureBuf,
-) -> (Option<String>, usize, Option<MatchInfo>) {
+    max_str_bytes: usize,
+) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
     let mut mctx = crate::regex_engine::MatchContext::default();
-    exec_subst_pure_ctx(rx, text, repl, need_match_vars, last_captures, &mut mctx)
+    exec_subst_pure_ctx(rx, text, repl, need_match_vars, last_captures, &mut mctx, max_str_bytes)
 }
 
 #[inline(never)]
@@ -36696,7 +36863,8 @@ pub fn exec_subst_pure_ctx(
     need_match_vars: bool,
     last_captures: &mut CaptureBuf,
     mctx: &mut crate::regex_engine::MatchContext,
-) -> (Option<String>, usize, Option<MatchInfo>) {
+    max_str_bytes: usize,
+) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
     let need_alt_retry = rx.flags.global && rx.pattern.contains('|');
     // Fast O(N) zero-clone path for global literal replacements on the linear-time DFA engine.
     if rx.flags.global && !need_alt_retry && !repl.contains('$') && !repl.contains('\\') {
@@ -36708,19 +36876,25 @@ pub fn exec_subst_pure_ctx(
             let nlen = finder.needle().len();
             while let Some(rel) = finder.find(&text.as_bytes()[pos..]) {
                 let s = pos + rel;
-                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                buf.push_str(&text[pos..s]);
-                buf.push_str(repl);
+                let buf = match out.as_mut() {
+                    Some(b) => b,
+                    None => {
+                        out = Some(subst_try_alloc_string(text.len().min(max_str_bytes), max_str_bytes)?);
+                        out.as_mut().unwrap()
+                    }
+                };
+                subst_try_push_str(buf, &text[pos..s], max_str_bytes)?;
+                subst_try_push_str(buf, repl, max_str_bytes)?;
                 pos = s + nlen;
                 count += 1;
                 last_span = Some((s, pos));
             }
             if count == 0 {
-                return (None, 0, None);
+                return Ok((None, 0, None));
             }
             if let Some(ref mut buf) = out {
                 if pos < text.len() {
-                    buf.push_str(&text[pos..]);
+                    subst_try_push_str(buf, &text[pos..], max_str_bytes)?;
                 }
             }
             last_captures.clear();
@@ -36735,7 +36909,7 @@ pub fn exec_subst_pure_ctx(
             } else {
                 None
             };
-            return (out, count, info);
+            return Ok((out, count, info));
         }
         let fast_bytes_re: Option<&regex::bytes::Regex> = match &rx.backend {
             crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => Some(re),
@@ -36750,19 +36924,25 @@ pub fn exec_subst_pure_ctx(
             let mut last_span: Option<(usize, usize)> = None;
             let mut out: Option<String> = None;
             for m in re.find_iter(text.as_bytes()) {
-                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                buf.push_str(&text[pos..m.start()]);
-                buf.push_str(repl);
+                let buf = match out.as_mut() {
+                    Some(b) => b,
+                    None => {
+                        out = Some(subst_try_alloc_string(text.len().min(max_str_bytes), max_str_bytes)?);
+                        out.as_mut().unwrap()
+                    }
+                };
+                subst_try_push_str(buf, &text[pos..m.start()], max_str_bytes)?;
+                subst_try_push_str(buf, repl, max_str_bytes)?;
                 pos = m.end();
                 count += 1;
                 last_span = Some((m.start(), m.end()));
             }
             if count == 0 {
-                return (None, 0, None);
+                return Ok((None, 0, None));
             }
             if let Some(ref mut buf) = out {
                 if pos < text.len() {
-                    buf.push_str(&text[pos..]);
+                    subst_try_push_str(buf, &text[pos..], max_str_bytes)?;
                 }
             }
             let info = if let Some((s, e)) = last_span {
@@ -36792,7 +36972,7 @@ pub fn exec_subst_pure_ctx(
             } else {
                 None
             };
-            return (out, count, info);
+            return Ok((out, count, info));
         }
         let fast_re: Option<&regex::Regex> = match &rx.backend {
             crate::regex_engine::RegexBackend::Fast(re) => Some(re),
@@ -36804,19 +36984,25 @@ pub fn exec_subst_pure_ctx(
             let mut last_span: Option<(usize, usize)> = None;
             let mut out: Option<String> = None;
             for m in re.find_iter(text) {
-                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                buf.push_str(&text[pos..m.start()]);
-                buf.push_str(repl);
+                let buf = match out.as_mut() {
+                    Some(b) => b,
+                    None => {
+                        out = Some(subst_try_alloc_string(text.len().min(max_str_bytes), max_str_bytes)?);
+                        out.as_mut().unwrap()
+                    }
+                };
+                subst_try_push_str(buf, &text[pos..m.start()], max_str_bytes)?;
+                subst_try_push_str(buf, repl, max_str_bytes)?;
                 pos = m.end();
                 count += 1;
                 last_span = Some((m.start(), m.end()));
             }
             if count == 0 {
-                return (None, 0, None);
+                return Ok((None, 0, None));
             }
             if let Some(ref mut buf) = out {
                 if pos < text.len() {
-                    buf.push_str(&text[pos..]);
+                    subst_try_push_str(buf, &text[pos..], max_str_bytes)?;
                 }
             }
             let info = if let Some((s, e)) = last_span {
@@ -36846,7 +37032,7 @@ pub fn exec_subst_pure_ctx(
             } else {
                 None
             };
-            return (out, count, info);
+            return Ok((out, count, info));
         }
     }
 
@@ -36868,6 +37054,7 @@ pub fn exec_subst_pure_ctx(
                 rx.flags.global,
                 need_match_vars,
                 last_captures,
+                max_str_bytes,
             );
         }
     }
@@ -36883,7 +37070,7 @@ pub fn exec_subst_pure_ctx(
     };
     if let Some(re) = fast_cap_re {
         if !re.is_match(text) {
-            return (None, 0, None);
+            return Ok((None, 0, None));
         }
         let parsed = parse_subst_repl(repl);
         let parts = parsed.as_slice();
@@ -36895,16 +37082,23 @@ pub fn exec_subst_pure_ctx(
         let mut out: Option<String> = None;
         while let Some(m) = re.captures_read_at(locs, text, pos) {
             let (s, e) = (m.start(), m.end());
-            let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + text.len() / 8));
-            buf.push_str(&text[pos..s]);
+            let buf = match out.as_mut() {
+                Some(b) => b,
+                None => {
+                    let cap = text.len().saturating_add(text.len() / 8).min(max_str_bytes);
+                    out = Some(subst_try_alloc_string(cap, max_str_bytes)?);
+                    out.as_mut().unwrap()
+                }
+            };
+            subst_try_push_str(buf, &text[pos..s], max_str_bytes)?;
             for p in parts {
                 match *p {
-                    ReplPart::Lit(lit) => buf.push_str(lit),
-                    ReplPart::FullMatch => buf.push_str(&text[s..e]),
+                    ReplPart::Lit(lit) => subst_try_push_str(buf, lit, max_str_bytes)?,
+                    ReplPart::FullMatch => subst_try_push_str(buf, &text[s..e], max_str_bytes)?,
                     ReplPart::Group(idx) => {
                         if idx >= 1 {
                             if let Some((cs, ce)) = locs.get(idx) {
-                                buf.push_str(&text[cs..ce]);
+                                subst_try_push_str(buf, &text[cs..ce], max_str_bytes)?;
                             }
                         }
                     }
@@ -36918,7 +37112,7 @@ pub fn exec_subst_pure_ctx(
                     break;
                 }
                 let ch = text[e..].chars().next().unwrap();
-                buf.push(ch);
+                subst_try_push_char(buf, ch, max_str_bytes)?;
                 pos = e + ch.len_utf8();
             } else {
                 pos = e;
@@ -36928,11 +37122,11 @@ pub fn exec_subst_pure_ctx(
             }
         }
         if count == 0 {
-            return (None, 0, None);
+            return Ok((None, 0, None));
         }
         if let Some(ref mut buf) = out {
             if pos < text.len() {
-                buf.push_str(&text[pos..]);
+                subst_try_push_str(buf, &text[pos..], max_str_bytes)?;
             }
         }
         let info = last_full.and_then(|(s, e)| {
@@ -36966,7 +37160,7 @@ pub fn exec_subst_pure_ctx(
                 None
             }
         });
-        return (out, count, info);
+        return Ok((out, count, info));
     }
 
     if !need_alt_retry {
@@ -36980,7 +37174,7 @@ pub fn exec_subst_pure_ctx(
         if let Some(re) = fast_cap_bytes_re {
             let bytes = text.as_bytes();
             if !re.is_match(bytes) {
-                return (None, 0, None);
+                return Ok((None, 0, None));
             }
             let parsed = parse_subst_repl(repl);
             let parts = parsed.as_slice();
@@ -36991,16 +37185,23 @@ pub fn exec_subst_pure_ctx(
             let mut out: Option<String> = None;
             while let Some(m) = re.captures_read_at(&mut locs, bytes, pos) {
                 let (s, e) = (m.start(), m.end());
-                let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + (text.len() >> 2)));
-                buf.push_str(&text[pos..s]);
+                let buf = match out.as_mut() {
+                    Some(b) => b,
+                    None => {
+                        let cap = text.len().saturating_add(text.len() >> 2).min(max_str_bytes);
+                        out = Some(subst_try_alloc_string(cap, max_str_bytes)?);
+                        out.as_mut().unwrap()
+                    }
+                };
+                subst_try_push_str(buf, &text[pos..s], max_str_bytes)?;
                 for p in parts {
                     match *p {
-                        ReplPart::Lit(lit) => buf.push_str(lit),
-                        ReplPart::FullMatch => buf.push_str(&text[s..e]),
+                        ReplPart::Lit(lit) => subst_try_push_str(buf, lit, max_str_bytes)?,
+                        ReplPart::FullMatch => subst_try_push_str(buf, &text[s..e], max_str_bytes)?,
                         ReplPart::Group(idx) => {
                             if idx >= 1 {
                                 if let Some((cs, ce)) = locs.get(idx) {
-                                    buf.push_str(&text[cs..ce]);
+                                    subst_try_push_str(buf, &text[cs..ce], max_str_bytes)?;
                                 }
                             }
                         }
@@ -37013,7 +37214,7 @@ pub fn exec_subst_pure_ctx(
                         pos = bytes.len();
                         break;
                     }
-                    buf.push(bytes[e] as char);
+                    subst_try_push_char(buf, bytes[e] as char, max_str_bytes)?;
                     pos = e + 1;
                 } else {
                     pos = e;
@@ -37023,11 +37224,11 @@ pub fn exec_subst_pure_ctx(
                 }
             }
             if count == 0 {
-                return (None, 0, None);
+                return Ok((None, 0, None));
             }
             if let Some(ref mut buf) = out {
                 if pos < text.len() {
-                    buf.push_str(&text[pos..]);
+                    subst_try_push_str(buf, &text[pos..], max_str_bytes)?;
                 }
             }
             let info = last_full.and_then(|(s, e)| {
@@ -37061,7 +37262,7 @@ pub fn exec_subst_pure_ctx(
                     None
                 }
             });
-            return (out, count, info);
+            return Ok((out, count, info));
         }
     }
 
@@ -37087,9 +37288,15 @@ pub fn exec_subst_pure_ctx(
         if m.full_span.0 < pos {
             break;
         }
-        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        buf.push_str(&text[pos..m.full_span.0]);
-        expand_subst_repl_into(buf, repl, text, &m);
+        let buf = match out.as_mut() {
+            Some(b) => b,
+            None => {
+                out = Some(subst_try_alloc_string(text.len().min(max_str_bytes), max_str_bytes)?);
+                out.as_mut().unwrap()
+            }
+        };
+        subst_try_push_str(buf, &text[pos..m.full_span.0], max_str_bytes)?;
+        expand_subst_repl_into_checked(buf, repl, text, &m, max_str_bytes)?;
         count += 1;
 
         let end = m.full_span.1;
@@ -37106,7 +37313,7 @@ pub fn exec_subst_pure_ctx(
                 break;
             }
             if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, mctx) {
-                expand_subst_repl_into(buf, repl, text, &m2);
+                expand_subst_repl_into_checked(buf, repl, text, &m2, max_str_bytes)?;
                 count += 1;
                 pos = m2.full_span.1;
                 last_m = Some(m2);
@@ -37117,7 +37324,7 @@ pub fn exec_subst_pure_ctx(
                 pos = end;
             } else {
                 let ch = text[end..].chars().next().unwrap();
-                buf.push(ch);
+                subst_try_push_char(buf, ch, max_str_bytes)?;
                 pos = end + ch.len_utf8();
             }
         } else {
@@ -37129,11 +37336,11 @@ pub fn exec_subst_pure_ctx(
         }
     }
     if count == 0 {
-        return (None, 0, None);
+        return Ok((None, 0, None));
     }
     if let Some(ref mut buf) = out {
         if pos < text.len() {
-            buf.push_str(&text[pos..]);
+            subst_try_push_str(buf, &text[pos..], max_str_bytes)?;
         }
     }
     let info = last_m.and_then(|m| {
@@ -37166,7 +37373,7 @@ pub fn exec_subst_pure_ctx(
             None
         }
     });
-    (out, count, info)
+    Ok((out, count, info))
 }
 
 #[inline(always)]
@@ -39777,7 +39984,15 @@ impl Vm {
     ) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
         self.heap.retain(tie_obj);
         self.heap.retain(key_val);
-        let mut out = String::with_capacity(text.len());
+        let max_str_bytes = self.budget.max_str_bytes;
+        let mut out = match self.try_alloc_str_with_capacity(text.len()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.heap.release(key_val);
+                self.heap.release(tie_obj);
+                return Err(e);
+            }
+        };
         let mut pos = start_pos.min(text.len());
         let mut copy_from = 0usize;
         let mut count = 0usize;
@@ -39807,8 +40022,12 @@ impl Vm {
             if fetched.is_heap() {
                 self.heap.release(fetched);
             }
-            out.push_str(&text[copy_from..ms]);
-            out.push_str(&rstr);
+            if let Err(e) = subst_try_push_str(&mut out, &text[copy_from..ms], max_str_bytes)
+                .and_then(|()| subst_try_push_str(&mut out, &rstr, max_str_bytes))
+            {
+                err = Some(e);
+                break;
+            }
             copy_from = me;
             count += 1;
             if !rx.flags.global {
@@ -39832,7 +40051,7 @@ impl Vm {
         if count == 0 {
             return Ok((None, 0, None));
         }
-        out.push_str(&text[copy_from..]);
+        subst_try_push_str(&mut out, &text[copy_from..], max_str_bytes)?;
         Ok((Some(out), count, None))
     }
 
@@ -39966,7 +40185,8 @@ impl Vm {
                 if let Some(ref mk) = mm.regmark {
                     hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
                 }
-                out.push_str(&text[copy_from..s]);
+                let max_str_bytes = hook.vm.budget.max_str_bytes;
+                subst_try_push_str(&mut out, &text[copy_from..s], max_str_bytes)?;
                 let m = crate::regex_engine::MatchResult {
                     full_span: mm.full_span,
                     captures: mm.captures,
@@ -39980,7 +40200,7 @@ impl Vm {
                 } else {
                     repl
                 };
-                expand_subst_repl_into(&mut out, eff_repl, text, &m);
+                expand_subst_repl_into_checked(&mut out, eff_repl, text, &m, max_str_bytes)?;
                 count += 1;
                 last_reg_val_id = mm.last_reg_val;
                 last_match_res = Some(m);
@@ -39994,7 +40214,7 @@ impl Vm {
                         break;
                     }
                     let ch_len = text[e..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                    out.push_str(&text[e..e + ch_len]);
+                    subst_try_push_str(&mut out, &text[e..e + ch_len], max_str_bytes)?;
                     pos = e + ch_len;
                 } else {
                     pos = e;
@@ -40012,7 +40232,7 @@ impl Vm {
             return Ok((text.to_owned(), 0));
         }
         if pos < text.len() {
-            out.push_str(&text[pos..]);
+            subst_try_push_str(&mut out, &text[pos..], self.budget.max_str_bytes)?;
         }
         if let Some(ref m) = last_match_res {
             self.record_match(text, m, rx.flags.preserve_match);
@@ -40081,7 +40301,8 @@ impl Vm {
                 if let Some(ref mk) = mm.regmark {
                     hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
                 }
-                out.push_str(&text[copy_from..s]);
+                let max_str_bytes = hook.vm.budget.max_str_bytes;
+                subst_try_push_str(&mut out, &text[copy_from..s], max_str_bytes)?;
                 let m = crate::regex_engine::MatchResult {
                     full_span: mm.full_span,
                     captures: mm.captures,
@@ -40114,8 +40335,8 @@ impl Vm {
                         hook.vm.taint_subst_eval_target_live_cold(base, target_reg);
                     }
                 }
-                out.push_str(&repl_s);
                 hook.vm.heap.release(val);
+                subst_try_push_str(&mut out, &repl_s, max_str_bytes)?;
                 count += 1;
                 last_reg_val_id = mm.last_reg_val;
                 if !rx.flags.global {
@@ -40128,7 +40349,7 @@ impl Vm {
                         break;
                     }
                     let ch = text[e..].chars().next().unwrap();
-                    out.push(ch);
+                    subst_try_push_char(&mut out, ch, max_str_bytes)?;
                     pos = e + ch.len_utf8();
                 } else {
                     pos = e;
@@ -40146,7 +40367,7 @@ impl Vm {
             return Ok((text.to_owned(), 0, any_repl_tainted));
         }
         if pos < text.len() {
-            out.push_str(&text[pos..]);
+            subst_try_push_str(&mut out, &text[pos..], self.budget.max_str_bytes)?;
         }
         Ok((out, count, any_repl_tainted))
     }

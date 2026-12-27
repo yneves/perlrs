@@ -235,6 +235,7 @@ impl VmHotExt for Vm {
                 let cached_split_arr = &mut self.cached_split_arr;
                 let sysops = self.sysops.as_ref();
                 let max_arr_len = self.budget.max_arr_len;
+                let max_str_bytes = self.budget.max_str_bytes;
                 let vm_ext_state = &mut self.vm_ext_state;
                 let mut last_non_jit_back_ip: usize = usize::MAX;
                 let nl_val = SMALL_NL;
@@ -2301,6 +2302,9 @@ impl VmHotExt for Vm {
                                             if let Some(prev_st) = prev_st {
                                                 if let Some(slot) = heap.slot_mut(aid) {
                                                     if let HeapObj::Str(ref mut s) = slot.obj {
+                                                        if s.len().saturating_add(bl) > max_str_bytes {
+                                                            break Some(cur_op);
+                                                        }
                                                         *ascii_str_cache = None;
                                                         let old_cap = s.capacity();
                                                         let was_empty = s.is_empty();
@@ -2331,6 +2335,7 @@ impl VmHotExt for Vm {
                                         ascii_str_cache,
                                         va,
                                         vb,
+                                        max_str_bytes,
                                     )
                                 {
                                     continue;
@@ -2374,11 +2379,14 @@ impl VmHotExt for Vm {
                                     va,
                                     vb,
                                     None,
+                                    max_str_bytes,
                                 ) {
                                     continue;
                                 }
                             }
-                            if fast_concat_stack_buf(heap, regs, ascii_str_cache, dst, a, b, va, vb) {
+                            if max_str_bytes >= 64
+                                && fast_concat_stack_buf(heap, regs, ascii_str_cache, dst, a, b, va, vb)
+                            {
                                 continue;
                             }
                             break Some(cur_op);
@@ -2401,6 +2409,9 @@ impl VmHotExt for Vm {
                                             continue;
                                         }
                                     }
+                                }
+                                if sub.const_strs[str_idx as usize].len().saturating_add(24) > max_str_bytes {
+                                    break Some(cur_op);
                                 }
                                 fast_concat_const_i64(
                                     heap,
@@ -2433,6 +2444,7 @@ impl VmHotExt for Vm {
                                     vb,
                                     Value::UNDEF,
                                     Some(sub.const_strs[str_idx as usize].as_bytes()),
+                                    max_str_bytes,
                                 ) {
                                     continue;
                                 }
@@ -2442,6 +2454,7 @@ impl VmHotExt for Vm {
                                 sub.const_strs[str_idx as usize].as_bytes(),
                                 vb,
                                 is_suffix,
+                                max_str_bytes,
                             ) {
                                 let slot = &mut regs[dst as usize];
                                 let old = *slot;
@@ -2456,7 +2469,7 @@ impl VmHotExt for Vm {
                         Op::Repeat { dst, a, b, .. } if !has_overloads => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
-                            if let Some(nv) = fast_repeat_str(heap, va, vb) {
+                            if let Some(nv) = fast_repeat_str(heap, va, vb, max_str_bytes) {
                                 let slot = &mut regs[dst as usize];
                                 let old = *slot;
                                 *slot = nv;
@@ -2469,14 +2482,14 @@ impl VmHotExt for Vm {
                         }
                         Op::AppendConcatRange { dst, start, count } if !has_overloads => {
                             let check_uninit = (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on;
-                            if fast_append_concat_range(heap, regs, ascii_str_cache, dst, start, count, check_uninit) {
+                            if fast_append_concat_range(heap, regs, ascii_str_cache, dst, start, count, check_uninit, max_str_bytes) {
                                 continue;
                             }
                             break Some(cur_op);
                         }
                         Op::ConcatRange { dst, start, count, is_bytes: false } if !has_overloads => {
                             let check_uninit = (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on;
-                            if fast_concat_range(heap, regs, ascii_str_cache, dst, start, count, check_uninit) {
+                            if fast_concat_range(heap, regs, ascii_str_cache, dst, start, count, check_uninit, max_str_bytes) {
                                 continue;
                             }
                             break Some(cur_op);
@@ -2509,7 +2522,7 @@ impl VmHotExt for Vm {
                                 || id == BuiltinId::Join as u16;
                             if ctx != Context::List || allow_list {
                                 let warn_uninit = (frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on;
-                                if let Some(rv) = fast_common_builtin(heap, list_buf, id, can_fast, warn_uninit, readonly_ids) {
+                                if let Some(rv) = fast_common_builtin(heap, list_buf, id, can_fast, warn_uninit, readonly_ids, max_str_bytes) {
                                     if ctx == Context::List {
                                         let eff_ctx = resolve_effective_call_ctx(ops, ip, dst, ctx, frames[fidx].call_ctx);
                                         if eff_ctx == Context::List {
@@ -3106,6 +3119,7 @@ impl VmHotExt for Vm {
                                     repl_reg,
                                     negated,
                                     non_destructive,
+                                    max_str_bytes,
                                 ) {
                                     continue;
                                 }
@@ -5350,6 +5364,7 @@ fn fast_concat_inplace_same_dst_heap(
     ascii_str_cache: &mut Option<(GcId, u32, usize)>,
     va: Value,
     vb: Value,
+    max_str_bytes: usize,
 ) -> bool {
     let Some(aid) = va.as_heap() else {
         return false;
@@ -5360,10 +5375,14 @@ fn fast_concat_inplace_same_dst_heap(
     if aid == bid || heap.rc_of(aid) != 1 {
         return false;
     }
+    let Some(HeapObj::Str(ref dst_s)) = heap.get(aid) else {
+        return false;
+    };
+    let cur_len = dst_s.len();
     let Some(HeapObj::Str(ref s)) = heap.get(bid) else {
         return false;
     };
-    if !s.is_ascii() {
+    if !s.is_ascii() || cur_len.saturating_add(s.len()) > max_str_bytes {
         return false;
     }
     let tail = s.as_str();
@@ -5399,13 +5418,18 @@ fn fast_concat_inplace_move(
     va: Value,
     vb: Value,
     const_rhs: Option<&[u8]>,
+    max_str_bytes: usize,
 ) -> bool {
     let Some(aid) = va.as_heap() else {
         return false;
     };
-    if heap.rc_of(aid) != 1 || !matches!(heap.get(aid), Some(HeapObj::Str(_))) {
+    if heap.rc_of(aid) != 1 {
         return false;
     }
+    let Some(HeapObj::Str(ref cur_s)) = heap.get(aid) else {
+        return false;
+    };
+    let cur_len = cur_s.len();
     let next_ip = *ip;
     if !matches!(
         ops.get(next_ip),
@@ -5415,12 +5439,12 @@ fn fast_concat_inplace_move(
     }
     let mut sbuf = [0u8; 8];
     let rhs_str: &str = if let Some(cb) = const_rhs {
-        if !cb.is_ascii() {
+        if !cb.is_ascii() || cur_len.saturating_add(cb.len()) > max_str_bytes {
             return false;
         }
         utf8_str_or_empty(cb)
     } else if let Some((bb, bl)) = vb.as_small_str() {
-        if !bb[..bl].is_ascii() {
+        if !bb[..bl].is_ascii() || cur_len.saturating_add(bl) > max_str_bytes {
             return false;
         }
         sbuf[..bl].copy_from_slice(&bb[..bl]);
@@ -5432,7 +5456,7 @@ fn fast_concat_inplace_move(
         let Some(HeapObj::Str(ref s)) = heap.get(bid) else {
             return false;
         };
-        if !s.is_ascii() {
+        if !s.is_ascii() || cur_len.saturating_add(s.len()) > max_str_bytes {
             return false;
         }
         let tail = s.as_str();
@@ -7558,6 +7582,7 @@ fn fast_common_builtin<S: BuildHasher>(
     can_fast: bool,
     warn_uninit: bool,
     readonly_ids: &HashMap<GcId, u32, S>,
+    max_str_bytes: usize,
 ) -> Option<Value> {
     if id == BuiltinId::Ref as u16 {
         if list_buf.len() != 1 {
@@ -7814,9 +7839,12 @@ fn fast_common_builtin<S: BuildHasher>(
             }
         }
         total_bytes = total_bytes.saturating_add(sep_len.saturating_mul(n - 2));
+        if total_bytes > max_str_bytes {
+            return None;
+        }
         let mut out = heap.take_scratch_str();
-        if out.capacity() < total_bytes {
-            out.reserve(total_bytes - out.len());
+        if out.capacity() < total_bytes && out.try_reserve(total_bytes - out.len()).is_err() {
+            return None;
         }
         let mut sep_ibuf = [0u8; 24];
         let mut sep_sbuf = [0u8; 8];
@@ -8111,7 +8139,13 @@ fn fast_substr_2_or_3(heap: &mut Heap, list_buf: &mut Vec<Value>) -> Option<Valu
 }
 
 #[inline(never)]
-fn fast_concat_const_str(heap: &mut Heap, affix: &[u8], vb: Value, is_suffix: bool) -> Option<Value> {
+fn fast_concat_const_str(
+    heap: &mut Heap,
+    affix: &[u8],
+    vb: Value,
+    is_suffix: bool,
+    max_str_bytes: usize,
+) -> Option<Value> {
     let mut sbuf = [0u8; 8];
     if !affix.is_ascii() {
         return None;
@@ -8137,7 +8171,10 @@ fn fast_concat_const_str(heap: &mut Heap, affix: &[u8], vb: Value, is_suffix: bo
     } else {
         return None;
     };
-    let total = affix.len() + slen;
+    let total = affix.len().checked_add(slen)?;
+    if total > max_str_bytes {
+        return None;
+    }
     if total <= 6 {
         let mut out = [0u8; 8];
         let sb: &[u8] = if vb.is_undef() {
@@ -8185,7 +8222,7 @@ fn fast_concat_const_str(heap: &mut Heap, affix: &[u8], vb: Value, is_suffix: bo
 }
 
 #[inline(never)]
-fn fast_repeat_str(heap: &mut Heap, va: Value, vb: Value) -> Option<Value> {
+fn fast_repeat_str(heap: &mut Heap, va: Value, vb: Value, max_str_bytes: usize) -> Option<Value> {
     let n = vb.as_inline_int()?;
     if !(0..=4096).contains(&n) {
         return None;
@@ -8204,7 +8241,7 @@ fn fast_repeat_str(heap: &mut Heap, va: Value, vb: Value) -> Option<Value> {
         return None;
     };
     let total = slen.checked_mul(count)?;
-    if total > 65536 {
+    if total > 65536 || total > max_str_bytes {
         return None;
     }
     if total == 0 {
@@ -11326,6 +11363,7 @@ fn fast_subst_regex_op(
     repl_reg: Reg,
     negated: bool,
     non_destructive: bool,
+    max_str_bytes: usize,
 ) -> bool {
     if rx.pattern.is_empty()
         || (rx.pat_flags & crate::regex_engine::PAT_FLAG_HAS_CAPTURE_NAME) != 0
@@ -11374,8 +11412,11 @@ fn fast_subst_regex_op(
     if regex_needs_default_utf8_flag(rx, Some(is_ascii)) {
         return false;
     }
-    let (new_text_opt, count, _) =
-        exec_subst_pure(rx, text_ref, repl_ref, false, last_captures);
+    let Ok((new_text_opt, count, _)) =
+        exec_subst_pure(rx, text_ref, repl_ref, false, last_captures, max_str_bytes)
+    else {
+        return false;
+    };
     let tv = if let Some(new_text) = new_text_opt {
         let v = if new_text.len() <= 6 {
             heap.alloc_str_val(&new_text)
@@ -13542,6 +13583,7 @@ pub fn return_clear_list_buf(heap: &mut Heap, list_buf: &mut Vec<Value>) {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn fast_append_concat_range(
     heap: &mut Heap,
     regs: &mut [Value],
@@ -13550,6 +13592,7 @@ fn fast_append_concat_range(
     start: Reg,
     count: u16,
     check_uninit: bool,
+    max_str_bytes: usize,
 ) -> bool {
     let s = start as usize;
     let c = count as usize;
@@ -13570,6 +13613,9 @@ fn fast_append_concat_range(
             }
             let out_str = utf8_str_or_empty(&stack[..total]);
             let cap_change = if let Some(HeapObj::Str(ref mut ds)) = heap.get_mut(did) {
+                if ds.len().saturating_add(out_str.len()) > max_str_bytes {
+                    return false;
+                }
                 *ascii_str_cache = None;
                 let old_cap = ds.capacity();
                 ds.push_str(out_str);
@@ -13587,6 +13633,7 @@ fn fast_append_concat_range(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn fast_concat_range(
     heap: &mut Heap,
     regs: &mut [Value],
@@ -13595,6 +13642,7 @@ fn fast_concat_range(
     start: Reg,
     count: u16,
     check_uninit: bool,
+    max_str_bytes: usize,
 ) -> bool {
     let s = start as usize;
     let c = count as usize;
@@ -13609,6 +13657,9 @@ fn fast_concat_range(
         } else {
             return false;
         }
+    }
+    if total > max_str_bytes {
+        return false;
     }
     let out_str = utf8_str_or_empty(&stack[..total]);
     if total > 6 && !(dst as usize >= s && (dst as usize) < s + c) {

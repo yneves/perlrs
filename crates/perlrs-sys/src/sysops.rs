@@ -360,6 +360,7 @@ pub trait SysOps: Send + Sync {
     fn close_fd(&self, fd: i32) -> SysResult<()>;
     fn read_fd(&self, fd: i32, buf: &mut [u8]) -> SysResult<usize>;
     fn write_fd(&self, fd: i32, buf: &[u8]) -> SysResult<usize>;
+    fn lseek_fd(&self, fd: i32, offset: i64, whence: i32) -> SysResult<u64>;
     fn dup(&self, oldfd: i32) -> SysResult<i32>;
     fn dup2(&self, oldfd: i32, newfd: i32) -> SysResult<()>;
     fn set_nonblock(&self, fd: i32, nonblock: bool) -> SysResult<()>;
@@ -1076,6 +1077,10 @@ impl SysOps for HostSysOps {
         crate::platform::os_write_fd(fd, buf).map_err(SysError::from_errno)
     }
 
+    fn lseek_fd(&self, fd: i32, offset: i64, whence: i32) -> SysResult<u64> {
+        crate::platform::os_lseek_fd(fd, offset, whence).map_err(SysError::from_errno)
+    }
+
     fn dup(&self, oldfd: i32) -> SysResult<i32> {
         crate::platform::os_dup(oldfd).map_err(SysError::from_errno)
     }
@@ -1689,6 +1694,9 @@ impl SysOps for RestrictedSysOps {
     fn write_fd(&self, fd: i32, buf: &[u8]) -> SysResult<usize> {
         HostSysOps.write_fd(fd, buf)
     }
+    fn lseek_fd(&self, _fd: i32, _offset: i64, _whence: i32) -> SysResult<u64> {
+        Err(SysError::eperm("lseek_fd"))
+    }
     fn dup(&self, _oldfd: i32) -> SysResult<i32> {
         Err(SysError::eperm("dup"))
     }
@@ -2000,6 +2008,9 @@ impl SysOps for DenyAllSysOps {
     }
     fn write_fd(&self, _fd: i32, _buf: &[u8]) -> SysResult<usize> {
         Err(SysError::eperm("write_fd"))
+    }
+    fn lseek_fd(&self, _fd: i32, _offset: i64, _whence: i32) -> SysResult<u64> {
+        Err(SysError::eperm("lseek_fd"))
     }
     fn dup(&self, _oldfd: i32) -> SysResult<i32> {
         Err(SysError::eperm("dup"))

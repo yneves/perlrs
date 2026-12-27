@@ -1589,14 +1589,16 @@ impl IoObj {
         self.raw_buf.clear();
         self.raw_pos = 0;
         self.raw_is_ascii = false;
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let IoInner::RawFd { fd, .. } = self.inner {
+            return self
+                .effective_sysops()
+                .lseek_fd(fd, pos, whence)
+                .map_err(std::io::Error::from);
+        }
         match &mut self.inner {
             IoInner::File(f) => f.seek(sf),
             IoInner::InMemoryRead(c) | IoInner::InMemoryRw(c, _) => c.seek(sf),
-            #[cfg(all(unix, not(target_arch = "wasm32")))]
-            IoInner::RawFd { fd, .. } => {
-                crate::platform::os_lseek_fd(*fd, pos, whence)
-                    .map_err(std::io::Error::from_raw_os_error)
-            }
             _ => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "handle is not seekable",
@@ -1621,21 +1623,30 @@ impl IoObj {
 
     #[inline(never)]
     pub fn tell_pos(&mut self) -> std::io::Result<u64> {
-        let raw = match &mut self.inner {
-            IoInner::File(f) => f.stream_position()?,
-            IoInner::InMemoryRead(c) | IoInner::InMemoryRw(c, _) => c.position(),
-            #[cfg(all(unix, not(target_arch = "wasm32")))]
-            IoInner::RawFd { fd, .. } => crate::platform::os_lseek_fd(
-                *fd,
-                0,
-                crate::platform::SEEK_CUR,
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        let raw_fd_pos = if let IoInner::RawFd { fd, .. } = self.inner {
+            Some(
+                self.effective_sysops()
+                    .lseek_fd(fd, 0, crate::platform::SEEK_CUR)
+                    .map_err(std::io::Error::from)?,
             )
-            .map_err(std::io::Error::from_raw_os_error)?,
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "handle is not seekable",
-                ))
+        } else {
+            None
+        };
+        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+        let raw_fd_pos: Option<u64> = None;
+        let raw = if let Some(p) = raw_fd_pos {
+            p
+        } else {
+            match &mut self.inner {
+                IoInner::File(f) => f.stream_position()?,
+                IoInner::InMemoryRead(c) | IoInner::InMemoryRw(c, _) => c.position(),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "handle is not seekable",
+                    ))
+                }
             }
         };
         Ok(raw.saturating_sub(self.buffered_len() as u64))
@@ -5386,7 +5397,6 @@ impl Heap {
                 let _ = io.flush_write();
             }
         }
-        crate::platform::os_flush_stdio();
     }
 
     #[inline]

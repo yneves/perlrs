@@ -3474,6 +3474,10 @@ impl<'a> MiniCompiler<'a> {
     #[cold]
     #[inline(never)]
     fn parse_regex_set(&mut self) -> Option<MiniSetExpr> {
+        if self.depth >= MAX_REGEX_PARSE_DEPTH {
+            return None;
+        }
+        self.depth += 1;
         // `self.pos` points right after `(?[`
         // Under `/l`, Perl 5 `(?[...])` still applies Unicode simple folding
         // for above-Latin-1 code points (e.g. `\N{KELVIN SIGN}` matches `K`/`k`
@@ -3490,6 +3494,7 @@ impl<'a> MiniCompiler<'a> {
         if pushed_locale_fold {
             self.flag_stack.pop();
         }
+        self.depth -= 1;
         let expr = expr?;
         self.skip_set_ws();
         if self.bytes.get(self.pos) == Some(&b']') && self.bytes.get(self.pos + 1) == Some(&b')') {
@@ -3503,25 +3508,33 @@ impl<'a> MiniCompiler<'a> {
     #[cold]
     #[inline(never)]
     fn parse_set_expr(&mut self) -> Option<MiniSetExpr> {
-        let mut lhs = self.parse_set_inter()?;
-        loop {
-            self.skip_set_ws();
-            let op = match self.bytes.get(self.pos).copied() {
-                Some(b'+') | Some(b'|') => b'+',
-                Some(b'-') => b'-',
-                Some(b'^') => b'^',
-                _ => break,
-            };
-            self.pos += 1;
-            let rhs = self.parse_set_inter()?;
-            lhs = match op {
-                b'+' => MiniSetExpr::Union(Box::new(lhs), Box::new(rhs)),
-                b'-' => MiniSetExpr::Sub(Box::new(lhs), Box::new(rhs)),
-                b'^' => MiniSetExpr::SymDiff(Box::new(lhs), Box::new(rhs)),
-                _ => unreachable!(),
-            };
+        if self.depth >= MAX_REGEX_PARSE_DEPTH {
+            return None;
         }
-        Some(lhs)
+        self.depth += 1;
+        let res = (|| {
+            let mut lhs = self.parse_set_inter()?;
+            loop {
+                self.skip_set_ws();
+                let op = match self.bytes.get(self.pos).copied() {
+                    Some(b'+') | Some(b'|') => b'+',
+                    Some(b'-') => b'-',
+                    Some(b'^') => b'^',
+                    _ => break,
+                };
+                self.pos += 1;
+                let rhs = self.parse_set_inter()?;
+                lhs = match op {
+                    b'+' => MiniSetExpr::Union(Box::new(lhs), Box::new(rhs)),
+                    b'-' => MiniSetExpr::Sub(Box::new(lhs), Box::new(rhs)),
+                    b'^' => MiniSetExpr::SymDiff(Box::new(lhs), Box::new(rhs)),
+                    _ => unreachable!(),
+                };
+            }
+            Some(lhs)
+        })();
+        self.depth -= 1;
+        res
     }
 
     #[cold]
@@ -3544,13 +3557,22 @@ impl<'a> MiniCompiler<'a> {
     #[cold]
     #[inline(never)]
     fn parse_set_unary(&mut self) -> Option<MiniSetExpr> {
-        self.skip_set_ws();
-        if self.bytes.get(self.pos) == Some(&b'!') {
-            self.pos += 1;
-            let inner = self.parse_set_unary()?;
-            return Some(MiniSetExpr::Not(Box::new(inner)));
+        let mut negate = false;
+        loop {
+            self.skip_set_ws();
+            if self.bytes.get(self.pos) == Some(&b'!') {
+                self.pos += 1;
+                negate = !negate;
+            } else {
+                break;
+            }
         }
-        self.parse_set_primary()
+        let inner = self.parse_set_primary()?;
+        Some(if negate {
+            MiniSetExpr::Not(Box::new(inner))
+        } else {
+            inner
+        })
     }
 
     #[cold]
