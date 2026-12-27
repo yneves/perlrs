@@ -1,0 +1,19 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-erase-api-token-mention",
+  "clearanceId": "clr-c0cb31c373d5",
+  "zones": [
+    "research/scripts/build_corpus.py",
+    "research/data/summary_metrics.json",
+    "research/REDACTION_AUDIT.md",
+    "research/report.md",
+    "research/paper.md",
+    "web/data/research.json"
+  ],
+  "mapHash": "46af217f212341e2eb2b9f19ebe2245bef5c943b4eafc0b8ebbaaa08f037a2e3",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T16:21:56.108Z"
+}
