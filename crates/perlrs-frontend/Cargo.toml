@@ -6,4 +6,3 @@ description = "Perl 5 AST, lexer, and parser frontend for perlrs"
 license = "MIT"
 
 [dependencies]
-rustc-hash = "2"

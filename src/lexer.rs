@@ -2075,11 +2075,11 @@ impl Lexer {
 
     fn lex_number(&mut self, expect: bool) -> Result<TokenKind, String> {
         let start = self.pos;
-        if self.begin_overload_const.is_none()
-            && self.prev_word.as_deref() != Some("require")
-            && matches!(self.peek(), Some('0'..='9'))
+        if let Some(first @ '0'..='9') = (self.begin_overload_const.is_none()
+            && self.prev_word.as_deref() != Some("require"))
+        .then(|| self.peek())
+        .flatten()
         {
-            let first = self.peek().unwrap();
             let mut val: u64 = (first as u8 - b'0') as u64;
             let mut digits = 1usize;
             self.bump();
@@ -2116,8 +2116,7 @@ impl Lexer {
         let start = self.pos;
         if self.peek() == Some('0') {
             match self.peek_at(1) {
-                Some('x') | Some('X') => {
-                    let prefix_ch = self.peek_at(1).unwrap();
+                Some(prefix_ch @ ('x' | 'X')) => {
                     self.bump();
                     self.bump();
                     let mut hex = String::new();
@@ -2365,8 +2364,7 @@ impl Lexer {
                     }
                     return Ok(TokenKind::Int(0));
                 }
-                Some('b') | Some('B') => {
-                    let prefix_ch = self.peek_at(1).unwrap();
+                Some(prefix_ch @ ('b' | 'B')) => {
                     self.bump();
                     self.bump();
                     let mut bin = String::new();
@@ -2556,9 +2554,13 @@ impl Lexer {
                 .unwrap_or(false)
             {
                 is_float = true;
-                buf.push(self.bump().unwrap());
+                if let Some(ec) = self.bump() {
+                    buf.push(ec);
+                }
                 if matches!(self.peek(), Some('+') | Some('-')) {
-                    buf.push(self.bump().unwrap());
+                    if let Some(sc) = self.bump() {
+                        buf.push(sc);
+                    }
                 }
                 while let Some(c) = self.peek() {
                     if c.is_ascii_digit() {
@@ -3355,30 +3357,23 @@ impl Lexer {
             self.bump();
             self.expect_term = true;
             TokenKind::StarEq
-        } else if (expect
-            && self
-                .peek()
-                .map(|c| {
-                    self.is_ident_start(c)
-                        || c == '{'
-                        || c == ':'
-                        || c == '$'
-                        || c.is_ascii_digit()
-                        || c == '^'
-                        || matches!(
-                            c,
-                            '_' | '!' | '@' | '?' | '.' | '/' | '\\' | ',' | '"' | '|'
-                                | '&' | '`' | '\'' | '+' | '-' | ']' | '[' | ';' | '<'
-                                | '>' | '%' | '=' | '~' | '#' | '(' | ')'
-                        )
-                })
-                .unwrap_or(false))
-            || (allow_unexpect_glob
-                && self.peek().is_some_and(|c| {
-                    self.is_ident_start(c) || (c == ':' && self.peek_at(1) == Some(':'))
-                }))
-        {
-            let nc = self.peek().unwrap();
+        } else if let Some(nc) = self.peek().filter(|&c| {
+            (expect
+                && (self.is_ident_start(c)
+                    || c == '{'
+                    || c == ':'
+                    || c == '$'
+                    || c.is_ascii_digit()
+                    || c == '^'
+                    || matches!(
+                        c,
+                        '_' | '!' | '@' | '?' | '.' | '/' | '\\' | ',' | '"' | '|'
+                            | '&' | '`' | '\'' | '+' | '-' | ']' | '[' | ';' | '<'
+                            | '>' | '%' | '=' | '~' | '#' | '(' | ')'
+                    )))
+                || (allow_unexpect_glob
+                    && (self.is_ident_start(c) || (c == ':' && self.peek_at(1) == Some(':'))))
+        }) {
             if nc == '{' {
                 if let Some(ctrl_glob) = self.try_lex_braced_ctrl_glob() {
                     self.expect_term = false;
@@ -3764,7 +3759,8 @@ impl Lexer {
             if ch == '\\' {
                 if let Some(next) = self.peek() {
                     if next == '\'' || next == '\\' {
-                        out.push(self.bump().unwrap());
+                        self.bump();
+                        out.push(next);
                         continue;
                     }
                 }
@@ -4049,7 +4045,9 @@ impl Lexer {
                 }
                 return Ok(out);
             }
-            let ch = self.bump().unwrap();
+            let Some(ch) = self.bump() else {
+                break;
+            };
             if ch == '\\' {
                 if self.chars[self.pos..].starts_with(delim) {
                     for _ in 0..dlen {
@@ -4443,7 +4441,7 @@ impl Lexer {
                                 }
                             }
                             let d_opt = self.chars.get(p).copied();
-                            let valid_delim = d_opt.is_some_and(|d| {
+                            if let Some(d1) = d_opt.filter(|&d| {
                                 !d.is_ascii_alphanumeric()
                                     && d != '_'
                                     && d != '\\'
@@ -4451,9 +4449,7 @@ impl Lexer {
                                     && !(d == ':' && self.chars.get(p + 1) == Some(&':'))
                                     && !(skipped_ws
                                         && matches!(d, ',' | ';' | ')' | ']' | '}' | ':'))
-                            });
-                            if valid_delim {
-                                let d1 = d_opt.unwrap();
+                            }) {
                                 // Consume rest of keyword and whitespace
                                 out.push(ch);
                                 for _ in 1..kw_len {
@@ -4507,7 +4503,8 @@ impl Lexer {
                                     if p1_paired {
                                         while let Some(c) = self.peek() {
                                             if c.is_ascii_whitespace() {
-                                                out.push(self.bump().unwrap());
+                                                self.bump();
+                                                out.push(c);
                                             } else if c == '#' {
                                                 while let Some(cc) = self.bump() {
                                                     if !outer_paired && cc == outer_close {
@@ -4714,30 +4711,32 @@ impl Lexer {
                         j += 1;
                     }
                     if found_posix_close {
-                        let kind = self.bump().unwrap();
-                        out.push('[');
-                        out.push(kind);
-                        while let Some(pc) = self.bump() {
-                            if pc == '\\' && close != '\\' {
-                                if let Some(next) = self.bump() {
-                                    if next == close && !paired {
-                                        out.push(next);
-                                    } else {
-                                        out.push('\\');
-                                        out.push(next);
+                        if let Some(kind) = self.bump() {
+                            out.push('[');
+                            out.push(kind);
+                            while let Some(pc) = self.bump() {
+                                if pc == '\\' && close != '\\' {
+                                    if let Some(next) = self.bump() {
+                                        if next == close && !paired {
+                                            out.push(next);
+                                        } else {
+                                            out.push('\\');
+                                            out.push(next);
+                                        }
+                                        continue;
                                     }
-                                    continue;
+                                }
+                                out.push(pc);
+                                if pc == kind && self.peek() == Some(']') {
+                                    self.bump();
+                                    out.push(']');
+                                    break;
                                 }
                             }
-                            out.push(pc);
-                            if pc == kind && self.peek() == Some(']') {
-                                out.push(self.bump().unwrap());
-                                break;
-                            }
+                            char_class_start = false;
+                            char_class_negated = false;
+                            continue;
                         }
-                        char_class_start = false;
-                        char_class_negated = false;
-                        continue;
                     }
                 }
                 if ch == '^' && char_class_start {
@@ -5526,21 +5525,22 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                             && (inner.chars().all(|c| {
                                 c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '\''
                             }) || (inner.chars().count() == 1
-                                && !matches!(
-                                    inner.chars().next().unwrap(),
-                                    '{' | '}'
-                                        | '['
-                                        | ']'
-                                        | '\\'
-                                        | '#'
-                                        | '$'
-                                        | '*'
-                                        | '@'
-                                        | '%'
-                                        | ','
-                                        | ';'
-                                )
-                                && !inner.chars().next().unwrap().is_whitespace())));
+                                && inner.chars().next().is_some_and(|ch| {
+                                    !matches!(
+                                        ch,
+                                        '{' | '}'
+                                            | '['
+                                            | ']'
+                                            | '\\'
+                                            | '#'
+                                            | '$'
+                                            | '*'
+                                            | '@'
+                                            | '%'
+                                            | ','
+                                            | ';'
+                                    ) && !ch.is_whitespace()
+                                }))));
                     if is_caret_scalar {
                         parts.push(RawInterpPart::VarScalar(trimmed.to_owned()));
                         i = end;
@@ -6512,27 +6512,27 @@ fn lexer_foldcase_char(c: char) -> String {
         '\u{1F54}' => "\u{03C5}\u{0313}\u{0301}".to_owned(),
         '\u{1F56}' => "\u{03C5}\u{0313}\u{0342}".to_owned(),
         '\u{1F80}'..='\u{1F87}' => {
-            let base = char::from_u32(0x1F00 + (c as u32 - 0x1F80)).unwrap();
+            let base = char::from_u32(0x1F00 + (c as u32 - 0x1F80)).unwrap_or(c);
             format!("{}\u{03B9}", base)
         }
         '\u{1F88}'..='\u{1F8F}' => {
-            let base = char::from_u32(0x1F00 + (c as u32 - 0x1F88)).unwrap();
+            let base = char::from_u32(0x1F00 + (c as u32 - 0x1F88)).unwrap_or(c);
             format!("{}\u{03B9}", base)
         }
         '\u{1F90}'..='\u{1F97}' => {
-            let base = char::from_u32(0x1F20 + (c as u32 - 0x1F90)).unwrap();
+            let base = char::from_u32(0x1F20 + (c as u32 - 0x1F90)).unwrap_or(c);
             format!("{}\u{03B9}", base)
         }
         '\u{1F98}'..='\u{1F9F}' => {
-            let base = char::from_u32(0x1F20 + (c as u32 - 0x1F98)).unwrap();
+            let base = char::from_u32(0x1F20 + (c as u32 - 0x1F98)).unwrap_or(c);
             format!("{}\u{03B9}", base)
         }
         '\u{1FA0}'..='\u{1FA7}' => {
-            let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA0)).unwrap();
+            let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA0)).unwrap_or(c);
             format!("{}\u{03B9}", base)
         }
         '\u{1FA8}'..='\u{1FAF}' => {
-            let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA8)).unwrap();
+            let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA8)).unwrap_or(c);
             format!("{}\u{03B9}", base)
         }
         '\u{1FB2}' => "\u{1F70}\u{03B9}".to_owned(),
@@ -7686,9 +7686,9 @@ fn interp_backslash_rare_cold(
             } else {
                 let mut val: u8 = 0;
                 for _ in 0..2 {
-                    if *i + 1 < chars.len() && chars[*i + 1].is_ascii_hexdigit() {
+                    if let Some(d) = chars.get(*i + 1).and_then(|c| c.to_digit(16)) {
                         *i += 1;
-                        val = (val << 4) | chars[*i].to_digit(16).unwrap() as u8;
+                        val = (val << 4) | d as u8;
                     } else {
                         break;
                     }
@@ -10340,21 +10340,21 @@ mod re_code_block_tests {
             assert!(spans.is_empty(), "expected no spans for {pat}, got {spans:?}");
         }
         // Under m'\Q(?{1})\E' (no interpolation), (?{1}) is NOT suppressed by \Q
-        let spans = find_re_code_blocks(r"\Q(?{1})\E", "", false, 1).unwrap();
+        let spans = find_re_code_blocks(r"\Q(?{1})\E", "", false, 1).expect("find_re_code_blocks");
         assert_eq!(spans.len(), 1);
         // After \E, a subsequent literal code block IS found
-        let spans_after = find_re_code_blocks(r"^\Q(?{\E(?{2})$", "", true, 1).unwrap();
+        let spans_after = find_re_code_blocks(r"^\Q(?{\E(?{2})$", "", true, 1).expect("find_re_code_blocks");
         assert_eq!(spans_after.len(), 1);
         assert_eq!(&r"^\Q(?{\E(?{2})$"[spans_after[0].start..spans_after[0].end], "(?{2})");
         // After \u followed by a literal char, a subsequent (?{1}) IS found
-        let spans_u = find_re_code_blocks(r"^\ua(?{1})$", "", true, 1).unwrap();
+        let spans_u = find_re_code_blocks(r"^\ua(?{1})$", "", true, 1).expect("find_re_code_blocks");
         assert_eq!(spans_u.len(), 1);
     }
 
     #[test]
     fn finds_postponed_and_conditional_blocks_with_line_offsets() {
         let pat = "a\n(?(?{ $x > 0 })b(??{ 'c' })|d(?{ 1 }))\n(?(??{ 'e' })f|g)";
-        let spans = find_re_code_blocks(pat, "", true, 10).unwrap();
+        let spans = find_re_code_blocks(pat, "", true, 10).expect("find_re_code_blocks");
         assert_eq!(spans.len(), 4);
         assert_eq!(spans[0].kind, ReCodeBlockKind::CondEval);
         assert_eq!(&pat[spans[0].start..spans[0].end], "(?{ $x > 0 })");
@@ -10396,13 +10396,13 @@ mod re_code_block_tests {
         }
         // After an interpolated block, a subsequent literal code block IS found with right line offset
         let pat = "b${\ndo { package baz; qr|(?{ 1 })a| }\n}(?{ 2 })";
-        let spans = find_re_code_blocks(pat, "", true, 10).unwrap();
+        let spans = find_re_code_blocks(pat, "", true, 10).expect("find_re_code_blocks");
         assert_eq!(spans.len(), 1, "got {spans:?}");
         assert_eq!(&pat[spans[0].start..spans[0].end], "(?{ 2 })");
         assert_eq!(spans[0].line_offset, 2);
         // With interpolate == false (e.g. m'...'), ${...} does NOT suppress a literal (?{...})
         let pat_no_interp = r#"${\do { qr|(?{ 1 })a| }}"#;
-        let spans_no_interp = find_re_code_blocks(pat_no_interp, "", false, 1).unwrap();
+        let spans_no_interp = find_re_code_blocks(pat_no_interp, "", false, 1).expect("find_re_code_blocks");
         assert_eq!(spans_no_interp.len(), 1, "got {spans_no_interp:?}");
     }
 

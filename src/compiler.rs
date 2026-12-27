@@ -1,6 +1,5 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ast::*;
 pub use crate::bytecode::BuiltinId;
@@ -69,11 +68,11 @@ struct FuncCompiler {
     our_vars: Vec<(VarSigil, String, SymId, u32, u32)>, // (sigil, name, pkg, depth, seq)
     state_vars: Vec<(VarSigil, String, SymId, SymId, u32, u32)>, // (sigil, name, val_sym, init_sym, depth, seq)
     closure_state_vars: Vec<(VarSigil, String, String, String, u32, u32)>, // (sigil, name, val_alias, init_alias, depth, seq)
-    closure_state_binds: FxHashMap<usize, (String, String)>, // decl_target_ptr -> (val_alias, init_alias)
-    closure_lexsub_binds: FxHashMap<(SymId, SymId), String>, // (lexsub_pkg, lexsub_short) -> hidden cell var name
-    captured_names: FxHashSet<(VarSigil, String)>,
-    const_lexical_status: FxHashMap<usize, ConstLexicalStatus>,
-    block_phase_my_refs: FxHashSet<(VarSigil, String)>,
+    closure_state_binds: HashMap<usize, (String, String)>, // decl_target_ptr -> (val_alias, init_alias)
+    closure_lexsub_binds: HashMap<(SymId, SymId), String>, // (lexsub_pkg, lexsub_short) -> hidden cell var name
+    captured_names: HashSet<(VarSigil, String)>,
+    const_lexical_status: HashMap<usize, ConstLexicalStatus>,
+    block_phase_my_refs: HashSet<(VarSigil, String)>,
     block_phase_vars: Vec<(VarSigil, SymId, u32)>,
     block_has_end: bool,
     scope_depth: u32,
@@ -102,8 +101,8 @@ struct FuncCompiler {
     is_lvalue: bool,
     current_line: u32,
     eval_env: Vec<(VarSigil, String)>,
-    labels: rustc_hash::FxHashMap<String, u32>,
-    label_defs: rustc_hash::FxHashMap<String, Vec<(u32, u32, Vec<u32>, Vec<(u32, u8, u32)>)>>,
+    labels: HashMap<String, u32>,
+    label_defs: HashMap<String, Vec<(u32, u32, Vec<u32>, Vec<(u32, u8, u32)>)>>,
     scope_path: Vec<u32>,
     next_scope_id: u32,
     construct_stack: Vec<(u32, u8, u32)>,
@@ -123,11 +122,11 @@ impl FuncCompiler {
             our_vars: Vec::new(),
             state_vars: Vec::new(),
             closure_state_vars: Vec::new(),
-            closure_state_binds: FxHashMap::default(),
-            closure_lexsub_binds: FxHashMap::default(),
-            captured_names: FxHashSet::default(),
-            const_lexical_status: FxHashMap::default(),
-            block_phase_my_refs: FxHashSet::default(),
+            closure_state_binds: HashMap::new(),
+            closure_lexsub_binds: HashMap::new(),
+            captured_names: HashSet::new(),
+            const_lexical_status: HashMap::new(),
+            block_phase_my_refs: HashSet::new(),
             block_phase_vars: Vec::new(),
             block_has_end: false,
             scope_depth: 0,
@@ -156,8 +155,8 @@ impl FuncCompiler {
             is_lvalue: false,
             current_line: 0,
             eval_env: Vec::new(),
-            labels: rustc_hash::FxHashMap::default(),
-            label_defs: rustc_hash::FxHashMap::default(),
+            labels: HashMap::new(),
+            label_defs: HashMap::new(),
             scope_path: vec![0],
             next_scope_id: 1,
             construct_stack: Vec::new(),
@@ -634,36 +633,36 @@ pub struct Compiler<'a> {
     file: SymId,
     current_file: String,
     state_counter: u32,
-    sub_protos: FxHashMap<(SymId, SymId), String>,
-    sub_decl_protos: FxHashMap<(SymId, SymId), (Option<String>, usize, Option<u32>, usize)>,
+    sub_protos: HashMap<(SymId, SymId), String>,
+    sub_decl_protos: HashMap<(SymId, SymId), (Option<String>, usize, Option<u32>, usize)>,
     synthetic_begin_count: usize,
     synthetic_begin_user_offsets: Vec<usize>,
-    scalar_const_subs: FxHashSet<(SymId, SymId)>,
-    pragma_const_subs: FxHashSet<(SymId, SymId)>,
-    lvalue_subs: FxHashSet<(SymId, SymId)>,
-    initial_proto_subs: FxHashSet<(SymId, SymId)>,
-    const_undef_subs: FxHashSet<(SymId, String)>,
-    lvalue_kv_slice_subs: FxHashMap<(SymId, SymId), bool>,
-    global_mentions: FxHashMap<(SymId, SymId), GlobalMentionInfo>,
+    scalar_const_subs: HashSet<(SymId, SymId)>,
+    pragma_const_subs: HashSet<(SymId, SymId)>,
+    lvalue_subs: HashSet<(SymId, SymId)>,
+    initial_proto_subs: HashSet<(SymId, SymId)>,
+    const_undef_subs: HashSet<(SymId, String)>,
+    lvalue_kv_slice_subs: HashMap<(SymId, SymId), bool>,
+    global_mentions: HashMap<(SymId, SymId), GlobalMentionInfo>,
     global_mention_order: Vec<(SymId, SymId)>,
     has_once_warn_candidate: bool,
-    seen_mention_nodes: FxHashSet<usize>,
-    phase_lexicals: FxHashMap<(VarSigil, String), (SymId, SymId)>,
+    seen_mention_nodes: HashSet<usize>,
+    phase_lexicals: HashMap<(VarSigil, String), (SymId, SymId)>,
     utf8_const_strs: Vec<(u32, u32)>,
-    utf8_const_seen: FxHashSet<(u32, u32)>,
-    known_bareword_subs: FxHashMap<SymId, FxHashSet<String>>,
-    pending_closure_state_binds: Option<FxHashMap<usize, (String, String)>>,
-    pending_closure_lexsub_binds: Option<FxHashMap<(SymId, SymId), String>>,
+    utf8_const_seen: HashSet<(u32, u32)>,
+    known_bareword_subs: HashMap<SymId, HashSet<String>>,
+    pending_closure_state_binds: Option<HashMap<usize, (String, String)>>,
+    pending_closure_lexsub_binds: Option<HashMap<(SymId, SymId), String>>,
     pending_is_re_code: bool,
     pending_warn_undef_return: bool,
-    nested_format_impl_vars: FxHashMap<usize, String>,
-    hoisted_lexsub_defs: FxHashSet<usize>,
-    lexsub_decl_site: FxHashMap<(SymId, SymId), (usize, bool)>,
+    nested_format_impl_vars: HashMap<usize, String>,
+    hoisted_lexsub_defs: HashSet<usize>,
+    lexsub_decl_site: HashMap<(SymId, SymId), (usize, bool)>,
     pending_parent_lexsub_binds: Vec<(u32, SymId, SymId, u32)>,
     pending_anon_clone_warns: Vec<(usize, String, u32)>,
     has_tie: bool,
     has_refaliasing_elem: bool,
-    tied_scalar_vars: FxHashSet<String>,
+    tied_scalar_vars: HashSet<String>,
     has_concat_overload: bool,
     has_qr_overload: bool,
     initial_current_sub: bool,
@@ -677,13 +676,14 @@ pub struct Compiler<'a> {
     hint_scope_stack: Vec<u32>,
     next_call_is_lvalue: bool,
     allow_bareword_expr: bool,
-    bareword_fh_ptrs: FxHashSet<usize>,
-    vars_declared: FxHashSet<(SymId, VarSigil, String)>,
+    bareword_fh_ptrs: HashSet<usize>,
+    vars_declared: HashSet<(SymId, VarSigil, String)>,
     strict_vars_errors: Vec<String>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
     suppress_debug_line_ptr: usize,
+    begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -709,36 +709,36 @@ impl<'a> Compiler<'a> {
             file,
             current_file: file_name.to_owned(),
             state_counter: 0,
-            sub_protos: FxHashMap::default(),
-            sub_decl_protos: FxHashMap::default(),
+            sub_protos: HashMap::new(),
+            sub_decl_protos: HashMap::new(),
             synthetic_begin_count: 0,
             synthetic_begin_user_offsets: Vec::new(),
-            scalar_const_subs: FxHashSet::default(),
-            pragma_const_subs: FxHashSet::default(),
-            lvalue_subs: FxHashSet::default(),
-            initial_proto_subs: FxHashSet::default(),
-            const_undef_subs: FxHashSet::default(),
-            lvalue_kv_slice_subs: FxHashMap::default(),
-            global_mentions: FxHashMap::default(),
+            scalar_const_subs: HashSet::new(),
+            pragma_const_subs: HashSet::new(),
+            lvalue_subs: HashSet::new(),
+            initial_proto_subs: HashSet::new(),
+            const_undef_subs: HashSet::new(),
+            lvalue_kv_slice_subs: HashMap::new(),
+            global_mentions: HashMap::new(),
             global_mention_order: Vec::new(),
             has_once_warn_candidate: false,
-            seen_mention_nodes: FxHashSet::default(),
-            phase_lexicals: FxHashMap::default(),
+            seen_mention_nodes: HashSet::new(),
+            phase_lexicals: HashMap::new(),
             utf8_const_strs: Vec::new(),
-            utf8_const_seen: FxHashSet::default(),
-            known_bareword_subs: FxHashMap::default(),
+            utf8_const_seen: HashSet::new(),
+            known_bareword_subs: HashMap::new(),
             pending_closure_state_binds: None,
             pending_closure_lexsub_binds: None,
             pending_is_re_code: false,
             pending_warn_undef_return: false,
-            nested_format_impl_vars: FxHashMap::default(),
-            hoisted_lexsub_defs: FxHashSet::default(),
-            lexsub_decl_site: FxHashMap::default(),
+            nested_format_impl_vars: HashMap::new(),
+            hoisted_lexsub_defs: HashSet::new(),
+            lexsub_decl_site: HashMap::new(),
             pending_parent_lexsub_binds: Vec::new(),
             pending_anon_clone_warns: Vec::new(),
             has_tie: false,
             has_refaliasing_elem: false,
-            tied_scalar_vars: FxHashSet::default(),
+            tied_scalar_vars: HashSet::new(),
             has_concat_overload: false,
             has_qr_overload: false,
             initial_current_sub: false,
@@ -754,12 +754,28 @@ impl<'a> Compiler<'a> {
             allow_bareword_expr: false,
             emit_debug_lines: false,
             suppress_debug_line_ptr: 0,
-            bareword_fh_ptrs: FxHashSet::default(),
-            vars_declared: FxHashSet::default(),
+            bareword_fh_ptrs: HashSet::new(),
+            vars_declared: HashSet::new(),
             strict_vars_errors: Vec::new(),
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
+            begin_require_resolver: None,
         }
+    }
+
+    pub fn set_begin_require_resolver(
+        &mut self,
+        resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
+    ) {
+        self.begin_require_resolver = resolver;
+    }
+
+    pub fn with_begin_require_resolver(
+        mut self,
+        resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
+    ) -> Self {
+        self.begin_require_resolver = resolver;
+        self
     }
 
     pub fn set_initial_pragmas(&mut self, current_sub: bool, bitwise: bool, mro_c3: bool) {
@@ -849,8 +865,7 @@ impl<'a> Compiler<'a> {
                 StmtKind::SubDef { name, proto: Some(p), .. } if p != "\x01lvalue" => {
                     let clean_p = p.strip_prefix("\x01lvalue:").unwrap_or(p.as_str());
                     if !is_signature_not_proto(clean_p) {
-                        let (spkg, short) = if name.contains("::") {
-                            let pos = name.rfind("::").unwrap();
+                        let (spkg, short) = if let Some(pos) = name.rfind("::") {
                             (
                                 self.interner.intern(&name[..pos]),
                                 self.interner.intern(&name[pos + 2..]),
@@ -1451,7 +1466,7 @@ impl<'a> Compiler<'a> {
             },
             0,
         );
-        let mut main_fc = self.stack.pop().unwrap();
+        let mut main_fc = self.pop_func()?;
         let data_pkg = main_fc.package;
         main_fc.patch_gotos();
         shrink_compiled_sub(&mut main_fc.sub);
@@ -1657,7 +1672,7 @@ impl<'a> Compiler<'a> {
             },
             0,
         );
-        let mut main_fc = self.stack.pop().unwrap();
+        let mut main_fc = self.pop_func()?;
         main_fc.patch_gotos();
         shrink_compiled_sub(&mut main_fc.sub);
         self.subs[main_id as usize] = main_fc.sub;
@@ -1749,7 +1764,24 @@ impl<'a> Compiler<'a> {
 
     #[inline]
     fn cur(&mut self) -> &mut FuncCompiler {
-        self.stack.last_mut().unwrap()
+        self.stack
+            .last_mut()
+            .expect("compiler function stack must be non-empty")
+    }
+
+    #[inline]
+    fn pop_func(&mut self) -> Result<FuncCompiler, String> {
+        self.stack
+            .pop()
+            .ok_or_else(|| "Internal compiler error: empty function stack".to_owned())
+    }
+
+    #[inline]
+    fn pop_loop(&mut self) -> Result<LoopCtx, String> {
+        self.cur()
+            .loops
+            .pop()
+            .ok_or_else(|| "Internal compiler error: empty loop stack".to_owned())
     }
 
     fn resolve_var_target(&mut self, sigil: VarSigil, name: &str) -> VarResolution {
@@ -2038,8 +2070,10 @@ impl<'a> Compiler<'a> {
         if regs.is_empty() {
             return;
         }
-        if regs.len() >= 2 && regs.windows(2).all(|w| w[0] == w[1] + 1) {
-            let start = *regs.last().unwrap();
+        if let Some(&start) = regs
+            .last()
+            .filter(|_| regs.len() >= 2 && regs.windows(2).all(|w| w[0] == w[1] + 1))
+        {
             self.cur().sub.emit(
                 Op::ClearRegs {
                     start,
@@ -2065,25 +2099,23 @@ impl<'a> Compiler<'a> {
         let mut to_clear_before_local = Vec::new();
         let mut to_clear_after_local = Vec::new();
         let mut deferred_reg: Option<Reg> = None;
-        while let Some(last) = self.cur().locals.last() {
-            if last.depth == depth {
-                let loc = self.cur().locals.pop().unwrap();
-                if deferred_reg.is_none()
-                    && loc.sigil == VarSigil::Scalar
-                    && deferred_name == Some(loc.name.as_str())
-                {
-                    deferred_reg = Some(loc.reg);
-                } else if let Some(lseq) = first_local_seq {
-                    if loc.seq >= lseq {
-                        to_clear_before_local.push(loc.reg);
-                    } else {
-                        to_clear_after_local.push(loc.reg);
-                    }
-                } else {
+        while self.cur().locals.last().is_some_and(|last| last.depth == depth) {
+            let Some(loc) = self.cur().locals.pop() else {
+                break;
+            };
+            if deferred_reg.is_none()
+                && loc.sigil == VarSigil::Scalar
+                && deferred_name == Some(loc.name.as_str())
+            {
+                deferred_reg = Some(loc.reg);
+            } else if let Some(lseq) = first_local_seq {
+                if loc.seq >= lseq {
                     to_clear_before_local.push(loc.reg);
+                } else {
+                    to_clear_after_local.push(loc.reg);
                 }
             } else {
-                break;
+                to_clear_before_local.push(loc.reg);
             }
         }
         if to_clear_before_local.is_empty() && to_clear_after_local.is_empty() {
@@ -2113,13 +2145,11 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut bp_to_clear: Vec<(VarSigil, SymId)> = Vec::new();
-        while let Some(last) = self.cur().block_phase_vars.last() {
-            if last.2 == depth {
-                let (sig, sym, _) = self.cur().block_phase_vars.pop().unwrap();
-                bp_to_clear.push((sig, sym));
-            } else {
+        while self.cur().block_phase_vars.last().is_some_and(|last| last.2 == depth) {
+            let Some((sig, sym, _)) = self.cur().block_phase_vars.pop() else {
                 break;
-            }
+            };
+            bp_to_clear.push((sig, sym));
         }
         if !bp_to_clear.is_empty() {
             let tmp = self.cur().alloc_reg();
@@ -2296,7 +2326,7 @@ impl<'a> Compiler<'a> {
             let refs = if stmts_have_phase_block(stmts) {
                 collect_phase_refs_in_stmts(stmts)
             } else {
-                FxHashSet::default()
+                HashSet::new()
             };
             let has_end = stmts.iter().any(|s| matches!(&s.kind, StmtKind::PhaseBlock { phase, .. } if phase == "END"));
             let prev_end = std::mem::replace(&mut self.cur().block_has_end, has_end);
@@ -2744,7 +2774,7 @@ impl<'a> Compiler<'a> {
                 };
                 self.compile_block_stmts_inner(stmts, ctx, dst, true, deferred_name, true)?;
                 let end = self.cur().sub.ops.len() as u32;
-                let lctx = self.cur().loops.pop().unwrap();
+                let lctx = self.pop_loop()?;
                 self.finish_loop(lctx, end, end);
                 Ok(())
             }
@@ -3677,7 +3707,7 @@ impl<'a> Compiler<'a> {
                         let pc_skip = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(j_skip, pc_skip);
                         self.cur().sub.emit(Op::Return { src: cr, has_val: false, from_list: false }, line);
-                        let mut fc = self.stack.pop().unwrap();
+                        let mut fc = self.pop_func()?;
                         fc.patch_gotos();
                         shrink_compiled_sub(&mut fc.sub);
                         self.subs[fid as usize] = fc.sub;
@@ -3832,7 +3862,7 @@ impl<'a> Compiler<'a> {
                     },
                     line,
                 );
-                let mut fc = self.stack.pop().unwrap();
+                let mut fc = self.pop_func()?;
                 if fc.sub.upvalues.is_empty() {
                     fc.patch_gotos();
                     shrink_compiled_sub(&mut fc.sub);
@@ -3987,7 +4017,7 @@ impl<'a> Compiler<'a> {
                 line,
             );
             self.cur().sub.emit(Op::Return { src: m_r, has_val: false, from_list: false }, line);
-            let mut fc = self.stack.pop().unwrap();
+            let mut fc = self.pop_func()?;
             fc.patch_gotos();
             shrink_compiled_sub(&mut fc.sub);
             self.subs[fid as usize] = fc.sub;
@@ -4495,7 +4525,7 @@ impl<'a> Compiler<'a> {
             line,
         );
         let _ = is_anon;
-        let mut fc = self.stack.pop().unwrap();
+        let mut fc = self.pop_func()?;
         fc.patch_gotos();
         shrink_compiled_sub(&mut fc.sub);
         self.subs[fid as usize] = fc.sub;
@@ -4561,7 +4591,7 @@ impl<'a> Compiler<'a> {
                 self.cur().free_to(tail_dst);
             }
             let _ = is_anon;
-            let mut fc = self.stack.pop().unwrap();
+            let mut fc = self.pop_func()?;
             fc.patch_gotos();
             shrink_compiled_sub(&mut fc.sub);
             self.subs[fid as usize] = fc.sub;
@@ -4634,7 +4664,7 @@ impl<'a> Compiler<'a> {
                 self.cur().free_to(tail_dst);
             }
             let _ = is_anon;
-            let mut fc = self.stack.pop().unwrap();
+            let mut fc = self.pop_func()?;
             fc.patch_gotos();
             shrink_compiled_sub(&mut fc.sub);
             self.subs[fid as usize] = fc.sub;
@@ -4711,7 +4741,7 @@ impl<'a> Compiler<'a> {
                         self.cur().free_to(tail_dst);
                     }
                     let _ = is_anon;
-                    let mut fc = self.stack.pop().unwrap();
+                    let mut fc = self.pop_func()?;
                     fc.patch_gotos();
                     shrink_compiled_sub(&mut fc.sub);
                     self.subs[fid as usize] = fc.sub;
@@ -4878,7 +4908,7 @@ impl<'a> Compiler<'a> {
             }
             self.cur().sub.emit(Op::Jump { target: loop_start }, line);
             let end = self.cur().sub.ops.len() as u32;
-            let lctx = self.cur().loops.pop().unwrap();
+            let lctx = self.pop_loop()?;
             self.finish_loop(lctx, end, cont_target);
             if has_cond_decl {
                 self.pop_scope(line);
@@ -4910,7 +4940,7 @@ impl<'a> Compiler<'a> {
                 }
                 self.cur().sub.emit(Op::Jump { target: loop_start }, line);
                 let end = self.cur().sub.ops.len() as u32;
-                let lctx = self.cur().loops.pop().unwrap();
+                let lctx = self.pop_loop()?;
                 self.finish_loop(lctx, end, cont_target);
                 self.cur().free_to(c);
                 if has_cond_decl {
@@ -4957,7 +4987,7 @@ impl<'a> Compiler<'a> {
         self.cur().sub.emit(Op::Jump { target: loop_start }, line);
 
         let end = self.cur().sub.ops.len() as u32;
-        let lctx = self.cur().loops.pop().unwrap();
+        let lctx = self.pop_loop()?;
         self.finish_loop(lctx, end, cont_target);
         if has_cond_decl {
             self.pop_scope(line);
@@ -5491,19 +5521,17 @@ impl<'a> Compiler<'a> {
                         }
                         let mut body_locals = Vec::new();
                         let mut all_safe = true;
-                        while let Some(last) = self.cur().locals.last() {
-                            if last.depth == body_depth {
-                                let loc = self.cur().locals.pop().unwrap();
-                                if loc.is_cell
-                                    || loc.sigil != VarSigil::Scalar
-                                    || !leading_my.iter().any(|n| n == &loc.name)
-                                {
-                                    all_safe = false;
-                                }
-                                body_locals.push(loc.reg);
-                            } else {
+                        while self.cur().locals.last().is_some_and(|last| last.depth == body_depth) {
+                            let Some(loc) = self.cur().locals.pop() else {
                                 break;
+                            };
+                            if loc.is_cell
+                                || loc.sigil != VarSigil::Scalar
+                                || !leading_my.iter().any(|n| n == &loc.name)
+                            {
+                                all_safe = false;
                             }
+                            body_locals.push(loc.reg);
                         }
                         while let Some(last) = self.cur().our_vars.last() {
                             if last.3 == body_depth {
@@ -5513,16 +5541,14 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         let b_line = body.last().map(|s| s.line).unwrap_or(line);
-                        if !body_locals.is_empty() {
+                        if let Some(&start) = body_locals.last() {
                             let contiguous = body_locals.len() >= 1
                                 && body_locals.windows(2).all(|w| w[0] == w[1] + 1);
                             if all_safe && contiguous {
-                                let start = *body_locals.last().unwrap();
                                 let count = body_locals.len() as u16;
                                 self.cur().sub.emit(Op::ClearRegsKeepStr { start, count }, b_line);
                                 keep_str_range = Some((start, count));
                             } else if body_locals.len() >= 2 && contiguous {
-                                let start = *body_locals.last().unwrap();
                                 self.cur().sub.emit(
                                     Op::ClearRegs {
                                         start,
@@ -5559,7 +5585,7 @@ impl<'a> Compiler<'a> {
                         self.cur().sub.emit(Op::ClearRegs { start, count }, line);
                     }
                     let end = self.cur().sub.ops.len() as u32;
-                    let lctx = self.cur().loops.pop().unwrap();
+                    let lctx = self.pop_loop()?;
                     self.finish_loop(lctx, end, step_pc);
                     self.pop_scope(line);
                     return Ok(());
@@ -5636,7 +5662,7 @@ impl<'a> Compiler<'a> {
         self.cur().sub.emit(Op::Jump { target: loop_start }, line);
 
         let end = self.cur().sub.ops.len() as u32;
-        let lctx = self.cur().loops.pop().unwrap();
+        let lctx = self.pop_loop()?;
         self.finish_loop(lctx, end, cont_target);
         self.pop_scope(line);
         Ok(())
@@ -5754,7 +5780,7 @@ impl<'a> Compiler<'a> {
             .iter()
             .map(|l| (l.reg, l.sigil, l.is_cell))
             .collect();
-        let wctx = self.cur().loops.pop().unwrap();
+        let wctx = self.pop_loop()?;
         let in_topicalizer = self.cur().construct_stack.iter().any(|&(_, k, _)| k == 1 || k == 2);
         let mut jumped = false;
         if in_topicalizer {
@@ -5918,7 +5944,7 @@ impl<'a> Compiler<'a> {
                 self.compile_block_stmts(continue_block, Context::Void, cdst, true)?;
                 self.cur().free_to(cdst);
                 let end = self.cur().sub.ops.len() as u32;
-                let lctx = self.cur().loops.pop().unwrap();
+                let lctx = self.pop_loop()?;
                 self.finish_loop(lctx, end, cont_target);
                 Ok(())
             }
@@ -5943,7 +5969,7 @@ impl<'a> Compiler<'a> {
                     self.compile_block_stmts(continue_block, Context::Void, cdst, true)?;
                     self.cur().free_to(cdst);
                     let end = self.cur().sub.ops.len() as u32;
-                    let lctx = self.cur().loops.pop().unwrap();
+                    let lctx = self.pop_loop()?;
                     self.finish_loop(lctx, end, cont_target);
                     self.cur().sub.loop_table.push(crate::bytecode::LoopEntry {
                         label: label_sym,
@@ -5981,7 +6007,7 @@ impl<'a> Compiler<'a> {
                 self.compile_stmt(inner, ctx, dst)?;
                 let end = self.cur().sub.ops.len() as u32;
                 if is_loop_stmt {
-                    let lctx = self.cur().loops.pop().unwrap();
+                    let lctx = self.pop_loop()?;
                     for j in lctx.break_jumps {
                         self.cur().sub.patch_jump(j, end);
                     }
@@ -6325,7 +6351,7 @@ impl<'a> Compiler<'a> {
                 self.cur().construct_stack.pop();
                 self.cur().given_stack.pop();
                 body_res?;
-                let lctx = self.cur().loops.pop().unwrap();
+                let lctx = self.pop_loop()?;
                 let end = self.cur().sub.ops.len() as u32;
                 for j in lctx.break_jumps {
                     self.cur().sub.patch_jump(j, end);
@@ -6431,7 +6457,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.compile_block_stmts(body, eff_ctx, eff_dst, true)?;
                 }
-                let wctx = self.cur().loops.pop().unwrap();
+                let wctx = self.pop_loop()?;
                 let in_topicalizer = self.cur().construct_stack.iter().any(|&(_, k, _)| k == 1 || k == 2);
                 let mut jumped = false;
                 if in_topicalizer {
@@ -6966,7 +6992,7 @@ impl<'a> Compiler<'a> {
                                 line,
                             );
                             let end = self.cur().sub.ops.len() as u32;
-                            let lctx = self.cur().loops.pop().unwrap();
+                            let lctx = self.pop_loop()?;
                             self.finish_loop(lctx, end, cont_target);
                             Ok(())
                         })();
@@ -7075,7 +7101,7 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(cdst);
                 }
                 let end = self.cur().sub.ops.len() as u32;
-                let lctx = self.cur().loops.pop().unwrap();
+                let lctx = self.pop_loop()?;
                 self.finish_loop(lctx, end, cont_target);
                 self.pop_scope(line);
                 return Ok(());
@@ -7125,7 +7151,7 @@ impl<'a> Compiler<'a> {
                                 self.cur().free_to(cdst);
                             }
                             let end = self.cur().sub.ops.len() as u32;
-                            let lctx = self.cur().loops.pop().unwrap();
+                            let lctx = self.pop_loop()?;
                             self.finish_loop(lctx, end, cont_target);
                             self.pop_scope(line);
                             return Ok(());
@@ -7157,7 +7183,7 @@ impl<'a> Compiler<'a> {
                                 self.cur().free_to(cdst);
                             }
                             let end = self.cur().sub.ops.len() as u32;
-                            let lctx = self.cur().loops.pop().unwrap();
+                            let lctx = self.pop_loop()?;
                             self.finish_loop(lctx, end, cont_target);
                             self.pop_scope(line);
                             return Ok(());
@@ -7227,7 +7253,7 @@ impl<'a> Compiler<'a> {
                             self.cur().free_to(cdst);
                         }
                         let end = self.cur().sub.ops.len() as u32;
-                        let lctx = self.cur().loops.pop().unwrap();
+                        let lctx = self.pop_loop()?;
                         self.finish_loop(lctx, end, cont_target);
                         self.pop_scope(line);
                         return Ok(());
@@ -7283,7 +7309,7 @@ impl<'a> Compiler<'a> {
                             self.cur().free_to(cdst);
                         }
                         let end = self.cur().sub.ops.len() as u32;
-                        let lctx = self.cur().loops.pop().unwrap();
+                        let lctx = self.pop_loop()?;
                         self.finish_loop(lctx, end, cont_target);
                         self.pop_scope(line);
                         return Ok(());
@@ -7307,7 +7333,7 @@ impl<'a> Compiler<'a> {
             };
             // Fast path: `for (SCALAR_CONST)` (e.g. `use constant roref => \2; for (roref) { ... }`) aliases $_ to a read-only cell
             let cur_pkg = self.cur().package;
-            let extract_const_sub = |e: &Expr, interner: &mut Interner, scalar_consts: &FxHashSet<(SymId, SymId)>| -> Option<String> {
+            let extract_const_sub = |e: &Expr, interner: &mut Interner, scalar_consts: &HashSet<(SymId, SymId)>| -> Option<String> {
                 let w = match &e.kind {
                     ExprKind::Bareword(w) => w.as_str(),
                     ExprKind::Call { callee, args, filehandle: None } if args.is_empty() => {
@@ -7386,7 +7412,7 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(cdst);
                 }
                 let end = self.cur().sub.ops.len() as u32;
-                let lctx = self.cur().loops.pop().unwrap();
+                let lctx = self.pop_loop()?;
                 self.finish_loop(lctx, end, cont_target);
                 self.pop_scope(line);
                 return Ok(());
@@ -7473,7 +7499,7 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(cdst);
                 }
                 let end = self.cur().sub.ops.len() as u32;
-                let lctx = self.cur().loops.pop().unwrap();
+                let lctx = self.pop_loop()?;
                 self.finish_loop(lctx, end, cont_target);
                 self.pop_scope(line);
                 return Ok(());
@@ -7543,7 +7569,7 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(cdst);
                 }
                 let end = self.cur().sub.ops.len() as u32;
-                let lctx = self.cur().loops.pop().unwrap();
+                let lctx = self.pop_loop()?;
                 self.finish_loop(lctx, end, cont_target);
                 self.pop_scope(line);
                 return Ok(());
@@ -7617,7 +7643,7 @@ impl<'a> Compiler<'a> {
                             self.cur().free_to(cdst);
                         }
                         let end = self.cur().sub.ops.len() as u32;
-                        let lctx = self.cur().loops.pop().unwrap();
+                        let lctx = self.pop_loop()?;
                         self.finish_loop(lctx, end, cont_target);
                         self.pop_scope(line);
                         return Ok(());
@@ -7680,7 +7706,7 @@ impl<'a> Compiler<'a> {
                             line,
                         );
                         let end = self.cur().sub.ops.len() as u32;
-                        let lctx = self.cur().loops.pop().unwrap();
+                        let lctx = self.pop_loop()?;
                         self.finish_loop(lctx, end, cont_target);
                         self.cur().free_to(limit_reg);
                         self.pop_scope(line);
@@ -7955,7 +7981,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if let ExprKind::List(items) = &list.kind {
-            let mut seen = FxHashSet::default();
+            let mut seen = HashSet::new();
             for it in items {
                 if let ExprKind::Var { sigil: VarSigil::Array, name: aname } = &it.kind {
                     if aname != "_" && seen.insert(aname.clone()) && body.iter().any(|s| stmt_assigns_array(s, aname)) {
@@ -8447,7 +8473,7 @@ impl<'a> Compiler<'a> {
         self.cur().sub.emit(Op::Jump { target: iter_start }, line);
 
         let end = self.cur().sub.ops.len() as u32;
-        let lctx = self.cur().loops.pop().unwrap();
+        let lctx = self.pop_loop()?;
         self.finish_loop(lctx, end, cont_target);
         if let Some((res, sr)) = saved_global_reg {
             if let VarResolution::Local(lr, true) = res {
@@ -9346,8 +9372,8 @@ impl<'a> Compiler<'a> {
         } else {
             self.push_scope();
             let depth = self.cur().scope_depth;
-            let mut binds: FxHashMap<usize, (String, String)> = FxHashMap::default();
-            let mut lexsub_binds: FxHashMap<(SymId, SymId), String> = FxHashMap::default();
+            let mut binds: HashMap<usize, (String, String)> = HashMap::new();
+            let mut lexsub_binds: HashMap<(SymId, SymId), String> = HashMap::new();
             let mut temp_regs: Vec<Reg> = Vec::with_capacity(own_states.len() * 2 + own_lexsubs.len());
             for (ptr, sigil, name) in own_states {
                 let uid = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
@@ -9493,8 +9519,16 @@ impl<'a> Compiler<'a> {
             self.compile_block_stmts(stmts, ctx, dst, true)?;
         }
         self.cur().sub.emit(Op::PopTry, line);
-        let (_, ret_jmps) = self.cur().eval_returns.pop().unwrap();
-        let loop_exits = self.cur().eval_loop_exits.pop().unwrap();
+        let (_, ret_jmps) = self
+            .cur()
+            .eval_returns
+            .pop()
+            .ok_or_else(|| "Internal compiler error: empty eval_returns stack".to_owned())?;
+        let loop_exits = self
+            .cur()
+            .eval_loop_exits
+            .pop()
+            .ok_or_else(|| "Internal compiler error: empty eval_loop_exits stack".to_owned())?;
         let after = self.cur().sub.ops.len() as u32;
         for (j, r) in ret_jmps {
             let _ = r;
@@ -11652,8 +11686,7 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<(), String> {
-        if !self.cur().eval_returns.is_empty() {
-            let eval_depth = self.cur().eval_returns.last().unwrap().0;
+        if let Some(eval_depth) = self.cur().eval_returns.last().map(|e| e.0) {
             if let Some(v) = val {
                 self.compile_expr(v, Context::Scalar, dst)?;
             } else {
@@ -11662,7 +11695,9 @@ impl<'a> Compiler<'a> {
             self.emit_scope_clears_down_to(eval_depth, line);
             self.cur().sub.emit(Op::PopTry, line);
             let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-            self.cur().eval_returns.last_mut().unwrap().1.push((j, dst));
+            if let Some(entry) = self.cur().eval_returns.last_mut() {
+                entry.1.push((j, dst));
+            }
             return Ok(());
         }
         if let Some(v) = val {
@@ -11772,7 +11807,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn cur_ref(&self) -> &FuncCompiler {
-        self.stack.last().unwrap()
+        self.stack
+            .last()
+            .expect("compiler function stack must be non-empty")
     }
 
     #[inline(never)]
@@ -12627,7 +12664,12 @@ impl<'a> Compiler<'a> {
                         return Err(format!("Can't use global ${} in \"my\"\n", name));
                     }
                     if self.is_top_phase_lexical(sigil, &name) {
-                        let &(pkg, sym) = self.phase_lexicals.get(&(sigil, name.clone())).unwrap();
+                        let &(pkg, sym) = self
+                            .phase_lexicals
+                            .get(&(sigil, name.clone()))
+                            .ok_or_else(|| {
+                                "Internal compiler error: missing phase lexical binding".to_owned()
+                            })?;
                         if sigil == VarSigil::Scalar {
                             self.cur().sub.emit(
                                 Op::LoadGlobal {
@@ -12703,7 +12745,10 @@ impl<'a> Compiler<'a> {
                         ));
                         let up_idx = self
                             .resolve_upvalue(self.stack.len() - 1, sigil, &val_alias)
-                            .unwrap();
+                            .ok_or_else(|| {
+                                "Internal compiler error: unresolved closure state upvalue"
+                                    .to_owned()
+                            })?;
                         if sigil == VarSigil::Scalar {
                             self.cur().sub.emit(Op::LoadUpval { dst, idx: up_idx }, line);
                         } else {
@@ -12922,7 +12967,9 @@ impl<'a> Compiler<'a> {
                 ));
             }
             _ if kind == DeclKind::Local && local_slice_parts(target).is_some() => {
-                let (slice_t, indices, is_hash) = local_slice_parts(target).unwrap();
+                let Some((slice_t, indices, is_hash)) = local_slice_parts(target) else {
+                    return Err("Internal compiler error: missing local slice parts".to_owned());
+                };
                 let tr = self.cur().alloc_reg();
                 self.compile_slice_target(slice_t, is_hash, true, tr, line)?;
                 self.compile_list_args(std::slice::from_ref(indices), line)?;
@@ -14120,7 +14167,9 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> bool {
-        let (qpkg_s, qshort_s) = w.rsplit_once("::").unwrap();
+        let Some((qpkg_s, qshort_s)) = w.rsplit_once("::") else {
+            return false;
+        };
         let qpkg = self.interner.intern(qpkg_s);
         let qsym = self.interner.intern(qshort_s);
         if self.sub_protos.contains_key(&(qpkg, qsym))
@@ -15529,7 +15578,9 @@ impl<'a> Compiler<'a> {
                     continue;
                 }
             }
-            let ch = pat[i..].chars().next().unwrap();
+            let Some(ch) = pat[i..].chars().next() else {
+                break;
+            };
             lit.push(ch);
             i += ch.len_utf8();
         }
@@ -16871,8 +16922,16 @@ impl<'a> Compiler<'a> {
                     return Err(format!("Can't use global ${} in \"state\"\n", name));
                 }
                 if let Some((val_alias, init_alias)) = self.cur().closure_state_binds.get(&t_ptr).cloned() {
-                    let val_up = self.resolve_upvalue(self.stack.len() - 1, VarSigil::Scalar, &val_alias).unwrap();
-                    let init_up = self.resolve_upvalue(self.stack.len() - 1, VarSigil::Scalar, &init_alias).unwrap();
+                    let val_up = self
+                        .resolve_upvalue(self.stack.len() - 1, VarSigil::Scalar, &val_alias)
+                        .ok_or_else(|| {
+                            "Internal compiler error: unresolved state scalar upvalue".to_owned()
+                        })?;
+                    let init_up = self
+                        .resolve_upvalue(self.stack.len() - 1, VarSigil::Scalar, &init_alias)
+                        .ok_or_else(|| {
+                            "Internal compiler error: unresolved state init upvalue".to_owned()
+                        })?;
                     let init_r = self.cur().alloc_reg();
                     self.cur().sub.emit(Op::LoadUpval { dst: init_r, idx: init_up }, line);
                     let skip_j = self.cur().sub.emit(Op::JumpIfTrue { cond: init_r, target: 0 }, line);
@@ -16986,8 +17045,16 @@ impl<'a> Compiler<'a> {
                         d,
                         seq,
                     ));
-                    let val_up = self.resolve_upvalue(self.stack.len() - 1, *sig, &val_alias).unwrap();
-                    let init_up = self.resolve_upvalue(self.stack.len() - 1, VarSigil::Scalar, &init_alias).unwrap();
+                    let val_up = self
+                        .resolve_upvalue(self.stack.len() - 1, *sig, &val_alias)
+                        .ok_or_else(|| {
+                            "Internal compiler error: unresolved state container upvalue".to_owned()
+                        })?;
+                    let init_up = self
+                        .resolve_upvalue(self.stack.len() - 1, VarSigil::Scalar, &init_alias)
+                        .ok_or_else(|| {
+                            "Internal compiler error: unresolved state init upvalue".to_owned()
+                        })?;
                     let init_r = self.cur().alloc_reg();
                     self.cur().sub.emit(Op::LoadUpval { dst: init_r, idx: init_up }, line);
                     let skip_j = self.cur().sub.emit(Op::JumpIfTrue { cond: init_r, target: 0 }, line);
@@ -17083,7 +17150,11 @@ impl<'a> Compiler<'a> {
                     .get(&t_ptr)
                     .map(|(_, ia)| ia.clone());
                 if let Some(init_alias) = cstate_list_init {
-                    let init_up = self.resolve_upvalue(self.stack.len() - 1, VarSigil::Scalar, &init_alias).unwrap();
+                    let init_up = self
+                        .resolve_upvalue(self.stack.len() - 1, VarSigil::Scalar, &init_alias)
+                        .ok_or_else(|| {
+                            "Internal compiler error: unresolved state list init upvalue".to_owned()
+                        })?;
                     let init_r = self.cur().alloc_reg();
                     self.cur().sub.emit(Op::LoadUpval { dst: init_r, idx: init_up }, line);
                     let skip_j = self.cur().sub.emit(Op::JumpIfTrue { cond: init_r, target: 0 }, line);
@@ -18098,7 +18169,7 @@ impl<'a> Compiler<'a> {
             return self.assign_list_targets_with_repeat(items, line);
         }
         let pre_mark = self.cur().next_reg;
-        let mut pre_derefs: FxHashMap<usize, Reg> = FxHashMap::default();
+        let mut pre_derefs: HashMap<usize, Reg> = HashMap::new();
         if items
             .iter()
             .any(|it| matches!(it.kind, ExprKind::Deref { sigil: VarSigil::Scalar, .. } | ExprKind::List(_)))
@@ -18122,7 +18193,7 @@ impl<'a> Compiler<'a> {
     fn pre_eval_list_assign_scalar_derefs(
         &mut self,
         items: &[Expr],
-        pre_derefs: &mut FxHashMap<usize, Reg>,
+        pre_derefs: &mut HashMap<usize, Reg>,
         _line: u32,
     ) -> Result<(), String> {
         // Pre-evaluate `$$sref` target references before any earlier LHS scalar (e.g. `($sref, $$sref) = (2, 3)`) overwrites them.
@@ -18161,7 +18232,7 @@ impl<'a> Compiler<'a> {
         items: &[Expr],
         idx: &mut u16,
         tail_consumed: &mut bool,
-        pre_derefs: &FxHashMap<usize, Reg>,
+        pre_derefs: &HashMap<usize, Reg>,
         line: u32,
     ) -> Result<(), String> {
         for it in items {
@@ -18463,7 +18534,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), String> {
         match &expr.kind {
             ExprKind::List(items) if !items.is_empty() => {
-                let (last, init) = items.split_last().unwrap();
+                let Some((last, init)) = items.split_last() else {
+                    return Ok(());
+                };
                 for it in init {
                     let tr = self.cur().alloc_reg();
                     self.compile_expr(it, Context::Void, tr)?;
@@ -18957,7 +19030,7 @@ impl<'a> Compiler<'a> {
         self.cur().sub.patch_jump(j_rval, pc_rval);
         self.compile_expr(e, Context::Scalar, dst)?;
         self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: false }, eline);
-        let mut fc = self.stack.pop().unwrap();
+        let mut fc = self.pop_func()?;
         fc.patch_gotos();
         shrink_compiled_sub(&mut fc.sub);
         self.subs[fid as usize] = fc.sub;
@@ -20276,7 +20349,7 @@ impl<'a> Compiler<'a> {
                 let eline = body.last().map(|s| s.line).unwrap_or(0);
                 self.emit_lvalue_empty_return(dst, eline, true);
                 let _ = is_anon;
-                let mut fc = self.stack.pop().unwrap();
+                let mut fc = self.pop_func()?;
                 fc.patch_gotos();
                 shrink_compiled_sub(&mut fc.sub);
                 self.subs[fid as usize] = fc.sub;
@@ -20331,7 +20404,7 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(tail_dst);
                 }
                 let _ = is_anon;
-                let mut fc = self.stack.pop().unwrap();
+                let mut fc = self.pop_func()?;
                 fc.patch_gotos();
                 shrink_compiled_sub(&mut fc.sub);
                 self.subs[fid as usize] = fc.sub;
@@ -20868,7 +20941,9 @@ impl<'a> Compiler<'a> {
             },
             line,
         );
-        let mut fc = self.stack.pop().unwrap();
+        let Some(mut fc) = self.stack.pop() else {
+            return;
+        };
         fc.patch_gotos();
         shrink_compiled_sub(&mut fc.sub);
         self.subs[fid as usize] = fc.sub;
@@ -20904,7 +20979,9 @@ impl<'a> Compiler<'a> {
             },
             line,
         );
-        let mut fc = self.stack.pop().unwrap();
+        let Some(mut fc) = self.stack.pop() else {
+            return;
+        };
         fc.patch_gotos();
         shrink_compiled_sub(&mut fc.sub);
         self.subs[fid as usize] = fc.sub;
@@ -21077,7 +21154,7 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let mut pre_hash_keys: FxHashMap<usize, Reg> = FxHashMap::default();
+        let mut pre_hash_keys: HashMap<usize, Reg> = HashMap::new();
         if as_lvalue
             && items.iter().any(|it| {
                 matches!(
@@ -21108,7 +21185,7 @@ impl<'a> Compiler<'a> {
     fn pre_collect_hash_keys_cold(
         &mut self,
         items: &[Expr],
-        out: &mut FxHashMap<usize, Reg>,
+        out: &mut HashMap<usize, Reg>,
         line: u32,
     ) {
         for it in items {
@@ -21153,7 +21230,7 @@ impl<'a> Compiler<'a> {
         items: &[Expr],
         as_lvalue: bool,
         rhs_saved: Option<Reg>,
-        pre_hash_keys: &FxHashMap<usize, Reg>,
+        pre_hash_keys: &HashMap<usize, Reg>,
         idx: &mut u16,
         line: u32,
     ) -> Result<(), String> {
@@ -21450,7 +21527,7 @@ impl<'a> Compiler<'a> {
                     None
                 };
                 self.assign_list_targets(items, line)?;
-                let mut pre_hash_keys: FxHashMap<usize, Reg> = FxHashMap::default();
+                let mut pre_hash_keys: HashMap<usize, Reg> = HashMap::new();
                 self.pre_collect_hash_keys_cold(items, &mut pre_hash_keys, line);
                 self.cur().sub.emit(Op::ClearList, line);
                 if has_undef {
@@ -22036,9 +22113,11 @@ impl<'a> Compiler<'a> {
         match &target.kind {
             ExprKind::Deref { sigil: VarSigil::Scalar, operand } => {
                 let tail_lv_call: Option<(&[Expr], &Expr)> = match &operand.kind {
-                    ExprKind::List(items) if !items.is_empty() && self.expr_is_callable_lvalue_lhs(items.last().unwrap()) && self.expr_known_non_lvalue_sub_call(items.last().unwrap()).is_none() => {
-                        Some((&items[..items.len() - 1], items.last().unwrap()))
-                    }
+                    ExprKind::List(items) => items.split_last().and_then(|(last, init)| {
+                        (self.expr_is_callable_lvalue_lhs(last)
+                            && self.expr_known_non_lvalue_sub_call(last).is_none())
+                        .then_some((init, last))
+                    }),
                     ExprKind::Binary { op: BinOp::Comma, lhs, rhs } if self.expr_is_callable_lvalue_lhs(rhs) && self.expr_known_non_lvalue_sub_call(rhs).is_none() => {
                         Some((std::slice::from_ref(lhs.as_ref()), rhs.as_ref()))
                     }
@@ -22229,7 +22308,9 @@ impl<'a> Compiler<'a> {
                 );
             }
             ExprKind::List(items) if !items.is_empty() => {
-                self.compile_assign_target(items.last().unwrap(), src, line)?;
+                if let Some(last) = items.last() {
+                    self.compile_assign_target(last, src, line)?;
+                }
             }
             ExprKind::Ternary { cond, then_expr, else_expr } => {
                 let c = self.cur().alloc_reg();
@@ -22642,7 +22723,7 @@ impl<'a> Compiler<'a> {
     #[cold]
     #[inline(never)]
     fn ensure_re_eval_outer_env_cold(&mut self) {
-        let mut seen: FxHashSet<(VarSigil, String)> = FxHashSet::default();
+        let mut seen: HashSet<(VarSigil, String)> = HashSet::new();
         for existing in &self.cur().sub.eval_envs {
             for d in existing {
                 let s = match d.sigil {
@@ -22664,7 +22745,7 @@ impl<'a> Compiler<'a> {
     #[inline(never)]
     fn collect_outer_eval_env_descs(
         &mut self,
-        seen: &mut FxHashSet<(VarSigil, String)>,
+        seen: &mut HashSet<(VarSigil, String)>,
         env_descs: &mut Vec<EvalLocalDesc>,
     ) {
         for &(sigil, ref name, vsym, _, _, _) in self.cur().state_vars.iter().rev() {
@@ -22888,7 +22969,7 @@ impl<'a> Compiler<'a> {
                 let sr = self.cur().alloc_reg();
                 self.compile_expr(src_expr, Context::Scalar, sr)?;
                 let mut env_descs: Vec<EvalLocalDesc> = Vec::new();
-                let mut seen: FxHashSet<(VarSigil, String)> = FxHashSet::default();
+                let mut seen: HashSet<(VarSigil, String)> = HashSet::new();
                 for loc in self.cur().locals.iter().rev() {
                     if loc.name.is_empty() || loc.name == "_" {
                         continue;
@@ -26697,7 +26778,7 @@ impl<'a> Compiler<'a> {
                     } else {
                         None
                     };
-                    let mut pre_hash_keys: FxHashMap<usize, Reg> = FxHashMap::default();
+                    let mut pre_hash_keys: HashMap<usize, Reg> = HashMap::new();
                     self.pre_collect_hash_keys_cold(lhs_items, &mut pre_hash_keys, line);
                     self.cur().sub.emit(Op::ClearList, line);
                     self.cur().sub.emit(Op::ArrayToList { arr: saved }, line);
@@ -27893,7 +27974,7 @@ fn is_always_global_var(sigil: VarSigil, name: &str) -> bool {
 /// Pre-scan AST to find which lexical scalar variables are captured by inner `sub { ... }`.
 /// Only captured variables are boxed into `ScalarCell`; all others stay in flat unboxed registers!
 #[inline(never)]
-fn mark_scalar_cell_lvalue(expr: &Expr, captured: &mut FxHashSet<(VarSigil, String)>) {
+fn mark_scalar_cell_lvalue(expr: &Expr, captured: &mut HashSet<(VarSigil, String)>) {
     match &expr.kind {
         ExprKind::Decl { target, .. } => mark_scalar_cell_lvalue(target, captured),
         ExprKind::Binary { op: BinOp::Assign, lhs, .. } => mark_scalar_cell_lvalue(lhs, captured),
@@ -27918,15 +27999,15 @@ fn mark_scalar_cell_lvalue(expr: &Expr, captured: &mut FxHashSet<(VarSigil, Stri
         _ => {}
     }
 }
-fn collect_captured_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> {
+fn collect_captured_in_stmts(stmts: &[Stmt]) -> HashSet<(VarSigil, String)> {
     collect_captured_in_stmts_with_re_eval(stmts, false)
 }
 
 fn collect_captured_in_stmts_with_re_eval(
     stmts: &[Stmt],
     re_eval_active: bool,
-) -> FxHashSet<(VarSigil, String)> {
-    let mut captured = FxHashSet::default();
+) -> HashSet<(VarSigil, String)> {
+    let mut captured = HashSet::new();
     let mut has_eval_str = false;
     for s in stmts {
         scan_stmt_for_closures(s, &mut captured);
@@ -28181,7 +28262,7 @@ fn expr_has_eval_str(e: &Expr) -> bool {
 }
 
 #[inline(never)]
-fn collect_scalar_decls_stmt(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>) {
+fn collect_scalar_decls_stmt(s: &Stmt, captured: &mut HashSet<(VarSigil, String)>) {
     match &s.kind {
         StmtKind::Expr(e) => collect_scalar_decls_expr(e, captured),
         StmtKind::Block(bs) => { for st in bs { collect_scalar_decls_stmt(st, captured); } }
@@ -28244,7 +28325,7 @@ fn collect_scalar_decls_stmt(s: &Stmt, captured: &mut FxHashSet<(VarSigil, Strin
 }
 
 #[inline(never)]
-fn collect_scalar_decls_expr(e: &Expr, captured: &mut FxHashSet<(VarSigil, String)>) {
+fn collect_scalar_decls_expr(e: &Expr, captured: &mut HashSet<(VarSigil, String)>) {
     match &e.kind {
         ExprKind::Decl { kind: DeclKind::My | DeclKind::State, target } => mark_scalar_cell_lvalue(target, captured),
         ExprKind::Binary { lhs, rhs, .. } => { collect_scalar_decls_expr(lhs, captured); collect_scalar_decls_expr(rhs, captured); }
@@ -28604,7 +28685,7 @@ fn push_decl_target_bound(e: &Expr, bound: &mut Vec<(VarSigil, String)>) {
     }
 }
 
-fn scan_stmt_for_closures(s: &Stmt, captured: &mut FxHashSet<(VarSigil, String)>) {
+fn scan_stmt_for_closures(s: &Stmt, captured: &mut HashSet<(VarSigil, String)>) {
     match &s.kind {
         StmtKind::Empty => {}
         StmtKind::Expr(e) => {
@@ -28802,7 +28883,7 @@ fn scan_stmt_refs(
     s: &Stmt,
     use_bound: bool,
     bound: &mut Vec<(VarSigil, String)>,
-    captured: &mut FxHashSet<(VarSigil, String)>,
+    captured: &mut HashSet<(VarSigil, String)>,
 ) {
     match &s.kind {
         StmtKind::Expr(e) => scan_expr_for_closures(e, true, use_bound, bound, captured),
@@ -28900,7 +28981,7 @@ fn scan_re_code_blocks_for_closures(
     inside: bool,
     use_bound: bool,
     bound: &mut Vec<(VarSigil, String)>,
-    captured: &mut FxHashSet<(VarSigil, String)>,
+    captured: &mut HashSet<(VarSigil, String)>,
 ) {
     for cb in code_blocks {
         let sub_bound = if inside {
@@ -28930,7 +29011,7 @@ fn scan_expr_for_closures(
     inside: bool,
     use_bound: bool,
     bound: &mut Vec<(VarSigil, String)>,
-    captured: &mut FxHashSet<(VarSigil, String)>,
+    captured: &mut HashSet<(VarSigil, String)>,
 ) {
     match &e.kind {
         ExprKind::AnonSub { body, .. } => {
@@ -30691,9 +30772,9 @@ fn expr_contains_local_in_scope(e: &Expr) -> bool {
 
 fn collect_top_my_decls(stmts: &[Stmt]) -> (Vec<(VarSigil, String)>, usize) {
     let mut out = Vec::new();
-    let mut seen = FxHashSet::default();
+    let mut seen = HashSet::new();
     let mut first_my_idx = stmts.len();
-    fn add_target(e: &Expr, out: &mut Vec<(VarSigil, String)>, seen: &mut FxHashSet<(VarSigil, String)>) {
+    fn add_target(e: &Expr, out: &mut Vec<(VarSigil, String)>, seen: &mut HashSet<(VarSigil, String)>) {
         match &e.kind {
             ExprKind::Var { sigil, name } if matches!(sigil, VarSigil::Scalar | VarSigil::Array | VarSigil::Hash) => {
                 if seen.insert((*sigil, name.clone())) {
@@ -30708,7 +30789,7 @@ fn collect_top_my_decls(stmts: &[Stmt]) -> (Vec<(VarSigil, String)>, usize) {
             _ => {}
         }
     }
-    fn scan_expr_my(e: &Expr, out: &mut Vec<(VarSigil, String)>, seen: &mut FxHashSet<(VarSigil, String)>) {
+    fn scan_expr_my(e: &Expr, out: &mut Vec<(VarSigil, String)>, seen: &mut HashSet<(VarSigil, String)>) {
         match &e.kind {
             ExprKind::Decl { kind: DeclKind::My, target } => add_target(target, out, seen),
             ExprKind::Binary { op: BinOp::Assign, lhs, rhs } => {
@@ -31400,14 +31481,14 @@ fn expr_may_have_phase_or_sub(e: &Expr) -> bool {
 }
 
 #[inline(never)]
-fn collect_phase_refs_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> {
-    let mut out = FxHashSet::default();
+fn collect_phase_refs_in_stmts(stmts: &[Stmt]) -> HashSet<(VarSigil, String)> {
+    let mut out = HashSet::new();
     #[inline(never)]
-    fn scan_e(e: &Expr, shadowed: &mut FxHashSet<(VarSigil, String)>, out: &mut FxHashSet<(VarSigil, String)>) {
+    fn scan_e(e: &Expr, shadowed: &mut HashSet<(VarSigil, String)>, out: &mut HashSet<(VarSigil, String)>) {
         match &e.kind {
             ExprKind::Decl { kind: DeclKind::My | DeclKind::State, target } => {
                 #[inline(never)]
-                fn mark_shadow(t: &Expr, shadowed: &mut FxHashSet<(VarSigil, String)>) {
+                fn mark_shadow(t: &Expr, shadowed: &mut HashSet<(VarSigil, String)>) {
                     match &t.kind {
                         ExprKind::Var { sigil, name } => { shadowed.insert((*sigil, name.clone())); }
                         ExprKind::List(xs) => { for x in xs { mark_shadow(x, shadowed); } }
@@ -31553,7 +31634,7 @@ fn collect_phase_refs_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> 
         }
     }
     #[inline(never)]
-    fn scan_s(s: &Stmt, shadowed: &mut FxHashSet<(VarSigil, String)>, out: &mut FxHashSet<(VarSigil, String)>) {
+    fn scan_s(s: &Stmt, shadowed: &mut HashSet<(VarSigil, String)>, out: &mut HashSet<(VarSigil, String)>) {
         match &s.kind {
             StmtKind::Expr(e) => scan_e(e, shadowed, out),
             StmtKind::Block(bs) | StmtKind::SubDef { body: bs, .. } | StmtKind::PhaseBlock { body: bs, .. } => {
@@ -31620,13 +31701,13 @@ fn collect_phase_refs_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> 
         }
     }
     #[inline(never)]
-    fn scan_bs(bs: &[Stmt], shadowed: &mut FxHashSet<(VarSigil, String)>, out: &mut FxHashSet<(VarSigil, String)>) {
+    fn scan_bs(bs: &[Stmt], shadowed: &mut HashSet<(VarSigil, String)>, out: &mut HashSet<(VarSigil, String)>) {
         for st in bs {
             scan_s(st, shadowed, out);
         }
     }
     #[inline(never)]
-    fn walk_expr_for_phase(e: &Expr, shadowed: &FxHashSet<(VarSigil, String)>, out: &mut FxHashSet<(VarSigil, String)>) {
+    fn walk_expr_for_phase(e: &Expr, shadowed: &HashSet<(VarSigil, String)>, out: &mut HashSet<(VarSigil, String)>) {
         match &e.kind {
             ExprKind::AnonSub { body, .. }
             | ExprKind::DoBlock(body)
@@ -31680,7 +31761,7 @@ fn collect_phase_refs_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> 
         }
     }
     #[inline(never)]
-    fn walk_for_phase(stmts: &[Stmt], shadowed: &mut FxHashSet<(VarSigil, String)>, out: &mut FxHashSet<(VarSigil, String)>) {
+    fn walk_for_phase(stmts: &[Stmt], shadowed: &mut HashSet<(VarSigil, String)>, out: &mut HashSet<(VarSigil, String)>) {
         for st in stmts {
             match &st.kind {
                 StmtKind::PhaseBlock { body, .. } | StmtKind::SubDef { body, .. } => {
@@ -31767,7 +31848,7 @@ fn collect_phase_refs_in_stmts(stmts: &[Stmt]) -> FxHashSet<(VarSigil, String)> 
             }
         }
     }
-    let mut root_sh = FxHashSet::default();
+    let mut root_sh = HashSet::new();
     walk_for_phase(stmts, &mut root_sh, &mut out);
     out
 }
@@ -32114,12 +32195,12 @@ fn collect_own_state_decls(stmts: &[Stmt]) -> Vec<(usize, VarSigil, String)> {
 }
 
 #[inline(never)]
-fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>, bool, bool) {
+fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, HashSet<String>, bool, bool) {
     #[inline(never)]
     fn walk_expr(
         e: &Expr,
         has_tie: &mut bool,
-        tied_vars: &mut FxHashSet<String>,
+        tied_vars: &mut HashSet<String>,
         has_concat_ov: &mut bool,
         has_qr_ov: &mut bool,
     ) {
@@ -32276,7 +32357,7 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
     fn walk_stmts(
         stmts: &[Stmt],
         has_tie: &mut bool,
-        tied_vars: &mut FxHashSet<String>,
+        tied_vars: &mut HashSet<String>,
         has_concat_ov: &mut bool,
         has_qr_ov: &mut bool,
     ) {
@@ -32352,7 +32433,7 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, FxHashSet<String>
         }
     }
     let mut has_tie = false;
-    let mut tied_vars = FxHashSet::default();
+    let mut tied_vars = HashSet::new();
     let mut has_concat_ov = false;
     let mut has_qr_ov = false;
     walk_stmts(stmts, &mut has_tie, &mut tied_vars, &mut has_concat_ov, &mut has_qr_ov);
@@ -32715,15 +32796,15 @@ impl Compiler<'_> {
         for (mod_name, args_opt) in &imports {
             self.register_use_imports(mod_name, args_opt.as_ref());
         }
-        for path in paths {
-            let content = std::fs::read_to_string(&path)
-                .or_else(|_| std::fs::read_to_string(format!("t/{}", path.trim_start_matches("./"))));
-            if let Ok(src) = content {
-                for (name, proto_opt) in extract_file_sub_protos(&src) {
-                    if let Some(proto) = proto_opt {
-                        let sym = self.interner.intern(&name);
-                        self.sub_protos.entry((pkg, sym)).or_insert_with(|| proto.clone());
-                        self.sub_protos.entry((SymId::MAIN, sym)).or_insert(proto);
+        if let Some(resolver) = self.begin_require_resolver {
+            for path in paths {
+                if let Some(src) = resolver(&path) {
+                    for (name, proto_opt) in extract_file_sub_protos(&src) {
+                        if let Some(proto) = proto_opt {
+                            let sym = self.interner.intern(&name);
+                            self.sub_protos.entry((pkg, sym)).or_insert_with(|| proto.clone());
+                            self.sub_protos.entry((SymId::MAIN, sym)).or_insert(proto);
+                        }
                     }
                 }
             }
@@ -33054,7 +33135,7 @@ impl Compiler<'_> {
     ) {
         let mut refs: Vec<(String, u32)> = Vec::new();
         collect_lexsub_refs_in_stmts(body, &mut refs);
-        let mut warned: FxHashSet<(SymId, SymId)> = FxHashSet::default();
+        let mut warned: HashSet<(SymId, SymId)> = HashSet::new();
         for (fq_name, ref_line) in refs {
             let (lpkg, lsym) = self.split_qualified(&fq_name);
             if let Some(&(decl_depth, _)) = self.lexsub_decl_site.get(&(lpkg, lsym)) {
@@ -33632,7 +33713,9 @@ fn shift_alt_branch_backrefs(pat: &str, cum_user_end: &[usize]) -> String {
             if b == b']' {
                 in_class = false;
             }
-            let ch = pat[i..].chars().next().unwrap();
+            let Some(ch) = pat[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -33690,13 +33773,18 @@ fn shift_alt_branch_backrefs(pat: &str, cum_user_end: &[usize]) -> String {
                     continue;
                 }
             }
-            let ch = pat[i + 1..].chars().next().unwrap();
+            let Some(ch) = pat[i + 1..].chars().next() else {
+                out.push('\\');
+                break;
+            };
             out.push('\\');
             out.push(ch);
             i += 1 + ch.len_utf8();
             continue;
         }
-        let ch = pat[i..].chars().next().unwrap();
+        let Some(ch) = pat[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -33898,8 +33986,8 @@ fn classify_const_optree_body<'a>(body: &'a [Stmt]) -> ConstOptreeKind<'a> {
     }
 }
 
-fn collect_const_lexical_status_in_stmts(stmts: &[Stmt]) -> FxHashMap<usize, ConstLexicalStatus> {
-    let mut out = FxHashMap::default();
+fn collect_const_lexical_status_in_stmts(stmts: &[Stmt]) -> HashMap<usize, ConstLexicalStatus> {
+    let mut out = HashMap::new();
     if !stmts_have_const_anon_candidate(stmts) {
         return out;
     }
@@ -33995,7 +34083,7 @@ fn expr_has_const_anon_candidate(e: &Expr) -> bool {
 fn analyze_const_anon_in_block<'a>(
     stmts: &'a [Stmt],
     scope_chain: &mut Vec<&'a [Stmt]>,
-    out: &mut FxHashMap<usize, ConstLexicalStatus>,
+    out: &mut HashMap<usize, ConstLexicalStatus>,
 ) {
     scope_chain.push(stmts);
     for s in stmts {
@@ -34009,7 +34097,7 @@ fn analyze_const_anon_in_block<'a>(
 fn analyze_const_anon_in_stmt<'a>(
     s: &'a Stmt,
     scope_chain: &mut Vec<&'a [Stmt]>,
-    out: &mut FxHashMap<usize, ConstLexicalStatus>,
+    out: &mut HashMap<usize, ConstLexicalStatus>,
 ) {
     match &s.kind {
         StmtKind::Expr(e) => analyze_const_anon_in_expr(e, scope_chain, out),
@@ -34077,7 +34165,7 @@ fn analyze_const_anon_in_stmt<'a>(
 fn analyze_const_anon_in_expr<'a>(
     e: &'a Expr,
     scope_chain: &mut Vec<&'a [Stmt]>,
-    out: &mut FxHashMap<usize, ConstLexicalStatus>,
+    out: &mut HashMap<usize, ConstLexicalStatus>,
 ) {
     match &e.kind {
         ExprKind::AnonSub { proto, body } if proto.as_deref() == Some("") => {
@@ -34283,7 +34371,7 @@ fn scan_expr_for_const_lex(e: &Expr, st: &mut ConstLexScanState<'_>) {
     }
     match &e.kind {
         ExprKind::AnonSub { body, .. } => {
-            let mut sub_caps = FxHashSet::default();
+            let mut sub_caps = HashSet::new();
             let mut bound = Vec::new();
             for s in body {
                 scan_stmt_refs(s, true, &mut bound, &mut sub_caps);
@@ -34347,7 +34435,7 @@ fn scan_expr_for_const_lex(e: &Expr, st: &mut ConstLexScanState<'_>) {
             scan_expr_for_const_lex(operand, st);
         }
         ExprKind::Unary { op: UnOp::Ref, operand } => {
-            let mut ref_caps = FxHashSet::default();
+            let mut ref_caps = HashSet::new();
             mark_scalar_cell_lvalue(operand, &mut ref_caps);
             if ref_caps.contains(&(VarSigil::Scalar, st.vname.to_owned())) {
                 if !st.reached_anon {
@@ -34789,7 +34877,9 @@ fn fold_const_repost_verbs(regex: &RegexLit) -> Option<RegexLit> {
                 }
             }
         }
-        let ch = pat[i..].chars().next().unwrap();
+        let Some(ch) = pat[i..].chars().next() else {
+            break;
+        };
         new_pat.push(ch);
         i += ch.len_utf8();
     }
@@ -35411,13 +35501,19 @@ mod re_code_tests {
         };
 
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
         for rel in [
             "benchmarks/classics/10_nbody_solar_sim.pl",
             "benchmarks/classics/15_json_parser_and_query.pl",
             "benchmarks/classics/16_sudoku_solver.pl",
         ] {
-            let src = std::fs::read_to_string(repo_root.join(rel)).expect("read benchmark");
+            let src = String::from_utf8(
+                std::fs::read(repo_root.join(rel)).expect("read benchmark"),
+            )
+            .expect("utf8 benchmark");
             let prog = crate::parser::Parser::parse_source(&src).expect("parse benchmark");
             let mut interner = Interner::new();
             let compiled = Compiler::new(&mut interner, rel)

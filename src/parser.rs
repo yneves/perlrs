@@ -1,4 +1,4 @@
-use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::lexer::{Lexer, RawInterpPart, Token, TokenKind};
 
@@ -34,19 +34,6 @@ pub fn extract_file_sub_protos(src: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-static HAS_REGEX_CODE_SUBS: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    /// Maps exact `(?{...})` code snippets extracted from regex literals to the
-    /// relevant outer-scope declared subs/protos so `compiler.rs`'s `Parser::parse_source(code)`
-    /// inherits outer sub declarations and prototypes.
-    static REGEX_CODE_SUBS: RefCell<FxHashMap<String, Vec<(String, Option<String>)>>> =
-        RefCell::new(FxHashMap::default());
-}
-
 #[derive(Clone, Debug)]
 struct LexSubEntry {
     fq_name: String,
@@ -56,13 +43,13 @@ struct LexSubEntry {
     decl_anon_depth: u32,
 }
 
-pub struct Parser {
+pub struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     data_section: Option<String>,
-    declared_subs: FxHashSet<String>,
-    sub_protos: FxHashMap<String, String>,
-    lex_subs: FxHashMap<String, LexSubEntry>,
+    declared_subs: HashSet<String>,
+    sub_protos: HashMap<String, String>,
+    lex_subs: HashMap<String, LexSubEntry>,
     current_package: String,
     current_file: String,
     expr_depth: usize,
@@ -92,37 +79,46 @@ pub struct Parser {
     utf8_mode: bool,
     anon_sub_depth: u32,
     has_line_file_directive: bool,
-    defined_formats: FxHashSet<String>,
-    declared_packages: FxHashSet<String>,
+    defined_formats: HashSet<String>,
+    declared_packages: HashSet<String>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
-    typed_var_types: FxHashMap<String, (String, usize)>,
+    typed_var_types: HashMap<String, (String, usize)>,
     begin_count: usize,
     pending_begin_stmts: Vec<Stmt>,
     pending_after_stmts: Vec<Stmt>,
     lex_warnings: Vec<(u32, String)>,
     deferred_errors: Vec<(u32, String)>,
-    lexical_scalars: FxHashSet<String>,
-    lexical_hashes: FxHashSet<String>,
-    lexical_arrays: FxHashSet<String>,
+    lexical_scalars: HashSet<String>,
+    lexical_hashes: HashSet<String>,
+    lexical_arrays: HashSet<String>,
     has_non_pragma_import: bool,
     in_eval: bool,
     pending_use_modules: Vec<(String, u32)>,
     percent_hash_lines: Vec<u32>,
-    raw_sub_protos: FxHashMap<(u32, String), std::collections::VecDeque<String>>,
+    raw_sub_protos: HashMap<(u32, String), std::collections::VecDeque<String>>,
     has_use_overload: bool,
+    begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
 }
 
-impl Parser {
+impl Parser<'static> {
     pub fn parse_source(source: &str) -> Result<Program, String> {
         Self::parse_source_with_subs(source, &[])
     }
 
+    pub fn parse_source_with_resolver(
+        source: &str,
+        begin_require_resolver: Option<&dyn Fn(&str) -> Option<String>>,
+    ) -> Result<Program, String> {
+        Parser::parse_source_core(source, &[], false, false, begin_require_resolver)
+            .map_err(|(e, _)| e)
+    }
+
     pub fn parse_source_partial(source: &str) -> Result<Program, (String, Vec<Stmt>)> {
-        Self::parse_source_core(source, &[], false, false)
+        Parser::parse_source_core(source, &[], false, false, None)
     }
 
     pub fn parse_source_with_subs(source: &str, extra_subs: &[String]) -> Result<Program, String> {
-        Self::parse_source_core(source, extra_subs, false, false).map_err(|(e, _)| e)
+        Parser::parse_source_core(source, extra_subs, false, false, None).map_err(|(e, _)| e)
     }
 
     pub fn parse_source_with_subs_utf8(
@@ -130,14 +126,22 @@ impl Parser {
         extra_subs: &[String],
         utf8_mode: bool,
     ) -> Result<Program, String> {
-        Self::parse_source_core(source, extra_subs, utf8_mode, true).map_err(|(e, _)| e)
+        Parser::parse_source_core(source, extra_subs, utf8_mode, true, None).map_err(|(e, _)| e)
     }
 
+    #[inline(never)]
+    pub fn parse_expr_source(source: &str) -> Result<Expr, String> {
+        Parser::<'static>::parse_expr_source_inner(source)
+    }
+}
+
+impl<'a> Parser<'a> {
     fn parse_source_core(
         source: &str,
         extra_subs: &[String],
         utf8_mode: bool,
         in_eval: bool,
+        begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
     ) -> Result<Program, (String, Vec<Stmt>)> {
         let normalized_src = if source.contains("format")
             && (source.contains('\'') || source.contains("::"))
@@ -164,7 +168,7 @@ impl Parser {
                 lex_warnings.push((l, w));
             }
         }
-        let mut declared_subs = FxHashSet::default();
+        let mut declared_subs = HashSet::new();
         if source.contains("utf8::") {
             for s in [
                 "utf8::encode",
@@ -215,26 +219,14 @@ impl Parser {
                 declared_subs.insert(format!("main::{}", short));
             }
         }
-        let mut sub_protos = FxHashMap::default();
-        if extra_subs.is_empty() && HAS_REGEX_CODE_SUBS.load(Ordering::Relaxed) {
-            REGEX_CODE_SUBS.with(|cell| {
-                if let Some(entries) = cell.borrow().get(source) {
-                    for (name, proto) in entries {
-                        declared_subs.insert(name.clone());
-                        if let Some(p) = proto {
-                            sub_protos.insert(name.clone(), p.clone());
-                        }
-                    }
-                }
-            });
-        }
+        let sub_protos = HashMap::new();
         let mut parser = Self {
             tokens,
             pos: 0,
             data_section,
             declared_subs,
             sub_protos,
-            lex_subs: FxHashMap::default(),
+            lex_subs: HashMap::new(),
             current_package: "main".to_owned(),
             current_file: "-".to_owned(),
             expr_depth: 0,
@@ -264,24 +256,25 @@ impl Parser {
             utf8_mode,
             anon_sub_depth: 0,
             has_line_file_directive: false,
-            defined_formats: FxHashSet::default(),
-            declared_packages: FxHashSet::default(),
+            defined_formats: HashSet::new(),
+            declared_packages: HashSet::new(),
             typed_my_classes: Vec::new(),
-            typed_var_types: FxHashMap::default(),
+            typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings,
             deferred_errors,
-            lexical_scalars: FxHashSet::default(),
-            lexical_hashes: FxHashSet::default(),
-            lexical_arrays: FxHashSet::default(),
+            lexical_scalars: HashSet::new(),
+            lexical_hashes: HashSet::new(),
+            lexical_arrays: HashSet::new(),
             has_non_pragma_import: false,
             in_eval,
             pending_use_modules: Vec::new(),
             percent_hash_lines,
-            raw_sub_protos: FxHashMap::default(),
+            raw_sub_protos: HashMap::new(),
             has_use_overload: false,
+            begin_require_resolver,
         };
         let mut has_format = false;
         let mut has_tie_or_overload = false;
@@ -418,15 +411,15 @@ impl Parser {
     }
 
     #[inline(never)]
-    pub fn parse_expr_source(source: &str) -> Result<Expr, String> {
+    fn parse_expr_source_inner(source: &str) -> Result<Expr, String> {
         let (tokens, data_section) = Lexer::new(source).tokenize_all()?;
         let mut parser = Self {
             tokens,
             pos: 0,
             data_section,
-            declared_subs: FxHashSet::default(),
-            sub_protos: FxHashMap::default(),
-            lex_subs: FxHashMap::default(),
+            declared_subs: HashSet::new(),
+            sub_protos: HashMap::new(),
+            lex_subs: HashMap::new(),
             current_package: "main".to_owned(),
             current_file: "-".to_owned(),
             expr_depth: 0,
@@ -456,24 +449,25 @@ impl Parser {
             utf8_mode: false,
             anon_sub_depth: 0,
             has_line_file_directive: false,
-            defined_formats: FxHashSet::default(),
-            declared_packages: FxHashSet::default(),
+            defined_formats: HashSet::new(),
+            declared_packages: HashSet::new(),
             typed_my_classes: Vec::new(),
-            typed_var_types: FxHashMap::default(),
+            typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
-            lexical_scalars: FxHashSet::default(),
-            lexical_hashes: FxHashSet::default(),
-            lexical_arrays: FxHashSet::default(),
+            lexical_scalars: HashSet::new(),
+            lexical_hashes: HashSet::new(),
+            lexical_arrays: HashSet::new(),
             has_non_pragma_import: false,
             in_eval: false,
             pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
-            raw_sub_protos: FxHashMap::default(),
+            raw_sub_protos: HashMap::new(),
             has_use_overload: false,
+            begin_require_resolver: None,
         };
         let expr = parser.parse_expr(0)?;
         if !parser.deferred_errors.is_empty() {
@@ -531,7 +525,7 @@ impl Parser {
         }
     }
 
-    fn expect(&mut self, kind: &TokenKind, msg: &str) -> Result<Token, String> {
+    fn expect_token(&mut self, kind: &TokenKind, msg: &str) -> Result<Token, String> {
         if self.at(kind) {
             Ok(self.bump())
         } else if self.at(&TokenKind::Eof) && matches!(kind, TokenKind::RBrace | TokenKind::RBracket) {
@@ -841,7 +835,7 @@ impl Parser {
         let saved_re_default_charset = self.re_default_charset;
         let saved_re_debug_parse = self.re_debug_parse;
         let res = (|| {
-            self.expect(&TokenKind::LBrace, "'{'")?;
+            self.expect_token(&TokenKind::LBrace, "'{'")?;
             if self.at(&TokenKind::RBracket) {
                 return Err(self.err_at_near("syntax error", self.line(), "{]"));
             }
@@ -849,7 +843,7 @@ impl Parser {
             if self.at(&TokenKind::Eof) {
                 return Err(self.missing_right_bracket_eof_err());
             }
-            self.expect(&TokenKind::RBrace, "'}'")?;
+            self.expect_token(&TokenKind::RBrace, "'}'")?;
             if stmts.len() > 1
                 && stmts[1..].iter().any(|s| matches!(s.kind, StmtKind::SubDef { .. }))
                 && !stmts.iter().any(|s| matches!(s.kind, StmtKind::Package { .. }))
@@ -914,7 +908,7 @@ impl Parser {
                 return Err(format!("Expected 'catch' after 'try' block at line {}", catch_line));
             }
             self.bump();
-            self.expect(&TokenKind::LParen, "'('")?;
+            self.expect_token(&TokenKind::LParen, "'('")?;
             let catch_var = match self.bump().kind {
                 TokenKind::VarScalar(n) => n,
                 other => {
@@ -924,7 +918,7 @@ impl Parser {
                     ))
                 }
             };
-            self.expect(&TokenKind::RParen, "')'")?;
+            self.expect_token(&TokenKind::RParen, "')'")?;
             let catch_body = self.parse_block()?;
             return Ok(Some(Stmt {
                 kind: StmtKind::TryCatch {
@@ -940,9 +934,9 @@ impl Parser {
             && matches!(self.peek_at(1).kind, TokenKind::LParen)
         {
             self.bump();
-            self.expect(&TokenKind::LParen, "'('")?;
+            self.expect_token(&TokenKind::LParen, "'('")?;
             let topic = self.parse_expr(0)?;
-            self.expect(&TokenKind::RParen, "')'")?;
+            self.expect_token(&TokenKind::RParen, "')'")?;
             let body = self.parse_block()?;
             return Ok(Some(Stmt {
                 kind: StmtKind::Given { topic: Box::new(topic), body },
@@ -953,9 +947,9 @@ impl Parser {
             && matches!(self.peek_at(1).kind, TokenKind::LParen)
         {
             self.bump();
-            self.expect(&TokenKind::LParen, "'('")?;
+            self.expect_token(&TokenKind::LParen, "'('")?;
             let cond = self.parse_expr(0)?;
-            self.expect(&TokenKind::RParen, "')'")?;
+            self.expect_token(&TokenKind::RParen, "')'")?;
             let body = self.parse_block()?;
             return Ok(Some(Stmt {
                 kind: StmtKind::When { cond: Box::new(cond), body },
@@ -1191,9 +1185,10 @@ impl Parser {
                 }
                 if let Some(path) = req_path {
                     if path.ends_with(".pl") || path.ends_with(".pm") {
-                        if let Ok(src) = std::fs::read_to_string(&path).or_else(|_| {
-                            std::fs::read_to_string(format!("t/{}", path.trim_start_matches("./")))
-                        }) {
+                        if let Some(src) = self
+                            .begin_require_resolver
+                            .and_then(|resolver| resolver(&path))
+                        {
                             for (name, proto_opt) in extract_file_sub_protos(&src) {
                                 self.declared_subs.insert(name.clone());
                                 let fq = format!("main::{}", name);
@@ -1326,7 +1321,7 @@ impl Parser {
                 _ => {}
             }
         }
-        self.expect(&TokenKind::Gt, "'>'")?;
+        self.expect_token(&TokenKind::Gt, "'>'")?;
         Ok(Expr {
             kind: ExprKind::GlobLit(glob_pat),
             line,
@@ -1346,8 +1341,8 @@ impl Parser {
             };
             if self.eat(&TokenKind::LBracket) {
                 let idx = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBracket, "']'")?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBracket, "']'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 return Ok(Some(Expr {
                     kind: ExprKind::Index {
                         target: Box::new(Expr {
@@ -1363,8 +1358,8 @@ impl Parser {
             }
             if self.eat(&TokenKind::LBrace) {
                 let key = self.parse_hash_key_expr()?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 return Ok(Some(Expr {
                     kind: ExprKind::Index {
                         target: Box::new(Expr {
@@ -1378,7 +1373,7 @@ impl Parser {
                     line,
                 }));
             }
-            self.expect(&TokenKind::RBrace, "'}'")?;
+            self.expect_token(&TokenKind::RBrace, "'}'")?;
             return Ok(Some(Expr {
                 kind: ExprKind::Var {
                     sigil: VarSigil::Scalar,
@@ -1401,8 +1396,8 @@ impl Parser {
             self.bump(); // ident
             if self.eat(&TokenKind::LBracket) {
                 let idx = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBracket, "']'")?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBracket, "']'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 return Ok(Some(Expr {
                     kind: ExprKind::Index {
                         target: Box::new(Expr {
@@ -1418,8 +1413,8 @@ impl Parser {
             }
             if self.eat(&TokenKind::LBrace) {
                 let key = self.parse_hash_key_expr()?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 return Ok(Some(Expr {
                     kind: ExprKind::Index {
                         target: Box::new(Expr {
@@ -1433,7 +1428,7 @@ impl Parser {
                     line,
                 }));
             }
-            self.expect(&TokenKind::RBrace, "'}'")?;
+            self.expect_token(&TokenKind::RBrace, "'}'")?;
             return Ok(Some(Expr {
                 kind: ExprKind::Var {
                     sigil: VarSigil::Scalar,
@@ -1956,15 +1951,15 @@ impl Parser {
     fn parse_if(&mut self, is_unless: bool) -> Result<Stmt, String> {
         let line = self.line();
         self.bump(); // if/unless
-        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect_token(&TokenKind::LParen, "'('")?;
         let cond = self.parse_expr(0)?;
-        self.expect(&TokenKind::RParen, "')'")?;
+        self.expect_token(&TokenKind::RParen, "')'")?;
         let then_block = self.parse_block()?;
         let mut elsifs = Vec::new();
         while self.eat_word("elsif") {
-            self.expect(&TokenKind::LParen, "'('")?;
+            self.expect_token(&TokenKind::LParen, "'('")?;
             let ec = self.parse_expr(0)?;
-            self.expect(&TokenKind::RParen, "')'")?;
+            self.expect_token(&TokenKind::RParen, "')'")?;
             let eb = self.parse_block()?;
             elsifs.push((ec, eb));
         }
@@ -2000,7 +1995,7 @@ impl Parser {
     fn parse_while(&mut self, negated: bool) -> Result<Stmt, String> {
         let line = self.line();
         self.bump();
-        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect_token(&TokenKind::LParen, "'('")?;
         let cond = if self.at(&TokenKind::RParen) {
             Expr {
                 kind: ExprKind::Int(1),
@@ -2009,7 +2004,7 @@ impl Parser {
         } else {
             self.parse_expr(0)?
         };
-        self.expect(&TokenKind::RParen, "')'")?;
+        self.expect_token(&TokenKind::RParen, "')'")?;
         let body = self.parse_block()?;
         let continue_block = if self.eat_word("continue") {
             Some(self.parse_block()?)
@@ -2039,19 +2034,19 @@ impl Parser {
             } else {
                 Some(Box::new(self.parse_expr(0)?))
             };
-            self.expect(&TokenKind::Semi, "';'")?;
+            self.expect_token(&TokenKind::Semi, "';'")?;
             let cond = if self.at(&TokenKind::Semi) {
                 None
             } else {
                 Some(Box::new(self.parse_expr(0)?))
             };
-            self.expect(&TokenKind::Semi, "';'")?;
+            self.expect_token(&TokenKind::Semi, "';'")?;
             let step = if self.at(&TokenKind::RParen) {
                 None
             } else {
                 Some(Box::new(self.parse_expr(0)?))
             };
-            self.expect(&TokenKind::RParen, "')'")?;
+            self.expect_token(&TokenKind::RParen, "')'")?;
             let body = self.parse_block()?;
             let continue_block = if self.eat_word("continue") {
                 Some(self.parse_block()?)
@@ -2173,9 +2168,9 @@ impl Parser {
         }
 
         if var.is_some() {
-            self.expect(&TokenKind::LParen, "'('")?;
+            self.expect_token(&TokenKind::LParen, "'('")?;
             let list = self.parse_expr(0)?;
-            self.expect(&TokenKind::RParen, "')'")?;
+            self.expect_token(&TokenKind::RParen, "')'")?;
             let body = self.parse_block()?;
             let continue_block = if self.eat_word("continue") {
                 Some(self.parse_block()?)
@@ -2218,9 +2213,9 @@ impl Parser {
             }
         }
 
-        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect_token(&TokenKind::LParen, "'('")?;
         let list = self.parse_expr(0)?;
-        self.expect(&TokenKind::RParen, "')'")?;
+        self.expect_token(&TokenKind::RParen, "')'")?;
         let body = self.parse_block()?;
         let continue_block = if self.eat_word("continue") {
             Some(self.parse_block()?)
@@ -3650,7 +3645,7 @@ impl Parser {
             {
                 self.bump();
                 let idx = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBracket, "']'")?;
+                self.expect_token(&TokenKind::RBracket, "']'")?;
                 lhs = match lhs.kind {
                     ExprKind::Var {
                         sigil: VarSigil::Array,
@@ -3775,7 +3770,7 @@ impl Parser {
                 } else {
                     self.parse_hash_key_expr()?
                 };
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 lhs = match lhs.kind {
                     ExprKind::Var {
                         sigil: VarSigil::Array,
@@ -3907,7 +3902,7 @@ impl Parser {
                 }
                 self.bump();
                 let then_expr = self.parse_expr(0)?;
-                self.expect(&TokenKind::Colon, "':'")?;
+                self.expect_token(&TokenKind::Colon, "':'")?;
                 let mut branches: Vec<(Expr, Expr, u32)> = vec![(lhs, then_expr, line)];
                 let mut open_parens: usize = 0;
                 let mut first_paren: Option<(usize, usize)> = None;
@@ -3925,7 +3920,7 @@ impl Parser {
                             if self.at(&TokenKind::Question) {
                                 self.bump();
                                 let next_then = self.parse_expr(0)?;
-                                self.expect(&TokenKind::Colon, "':'")?;
+                                self.expect_token(&TokenKind::Colon, "':'")?;
                                 if had_paren {
                                     if first_paren.is_none() {
                                         first_paren = Some((saved_pos, branches.len()));
@@ -4459,7 +4454,7 @@ impl Parser {
                 let before_pos = self.pos;
                 folded = self.parse_expr_rest(folded, 0)?;
                 if self.pos == before_pos {
-                    self.expect(&TokenKind::RParen, "')'")?;
+                    self.expect_token(&TokenKind::RParen, "')'")?;
                 }
                 for it in flatten_comma(folded) {
                     items.push(it);
@@ -4616,7 +4611,7 @@ impl Parser {
         if self.eat(&TokenKind::At) {
             if self.eat(&TokenKind::LBracket) {
                 let idx = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBracket, "']'")?;
+                self.expect_token(&TokenKind::RBracket, "']'")?;
                 return Ok(Expr {
                     kind: ExprKind::Slice {
                         target: Box::new(Expr {
@@ -4635,7 +4630,7 @@ impl Parser {
             }
             if self.eat(&TokenKind::LBrace) {
                 let key = self.parse_hash_slice_key_expr()?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 return Ok(Expr {
                     kind: ExprKind::Slice {
                         target: Box::new(Expr {
@@ -4652,7 +4647,7 @@ impl Parser {
                     line,
                 });
             }
-            self.expect(&TokenKind::Star, "'*'")?;
+            self.expect_token(&TokenKind::Star, "'*'")?;
             return Ok(Expr {
                 kind: ExprKind::Deref {
                     sigil: VarSigil::Array,
@@ -4664,7 +4659,7 @@ impl Parser {
         if self.eat(&TokenKind::Percent) {
             if self.eat(&TokenKind::LBracket) {
                 let idx = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBracket, "']'")?;
+                self.expect_token(&TokenKind::RBracket, "']'")?;
                 return Ok(Expr {
                     kind: ExprKind::Slice {
                         target: Box::new(Expr {
@@ -4683,7 +4678,7 @@ impl Parser {
             }
             if self.eat(&TokenKind::LBrace) {
                 let key = self.parse_hash_slice_key_expr()?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 return Ok(Expr {
                     kind: ExprKind::Slice {
                         target: Box::new(Expr {
@@ -4700,7 +4695,7 @@ impl Parser {
                     line,
                 });
             }
-            self.expect(&TokenKind::Star, "'*'")?;
+            self.expect_token(&TokenKind::Star, "'*'")?;
             return Ok(Expr {
                 kind: ExprKind::Deref {
                     sigil: VarSigil::Hash,
@@ -4711,7 +4706,7 @@ impl Parser {
         }
         // Postfix code deref: `$r->&*` / `$r->&*(...)`
         if self.eat(&TokenKind::Amp) {
-            self.expect(&TokenKind::Star, "'*'")?;
+            self.expect_token(&TokenKind::Star, "'*'")?;
             if self.at(&TokenKind::LParen) {
                 let args = self.parse_paren_args()?;
                 return Ok(Expr {
@@ -4787,7 +4782,7 @@ impl Parser {
             } else {
                 self.parse_hash_key_expr()?
             };
-            self.expect(&TokenKind::RBrace, "'}'")?;
+            self.expect_token(&TokenKind::RBrace, "'}'")?;
             let target = match lhs.kind {
                 ExprKind::Str(s) if !s.is_empty() => Expr {
                     kind: ExprKind::Var {
@@ -5019,7 +5014,7 @@ impl Parser {
         // `$r->[idx]`
         if self.eat(&TokenKind::LBracket) {
             let idx = self.parse_expr(0)?;
-            self.expect(&TokenKind::RBracket, "']'")?;
+            self.expect_token(&TokenKind::RBracket, "']'")?;
             return Ok(Expr {
                 kind: ExprKind::Index {
                     target: Box::new(lhs),
@@ -5040,7 +5035,7 @@ impl Parser {
                 return Err(format!("Can't use a hash as a reference at line {}.\n", line));
             }
             let key = self.parse_hash_key_expr()?;
-            self.expect(&TokenKind::RBrace, "'}'")?;
+            self.expect_token(&TokenKind::RBrace, "'}'")?;
             return Ok(Expr {
                 kind: ExprKind::Index {
                     target: Box::new(lhs),
@@ -5185,12 +5180,12 @@ impl Parser {
     }
 
     fn parse_paren_args(&mut self) -> Result<Vec<Expr>, String> {
-        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect_token(&TokenKind::LParen, "'('")?;
         if self.eat(&TokenKind::RParen) {
             return Ok(Vec::new());
         }
         let expr = self.parse_expr(0)?;
-        self.expect(&TokenKind::RParen, "')'")?;
+        self.expect_token(&TokenKind::RParen, "')'")?;
         Ok(flatten_comma_exprs(expr))
     }
 
@@ -5295,7 +5290,7 @@ impl Parser {
                         Vec::new()
                     } else {
                         let inner = self.parse_expr(0)?;
-                        self.expect(&TokenKind::RParen, "')'")?;
+                        self.expect_token(&TokenKind::RParen, "')'")?;
                         flatten_comma(inner)
                     };
                     if !matches!(self.peek().kind, TokenKind::LBracket | TokenKind::LBrace | TokenKind::Arrow) {
@@ -5825,7 +5820,7 @@ impl Parser {
                 {
                     self.bump();
                     let key = self.parse_hash_key_expr()?;
-                    self.expect(&TokenKind::RBrace, "'}'")?;
+                    self.expect_token(&TokenKind::RBrace, "'}'")?;
                     return Ok(Expr {
                         kind: ExprKind::Index {
                             target: Box::new(operand),
@@ -6412,7 +6407,7 @@ impl Parser {
                     return self.parse_paren_list_iter(first, line);
                 }
                 let inner = self.parse_expr_rest(first, 0)?;
-                self.expect(&TokenKind::RParen, "')'")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
                 let items = flatten_comma(inner);
                 let force_list = matches!(self.peek().kind, TokenKind::Ident(ref w) if w == "x")
                     || self.at(&TokenKind::LBracket)
@@ -6439,7 +6434,7 @@ impl Parser {
                     return Err(self.missing_right_bracket_eof_err());
                 }
                 let inner = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBracket, "']'")?;
+                self.expect_token(&TokenKind::RBracket, "']'")?;
                 Ok(Expr {
                     kind: ExprKind::ArrayRef(flatten_comma(inner)),
                     line,
@@ -6549,7 +6544,7 @@ impl Parser {
                     {
                         self.bump();
                         self.eat(&TokenKind::Semi);
-                        self.expect(&TokenKind::RBrace, "'}'")?;
+                        self.expect_token(&TokenKind::RBrace, "'}'")?;
                         return Ok(Expr {
                             kind: ExprKind::Call {
                                 callee: Box::new(Expr {
@@ -6617,14 +6612,14 @@ impl Parser {
                     if has_semi {
                         let line = self.line();
                         let stmts = self.parse_stmts(true)?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
+                        self.expect_token(&TokenKind::RBrace, "'}'")?;
                         Ok(Expr {
                             kind: ExprKind::DoBlock(stmts),
                             line,
                         })
                     } else {
                         let e = self.parse_expr(0)?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
+                        self.expect_token(&TokenKind::RBrace, "'}'")?;
                         Ok(e)
                     }
                 })();
@@ -6652,7 +6647,7 @@ impl Parser {
             } else {
                 self.bump();
                 let e = self.parse_expr(0)?;
-                self.expect(&TokenKind::RParen, "')'")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
                 if matches!(e.kind, ExprKind::Binary { op: BinOp::Comma, .. }) {
                     let last_arg = flatten_comma(e.clone())
                         .last()
@@ -6693,7 +6688,7 @@ impl Parser {
                 if self.at(&TokenKind::LBracket) {
                     self.bump();
                     let idx = self.parse_expr(0)?;
-                    self.expect(&TokenKind::RBracket, "']'")?;
+                    self.expect_token(&TokenKind::RBracket, "']'")?;
                     target = Expr {
                         kind: ExprKind::Index {
                             target: Box::new(target),
@@ -6706,7 +6701,7 @@ impl Parser {
                 } else if self.at(&TokenKind::LBrace) {
                     self.bump();
                     let idx = self.parse_hash_key_expr()?;
-                    self.expect(&TokenKind::RBrace, "'}'")?;
+                    self.expect_token(&TokenKind::RBrace, "'}'")?;
                     target = Expr {
                         kind: ExprKind::Index {
                             target: Box::new(target),
@@ -6720,7 +6715,7 @@ impl Parser {
                     if self.at(&TokenKind::LBracket) {
                         self.bump();
                         let idx = self.parse_expr(0)?;
-                        self.expect(&TokenKind::RBracket, "']'")?;
+                        self.expect_token(&TokenKind::RBracket, "']'")?;
                         target = Expr {
                             kind: ExprKind::Index {
                                 target: Box::new(target),
@@ -6733,7 +6728,7 @@ impl Parser {
                     } else if self.at(&TokenKind::LBrace) {
                         self.bump();
                         let idx = self.parse_hash_key_expr()?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
+                        self.expect_token(&TokenKind::RBrace, "'}'")?;
                         target = Expr {
                             kind: ExprKind::Index {
                                 target: Box::new(target),
@@ -6977,7 +6972,7 @@ impl Parser {
                 }
             } else {
                 let inner = self.parse_expr(0)?;
-                self.expect(&TokenKind::RParen, "')'")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
                 Expr {
                     kind: ExprKind::List(flatten_comma(inner)),
                     line,
@@ -7044,7 +7039,7 @@ impl Parser {
             if self.at(&TokenKind::LBracket) {
                 self.bump();
                 let idx = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBracket, "']'")?;
+                self.expect_token(&TokenKind::RBracket, "']'")?;
                 let is_kv = matches!(
                     t.kind,
                     ExprKind::Var { sigil: VarSigil::Hash, .. }
@@ -7089,7 +7084,7 @@ impl Parser {
                 } else {
                     self.parse_hash_key_expr()?
                 };
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 let is_kv = matches!(
                     t.kind,
                     ExprKind::Var { sigil: VarSigil::Hash, .. }
@@ -7123,7 +7118,7 @@ impl Parser {
                 if self.at(&TokenKind::LBracket) {
                     self.bump();
                     let idx = self.parse_expr(0)?;
-                    self.expect(&TokenKind::RBracket, "']'")?;
+                    self.expect_token(&TokenKind::RBracket, "']'")?;
                     if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State)
                         && matches!(t.kind, ExprKind::Var { sigil: VarSigil::Hash, .. })
                     {
@@ -7146,7 +7141,7 @@ impl Parser {
                 } else {
                     self.bump();
                     let key = self.parse_hash_key_expr()?;
-                    self.expect(&TokenKind::RBrace, "'}'")?;
+                    self.expect_token(&TokenKind::RBrace, "'}'")?;
                     if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State)
                         && matches!(t.kind, ExprKind::Var { sigil: VarSigil::Array, .. })
                     {
@@ -7494,7 +7489,7 @@ impl Parser {
                 } else {
                     flatten_comma(self.parse_expr(0)?)
                 };
-                self.expect(&TokenKind::RParen, "')'")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
                 (BlockOrExpr::Block(block), rest)
             } else {
                 let first = self.parse_expr(16)?;
@@ -7504,7 +7499,7 @@ impl Parser {
                 } else {
                     flatten_comma(self.parse_expr(0)?)
                 };
-                self.expect(&TokenKind::RParen, "')'")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
                 (BlockOrExpr::Expr(Box::new(first)), rest)
             }
         } else {
@@ -7613,7 +7608,7 @@ impl Parser {
                 Vec::new()
             } else {
                 let inner = self.parse_expr(0)?;
-                self.expect(&TokenKind::RParen, "')'")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
                 flatten_comma(inner)
             }
         } else if self.at(&TokenKind::LParen) {
@@ -7754,7 +7749,7 @@ impl Parser {
                         } else {
                             flatten_comma(self.parse_expr(0)?)
                         };
-                        self.expect(&TokenKind::RParen, "')'")?;
+                        self.expect_token(&TokenKind::RParen, "')'")?;
                         args
                     }
                 } else if self.starts_list_arg() {
@@ -7806,12 +7801,12 @@ impl Parser {
                         self.bump(); // (
                         self.bump(); // {
                         let fh = self.parse_expr(0)?;
-                        self.expect(&TokenKind::RBrace, "'}'")?;
+                        self.expect_token(&TokenKind::RBrace, "'}'")?;
                         let args = if self.eat(&TokenKind::RParen) {
                             Vec::new()
                         } else {
                             let inner = self.parse_expr(0)?;
-                            self.expect(&TokenKind::RParen, "')'")?;
+                            self.expect_token(&TokenKind::RParen, "')'")?;
                             flatten_comma(inner)
                         };
                         return Ok(Expr {
@@ -8111,7 +8106,7 @@ impl Parser {
             return Some((|| {
                 self.bump();
                 let fh = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                self.expect_token(&TokenKind::RBrace, "'}'")?;
                 let args = if self.at(&TokenKind::LParen) {
                     self.parse_paren_args()?
                 } else if self.starts_list_arg() {
@@ -9053,7 +9048,7 @@ impl Parser {
     #[cold]
     #[inline(never)]
     fn parse_signature(&mut self) -> Result<Vec<SigParam>, String> {
-        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect_token(&TokenKind::LParen, "'('")?;
         if self.eat(&TokenKind::RParen) {
             return Ok(Vec::new());
         }
@@ -9461,7 +9456,7 @@ impl Parser {
         }
 
         if !closed_by_fused_tok {
-            self.expect(&TokenKind::RParen, "')'")?;
+            self.expect_token(&TokenKind::RParen, "')'")?;
         }
         if !errors.is_empty() {
             let mut joined = errors.join("");
@@ -10280,24 +10275,25 @@ impl Parser {
             utf8_mode: self.utf8_mode,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
-            defined_formats: FxHashSet::default(),
+            defined_formats: HashSet::new(),
             declared_packages: self.declared_packages.clone(),
             typed_my_classes: Vec::new(),
-            typed_var_types: FxHashMap::default(),
+            typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
-            lexical_scalars: FxHashSet::default(),
-            lexical_hashes: FxHashSet::default(),
-            lexical_arrays: FxHashSet::default(),
+            lexical_scalars: HashSet::new(),
+            lexical_hashes: HashSet::new(),
+            lexical_arrays: HashSet::new(),
             has_non_pragma_import: false,
             in_eval: false,
             pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
-            raw_sub_protos: FxHashMap::default(),
+            raw_sub_protos: HashMap::new(),
             has_use_overload: self.has_use_overload,
+            begin_require_resolver: self.begin_require_resolver,
         };
         let mut stmts = Vec::new();
         while !parser.at(&TokenKind::Eof) {
@@ -10365,24 +10361,25 @@ impl Parser {
             utf8_mode: self.utf8_mode,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
-            defined_formats: FxHashSet::default(),
+            defined_formats: HashSet::new(),
             declared_packages: self.declared_packages.clone(),
             typed_my_classes: Vec::new(),
-            typed_var_types: FxHashMap::default(),
+            typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
             deferred_errors: Vec::new(),
-            lexical_scalars: FxHashSet::default(),
-            lexical_hashes: FxHashSet::default(),
-            lexical_arrays: FxHashSet::default(),
+            lexical_scalars: HashSet::new(),
+            lexical_hashes: HashSet::new(),
+            lexical_arrays: HashSet::new(),
             has_non_pragma_import: false,
             in_eval: false,
             pending_use_modules: Vec::new(),
             percent_hash_lines: Vec::new(),
-            raw_sub_protos: FxHashMap::default(),
+            raw_sub_protos: HashMap::new(),
             has_use_overload: false,
+            begin_require_resolver: self.begin_require_resolver,
         };
         let expr = parser.parse_expr(0)?;
         if !parser.deferred_errors.is_empty() {
@@ -10780,7 +10777,7 @@ impl Parser {
                 line,
             });
         }
-        self.expect(&TokenKind::RBrace, "'}'")?;
+        self.expect_token(&TokenKind::RBrace, "'}'")?;
         Ok(Expr {
             kind: ExprKind::HashRef(flatten_comma(inner)),
             line,
@@ -11936,72 +11933,6 @@ impl Parser {
         }
     }
 
-    #[allow(dead_code)]
-    #[cold]
-    #[inline(never)]
-    fn register_regex_code_subs(&self, pattern: &str) {
-        if self.declared_subs.is_empty() && self.sub_protos.is_empty() {
-            return;
-        }
-        let mut codes: Vec<&str> = Vec::new();
-        if let Some(c) = extract_pure_code_eval(pattern) {
-            codes.push(c);
-        }
-        if let Some((_, c)) = extract_prefix_code_eval(pattern) {
-            codes.push(c);
-        }
-        if pattern.starts_with("(?p:") && pattern.ends_with(')') {
-            let inner = &pattern[4..pattern.len() - 1];
-            if let Some((_, c)) = extract_prefix_code_eval(inner) {
-                codes.push(c);
-            }
-        }
-        if let Some(branches) = extract_alt_code_eval(pattern) {
-            for (_, c_opt) in &branches {
-                if let Some(c) = c_opt {
-                    let mut relevant: Vec<(String, Option<String>)> = Vec::new();
-                    for sub_name in &self.declared_subs {
-                        let short = sub_name.rsplit("::").next().unwrap_or(sub_name);
-                        if !short.is_empty() && c.contains(short) {
-                            let proto = self.sub_protos.get(sub_name).cloned();
-                            relevant.push((sub_name.clone(), proto));
-                        }
-                    }
-                    if !relevant.is_empty() {
-                        HAS_REGEX_CODE_SUBS.store(true, Ordering::Relaxed);
-                        REGEX_CODE_SUBS.with(|cell| {
-                            let mut map = cell.borrow_mut();
-                            if map.len() > 128 {
-                                map.clear();
-                            }
-                            map.insert(c.clone(), relevant);
-                        });
-                    }
-                }
-            }
-        }
-        for c in codes {
-            let mut relevant: Vec<(String, Option<String>)> = Vec::new();
-            for sub_name in &self.declared_subs {
-                let short = sub_name.rsplit("::").next().unwrap_or(sub_name);
-                if !short.is_empty() && c.contains(short) {
-                    let proto = self.sub_protos.get(sub_name).cloned();
-                    relevant.push((sub_name.clone(), proto));
-                }
-            }
-            if !relevant.is_empty() {
-                HAS_REGEX_CODE_SUBS.store(true, Ordering::Relaxed);
-                REGEX_CODE_SUBS.with(|cell| {
-                    let mut map = cell.borrow_mut();
-                    if map.len() > 128 {
-                        map.clear();
-                    }
-                    map.insert(c.to_owned(), relevant);
-                });
-            }
-        }
-    }
-
     #[cold]
     #[inline(never)]
     fn convert_raw_interp_postderef_qq(
@@ -12562,7 +12493,7 @@ impl Parser {
     #[inline(never)]
     fn collect_prior_strict_scalar_errors_cold(&self, file: &str) -> String {
         let mut strict_on = false;
-        let mut declared: FxHashSet<&str> = FxHashSet::default();
+        let mut declared: HashSet<&str> = HashSet::new();
         let mut out = String::new();
         let end = self.pos.min(self.tokens.len());
         let mut i = 0usize;
@@ -13007,11 +12938,11 @@ impl Parser {
         {
             return false;
         }
-        let mut used: FxHashSet<(VarSigil, String)> = FxHashSet::default();
+        let mut used: HashSet<(VarSigil, String)> = HashSet::new();
         for s in body {
             collect_stmt_vars(s, &mut used);
         }
-        let mut local_decls: FxHashSet<(VarSigil, String)> = FxHashSet::default();
+        let mut local_decls: HashSet<(VarSigil, String)> = HashSet::new();
         collect_stmt_local_decls_cold(body, &mut local_decls);
         for (sigil, name) in used {
             if local_decls.contains(&(sigil, name.clone())) {
@@ -15000,7 +14931,7 @@ fn autoquote_fat_arrow_lhs(expr: &mut Expr) {
 #[inline(never)]
 fn collect_typed_field_checks(
     stmts: &[Stmt],
-    typed_vars: &FxHashMap<String, (String, usize)>,
+    typed_vars: &HashMap<String, (String, usize)>,
 ) -> Vec<(String, String, String, u32, usize)> {
     #[cold]
     #[inline(never)]
@@ -15024,7 +14955,7 @@ fn collect_typed_field_checks(
     #[inline(never)]
     fn walk_expr(
         e: &Expr,
-        typed_vars: &FxHashMap<String, (String, usize)>,
+        typed_vars: &HashMap<String, (String, usize)>,
         out: &mut Vec<(String, String, String, u32, usize)>,
     ) {
         match &e.kind {
@@ -15123,7 +15054,7 @@ fn collect_typed_field_checks(
     #[inline(never)]
     fn walk_stmts(
         stmts: &[Stmt],
-        typed_vars: &FxHashMap<String, (String, usize)>,
+        typed_vars: &HashMap<String, (String, usize)>,
         out: &mut Vec<(String, String, String, u32, usize)>,
     ) {
         for s in stmts {
@@ -15384,7 +15315,7 @@ fn hoist_block_subdefs(stmts: Vec<Stmt>) -> Vec<Stmt> {
         return stmts;
     }
     let max_hoist_idx = *hoist_indices.last().unwrap();
-    let mut sub_vars: FxHashSet<(VarSigil, String)> = FxHashSet::default();
+    let mut sub_vars: HashSet<(VarSigil, String)> = HashSet::new();
     for &hi in &hoist_indices {
         if let StmtKind::SubDef { body, .. } = &stmts[hi].kind {
             for bs in body {
@@ -15425,10 +15356,10 @@ fn hoist_block_subdefs(stmts: Vec<Stmt>) -> Vec<Stmt> {
                     target,
                 } = lhs.kind
                 {
-                    let mut decl_vars = FxHashSet::default();
+                    let mut decl_vars = HashSet::new();
                     collect_expr_vars(&target, &mut decl_vars);
                     let overlaps_sub = decl_vars.iter().any(|v| sub_vars.contains(v));
-                    let mut rhs_vars = FxHashSet::default();
+                    let mut rhs_vars = HashSet::new();
                     if overlaps_sub {
                         collect_expr_vars(&rhs, &mut rhs_vars);
                     }
@@ -15497,7 +15428,7 @@ fn hoist_block_subdefs(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 ..
             }) = st.kind
             {
-                let mut decl_vars = FxHashSet::default();
+                let mut decl_vars = HashSet::new();
                 collect_expr_vars(target, &mut decl_vars);
                 if decl_vars.iter().any(|v| sub_vars.contains(v)) {
                     hoisted_decls.push(st);
@@ -15623,7 +15554,7 @@ fn expr_mentions_sub(expr: &Expr, name: &str, short: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-fn collect_stmt_vars(stmt: &Stmt, out: &mut FxHashSet<(VarSigil, String)>) {
+fn collect_stmt_vars(stmt: &Stmt, out: &mut HashSet<(VarSigil, String)>) {
     match &stmt.kind {
         StmtKind::Expr(e) => collect_expr_vars(e, out),
         StmtKind::Block(bs) | StmtKind::PhaseBlock { body: bs, .. } | StmtKind::SubDef { body: bs, .. } => {
@@ -15697,7 +15628,7 @@ fn collect_stmt_vars(stmt: &Stmt, out: &mut FxHashSet<(VarSigil, String)>) {
 
 #[cold]
 #[inline(never)]
-fn collect_expr_vars(expr: &Expr, out: &mut FxHashSet<(VarSigil, String)>) {
+fn collect_expr_vars(expr: &Expr, out: &mut HashSet<(VarSigil, String)>) {
     match &expr.kind {
         ExprKind::Var { sigil, name } => {
             out.insert((*sigil, name.clone()));
@@ -16248,8 +16179,8 @@ fn is_unary_proto_str(proto: &str) -> bool {
 }
 
 #[inline(never)]
-fn collect_raw_sub_protos(src: &str) -> FxHashMap<(u32, String), std::collections::VecDeque<String>> {
-    let mut out: FxHashMap<(u32, String), std::collections::VecDeque<String>> = FxHashMap::default();
+fn collect_raw_sub_protos(src: &str) -> HashMap<(u32, String), std::collections::VecDeque<String>> {
+    let mut out: HashMap<(u32, String), std::collections::VecDeque<String>> = HashMap::new();
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1u32;
@@ -16346,8 +16277,8 @@ fn check_binding_lhs_modifiable(
     file: &str,
     line: u32,
     in_eval: bool,
-    lexical_arrays: &FxHashSet<String>,
-    lexical_hashes: &FxHashSet<String>,
+    lexical_arrays: &HashSet<String>,
+    lexical_hashes: &HashSet<String>,
 ) -> Option<String> {
     let mut warn_prefix = String::new();
     let what = match &lhs.kind {
@@ -16413,7 +16344,7 @@ fn expr_short_repr_cold(e: &Expr) -> String {
 }
 
 #[inline(never)]
-fn record_lexical_hashes(e: &Expr, out: &mut FxHashSet<String>) {
+fn record_lexical_hashes(e: &Expr, out: &mut HashSet<String>) {
     match &e.kind {
         ExprKind::Var {
             sigil: VarSigil::Hash,
@@ -16447,7 +16378,7 @@ fn patch_trailing_empty_label_sub_body_cold(body: &mut [Stmt]) {
 }
 
 #[inline(never)]
-fn record_lexical_scalars(e: &Expr, out: &mut FxHashSet<String>) {
+fn record_lexical_scalars(e: &Expr, out: &mut HashSet<String>) {
     match &e.kind {
         ExprKind::Var {
             sigil: VarSigil::Scalar,
@@ -16466,10 +16397,10 @@ fn record_lexical_scalars(e: &Expr, out: &mut FxHashSet<String>) {
 
 #[cold]
 #[inline(never)]
-fn collect_stmt_local_decls_cold(stmts: &[Stmt], out: &mut FxHashSet<(VarSigil, String)>) {
+fn collect_stmt_local_decls_cold(stmts: &[Stmt], out: &mut HashSet<(VarSigil, String)>) {
     #[cold]
     #[inline(never)]
-    fn walk_expr(expr: &Expr, out: &mut FxHashSet<(VarSigil, String)>) {
+    fn walk_expr(expr: &Expr, out: &mut HashSet<(VarSigil, String)>) {
         match &expr.kind {
             ExprKind::Decl {
                 kind: DeclKind::My | DeclKind::State,
@@ -16579,7 +16510,7 @@ fn format_not_enough_args_lock_cold(file: &str, line: u32, at_eof: bool) -> Stri
 }
 
 #[inline(never)]
-fn record_lexical_arrays(e: &Expr, out: &mut FxHashSet<String>) {
+fn record_lexical_arrays(e: &Expr, out: &mut HashSet<String>) {
     match &e.kind {
         ExprKind::Var {
             sigil: VarSigil::Array,

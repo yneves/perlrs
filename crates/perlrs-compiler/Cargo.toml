@@ -8,4 +8,3 @@ license = "MIT"
 [dependencies]
 perlrs-frontend = { path = "../perlrs-frontend" }
 perlrs-core = { path = "../perlrs-core" }
-rustc-hash = "2"
