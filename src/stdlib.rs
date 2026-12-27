@@ -137,7 +137,7 @@ pub fn is_utf8_flagged(vm: &Vm, v: Value) -> bool {
             return true;
         }
         if let Some(slot) = vm.heap.slot(id) {
-            match slot.header.ascii_state {
+            match slot.header.ascii_state() {
                 1 | 3 | 4 => return false,
                 2 => return true,
                 _ => {}
