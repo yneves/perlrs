@@ -10205,9 +10205,13 @@ fn regex_needs_default_utf8_flag(rx: &CompiledRegex, is_ascii: Option<bool>) -> 
         return false;
     }
     match &rx.backend {
-        RegexBackend::Mini(_) => true,
-        RegexBackend::AsciiFast { .. } | RegexBackend::FastTrailingNl { .. } => {
+        RegexBackend::Mini(_)
+        | RegexBackend::AsciiFast { .. }
+        | RegexBackend::FastTrailingNl { .. } => {
             is_ascii != Some(true)
+                || rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4)
+                || (rx.pattern.contains('\\')
+                    && (rx.pattern.contains("\\x") || rx.pattern.contains("\\N")))
         }
         _ => false,
     }

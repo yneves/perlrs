@@ -15046,12 +15046,16 @@ impl Vm {
                     self.set_reg_owned(base, dst, res);
                     return Ok(());
                 }
+                let known_ascii = if text_owned.is_none() {
+                    tv.as_heap().and_then(|id| self.heap.str_is_ascii(id))
+                } else {
+                    None
+                };
                 let default_utf8 = self.match_default_is_utf8_in_sub(fid, &rx, tv, None);
                 Self::set_default_match_is_utf8_hook(default_utf8);
                 let res = if let Some(ref text) = text_owned {
                     self.exec_match(&rx, text, negated, ctx, pos_info)
                 } else {
-                    let known_ascii = tv.as_heap().and_then(|id| self.heap.str_is_ascii(id));
                     let mut sstr_buf = [0u8; 8];
                     let text_ref: &str = if let Some((b, l)) = tv.as_small_str() {
                         sstr_buf[..l].copy_from_slice(&b[..l]);
@@ -17141,8 +17145,28 @@ impl Vm {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn sync_caret_capture_array(&mut self) {
+        // Resolve @^CAPTURE directly without flushing pending_match_vars:
+        // apply_match_info_val calls this on every match while deferring $`/$&/$'/@-/@+.
         let cap_sym = self.interner.intern("^CAPTURE");
-        let cap_id = self.get_global_array(SymId::MAIN, cap_sym);
+        let gid = self.get_or_create_glob(SymId::MAIN, cap_sym);
+        let cap_id = if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+            if let Some(existing) = g.array {
+                existing
+            } else {
+                let a = self.heap.alloc(HeapObj::Array(Vec::new()));
+                if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
+                    gm.array = Some(a);
+                }
+                a
+            }
+        } else {
+            let a = self.heap.alloc(HeapObj::Array(Vec::new()));
+            if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
+                gm.array = Some(a);
+            }
+            a
+        };
+        self.capture_arr_id = cap_id;
         let mut new_len = self.last_captures.len;
         while new_len > 0 && !self.last_captures.slots[new_len - 1].valid {
             new_len -= 1;
@@ -40030,6 +40054,17 @@ impl<'a> VmReEvalHook<'a> {
         }
         let caret_r_sym = self.vm.interner.intern("^R");
         if matched {
+            self.vm.last_match_pos = self.saved_match_pos;
+            if let Some((k, old)) = self.saved_pos_entry.take() {
+                match old {
+                    Some(v) => {
+                        self.vm.pos_map.insert(k, v);
+                    }
+                    None => {
+                        self.vm.pos_map.remove(&k);
+                    }
+                }
+            }
             if let Some(id) = final_reg_val_id {
                 if let Some(&v) = self.reg_r_stack.get(id) {
                     self.vm.set_global_scalar(SymId::MAIN, caret_r_sym, v);

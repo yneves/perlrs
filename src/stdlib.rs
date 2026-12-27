@@ -3377,6 +3377,7 @@ nvtype=double\n\
 byteorder=12345678\n\
 version=5.34.1\n\
 extensions=B Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV Devel/Peek Filter/Util/Call threads threads/shared\n\
+static_ext=\n\
 sig_name=ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT\n\
 sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
             for (k, v) in [("osname", osname), ("archname", std::env::consts::ARCH), ("myuname", osname)] {
