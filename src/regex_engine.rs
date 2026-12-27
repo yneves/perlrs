@@ -120,7 +120,7 @@ pub enum AnchoredTokenKind {
 /// `BytesFast`, `AsciiFast`). Tries a 10 MiB linear-time `regex::Regex`, then `MiniProg`,
 /// never calling `.expect(...)` at match time.
 pub enum Utf8Fallback {
-    Fast(Box<regex::Regex>),
+    Fast(Box<regex::Regex>, usize),
     Mini(Box<MiniProg>),
     Failed,
 }
@@ -134,24 +134,44 @@ impl Utf8Fallback {
                 return Utf8Fallback::Mini(Box::new(mini));
             }
         }
-        let fast_res = match regex::RegexBuilder::new(pat)
-            .dfa_size_limit(2 * 1024)
-            .size_limit(10 * 1024 * 1024)
-            .build()
-        {
-            Err(regex::Error::CompiledTooBig(_)) => regex::RegexBuilder::new(pat)
-                .dfa_size_limit(32 * 1024)
-                .size_limit(10 * 1024 * 1024)
-                .build(),
-            other => other,
-        };
-        if let Ok(re) = fast_res {
-            return Utf8Fallback::Fast(Box::new(re));
+        let tiers: &[(usize, usize)] = &[
+            (2 * 1024, 64 * 1024),
+            (32 * 1024, 256 * 1024),
+            (32 * 1024, 2 * 1024 * 1024),
+            (32 * 1024, 10 * 1024 * 1024),
+        ];
+        for &(dfa_limit, size_limit) in tiers {
+            match regex::RegexBuilder::new(pat)
+                .dfa_size_limit(dfa_limit)
+                .size_limit(size_limit)
+                .build()
+            {
+                Ok(re) => return Utf8Fallback::Fast(Box::new(re), size_limit),
+                Err(regex::Error::CompiledTooBig(_)) => continue,
+                Err(_) => break,
+            }
         }
         if let Some(mini) = try_compile_mini(pat, (false, false, false, false, false), false) {
             return Utf8Fallback::Mini(Box::new(mini));
         }
         Utf8Fallback::Failed
+    }
+
+    #[inline]
+    fn get_or_build<'a>(
+        slot: &'a mut Option<Utf8Fallback>,
+        ctx: &mut MatchContext,
+        build_fn: impl FnOnce() -> Utf8Fallback,
+    ) -> &'a Utf8Fallback {
+        if slot.is_none() {
+            let fb = build_fn();
+            let added = fb.estimated_bytes();
+            if added != 0 {
+                ctx.fallback_bytes_added = ctx.fallback_bytes_added.saturating_add(added);
+            }
+            *slot = Some(fb);
+        }
+        slot.as_ref().unwrap()
     }
 
     fn find_at(
@@ -165,7 +185,7 @@ impl Utf8Fallback {
     ) -> Option<MatchResult> {
         let shift = if anchored_slice { start_byte } else { 0 };
         match self {
-            Utf8Fallback::Fast(fb) => {
+            Utf8Fallback::Fast(fb, _) => {
                 if anchored_slice {
                     let slice = &text[start_byte..];
                     if fb.captures_len() == 1 {
@@ -258,7 +278,7 @@ pub enum TrailingNlRe {
     Str(regex::Regex),
     Bytes(regex::bytes::Regex),
     LazyBytes {
-        re: std::cell::OnceCell<Option<regex::bytes::Regex>>,
+        re: std::cell::OnceCell<Option<(regex::bytes::Regex, u8)>>,
         mini: Box<MiniProg>,
         scanned_bytes: std::cell::Cell<usize>,
     },
@@ -440,7 +460,7 @@ pub enum RegexBackend {
     /// lazily tiers up from compact `MiniProg` (~5us compile) to `regex::bytes::Regex` after 4 KiB
     /// scanned so short CLI scripts pay zero DFA build cost, and lazily upgrades on UTF-8.
     AsciiFast {
-        re: std::cell::OnceCell<Option<regex::bytes::Regex>>,
+        re: std::cell::OnceCell<Option<(regex::bytes::Regex, u8)>>,
         mini: Option<Box<MiniProg>>,
         scanned_bytes: std::cell::Cell<usize>,
         unicode_norm: Box<str>,
@@ -636,16 +656,16 @@ fn estimate_fast_tier1_bytes(pattern: &str) -> usize {
     }
     pattern
         .len()
-        .saturating_mul(8)
-        .saturating_add(quant_weight.saturating_mul(512))
-        .clamp(16 * 1024, 64 * 1024)
+        .saturating_mul(16)
+        .saturating_add(quant_weight.saturating_mul(2048))
+        .clamp(16 * 1024, 192 * 1024)
 }
 
 impl Utf8Fallback {
     #[inline]
     fn estimated_bytes(&self) -> usize {
         match self {
-            Utf8Fallback::Fast(_) => 2 * 1024 * 1024,
+            Utf8Fallback::Fast(_, tier_bytes) => *tier_bytes,
             Utf8Fallback::Mini(m) => m.estimated_bytes(),
             Utf8Fallback::Failed => 0,
         }
@@ -679,17 +699,35 @@ impl CompiledRegex {
         let backend_bytes: usize = match &self.backend {
             RegexBackend::Fast(_) => tier_fast_bytes,
             RegexBackend::FastTrailingNl {
+                re,
                 unicode_norm,
                 fallback,
                 ..
-            } => tier_fast_bytes
-                .saturating_add(unicode_norm.as_ref().map_or(0, |s| s.len()))
-                .saturating_add(
-                    fallback
-                        .borrow()
-                        .as_ref()
-                        .map_or(0, |fb| fb.estimated_bytes()),
-                ),
+            } => {
+                let re_bytes = match re {
+                    TrailingNlRe::LazyBytes { re: cell, mini, .. } => mini
+                        .estimated_bytes()
+                        .saturating_add(match cell.get() {
+                            Some(Some((_, tf))) => {
+                                if (*tf & PAT_FLAG_TIER_256K) != 0 {
+                                    256 * 1024
+                                } else {
+                                    tier_fast_bytes
+                                }
+                            }
+                            _ => 0,
+                        }),
+                    _ => tier_fast_bytes,
+                };
+                re_bytes
+                    .saturating_add(unicode_norm.as_ref().map_or(0, |s| s.len()))
+                    .saturating_add(
+                        fallback
+                            .borrow()
+                            .as_ref()
+                            .map_or(0, |fb| fb.estimated_bytes()),
+                    )
+            }
             RegexBackend::BytesFast {
                 normalized,
                 fallback,
@@ -723,7 +761,16 @@ impl CompiledRegex {
             } => mini
                 .as_ref()
                 .map_or(0, |m| m.estimated_bytes())
-                .saturating_add(if re.get().is_some() { tier_fast_bytes } else { 0 })
+                .saturating_add(match re.get() {
+                    Some(Some((_, tf))) => {
+                        if (*tf & PAT_FLAG_TIER_256K) != 0 {
+                            256 * 1024
+                        } else {
+                            tier_fast_bytes
+                        }
+                    }
+                    _ => 0,
+                })
                 .saturating_add(unicode_norm.len())
                 .saturating_add(
                     fallback
@@ -3642,7 +3689,7 @@ fn strip_charset_flags_for_ascii_bytes(norm: &str) -> std::borrow::Cow<'_, str> 
     std::borrow::Cow::Owned(out)
 }
 
-fn build_ascii_bytes_re(unicode_norm: &str) -> Option<regex::bytes::Regex> {
+fn build_ascii_bytes_re(unicode_norm: &str) -> Option<(regex::bytes::Regex, u8)> {
     let stripped_zw: std::borrow::Cow<'_, str> = if unicode_norm.contains(r"\u{200C}") {
         let mut s = unicode_norm.replace(r"[^\w\u{200C}\u{200D}]", r"\W");
         if s.contains(r"\u{200C}") {
@@ -3659,13 +3706,14 @@ fn build_ascii_bytes_re(unicode_norm: &str) -> Option<regex::bytes::Regex> {
         .size_limit(64 * 1024)
         .build()
     {
-        Ok(r) => Some(r),
+        Ok(r) => Some((r, 0u8)),
         Err(regex::Error::CompiledTooBig(_)) => regex::bytes::RegexBuilder::new(&ascii_cow)
             .unicode(false)
             .dfa_size_limit(32 * 1024)
             .size_limit(256 * 1024)
             .build()
-            .ok(),
+            .ok()
+            .map(|r| (r, PAT_FLAG_TIER_256K)),
         Err(_) => None,
     }
 }
@@ -16363,7 +16411,7 @@ impl CompiledRegex {
                         });
                     }
                 }
-                if let Some(ascii_re) = build_ascii_bytes_re(&normalized) {
+                if let Some((ascii_re, tier_flag)) = build_ascii_bytes_re(&normalized) {
                     let capture_names = if perl_capture_names.len() == ascii_re.captures_len().saturating_sub(1) {
                         perl_capture_names
                     } else {
@@ -16386,7 +16434,7 @@ impl CompiledRegex {
                         capture_names,
                         literal_needle,
                         capture_locs: std::cell::RefCell::new(None),
-                        pat_flags: 0,
+                        pat_flags: tier_flag,
         deferred_user_props: None,
                     });
                 }
@@ -16429,7 +16477,7 @@ impl CompiledRegex {
                         });
                     }
                 }
-                if let Some(ascii_re) = build_ascii_bytes_re(&normalized) {
+                if let Some((ascii_re, tier_flag)) = build_ascii_bytes_re(&normalized) {
                     let capture_names = if perl_capture_names.len() == ascii_re.captures_len().saturating_sub(1) {
                         perl_capture_names
                     } else {
@@ -16440,7 +16488,7 @@ impl CompiledRegex {
                             .collect()
                     };
                     let cell = std::cell::OnceCell::new();
-                    let _ = cell.set(Some(ascii_re));
+                    let _ = cell.set(Some((ascii_re, tier_flag)));
                     return Ok(Self {
                         pattern: pattern.to_owned(),
                         flags,
@@ -16455,7 +16503,7 @@ impl CompiledRegex {
                         capture_names,
                         literal_needle,
                         capture_locs: std::cell::RefCell::new(None),
-                        pat_flags: 0,
+                        pat_flags: tier_flag,
         deferred_user_props: None,
                     });
                 }
@@ -18009,7 +18057,7 @@ impl CompiledRegex {
                             })
                         } else {
                             let mut fb_ref = fallback.borrow_mut();
-                            let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(fallback_pat));
+                            let fb = Utf8Fallback::get_or_build(&mut fb_ref, ctx, || Utf8Fallback::build(fallback_pat));
                             fb.find_at(text, start_byte, false, &self.capture_names, ctx, has_vm_last_closed)
                         }
                     }
@@ -18072,7 +18120,7 @@ impl CompiledRegex {
                     }
                     if (*ci || *anchor_end) && !text[start_byte..].is_ascii() {
                         let mut fb_ref = fallback.borrow_mut();
-                        let fb = fb_ref.get_or_insert_with(|| {
+                        let fb = Utf8Fallback::get_or_build(&mut fb_ref, ctx, || {
                             let (norm, _, _, _, _) = normalize_perl_regex(&self.pattern, self.flags);
                             Utf8Fallback::build(&norm)
                         });
@@ -18104,7 +18152,7 @@ impl CompiledRegex {
                             i = end;
                         } else if (*ci || *anchor_end) && !text[i..].is_ascii() {
                             let mut fb_ref = fallback.borrow_mut();
-                            let fb = fb_ref.get_or_insert_with(|| {
+                            let fb = Utf8Fallback::get_or_build(&mut fb_ref, ctx, || {
                                 let (norm, _, _, _, _) =
                                     normalize_perl_regex(&self.pattern, self.flags);
                                 Utf8Fallback::build(&norm)
@@ -18646,7 +18694,7 @@ impl CompiledRegex {
                     })
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
-                    let fb = fb_ref.get_or_insert_with(|| {
+                    let fb = Utf8Fallback::get_or_build(&mut fb_ref, ctx, || {
                         let raw = self.pattern.strip_prefix(r"\G").unwrap_or(&self.pattern);
                         let (norm, _, _, _, _) = normalize_perl_regex(raw, self.flags);
                         Utf8Fallback::build(&norm)
@@ -18733,7 +18781,7 @@ impl CompiledRegex {
                     })
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
-                    let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(unicode_norm));
+                    let fb = Utf8Fallback::get_or_build(&mut fb_ref, ctx, || Utf8Fallback::build(unicode_norm));
                     fb.find_at(text, start_byte, true, &self.capture_names, ctx, has_vm_last_closed)
                 }
             }
@@ -18769,7 +18817,7 @@ impl CompiledRegex {
                     })
                 } else {
                     let mut fb_ref = fallback.borrow_mut();
-                    let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(normalized));
+                    let fb = Utf8Fallback::get_or_build(&mut fb_ref, ctx, || Utf8Fallback::build(normalized));
                     fb.find_at(text, start_byte, false, &self.capture_names, ctx, has_vm_last_closed)
                 }
             }
@@ -18863,7 +18911,7 @@ impl CompiledRegex {
                         }
                     }
                     let mut fb_ref = fallback.borrow_mut();
-                    let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(unicode_norm));
+                    let fb = Utf8Fallback::get_or_build(&mut fb_ref, ctx, || Utf8Fallback::build(unicode_norm));
                     return fb.find_at(text, start_byte, false, &self.capture_names, ctx, has_vm_last_closed);
                 }
                 if start_byte == 0 {
@@ -18907,8 +18955,19 @@ impl CompiledRegex {
                         scanned_bytes.set(usize::MAX);
                     }
                 }
+                let was_uninit = re.get().is_none();
                 let built_opt = re.get_or_init(|| build_ascii_bytes_re(unicode_norm));
-                let Some(active_re) = built_opt.as_ref() else {
+                if was_uninit {
+                    if let Some((_, tf)) = built_opt.as_ref() {
+                        let added = if (*tf & PAT_FLAG_TIER_256K) != 0 {
+                            256 * 1024
+                        } else {
+                            estimate_fast_tier1_bytes(&self.pattern)
+                        };
+                        ctx.fallback_bytes_added = ctx.fallback_bytes_added.saturating_add(added);
+                    }
+                }
+                let Some((active_re, _)) = built_opt.as_ref() else {
                     if let Some(prog) = mini.as_deref() {
                         *has_vm_last_closed = true;
                         let (m_opt, err) = prog.find_from_with_gpos_ctx(
@@ -19077,7 +19136,7 @@ impl CompiledRegex {
                                 }
                             }
                             let mut fb_ref = fallback.borrow_mut();
-                            let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(u_norm));
+                            let fb = Utf8Fallback::get_or_build(&mut fb_ref, out_ctx, || Utf8Fallback::build(u_norm));
                             return fb.find_at(hay, sb, false, &self.capture_names, out_ctx, out_vm);
                         }
                     }
@@ -19175,10 +19234,22 @@ impl CompiledRegex {
                                 }
                                 scanned_bytes.set(usize::MAX);
                             }
+                            let was_uninit = re.get().is_none();
                             let built_opt = re.get_or_init(|| {
                                 unicode_norm.as_deref().and_then(build_ascii_bytes_re)
                             });
-                            let Some(r) = built_opt.as_ref() else {
+                            if was_uninit {
+                                if let Some((_, tf)) = built_opt.as_ref() {
+                                    let added = if (*tf & PAT_FLAG_TIER_256K) != 0 {
+                                        256 * 1024
+                                    } else {
+                                        estimate_fast_tier1_bytes(&self.pattern)
+                                    };
+                                    out_ctx.fallback_bytes_added =
+                                        out_ctx.fallback_bytes_added.saturating_add(added);
+                                }
+                            }
+                            let Some((r, _)) = built_opt.as_ref() else {
                                 *out_vm = true;
                                 let (m_opt, err) = mini.find_from_with_gpos_ctx(
                                     hay,
@@ -19241,9 +19312,14 @@ impl CompiledRegex {
                 let m_trim = run_one(trimmed, start_byte, &mut ctx_trim, &mut vm_trim);
                 let mut ctx_full = ctx.clone();
                 ctx_full.budget = ctx_trim.budget.clone();
+                ctx_full.fallback_bytes_added = 0;
                 let mut vm_full = false;
                 let m_full = run_one(text, start_byte, &mut ctx_full, &mut vm_full);
                 ctx.budget = ctx_full.budget.clone();
+                ctx.fallback_bytes_added = ctx
+                    .fallback_bytes_added
+                    .saturating_add(ctx_trim.fallback_bytes_added)
+                    .saturating_add(ctx_full.fallback_bytes_added);
                 match (m_trim, m_full) {
                     (None, full) => {
                         ctx.last_closed_capture = ctx_full.last_closed_capture;
@@ -19536,7 +19612,7 @@ impl CompiledRegex {
                 ..
             } => {
                 if let Some(opt) = re.get() {
-                    return opt.as_ref();
+                    return opt.as_ref().map(|(r, _)| r);
                 }
                 if mini.is_some() {
                     let cur = scanned_bytes.get();
@@ -19549,7 +19625,9 @@ impl CompiledRegex {
                     }
                 }
                 scanned_bytes.set(usize::MAX);
-                re.get_or_init(|| build_ascii_bytes_re(unicode_norm)).as_ref()
+                re.get_or_init(|| build_ascii_bytes_re(unicode_norm))
+                    .as_ref()
+                    .map(|(r, _)| r)
             }
             _ => None,
         }
@@ -19578,7 +19656,7 @@ impl CompiledRegex {
                 ..
             } => {
                 if let Some(opt) = re.get() {
-                    return opt.as_ref();
+                    return opt.as_ref().map(|(r, _)| r);
                 }
                 let cur = scanned_bytes.get();
                 if cur < 512 {
@@ -19595,6 +19673,7 @@ impl CompiledRegex {
                         .and_then(build_ascii_bytes_re)
                 })
                 .as_ref()
+                .map(|(r, _)| r)
             }
             _ => None,
         }
@@ -19979,6 +20058,30 @@ impl RegexCache {
     #[inline(always)]
     pub fn estimated_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    /// Recompute cached entry sizes after lazy `Utf8Fallback` / ASCII DFA upgrades
+    /// and evict oldest entries until `total_bytes <= max_bytes`.
+    #[cold]
+    #[inline(never)]
+    pub fn resync_and_evict(&mut self) {
+        let mut total = 0usize;
+        for (pat, flags, cached_bytes) in &mut self.order {
+            if let Some(rx) = self.map.get(&(pat.clone(), *flags)) {
+                let fresh = rx
+                    .estimated_bytes()
+                    .saturating_add(pat.len().saturating_mul(2));
+                *cached_bytes = fresh;
+                total = total.saturating_add(fresh);
+            }
+        }
+        self.total_bytes = total;
+        while !self.order.is_empty() && self.total_bytes > self.max_bytes {
+            if let Some((old_pat, old_flags, old_bytes)) = self.order.pop_front() {
+                self.map.remove(&(old_pat, old_flags));
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
     }
 
     pub fn get_or_compile(

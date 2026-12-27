@@ -3829,10 +3829,18 @@ fn call_builtin_rest(
                             fl.multiline = true;
                             let mrx = vm.regex_cache.get_or_compile("^", fl)?;
                             let mut mctx = vm.make_match_context();
-                            split_regex_vals(&mrx, &text, limit, &mut mctx, split_max_parts)?
+                            let out = split_regex_vals(&mrx, &text, limit, &mut mctx, split_max_parts)?;
+                            if mctx.fallback_bytes_added != 0 {
+                                vm.sync_lazy_regex_budget()?;
+                            }
+                            out
                         } else {
                             let mut mctx = vm.make_match_context();
-                            split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?
+                            let out = split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?;
+                            if mctx.fallback_bytes_added != 0 {
+                                vm.sync_lazy_regex_budget()?;
+                            }
+                            out
                         }
                     } else {
                         let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
@@ -3898,7 +3906,11 @@ fn call_builtin_rest(
                             } else {
                                 let rx = vm.regex_cache.get_or_compile(&ps, fl)?;
                                 let mut mctx = vm.make_match_context();
-                                split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?
+                                let out = split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?;
+                                if mctx.fallback_bytes_added != 0 {
+                                    vm.sync_lazy_regex_budget()?;
+                                }
+                                out
                             }
                         }
                     }
@@ -5490,6 +5502,16 @@ fn call_builtin_rest(
                     vm.budget.max_arr_len,
                     vm.budget.max_str_bytes,
                 )?;
+                let res_bytes = results
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>())
+                    .saturating_add(
+                        results
+                            .iter()
+                            .map(|s| s.capacity().saturating_add(32))
+                            .fold(0usize, usize::saturating_add),
+                    );
+                vm.check_heap_budget_add(res_bytes)?;
                 let n = results.len() as i64;
                 vm.list_buf.clear();
                 for r in results {
@@ -5507,16 +5529,31 @@ fn call_builtin_rest(
                         vm.budget.max_arr_len,
                         vm.budget.max_str_bytes,
                     )?;
+                    let iter_bytes = results
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>())
+                        .saturating_add(
+                            results
+                                .iter()
+                                .map(|s| s.capacity().saturating_add(32))
+                                .fold(0usize, usize::saturating_add),
+                        );
+                    vm.check_heap_budget_add(iter_bytes)?;
+                    vm.glob_iters_bytes = vm.glob_iters_bytes.saturating_add(iter_bytes);
                     vm.glob_iters.insert(key, results.into_iter());
                 }
                 let next_item = vm.glob_iters.get_mut(&key).and_then(|it| it.next());
                 match next_item {
                     Some(s) => {
+                        vm.glob_iters_bytes = vm
+                            .glob_iters_bytes
+                            .saturating_sub(s.capacity().saturating_add(32));
                         let sv = vm.heap.alloc_str(s);
                         Ok(taint_fresh_str(vm, sv))
                     }
                     None => {
                         vm.glob_iters.remove(&key);
+                        vm.resync_glob_iters_bytes();
                         Ok(Value::UNDEF)
                     }
                 }

@@ -139,6 +139,9 @@ pub struct MatchContext {
     /// When `Some(start)`, reject zero-width top-level matches starting at `start`
     /// so scalar `/g` zero-width retries advance cleanly without bypassing `RegexBudget`.
     pub require_nonempty_at: Option<usize>,
+    /// Cumulative estimated bytes allocated by lazy `Utf8Fallback` or lazy ASCII DFA
+    /// upgrades during matching so callers can resync `RegexCache` and heap budgets.
+    pub fallback_bytes_added: usize,
 }
 
 impl Default for MatchContext {
@@ -156,6 +159,7 @@ impl Default for MatchContext {
             postponed_collect_armed: false,
             postponed_ends: None,
             require_nonempty_at: None,
+            fallback_bytes_added: 0,
         }
     }
 }

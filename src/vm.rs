@@ -190,6 +190,8 @@ pub struct PosTable {
     pub default_match_is_utf8: bool,
     /// Per-VM POSIX locale UTF-8 flag forwarded to `MatchContext` in hot regex paths.
     pub locale_is_utf8: bool,
+    /// Cumulative bytes allocated by lazy `Utf8Fallback` / ASCII DFA upgrades during hot matches.
+    pub lazy_regex_bytes_added: usize,
 }
 
 impl Default for PosTable {
@@ -203,6 +205,7 @@ impl Default for PosTable {
             g_budget: crate::regex_engine::RegexBudget::default(),
             default_match_is_utf8: true,
             locale_is_utf8: false,
+            lazy_regex_bytes_added: 0,
         }
     }
 }
@@ -1099,6 +1102,10 @@ pub struct Vm {
     pub tied_handles: HashMap<GcId, Value>,
     pub imported_cvs: HashSet<(SymId, SymId)>,
     pub hint_snapshots: Vec<(i64, Vec<(String, Value)>)>,
+    pub hint_snapshots_bytes: usize,
+    pub glob_iters_bytes: usize,
+    pub hash_utf8_keys_bytes: usize,
+    pub once_regex_cache_bytes: usize,
     pub mro_c3_pkgs: HashSet<SymId>,
     pub is_forked_child: bool,
     pub regex_scalars: HashMap<GcId, Value>,
@@ -1344,6 +1351,10 @@ impl Vm {
             tied_handles: HashMap::default(),
             imported_cvs: HashSet::default(),
             hint_snapshots: Vec::new(),
+            hint_snapshots_bytes: 0,
+            glob_iters_bytes: 0,
+            hash_utf8_keys_bytes: 0,
+            once_regex_cache_bytes: 0,
             mro_c3_pkgs: HashSet::default(),
             is_forked_child: false,
             regex_scalars: HashMap::default(),
@@ -1734,6 +1745,67 @@ impl Vm {
             .saturating_add(self.readonly_hash_keys_bytes)
             .saturating_add(self.overloads_bytes)
             .saturating_add(self.sub_proto_cache_bytes)
+            .saturating_add(self.glob_iters_bytes)
+            .saturating_add(self.hash_utf8_keys_bytes)
+            .saturating_add(self.hint_snapshots_bytes)
+            .saturating_add(self.once_regex_cache_bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn resync_glob_iters_bytes(&mut self) {
+        if self.glob_iters.is_empty() {
+            self.glob_iters_bytes = 0;
+            return;
+        }
+        let mut total = self
+            .glob_iters
+            .capacity()
+            .saturating_mul(std::mem::size_of::<((u32, usize), std::vec::IntoIter<String>)>());
+        for it in self.glob_iters.values() {
+            let slice = it.as_slice();
+            total = total.saturating_add(slice.len().saturating_mul(std::mem::size_of::<String>()));
+            for s in slice {
+                total = total.saturating_add(s.capacity().saturating_add(32));
+            }
+        }
+        self.glob_iters_bytes = total;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn resync_once_regex_cache_bytes(&mut self) {
+        let Some(r) = self.rare_state.as_ref() else {
+            self.once_regex_cache_bytes = 0;
+            return;
+        };
+        let mut total = r
+            .once_regex_cache
+            .capacity()
+            .saturating_mul(std::mem::size_of::<((usize, usize), Rc<CompiledRegex>)>());
+        for rx in r.once_regex_cache.values() {
+            total = total.saturating_add(rx.estimated_bytes());
+        }
+        self.once_regex_cache_bytes = total;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn sync_lazy_regex_budget(&mut self) -> VmResult<()> {
+        self.pos_map.lazy_regex_bytes_added = 0;
+        self.regex_cache.resync_and_evict();
+        if self
+            .rare_state
+            .as_ref()
+            .is_some_and(|r| !r.once_regex_cache.is_empty())
+        {
+            self.resync_once_regex_cache_bytes();
+        }
+        if self.heap.max_heap_bytes != 0 {
+            self.heap.resync_container_bytes();
+            self.check_heap_budget_add(0)?;
+        }
+        Ok(())
     }
 
     /// Reclaim stale `(GcId, gen)` entries in `readonly_hash_keys` for freed hashes and
@@ -2971,9 +3043,19 @@ impl Vm {
         eval_ctx: Context,
     ) -> VmResult<u32> {
         if self.heap.max_heap_bytes != 0 {
-            // Bound transient lex/parse/compile amplification (Tokens + AST + bytecode can
-            // expand ~48x per byte of source) before allocating token/AST vectors.
-            let compile_peak = code.len().saturating_mul(48);
+            // Bound transient lex/parse/compile amplification (Tokens + AST + bytecode +
+            // closure subs can expand sharply on dense statement/block sequences like
+            // `sub{}` or `1;` repeats) before allocating token/AST vectors.
+            let mut stmt_or_block = 0usize;
+            for &b in code.as_bytes() {
+                if b == b';' || b == b'{' {
+                    stmt_or_block += 1;
+                }
+            }
+            let compile_peak = code
+                .len()
+                .saturating_mul(48)
+                .saturating_add(stmt_or_block.saturating_mul(256));
             self.check_heap_budget_add(compile_peak)?;
         }
         let mut extra_subs = Vec::new();
@@ -3064,6 +3146,9 @@ impl Vm {
         let (_, main_id) = match install_res {
             Ok(pair) => pair,
             Err(e) => {
+                if Self::is_fatal_budget_err(&e) {
+                    return Err(e);
+                }
                 return Err(Self::format_eval_begin_err(e, &eval_name, &eval_begin_lines));
             }
         };
@@ -3151,44 +3236,54 @@ impl Vm {
 
     #[inline(never)]
     fn validate_eval_sub_regexes_cold(&self, start_fid: usize, eval_name: &str) -> VmResult<()> {
+        let mut validated_static: HashSet<(&str, &str)> = HashSet::default();
         for fid in start_fid..self.subs.len() {
             let sub = &self.subs[fid];
-            for (rx_idx, (pat, flags_s)) in sub.regex_specs.iter().enumerate() {
-                if pat.is_empty()
-                    || pat.contains("(?{")
-                    || pat.contains("(??{")
-                    || pat.contains("\\p{")
-                    || pat.contains("\\P{")
-                    || (pat.contains("\\N{") && self.active_charname_resolver_cb().is_some())
-                    || crate::regex_vm::has_code_eval_sentinel(pat)
-                {
-                    continue;
-                }
-                let flags = RegexFlags::from_str(flags_s);
-                let mut ref_oi = 0usize;
-                let mut line = sub.lines.first().copied().unwrap_or(1);
+            if sub.regex_specs.len() > u16::MAX as usize {
+                return Err(format!(
+                    "Too many regular expressions in single subroutine (> 65535) at {eval_name} line 1.\n"
+                ));
+            }
+            if !sub.regex_specs.is_empty() {
+                let mut first_op_for_rx: Vec<Option<usize>> = vec![None; sub.regex_specs.len()];
                 for (oi, op) in sub.ops.iter().enumerate() {
-                    let matched = match *op {
-                        Op::MakeQr { rx_idx: r, .. }
-                        | Op::MatchRegex { rx_idx: r, .. }
-                        | Op::SubstRegex { rx_idx: r, .. }
-                        | Op::SubstRegexEval { rx_idx: r, .. } => r as usize == rx_idx,
-                        _ => false,
+                    let r = match *op {
+                        Op::MakeQr { rx_idx, .. }
+                        | Op::MatchRegex { rx_idx, .. }
+                        | Op::SubstRegex { rx_idx, .. }
+                        | Op::SubstRegexEval { rx_idx, .. } => rx_idx as usize,
+                        _ => continue,
                     };
-                    if matched {
-                        ref_oi = oi;
-                        if let Some(&ln) = sub.lines.get(oi) {
-                            line = ln;
+                    if let Some(slot) = first_op_for_rx.get_mut(r) {
+                        if slot.is_none() {
+                            *slot = Some(oi);
                         }
-                        break;
                     }
                 }
-                if let Err(e) = CompiledRegex::compile_static(pat, flags) {
-                    let msg = e.trim_end_matches('\n');
-                    return Err(format!("{msg} at {eval_name} line {line}.\n"));
-                }
-                if let Some(err) = self.fatal_eval_sub_regex_warn_cold(sub, pat, flags, eval_name, ref_oi, line) {
-                    return Err(err);
+                let default_line = sub.lines.first().copied().unwrap_or(1);
+                for (rx_idx, (pat, flags_s)) in sub.regex_specs.iter().enumerate() {
+                    if pat.is_empty()
+                        || pat.contains("(?{")
+                        || pat.contains("(??{")
+                        || pat.contains("\\p{")
+                        || pat.contains("\\P{")
+                        || (pat.contains("\\N{") && self.active_charname_resolver_cb().is_some())
+                        || crate::regex_vm::has_code_eval_sentinel(pat)
+                    {
+                        continue;
+                    }
+                    let ref_oi = first_op_for_rx[rx_idx].unwrap_or(0);
+                    let line = sub.lines.get(ref_oi).copied().unwrap_or(default_line);
+                    let flags = RegexFlags::from_str(flags_s);
+                    if validated_static.insert((pat.as_str(), flags_s.as_str())) {
+                        if let Err(e) = CompiledRegex::compile_static(pat, flags) {
+                            let msg = e.trim_end_matches('\n');
+                            return Err(format!("{msg} at {eval_name} line {line}.\n"));
+                        }
+                    }
+                    if let Some(err) = self.fatal_eval_sub_regex_warn_cold(sub, pat, flags, eval_name, ref_oi, line) {
+                        return Err(err);
+                    }
                 }
             }
             // Also validate `Op::MakeQrDyn` whose pattern comes directly from a constant `LoadStr`
@@ -3349,6 +3444,11 @@ impl Vm {
         let mut pending_subs_bytes = 0usize;
         let mut pending_const_heap_bytes = 0usize;
         for sub in &new_subs {
+            if sub.regex_specs.len() > u16::MAX as usize {
+                return Err(format!(
+                    "Too many regular expressions in single subroutine (> 65535) at {file_name} line 1.\n"
+                ));
+            }
             pending_subs_bytes =
                 pending_subs_bytes.saturating_add(Self::compiled_sub_estimated_bytes(sub));
             pending_const_heap_bytes = pending_const_heap_bytes.saturating_add(
@@ -3530,11 +3630,15 @@ impl Vm {
         let num_begins = compiled.begin_ids.len();
         let has_live_hints = !self.hint_snapshots.is_empty() || self.has_live_h_glob();
         if num_begins > 0 || (compiled.num_hint_slots > 0 && has_live_hints) {
+            let slot_add_bytes = (compiled.num_hint_slots as usize)
+                .saturating_mul(std::mem::size_of::<(i64, Vec<(String, Value)>)>());
+            self.check_heap_budget_add(slot_add_bytes)?;
             let hint_base = self.hint_snapshots.len() as u32;
             self.hint_snapshots.resize_with(
                 self.hint_snapshots.len() + compiled.num_hint_slots as usize,
                 || (0, Vec::new()),
             );
+            self.hint_snapshots_bytes = self.hint_snapshots_bytes.saturating_add(slot_add_bytes);
             for sub in &mut self.subs[offset as usize..] {
                 for (_, slot) in &mut sub.hint_ranges {
                     *slot += hint_base;
@@ -3567,6 +3671,20 @@ impl Vm {
                                 .is_some_and(|(b, e)| *b != 0 || !e.is_empty())
                         {
                             let snap = self.snapshot_live_hints();
+                            let new_bytes = Self::hint_snapshot_bytes(&snap);
+                            let old_bytes = self
+                                .hint_snapshots
+                                .get(idx)
+                                .map_or(0, Self::hint_snapshot_bytes);
+                            if new_bytes > old_bytes {
+                                if let Err(e) = self.check_heap_budget_add(new_bytes - old_bytes) {
+                                    self.release_hint_snapshot(snap);
+                                    for s in scope_stack {
+                                        self.release_hint_snapshot(s);
+                                    }
+                                    return Err(e);
+                                }
+                            }
                             self.set_hint_snapshot(idx, snap);
                         }
                     }
@@ -7237,12 +7355,35 @@ impl Vm {
         }
     }
 
+    #[inline]
+    fn hint_snapshot_bytes(snap: &(i64, Vec<(String, Value)>)) -> usize {
+        snap.1
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, Value)>())
+            .saturating_add(
+                snap.1
+                    .iter()
+                    .map(|(k, _)| k.capacity().saturating_add(32))
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
+
     #[inline(never)]
     fn set_hint_snapshot(&mut self, idx: usize, snap: (i64, Vec<(String, Value)>)) {
         if idx >= self.hint_snapshots.len() {
+            let added_slots = (idx + 1).saturating_sub(self.hint_snapshots.len());
             self.hint_snapshots.resize_with(idx + 1, || (0, Vec::new()));
+            self.hint_snapshots_bytes = self.hint_snapshots_bytes.saturating_add(
+                added_slots.saturating_mul(std::mem::size_of::<(i64, Vec<(String, Value)>)>()),
+            );
         }
+        let new_bytes = Self::hint_snapshot_bytes(&snap);
         let old = std::mem::replace(&mut self.hint_snapshots[idx], snap);
+        let old_bytes = Self::hint_snapshot_bytes(&old);
+        self.hint_snapshots_bytes = self
+            .hint_snapshots_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
         self.release_hint_snapshot(old);
     }
 
@@ -16096,6 +16237,9 @@ impl Vm {
                         }
                         self.last_match_pos = 0;
                     }
+                    if self.pos_map.lazy_regex_bytes_added != 0 {
+                        self.sync_lazy_regex_budget()?;
+                    }
                     if let Some(info) = info_opt {
                         self.apply_match_info_val(Some(tv), info);
                     }
@@ -16861,26 +17005,67 @@ impl Vm {
         self.pos_map.locale_is_utf8 = self.is_posix_locale_utf8();
     }
 
+    #[cold]
+    #[inline(never)]
+    pub fn prune_hash_utf8_keys(&mut self) {
+        let Some(map) = self.hash_utf8_keys.as_mut() else {
+            self.hash_utf8_keys_bytes = 0;
+            return;
+        };
+        let heap = &self.heap;
+        map.retain(|&(hid, gen), _| heap.is_alive_gen(hid, gen));
+        let mut total = 0usize;
+        for set in map.values() {
+            total = total.saturating_add(
+                set.capacity()
+                    .saturating_mul(std::mem::size_of::<String>().saturating_add(32)),
+            );
+            for k in set {
+                total = total.saturating_add(k.capacity());
+            }
+        }
+        self.hash_utf8_keys_bytes = total;
+    }
+
     #[inline]
     pub fn set_hash_key_utf8_flag(&mut self, hid: GcId, key_str: &str, key_is_flagged: bool) {
         if key_is_flagged {
+            let add_est = key_str.len().saturating_add(64);
+            if self.hash_utf8_keys_bytes.saturating_add(add_est) > 64 * 1024 {
+                self.prune_hash_utf8_keys();
+            }
             let gen = self.heap.gen_of(hid);
-            self.hash_utf8_keys
+            let owned = key_str.to_owned();
+            let add_bytes = owned.capacity().saturating_add(64);
+            if self
+                .hash_utf8_keys
                 .get_or_insert_with(Box::default)
                 .entry((hid, gen))
                 .or_default()
-                .insert(key_str.to_owned());
+                .insert(owned)
+            {
+                self.hash_utf8_keys_bytes = self.hash_utf8_keys_bytes.saturating_add(add_bytes);
+            }
         } else if let Some(map) = self.hash_utf8_keys.as_mut() {
             if !map.is_empty() {
                 let gen = self.heap.gen_of(hid);
+                let mut removed_bytes = 0usize;
                 let empty = if let Some(set) = map.get_mut(&(hid, gen)) {
-                    set.remove(key_str);
+                    if let Some(old) = set.take(key_str) {
+                        removed_bytes = old.capacity().saturating_add(64);
+                    }
                     set.is_empty()
                 } else {
                     false
                 };
                 if empty {
                     map.remove(&(hid, gen));
+                }
+                if map.is_empty() {
+                    self.hash_utf8_keys_bytes = 0;
+                } else if removed_bytes != 0 {
+                    self.hash_utf8_keys_bytes =
+                        self.hash_utf8_keys_bytes.saturating_sub(removed_bytes);
                 }
             }
         }
@@ -16904,14 +17089,22 @@ impl Vm {
             return;
         }
         let gen = self.heap.gen_of(hid);
+        let mut removed_bytes = 0usize;
         let empty = if let Some(set) = map.get_mut(&(hid, gen)) {
-            set.remove(key_str);
+            if let Some(old) = set.take(key_str) {
+                removed_bytes = old.capacity().saturating_add(64);
+            }
             set.is_empty()
         } else {
             false
         };
         if empty {
             map.remove(&(hid, gen));
+        }
+        if map.is_empty() {
+            self.hash_utf8_keys_bytes = 0;
+        } else if removed_bytes != 0 {
+            self.hash_utf8_keys_bytes = self.hash_utf8_keys_bytes.saturating_sub(removed_bytes);
         }
     }
 
@@ -16924,7 +17117,17 @@ impl Vm {
             return;
         }
         let gen = self.heap.gen_of(hid);
-        map.remove(&(hid, gen));
+        if let Some(set) = map.remove(&(hid, gen)) {
+            if map.is_empty() {
+                self.hash_utf8_keys_bytes = 0;
+            } else {
+                let mut removed = 0usize;
+                for k in &set {
+                    removed = removed.saturating_add(k.capacity().saturating_add(64));
+                }
+                self.hash_utf8_keys_bytes = self.hash_utf8_keys_bytes.saturating_sub(removed);
+            }
+        }
     }
 
     #[inline]
@@ -17403,6 +17606,9 @@ impl Vm {
                         self.pos_map.remove(&k);
                     }
                 }
+                if mctx.fallback_bytes_added != 0 {
+                    self.sync_lazy_regex_budget()?;
+                }
                 self.list_written = true;
                 return Ok(Value::from_i48_unchecked(count as i64));
             }
@@ -17425,6 +17631,9 @@ impl Vm {
             } else {
                 rx.find_all_with_ctx(text, &mut mctx)
             };
+            if mctx.fallback_bytes_added != 0 {
+                self.sync_lazy_regex_budget()?;
+            }
             for old in self.list_buf.drain(..) {
                 self.heap.release(old);
             }
@@ -17498,6 +17707,9 @@ impl Vm {
                 rx.find_from_ascii_with_ctx(text, start, None, &mut mctx)
             };
             self.pos_map.g_budget = mctx.budget;
+            if mctx.fallback_bytes_added != 0 {
+                self.sync_lazy_regex_budget()?;
+            }
             res
         };
         if let Some(m) = found {
@@ -19084,6 +19296,9 @@ impl Vm {
                 }
             }
         }
+        if mctx.fallback_bytes_added != 0 {
+            self.sync_lazy_regex_budget()?;
+        }
         if pos < text.len() {
             subst_try_push_str(&mut out, &text[pos..], max_str_bytes)?;
         }
@@ -19205,6 +19420,9 @@ impl Vm {
             if !rx.flags.global {
                 break;
             }
+        }
+        if mctx.fallback_bytes_added != 0 {
+            self.sync_lazy_regex_budget()?;
         }
         if count == 0 {
             return Ok((text.to_owned(), 0, any_repl_tainted));
@@ -21519,7 +21737,22 @@ impl Vm {
             }
         }
         if is_once {
-            self.rare_mut().once_regex_cache.insert((fid, ip), Rc::clone(&rx));
+            let rx_bytes = rx
+                .estimated_bytes()
+                .saturating_add(std::mem::size_of::<((usize, usize), Rc<CompiledRegex>)>());
+            self.check_heap_budget_add(rx_bytes)?;
+            let prev = self
+                .rare_mut()
+                .once_regex_cache
+                .insert((fid, ip), Rc::clone(&rx));
+            if let Some(old_rx) = prev {
+                self.once_regex_cache_bytes = self
+                    .once_regex_cache_bytes
+                    .saturating_sub(old_rx.estimated_bytes())
+                    .saturating_add(rx.estimated_bytes());
+            } else {
+                self.once_regex_cache_bytes = self.once_regex_cache_bytes.saturating_add(rx_bytes);
+            }
         }
         Ok(rx)
         })();
@@ -25273,6 +25506,9 @@ impl Vm {
             if let Some(info) = info_opt {
                 self.apply_match_info_val(Some(tv), info);
             }
+            if self.pos_map.lazy_regex_bytes_added != 0 {
+                self.sync_lazy_regex_budget()?;
+            }
             if matched {
                 self.last_successful_regex = Some(Rc::clone(&rx));
                 self.maybe_set_unnamed_verb_regmark(&rx);
@@ -25701,6 +25937,9 @@ impl Vm {
             let res = exec_subst_pure_from(&rx, &text, &repl, start_pos, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
             self.last_captures = last_caps;
             let (new_opt, cnt, match_info) = res?;
+            if mctx.fallback_bytes_added != 0 {
+                self.sync_lazy_regex_budget()?;
+            }
             if let Some(info) = match_info {
                 self.apply_match_info(info);
             }
@@ -29284,6 +29523,9 @@ impl Vm {
         let mut mctx = self.make_match_context();
         let hit = rx.find_from_with_ctx(&s, 0, &mut mctx).is_some();
         self.sync_pos_match_flags(true);
+        if mctx.fallback_bytes_added != 0 {
+            self.sync_lazy_regex_budget()?;
+        }
         Ok(hit)
     }
 
@@ -41499,6 +41741,9 @@ impl Vm {
             return Err(e);
         }
         hook.finish(count > 0, last_reg_val_id);
+        if mctx.fallback_bytes_added != 0 {
+            self.sync_lazy_regex_budget()?;
+        }
         if count == 0 {
             return Ok((text.to_owned(), 0, any_repl_tainted));
         }

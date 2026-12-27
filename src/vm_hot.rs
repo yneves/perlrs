@@ -264,6 +264,10 @@ impl VmHotExt for Vm {
                         .saturating_add(self.readonly_hash_keys_bytes)
                         .saturating_add(self.overloads_bytes)
                         .saturating_add(self.sub_proto_cache_bytes)
+                        .saturating_add(self.glob_iters_bytes)
+                        .saturating_add(self.hash_utf8_keys_bytes)
+                        .saturating_add(self.hint_snapshots_bytes)
+                        .saturating_add(self.once_regex_cache_bytes)
                         .saturating_add(
                             self.local_undo
                                 .capacity()
@@ -11009,6 +11013,9 @@ fn fast_match_regex_op(
                 if regex_needs_default_utf8_flag(rx, known_ascii) {
                     return None;
                 }
+                if heap.max_heap_bytes != 0 && known_ascii != Some(true) {
+                    return None;
+                }
                 if let Some(pos_info) = resolve_fast_pos_key(
                     prev_op,
                     regs,
@@ -12796,6 +12803,11 @@ fn exec_match_scalar_borrowed_hot_inner(
                 &mut mctx,
             );
             pos_map.g_budget = mctx.budget;
+            if mctx.fallback_bytes_added != 0 {
+                pos_map.lazy_regex_bytes_added = pos_map
+                    .lazy_regex_bytes_added
+                    .saturating_add(mctx.fallback_bytes_added);
+            }
             res
         };
         if let Some(m) = m_opt {
@@ -13370,6 +13382,11 @@ fn exec_match_scalar_borrowed_hot_inner(
                 rx.find_from_ascii_with_ctx(text, start, known_ascii, &mut mctx)
             };
             pos_map.g_budget = mctx.budget;
+            if mctx.fallback_bytes_added != 0 {
+                pos_map.lazy_regex_bytes_added = pos_map
+                    .lazy_regex_bytes_added
+                    .saturating_add(mctx.fallback_bytes_added);
+            }
             res
         };
         if let Some(m) = m_opt {
@@ -13399,6 +13416,11 @@ fn exec_match_scalar_borrowed_hot_inner(
                         .with_budget(std::mem::take(&mut pos_map.g_budget));
                     let res = crate::vm::find_nonempty_at_cold_ctx(rx, text, start, &mut mctx);
                     pos_map.g_budget = mctx.budget;
+                    if mctx.fallback_bytes_added != 0 {
+                        pos_map.lazy_regex_bytes_added = pos_map
+                            .lazy_regex_bytes_added
+                            .saturating_add(mctx.fallback_bytes_added);
+                    }
                     res
                 };
                 if let Some(m) = m_opt {

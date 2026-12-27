@@ -2012,3 +2012,125 @@ fn final_closure_r3_regex_backend_tr_index_vm_tables_and_eval_compile_g15_g19_g2
         );
     }
 }
+
+#[test]
+fn final_closure_r4_lazy_utf8_regex_vm_tables_and_eval_dos_g22_g23_g24() {
+    // G22: Lazy Utf8Fallback + ASCII-only build_ascii_bytes_re tier accounting + RegexCache resync
+    // and live HeapObj::Regex resync after lazy UTF-8 match upgrades.
+    {
+        let ascii_cache = r#"my $u = "a" . ("b" x 1000); my $ws = q(\w) x 1000; for my $i (1..60) { my $p = "a+$ws(?:z|$i)?"; $u =~ /$p/u; } print "OK\n";"#;
+        let run_ascii = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(ascii_cache),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(
+            run_ascii.exit_code, 0,
+            "G22(1) ASCII regex cache loop failed: stderr={}",
+            run_ascii.stderr
+        );
+        assert_eq!(run_ascii.stdout, "OK\n");
+
+        let utf8_cache = r#"my $u = "a" . ("\x{100}" x 1000); my $ws = q(\W) x 1000; for my $i (1..12) { my $p = "a+$ws(?:z|$i)?"; $u =~ /$p/u; } print "OK\n";"#;
+        let run_utf8 = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(utf8_cache),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(
+            run_utf8.exit_code, 0,
+            "G22(2) UTF-8 regex cache loop failed: stderr={}",
+            run_utf8.stderr
+        );
+        assert_eq!(run_utf8.stdout, "OK\n");
+
+        let deferred_qr = r#"my @a; my $u = "a" . ("\x{100}" x 1000); my $ws = q(\W) x 1000; for my $i (1..120) { my $p = "a+$ws(?:z|$i)?"; push @a, qr/$p/ui; } for my $r (@a) { $u =~ $r; } die "BYPASS_QR_UTF8\n";"#;
+        let run_qr = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(deferred_qr),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_qr.exit_code, 0, "G22(3) deferred qr Utf8Fallback bypassed heap budget");
+        assert!(
+            run_qr.stderr.contains("Out of memory"),
+            "G22(3) unexpected stderr={}",
+            run_qr.stderr
+        );
+    }
+
+    // G23: Account/prune glob_iters, hash_utf8_keys, hint_snapshots, and once_regex_cache.
+    {
+        // Dead hashes must be pruned from hash_utf8_keys instead of accumulating unboundedly.
+        let hash_utf8_freed = r#"my $k = "a" x 1000000; utf8::upgrade($k); for my $i (1..40) { my $ki = "$k$i"; utf8::upgrade($ki); my %h; $h{$ki} = 1; } print "OK\n";"#;
+        let run_h = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(hash_utf8_freed),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(
+            run_h.exit_code, 0,
+            "G23(2) hash_utf8_keys dead-hash pruning failed: stderr={}",
+            run_h.stderr
+        );
+        assert_eq!(run_h.stdout, "OK\n");
+
+        for (label, code) in [
+            (
+                "glob_iters",
+                r#"my $a = "a" x 500; my $b = "b" x 500; my $g = "{$a,$b}" x 10; for my $i (1..20) { eval "my \$x = glob(\$g);"; } die "DONE\n";"#,
+            ),
+            (
+                "hint_snapshots",
+                r#"BEGIN { $^H{"k" . ("a" x 1000000)} = 1; } for my $i (1..60) { eval "my \$x = $i;"; } die "DONE\n";"#,
+            ),
+            (
+                "once_regex_cache",
+                r#"my $p = "([\\x{0}-\\x{ffff}]{100})\\1"; for my $i (1..400) { eval "my \$q = \$p . $i; \"b\" =~ /\$q/o;"; } die "DONE\n";"#,
+            ),
+        ] {
+            let run = execute_captured_with_config(
+                RunConfig::sandboxed().with_eval(code),
+                b"",
+                Some(65536),
+            );
+            assert_ne!(run.exit_code, 0, "G23 {label} bypassed heap budget");
+            assert!(
+                run.stderr.contains("Out of memory"),
+                "G23 {label} unexpected stderr={}",
+                run.stderr
+            );
+        }
+    }
+
+    // G24: Bounded eval compile peak for dense short statements/closures, O(N) regex validation,
+    // and explicit rejection of > u16::MAX regexes in a single sub.
+    for (label, code) in [
+        ("eval_rx_125k", r#"my $s = "/a/;" x 125000; eval $s; die "DONE:$@\n";"#),
+        ("eval_sub_100k", r#"eval ("sub{}" x 100000); die "DONE:$@\n";"#),
+        ("eval_stmt_250k", r#"eval ("1;" x 250000); die "DONE:$@\n";"#),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G24 {label} bypassed heap budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G24 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+    let run_rx_u16 = execute_captured_with_config(
+        RunConfig::default().with_eval(r#"my $s = "/a/;" x 70000; eval $s; print "ERR=$@" if $@;"#),
+        b"",
+        Some(65536),
+    );
+    assert_eq!(run_rx_u16.exit_code, 0, "G24(1) unbudgeted >65535 regex eval crashed: stderr={}", run_rx_u16.stderr);
+    assert!(
+        run_rx_u16.stdout.contains("Too many regular expressions"),
+        "G24(1) expected explicit >65535 regex error, got stdout={} stderr={}",
+        run_rx_u16.stdout,
+        run_rx_u16.stderr
+    );
+}
