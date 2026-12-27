@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:48:59.124Z",
-  "seq": 258,
+  "updatedAt": "2026-12-27T14:49:22.730Z",
+  "seq": 259,
   "clearances": [
     {
       "id": "clr-63e61031a567",
@@ -49,29 +49,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:51:50.044Z",
       "expiresAtMs": 1798383110044,
-      "missionId": null
-    },
-    {
-      "id": "clr-ddf85a43ad2c",
-      "flightId": "land-fix-cls",
-      "flightName": "land-fix-cls",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "scripts/verify-iso.sh",
-        "web/app.js",
-        "web/index.html",
-        "web/style.css"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:48:59.124Z",
-      "initialAcquiredAtMs": 1798382939124,
-      "renewCount": 0,
-      "ownerPid": 2875,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:53:59.124Z",
-      "expiresAtMs": 1798383239124,
       "missionId": null
     }
   ],
@@ -486,6 +463,20 @@
         "src/platform.rs"
       ],
       "summary": "Flight land-platform-miri-fflush landed a416575e touching zones [src/platform.rs]"
+    },
+    {
+      "id": "ntm-d542656b41",
+      "ts": "2026-12-27T14:49:22.730Z",
+      "kind": "LANDED",
+      "flightId": "land-fix-cls",
+      "headSha": "0c1c8aaae27923890e75a901e31c3969559fd6ac",
+      "zones": [
+        "scripts/verify-iso.sh",
+        "web/app.js",
+        "web/index.html",
+        "web/style.css"
+      ],
+      "summary": "Flight land-fix-cls landed 0c1c8aaa touching zones [scripts/verify-iso.sh, web/app.js, web/index.html, web/style.css]"
     }
   ],
   "waiters": []
