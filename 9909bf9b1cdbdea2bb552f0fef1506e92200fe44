@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r2-core-sys",
+  "clearanceId": "clr-430545193813",
+  "zones": [
+    "crates/perlrs-sys/src/sysops.rs",
+    "src/value.rs",
+    "src/gc.rs",
+    "src/vm_hot.rs"
+  ],
+  "mapHash": "46af217f212341e2eb2b9f19ebe2245bef5c943b4eafc0b8ebbaaa08f037a2e3",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T15:59:55.257Z"
+}
