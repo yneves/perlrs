@@ -98,7 +98,7 @@
         <hr class="double" />
 
         <div class="abstract-box">
-          <strong>Abstract.</strong> Classic C Perl 5 combines deterministic reference counting, a large backtracking regex engine, and dynamic hash-heavy semantics that historically leak cyclic graphs, stall on catastrophic backtracking, and allocate heavily per scalar. <code>perlrs</code> re-implements Classic Perl 5 from scratch in pure Rust without linking <code>libperl</code>, pairing 64-bit NaN-boxed scalars and 48-byte arena slots with immediate reference counting plus Bacon-Rajan cycle collection, a three-tier linear-first regex engine, an optional macOS ARM64 loop JIT, and a zero-dependency <code>wasm32-unknown-unknown</code> Web Worker build.
+          <strong>Abstract.</strong> Classic C Perl 5 combines deterministic reference counting, a large backtracking regex engine, and dynamic hash-heavy semantics that historically leak cyclic graphs, stall on catastrophic backtracking, and allocate heavily per scalar. <code>perlrs</code> re-implements Classic Perl 5 from scratch in pure Rust without linking <code>libperl</code>, pairing 64-bit NaN-boxed scalars and 48-byte arena slots with immediate reference counting plus Bacon-Rajan cycle collection, a three-tier linear-first regex engine, an optional macOS ARM64 loop JIT, and a zero-dependency freestanding WebAssembly (<code>wasm32</code>) Web Worker build.
         </div>
 
         <div class="stat-strip">
@@ -119,7 +119,7 @@
           </div>
         </div>
 
-        <p>Every measurement on this site is exported directly from commit <code>19cae7e</code> artifacts via <code>scripts/export-web-benchmarks.mjs</code> into <a href="./data/benchmarks.json"><code>web/data/benchmarks.json</code></a>. Where <code>perlrs</code> diverges from C <code>perl v5.34.1</code>, the discrepancy is documented alongside its baseline verification instead of suppressed.</p>
+        <p>Every measurement on this site is exported directly from commit <code>19cae7e</code> artifacts via <code>scripts/export-web-benchmarks.py</code> into <a href="./data/benchmarks.json"><code>web/data/benchmarks.json</code></a>. Where <code>perlrs</code> diverges from C <code>perl v5.34.1</code>, the discrepancy is documented alongside its baseline verification instead of suppressed.</p>
 
         <p>Key technical findings:</p>
         <ul>
@@ -661,7 +661,7 @@ $ cargo test --test security --test security_parity</pre>
 
       <!-- A. WASM WORKBENCH -->
       <section class="chapter wide" id="ch-workbench" data-chapter-id="workbench">
-        <p class="kicker">A · Client-Side Execution · wasm32-unknown-unknown</p>
+        <p class="kicker">A · Client-Side Execution · Freestanding WebAssembly (wasm32)</p>
         <h2>WebAssembly Workbench</h2>
         <p class="measure">Executes real <code>perlrs.wasm</code> locally inside a Web Worker — zero server calls, zero external scripts. Run code, toggle Perl CLI flags, pass <code>STDIN</code>, or inspect compiled register bytecode via <code>--disasm</code>. Runaway scripts terminate and respawn after 5 seconds.</p>
 
@@ -740,7 +740,7 @@ $ cargo test --test security --test security_parity</pre>
       <section class="chapter wide" id="ch-oneliners" data-chapter-id="oneliners">
         <p class="kicker">B · Verified Corpus · 50/50 WASM &amp; perl v5.34.1 Exact</p>
         <h2>Verified One-Liners (50)</h2>
-        <p class="measure">All 50 programs are verified by <code>node scripts/verify-wasm.mjs</code> against <code>web/pkg/perlrs.wasm</code> and benchmarked against <code>perl v5.34.1</code> (<code>1.351&times;</code> geomean speedup).</p>
+        <p class="measure">All 50 programs are verified by <code>bash scripts/verify-wasm.sh</code> against <code>web/pkg/perlrs.wasm</code> and benchmarked against <code>perl v5.34.1</code> (<code>1.351&times;</code> geomean speedup).</p>
 
         <div class="ctrl-bar">
           <div class="ctrl-group" id="cat-tabs" role="group" aria-label="One-liner categories"></div>
@@ -792,7 +792,7 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
 $ bash benchmarks/bench.sh --assert-2x
 $ PERLRS_NO_JIT=1 bash benchmarks/bench.sh --assert-2x
 $ bash scripts/parity.sh --gate
-$ node scripts/verify-wasm.mjs
+$ bash scripts/verify-wasm.sh
 $ bash scripts/verify-iso.sh</pre>
 
         <div class="chapter-nav">
@@ -821,7 +821,7 @@ $ bash scripts/verify-iso.sh</pre>
               <tr><td><code>proofs/</code> &amp; <code>fuzz/</code></td><td class="dir-desc">Z3 SMT ARM64 JIT translation validation, Verus GC invariants, and <code>diff_perl5</code> libFuzzer target.</td></tr>
               <tr><td><code>research/</code></td><td class="dir-desc">Repeatable corpus redaction pipeline, structured CSV/JSON telemetry, empirical report, IMRaD paper, and zero-leak audit.</td></tr>
               <tr><td><code>docs/design/</code></td><td class="dir-desc">Interactive monograph design variations and subtraction manifest.</td></tr>
-              <tr><td><code>scripts/</code></td><td class="dir-desc"><code>parity.sh</code>, <code>build-wasm.sh</code>, <code>verify-wasm.mjs</code>, <code>export-web-benchmarks.mjs</code>, <code>verify-iso.sh</code>, <code>verify-formal.sh</code>.</td></tr>
+              <tr><td><code>scripts/</code></td><td class="dir-desc"><code>parity.sh</code>, <code>build-wasm.sh</code>, <code>verify-wasm.sh</code>, <code>export-web-benchmarks.py</code>, <code>verify-iso.sh</code>, <code>verify-formal.sh</code>.</td></tr>
               <tr><td><code>web/</code></td><td class="dir-desc">Static monograph site, <code>data/benchmarks.json</code>, <code>data/research.json</code>, Web Worker host, and compiled <code>pkg/perlrs.wasm</code>.</td></tr>
               <tr><td><code>macos.order</code></td><td class="dir-desc">7-band profile-guided Mach-O linker orderfile.</td></tr>
             </tbody>

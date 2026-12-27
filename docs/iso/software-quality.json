@@ -37,7 +37,7 @@
     {
       "id": "maintainability",
       "status": "PASS",
-      "evidence": "Modular workspace (src/ + crates/perlrs-*), -D warnings clean build, reproducible export-web-benchmarks.mjs and verify-iso.sh gates."
+      "evidence": "Modular workspace (src/ + crates/perlrs-*), -D warnings clean build, reproducible export-web-benchmarks.py and verify-iso.sh gates."
     },
     {
       "id": "flexibility",
@@ -58,7 +58,7 @@
     "benchmarks/boundaries/run.sh",
     "benchmarks/stress/run.sh",
     "scripts/parity.sh",
-    "scripts/verify-wasm.mjs",
+    "scripts/verify-wasm.sh",
     "tests/security.rs",
     "tests/memory_leaks.rs",
     "web/worker.js",

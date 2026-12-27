@@ -98,8 +98,8 @@
   ],
   "correspondenceRules": [
     "Every ADR cites its primary source file in src/ or macos.order.",
-    "Every benchmark and binary-layout figure in web/ derives from scripts/export-web-benchmarks.mjs.",
-    "Every WASM-supported one-liner in web/oneliners.js is verified by scripts/verify-wasm.mjs."
+    "Every benchmark and binary-layout figure in web/ derives from scripts/export-web-benchmarks.py.",
+    "Every WASM-supported one-liner in web/data/oneliners.json is verified by scripts/verify-wasm.sh."
   ],
   "axes": [
     {
@@ -120,7 +120,7 @@
     {
       "id": "correspondence-rules",
       "status": "PASS",
-      "evidence": "Enforced mechanically by verify-wasm.mjs, export-web-benchmarks.mjs, and verify-iso.sh."
+      "evidence": "Enforced mechanically by verify-wasm.sh, export-web-benchmarks.py, and verify-iso.sh."
     }
   ],
   "groundedPaths": [
@@ -135,7 +135,7 @@
     "src/platform.rs",
     "macos.order",
     "web/worker.js",
-    "web/oneliners.js",
+    "web/data/oneliners.json",
     "web/data/benchmarks.json"
   ]
 }

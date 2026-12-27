@@ -22,125 +22,90 @@ fi
 
 mkdir -p "$(dirname "$JSON_OUT")"
 
-node - "$ROOT" "$BIN" "$PERL" "$NO_JIT" "$JSON_OUT" <<'JS'
-import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { performance } from 'node:perf_hooks';
+python3 - "$ROOT" "$BIN" "$PERL" "$NO_JIT" "$JSON_OUT" <<'PY'
+import json, math, os, subprocess, sys, time
 
-const [root, binPath, perlPath, noJitStr, jsonOut] = process.argv.slice(2);
-const noJit = noJitStr === '1';
-const mod = await import(pathToFileURL(path.join(root, 'web', 'oneliners.js')).href);
-const ONELINERS = mod.ONELINERS;
+root, bin_path, perl_path, no_jit_str, json_out = sys.argv[1:6]
+no_jit = no_jit_str == "1"
+catalog = json.load(open(os.path.join(root, "web", "data", "oneliners.json"), encoding="utf-8"))
+oneliners = catalog["oneliners"]
 
-const envRs = { ...process.env };
-if (noJit) envRs.PERLRS_NO_JIT = '1';
+env_rs = dict(os.environ)
+if no_jit:
+    env_rs["PERLRS_NO_JIT"] = "1"
 
-const perlVer = spawnSync(perlPath, ['-e', 'print $^V'], { encoding: 'utf8' }).stdout.trim();
-const mode = noJit ? 'NO_JIT' : 'JIT';
+perl_ver = subprocess.check_output([perl_path, "-e", "print $^V"], text=True).strip()
+mode = "NO_JIT" if no_jit else "JIT"
+print(f"=== 50 Hardcore & Classic Perl One-Liners: perlrs ({mode}) vs perl {perl_ver} ===\n")
+print(f"{'ID':<24} {'CAT':<10} {'PERL_MS':>8} {'RS_MS':>8} {'SPEEDUP':>8} | {'OUT_B':>6} | PARITY")
+print("-" * 84)
 
-console.log(`=== 50 Hardcore & Classic Perl One-Liners: perlrs (${mode}) vs perl ${perlVer} ===\n`);
-console.log(`${'ID'.padEnd(24)} ${'CAT'.padEnd(10)} ${'PERL_MS'.padStart(8)} ${'RS_MS'.padStart(8)} ${'SPEEDUP'.padStart(8)} | ${'OUT_B'.padStart(6)} | PARITY`);
-console.log('-'.repeat(84));
+def run_one(exe, args, stdin_txt, env):
+    t0 = time.perf_counter()
+    p = subprocess.run([exe] + args, input=stdin_txt or "", text=True, capture_output=True, env=env, timeout=15)
+    ms = (time.perf_counter() - t0) * 1000.0
+    return p.returncode, p.stdout, p.stderr, ms
 
-let fails = 0;
-const rows = [];
-const speedups = [];
+fails = 0
+rows = []
+speedups = []
 
-function runOne(exe, args, stdin, env) {
-  const t0 = performance.now();
-  const r = spawnSync(exe, args, { input: stdin || '', encoding: 'utf8', env, timeout: 15000 });
-  const ms = performance.now() - t0;
-  return { status: r.status ?? -1, stdout: r.stdout ?? '', stderr: r.stderr ?? '', ms };
-}
+for item in oneliners:
+    rs_args = list(item["flags"]) + [item["code"]]
+    pl_args = [f for f in item["flags"] if f != "--gc-stats"] + [item["code"]]
+    stdin_txt = item.get("stdin", "")
 
-for (const item of ONELINERS) {
-  const rsArgs = [...item.flags, item.code];
-  const plArgs = [...item.flags.filter((f) => f !== '--gc-stats'), item.code];
+    p_rc, p_out, p_err, _ = run_one(perl_path, pl_args, stdin_txt, os.environ)
+    r_rc, r_out, r_err, _ = run_one(bin_path, rs_args, stdin_txt, env_rs)
 
-  // Warmup + parity check
-  const pl0 = runOne(perlPath, plArgs, item.stdin, process.env);
-  const rs0 = runOne(binPath, rsArgs, item.stdin, envRs);
+    p_norm, r_norm = p_out, r_out
+    if item["id"] == "json-query":
+        def norm_json(s):
+            idx = s.find("{")
+            if idx < 0: return s
+            obj = json.loads(s[idx:])
+            return s[:idx] + json.dumps(obj, sort_keys=True, separators=(",", ":"))
+        p_norm, r_norm = norm_json(p_norm), norm_json(r_norm)
+    elif item["id"] == "anagrams":
+        p_norm = "\n".join(sorted(p_norm.strip().splitlines()))
+        r_norm = "\n".join(sorted(r_norm.strip().splitlines()))
 
-  // Normalize JSON::PP key order only for json-query (Perl hash randomization!)
-  let pOut = pl0.stdout;
-  let rOut = rs0.stdout;
-  if (item.id === 'json-query') {
-    const norm = (s) => {
-      const idx = s.indexOf('{');
-      if (idx < 0) return s;
-      const obj = JSON.parse(s.slice(idx));
-      const sorted = Object.fromEntries(Object.keys(obj).sort().map((k) => [k, obj[k]]));
-      return s.slice(0, idx) + JSON.stringify(sorted);
-    };
-    pOut = norm(pOut);
-    rOut = norm(rOut);
-  } else if (item.id === 'anagrams') {
-    // values %g hash iteration order varies by hash seed
-    const norm = (s) => s.trim().split('\n').sort().join('\n');
-    pOut = norm(pOut);
-    rOut = norm(rOut);
-  }
+    ok = (p_rc == 0 and r_rc == 0 and p_norm == r_norm and len(r_norm.strip()) > 0)
+    if item["id"] == "quine" and r_out.strip() != item["code"]:
+        ok = False
+    if not ok:
+        fails += 1
 
-  let ok = pl0.status === 0 && rs0.status === 0 && pOut === rOut && rOut.trim().length > 0;
-  if (item.id === 'quine') {
-    if (rs0.stdout.trim() !== item.code) ok = false;
-  }
-  if (!ok) fails++;
+    pt, rt = [], []
+    for k in range(3):
+        if k % 2 == 0:
+            pt.append(run_one(perl_path, pl_args, stdin_txt, os.environ)[3])
+            rt.append(run_one(bin_path, rs_args, stdin_txt, env_rs)[3])
+        else:
+            rt.append(run_one(bin_path, rs_args, stdin_txt, env_rs)[3])
+            pt.append(run_one(perl_path, pl_args, stdin_txt, os.environ)[3])
+    pt.sort()
+    rt.sort()
+    p_med, r_med = pt[1], rt[1]
+    spd = p_med / r_med if r_med > 0 else 0.0
+    if ok:
+        speedups.append(spd)
 
-  // Interleaved median of 3 runs
-  const pt = [], rt = [];
-  for (let k = 0; k < 3; k++) {
-    if (k % 2 === 0) {
-      pt.push(runOne(perlPath, plArgs, item.stdin, process.env).ms);
-      rt.push(runOne(binPath, rsArgs, item.stdin, envRs).ms);
-    } else {
-      rt.push(runOne(binPath, rsArgs, item.stdin, envRs).ms);
-      pt.push(runOne(perlPath, plArgs, item.stdin, process.env).ms);
-    }
-  }
-  pt.sort((a, b) => a - b);
-  rt.sort((a, b) => a - b);
-  const pMed = pt[1], rMed = rt[1];
-  const spd = rMed > 0 ? pMed / rMed : 0;
-  if (ok) speedups.push(spd);
+    verdict = "EXACT" if ok else f"FAIL(p={p_rc},r={r_rc})"
+    print(f"{item['id']:<24} {item['category']:<10} {p_med:>7.2f}ms {r_med:>7.2f}ms {spd:>7.2f}x | {len(r_out):>6} | {verdict}")
+    rows.append({
+        "id": item["id"],
+        "category": item["category"],
+        "perl_ms": round(p_med, 2),
+        "perlrs_ms": round(r_med, 2),
+        "speedup": round(spd, 3),
+        "parity": ok,
+    })
 
-  console.log(
-    `${item.id.padEnd(24)} ${item.category.padEnd(10)} ${pMed.toFixed(2).padStart(7)}ms ${rMed.toFixed(2).padStart(7)}ms ${spd.toFixed(2).padStart(7)}x | ${String(rs0.stdout.length).padStart(6)} | ${ok ? 'EXACT' : `FAIL(p=${pl0.status},r=${rs0.status})`}`
-  );
-  if (!ok) {
-    console.error(`  perl out:   ${JSON.stringify(pl0.stdout.slice(0, 160))}`);
-    console.error(`  perlrs out: ${JSON.stringify(rs0.stdout.slice(0, 160))}`);
-    if (pl0.stderr) console.error(`  perl err:   ${pl0.stderr.slice(0, 160)}`);
-    if (rs0.stderr) console.error(`  perlrs err: ${rs0.stderr.slice(0, 160)}`);
-  }
-
-  rows.push({
-    id: item.id,
-    category: item.category,
-    perl_ms: Number(pMed.toFixed(3)),
-    perlrs_ms: Number(rMed.toFixed(3)),
-    speedup: Number(spd.toFixed(3)),
-    out_bytes: rs0.stdout.length,
-    parity: ok,
-  });
-}
-
-const geo = speedups.length ? Math.exp(speedups.reduce((a, b) => a + Math.log(Math.max(b, 1e-6)), 0) / speedups.length) : 0;
-const faster = rows.filter((r) => r.parity && r.speedup >= 1.0).length;
-console.log('-'.repeat(84));
-console.log(`SUMMARY (${mode}): parity=${rows.length - fails}/${rows.length} EXACT | faster=${faster}/${rows.length} (geomean ${geo.toFixed(2)}x)`);
-
-fs.writeFileSync(jsonOut, JSON.stringify({
-  mode,
-  perl_version: perlVer,
-  total: rows.length,
-  parity_passed: rows.length - fails,
-  faster_count: faster,
-  geomean_speedup: Number(geo.toFixed(3)),
-  rows,
-}, null, 2) + '\n');
-
-if (fails > 0) process.exit(1);
-JS
+geo = math.exp(sum(math.log(s) for s in speedups if s > 0) / len(speedups)) if speedups else 0.0
+print("-" * 84)
+print(f"Summary: {len(oneliners) - fails}/{len(oneliners)} EXACT | Geomean speedup: {geo:.3f}x ({mode})")
+with open(json_out, "w", encoding="utf-8") as f:
+    json.dump({"mode": mode, "perl_version": perl_ver, "geomean_speedup": round(geo, 3), "fails": fails, "rows": rows}, f, indent=2)
+sys.exit(1 if fails > 0 else 0)
+PY

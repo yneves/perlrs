@@ -16,7 +16,7 @@
       "residualScore": 2,
       "evalThreshold": "0 ungrounded metrics; 100% of web/data/benchmarks.json rows trace to commit 19cae7e artifacts",
       "controlPaths": [
-        "scripts/export-web-benchmarks.mjs",
+        "scripts/export-web-benchmarks.py",
         "scripts/parity.sh",
         "benchmarks/bench.sh"
       ],
@@ -69,7 +69,7 @@
       "controlPaths": [
         "scripts/parity.sh",
         "scripts/verify-iso.sh",
-        "scripts/verify-wasm.mjs"
+        "scripts/verify-wasm.sh"
       ],
       "evidence": "Automated gates distinguish baseline-matched skips/failures from regressions and fail closed on skipped tests."
     },
@@ -85,7 +85,7 @@
       "evalThreshold": "51/51 WASM checks; 225/225 Cargo tests; 50/50 Core >= 2.0x",
       "controlPaths": [
         "benchmarks/bench.sh",
-        "scripts/verify-wasm.mjs",
+        "scripts/verify-wasm.sh",
         "tests/differential.rs"
       ],
       "evidence": "Differential harness continuously compares perlrs against pinned reference Perl v5.34.1."
@@ -109,10 +109,10 @@
     }
   ],
   "groundedPaths": [
-    "scripts/export-web-benchmarks.mjs",
+    "scripts/export-web-benchmarks.py",
     "scripts/parity.sh",
     "scripts/verify-iso.sh",
-    "scripts/verify-wasm.mjs",
+    "scripts/verify-wasm.sh",
     "benchmarks/bench.sh",
     "tests/security.rs",
     "tests/differential.rs",

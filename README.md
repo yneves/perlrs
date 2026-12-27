@@ -14,7 +14,7 @@ Technical monograph, interactive benchmark telemetry, and browser WebAssembly wo
 - **Target audience:** Systems engineers evaluating `perlrs` as a Classic Perl 5 runtime, maintainers executing parity/benchmark suites, and contributors modifying the lexer, parser, VM, regex engine, or cycle collector.
 - **Building from source:** Rust stable toolchain (`cargo`).
 - **Benchmarking & parity:** System `/usr/bin/perl` (`v5.34.1` reference baseline) and `python3`.
-- **WebAssembly & ISO checks:** `wasm32-unknown-unknown` target (for rebuilds) and Node.js 20+.
+- **WebAssembly rebuilds:** `wasm32-unknown-unknown` Rust target (verified via pure-Rust `scripts/verify-wasm.sh`).
 
 ## Install
 
@@ -74,7 +74,7 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 | Official `t/` pure-Perl sweep (`517` files) | **501/517 active PASS** | `+ 13` verified platform `skip_all` (`13L/0F/0E`), `0` timeouts, `0` crashes, `3` documented failures |
 | Official `t/re/re_tests` (calibrated) | **1587/1587 (100.0%)** | `0` unsupported skips; `1032` capture expressions checked |
 | Adversarial suite (`517` tests) | **517/517 PASS** | `395/395` parity exact, `15/15` WASM PASS, `0` crashes, `0` timeouts (Perl: `43` timeouts, `4` OOM, `4` RSS leaks, `38` fails) |
-| WASM one-liner verification (`scripts/verify-wasm.mjs`) | **51/51 PASS** | All 50 one-liners + clock import + `--with-disasm` (`1,925,096 B` gzip / `5,837,528 B` raw) |
+| WASM one-liner verification (`scripts/verify-wasm.sh`) | **51/51 PASS** | All 50 one-liners + clock import + `--with-disasm` (`1,925,096 B` gzip / `5,837,528 B` raw) |
 | Core 50 (`benchmarks/bench.sh --assert-2x`) | **50/50 PASS** | `2.012x–31.124x` speedup (`3.068x` geomean), `1.052x–40.464x` lighter RSS |
 | Classics 25 (`benchmarks/classics/run.sh`) | **25/25 EXACT** | `1.77x` geomean speedup, `1.16x` geomean RSS |
 | Hardcore 15 (`benchmarks/hardcore/run.sh`) | **15/15 EXACT** | `1.542x` geomean speedup, `1.058x` geomean RSS |
@@ -114,8 +114,8 @@ bash scripts/parity.sh --gate
 
 # WebAssembly build, verification, benchmark export, and local preview
 ./scripts/build-wasm.sh
-node scripts/verify-wasm.mjs
-node scripts/export-web-benchmarks.mjs
+bash scripts/verify-wasm.sh
+python3 scripts/export-web-benchmarks.py --in-dir <round-dir>
 python3 -m http.server 8765 --directory web
 ```
 

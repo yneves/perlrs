@@ -45,13 +45,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - name: Build perlrs.wasm
         run: ./scripts/build-wasm.sh
-      - name: Verify all 50 one-liners + clock + disasm in Node.js
-        run: node scripts/verify-wasm.mjs
+      - name: Verify all 50 one-liners + clock + disasm (pure-Rust wasmi)
+        run: bash scripts/verify-wasm.sh
 
   windows-check:
     name: Build & Core Tests (windows-latest)

@@ -47,7 +47,7 @@
     {
       "id": "REQ-09",
       "statement": "When executing all 50 documented web one-liners in perlrs.wasm, the verification script MUST return exit code 0 for all 51 checks including clock and disassembly.",
-      "verification": "scripts/verify-wasm.mjs"
+      "verification": "scripts/verify-wasm.sh"
     },
     {
       "id": "REQ-10",
@@ -100,7 +100,7 @@
     "tests/memory_leaks.rs",
     "tests/differential.rs",
     "scripts/parity.sh",
-    "scripts/verify-wasm.mjs",
+    "scripts/verify-wasm.sh",
     "scripts/verify-iso.sh",
     "benchmarks/bench.sh",
     "macos.order",

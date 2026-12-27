@@ -46,6 +46,6 @@
     "web/style.css",
     "web/app.js",
     "web/worker.js",
-    "web/oneliners.js"
+    "web/data/oneliners.json"
   ]
 }

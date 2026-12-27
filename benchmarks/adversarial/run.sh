@@ -342,43 +342,19 @@ else:
     results = [execute_case(p) for p in selected]
 suite_wall_s = time.perf_counter() - t_suite_start
 
-# Optional WASM execution for module=wasm tests
+# Optional WASM execution for module=wasm tests (pure-Rust wasmi verifier)
 wasm_results = []
 wasm_enabled = False
-node_path = shutil.which("node")
+verify_wasm_sh = os.path.join(root, "scripts", "verify-wasm.sh")
 wasm_cases = [r for r in results if r["module"] == "wasm"]
-if run_wasm and wasm_cases and os.path.isfile(wasm_path) and node_path:
+if run_wasm and wasm_cases and os.path.isfile(wasm_path) and os.path.isfile(verify_wasm_sh):
     wasm_enabled = True
-    node_script = r'''
-const fs = require("fs");
-const wasmPath = process.argv[1];
-const files = process.argv.slice(2);
-const bytes = fs.readFileSync(wasmPath);
-WebAssembly.instantiate(bytes, { env: { perlrs_now_ms: () => Date.now() } }).then(({instance}) => {
-  const { memory, wasm_alloc, wasm_dealloc, wasm_run, wasm_result_ptr, wasm_result_len } = instance.exports;
-  const enc = new TextEncoder(), dec = new TextDecoder();
-  const out = [];
-  for (const fp of files) {
-    const src = fs.readFileSync(fp, "utf8");
-    const argBytes = enc.encode(["-e", src].join("\0"));
-    const p = wasm_alloc(argBytes.length);
-    new Uint8Array(memory.buffer, p, argBytes.length).set(argBytes);
-    const t0 = performance.now();
-    wasm_run(p, argBytes.length, 0, 0);
-    const ms = Math.round((performance.now() - t0) * 100) / 100;
-    wasm_dealloc(p, argBytes.length);
-    const res = JSON.parse(dec.decode(new Uint8Array(memory.buffer, wasm_result_ptr(), wasm_result_len())));
-    out.push({ file: fp.split("/").pop(), exit_code: res.exit_code, stdout: res.stdout, stderr: res.stderr, wall_ms: ms });
-  }
-  process.stdout.write(JSON.stringify(out));
-}).catch(err => { console.error(err); process.exit(1); });
-'''
     try:
         proc = subprocess.run(
-            [node_path, "-e", node_script, wasm_path] + [c["path"] for c in wasm_cases],
+            ["bash", verify_wasm_sh, "--wasm", wasm_path, "--files"] + [c["path"] for c in wasm_cases],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=120,
         )
         if proc.returncode == 0:
             raw_wasm = json.loads(proc.stdout)

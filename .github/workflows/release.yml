@@ -75,12 +75,6 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Setup Node.js (WASM verification)
-        if: matrix.kind == 'wasm'
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
       - name: Build native binary
         if: matrix.kind == 'native'
         shell: bash
@@ -91,7 +85,7 @@ jobs:
         shell: bash
         run: |
           ./scripts/build-wasm.sh
-          node scripts/verify-wasm.mjs
+          bash scripts/verify-wasm.sh
 
       - name: Package archive (Unix / WASM)
         if: matrix.archive == 'tar.gz'

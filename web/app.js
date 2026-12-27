@@ -1,6 +1,13 @@
-import { CATEGORIES, ONELINERS, formatCliCommand } from './oneliners.js';
+let CATEGORIES = [];
+let ONELINERS = [];
+let CATEGORY_LABELS = new Map();
 
-const CATEGORY_LABELS = new Map(CATEGORIES.map((c) => [c.id, c.label]));
+function formatCliCommand(flags, code, bin = 'perlrs') {
+  const f = (flags || []).filter(Boolean);
+  const flagStr = f.length ? `${f.join(' ')} ` : '';
+  const escaped = (code || '').replace(/'/g, "'\\''");
+  return `${bin} ${flagStr}'${escaped}'`;
+}
 const CHAPTER_ORDER = [
   'overview',
   'benchmarks',
@@ -1170,22 +1177,36 @@ try {
 }
 applyTheme(savedTheme);
 
-renderCategoryTabs();
-renderOneliners();
+async function loadOnelinersData() {
+  try {
+    const resp = await fetch('./data/oneliners.json', { cache: 'no-cache' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    CATEGORIES = Array.isArray(data.categories) ? data.categories : [];
+    ONELINERS = Array.isArray(data.oneliners) ? data.oneliners : [];
+    CATEGORY_LABELS = new Map(CATEGORIES.map((c) => [c.id, c.label]));
+    renderCategoryTabs();
+    renderOneliners();
+    if (!location.hash.startsWith('#code=') && ONELINERS.length && !codeEl.value) {
+      const starter = ONELINERS.find((x) => x.id === 'prime-regex') || ONELINERS[0];
+      applyFlags(starter.flags);
+      codeEl.value = starter.code;
+      stdinEl.value = starter.stdin || '';
+      setStdinVisible(false);
+      syncFlagPills();
+    }
+  } catch (_err) {
+    if (olListEl) olListEl.replaceChildren(el('p', { class: 'muted-text', text: 'One-liner catalog unavailable.' }));
+  }
+}
 
 if (!tryLoadShareHash()) {
-  const starter = ONELINERS.find((x) => x.id === 'prime-regex') || ONELINERS[0];
-  applyFlags(starter.flags);
-  codeEl.value = starter.code;
-  stdinEl.value = starter.stdin || '';
-  setStdinVisible(false);
-  syncFlagPills();
-
   const initialHash = (location.hash || '').replace(/^#/, '');
   showChapter(CHAPTER_ORDER.includes(initialHash) ? initialHash : 'overview', { updateHash: false, scrollTop: false });
 }
 
 spawnWorker();
+loadOnelinersData();
 loadBenchData();
 loadResearchData();
 
