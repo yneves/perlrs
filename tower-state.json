@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:40:04.916Z",
-  "seq": 312,
-  "clearances": [
-    {
-      "id": "clr-2f51f80e7110",
-      "flightId": "land-builtins-wasm32",
-      "flightName": "land-builtins-wasm32",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:40:04.916Z",
-      "initialAcquiredAtMs": 1798386004916,
-      "renewCount": 0,
-      "ownerPid": 74614,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:45:04.916Z",
-      "expiresAtMs": 1798386304916,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T15:40:17.132Z",
+  "seq": 313,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -621,6 +600,17 @@
         "tests/unit_core.rs"
       ],
       "summary": "Flight land-wave4 landed e6cf2fc5 touching zones [crates/perlrs-core/Cargo.toml, crates/perlrs-vm/Cargo.toml, src/value.rs, src/vm.rs, tests/unit_core.rs]"
+    },
+    {
+      "id": "ntm-ccf6d9029a",
+      "ts": "2026-12-27T15:40:17.132Z",
+      "kind": "LANDED",
+      "flightId": "land-builtins-wasm32",
+      "headSha": "6cc81642e895461367333ae1d53ff1c9804d0899",
+      "zones": [
+        "src/builtins.rs"
+      ],
+      "summary": "Flight land-builtins-wasm32 landed 6cc81642 touching zones [src/builtins.rs]"
     }
   ],
   "waiters": []
