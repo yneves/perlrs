@@ -146,6 +146,24 @@ trait VmHotExt {
     fn pop_frame_hot(&mut self) -> CallFrame;
 }
 
+#[cold]
+#[inline(never)]
+fn check_limits_cold(
+    local_steps: &mut u64,
+    max_steps: u64,
+    max_heap_bytes: usize,
+    heap: &Heap,
+) -> Option<&'static str> {
+    *local_steps = local_steps.saturating_add(1);
+    if *local_steps > max_steps {
+        return Some("Execution step limit exceeded\n");
+    }
+    if max_heap_bytes != 0 && heap.is_heap_limit_exceeded() {
+        return Some("Out of memory: heap byte limit exceeded\n");
+    }
+    None
+}
+
 impl VmHotExt for Vm {
     #[inline(always)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
@@ -259,13 +277,10 @@ impl VmHotExt for Vm {
                         break None;
                     }
                     if enforce_limits {
-                        local_steps = local_steps.saturating_add(1);
-                        if local_steps > max_steps {
-                            budget_err = Some("Execution step limit exceeded\n");
-                            break None;
-                        }
-                        if max_heap_bytes != 0 && heap.is_heap_limit_exceeded() {
-                            budget_err = Some("Out of memory: heap byte limit exceeded\n");
+                        if let Some(err) =
+                            check_limits_cold(&mut local_steps, max_steps, max_heap_bytes, heap)
+                        {
+                            budget_err = Some(err);
                             break None;
                         }
                     }
