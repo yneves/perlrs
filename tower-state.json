@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:59:44.930Z",
-  "seq": 318,
-  "clearances": [
-    {
-      "id": "clr-430545193813",
-      "flightId": "land-r2-core-sys",
-      "flightName": "land-r2-core-sys",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/gc.rs",
-        "src/value.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:59:44.930Z",
-      "initialAcquiredAtMs": 1798387184930,
-      "renewCount": 0,
-      "ownerPid": 89376,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:04:44.930Z",
-      "expiresAtMs": 1798387484930,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T15:59:55.274Z",
+  "seq": 319,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -653,6 +629,20 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-wave5-sec14 landed 777ece8a touching zones [.github/workflows/security-formal.yml, .spec/tasks.jsonl, Cargo.lock, Cargo.toml, fbw/repo.map.fbw, fuzz/Cargo.toml, fuzz/fuzz_targets/diff_perl5.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-1039c22bd4",
+      "ts": "2026-12-27T15:59:55.274Z",
+      "kind": "LANDED",
+      "flightId": "land-r2-core-sys",
+      "headSha": "9909bf9b1cdbdea2bb552f0fef1506e92200fe44",
+      "zones": [
+        "crates/perlrs-sys/src/sysops.rs",
+        "src/gc.rs",
+        "src/value.rs",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-r2-core-sys landed 9909bf9b touching zones [crates/perlrs-sys/src/sysops.rs, src/gc.rs, src/value.rs, src/vm_hot.rs]"
     }
   ],
   "waiters": []
