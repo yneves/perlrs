@@ -1,0 +1,31 @@
+{
+  "standard": "accessibility",
+  "title": "ISO/IEC 40500:2025 (W3C WCAG 2.2 AA) — Accessibility",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "conformanceTarget": "WCAG 2.2 Level AA",
+  "pourPrinciples": [
+    {
+      "id": "perceivable",
+      "controls": "Text/background contrast >= 4.5:1 in both light and dark themes; tabular numerals and text labels accompany all canvas charts."
+    },
+    {
+      "id": "operable",
+      "controls": "Full keyboard navigation (buttons, links, chapter shortcuts disabled while typing), >= 24x24px interactive targets, visible :focus-visible outlines."
+    },
+    {
+      "id": "understandable",
+      "controls": "Consistent sticky chapter rail, explicit lang='en' attribute, clear form labels, and explicit error/empty/loading states in the WASM workbench."
+    },
+    {
+      "id": "robust",
+      "controls": "Semantic HTML5 landmarks (aside, nav, main, section, table), aria-current='page', aria-live status announcements, and zero non-semantic click handlers."
+    }
+  ],
+  "groundedPaths": [
+    "web/index.html",
+    "web/style.css",
+    "web/app.js",
+    "docs/design/variations.html"
+  ]
+}

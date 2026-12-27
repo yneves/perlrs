@@ -1,0 +1,166 @@
+{
+  "standard": "glossary",
+  "title": "ISO 704:2022 — Terminology Work",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "deprecatedTerms": [],
+  "terms": [
+    {
+      "id": "runtime",
+      "term": "perlrs Runtime",
+      "parentConcept": null,
+      "genus": "language execution system",
+      "delimitingCharacteristic": "implements Classic Perl 5 semantics in pure Rust without linking libperl",
+      "intensionalDefinition": "A language execution system that implements Classic Perl 5 semantics in pure Rust without linking libperl.",
+      "groundedPath": "src/lib.rs"
+    },
+    {
+      "id": "nan-boxed-value",
+      "term": "NaN-boxed Value",
+      "parentConcept": "runtime",
+      "genus": "64-bit tagged scalar representation",
+      "delimitingCharacteristic": "encodes signed 48-bit integers, IEEE-754 floats, undef, inline strings up to 6 bytes, and heap handles inside quiet-NaN bit patterns",
+      "intensionalDefinition": "A 64-bit tagged scalar representation that encodes signed 48-bit integers, IEEE-754 floats, undef, inline strings up to 6 bytes, and heap handles inside quiet-NaN bit patterns.",
+      "groundedPath": "src/value.rs"
+    },
+    {
+      "id": "slot-arena",
+      "term": "Slot Arena",
+      "parentConcept": "runtime",
+      "genus": "contiguous heap storage table",
+      "delimitingCharacteristic": "stores managed runtime objects in 48-byte Option<Slot> entries with 16-byte ObjHeader metadata",
+      "intensionalDefinition": "A contiguous heap storage table that stores managed runtime objects in 48-byte Option<Slot> entries with 16-byte ObjHeader metadata.",
+      "groundedPath": "src/gc.rs"
+    },
+    {
+      "id": "cycle-gc",
+      "term": "Cycle Collector",
+      "parentConcept": "slot-arena",
+      "genus": "automatic memory reclamation subsystem",
+      "delimitingCharacteristic": "pairs deterministic reference counting with Bacon-Rajan trial deletion and closed-component collection",
+      "intensionalDefinition": "An automatic memory reclamation subsystem that pairs deterministic reference counting with Bacon-Rajan trial deletion and closed-component collection.",
+      "groundedPath": "src/gc.rs"
+    },
+    {
+      "id": "closed-component-gc",
+      "term": "Closed-Component Fast Collector",
+      "parentConcept": "cycle-gc",
+      "genus": "linear-time cycle reclamation pass",
+      "delimitingCharacteristic": "reclaims isolated reference cycles in O(n) steps without relying on fixed trial-deletion root caps",
+      "intensionalDefinition": "A linear-time cycle reclamation pass that reclaims isolated reference cycles in O(n) steps without relying on fixed trial-deletion root caps.",
+      "groundedPath": "src/gc.rs"
+    },
+    {
+      "id": "weak-ref",
+      "term": "Generational Weak Reference",
+      "parentConcept": "slot-arena",
+      "genus": "non-owning object handle",
+      "delimitingCharacteristic": "pairs an arena index with a generation counter to prevent use-after-free and ABA aliasing after slot reuse",
+      "intensionalDefinition": "A non-owning object handle that pairs an arena index with a generation counter to prevent use-after-free and ABA aliasing after slot reuse.",
+      "groundedPath": "src/gc.rs"
+    },
+    {
+      "id": "register-vm",
+      "term": "Register Bytecode VM",
+      "parentConcept": "runtime",
+      "genus": "virtual machine interpreter",
+      "delimitingCharacteristic": "dispatches fixed-width instructions (Op <= 16 bytes) across virtual register frames",
+      "intensionalDefinition": "A virtual machine interpreter that dispatches fixed-width instructions (Op <= 16 bytes) across virtual register frames.",
+      "groundedPath": "src/vm.rs"
+    },
+    {
+      "id": "inline-cache",
+      "term": "Monomorphic Inline Cache",
+      "parentConcept": "register-vm",
+      "genus": "call-site dispatch cache",
+      "delimitingCharacteristic": "records the most recently observed target class and method handle to skip hash lookups on repeated dispatch",
+      "intensionalDefinition": "A call-site dispatch cache that records the most recently observed target class and method handle to skip hash lookups on repeated dispatch.",
+      "groundedPath": "src/vm_hot.rs"
+    },
+    {
+      "id": "arm64-jit",
+      "term": "ARM64 Loop JIT",
+      "parentConcept": "register-vm",
+      "genus": "optional native machine-code compiler",
+      "delimitingCharacteristic": "emits AArch64 instructions for numeric loops on macOS ARM64 while falling back to the portable VM elsewhere",
+      "intensionalDefinition": "An optional native machine-code compiler that emits AArch64 instructions for numeric loops on macOS ARM64 while falling back to the portable VM elsewhere.",
+      "groundedPath": "src/jit.rs"
+    },
+    {
+      "id": "regex-engine",
+      "term": "Three-Tier Regex Engine",
+      "parentConcept": "runtime",
+      "genus": "pattern matching subsystem",
+      "delimitingCharacteristic": "routes patterns through SIMD literal/fast-path matchers, a bounded linear-time NFA/DFA engine, or a backtracking fallback for backreferences and lookarounds",
+      "intensionalDefinition": "A pattern matching subsystem that routes patterns through SIMD literal/fast-path matchers, a bounded linear-time NFA/DFA engine, or a backtracking fallback for backreferences and lookarounds.",
+      "groundedPath": "src/regex_engine.rs"
+    },
+    {
+      "id": "redos-immunity",
+      "term": "Linear-Time ReDoS Immunity",
+      "parentConcept": "regex-engine",
+      "genus": "worst-case runtime safety property",
+      "delimitingCharacteristic": "bounds matching work linearly with input length on patterns free of backreferences and arbitrary code execution",
+      "intensionalDefinition": "A worst-case runtime safety property that bounds matching work linearly with input length on patterns free of backreferences and arbitrary code execution.",
+      "groundedPath": "src/regex_engine.rs"
+    },
+    {
+      "id": "pgo-orderfile",
+      "term": "PGO Mach-O Orderfile",
+      "parentConcept": "runtime",
+      "genus": "linker symbol ordering specification",
+      "delimitingCharacteristic": "groups hot instruction pages into bounded __text_boot and __text_hot bands from profile-guided runs",
+      "intensionalDefinition": "A linker symbol ordering specification that groups hot instruction pages into bounded __text_boot and __text_hot bands from profile-guided runs.",
+      "groundedPath": "macos.order"
+    },
+    {
+      "id": "wasm-worker",
+      "term": "WASM Sandbox Worker",
+      "parentConcept": "runtime",
+      "genus": "isolated browser execution host",
+      "delimitingCharacteristic": "runs perlrs.wasm inside a Web Worker with in-memory STDIN/STDOUT/STDERR, a 5-second timeout, and instant termination/respawn",
+      "intensionalDefinition": "An isolated browser execution host that runs perlrs.wasm inside a Web Worker with in-memory STDIN/STDOUT/STDERR, a 5-second timeout, and instant termination/respawn.",
+      "groundedPath": "web/worker.js"
+    },
+    {
+      "id": "parity-oracle",
+      "term": "Differential Parity Oracle",
+      "parentConcept": "runtime",
+      "genus": "automated verification harness",
+      "delimitingCharacteristic": "executes identical Perl 5 programs against both perlrs and system /usr/bin/perl v5.34.1 and asserts matching stdout and exit codes",
+      "intensionalDefinition": "An automated verification harness that executes identical Perl 5 programs against both perlrs and system /usr/bin/perl v5.34.1 and asserts matching stdout and exit codes.",
+      "groundedPath": "scripts/parity.sh"
+    },
+    {
+      "id": "legit-skip-all",
+      "term": "Legitimate Skip-All",
+      "parentConcept": "parity-oracle",
+      "genus": "baseline-verified test exclusion",
+      "delimitingCharacteristic": "occurs only when the reference /usr/bin/perl v5.34.1 binary itself emits 1..0 # Skip for the same platform or build reason",
+      "intensionalDefinition": "A baseline-verified test exclusion that occurs only when the reference /usr/bin/perl v5.34.1 binary itself emits 1..0 # Skip for the same platform or build reason.",
+      "groundedPath": "scripts/parity.sh"
+    },
+    {
+      "id": "cliff-workload",
+      "term": "Boundary Cliff Workload",
+      "parentConcept": "parity-oracle",
+      "genus": "escalating resource-stress benchmark",
+      "delimitingCharacteristic": "increases input, cycle, or pattern complexity under 8-second and 1 GB RSS limits until classic Perl 5 fails by timeout or OOM",
+      "intensionalDefinition": "An escalating resource-stress benchmark that increases input, cycle, or pattern complexity under 8-second and 1 GB RSS limits until classic Perl 5 fails by timeout or OOM.",
+      "groundedPath": "benchmarks/boundaries/run.sh"
+    }
+  ],
+  "groundedPaths": [
+    "src/lib.rs",
+    "src/value.rs",
+    "src/gc.rs",
+    "src/vm.rs",
+    "src/vm_hot.rs",
+    "src/jit.rs",
+    "src/regex_engine.rs",
+    "macos.order",
+    "web/worker.js",
+    "scripts/parity.sh",
+    "benchmarks/boundaries/run.sh"
+  ]
+}

@@ -1,0 +1,148 @@
+{
+  "standard": "risk",
+  "title": "ISO 31000:2018 & ISO/IEC 27005:2022 — Risk Management",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "riskAppetiteMaxResidual": 4,
+  "riskRegister": [
+    {
+      "id": "RISK-01",
+      "asset": "Lexer and Parser",
+      "threat": "Deeply nested or malformed Perl input",
+      "vulnerability": "Unbounded recursive descent could overflow stack or panic",
+      "inherentLikelihood": 4,
+      "inherentImpact": 4,
+      "inherentScore": 16,
+      "treatment": "mitigate",
+      "owner": "runtime-maintainers",
+      "controls": "Explicit nesting/depth limits and seeded mutation fuzzing (tests/security.rs).",
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2
+    },
+    {
+      "id": "RISK-02",
+      "asset": "Regex Engine",
+      "threat": "Catastrophic backtracking (ReDoS)",
+      "vulnerability": "Exponential backtracking on nested quantifiers",
+      "inherentLikelihood": 4,
+      "inherentImpact": 4,
+      "inherentScore": 16,
+      "treatment": "mitigate",
+      "owner": "runtime-maintainers",
+      "controls": "Linear-time Tier 1/2 matching and dynamic regex code-eval blocking (src/regex_engine.rs, tests/security.rs).",
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2
+    },
+    {
+      "id": "RISK-03",
+      "asset": "GC Slot Arena",
+      "threat": "Memory exhaustion or use-after-free",
+      "vulnerability": "Cyclic graphs leaking or weak references aliasing reused slots",
+      "inherentLikelihood": 4,
+      "inherentImpact": 4,
+      "inherentScore": 16,
+      "treatment": "mitigate",
+      "owner": "runtime-maintainers",
+      "controls": "Bacon-Rajan + O(n) closed-component collector and generational weak refs (src/gc.rs, tests/memory_leaks.rs).",
+      "residualLikelihood": 1,
+      "residualImpact": 3,
+      "residualScore": 3
+    },
+    {
+      "id": "RISK-04",
+      "asset": "ARM64 Loop JIT",
+      "threat": "Semantic drift or invalid machine code",
+      "vulnerability": "Unsafe codegen or W^X violation on macOS ARM64",
+      "inherentLikelihood": 3,
+      "inherentImpact": 5,
+      "inherentScore": 15,
+      "treatment": "mitigate",
+      "owner": "runtime-maintainers",
+      "controls": "Scoped #[cfg] compilation, differential verification vs PERLRS_NO_JIT=1, and fallback VM (src/jit.rs).",
+      "residualLikelihood": 1,
+      "residualImpact": 3,
+      "residualScore": 3
+    },
+    {
+      "id": "RISK-05",
+      "asset": "OS Syscall & IPC Layer",
+      "threat": "Out-of-bounds memory access or zombie child processes",
+      "vulnerability": "Unchecked SysV shm/ioctl lengths or un-reaped pipe opens",
+      "inherentLikelihood": 3,
+      "inherentImpact": 4,
+      "inherentScore": 12,
+      "treatment": "mitigate",
+      "owner": "runtime-maintainers",
+      "controls": "Bounds checks, NUL-byte env guards, and child reaping on drop/close (src/platform.rs, tests/security.rs).",
+      "residualLikelihood": 1,
+      "residualImpact": 3,
+      "residualScore": 3
+    },
+    {
+      "id": "RISK-06",
+      "asset": "Browser WASM Workbench",
+      "threat": "XSS injection or tab freeze from untrusted scripts",
+      "vulnerability": "Unsafe innerHTML rendering or infinite loops in user code",
+      "inherentLikelihood": 3,
+      "inherentImpact": 4,
+      "inherentScore": 12,
+      "treatment": "mitigate",
+      "owner": "web-maintainers",
+      "controls": "Zero innerHTML sinks in web/app.js, isolated Web Worker, 5-second timeout termination/respawn (web/worker.js).",
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2
+    },
+    {
+      "id": "RISK-07",
+      "asset": "Release Binaries",
+      "threat": "Artifact tampering during distribution",
+      "vulnerability": "Unverified binary downloads",
+      "inherentLikelihood": 2,
+      "inherentImpact": 4,
+      "inherentScore": 8,
+      "treatment": "mitigate",
+      "owner": "release-maintainers",
+      "controls": "Automated GitHub Releases workflow emitting SHA256SUMS.txt checksums (.github/workflows/release.yml).",
+      "residualLikelihood": 1,
+      "residualImpact": 3,
+      "residualScore": 3
+    }
+  ],
+  "axes": [
+    {
+      "id": "parser-and-regex-safety",
+      "status": "PASS",
+      "evidence": "RISK-01 (16 -> 2) and RISK-02 (16 -> 2) mitigated within residual appetite <= 4."
+    },
+    {
+      "id": "memory-and-jit-safety",
+      "status": "PASS",
+      "evidence": "RISK-03 (16 -> 3) and RISK-04 (15 -> 3) mitigated within residual appetite <= 4."
+    },
+    {
+      "id": "os-ipc-and-sandbox",
+      "status": "PASS",
+      "evidence": "RISK-05 (12 -> 3) and RISK-06 (12 -> 2) mitigated within residual appetite <= 4."
+    },
+    {
+      "id": "supply-chain-integrity",
+      "status": "PASS",
+      "evidence": "RISK-07 (8 -> 3) mitigated with SHA256SUMS.txt release checksums."
+    }
+  ],
+  "groundedPaths": [
+    "src/regex_engine.rs",
+    "src/gc.rs",
+    "src/jit.rs",
+    "src/platform.rs",
+    "src/wasm.rs",
+    "tests/security.rs",
+    "tests/memory_leaks.rs",
+    "web/app.js",
+    "web/worker.js",
+    ".github/workflows/release.yml"
+  ]
+}

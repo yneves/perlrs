@@ -1,0 +1,123 @@
+{
+  "standard": "ai-safety",
+  "title": "ISO/IEC 23894:2023 & ISO/IEC 42005:2025 — AI Risk & Impact Governance",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "scopeNote": "perlrs itself is a deterministic, non-LLM compiler and runtime. This assessment governs AI-assisted coding, benchmarking, auditing, and documentation workflows operating on the repository.",
+  "axes": [
+    {
+      "id": "confabulation",
+      "status": "PASS",
+      "likelihood": 3,
+      "impact": 4,
+      "inherentScore": 12,
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2,
+      "evalThreshold": "0 ungrounded metrics; 100% of web/data/benchmarks.json rows trace to commit 19cae7e artifacts",
+      "controlPaths": [
+        "scripts/export-web-benchmarks.mjs",
+        "scripts/parity.sh",
+        "benchmarks/bench.sh"
+      ],
+      "evidence": "All benchmark and parity claims are exported programmatically from measured logs rather than hand-typed."
+    },
+    {
+      "id": "prompt-injection-tool-abuse",
+      "status": "PASS",
+      "likelihood": 3,
+      "impact": 4,
+      "inherentScore": 12,
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2,
+      "evalThreshold": "0 eval/innerHTML sinks in web/; 0 code execution from dynamic regex",
+      "controlPaths": [
+        "tests/security.rs",
+        "web/app.js",
+        "web/worker.js"
+      ],
+      "evidence": "Dynamic regex code evaluation is blocked, browser UI uses zero innerHTML sinks, and WASM lacks shell/FS access."
+    },
+    {
+      "id": "data-privacy-leakage",
+      "status": "PASS",
+      "likelihood": 2,
+      "impact": 4,
+      "inherentScore": 8,
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2,
+      "evalThreshold": "0 secret tokens in repo; 0 outbound telemetry calls in web/",
+      "controlPaths": [
+        "web/worker.js",
+        "web/app.js",
+        "tests/security.rs"
+      ],
+      "evidence": "Browser execution runs strictly locally in-browser with no network transmission of user code or stdin."
+    },
+    {
+      "id": "automation-bias-human-oversight",
+      "status": "PASS",
+      "likelihood": 3,
+      "impact": 3,
+      "inherentScore": 9,
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2,
+      "evalThreshold": "0 false skip_all files; 100% baseline calibration against /usr/bin/perl v5.34.1",
+      "controlPaths": [
+        "scripts/parity.sh",
+        "scripts/verify-iso.sh",
+        "scripts/verify-wasm.mjs"
+      ],
+      "evidence": "Automated gates distinguish baseline-matched skips/failures from regressions and fail closed on skipped tests."
+    },
+    {
+      "id": "distribution-drift",
+      "status": "PASS",
+      "likelihood": 2,
+      "impact": 3,
+      "inherentScore": 6,
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2,
+      "evalThreshold": "51/51 WASM checks; 225/225 Cargo tests; 50/50 Core >= 2.0x",
+      "controlPaths": [
+        "benchmarks/bench.sh",
+        "scripts/verify-wasm.mjs",
+        "tests/differential.rs"
+      ],
+      "evidence": "Differential harness continuously compares perlrs against pinned reference Perl v5.34.1."
+    },
+    {
+      "id": "misuse-blast-radius",
+      "status": "PASS",
+      "likelihood": 2,
+      "impact": 4,
+      "inherentScore": 8,
+      "residualLikelihood": 1,
+      "residualImpact": 2,
+      "residualScore": 2,
+      "evalThreshold": "5s browser worker timeout; bounded parser depth, call depth, and output cap",
+      "controlPaths": [
+        "tests/security.rs",
+        "web/worker.js",
+        "src/regex_engine.rs"
+      ],
+      "evidence": "Untrusted scripts are bounded by recursion ceilings, linear-time regex evaluation, and worker termination."
+    }
+  ],
+  "groundedPaths": [
+    "scripts/export-web-benchmarks.mjs",
+    "scripts/parity.sh",
+    "scripts/verify-iso.sh",
+    "scripts/verify-wasm.mjs",
+    "benchmarks/bench.sh",
+    "tests/security.rs",
+    "tests/differential.rs",
+    "src/regex_engine.rs",
+    "web/app.js",
+    "web/worker.js"
+  ]
+}

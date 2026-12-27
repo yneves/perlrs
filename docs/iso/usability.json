@@ -1,0 +1,51 @@
+{
+  "standard": "usability",
+  "title": "ISO 9241-110:2020 — Ergonomics of Human-System Interaction",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "axes": [
+    {
+      "id": "suitability-for-tasks",
+      "status": "PASS",
+      "evidence": "Research monograph surfaces benchmarks, cliffs, GC data, parity, ISO status, WASM execution, and downloads in direct chapters."
+    },
+    {
+      "id": "self-descriptiveness",
+      "status": "PASS",
+      "evidence": "Live WASM status dot, explicit CLI preview command, inline exit/time/GC telemetry, and per-workload suite labels."
+    },
+    {
+      "id": "conformity-with-expectations",
+      "status": "PASS",
+      "evidence": "Standard Perl CLI flags (-e, -n, -p, -a, -l, -F, -M, -0777) and familiar two-column left-rail navigation pattern."
+    },
+    {
+      "id": "learnability",
+      "status": "PASS",
+      "evidence": "50 verified one-liners with explanations, inline Run, and Open in Workbench plus concise quickstart commands."
+    },
+    {
+      "id": "controllability",
+      "status": "PASS",
+      "evidence": "Stop button terminates and respawns runaway Web Workers immediately; Share Link encodes full editor state in URL hash."
+    },
+    {
+      "id": "use-error-robustness",
+      "status": "PASS",
+      "evidence": "5-second worker timeout recovery, clear empty/error/loading states, and graceful fallback when benchmark JSON fails to load."
+    },
+    {
+      "id": "user-engagement",
+      "status": "PASS",
+      "evidence": "Interactive hover/tap benchmark and cliff plots, sortable data tables, light/dark theme persistence, and keyboard shortcuts."
+    }
+  ],
+  "groundedPaths": [
+    "src/cli.rs",
+    "web/index.html",
+    "web/style.css",
+    "web/app.js",
+    "web/worker.js",
+    "web/oneliners.js"
+  ]
+}

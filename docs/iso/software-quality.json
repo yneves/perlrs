@@ -1,0 +1,67 @@
+{
+  "standard": "software-quality",
+  "title": "ISO/IEC 25010:2023 — Product Quality Model (SQuaRE)",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "axes": [
+    {
+      "id": "functional-suitability",
+      "status": "PASS",
+      "evidence": "225/225 Cargo tests PASS; 501/517 official t/ active PASS + 13 baseline-verified skip_all; re/re_tests 1587/1587 (100.0%)."
+    },
+    {
+      "id": "performance-efficiency",
+      "status": "PASS",
+      "evidence": "Core 50: 50/50 >= 2x faster (2.012x-31.124x, 3.068x geomean), min 1.052x lighter RSS (max 40.464x); Classics 25: 1.77x geo; Hardcore 15: 1.542x geo."
+    },
+    {
+      "id": "compatibility",
+      "status": "PASS",
+      "evidence": "Differential parity matches system /usr/bin/perl v5.34.1 on Stress 25/25, Classics 25/25, Hardcore 15/15, Oneliners 50/50, and Adversarial 395/395."
+    },
+    {
+      "id": "interaction-capability",
+      "status": "PASS",
+      "evidence": "CLI supports standard Perl flags (-e -n -p -a -l -F -M -0777 --disasm --gc-stats); web monograph meets WCAG 2.2 AA with full keyboard navigation."
+    },
+    {
+      "id": "reliability",
+      "status": "PASS",
+      "evidence": "0 crashes and 0 timeouts across 517 official t/ files and 517 adversarial cases; 25/25 boundary cliffs survived vs 4/25 for perl v5.34.1."
+    },
+    {
+      "id": "security",
+      "status": "PASS",
+      "evidence": "14 security tests (fuzzing, recursion depth, output cap, SysV shm/ioctl bounds, dynamic regex code-eval block); linear-time ReDoS immunity; 0 innerHTML sinks in web/."
+    },
+    {
+      "id": "maintainability",
+      "status": "PASS",
+      "evidence": "Modular workspace (src/ + crates/perlrs-*), -D warnings clean build, reproducible export-web-benchmarks.mjs and verify-iso.sh gates."
+    },
+    {
+      "id": "flexibility",
+      "status": "PASS",
+      "evidence": "Runs natively on macOS ARM64 (with optional JIT), portable VM everywhere (PERLRS_NO_JIT=1), and zero-dependency wasm32-unknown-unknown in browsers."
+    },
+    {
+      "id": "safety",
+      "status": "PASS",
+      "evidence": "Browser WASM executes inside an isolated Web Worker with 5-second timeout termination/respawn and zero filesystem or shell bindings."
+    }
+  ],
+  "groundedPaths": [
+    "Cargo.toml",
+    "benchmarks/bench.sh",
+    "benchmarks/classics/run.sh",
+    "benchmarks/hardcore/run.sh",
+    "benchmarks/boundaries/run.sh",
+    "benchmarks/stress/run.sh",
+    "scripts/parity.sh",
+    "scripts/verify-wasm.mjs",
+    "tests/security.rs",
+    "tests/memory_leaks.rs",
+    "web/worker.js",
+    "web/data/benchmarks.json"
+  ]
+}

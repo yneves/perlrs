@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>perlrs — Monograph Design Variations</title>
+  <style>
+    :root, [data-theme="light"] {
+      --bg: #fcfbf8;
+      --rail: #f3efe6;
+      --band: #f4f1ea;
+      --rule: #d6cfc2;
+      --ink: #1c1917;
+      --muted: #52504a;
+      --navy: #2b4c7e;
+      --cobalt: #1f4b8f;
+      --ok: #047857;
+      --err: #991b1b;
+    }
+    [data-theme="dark"] {
+      --bg: #0b0f17;
+      --rail: #0f141e;
+      --band: #131b29;
+      --rule: #243044;
+      --ink: #e6edf5;
+      --muted: #9aa7ba;
+      --navy: #6cb6ff;
+      --cobalt: #60a5fa;
+      --ok: #34d399;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      line-height: 1.55;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--rule);
+      background: var(--rail);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+    }
+    .tabs { display: flex; flex-wrap: wrap; gap: 10px; }
+    button {
+      font: inherit;
+      color: var(--navy);
+      background: transparent;
+      border: 1px solid var(--rule);
+      border-radius: 3px;
+      padding: 6px 12px;
+      min-height: 32px;
+      cursor: pointer;
+    }
+    button[aria-selected="true"], button.active {
+      background: var(--navy);
+      border-color: var(--navy);
+      color: var(--bg);
+    }
+    button:focus-visible { outline: 2px solid var(--cobalt); outline-offset: 2px; }
+    .preview { padding: 28px 24px; max-width: 1180px; margin: 0 auto; }
+    .panel { display: none; border-top: 2px solid var(--navy); padding-top: 20px; }
+    .panel.active { display: block; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+    .serif { font-family: "Iowan Old Style", Georgia, serif; }
+    .meta { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
+    /* Variation A: Archival Monograph */
+    .var-a { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 28px; }
+    .var-a-rail { background: var(--rail); border-right: 1px solid var(--rule); padding: 18px 16px; font-size: 13px; }
+    .var-a-rail ul { list-style: none; padding: 0; margin: 12px 0 0; }
+    .var-a-rail li { padding: 3px 0; color: var(--navy); }
+    .stat-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--ink); border-bottom: 1px solid var(--rule); margin: 18px 0; }
+    .stat-cell { padding: 12px 16px 12px 0; border-right: 1px solid var(--rule); }
+    .stat-cell:not(:first-child) { padding-left: 16px; }
+    .stat-cell:last-child { border-right: none; }
+    .stat-val { font-size: 1.5rem; font-weight: 700; color: var(--navy); }
+    /* Variation B: Telemetry Ledger */
+    .var-b table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .var-b th, .var-b td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--rule); }
+    .var-b th { color: var(--muted); text-transform: uppercase; font-size: 11px; letter-spacing: 0.06em; border-top: 1px solid var(--ink); }
+    /* Variation C: Dark-First Systems Console */
+    .var-c { background: #0a1018; color: #dbeafe; padding: 20px; border-left: 3px solid #60a5fa; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .var-c-bar { height: 10px; background: #1e293b; margin: 6px 0 12px; }
+    .var-c-fill { height: 100%; background: #60a5fa; }
+    @media (max-width: 720px) {
+      .var-a, .stat-strip { grid-template-columns: 1fr; }
+      .var-a-rail { border-right: none; border-bottom: 1px solid var(--rule); }
+      .stat-cell { border-right: none; border-bottom: 1px solid var(--rule); padding-left: 0 !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="tabs" role="tablist" aria-label="Design variations">
+      <button type="button" role="tab" aria-selected="true" data-tab="a">A · Archival Monograph (Selected)</button>
+      <button type="button" role="tab" aria-selected="false" data-tab="b">B · Telemetry Ledger</button>
+      <button type="button" role="tab" aria-selected="false" data-tab="c">C · Systems Console</button>
+    </div>
+    <button type="button" id="theme-btn">Dark mode</button>
+  </header>
+
+  <main class="preview">
+    <section class="panel active" id="panel-a" role="tabpanel">
+      <p class="meta"><strong>Selected for production (<code>web/</code>):</strong> Persistent 248px left chapter rail, zero top header, warm archival paper + Perl navy/cobalt rules, serif headings, tabular monospace measurements, light and dark theme parity.</p>
+      <div class="var-a">
+        <aside class="var-a-rail">
+          <div class="serif" style="font-size:1.15rem;font-weight:700;">perlrs</div>
+          <div class="mono" style="font-size:11px;color:var(--muted);">Perl 5 Runtime · v0.4.0</div>
+          <ul class="mono">
+            <li>01 Overview</li>
+            <li>02 Benchmarks (190)</li>
+            <li>03 Boundary Cliffs (25)</li>
+            <li>04 Memory &amp; Cycle GC</li>
+            <li>05 VM, Layout &amp; JIT</li>
+            <li>06 Parity &amp; Methodology</li>
+            <li>07 ISO Standards (11)</li>
+          </ul>
+        </aside>
+        <div>
+          <p class="mono" style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.08em;">Research Monograph · Commit 19cae7e</p>
+          <h1 class="serif" style="margin:6px 0 10px;">Clean-Room Classic Perl 5 Runtime in Pure Rust</h1>
+          <p class="meta">Deterministic LIFO destruction, Bacon-Rajan cycle collection, linear-time regex safety, and a zero-dependency WebAssembly execution sandbox.</p>
+          <div class="stat-strip">
+            <div class="stat-cell"><div class="mono" style="font-size:10px;color:var(--muted);">CORE 50 SPEEDUP</div><div class="stat-val mono">3.068&times;</div><div class="meta" style="margin:0;">geomean · min 2.012&times;</div></div>
+            <div class="stat-cell"><div class="mono" style="font-size:10px;color:var(--muted);">OFFICIAL t/ PARITY</div><div class="stat-val mono" style="color:var(--ok);">501 / 517</div><div class="meta" style="margin:0;">+13L skip_all · 0 crash</div></div>
+            <div class="stat-cell"><div class="mono" style="font-size:10px;color:var(--muted);">BOUNDARY CLIFFS</div><div class="stat-val mono">25 vs 4</div><div class="meta" style="margin:0;">perlrs vs perl v5.34.1</div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-b" role="tabpanel">
+      <p class="meta"><strong>Rejected:</strong> Dense ledger omits narrative research chapters and leaves less reading measure for methodology, architecture ADRs, and GC analysis.</p>
+      <div class="var-b mono">
+        <table>
+          <thead><tr><th>Suite</th><th>Workloads</th><th>Geomean</th><th>Min / Max</th><th>Peak RSS Ratio</th></tr></thead>
+          <tbody>
+            <tr><td>Core Micro/Macro</td><td>50/50</td><td>3.068&times;</td><td>2.012&times; – 31.124&times;</td><td>1.052&times; – 40.464&times;</td></tr>
+            <tr><td>Classic Perl 5</td><td>25/25</td><td>1.770&times;</td><td>1.070&times; – 10.580&times;</td><td>1.160&times; geo</td></tr>
+            <tr><td>Hardcore Systems</td><td>15/15</td><td>1.542&times;</td><td>1.166&times; – 2.786&times;</td><td>1.058&times; geo</td></tr>
+            <tr><td>Verified One-Liners</td><td>50/50</td><td>1.351&times;</td><td>1.064&times; – 3.067&times;</td><td>n/a</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-c" role="tabpanel">
+      <p class="meta"><strong>Rejected:</strong> Dark-only console weakens print readability and diverges from the dual light/dark archival monograph structure of <code>yneves.com/fly-by-wire</code>.</p>
+      <div class="var-c">
+        <div>CORE_50_GEOMEAN  3.068x  [PASS]</div>
+        <div class="var-c-bar"><div class="var-c-fill" style="width:78%;"></div></div>
+        <div>OFFICIAL_T_517   501/517 ACTIVE + 13L SKIP_ALL [0 CRASH]</div>
+        <div class="var-c-bar"><div class="var-c-fill" style="width:97%;"></div></div>
+        <div>CLIFFS_SURVIVED  25/25 vs 4/25 (perl v5.34.1)</div>
+        <div class="var-c-bar"><div class="var-c-fill" style="width:100%;"></div></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const tabs = document.querySelectorAll('[data-tab]');
+    const panels = document.querySelectorAll('.panel');
+    tabs.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.tab;
+        tabs.forEach((t) => t.setAttribute('aria-selected', String(t === btn)));
+        panels.forEach((p) => p.classList.toggle('active', p.id === 'panel-' + id));
+      });
+    });
+    const themeBtn = document.getElementById('theme-btn');
+    themeBtn.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = next;
+      themeBtn.textContent = next === 'dark' ? 'Light mode' : 'Dark mode';
+    });
+  </script>
+</body>
+</html>

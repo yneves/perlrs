@@ -1,0 +1,32 @@
+{
+  "standard": "plain-writing",
+  "title": "ISO 24495-1:2023 & ISO 24495-2:2025 — Plain Language",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "principles": [
+    {
+      "id": "relevant",
+      "description": "Documentation prioritizes installation, CLI invocation, parity limits, and measured benchmarks."
+    },
+    {
+      "id": "findable",
+      "description": "Headings, chapter rails, and tables organize operational tasks and empirical data without buried prose."
+    },
+    {
+      "id": "understandable",
+      "description": "Removes archaic legalese and informal slang while preserving precise systems terminology."
+    },
+    {
+      "id": "usable",
+      "description": "Commands, flags, and verification scripts are copy-runnable verbatim."
+    }
+  ],
+  "groundedPaths": [
+    "README.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "benchmarks/README.md",
+    "docs/iso/README.md",
+    "web/index.html"
+  ]
+}

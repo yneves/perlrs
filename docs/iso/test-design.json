@@ -1,0 +1,140 @@
+{
+  "standard": "test-design",
+  "title": "ISO/IEC/IEEE 29119-4:2021 — Software Testing Techniques",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "testCases": [
+    {
+      "name": "nan_boxing_ints_floats_undef_heap",
+      "technique": "Equivalence Partitioning",
+      "file": "tests/unit_core.rs",
+      "description": "Partitions signed 48-bit ints, floats, undef, inline strings, and heap handles."
+    },
+    {
+      "name": "perl_truthiness_rules",
+      "technique": "Decision Table",
+      "file": "tests/unit_core.rs",
+      "description": "Checks Perl scalar truth table across '', '0', '0.0', 0, undef, and non-zero values."
+    },
+    {
+      "name": "coercions_and_str_inc",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/unit_core.rs",
+      "description": "Exercises numeric coercion boundaries and alphanumeric string increment carry."
+    },
+    {
+      "name": "bacon_rajan_cycle_collection_and_weak_ref_aba",
+      "technique": "State Transition",
+      "file": "tests/unit_core.rs",
+      "description": "Verifies cycle reclamation and weak-ref generation check after slot reuse."
+    },
+    {
+      "name": "two_tier_regex_and_translit",
+      "technique": "Equivalence Partitioning",
+      "file": "tests/unit_core.rs",
+      "description": "Covers SIMD/linear regex routing, backtracking fallback, and tr/// classes."
+    },
+    {
+      "name": "zero_leak_cyclic_hash_graphs",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/memory_leaks.rs",
+      "description": "Asserts flat live-slot count between small and large cyclic hash graphs."
+    },
+    {
+      "name": "zero_leak_self_referencing_closures",
+      "technique": "State Transition",
+      "file": "tests/memory_leaks.rs",
+      "description": "Verifies self-capturing closure pads are collected without retention."
+    },
+    {
+      "name": "zero_pad_retention_on_large_lexical_buffers",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/memory_leaks.rs",
+      "description": "Confirms lexical string buffers drop cleanly across repeated calls."
+    },
+    {
+      "name": "bounded_eval_and_regex_cache",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/memory_leaks.rs",
+      "description": "Enforces upper bounds on dynamic regex compilation caches."
+    },
+    {
+      "name": "blessed_cycle_runs_destroy_and_frees",
+      "technique": "State Transition",
+      "file": "tests/memory_leaks.rs",
+      "description": "Confirms DESTROY runs before memory reclamation for blessed cyclic graphs."
+    },
+    {
+      "name": "zero_uaf_on_cycles_sharing_external_leaves",
+      "technique": "Pairwise",
+      "file": "tests/memory_leaks.rs",
+      "description": "Pairs cyclic roots with surviving external references to rule out premature free."
+    },
+    {
+      "name": "binary_and_invalid_utf8_stdin_no_ub_or_crash",
+      "technique": "Equivalence Partitioning",
+      "file": "tests/security.rs",
+      "description": "Feeds arbitrary binary and malformed UTF-8 sequences through stdin."
+    },
+    {
+      "name": "infinite_recursion_hits_call_depth_limit_not_sigabrt",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/security.rs",
+      "description": "Verifies controlled error termination at the call-depth ceiling."
+    },
+    {
+      "name": "deep_parser_nesting_rejected_cleanly",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/security.rs",
+      "description": "Rejects excessive parenthesis nesting without stack overflow."
+    },
+    {
+      "name": "captured_output_limit_stops_runaway_stdout",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/security.rs",
+      "description": "Stops runaway captured stdout at the configured output byte cap."
+    },
+    {
+      "name": "dynamic_regex_cannot_execute_code_eval",
+      "technique": "Decision Table",
+      "file": "tests/security.rs",
+      "description": "Blocks code execution directives inside untrusted dynamic regex patterns."
+    },
+    {
+      "name": "seeded_mutation_fuzz_parser_regex_no_panic",
+      "technique": "Equivalence Partitioning",
+      "file": "tests/security.rs",
+      "description": "Runs deterministic mutation fuzzing over lexer, parser, and regex compiler."
+    },
+    {
+      "name": "shm_oob_and_ioctl_bounds_safety",
+      "technique": "Boundary Value Analysis",
+      "file": "tests/security.rs",
+      "description": "Checks bounds guards on SysV shared-memory and ioctl buffer lengths."
+    },
+    {
+      "name": "diff_arithmetic_and_precedence",
+      "technique": "MC/DC",
+      "file": "tests/differential.rs",
+      "description": "Compares arithmetic precedence and bitwise expressions against system perl."
+    },
+    {
+      "name": "diff_deterministic_destroy_lifo",
+      "technique": "State Transition",
+      "file": "tests/differential.rs",
+      "description": "Verifies LIFO destructor ordering matches Classic Perl 5 on scope exit."
+    },
+    {
+      "name": "diff_regex_backref_and_lookaround",
+      "technique": "Pairwise",
+      "file": "tests/differential.rs",
+      "description": "Tests backreferences paired with lookahead and lookbehind assertions."
+    }
+  ],
+  "groundedPaths": [
+    "tests/unit_core.rs",
+    "tests/memory_leaks.rs",
+    "tests/security.rs",
+    "tests/differential.rs"
+  ]
+}

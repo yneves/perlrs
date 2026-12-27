@@ -1,0 +1,46 @@
+{
+  "product": "perlrs",
+  "selectedVariation": "A · Archival Monograph (Perl Navy + Fly-by-Wire Layout)",
+  "mockups": [
+    "docs/design/variations.html"
+  ],
+  "tokens": {
+    "lightBg": "#fcfbf8",
+    "lightRailBg": "#f3efe6",
+    "lightBandBg": "#f4f1ea",
+    "lightRule": "#d6cfc2",
+    "lightInk": "#1c1917",
+    "lightInkSec": "#3f3a34",
+    "lightMuted": "#59544c",
+    "lightAccent": "#1f4b8f",
+    "lightAccentHover": "#173769",
+    "darkBg": "#0b0f17",
+    "darkRailBg": "#0f141e",
+    "darkBandBg": "#121a28",
+    "darkRule": "#243044",
+    "darkInk": "#e6edf5",
+    "darkInkSec": "#cbd5e1",
+    "darkMuted": "#94a3b8",
+    "darkAccent": "#6cb6ff",
+    "railWidth": "248px",
+    "measureMax": "740px",
+    "wideMax": "880px",
+    "okLight": "#047857",
+    "errLight": "#991b1b"
+  },
+  "subtractionLedger": [
+    "Removed gradient pod2html topbar banner (replaced with persistent 248px sticky left rail, zero top header)",
+    "Removed redundant breadcrumb strip duplicating sidebar navigation",
+    "Removed boxed card grid around hero metrics (replaced with single ruled 3-cell empirical stat strip)",
+    "Removed bevel-gradient button styling and double-bordered container nesting",
+    "Removed all innerHTML string-template rendering in web/app.js (replaced with safe DOM helpers)",
+    "Removed stale hard-coded v0.3/93-test/62-of-517 metrics (replaced with web/data/benchmarks.json from commit 19cae7e)"
+  ],
+  "groundedPaths": [
+    "docs/design/variations.html",
+    "web/index.html",
+    "web/style.css",
+    "web/app.js",
+    "web/data/benchmarks.json"
+  ]
+}

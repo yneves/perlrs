@@ -1,0 +1,23 @@
+{
+  "standard": "user-docs",
+  "title": "ISO/IEC/IEEE 26514:2022 — User Documentation",
+  "scaffold": false,
+  "measuredCommit": "19cae7e",
+  "audience": [
+    "Systems engineers evaluating perlrs as a Classic Perl 5 runtime",
+    "Maintainers running parity, benchmark, and WebAssembly verification suites",
+    "Contributors working on compiler, VM, regex, or GC subsystems"
+  ],
+  "prerequisites": [
+    "Rust toolchain (stable) for building from source",
+    "Node.js 20+ for WASM verification and benchmark export scripts",
+    "System Perl 5 (v5.34.1 reference) for differential parity and benchmark comparisons"
+  ],
+  "groundedPaths": [
+    "README.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "benchmarks/README.md",
+    "docs/iso/README.md"
+  ]
+}
