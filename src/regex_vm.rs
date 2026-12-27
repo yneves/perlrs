@@ -9097,7 +9097,9 @@ fn emit_posix_unicode_class(name: &str, neg: bool, out: &mut String) -> bool {
             if let Some(m) = crate::unidata::lookup_gc_mask("z") {
                 append_gc_mask_body(m, &mut body);
             }
-            body.push_str(r"\s");
+            if let Some(a) = crate::unidata::lookup_bin_prop("whitespace") {
+                append_u32_packed_body(a, &mut body);
+            }
         }
         "lower" => {
             if let Some(a) = crate::unidata::lookup_bin_prop("lowercase") {
@@ -13429,7 +13431,9 @@ fn normalize_perl_uniprop_sink(
                     | crate::unidata::lookup_gc_mask("cn").unwrap_or(0)
                     | crate::unidata::lookup_gc_mask("z").unwrap_or(0);
                 append_gc_mask_body(mask, &mut body);
-                body.push_str(r"\s");
+                if let Some(a) = crate::unidata::lookup_bin_prop("whitespace") {
+                    append_u32_packed_body(a, &mut body);
+                }
                 emit_class_body(&body, !neg, in_char_class, s_out);
             }
             return true;
