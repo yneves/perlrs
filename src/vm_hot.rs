@@ -10764,6 +10764,16 @@ fn fast_match_regex_dyn_op(
                     }
                 }
             }
+            if !rx.flags.global
+                && !rx.flags.match_once
+                && !rx.flags.preserve_match
+                && !rx.flags.keep_pos
+                && !rx.has_code_eval()
+                && !rx.pattern.contains("(*")
+                && fast_start_first_bytes_reject(rx, regs[target as usize], heap)
+            {
+                return Some(if negated { Value::ONE } else { Value::FALSE });
+            }
             if !scope_saved {
                 return None;
             }
@@ -11859,6 +11869,33 @@ fn is_maybe_utf8_latin1_heap_key(heap: &Heap, kid: GcId) -> bool {
     })
 }
 
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn fast_start_first_bytes_reject(rx: &CompiledRegex, tv: Value, heap: &Heap) -> bool {
+    let fb = match &rx.backend {
+        RegexBackend::FastTrailingNl { start_first_bytes: Some(fb), .. }
+        | RegexBackend::AsciiFast { start_first_bytes: Some(fb), .. } => fb,
+        _ => return false,
+    };
+    let mut sbuf = [0u8; 8];
+    let bytes: &[u8] = if let Some((b, l)) = tv.as_small_str() {
+        sbuf[..l].copy_from_slice(&b[..l]);
+        &sbuf[..l]
+    } else if let Some(id) = tv.as_heap() {
+        match heap.get(id) {
+            Some(HeapObj::Str(s)) => s.as_bytes(),
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    let Some(&b0) = bytes.first() else {
+        return true;
+    };
+    (b0 < 0x80 || !rx.flags.case_insensitive)
+        && (fb[(b0 as usize) >> 6] & (1u64 << (b0 & 63))) == 0
+}
+
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 #[allow(clippy::too_many_arguments)]
@@ -11886,11 +11923,6 @@ fn try_fast_match_regex_with_vars(
     caret_n_cell: GcId,
     capture_arr_id: GcId,
 ) -> Option<Value> {
-    let scope_already_saved = (frames.len() <= 1 && local_marks_len == 0)
-        || (((frames.len() << 16) | local_marks_len) <= match_saved_depth);
-    if !scope_already_saved {
-        return None;
-    }
     let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) else {
         return None;
     };
@@ -11900,6 +11932,14 @@ fn try_fast_match_regex_with_vars(
         || rx.has_code_eval()
         || rx.pattern.contains("(*")
     {
+        return None;
+    }
+    if !rx.flags.global && fast_start_first_bytes_reject(rx, regs[target as usize], heap) {
+        return Some(if negated { Value::ONE } else { Value::FALSE });
+    }
+    let scope_already_saved = (frames.len() <= 1 && local_marks_len == 0)
+        || (((frames.len() << 16) | local_marks_len) <= match_saved_depth);
+    if !scope_already_saved {
         return None;
     }
     if !rx.flags.global {

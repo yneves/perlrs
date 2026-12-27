@@ -1833,6 +1833,29 @@ fn call_builtin_rest(
             if args.is_empty() {
                 return Ok(vm.heap.alloc_str(String::new()));
             }
+            if args.len() == 2 && vm.taint_mode == 0 {
+                if let Some(n) = args[1].as_inline_int() {
+                    if n >= 0 {
+                        let mut fbuf = [0u8; 8];
+                        let fmt_bytes: Option<&[u8]> = if let Some((b, l)) = args[0].as_small_str() {
+                            fbuf[..l].copy_from_slice(&b[..l]);
+                            Some(&fbuf[..l])
+                        } else if let Some(id) = args[0].as_heap() {
+                            match vm.heap.get(id) {
+                                Some(HeapObj::Str(s)) => Some(s.as_bytes()),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(fb) = fmt_bytes {
+                            if let Some(v) = try_fast_sprintf_small_int(fb, n as u64) {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                }
+            }
             if vm.taint_mode != 0 && vm.is_value_tainted(args[0]) {
                 vm.check_taint_op("dependency in sprintf")?;
             }
@@ -11442,6 +11465,47 @@ fn format_padded_item(
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn perl_sprintf(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<String> {
     perl_sprintf_op(vm, "sprintf", fmt, args).map(|(s, _)| s)
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_mod,regular,pure_instructions")]
+fn try_fast_sprintf_small_int(fmt: &[u8], n: u64) -> Option<Value> {
+    let (base, pad_width, upper): (u64, usize, bool) = match fmt {
+        [b'%', b'x'] => (16, 1, false),
+        [b'%', b'X'] => (16, 1, true),
+        [b'%', b'd'] | [b'%', b'u'] => (10, 1, false),
+        [b'%', b'0', d @ b'1'..=b'6', b'x'] => (16, (d - b'0') as usize, false),
+        [b'%', b'0', d @ b'1'..=b'6', b'X'] => (16, (d - b'0') as usize, true),
+        _ => return None,
+    };
+    const HEX_LO: &[u8; 16] = b"0123456789abcdef";
+    const HEX_HI: &[u8; 16] = b"0123456789ABCDEF";
+    let digits = if upper { HEX_HI } else { HEX_LO };
+    let mut rev = [0u8; 6];
+    let mut len = 0usize;
+    let mut v = n;
+    loop {
+        if len >= 6 {
+            return None;
+        }
+        rev[len] = digits[(v % base) as usize];
+        len += 1;
+        v /= base;
+        if v == 0 {
+            break;
+        }
+    }
+    let out_len = len.max(pad_width);
+    if out_len > 6 {
+        return None;
+    }
+    let mut out = [b'0'; 6];
+    for i in 0..len {
+        out[out_len - 1 - i] = rev[i];
+    }
+    // `out[..out_len]` is strictly ASCII digits/hex chars and `out_len <= 6`.
+    let s = unsafe { std::str::from_utf8_unchecked(&out[..out_len]) };
+    Value::from_small_str(s)
 }
 
 #[inline(never)]
