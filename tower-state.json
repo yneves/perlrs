@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:32:54.753Z",
-  "seq": 347,
+  "updatedAt": "2026-12-27T16:33:02.694Z",
+  "seq": 348,
   "clearances": [
     {
       "id": "clr-eebe8fc8cf7e",
@@ -21,6 +21,39 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T16:37:54.753Z",
       "expiresAtMs": 1798389474753,
+      "missionId": null
+    },
+    {
+      "id": "clr-abc565ddc41a",
+      "flightId": "denode-cleanup",
+      "flightName": "denode-cleanup",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "README.md",
+        "benchmarks/adversarial/run.sh",
+        "benchmarks/oneliners/run.sh",
+        "docs/iso",
+        "scripts/export-web-benchmarks.mjs",
+        "scripts/export-web-benchmarks.py",
+        "scripts/verify-wasm.mjs",
+        "scripts/verify-wasm.sh",
+        "tools/verify-wasm",
+        "web/app.js",
+        "web/data/oneliners.json",
+        "web/index.html",
+        "web/oneliners.js"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T16:33:02.694Z",
+      "initialAcquiredAtMs": 1798389182694,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T16:38:02.694Z",
+      "expiresAtMs": 1798389482694,
       "missionId": null
     }
   ],
