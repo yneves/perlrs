@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-video-studio-v2",
+  "clearanceId": "clr-15b79dd6d564",
+  "commitSha": "1505187470f28fa649b0bbfc5975ad3121f60e95",
+  "treeSha": "96d14a594bb0d8918bc1aeae3b13dc05a8de304e",
+  "zones": [
+    "research/scripts/extract_replay_feed.py",
+    "research/scripts/render_trajectory.py"
+  ],
+  "mapHash": "65d778a4c4edf7b636fb2ae875703e0c35cf2fd4983573df00589dd98393bc1b",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T19:06:53.627Z"
+}
