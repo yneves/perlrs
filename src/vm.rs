@@ -1,7 +1,13 @@
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use perlrs_sys::sysops::{
+    CommandSpawnRequest, FileOpenOptions, HostSysOps, StdioMode, SysOps,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ast::CaseMode;
@@ -171,7 +177,7 @@ pub enum PosKey {
 
 #[derive(Default)]
 pub struct PosTable {
-    pub map: FxHashMap<PosKey, (usize, u64)>,
+    pub map: HashMap<PosKey, (usize, u64)>,
     pub last: Option<(PosKey, usize, u64)>,
     /// Tracks the last zero-width `/g` match `(key, byte_pos, sig)` so the next `/g`
     /// match on the same target retries non-zero-width at `byte_pos` before advancing.
@@ -446,7 +452,7 @@ impl CaptureBuf {
     #[inline(never)]
     fn load_slot_tainted(slot: &CaptureSlot, heap: &mut Heap) -> Value {
         let s = if let Some((b, l)) = slot.small.as_small_str() {
-            unsafe { std::str::from_utf8_unchecked(&b[..l]) }.to_owned()
+            std::str::from_utf8(&b[..l]).unwrap_or("").to_owned()
         } else {
             slot.buf.clone()
         };
@@ -834,7 +840,7 @@ pub fn compile_and_cache_float_jit_loop<'a>(
 /// Prevents a freed and reallocated `GcId` from ever inheriting a dead tie binding!
 #[derive(Default)]
 pub struct TiedMap {
-    map: FxHashMap<GcId, (u32, Value)>,
+    map: HashMap<GcId, (u32, Value)>,
 }
 
 impl TiedMap {
@@ -883,79 +889,95 @@ impl TiedMap {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ResourceBudget {
+    pub max_steps: u64,
+    pub max_str_bytes: usize,
+    pub max_arr_len: usize,
+    pub max_depth: usize,
+    pub max_threads: usize,
+    pub max_output_bytes: usize,
+}
+
+impl Default for ResourceBudget {
+    fn default() -> Self {
+        Self {
+            max_steps: u64::MAX,
+            max_str_bytes: 128 * 1024 * 1024,
+            max_arr_len: 16 * 1024 * 1024,
+            max_depth: 512,
+            max_threads: 64,
+            max_output_bytes: usize::MAX,
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct TaintTable {
+    pub tainted_ids: HashSet<GcId>,
+    pub tainted_bits: HashSet<u64>,
+}
+
+/// Count of live `Vm` instances that have recorded malformed UTF-8 strings.
+/// Used only as a zero-leakage fast-path hint for `vm_hot.rs` (actual per-string
+/// warning lookup is strictly per-VM inside `Vm::malformed_utf8_strs`).
+static MALFORMED_UTF8_VM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Default)]
 pub struct VmColdExtra {
-    pub const_list_subs: FxHashMap<(SymId, SymId), (GcId, u32)>,
-    pub stash_bad_ref: FxHashMap<(SymId, SymId), &'static str>,
-    pub pcs_origin: FxHashMap<(GcId, u32), (SymId, SymId)>,
+    pub const_list_subs: HashMap<(SymId, SymId), (GcId, u32)>,
+    pub stash_bad_ref: HashMap<(SymId, SymId), &'static str>,
+    pub pcs_origin: HashMap<(GcId, u32), (SymId, SymId)>,
     pub sort_cmp_depth: u32,
-    pub freed_arrays: FxHashSet<(GcId, u32)>,
-    pub reg_alias_cells: FxHashMap<(GcId, u32), (usize, usize)>,
+    pub freed_arrays: HashSet<(GcId, u32)>,
+    pub reg_alias_cells: HashMap<(GcId, u32), (usize, usize)>,
     pub db_db_depth: u32,
     pub db_sub_targets: Vec<(String, Value)>,
-    pub glob_ref_taken: FxHashSet<(GcId, u32)>,
-    pub anonymized_deleted_fids: FxHashSet<u32>,
-    pub detached_stash_gens: FxHashMap<GcId, u32>,
+    pub glob_ref_taken: HashSet<(GcId, u32)>,
+    pub anonymized_deleted_fids: HashSet<u32>,
+    pub detached_stash_gens: HashMap<GcId, u32>,
 }
 
-thread_local! {
-    static VM_COLD_EXTRA: std::cell::RefCell<FxHashMap<usize, VmColdExtra>> =
-        std::cell::RefCell::new(FxHashMap::default());
-    static MALFORMED_UTF8_STRS: std::cell::RefCell<FxHashMap<(usize, GcId, u32), &'static str>> =
-        std::cell::RefCell::new(FxHashMap::default());
-    static HAS_MALFORMED_UTF8_STRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static RE_EVAL_TRUSTED_QRS: std::cell::RefCell<FxHashSet<(usize, GcId, u32)>> =
-        std::cell::RefCell::new(FxHashSet::default());
-    static HAS_RE_EVAL_TRUSTED_QRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static LAST_CHARNAME_CACHE: std::cell::RefCell<
-        Option<(usize, String, FxHashMap<String, Result<Option<String>, String>>)>,
-    > = const { std::cell::RefCell::new(None) };
-    static LAST_QR_OVERLOAD_VAL: std::cell::Cell<Option<Value>> =
-        const { std::cell::Cell::new(None) };
-    static LAST_DEFAULT_MATCH_UTF8: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(true) };
-    static LAST_FAST_DOT_CLOSED: std::cell::Cell<Option<usize>> =
-        const { std::cell::Cell::new(None) };
-}
-
+/// Compatibility shim (zero TLS state): `vm_hot.rs` falls back to exact regex
+/// execution for non-ASCII non-`/u` matches of `(.)`.
 #[inline]
 pub fn default_match_is_utf8_hint() -> bool {
-    LAST_DEFAULT_MATCH_UTF8.with(|c| c.get())
+    false
 }
 
+/// Compatibility shim (zero TLS state).
 #[inline]
-pub fn set_fast_dot_closed_capture(slot: Option<usize>) {
-    LAST_FAST_DOT_CLOSED.with(|c| c.set(slot));
-}
+pub fn set_fast_dot_closed_capture(_slot: Option<usize>) {}
 
+/// Compatibility shim (zero TLS state).
 #[inline]
 pub fn take_fast_dot_closed_capture() -> Option<usize> {
-    LAST_FAST_DOT_CLOSED.with(|c| c.replace(None))
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub type PendingInplaceEntry = (GcId, String, String, Option<String>, Option<std::fs::Permissions>);
+pub type PendingInplaceEntry = (GcId, String, String, Option<String>, Option<u32>);
 #[cfg(target_arch = "wasm32")]
 pub type PendingInplaceEntry = (GcId, String, String, Option<String>);
 
 #[derive(Default)]
 pub struct VmRareState {
-    pub method_ic: FxHashMap<(SymId, SymId), CachedMethod>,
-    pub once_regex_cache: FxHashMap<(usize, usize), Rc<CompiledRegex>>,
+    pub method_ic: HashMap<(SymId, SymId), CachedMethod>,
+    pub once_regex_cache: HashMap<(usize, usize), Rc<CompiledRegex>>,
     pub case_buf: Vec<(Option<CaseMode>, String)>,
-    pub match_once_fired: FxHashSet<(SymId, usize, usize)>,
+    pub match_once_fired: HashSet<(SymId, usize, usize)>,
     pub last_prematch: String,
     pub last_postmatch: String,
     pub last_match: String,
     pub last_read_fh_name: Option<String>,
-    pub deleted_call_bindings: FxHashMap<(u32, usize), GcId>,
-    pub foreach_ro_restore: FxHashMap<GcId, (u32, u32)>,
+    pub deleted_call_bindings: HashMap<(u32, usize), GcId>,
+    pub foreach_ro_restore: HashMap<GcId, (u32, u32)>,
     pub eval_begin_upvals: Vec<GcId>,
     pub pending_inplace: Vec<PendingInplaceEntry>,
-    pub fh_var_labels: FxHashMap<(GcId, u32), String>,
+    pub fh_var_labels: HashMap<(GcId, u32), String>,
     pub pending_local_err: Option<String>,
     pub recent_compile_proto_warns: Option<Vec<String>>,
-    pub stub_sub_names: FxHashMap<(GcId, u32), (SymId, SymId)>,
+    pub stub_sub_names: HashMap<(GcId, u32), (SymId, SymId)>,
 }
 
 pub struct Vm {
@@ -976,7 +998,7 @@ pub struct Vm {
     pub caret_n_sym: SymId,
     pub caret_n_cell: GcId,
     pub last_paren_cell: GcId,
-    pub hash_utf8_keys: Option<Box<FxHashMap<(GcId, u32), FxHashSet<String>>>>,
+    pub hash_utf8_keys: Option<Box<HashMap<(GcId, u32), HashSet<String>>>>,
     pub a_cell: GcId,
     pub b_cell: GcId,
     pub irs_cell: GcId,
@@ -1027,8 +1049,8 @@ pub struct Vm {
     pub defer_local_undo_depths: Option<Box<Vec<usize>>>,
     pub list_buf: Vec<Value>,
     pub list_written: bool,
-    pub each_iters: FxHashMap<u32, usize>,
-    pub glob_iters: FxHashMap<(u32, usize), std::vec::IntoIter<String>>,
+    pub each_iters: HashMap<u32, usize>,
+    pub glob_iters: HashMap<(u32, usize), std::vec::IntoIter<String>>,
     pub last_captures: CaptureBuf,
     pub last_preserve_match: bool,
     pub last_match_pos: usize,
@@ -1061,8 +1083,8 @@ pub struct Vm {
     pub is_forked_child: bool,
     pub regex_scalars: FxHashMap<GcId, Value>,
     pub formats: FxHashMap<(SymId, SymId), Value>,
-    pub dbm_stores: FxHashMap<GcId, crate::perlfunc_ext::DbmFile>,
-    pub dbm_iter_keys: FxHashMap<GcId, (Vec<String>, usize)>,
+    pub dbm_stores: HashMap<GcId, crate::perlfunc_ext::DbmFile>,
+    pub dbm_iter_keys: HashMap<GcId, (Vec<String>, usize)>,
     pub dbm_registered: bool,
     pub const_subs: FxHashSet<(SymId, SymId)>,
     pub eval_seq: u64,
@@ -1106,12 +1128,12 @@ pub struct Vm {
     pub in_global_destruct: bool,
     pub in_tied_stderr: bool,
     pub re_debug: bool,
-    pub re_debug_last_dyn: Option<Box<FxHashMap<(usize, usize), (String, String, bool)>>>,
+    pub re_debug_last_dyn: Option<Box<HashMap<(usize, usize), (String, String, bool)>>>,
     pub elem_ref_cells: FxHashMap<(GcId, u32, u64), (GcId, u32)>,
     pub sub_proto_cache: FxHashMap<(SymId, SymId), String>,
     pub require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>)>>>>,
-    pub utf8_regex_ids: Option<Box<FxHashSet<(GcId, u32)>>>,
-    pub eval_utf8_subs: Option<Box<FxHashSet<usize>>>,
+    pub utf8_regex_ids: Option<Box<HashSet<(GcId, u32)>>>,
+    pub eval_utf8_subs: Option<Box<HashSet<usize>>>,
     pub env_hash_id: GcId,
     pub db_sub_active: bool,
     pub last_read_fh_weak: Option<(GcId, u32)>,
@@ -1124,8 +1146,47 @@ pub struct Vm {
     /// Merged `qr//` code-eval closures carried by interpolated pattern strings
     /// produced by `Op::Concat` / `Op::ConcatConst` / `Op::ConcatRange`.
     /// Keyed by `(GcId, generation)` so freed IDs never alias.
-    pub qr_interp_closures: Option<Box<FxHashMap<(GcId, u32), (Vec<(GcId, bool, bool)>, bool)>>>,
+    pub qr_interp_closures: Option<Box<HashMap<(GcId, u32), (Vec<(GcId, bool, bool)>, bool)>>>,
     pub rare_state: Option<Box<VmRareState>>,
+    /// Capability-based OS boundary for all filesystem, env, signal, and process ops.
+    pub sysops: Arc<dyn SysOps>,
+    /// Resource limits for strings, arrays, recursion depth, threads, and output.
+    pub budget: ResourceBudget,
+    /// Zero-hot-cost taint side-table for `-T`/`-t` propagation.
+    pub taint_table: TaintTable,
+    /// Per-VM state slots for Wave-3 consumers (`builtins`, `stdlib`, `vm_hot`).
+    pub pack_ptr_table: Vec<Vec<u8>>,
+    pub sysread_buf: Vec<u8>,
+    pub latin1_syswrite_cache: Vec<(u32, u32, Vec<u8>)>,
+    pub forked_pipe_pids: HashMap<u32, i32>,
+    pub dir_paths: HashMap<u32, String>,
+    pub utf8_flagged: HashSet<(u32, u32)>,
+    pub attr_registry: HashMap<(u32, u32), Vec<String>>,
+    pub shared_ids: HashSet<(u32, u32)>,
+    pub posix_ctype_locale: String,
+    pub last_captures_tainted: bool,
+    pub tainted_exec: bool,
+    pub orig_env_id: Option<GcId>,
+    pub vm_ext_state: HashMap<&'static str, Box<dyn std::any::Any>>,
+    /// Per-VM storage replacing former `vm.rs` TLS caches.
+    pub cold_extra: std::cell::RefCell<VmColdExtra>,
+    pub malformed_utf8_strs: std::cell::RefCell<HashMap<(GcId, u32), &'static str>>,
+    pub has_malformed_utf8_strs_flag: std::cell::Cell<bool>,
+    pub re_eval_trusted_qrs: std::cell::RefCell<HashSet<(GcId, u32)>>,
+    pub has_re_eval_trusted_qrs: std::cell::Cell<bool>,
+    pub last_charname_cache: Option<(String, HashMap<String, Result<Option<String>, String>>)>,
+    pub last_qr_overload_val: Option<Value>,
+    pub default_match_is_utf8: bool,
+    pub fast_dot_closed_capture: Option<usize>,
+    pub active_re_eval_ptrs: Vec<usize>,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if self.has_malformed_utf8_strs_flag.get() {
+            MALFORMED_UTF8_VM_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Default for Vm {
@@ -1142,6 +1203,12 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn new_with_interner(interner: Interner) -> Self {
+        let sysops: Arc<dyn SysOps> = Arc::new(HostSysOps);
+        let disable_jit = sysops
+            .env_var("PERLRS_NO_JIT")
+            .ok()
+            .flatten()
+            .is_some();
         let mut vm = Self {
             heap: Heap::new(),
             interner,
@@ -1193,7 +1260,7 @@ impl Vm {
             taint_mode: 0,
             unicode_flags: 0,
             main_file_name: String::new(),
-            disable_jit: std::env::var_os("PERLRS_NO_JIT").is_some(),
+            disable_jit,
             inc_loaded: FxHashMap::default(),
             regex_cache: RegexCache::default(),
             regs: Vec::with_capacity(16),
@@ -1211,8 +1278,8 @@ impl Vm {
             defer_local_undo_depths: None,
             list_buf: Vec::new(),
             list_written: false,
-            each_iters: FxHashMap::default(),
-            glob_iters: FxHashMap::default(),
+            each_iters: HashMap::new(),
+            glob_iters: HashMap::new(),
             last_captures: CaptureBuf::default(),
             last_preserve_match: false,
             last_match_pos: 0,
@@ -1245,8 +1312,8 @@ impl Vm {
             is_forked_child: false,
             regex_scalars: FxHashMap::default(),
             formats: FxHashMap::default(),
-            dbm_stores: FxHashMap::default(),
-            dbm_iter_keys: FxHashMap::default(),
+            dbm_stores: HashMap::new(),
+            dbm_iter_keys: HashMap::new(),
             dbm_registered: false,
             const_subs: FxHashSet::default(),
             eval_seq: 0,
@@ -1307,9 +1374,137 @@ impl Vm {
             rust_stdio_dirty: false,
             qr_interp_closures: None,
             rare_state: None,
+            sysops,
+            budget: ResourceBudget::default(),
+            taint_table: TaintTable::default(),
+            pack_ptr_table: Vec::new(),
+            sysread_buf: Vec::new(),
+            latin1_syswrite_cache: Vec::new(),
+            forked_pipe_pids: HashMap::new(),
+            dir_paths: HashMap::new(),
+            utf8_flagged: HashSet::new(),
+            attr_registry: HashMap::new(),
+            shared_ids: HashSet::new(),
+            posix_ctype_locale: String::new(),
+            last_captures_tainted: false,
+            tainted_exec: false,
+            orig_env_id: None,
+            vm_ext_state: HashMap::new(),
+            cold_extra: std::cell::RefCell::new(VmColdExtra::default()),
+            malformed_utf8_strs: std::cell::RefCell::new(HashMap::new()),
+            has_malformed_utf8_strs_flag: std::cell::Cell::new(false),
+            re_eval_trusted_qrs: std::cell::RefCell::new(HashSet::new()),
+            has_re_eval_trusted_qrs: std::cell::Cell::new(false),
+            last_charname_cache: None,
+            last_qr_overload_val: None,
+            default_match_is_utf8: true,
+            fast_dot_closed_capture: None,
+            active_re_eval_ptrs: Vec::new(),
         };
         vm.init_globals();
         vm
+    }
+
+    pub fn with_sysops(mut self, sysops: Arc<dyn SysOps>) -> Self {
+        self.sysops = sysops;
+        self
+    }
+
+    pub fn set_sysops(&mut self, sysops: Arc<dyn SysOps>) {
+        self.sysops = sysops;
+    }
+
+    #[inline]
+    pub fn ext_state_mut<T: Default + 'static>(&mut self, key: &'static str) -> &mut T {
+        self.vm_ext_state
+            .entry(key)
+            .or_insert_with(|| Box::new(T::default()))
+            .downcast_mut::<T>()
+            .expect("vm_ext_state type mismatch")
+    }
+
+    #[inline]
+    pub fn ext_state<T: 'static>(&self, key: &'static str) -> Option<&T> {
+        self.vm_ext_state.get(key).and_then(|b| b.downcast_ref::<T>())
+    }
+
+    #[inline]
+    pub fn check_str_budget(&self, bytes: usize) -> VmResult<()> {
+        if bytes > self.budget.max_str_bytes {
+            return Err("Out of memory during string extend\n".to_owned());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn check_arr_budget(&self, new_len: usize) -> VmResult<()> {
+        if new_len > self.budget.max_arr_len {
+            return Err("Out of memory during array extend\n".to_owned());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn try_resize_array(arr: &mut Vec<Value>, new_len: usize, max_len: usize) -> VmResult<()> {
+        if new_len > max_len {
+            return Err("Out of memory during array extend\n".to_owned());
+        }
+        if new_len > arr.len() {
+            let additional = new_len - arr.len();
+            arr.try_reserve(additional)
+                .map_err(|_| "Out of memory during array extend\n".to_owned())?;
+            for _ in 0..additional {
+                arr.push(Value::UNDEF);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn mark_tainted(&mut self, v: Value) {
+        if let Some(id) = v.as_heap() {
+            self.heap.set_tainted(id, true);
+            self.taint_table.tainted_ids.insert(id);
+        } else {
+            self.taint_table.tainted_bits.insert(v.to_bits());
+        }
+    }
+
+    #[inline]
+    pub fn is_tainted(&self, v: Value) -> bool {
+        if self.taint_mode == 0
+            && self.taint_table.tainted_ids.is_empty()
+            && self.taint_table.tainted_bits.is_empty()
+        {
+            return false;
+        }
+        if let Some(id) = v.as_heap() {
+            if self.taint_table.tainted_ids.contains(&id) {
+                return true;
+            }
+        } else if self.taint_table.tainted_bits.contains(&v.to_bits()) {
+            return true;
+        }
+        self.is_value_tainted(v)
+    }
+
+    #[inline]
+    pub fn check_taint_value(&mut self, v: Value, what: &str) -> VmResult<()> {
+        if self.taint_mode != 0 && self.is_tainted(v) {
+            self.check_taint_op(what)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn require_untainted(&mut self, v: Value, what: &str) -> VmResult<()> {
+        if self.taint_mode == 0 {
+            return Ok(());
+        }
+        if self.is_tainted(v) {
+            self.check_taint_op(what)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1366,11 +1561,20 @@ impl Vm {
 
         // %ENV, %SIG, $^X, $a/$b, UNIVERSAL::, utf8::, and re:: are populated lazily on first access.
 
-        // Pre-seed @INC with "."
-        let inc_id = self.get_global_array(SymId::MAIN, SymId::INC);
-        let dot = Value::from_small_str(".").unwrap();
-        if let Some(HeapObj::Array(arr)) = self.heap.get_mut(inc_id) {
-            arr.push(dot);
+        // CVE-2016-1238: omit "." from default @INC unless PERL_USE_UNSAFE_INC=1 and taint_mode == 0.
+        if self.taint_mode == 0
+            && self
+                .sysops
+                .env_var("PERL_USE_UNSAFE_INC")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == "1")
+        {
+            let inc_id = self.get_global_array(SymId::MAIN, SymId::INC);
+            let dot = Value::from_small_str(".").unwrap();
+            if let Some(HeapObj::Array(arr)) = self.heap.get_mut(inc_id) {
+                arr.push(dot);
+            }
         }
     }
 
@@ -1696,7 +1900,7 @@ impl Vm {
         }
         let res = res.map(|_| Value::UNDEF);
         if self.is_forked_child {
-            self.exit_forked_child_cold(&res);
+            return self.exit_forked_child_cold(&res);
         }
         // Flush Rust's buffered std::io::stdout() only when something actually wrote to it.
         #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -1747,9 +1951,10 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exit_forked_child_cold(&mut self, res: &VmResult<Value>) -> ! {
+    fn exit_forked_child_cold(&mut self, res: &VmResult<Value>) -> VmResult<Value> {
         self.heap.flush_all_io();
-        crate::platform::os_flush_stdio();
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
         let code = match res {
             Ok(_) => self.requested_exit.unwrap_or(0),
             Err(e) => {
@@ -1762,7 +1967,8 @@ impl Vm {
                 self.requested_exit.unwrap_or(255)
             }
         };
-        std::process::exit(code);
+        let _ = self.sysops.exit(code);
+        Err(format!("\x00EXIT:{}", code))
     }
 
     #[cold]
@@ -1947,7 +2153,7 @@ impl Vm {
         classes: &[(String, String, u32, usize)],
         target_begin_idx: Option<usize>,
         fallback_pkg: SymId,
-        file_only_sub_counts: &FxHashMap<SymId, usize>,
+        file_only_sub_counts: &HashMap<SymId, usize>,
     ) -> VmResult<()> {
         for (raw_cls, cur_pkg_str, line, bidx) in classes {
             if let Some(tb) = target_begin_idx {
@@ -2029,15 +2235,23 @@ impl Vm {
                     let fsym = self.interner.intern(&fsym_name);
                     let faid = self.get_global_array(SymId::MAIN, fsym);
                     let sv = self.heap.alloc_str(s.clone());
+                    let max_arr_len = self.budget.max_arr_len;
+                    let mut release_sv = false;
                     if let Some(HeapObj::Array(farr)) = self.heap.get_mut(faid) {
-                        if farr.len() <= *lnum {
-                            farr.resize(*lnum + 1, Value::UNDEF);
-                        }
-                        let old = std::mem::replace(&mut farr[*lnum], sv);
-                        if old.is_heap() {
-                            self.heap.release(old);
+                        if farr.len() <= *lnum
+                            && Self::try_resize_array(farr, *lnum + 1, max_arr_len).is_err()
+                        {
+                            release_sv = true;
+                        } else {
+                            let old = std::mem::replace(&mut farr[*lnum], sv);
+                            if old.is_heap() {
+                                self.heap.release(old);
+                            }
                         }
                     } else {
+                        release_sv = true;
+                    }
+                    if release_sv {
                         self.heap.release(sv);
                     }
                     *lnum += 1;
@@ -2770,12 +2984,12 @@ impl Vm {
             }
             crate::stdlib::mark_utf8_str_val(self, v);
         }
-        let mut file_only_sub_counts: FxHashMap<SymId, usize> = FxHashMap::default();
+        let mut file_only_sub_counts: HashMap<SymId, usize> = HashMap::new();
         let check_typed = !compiled.typed_my_classes.is_empty();
-        let pre_existing_pkgs: FxHashSet<SymId> = if check_typed {
+        let pre_existing_pkgs: HashSet<SymId> = if check_typed {
             self.stashes.keys().map(|&(p, _)| p).collect()
         } else {
-            FxHashSet::default()
+            HashSet::new()
         };
         let named_subs = compiled.named_subs;
         for &(spkg, sname, fid, bidx, sline) in &named_subs {
@@ -3122,7 +3336,7 @@ impl Vm {
     fn ensure_global_scalar_cell(&mut self, pkg: SymId, name: SymId) -> GcId {
         if pkg == SymId::MAIN && name == SymId::EXEC_NAME && !self.exec_name_loaded {
             self.exec_name_loaded = true;
-            if let Ok(exe) = std::env::current_exe() {
+            if let Ok(exe) = self.sysops.current_exe() {
                 let exe_s = self.heap.alloc_str(exe.to_string_lossy().into_owned());
                 self.set_global_scalar(SymId::MAIN, SymId::EXEC_NAME, exe_s);
                 self.heap.release(exe_s);
@@ -3459,19 +3673,7 @@ impl Vm {
         if pkg == SymId::MAIN && name == SymId::ENV && !self.env_loaded {
             self.env_loaded = true;
             self.env_hash_id = hid;
-            for (k_os, v_os) in std::env::vars_os() {
-                #[cfg(unix)]
-                let (k, v) = {
-                    use std::os::unix::ffi::OsStrExt;
-                    let ks: String = k_os.as_bytes().iter().map(|&b| b as char).collect();
-                    let vs: String = v_os.as_bytes().iter().map(|&b| b as char).collect();
-                    (ks, vs)
-                };
-                #[cfg(not(unix))]
-                let (k, v) = (
-                    k_os.to_string_lossy().into_owned(),
-                    v_os.to_string_lossy().into_owned(),
-                );
+            for (k, v) in self.sysops.env_vars().unwrap_or_default() {
                 let sv = self.heap.alloc_str(v);
                 if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
                     m.insert(k, sv);
@@ -3578,7 +3780,7 @@ impl Vm {
         let mut entries: Vec<(String, Value)> = Vec::new();
         let pkg_str = self.interner.resolve(pkg).to_owned();
         let pkg_prefix = format!("{}::", pkg_str);
-        let mut child_pkgs: FxHashSet<String> = FxHashSet::default();
+        let mut child_pkgs: HashSet<String> = HashSet::new();
         let raw: Vec<(SymId, GcId)> = self
             .stashes
             .iter()
@@ -3606,7 +3808,7 @@ impl Vm {
                 }
             })
             .collect();
-        let mut existing_keys: FxHashSet<String> = FxHashSet::default();
+        let mut existing_keys: HashSet<String> = HashSet::new();
         for (sname, sgid) in raw {
             let key = self.interner.resolve(sname).to_owned();
             existing_keys.insert(key.clone());
@@ -3794,7 +3996,7 @@ impl Vm {
             }
         }
         if !eff_val.is_defined(&self.heap) {
-            let _ = crate::platform::os_install_sig_handler(sig_num, false, true);
+            let _ = self.sysops.install_sig_handler(sig_num, false, true);
             return Ok(qualified.is_some());
         }
         let is_closure = eff_val
@@ -3804,16 +4006,16 @@ impl Vm {
             .unwrap_or(false);
         if is_closure {
             self.has_sig_handlers = true;
-            let _ = crate::platform::os_install_sig_handler(sig_num, false, false);
+            let _ = self.sysops.install_sig_handler(sig_num, false, false);
         } else {
             let s = eff_val.to_perl_string(&self.heap, &self.interner);
             if s == "IGNORE" {
-                let _ = crate::platform::os_install_sig_handler(sig_num, true, false);
+                let _ = self.sysops.install_sig_handler(sig_num, true, false);
             } else if s == "DEFAULT" {
-                let _ = crate::platform::os_install_sig_handler(sig_num, false, true);
+                let _ = self.sysops.install_sig_handler(sig_num, false, true);
             } else {
                 self.has_sig_handlers = true;
-                let _ = crate::platform::os_install_sig_handler(sig_num, false, false);
+                let _ = self.sysops.install_sig_handler(sig_num, false, false);
             }
         }
         Ok(qualified.is_some())
@@ -3821,7 +4023,7 @@ impl Vm {
 
     #[inline(never)]
     pub fn dispatch_pending_signals(&mut self) -> VmResult<()> {
-        let mask = crate::platform::take_pending_signals();
+        let mask = self.sysops.take_pending_signals().unwrap_or(0);
         if mask == 0 {
             return Ok(());
         }
@@ -5129,7 +5331,7 @@ impl Vm {
             return Some(i as i128);
         }
         if let Some((b, l)) = v.as_small_str() {
-            let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+            let s = std::str::from_utf8(&b[..l]).unwrap_or("");
             return Self::parse_exact_i128_str(s);
         }
         if let Some(id) = v.as_heap() {
@@ -5335,10 +5537,11 @@ impl Vm {
                     } else {
                         let mut removed = Vec::new();
                         let mut extended_range: Option<(usize, usize)> = None;
+                        let max_arr_len = self.budget.max_arr_len;
                         if let Some(HeapObj::Array(arr)) = self.heap.get_mut(container) {
                             if new_len > arr.len() {
                                 let old_len = arr.len();
-                                arr.resize(new_len, Value::UNDEF);
+                                Self::try_resize_array(arr, new_len, max_arr_len)?;
                                 extended_range = Some((old_len, new_len));
                             } else if new_len < arr.len() {
                                 removed = arr.split_off(new_len);
@@ -5451,19 +5654,28 @@ impl Vm {
                     }
                     self.heap.retain(new_val);
                     let mut gap_range: Option<(usize, usize)> = None;
+                    let max_arr_len = self.budget.max_arr_len;
+                    let mut resize_err: Option<String> = None;
                     if let Some(HeapObj::Array(a)) = self.heap.get_mut(container) {
                         if u >= a.len() {
                             let old_len = a.len();
-                            a.resize(u + 1, Value::UNDEF);
-                            if u > old_len {
+                            if let Err(e) = Self::try_resize_array(a, u + 1, max_arr_len) {
+                                resize_err = Some(e);
+                            } else if u > old_len {
                                 gap_range = Some((old_len, u));
                             }
                         }
-                        let old = a[u];
-                        a[u] = new_val;
-                        if old.is_heap() { self.heap.release(old); }
+                        if resize_err.is_none() {
+                            let old = a[u];
+                            a[u] = new_val;
+                            if old.is_heap() { self.heap.release(old); }
+                        }
                     } else {
                         self.heap.release(new_val);
+                    }
+                    if let Some(e) = resize_err {
+                        self.heap.release(new_val);
+                        return Err(e);
                     }
                     if let Some((old_len, uu)) = gap_range {
                         let slots = self.deleted_array_slots.entry(container).or_default();
@@ -6017,7 +6229,7 @@ impl Vm {
     #[inline(never)]
     pub fn get_sub_proto(&self, val: Value) -> Option<String> {
         if let Some((b, l)) = val.as_small_str() {
-            let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+            let name = std::str::from_utf8(&b[..l]).unwrap_or("");
             return self.get_sub_proto_by_name(name);
         }
         let id = val.as_heap()?;
@@ -6083,7 +6295,7 @@ impl Vm {
     #[inline(never)]
     pub fn resolve_io_id(&self, v: Value) -> Option<GcId> {
         if let Some((b, l)) = v.as_small_str() {
-            let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+            let name = std::str::from_utf8(&b[..l]).unwrap_or("");
             let sym = self.interner.get(name)?;
             if let Some(&gid) = self.stashes.get(&(self.current_package(), sym)) {
                 if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
@@ -6789,6 +7001,31 @@ impl Vm {
     }
 
     #[inline(never)]
+    pub fn perl_env_overrides(&self) -> Vec<(String, Option<String>)> {
+        let mut overrides = Vec::new();
+        if let Some(env_id) = self.get_global_hash_opt(SymId::MAIN, SymId::ENV) {
+            if let Some(HeapObj::Hash(m)) = self.heap.get(env_id) {
+                let mut present = HashSet::new();
+                for (k, v) in m.entries_vec() {
+                    if v.is_defined(&self.heap) {
+                        let vs = v.to_perl_string(&self.heap, &self.interner).into_owned();
+                        present.insert(k.clone());
+                        overrides.push((k, Some(vs)));
+                    }
+                }
+                if let Ok(host_vars) = self.sysops.env_vars() {
+                    for (hk, _) in host_vars {
+                        if !present.contains(&hk) {
+                            overrides.push((hk, None));
+                        }
+                    }
+                }
+            }
+        }
+        overrides
+    }
+
+    #[inline(never)]
     pub fn apply_perl_env(&self, cmd: &mut Command) {
         if let Some(env_id) = self.get_global_hash_opt(SymId::MAIN, SymId::ENV) {
             if let Some(HeapObj::Hash(m)) = self.heap.get(env_id) {
@@ -6869,7 +7106,7 @@ impl Vm {
         }
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         {
-            write_all_fd_unix(2, data);
+            write_all_fd_unix(self.sysops.as_ref(), 2, data);
             Ok(())
         }
         #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
@@ -6970,7 +7207,7 @@ impl Vm {
         }
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         {
-            write_all_fd_unix(1, data);
+            write_all_fd_unix(self.sysops.as_ref(), 1, data);
             Ok(true)
         }
         #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
@@ -7012,7 +7249,7 @@ impl Vm {
     pub fn linear_isa_checked(&mut self, pkg: SymId, force_c3: Option<bool>) -> VmResult<Vec<SymId>> {
         let use_c3 = force_c3.unwrap_or_else(|| self.mro_c3_pkgs.contains(&pkg));
         if use_c3 {
-            let mut visiting = FxHashSet::default();
+            let mut visiting = HashSet::new();
             if let Some(mut order) = self.c3_mro_no_univ(pkg, &mut visiting) {
                 if !order.contains(&SymId::UNIVERSAL) {
                     order.push(SymId::UNIVERSAL);
@@ -7025,7 +7262,7 @@ impl Vm {
             ));
         }
         let mut order = Vec::new();
-        let mut visited = FxHashSet::default();
+        let mut visited = HashSet::new();
         self.dfs_mro(pkg, &mut order, &mut visited);
         self.dfs_mro(SymId::UNIVERSAL, &mut order, &mut visited);
         Ok(order)
@@ -7038,7 +7275,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn all_known_packages(&self) -> Vec<SymId> {
-        let mut pkgs: FxHashSet<SymId> = FxHashSet::default();
+        let mut pkgs: HashSet<SymId> = HashSet::new();
         for &(pkg, _) in self.stashes.keys() {
             pkgs.insert(pkg);
         }
@@ -7047,7 +7284,7 @@ impl Vm {
 
     #[inline(never)]
     pub fn linear_isa_c3(&mut self, pkg: SymId) -> Vec<SymId> {
-        let mut visiting = FxHashSet::default();
+        let mut visiting = HashSet::new();
         if let Some(mut order) = self.c3_mro_no_univ(pkg, &mut visiting) {
             if !order.contains(&SymId::UNIVERSAL) {
                 order.push(SymId::UNIVERSAL);
@@ -7081,7 +7318,7 @@ impl Vm {
     #[inline(never)]
     fn linear_isa_cold(&mut self, pkg: SymId) -> Vec<SymId> {
         if self.mro_c3_pkgs.contains(&pkg) {
-            let mut visiting = FxHashSet::default();
+            let mut visiting = HashSet::new();
             if let Some(mut order) = self.c3_mro_no_univ(pkg, &mut visiting) {
                 if !order.contains(&SymId::UNIVERSAL) {
                     order.push(SymId::UNIVERSAL);
@@ -7090,7 +7327,7 @@ impl Vm {
             }
         }
         let mut order = Vec::new();
-        let mut visited = FxHashSet::default();
+        let mut visited = HashSet::new();
         self.dfs_mro(pkg, &mut order, &mut visited);
         self.dfs_mro(SymId::UNIVERSAL, &mut order, &mut visited);
         order
@@ -7137,7 +7374,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn c3_mro_no_univ(&mut self, pkg: SymId, visiting: &mut FxHashSet<SymId>) -> Option<Vec<SymId>> {
+    fn c3_mro_no_univ(&mut self, pkg: SymId, visiting: &mut HashSet<SymId>) -> Option<Vec<SymId>> {
         if !visiting.insert(pkg) {
             return None;
         }
@@ -7183,8 +7420,8 @@ impl Vm {
     fn check_isa_recursion_dfs(
         &mut self,
         pkg: SymId,
-        in_stack: &mut FxHashSet<SymId>,
-        visited: &mut FxHashSet<SymId>,
+        in_stack: &mut HashSet<SymId>,
+        visited: &mut HashSet<SymId>,
     ) -> VmResult<()> {
         if !in_stack.insert(pkg) {
             return Err(format!(
@@ -7218,13 +7455,13 @@ impl Vm {
 
     #[inline(never)]
     fn check_isa_recursion(&mut self, pkg: SymId) -> VmResult<()> {
-        let mut in_stack = FxHashSet::default();
-        let mut visited = FxHashSet::default();
+        let mut in_stack = HashSet::new();
+        let mut visited = HashSet::new();
         self.check_isa_recursion_dfs(pkg, &mut in_stack, &mut visited)
     }
 
     #[inline(never)]
-    fn dfs_mro(&mut self, pkg: SymId, order: &mut Vec<SymId>, visited: &mut FxHashSet<SymId>) {
+    fn dfs_mro(&mut self, pkg: SymId, order: &mut Vec<SymId>, visited: &mut HashSet<SymId>) {
         if !visited.insert(pkg) {
             return;
         }
@@ -7507,7 +7744,7 @@ impl Vm {
         });
         let gcwd = self.interner.intern("getcwd");
         self.register_native_sub(int_pkg, gcwd, |vm, _args, _ctx| {
-            match std::env::current_dir() {
+            match vm.sysops.current_dir() {
                 Ok(p) => Ok(vm.heap.alloc_str(p.to_string_lossy().into_owned())),
                 Err(_) => Ok(Value::UNDEF),
             }
@@ -8702,18 +8939,28 @@ impl Vm {
                         let mut gap_range: Option<(usize, usize)> = None;
                         let mut prev_val = Value::UNDEF;
                         let mut wrote = false;
+                        let max_arr_len = self.budget.max_arr_len;
                         if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
-                            if idx >= arr.len() {
+                            let resize_ok = if idx >= arr.len() {
                                 let old_len = arr.len();
-                                arr.resize(idx + 1, Value::UNDEF);
-                                if idx > old_len {
-                                    gap_range = Some((old_len, idx));
+                                if Self::try_resize_array(arr, idx + 1, max_arr_len).is_ok() {
+                                    if idx > old_len {
+                                        gap_range = Some((old_len, idx));
+                                    }
+                                    true
+                                } else {
+                                    false
                                 }
+                            } else {
+                                true
+                            };
+                            if resize_ok {
+                                prev_val = arr[idx];
+                                arr[idx] = ov;
+                                wrote = true;
                             }
-                            prev_val = arr[idx];
-                            arr[idx] = ov;
-                            wrote = true;
-                        } else {
+                        }
+                        if !wrote {
                             self.heap.release(ov);
                         }
                         if wrote {
@@ -9075,14 +9322,14 @@ impl Vm {
             let g = self.heap.slot_gen(id) as u64;
             ((g & 0xFFFF_FFFF) << 32) ^ (id.0 as u64) ^ ((slen as u64) << 48)
         } else {
-            v.0
+            v.to_bits()
         }
     }
 
     #[inline]
     fn pos_hash_key(s: &str) -> u64 {
         use std::hash::Hasher;
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
         h.write(s.as_bytes());
         h.finish() | (1u64 << 63)
     }
@@ -13116,7 +13363,7 @@ impl Vm {
                     return Ok(());
                 }
                 if let Some((b, l)) = v.as_small_str() {
-                    let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+                    let s = std::str::from_utf8(&b[..l]).unwrap_or("");
                     if !v.looks_like_number(&self.heap) {
                         if let Some(next_s) = perl_str_inc(s) {
                             let nv = self.heap.alloc_str(next_s);
@@ -13261,7 +13508,7 @@ impl Vm {
                             let (sb_ref, tail_hint): (&str, u8) =
                                 if let Some(len_b) = write_val_fast(vb, &self.heap, &mut sbuf) {
                                     (
-                                        unsafe { std::str::from_utf8_unchecked(&sbuf[..len_b]) },
+                                        std::str::from_utf8(&sbuf[..len_b]).unwrap_or(""),
                                         str_bytes_encoding_state(&sbuf[..len_b]),
                                     )
                                 } else {
@@ -13306,7 +13553,7 @@ impl Vm {
                     if let Some(len_a) = write_val_fast(va, &self.heap, &mut stack) {
                         if let Some(len_b) = write_val_fast(vb, &self.heap, &mut stack[len_a..]) {
                             let total = len_a + len_b;
-                            let s = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
+                            let s = std::str::from_utf8(&stack[..total]).unwrap_or("");
                             let nv = self.heap.alloc_str_val(s);
                             if let Some(nid) = nv.as_heap() {
                                 set_slot_encoding_state(
@@ -13394,7 +13641,7 @@ impl Vm {
                     if let Some(len_a) = write_val_fast(first_v, &self.heap, &mut stack) {
                         if let Some(len_b) = write_val_fast(second_v, &self.heap, &mut stack[len_a..]) {
                             let total = len_a + len_b;
-                            let s = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
+                            let s = std::str::from_utf8(&stack[..total]).unwrap_or("");
                             let nv = self.heap.alloc_str_val(s);
                             if let Some(nid) = nv.as_heap() {
                                 set_slot_encoding_state(
@@ -13738,20 +13985,28 @@ impl Vm {
                     raw_n.max(0) as usize
                 };
                 let mut ov_tainted = false;
-                let repeated = if !self.overloads.is_empty() && self.is_overloaded(va) {
-                    let (sa, ta) = self.overload_to_perl_string_tainted_cold(va)?;
+                let sa = if !self.overloads.is_empty() && self.is_overloaded(va) {
+                    let (s, ta) = self.overload_to_perl_string_tainted_cold(va)?;
                     ov_tainted = ta;
-                    if sa.len().saturating_mul(n) > 256 * 1024 * 1024 {
-                        return Err("Out of memory during string repeat".to_owned());
-                    }
-                    sa.repeat(n)
+                    s
                 } else {
-                    let sa = va.to_perl_string(&self.heap, &self.interner);
-                    if sa.len().saturating_mul(n) > 256 * 1024 * 1024 {
-                        return Err("Out of memory during string repeat".to_owned());
-                    }
-                    sa.repeat(n)
+                    va.to_perl_string(&self.heap, &self.interner).into_owned()
                 };
+                let total_bytes = sa
+                    .len()
+                    .checked_mul(n)
+                    .ok_or_else(|| "Out of memory during string repeat".to_owned())?;
+                self.check_str_budget(total_bytes)
+                    .map_err(|_| "Out of memory during string repeat".to_owned())?;
+                let mut repeated = String::new();
+                if total_bytes > 0 {
+                    repeated
+                        .try_reserve(total_bytes)
+                        .map_err(|_| "Out of memory during string repeat".to_owned())?;
+                    for _ in 0..n {
+                        repeated.push_str(&sa);
+                    }
+                }
                 let mut nv = self.heap.alloc_str(repeated);
                 if self.taint_mode != 0
                     && (ov_tainted || self.is_value_tainted(va) || self.is_value_tainted(vb))
@@ -14956,7 +15211,7 @@ impl Vm {
                 } else {
                     rx_raw
                 };
-                if reused_empty_rx && is_active_re_eval_ptr(Rc::as_ptr(&rx) as usize) {
+                if reused_empty_rx && self.is_active_re_eval_ptr(Rc::as_ptr(&rx) as usize) {
                     return Err("Infinite recursion via empty pattern".to_owned());
                 }
                 if rx.flags.match_once {
@@ -15065,7 +15320,7 @@ impl Vm {
                     let mut sstr_buf = [0u8; 8];
                     let text_ref: &str = if let Some((b, l)) = tv.as_small_str() {
                         sstr_buf[..l].copy_from_slice(&b[..l]);
-                        unsafe { std::str::from_utf8_unchecked(&sstr_buf[..l]) }
+                        std::str::from_utf8(&sstr_buf[..l]).unwrap_or("")
                     } else if let Some(id) = tv.as_heap() {
                         match self.heap.get(id) {
                             Some(HeapObj::Str(s)) => s.as_str(),
@@ -15388,7 +15643,7 @@ impl Vm {
                 self.exec_push_elem_refs_op(base, src, is_hash);
             }
         }
-        if self.has_sig_handlers && crate::platform::has_pending_signals() {
+        if self.has_sig_handlers && self.sysops.has_pending_signals() {
             self.dispatch_pending_signals()?;
         }
         Ok(())
@@ -15836,7 +16091,6 @@ impl Vm {
 
     #[inline]
     fn set_default_match_is_utf8_hook(is_utf8: bool) {
-        LAST_DEFAULT_MATCH_UTF8.with(|c| c.set(is_utf8));
         crate::regex_engine::set_default_match_is_utf8(is_utf8);
     }
 
@@ -16654,11 +16908,11 @@ impl Vm {
         let Some(cb) = self.active_charname_resolver_cb() else {
             return crate::regex_engine::collect_regex_compile_warnings(pat, flags);
         };
-        let mut per_compile_cache: FxHashMap<String, Result<Option<String>, String>> =
-            LAST_CHARNAME_CACHE
-                .with(|c| c.borrow_mut().take())
-                .filter(|(vk, p, _)| *vk == self.vm_key() && p == pat)
-                .map(|(_, _, m)| m)
+        let mut per_compile_cache: HashMap<String, Result<Option<String>, String>> =
+            self.last_charname_cache
+                .take()
+                .filter(|(p, _)| p == pat)
+                .map(|(_, m)| m)
                 .unwrap_or_default();
         self.heap.retain(cb);
         let mut resolver = |name: &str| -> Result<Option<String>, String> {
@@ -16714,8 +16968,8 @@ impl Vm {
                 .map_err(|e| self.format_regex_compile_err(e));
         };
         self.heap.retain(cb);
-        let mut per_compile_cache: FxHashMap<String, Result<Option<String>, String>> =
-            FxHashMap::default();
+        let mut per_compile_cache: HashMap<String, Result<Option<String>, String>> =
+            HashMap::new();
         let mut resolver = |name: &str| -> Result<Option<String>, String> {
             if let Some(cached) = per_compile_cache.get(name) {
                 return cached.clone();
@@ -16750,10 +17004,7 @@ impl Vm {
             }
         });
         self.heap.release(cb);
-        let vm_key = self.vm_key();
-        LAST_CHARNAME_CACHE.with(|c| {
-            *c.borrow_mut() = Some((vm_key, pat.to_owned(), per_compile_cache));
-        });
+        self.last_charname_cache = Some((pat.to_owned(), per_compile_cache));
         compiled
             .map(Rc::new)
             .map_err(|e| self.format_regex_compile_err(e))
@@ -16763,10 +17014,10 @@ impl Vm {
     #[inline(never)]
     pub fn record_malformed_utf8_str_cold(&self, id: GcId, reason: &'static str) {
         let gen = self.heap.gen_of(id);
-        MALFORMED_UTF8_STRS.with(|cell| {
-            cell.borrow_mut().insert((self.vm_key(), id, gen), reason);
-        });
-        HAS_MALFORMED_UTF8_STRS.with(|c| c.set(true));
+        self.malformed_utf8_strs.borrow_mut().insert((id, gen), reason);
+        if !self.has_malformed_utf8_strs_flag.replace(true) {
+            MALFORMED_UTF8_VM_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     #[cold]
@@ -16777,8 +17028,7 @@ impl Vm {
             return Ok(());
         };
         let gen = self.heap.gen_of(id);
-        let key = (self.vm_key(), id, gen);
-        let reason_opt = MALFORMED_UTF8_STRS.with(|cell| cell.borrow().get(&key).copied());
+        let reason_opt = self.malformed_utf8_strs.borrow().get(&(id, gen)).copied();
         if let Some(reason) = reason_opt {
             let msg = format!(
                 "Malformed UTF-8 character ({}) in substitution (s///) at {} line {}.\n",
@@ -16793,7 +17043,7 @@ impl Vm {
 
     #[inline]
     fn maybe_warn_malformed_utf8_subst(&mut self, tv: Value) -> VmResult<()> {
-        if HAS_MALFORMED_UTF8_STRS.with(|c| c.get()) {
+        if self.has_malformed_utf8_strs_flag.get() {
             self.warn_malformed_utf8_subst_cold(tv)?;
         }
         Ok(())
@@ -16801,7 +17051,7 @@ impl Vm {
 
     #[inline]
     pub fn has_malformed_utf8_strs() -> bool {
-        HAS_MALFORMED_UTF8_STRS.with(|c| c.get())
+        MALFORMED_UTF8_VM_COUNT.load(Ordering::Relaxed) > 0
     }
 
     #[cold]
@@ -16812,8 +17062,7 @@ impl Vm {
             return Ok(());
         };
         let gen = self.heap.gen_of(id);
-        let key = (self.vm_key(), id, gen);
-        let reason_opt = MALFORMED_UTF8_STRS.with(|cell| cell.borrow().get(&key).copied());
+        let reason_opt = self.malformed_utf8_strs.borrow().get(&(id, gen)).copied();
         if let Some(reason) = reason_opt {
             let msg = format!(
                 "Malformed UTF-8 character ({}) in pattern match (m//) at {} line {}.\n",
@@ -16828,7 +17077,7 @@ impl Vm {
 
     #[inline]
     fn maybe_warn_malformed_utf8_match(&mut self, tv: Value) -> VmResult<()> {
-        if HAS_MALFORMED_UTF8_STRS.with(|c| c.get()) {
+        if self.has_malformed_utf8_strs_flag.get() {
             self.warn_malformed_utf8_match_cold(tv)?;
         }
         Ok(())
@@ -17640,7 +17889,10 @@ impl Vm {
 
     #[inline(never)]
     fn update_match_caret_n_and_regmark(&mut self) {
-        let closed_slot = take_fast_dot_closed_capture()
+        let closed_slot = self
+            .fast_dot_closed_capture
+            .take()
+            .or_else(take_fast_dot_closed_capture)
             .or_else(crate::regex_engine::last_closed_capture_slot);
         let n_val = if let Some(slot) = closed_slot {
             self.last_captures.load_val(slot, &mut self.heap)
@@ -18267,21 +18519,28 @@ impl Vm {
                     self.heap.retain(vv);
                     let mut gap_range: Option<(usize, usize)> = None;
                     let mut written_u: Option<usize> = None;
+                    let max_arr_len = self.budget.max_arr_len;
+                    let mut resize_err: Option<String> = None;
                     let old = if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
                         if idx < 0 { idx += arr.len() as i64; }
                         if idx >= 0 {
                             let u = idx as usize;
                             if u >= arr.len() {
                                 let old_len = arr.len();
-                                arr.resize(u + 1, Value::UNDEF);
-                                if u > old_len {
+                                if let Err(e) = Self::try_resize_array(arr, u + 1, max_arr_len) {
+                                    resize_err = Some(e);
+                                } else if u > old_len {
                                     gap_range = Some((old_len, u));
                                 }
                             }
-                            let prev = arr[u];
-                            arr[u] = vv;
-                            written_u = Some(u);
-                            Some(prev)
+                            if resize_err.is_none() {
+                                let prev = arr[u];
+                                arr[u] = vv;
+                                written_u = Some(u);
+                                Some(prev)
+                            } else {
+                                None
+                            }
                         } else {
                             self.heap.release(vv);
                             None
@@ -18290,6 +18549,10 @@ impl Vm {
                         self.heap.release(vv);
                         None
                     };
+                    if let Some(e) = resize_err {
+                        self.heap.release(vv);
+                        return Err(e);
+                    }
                     if let Some((old_len, u)) = gap_range {
                         let slots = self.deleted_array_slots.entry(id).or_default();
                         for s in old_len..u {
@@ -19407,12 +19670,12 @@ impl Vm {
                 while i < sl && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
                     i += 1;
                 }
-                let tok = unsafe { std::str::from_utf8_unchecked(&bytes[start..i]) };
+                let tok = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
                 let sv = self.heap.alloc_str_val(tok);
                 vec.push(sv);
             }
         } else {
-            let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+            let s = std::str::from_utf8(bytes).unwrap_or("");
             for tok in s.split_whitespace() {
                 let sv = self.heap.alloc_str_val(tok);
                 vec.push(sv);
@@ -19962,7 +20225,7 @@ impl Vm {
                 return Ok(Rc::clone(cached));
             }
         }
-        if let Some(prev_ov) = LAST_QR_OVERLOAD_VAL.with(|c| c.take()) {
+        if let Some(prev_ov) = self.last_qr_overload_val.take() {
             if prev_ov.is_heap() {
                 self.heap.release(prev_ov);
             }
@@ -20196,7 +20459,7 @@ impl Vm {
                     .as_blessable_or_target(&self.heap)
                     .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))))
             {
-                LAST_QR_OVERLOAD_VAL.with(|c| c.set(Some(pv)));
+                self.last_qr_overload_val = Some(pv);
             } else {
                 self.heap.release(pv);
             }
@@ -20643,7 +20906,7 @@ impl Vm {
                     let owned: String;
                     let k_ref: &str = if let Some((b, l)) = kv.as_small_str() {
                         sbuf = b;
-                        unsafe { std::str::from_utf8_unchecked(&sbuf[..l]) }
+                        std::str::from_utf8(&sbuf[..l]).unwrap_or("")
                     } else {
                         owned = kv.to_perl_string(&self.heap, &self.interner).into_owned();
                         owned.as_str()
@@ -21254,24 +21517,21 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn vm_key(&self) -> usize {
-        self as *const Vm as usize
-    }
-
-    #[inline(never)]
     fn clear_cold_extra_cold(&mut self) {
-        let k = self.vm_key();
-        let removed = VM_COLD_EXTRA.with(|cell| cell.borrow_mut().remove(&k));
-        if let Some(ce) = removed {
-            for (_, (aid, gen)) in ce.const_list_subs {
-                if self.heap.is_alive_gen(aid, gen) {
-                    self.heap.release_id(aid);
-                }
+        if let Some(prev_ov) = self.last_qr_overload_val.take() {
+            if prev_ov.is_heap() {
+                self.heap.release(prev_ov);
             }
-            for (_, cv) in ce.db_sub_targets {
-                if cv.is_heap() {
-                    self.heap.release(cv);
-                }
+        }
+        let ce = std::mem::take(&mut *self.cold_extra.borrow_mut());
+        for (_, (aid, gen)) in ce.const_list_subs {
+            if self.heap.is_alive_gen(aid, gen) {
+                self.heap.release_id(aid);
+            }
+        }
+        for (_, cv) in ce.db_sub_targets {
+            if cv.is_heap() {
+                self.heap.release(cv);
             }
         }
     }
@@ -21315,63 +21575,43 @@ impl Vm {
     #[inline(never)]
     fn mark_glob_ref_taken_cold(&self, gid: GcId) {
         let gen = self.heap.gen_of(gid);
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow_mut().entry(k).or_default().glob_ref_taken.insert((gid, gen));
-        });
+        self.cold_extra.borrow_mut().glob_ref_taken.insert((gid, gen));
     }
 
     #[cold]
     #[inline(never)]
     fn is_glob_ref_taken_cold(&self, gid: GcId) -> bool {
         let gen = self.heap.gen_of(gid);
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow()
-                .get(&k)
-                .is_some_and(|ce| ce.glob_ref_taken.contains(&(gid, gen)))
-        })
+        self.cold_extra.borrow().glob_ref_taken.contains(&(gid, gen))
     }
 
     #[cold]
     #[inline(never)]
     fn set_detached_stash_gen_cold(&self, gid: GcId, gen: u32) {
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow_mut().entry(k).or_default().detached_stash_gens.insert(gid, gen);
-        });
+        self.cold_extra.borrow_mut().detached_stash_gens.insert(gid, gen);
     }
 
     #[cold]
     #[inline(never)]
     fn is_detached_stash_gen_live_cold(&self, gid: GcId) -> bool {
         let cur_gen = self.heap.gen_of(gid);
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow()
-                .get(&k)
-                .and_then(|ce| ce.detached_stash_gens.get(&gid).copied())
-                .is_none_or(|g| g == cur_gen)
-        })
+        self.cold_extra
+            .borrow()
+            .detached_stash_gens
+            .get(&gid)
+            .copied()
+            .is_none_or(|g| g == cur_gen)
     }
 
     #[cold]
     #[inline(never)]
     fn mark_deleted_sub_anonymized_cold(&self, func_id: u32) {
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow_mut().entry(k).or_default().anonymized_deleted_fids.insert(func_id);
-        });
+        self.cold_extra.borrow_mut().anonymized_deleted_fids.insert(func_id);
     }
 
     #[inline(never)]
     fn is_deleted_sub_anonymized_cold(&self, func_id: u32) -> bool {
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow()
-                .get(&k)
-                .is_some_and(|ce| ce.anonymized_deleted_fids.contains(&func_id))
-        })
+        self.cold_extra.borrow().anonymized_deleted_fids.contains(&func_id)
     }
 
     #[cold]
@@ -21705,17 +21945,13 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn lookup_db_sub_target_cold(&self, name: &str) -> Option<Value> {
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            let map = cell.borrow();
-            let ce = map.get(&k)?;
-            for (n, v) in ce.db_sub_targets.iter().rev() {
-                if n == name {
-                    return Some(*v);
-                }
+        let ce = self.cold_extra.borrow();
+        for (n, v) in ce.db_sub_targets.iter().rev() {
+            if n == name {
+                return Some(*v);
             }
-            None
-        })
+        }
+        None
     }
 
     #[cold]
@@ -21739,14 +21975,10 @@ impl Vm {
             self.set_global_scalar(db_pkg, sub_sym, sv);
             self.heap.release(sv);
             self.heap.retain(target_cv);
-            let k = self.vm_key();
-            VM_COLD_EXTRA.with(|cell| {
-                cell.borrow_mut()
-                    .entry(k)
-                    .or_default()
-                    .db_sub_targets
-                    .push((full_name.clone(), target_cv));
-            });
+            self.cold_extra
+                .borrow_mut()
+                .db_sub_targets
+                .push((full_name.clone(), target_cv));
             true
         } else {
             self.set_global_scalar(db_pkg, sub_sym, target_cv);
@@ -21767,10 +21999,7 @@ impl Vm {
             self.call_value(db_sub_cv, args, ctx)
         };
         if pushed_target {
-            let k = self.vm_key();
-            let popped = VM_COLD_EXTRA.with(|cell| {
-                cell.borrow_mut().get_mut(&k).and_then(|ce| ce.db_sub_targets.pop())
-            });
+            let popped = self.cold_extra.borrow_mut().db_sub_targets.pop();
             if let Some((_, cv)) = popped {
                 if cv.is_heap() {
                     self.heap.release(cv);
@@ -21851,10 +22080,7 @@ impl Vm {
         if self.is_in_db_frame_cold(fidx) {
             return Ok(());
         }
-        let k = self.vm_key();
-        let cur_depth = VM_COLD_EXTRA.with(|cell| {
-            cell.borrow().get(&k).map(|ce| ce.db_db_depth).unwrap_or(0)
-        });
+        let cur_depth = self.cold_extra.borrow().db_db_depth;
         if cur_depth > 0 && (self.get_caret_d_bits() & (1 << 30)) == 0 {
             return Ok(());
         }
@@ -21920,9 +22146,7 @@ impl Vm {
             }
             _ => None,
         });
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow_mut().entry(k).or_default().db_db_depth += 1;
-        });
+        self.cold_extra.borrow_mut().db_db_depth += 1;
         let saved_list = std::mem::take(&mut self.list_buf);
         let saved_lw = self.list_written;
         self.list_written = false;
@@ -21941,11 +22165,10 @@ impl Vm {
         }
         self.list_buf = saved_list;
         self.list_written = saved_lw;
-        VM_COLD_EXTRA.with(|cell| {
-            if let Some(ce) = cell.borrow_mut().get_mut(&k) {
-                ce.db_db_depth = ce.db_db_depth.saturating_sub(1);
-            }
-        });
+        {
+            let mut ce = self.cold_extra.borrow_mut();
+            ce.db_db_depth = ce.db_db_depth.saturating_sub(1);
+        }
         match res {
             Ok(v) => {
                 if v.is_heap() {
@@ -22137,13 +22360,11 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn remove_stash_cold_entry_cold(&mut self, pkg: SymId, sym: SymId) {
-        let k = self.vm_key();
-        let old_aid = VM_COLD_EXTRA.with(|cell| {
-            let mut map = cell.borrow_mut();
-            let ce = map.get_mut(&k)?;
+        let old_aid = {
+            let mut ce = self.cold_extra.borrow_mut();
             ce.stash_bad_ref.remove(&(pkg, sym));
             ce.const_list_subs.remove(&(pkg, sym))
-        });
+        };
         if let Some((aid, gen)) = old_aid {
             if self.heap.is_alive_gen(aid, gen) {
                 self.heap.release_id(aid);
@@ -22154,26 +22375,19 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn set_stash_bad_ref_cold(&self, pkg: SymId, sym: SymId, ty: &'static str) {
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow_mut().entry(k).or_default().stash_bad_ref.insert((pkg, sym), ty);
-        });
+        self.cold_extra.borrow_mut().stash_bad_ref.insert((pkg, sym), ty);
     }
 
     #[inline(never)]
     fn get_stash_bad_ref_cold(&self, pkg: SymId, sym: SymId) -> Option<&'static str> {
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| cell.borrow().get(&k)?.stash_bad_ref.get(&(pkg, sym)).copied())
+        self.cold_extra.borrow().stash_bad_ref.get(&(pkg, sym)).copied()
     }
 
     #[cold]
     #[inline(never)]
     fn set_const_list_sub_cold(&mut self, pkg: SymId, sym: SymId, aid: GcId) {
-        let k = self.vm_key();
         let gen = self.heap.gen_of(aid);
-        let prev = VM_COLD_EXTRA.with(|cell| {
-            cell.borrow_mut().entry(k).or_default().const_list_subs.insert((pkg, sym), (aid, gen))
-        });
+        let prev = self.cold_extra.borrow_mut().const_list_subs.insert((pkg, sym), (aid, gen));
         if let Some((old_aid, old_gen)) = prev {
             if self.heap.is_alive_gen(old_aid, old_gen) {
                 self.heap.release_id(old_aid);
@@ -22183,48 +22397,38 @@ impl Vm {
 
     #[inline(never)]
     fn get_const_list_sub_cold(&self, pkg: SymId, sym: SymId) -> Option<GcId> {
-        let k = self.vm_key();
-        let (aid, gen) = VM_COLD_EXTRA.with(|cell| cell.borrow().get(&k)?.const_list_subs.get(&(pkg, sym)).copied())?;
+        let (aid, gen) = self.cold_extra.borrow().const_list_subs.get(&(pkg, sym)).copied()?;
         if self.heap.is_alive_gen(aid, gen) { Some(aid) } else { None }
     }
 
     #[cold]
     #[inline(never)]
     fn set_pcs_origin_cold(&self, cid: GcId, orig: (SymId, SymId)) {
-        let k = self.vm_key();
         let gen = self.heap.gen_of(cid);
-        VM_COLD_EXTRA.with(|cell| {
-            cell.borrow_mut().entry(k).or_default().pcs_origin.insert((cid, gen), orig);
-        });
+        self.cold_extra.borrow_mut().pcs_origin.insert((cid, gen), orig);
     }
 
     #[cold]
     #[inline(never)]
     fn get_pcs_origin_cold(&self, cid: GcId) -> Option<(SymId, SymId)> {
-        let k = self.vm_key();
         let gen = self.heap.gen_of(cid);
-        VM_COLD_EXTRA.with(|cell| cell.borrow().get(&k)?.pcs_origin.get(&(cid, gen)).copied())
+        self.cold_extra.borrow().pcs_origin.get(&(cid, gen)).copied()
     }
 
     #[inline(never)]
     fn bump_sort_cmp_depth_cold(&self, delta: i32) {
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| {
-            let mut map = cell.borrow_mut();
-            let ce = map.entry(k).or_default();
-            if delta > 0 {
-                ce.sort_cmp_depth = ce.sort_cmp_depth.saturating_add(delta as u32);
-            } else {
-                ce.sort_cmp_depth = ce.sort_cmp_depth.saturating_sub((-delta) as u32);
-            }
-        });
+        let mut ce = self.cold_extra.borrow_mut();
+        if delta > 0 {
+            ce.sort_cmp_depth = ce.sort_cmp_depth.saturating_add(delta as u32);
+        } else {
+            ce.sort_cmp_depth = ce.sort_cmp_depth.saturating_sub((-delta) as u32);
+        }
     }
 
     #[cold]
     #[inline(never)]
     fn in_sort_cmp_cold(&self) -> bool {
-        let k = self.vm_key();
-        VM_COLD_EXTRA.with(|cell| cell.borrow().get(&k).is_some_and(|ce| ce.sort_cmp_depth > 0))
+        self.cold_extra.borrow().sort_cmp_depth > 0
     }
 
     #[inline(never)]
@@ -23850,7 +24054,7 @@ impl Vm {
             .as_blessable_or_target(&self.heap)
             .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
         let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
-        let ov_qr_val = LAST_QR_OVERLOAD_VAL.with(|c| c.take());
+        let ov_qr_val = self.last_qr_overload_val.take();
         let rx = if rx_raw.pattern.is_empty() && !pv_is_regex && ov_qr_val.is_none() {
             self.resolve_empty_regex(rx_raw)
         } else {
@@ -25203,10 +25407,11 @@ impl Vm {
                     } else {
                         let mut removed = Vec::new();
                         let mut extended_range: Option<(usize, usize)> = None;
+                        let max_arr_len = self.budget.max_arr_len;
                         if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
                             if new_len > arr.len() {
                                 let old_len = arr.len();
-                                arr.resize(new_len, Value::UNDEF);
+                                Self::try_resize_array(arr, new_len, max_arr_len)?;
                                 extended_range = Some((old_len, new_len));
                             } else if new_len < arr.len() {
                                 removed = arr.split_off(new_len);
@@ -25367,7 +25572,7 @@ impl Vm {
                 let owned: String;
                 let k_ref: &str = if let Some((b, l)) = kv.as_small_str() {
                     sbuf = b;
-                    unsafe { std::str::from_utf8_unchecked(&sbuf[..l]) }
+                    std::str::from_utf8(&sbuf[..l]).unwrap_or("")
                 } else {
                     owned = kv.to_perl_string(&self.heap, &self.interner).into_owned();
                     owned.as_str()
@@ -25533,19 +25738,26 @@ impl Vm {
                 }
                 self.heap.retain(vv);
                 let mut gap_range: Option<(usize, usize)> = None;
+                let max_arr_len = self.budget.max_arr_len;
+                let mut resize_err: Option<String> = None;
                 let old = if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
                     if idx >= 0 {
                         let u = idx as usize;
                         if u >= arr.len() {
                             let old_len = arr.len();
-                            arr.resize(u + 1, Value::UNDEF);
-                            if u > old_len {
+                            if let Err(e) = Self::try_resize_array(arr, u + 1, max_arr_len) {
+                                resize_err = Some(e);
+                            } else if u > old_len {
                                 gap_range = Some((old_len, u));
                             }
                         }
-                        let prev = arr[u];
-                        arr[u] = vv;
-                        Some(prev)
+                        if resize_err.is_none() {
+                            let prev = arr[u];
+                            arr[u] = vv;
+                            Some(prev)
+                        } else {
+                            None
+                        }
                     } else {
                         self.heap.release(vv);
                         None
@@ -25554,6 +25766,10 @@ impl Vm {
                     self.heap.release(vv);
                     None
                 };
+                if let Some(e) = resize_err {
+                    self.heap.release(vv);
+                    return Err(e);
+                }
                 if let Some((old_len, u)) = gap_range {
                     let slots = self.deleted_array_slots.entry(id).or_default();
                     for s in old_len..u {
@@ -25677,7 +25893,7 @@ impl Vm {
             None
         };
         let k_str = if let Some(sl) = stack_len {
-            unsafe { std::str::from_utf8_unchecked(&stack_buf[..sl]) }
+            std::str::from_utf8(&stack_buf[..sl]).unwrap_or("")
         } else {
             k_owned_opt.as_deref().unwrap()
         };
@@ -25721,7 +25937,7 @@ impl Vm {
             return;
         }
         let k_owned = if let Some(sl) = stack_len {
-            unsafe { std::str::from_utf8_unchecked(&stack_buf[..sl]) }.to_owned()
+            std::str::from_utf8(&stack_buf[..sl]).unwrap_or("").to_owned()
         } else {
             k_owned_opt.unwrap()
         };
@@ -25784,7 +26000,7 @@ impl Vm {
         } else {
             rx_raw
         };
-        if reused_empty_rx && is_active_re_eval_ptr(Rc::as_ptr(&rx) as usize) {
+        if reused_empty_rx && self.is_active_re_eval_ptr(Rc::as_ptr(&rx) as usize) {
             return Err("Infinite recursion via empty pattern".to_owned());
         }
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
@@ -25845,7 +26061,7 @@ impl Vm {
             s_ca.as_str()
         } else if let Some((b, l)) = rv_in.as_small_str() {
             repl_buf = b;
-            unsafe { std::str::from_utf8_unchecked(&repl_buf[..l]) }
+            std::str::from_utf8(&repl_buf[..l]).unwrap_or("")
         } else if let Some(id) = rv_in.as_heap() {
             if let Some(HeapObj::Str(s)) = self.heap.get(id) {
                 s.as_str()
@@ -26299,13 +26515,26 @@ impl Vm {
                                 }
                             } else if bid == BuiltinId::Tie && idx >= 0 {
                                 let cell = self.heap.alloc_cell(Value::UNDEF);
+                                let max_arr_len = self.budget.max_arr_len;
+                                let mut resize_err: Option<String> = None;
                                 if let Some(HeapObj::Array(a)) = self.heap.get_mut(container) {
                                     let u = idx as usize;
                                     if u >= a.len() {
-                                        a.resize(u + 1, Value::UNDEF);
+                                        if let Err(e) = Self::try_resize_array(a, u + 1, max_arr_len) {
+                                            resize_err = Some(e);
+                                        }
                                     }
-                                    a[u] = Value::from_heap(cell);
-                                    self.heap.retain_id(cell);
+                                    if resize_err.is_none() {
+                                        a[u] = Value::from_heap(cell);
+                                        self.heap.retain_id(cell);
+                                    }
+                                }
+                                if let Some(e) = resize_err {
+                                    self.heap.release_id(cell);
+                                    for a in args {
+                                        self.heap.release(a);
+                                    }
+                                    return Err(e);
                                 }
                                 self.heap.release(arg0);
                                 args[0] = Value::from_heap(cell);
@@ -26644,7 +26873,7 @@ impl Vm {
         } else {
             self.set_reg_owned(base, dst, val);
         }
-        if self.has_sig_handlers && crate::platform::has_pending_signals() {
+        if self.has_sig_handlers && self.sysops.has_pending_signals() {
             self.dispatch_pending_signals()?;
         }
         Ok(())
@@ -26756,7 +26985,7 @@ impl Vm {
         let mut s_sstr_buf = [0u8; 8];
         let src_info: Option<(Option<GcId>, &str)> = if let Some((b, l)) = cell_and_inner.1.as_small_str() {
             s_sstr_buf[..l].copy_from_slice(&b[..l]);
-            let s = unsafe { std::str::from_utf8_unchecked(&s_sstr_buf[..l]) };
+            let s = std::str::from_utf8(&s_sstr_buf[..l]).unwrap_or("");
             if s.is_ascii() { Some((None, s)) } else { None }
         } else if let Some(sid) = cell_and_inner.1.as_heap() {
             if self.heap.str_is_ascii(sid) == Some(true) {
@@ -26776,7 +27005,7 @@ impl Vm {
             Some(rv) => {
                 if let Some((b, l)) = rv.as_small_str() {
                     r_sstr_buf[..l].copy_from_slice(&b[..l]);
-                    let rs = unsafe { std::str::from_utf8_unchecked(&r_sstr_buf[..l]) };
+                    let rs = std::str::from_utf8(&r_sstr_buf[..l]).unwrap_or("");
                     if rs.is_ascii() { Some(rs) } else { None }
                 } else if let Some(rid) = rv.as_heap() {
                     match self.heap.get(rid) {
@@ -26843,7 +27072,8 @@ impl Vm {
         } else if let Some(owned) = slice_heap_owned {
             self.heap.alloc_str(owned)
         } else {
-            unsafe { Value::from_small_bytes_unchecked(&slice_sstr_buf[..slice_len]) }
+            Value::from_small_str(std::str::from_utf8(&slice_sstr_buf[..slice_len]).unwrap_or(""))
+                .unwrap_or(Value::UNDEF)
         };
         if repl_v.is_some() {
             if let Some(cid) = cell_and_inner.0 {
@@ -26877,7 +27107,7 @@ impl Vm {
                     let cur = cell_and_inner.1.to_perl_string(&self.heap, &self.interner).into_owned();
                     let mut ns = String::with_capacity(cur.len());
                     ns.push_str(&cur[..start]);
-                    ns.push_str(unsafe { std::str::from_utf8_unchecked(rbytes) });
+                    ns.push_str(std::str::from_utf8(rbytes).unwrap_or(""));
                     ns.push_str(&cur[end..]);
                     if let Some(cid) = cell_and_inner.0 {
                         let nv = self.heap.alloc_str(ns);
@@ -27457,7 +27687,7 @@ impl Vm {
                                 #[cfg(unix)]
                                 {
                                     use std::os::unix::fs::PermissionsExt;
-                                    if let Ok(md) = std::fs::metadata(seg) {
+                                    if let Ok(md) = self.sysops.metadata(std::path::Path::new(seg)) {
                                         let mode = md.permissions().mode();
                                         if (mode & 0o002) != 0 {
                                             insecure_env = Some("directory in $ENV{PATH}".to_owned());
@@ -27502,12 +27732,10 @@ impl Vm {
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         let output: std::io::Result<(i32, Vec<u8>)> = (|| {
             use std::io::Read;
-            use std::os::unix::io::FromRawFd;
-            use std::process::Stdio;
             // Fast path: bypass /bin/sh for simple direct-executable commands (e.g. fresh_perl / runperl)
             // with optional trailing `2>&1` and no shell metacharacters.
             #[inline(never)]
-            fn parse_simple_cmd(raw: &str) -> Option<(String, Vec<String>, bool)> {
+            fn parse_simple_cmd(raw: &str, sysops: &dyn SysOps) -> Option<(String, Vec<String>, bool)> {
                 let mut s = raw.trim_matches(|c| c == ' ' || c == '\t');
                 if s.is_empty() || s.contains('\n') || s.contains('\r') {
                     return None;
@@ -27611,88 +27839,61 @@ impl Vm {
                 if !(prog.starts_with('/') || prog.starts_with("./") || prog.starts_with("../")) {
                     return None;
                 }
-                if !std::path::Path::new(&prog).is_file() {
+                if !sysops.is_file(std::path::Path::new(&prog)) {
                     return None;
                 }
                 Some((prog, tokens, merge_stderr))
             }
 
-            let (mut child, mut reader_file): (std::process::Child, Option<std::fs::File>) =
-                if let Some((prog, args, merge_stderr)) = parse_simple_cmd(&cmd) {
-                    let mut cmd_obj = Command::new(&prog);
-                    cmd_obj.args(&args);
-                    self.apply_perl_env(&mut cmd_obj);
-                    if merge_stderr {
-                        let (rfd, wfd) = crate::platform::os_pipe()
-                            .map_err(|e| std::io::Error::from_raw_os_error(e))?;
-                        crate::platform::os_set_cloexec(rfd, true);
-                        crate::platform::os_set_cloexec(wfd, true);
-                        let wfd2 = match crate::platform::os_dup(wfd) {
-                            Ok(fd) => {
-                                crate::platform::os_set_cloexec(fd, true);
-                                fd
-                            }
-                            Err(e) => {
-                                let _ = crate::platform::os_close_fd(rfd);
-                                let _ = crate::platform::os_close_fd(wfd);
-                                return Err(std::io::Error::from_raw_os_error(e));
-                            }
-                        };
-                        let rfile = unsafe { std::fs::File::from_raw_fd(rfd) };
-                        cmd_obj
-                            .stdout(unsafe { Stdio::from_raw_fd(wfd) })
-                            .stderr(unsafe { Stdio::from_raw_fd(wfd2) });
-                        match cmd_obj.spawn() {
-                            Ok(ch) => (ch, Some(rfile)),
-                            Err(_) => {
-                                drop(rfile);
-                                let mut sh = Command::new("/bin/sh");
-                                sh.arg("-c").arg(&cmd).stdout(Stdio::piped());
-                                self.apply_perl_env(&mut sh);
-                                (sh.spawn()?, None)
-                            }
-                        }
-                    } else {
-                        cmd_obj.stdout(Stdio::piped());
-                        match cmd_obj.spawn() {
-                            Ok(ch) => (ch, None),
-                            Err(_) => {
-                                let mut sh = Command::new("/bin/sh");
-                                sh.arg("-c").arg(&cmd).stdout(Stdio::piped());
-                                self.apply_perl_env(&mut sh);
-                                (sh.spawn()?, None)
-                            }
+            let env_overrides = self.perl_env_overrides();
+            let mut child: std::process::Child =
+                if let Some((prog, args, false)) = parse_simple_cmd(&cmd, self.sysops.as_ref()) {
+                    let req = CommandSpawnRequest {
+                        program: prog,
+                        args,
+                        cwd: None,
+                        env_overrides: env_overrides.clone(),
+                        stdin: StdioMode::Inherit,
+                        stdout: StdioMode::Piped,
+                        stderr: StdioMode::Inherit,
+                    };
+                    match self.sysops.command_spawn(req) {
+                        Ok(ch) => ch,
+                        Err(_) => {
+                            let sh_req = CommandSpawnRequest {
+                                program: "/bin/sh".to_owned(),
+                                args: vec!["-c".to_owned(), cmd.clone()],
+                                cwd: None,
+                                env_overrides,
+                                stdin: StdioMode::Inherit,
+                                stdout: StdioMode::Piped,
+                                stderr: StdioMode::Inherit,
+                            };
+                            self.sysops.command_spawn(sh_req).map_err(|e| e.to_io_error())?
                         }
                     }
                 } else {
-                    let mut cmd_obj = Command::new("/bin/sh");
-                    cmd_obj.arg("-c").arg(&cmd).stdout(Stdio::piped());
-                    self.apply_perl_env(&mut cmd_obj);
-                    (cmd_obj.spawn()?, None)
+                    let sh_req = CommandSpawnRequest {
+                        program: "/bin/sh".to_owned(),
+                        args: vec!["-c".to_owned(), cmd.clone()],
+                        cwd: None,
+                        env_overrides,
+                        stdin: StdioMode::Inherit,
+                        stdout: StdioMode::Piped,
+                        stderr: StdioMode::Inherit,
+                    };
+                    self.sysops.command_spawn(sh_req).map_err(|e| e.to_io_error())?
                 };
             let cpid = child.id() as i32;
             let mut out_bytes = Vec::new();
             let mut buf = [0u8; 4096];
-            if let Some(ref mut rf) = reader_file {
-                loop {
-                    match rf.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => out_bytes.extend_from_slice(&buf[..n]),
-                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                            if self.has_sig_handlers && crate::platform::has_pending_signals() {
-                                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal"));
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            } else if let Some(mut stdout) = child.stdout.take() {
+            if let Some(mut stdout) = child.stdout.take() {
                 loop {
                     match stdout.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => out_bytes.extend_from_slice(&buf[..n]),
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                            if self.has_sig_handlers && crate::platform::has_pending_signals() {
+                            if self.has_sig_handlers && self.sysops.has_pending_signals() {
                                 return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal"));
                             }
                         }
@@ -27701,13 +27902,13 @@ impl Vm {
                 }
             }
             let raw = loop {
-                match crate::platform::os_waitpid(cpid, 0) {
+                match self.sysops.waitpid(cpid, 0) {
                     Ok((_, st)) => {
                         std::mem::forget(child);
                         break st;
                     }
-                    Err(4) => {
-                        if self.has_sig_handlers && crate::platform::has_pending_signals() {
+                    Err(e) if e.errno == 4 => {
+                        if self.has_sig_handlers && self.sysops.has_pending_signals() {
                             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal"));
                         }
                     }
@@ -27726,16 +27927,25 @@ impl Vm {
             }
         }
         #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
-        let output: std::io::Result<(i32, Vec<u8>)> = Command::new("sh")
-            .arg("-c")
-            .arg(&cmd)
-            .output()
-            .map(|o| (o.status.code().unwrap_or(1) << 8, o.stdout));
+        let output: std::io::Result<(i32, Vec<u8>)> = (|| -> std::io::Result<(i32, Vec<u8>)> {
+            let sh_req = CommandSpawnRequest {
+                program: "sh".to_owned(),
+                args: vec!["-c".to_owned(), cmd.clone()],
+                cwd: None,
+                env_overrides: self.perl_env_overrides(),
+                stdin: StdioMode::Inherit,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Inherit,
+            };
+            let child = self.sysops.command_spawn(sh_req).map_err(|e| e.to_io_error())?;
+            let o = child.wait_with_output()?;
+            Ok((o.status.code().unwrap_or(1) << 8, o.stdout))
+        })();
         match output {
             Ok((raw, stdout_bytes)) => {
                 self.set_global_scalar(SymId::MAIN, SymId::CHILD_ERR, Value::from_i48_unchecked(raw as i64));
                 let text = if stdout_bytes.is_ascii() {
-                    unsafe { String::from_utf8_unchecked(stdout_bytes) }
+                    String::from_utf8(stdout_bytes).unwrap_or_default()
                 } else {
                     stdout_bytes.into_iter().map(|b| b as char).collect()
                 };
@@ -27772,7 +27982,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn eval_smartmatch(&mut self, topic: Value, pat: Value) -> VmResult<bool> {
-        let mut seen = FxHashSet::default();
+        let mut seen = HashSet::new();
         self.eval_smartmatch_depth(topic, pat, 0, &mut seen)
     }
 
@@ -27911,7 +28121,7 @@ impl Vm {
         topic: Value,
         pat: Value,
         depth: u32,
-        seen: &mut FxHashSet<(GcId, GcId)>,
+        seen: &mut HashSet<(GcId, GcId)>,
     ) -> VmResult<bool> {
         if depth > 128 {
             return Err(self.err_at("Deep recursion on smartmatch"));
@@ -28317,7 +28527,7 @@ impl Vm {
             if let Some(caller_fi) = self.frames[..fidx].iter().rposition(|fr| fr.package != db_sym) {
                 let c_fid = self.frames[caller_fi].func_id as usize;
                 let c_base = self.frames[caller_fi].base_reg;
-                let mut seen: FxHashSet<(u8, String)> = FxHashSet::default();
+                let mut seen: HashSet<(u8, String)> = HashSet::new();
                 if let Some(ref names) = self.subs[c_fid].local_var_names {
                     for &(reg, ref vname) in names.iter().rev() {
                         let rv = self.reg_at(c_base + reg as usize);
@@ -28811,7 +29021,11 @@ impl Vm {
         if file.is_empty() || file == "-e" || file.starts_with("(eval ") || line == 0 {
             return None;
         }
-        let src = std::fs::read_to_string(&file).ok()?;
+        let src = self
+            .sysops
+            .read_file(std::path::Path::new(&file))
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())?;
         let line_str = src.lines().nth(line - 1)?;
         let open_pos = line_str.find("open")?;
         let rest = line_str[open_pos + 4..].trim_start();
@@ -28848,7 +29062,7 @@ impl Vm {
             matches!(heap.get(io_id), Some(HeapObj::Io(io)) if !matches!(io.inner, crate::gc::IoInner::Closed))
         };
         if let Some((b, l)) = arg0.as_small_str() {
-            let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+            let name = std::str::from_utf8(&b[..l]).unwrap_or("");
             let sym = self.interner.intern(name);
             let pkg = self.current_package();
             let gid_opt = self.stashes.get(&(pkg, sym)).or_else(|| self.stashes.get(&(SymId::MAIN, sym))).copied();
@@ -29791,28 +30005,8 @@ impl Vm {
             }
             store_val = tv;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let k_bytes: Vec<u8> = eff_key.chars().map(|c| c as u8).collect();
-            let v_bytes: Vec<u8> = eff_val_str.chars().map(|c| c as u8).collect();
-            if !k_bytes.is_empty() && !k_bytes.contains(&0) && !k_bytes.contains(&b'=') && !v_bytes.contains(&0) {
-                // SAFETY: perlrs is single-threaded when mutating %ENV.
-                unsafe {
-                    std::env::set_var(
-                        std::ffi::OsStr::from_bytes(&k_bytes),
-                        std::ffi::OsStr::from_bytes(&v_bytes),
-                    );
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if !eff_key.is_empty() && !eff_key.contains('\0') && !eff_key.contains('=') && !eff_val_str.contains('\0') {
-                unsafe {
-                    std::env::set_var(&eff_key, &eff_val_str);
-                }
-            }
+        if !eff_key.is_empty() && !eff_key.contains('\0') && !eff_key.contains('=') && !eff_val_str.contains('\0') {
+            let _ = self.sysops.set_env_var(&eff_key, Some(&eff_val_str));
         }
         self.heap.retain(store_val);
         let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(env_id) {
@@ -29830,7 +30024,7 @@ impl Vm {
     #[inline(never)]
     fn resolve_readline_fh_label(&self, fh: Value, io_id: GcId) -> String {
         if let Some((b, l)) = fh.as_small_str() {
-            let s = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
+            let s = std::str::from_utf8(&b[..l]).unwrap_or("");
             if !s.is_empty() {
                 return s.strip_prefix("main::").unwrap_or(s).to_owned();
             }
@@ -30962,15 +31156,12 @@ impl Vm {
     #[inline(never)]
     fn mark_array_freed_cold(&self, arr_id: GcId, freed: bool) {
         let key = (arr_id, self.heap.gen_of(arr_id));
-        let vm_key = self as *const Self as usize;
-        VM_COLD_EXTRA.with(|m| {
-            let mut map = m.borrow_mut();
-            if freed {
-                map.entry(vm_key).or_default().freed_arrays.insert(key);
-            } else if let Some(extra) = map.get_mut(&vm_key) {
-                extra.freed_arrays.remove(&key);
-            }
-        });
+        let mut ce = self.cold_extra.borrow_mut();
+        if freed {
+            ce.freed_arrays.insert(key);
+        } else {
+            ce.freed_arrays.remove(&key);
+        }
     }
 
     #[cold]
@@ -30983,12 +31174,7 @@ impl Vm {
         let cid = *container;
         let idx = key.to_i64(&self.heap);
         let ckey = (cid, self.heap.gen_of(cid));
-        let vm_key = self as *const Self as usize;
-        let is_freed = VM_COLD_EXTRA.with(|m| {
-            m.borrow()
-                .get(&vm_key)
-                .is_some_and(|e| e.freed_arrays.contains(&ckey))
-        });
+        let is_freed = self.cold_extra.borrow().freed_arrays.contains(&ckey);
         if is_freed {
             let out_of_bounds = match self.heap.get(cid) {
                 Some(HeapObj::Array(a)) => idx < 0 || (idx as usize) >= a.len(),
@@ -31007,7 +31193,7 @@ impl Vm {
             subs: &[CompiledSub],
             fid: usize,
             used: &mut Vec<bool>,
-            visited: &mut FxHashSet<usize>,
+            visited: &mut HashSet<usize>,
         ) {
             if !visited.insert(fid) {
                 return;
@@ -31060,7 +31246,7 @@ impl Vm {
                 continue;
             }
             let mut used = vec![false; ulen];
-            let mut visited = FxHashSet::default();
+            let mut visited = HashSet::new();
             collect_used_upvals(&self.subs, fid, &mut used, &mut visited);
             let mut unused_indices: Vec<usize> = Vec::new();
             for (i, &u) in used.iter().enumerate() {
@@ -31192,12 +31378,7 @@ impl Vm {
     #[inline(never)]
     fn read_reg_alias_cell_cold(&mut self, cid: GcId) -> Option<Value> {
         let key = (cid, self.heap.gen_of(cid));
-        let vm_key = self as *const Self as usize;
-        let entry = VM_COLD_EXTRA.with(|m| {
-            m.borrow()
-                .get(&vm_key)
-                .and_then(|e| e.reg_alias_cells.get(&key).copied())
-        })?;
+        let entry = self.cold_extra.borrow().reg_alias_cells.get(&key).copied()?;
         let (fidx, abs_reg) = entry;
         if fidx < self.frames.len() && abs_reg < self.regs.len() {
             let v = self.regs[abs_reg];
@@ -31211,12 +31392,7 @@ impl Vm {
     #[inline(never)]
     fn write_reg_alias_cell_cold(&mut self, cid: GcId, val: Value) -> bool {
         let key = (cid, self.heap.gen_of(cid));
-        let vm_key = self as *const Self as usize;
-        let entry = VM_COLD_EXTRA.with(|m| {
-            m.borrow()
-                .get(&vm_key)
-                .and_then(|e| e.reg_alias_cells.get(&key).copied())
-        });
+        let entry = self.cold_extra.borrow().reg_alias_cells.get(&key).copied();
         let Some((fidx, abs_reg)) = entry else {
             return false;
         };
@@ -31353,14 +31529,10 @@ impl Vm {
                     let abs_reg = base + reg as usize;
                     let c = self.heap.alloc_cell(args[arg_idx]);
                     let key = (c, self.heap.gen_of(c));
-                    let vm_key = self as *const Self as usize;
-                    VM_COLD_EXTRA.with(|m| {
-                        m.borrow_mut()
-                            .entry(vm_key)
-                            .or_default()
-                            .reg_alias_cells
-                            .insert(key, (fidx, abs_reg));
-                    });
+                    self.cold_extra
+                        .borrow_mut()
+                        .reg_alias_cells
+                        .insert(key, (fidx, abs_reg));
                     c
                 }
             };
@@ -31902,7 +32074,7 @@ impl Vm {
             gnum: Option<usize>,
             start: usize,
             gosub_target: Option<usize>,
-            known: &FxHashMap<String, (usize, usize)>,
+            known: &HashMap<String, (usize, usize)>,
         ) -> String {
             match kind {
                 "OPEN" => format!("OPEN{} '{}' ({})", gnum.unwrap_or(id), n, start),
@@ -31956,7 +32128,7 @@ impl Vm {
         let _ = writeln!(out, "Assembling pattern from {} elements", elem_count);
         let _ = writeln!(out, "Compiling REx \"{}\"", pat);
 
-        let mut known: FxHashMap<String, (usize, usize)> = FxHashMap::default();
+        let mut known: HashMap<String, (usize, usize)> = HashMap::new();
         let max_passes = if stop_on_unmatched { 1usize } else { 2usize };
         for pass in 0..max_passes {
             let _ = writeln!(out, "Starting parse and generation");
@@ -32241,7 +32413,7 @@ impl Vm {
             || pat.contains("(??{")
             || crate::regex_vm::has_code_eval_sentinel(pat);
         if !has_code {
-            let map = self.re_debug_last_dyn.get_or_insert_with(|| Box::new(FxHashMap::default()));
+            let map = self.re_debug_last_dyn.get_or_insert_with(|| Box::new(HashMap::new()));
             if let Some((prev_p, prev_f, prev_u)) = map.get(&(fid, ip)) {
                 if prev_p == pat && prev_f == flags_s && *prev_u == is_utf8 {
                     return;
@@ -32758,11 +32930,11 @@ impl Vm {
                 format!("{}/{}", d, p)
             };
             let full_path = std::path::Path::new(&full);
-            if full_path.is_dir() {
+            if self.sysops.is_dir(full_path) {
                 last_errno = Some(21); // EISDIR
                 continue;
             }
-            match std::fs::read(full_path) {
+            match self.sysops.read_file(full_path) {
                 Ok(bytes) => {
                     for &v in &inc_entries {
                         self.heap.release(v);
@@ -32775,10 +32947,9 @@ impl Vm {
                     return Ok(Ok((self.decode_require_source_bytes(&bytes), reported_name, None)));
                 }
                 Err(e) => {
-                    if let Some(raw) = e.raw_os_error() {
-                        if raw != 2 {
-                            last_errno = Some(raw);
-                        }
+                    let raw = e.errno();
+                    if raw != 2 {
+                        last_errno = Some(raw);
                     }
                 }
             }
@@ -32836,13 +33007,13 @@ impl Vm {
         let is_explicit = !is_ref && (p.starts_with('/') || p.starts_with("./") || p.starts_with("../"));
         let found: Result<(String, String, Option<Value>), i32> = if is_explicit {
             let path = std::path::Path::new(&p);
-            if path.is_dir() {
+            if self.sysops.is_dir(path) {
                 Err(21) // EISDIR
             } else {
-                match std::fs::read(path) {
+                match self.sysops.read_file(path) {
                     Ok(bytes) => Ok((decode_perl_source_bytes(&bytes), p.clone(), None)),
                     Err(e) => {
-                        let direct_eno = e.raw_os_error().unwrap_or(2);
+                        let direct_eno = e.errno();
                         match self.search_inc_for_file(path_val, &p, false, false) {
                             Ok(Ok(hit)) => Ok(hit),
                             Ok(Err(_)) => Err(direct_eno),
@@ -33036,11 +33207,12 @@ impl Vm {
                 return Ok(());
             }
             let path = std::path::Path::new(&spec);
-            if path.is_file() {
-                let bytes = match std::fs::read(&spec) {
+            if self.sysops.is_file(path) {
+                let bytes = match self.sysops.read_file(path) {
                     Ok(b) => b,
                     Err(e) => {
-                        let os_msg = os_error_message(&e);
+                        let io_e = e.to_io_error();
+                        let os_msg = os_error_message(&io_e);
                         return Err(format!(
                             "Can't locate {}: {} at {} line {}.\n",
                             spec,
@@ -33146,10 +33318,11 @@ impl Vm {
                     }
                     Err(eno) => {
                         if let Some(path) = stdlib::find_file_in_inc(self, &spec) {
-                            let bytes = match std::fs::read(&path) {
+                            let bytes = match self.sysops.read_file(std::path::Path::new(&path)) {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    let os_msg = os_error_message(&e);
+                                    let io_e = e.to_io_error();
+                                    let os_msg = os_error_message(&io_e);
                                     return Err(format!(
                                         "Can't locate {}: {} at {} line {}.\n",
                                         spec,
@@ -33389,7 +33562,10 @@ impl Vm {
                 }
             }
             if !path.is_empty() {
-                if let Ok(f) = std::fs::File::open(&path) {
+                if let Ok(f) = self.sysops.open_file(
+                    std::path::Path::new(&path),
+                    FileOpenOptions { read: true, ..Default::default() },
+                ) {
                     let mut io = IoObj::from_file(f, path, "<".to_owned());
                     io.lineno = carry_lineno;
                     let io_id = self.heap.alloc(HeapObj::Io(Box::new(io)));
@@ -33421,16 +33597,16 @@ impl Vm {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(perms) = perms_opt {
-            let _ = std::fs::set_permissions(&tmp_out, perms);
+        if let Some(mode) = perms_opt {
+            let _ = self.sysops.set_permissions(std::path::Path::new(&tmp_out), mode);
         }
         let ln_chunk = {
             let ln = self.heap.cell_get(self.lineno_cell).to_i64(&self.heap);
             if ln > 0 { format!(", <> line {}", ln) } else { String::new() }
         };
         if let Some(bak_path) = bak_opt {
-            if let Err(e) = std::fs::rename(&orig_path, &bak_path) {
-                let _ = std::fs::remove_file(&tmp_out);
+            if let Err(e) = self.sysops.rename(std::path::Path::new(&orig_path), std::path::Path::new(&bak_path)) {
+                let _ = self.sysops.remove_file(std::path::Path::new(&tmp_out));
                 let msg = format!(
                     "Can't rename {} to {}: {}, skipping file at {} line {}{}.\n",
                     orig_path,
@@ -33444,8 +33620,8 @@ impl Vm {
                 return;
             }
         }
-        if let Err(e) = std::fs::rename(&tmp_out, &orig_path) {
-            let _ = std::fs::remove_file(&tmp_out);
+        if let Err(e) = self.sysops.rename(std::path::Path::new(&tmp_out), std::path::Path::new(&orig_path)) {
+            let _ = self.sysops.remove_file(std::path::Path::new(&tmp_out));
             let err_line = self.inplace_commit_line();
             let msg = format!(
                 "Cannot complete in-place edit of {}: failed to rename {} to {}: {} at {} line {}{}.\n",
@@ -33516,12 +33692,12 @@ impl Vm {
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(perms) = perms_opt {
-                let _ = std::fs::set_permissions(&tmp_out, perms);
+            if let Some(mode) = perms_opt {
+                let _ = self.sysops.set_permissions(std::path::Path::new(&tmp_out), mode);
             }
             if let Some(bak_path) = bak_opt {
-                if let Err(e) = std::fs::rename(&orig_path, &bak_path) {
-                    let _ = std::fs::remove_file(&tmp_out);
+                if let Err(e) = self.sysops.rename(std::path::Path::new(&orig_path), std::path::Path::new(&bak_path)) {
+                    let _ = self.sysops.remove_file(std::path::Path::new(&tmp_out));
                     let msg = format!(
                         "Can't rename {} to {}: {}, skipping file at {} line {}{}.\n",
                         orig_path,
@@ -33535,8 +33711,8 @@ impl Vm {
                     continue;
                 }
             }
-            if let Err(e) = std::fs::rename(&tmp_out, &orig_path) {
-                let _ = std::fs::remove_file(&tmp_out);
+            if let Err(e) = self.sysops.rename(std::path::Path::new(&tmp_out), std::path::Path::new(&orig_path)) {
+                let _ = self.sysops.remove_file(std::path::Path::new(&tmp_out));
                 let msg = format!(
                     "Cannot complete in-place edit of {}: failed to rename {} to {}: {} at {} line {}{}.\n",
                     orig_path,
@@ -33568,7 +33744,7 @@ impl Vm {
                 let _ = io.close_io();
             }
             if !self.is_forked_child {
-                let _ = std::fs::remove_file(&tmp_out);
+                let _ = self.sysops.remove_file(std::path::Path::new(&tmp_out));
             }
         }
         let argvout_sym = self.interner.intern("ARGVOUT");
@@ -33578,6 +33754,18 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn open_argv_inplace(&mut self, path: &str, ext: &str) -> bool {
+        if path.contains('\0') {
+            return false;
+        }
+        if self.taint_mode != 0 {
+            let argv_val = self.get_global_scalar(SymId::MAIN, SymId::ARGV);
+            if self.is_tainted(argv_val) || self.taint_mode > 0 {
+                if let Err(msg) = self.check_taint_op("dependency in in-place edit") {
+                    let _ = self.write_stderr(msg.as_bytes());
+                    return false;
+                }
+            }
+        }
         let no_backup = ext.is_empty() || ext == "*";
         let bak_opt = if no_backup {
             None
@@ -33586,28 +33774,68 @@ impl Vm {
         } else {
             Some(format!("{}{}", path, ext))
         };
-        let seq = self.rare_state.as_deref().map_or(0, |r| r.pending_inplace.len());
-        let tmp_out = format!("{}.perlrs.tmpout.{}.{}", path, crate::platform::process_id(), seq);
-        #[cfg(not(target_arch = "wasm32"))]
-        let orig_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-        if let (Ok(in_f), Ok(out_f)) = (std::fs::File::open(path), std::fs::File::create(&tmp_out)) {
-            let in_id = self.heap.alloc(HeapObj::Io(Box::new(IoObj::from_file(in_f, path.to_owned(), "<".to_owned()))));
-            let out_io = IoObj::from_file(out_f, tmp_out.clone(), ">".to_owned());
-            let out_id = self.heap.alloc(HeapObj::Io(Box::new(out_io)));
-            self.set_glob_io(SymId::MAIN, SymId::ARGV, in_id);
-            self.sync_argv_io_cache(Some(in_id));
-            self.heap.release_id(in_id);
-            let argvout_sym = self.interner.intern("ARGVOUT");
-            self.set_glob_io(SymId::MAIN, argvout_sym, out_id);
-            self.heap.release_id(out_id);
-            self.selected_fh = Some(out_id);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.rare_mut().pending_inplace.push((out_id, path.to_owned(), tmp_out, bak_opt, orig_perms));
-            #[cfg(target_arch = "wasm32")]
-            self.rare_mut().pending_inplace.push((out_id, path.to_owned(), tmp_out, bak_opt));
-            return true;
+        let target_path = std::path::Path::new(path);
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        let orig_perms = self.sysops.metadata(target_path).ok().map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode()
+        });
+        #[cfg(all(not(unix), not(target_arch = "wasm32")))]
+        let orig_perms: Option<u32> = None;
+
+        let Ok(in_f) = self.sysops.open_file(
+            target_path,
+            FileOpenOptions {
+                read: true,
+                ..Default::default()
+            },
+        ) else {
+            return false;
+        };
+
+        // CWE-377 fix: CSPRNG-seeded unpredictable name + atomic O_CREAT|O_EXCL (`create_new(true)`).
+        let mut created: Option<(String, std::fs::File)> = None;
+        for _ in 0..64 {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let r1 = RandomState::new().build_hasher().finish();
+            let r2 = RandomState::new().build_hasher().finish();
+            let candidate = format!("{}.tmp.{:016x}{:016x}", path, r1, r2);
+            match self.sysops.open_file(
+                std::path::Path::new(&candidate),
+                FileOpenOptions {
+                    write: true,
+                    create_new: true,
+                    ..Default::default()
+                },
+            ) {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.to_io_error().kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return false,
+            }
         }
-        false
+        let Some((tmp_out, out_f)) = created else {
+            return false;
+        };
+
+        let in_id = self.heap.alloc(HeapObj::Io(Box::new(IoObj::from_file(in_f, path.to_owned(), "<".to_owned()))));
+        let out_io = IoObj::from_file(out_f, tmp_out.clone(), ">".to_owned());
+        let out_id = self.heap.alloc(HeapObj::Io(Box::new(out_io)));
+        self.set_glob_io(SymId::MAIN, SymId::ARGV, in_id);
+        self.sync_argv_io_cache(Some(in_id));
+        self.heap.release_id(in_id);
+        let argvout_sym = self.interner.intern("ARGVOUT");
+        self.set_glob_io(SymId::MAIN, argvout_sym, out_id);
+        self.heap.release_id(out_id);
+        self.selected_fh = Some(out_id);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.rare_mut().pending_inplace.push((out_id, path.to_owned(), tmp_out, bak_opt, orig_perms));
+        #[cfg(target_arch = "wasm32")]
+        self.rare_mut().pending_inplace.push((out_id, path.to_owned(), tmp_out, bak_opt));
+        true
     }
 
     #[inline(never)]
@@ -33733,7 +33961,10 @@ impl Vm {
             }
         }
 
-        match std::fs::File::open(path) {
+        match self.sysops.open_file(
+            std::path::Path::new(path),
+            FileOpenOptions { read: true, ..Default::default() },
+        ) {
             Ok(f) => {
                 let mut io = IoObj::from_file(f, path.to_owned(), "<".to_owned());
                 io.lineno = carry_lineno;
@@ -33802,7 +34033,7 @@ impl Vm {
             while i < sl && !is_perl_ws(bytes[i]) {
                 i += 1;
             }
-            let tok = unsafe { std::str::from_utf8_unchecked(&bytes[start..i]) };
+            let tok = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
             let sv = self.heap.alloc_str_val(tok);
             self.list_buf.push(sv);
             count += 1;
@@ -34497,22 +34728,36 @@ impl Vm {
                 }
                 self.heap.retain(vv);
                 let mut gap_range: Option<(usize, usize)> = None;
+                let max_arr_len = self.budget.max_arr_len;
+                let mut resize_err: Option<String> = None;
                 let old = if let Some(HeapObj::Array(arr)) = self.heap.get_mut(id) {
                     let u = idx as usize;
                     if u >= arr.len() {
                         let old_len = arr.len();
-                        arr.resize(u + 1, Value::UNDEF);
-                        if u > old_len {
+                        if let Err(e) = Self::try_resize_array(arr, u + 1, max_arr_len) {
+                            resize_err = Some(e);
+                        } else if u > old_len {
                             gap_range = Some((old_len, u));
                         }
                     }
-                    let prev = arr[u];
-                    arr[u] = vv;
-                    Some(prev)
+                    if resize_err.is_none() {
+                        let prev = arr[u];
+                        arr[u] = vv;
+                        Some(prev)
+                    } else {
+                        None
+                    }
                 } else {
                     self.heap.release(vv);
                     None
                 };
+                if let Some(e) = resize_err {
+                    self.heap.release(vv);
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    return Err(e);
+                }
                 if let Some((old_len, u)) = gap_range {
                     let slots = self.deleted_array_slots.entry(id).or_default();
                     for s in old_len..u {
@@ -34825,7 +35070,7 @@ impl Vm {
                 }
             }
             if let Some(sl) = stack_len {
-                let k_str = unsafe { std::str::from_utf8_unchecked(&stack_buf[..sl]) };
+                let k_str = std::str::from_utf8(&stack_buf[..sl]).unwrap_or("");
                 match self.heap.get_mut(id) {
                     Some(HeapObj::Hash(m)) => m.try_inc_int(kv, Some(k_str), delta as i64),
                     _ => Value::UNDEF,
@@ -35570,7 +35815,7 @@ pub fn try_fast_substr_3arg_fast(
                 let Some(HeapObj::Str(s)) = heap.get(sid) else {
                     return None;
                 };
-                unsafe { Value::from_small_bytes_unchecked(&s.as_bytes()[start..end]) }
+                Value::from_small_str(&s[start..end]).unwrap_or(Value::UNDEF)
             } else {
                 let owned = match heap.get(sid) {
                     Some(HeapObj::Str(s)) => s[start..end].to_owned(),
@@ -35613,7 +35858,7 @@ pub fn try_fast_substr_3arg_fast(
             let Some(HeapObj::Str(s)) = heap.get(sid) else {
                 return None;
             };
-            unsafe { Value::from_small_bytes_unchecked(&s.as_bytes()[start..end]) }
+            Value::from_small_str(&s[start..end]).unwrap_or(Value::UNDEF)
         } else {
             let owned = match heap.get(sid) {
                 Some(HeapObj::Str(s)) => s[start..end].to_owned(),
@@ -35649,7 +35894,8 @@ pub fn try_fast_substr_3arg_fast(
         (start as i64 + len).min(total) as usize
     };
     let end = end.max(start);
-    let out = unsafe { Value::from_small_bytes_unchecked(&b[start..end]) };
+    let out = Value::from_small_str(std::str::from_utf8(&b[start..end]).unwrap_or(""))
+        .unwrap_or(Value::UNDEF);
     for a in list_buf.drain(..) {
         if a.is_heap() {
             heap.release(a);
@@ -35784,25 +36030,25 @@ fn match_two_class_adjacent(
     let len = hay.len();
     let mut i = start;
     while i < len {
-        if !unsafe { *class1.get_unchecked(*hay.get_unchecked(i) as usize) } {
+        if !class1[hay[i] as usize] {
             i += 1;
             continue;
         }
         let c1_start = i;
         i += 1;
-        while i < len && unsafe { *class1.get_unchecked(*hay.get_unchecked(i) as usize) } {
+        while i < len && class1[hay[i] as usize] {
             i += 1;
         }
         let c1_end = i;
         if c1_end >= len {
             return None;
         }
-        if !unsafe { *class2.get_unchecked(*hay.get_unchecked(c1_end) as usize) } {
+        if !class2[hay[c1_end] as usize] {
             i = c1_end + 1;
             continue;
         }
         let mut c2_end = c1_end + 1;
-        while c2_end < len && unsafe { *class2.get_unchecked(*hay.get_unchecked(c2_end) as usize) } {
+        while c2_end < len && class2[hay[c2_end] as usize] {
             c2_end += 1;
         }
         return Some(((c1_start, c2_end), (c1_start, c1_end), (c1_end, c2_end)));
@@ -35822,13 +36068,13 @@ fn match_two_class_inline(
     let slen = sep.len();
     let mut i = start;
     while i < len {
-        if !unsafe { *class1.get_unchecked(*hay.get_unchecked(i) as usize) } {
+        if !class1[hay[i] as usize] {
             i += 1;
             continue;
         }
         let c1_start = i;
         i += 1;
-        while i < len && unsafe { *class1.get_unchecked(*hay.get_unchecked(i) as usize) } {
+        while i < len && class1[hay[i] as usize] {
             i += 1;
         }
         let c1_end = i;
@@ -35839,11 +36085,11 @@ fn match_two_class_inline(
         if slen > 0 && &hay[c1_end..sep_end] != sep {
             continue;
         }
-        if !unsafe { *class2.get_unchecked(*hay.get_unchecked(sep_end) as usize) } {
+        if !class2[hay[sep_end] as usize] {
             continue;
         }
         let mut c2_end = sep_end + 1;
-        while c2_end < len && unsafe { *class2.get_unchecked(*hay.get_unchecked(c2_end) as usize) } {
+        while c2_end < len && class2[hay[c2_end] as usize] {
             c2_end += 1;
         }
         return Some(((c1_start, c2_end), (c1_start, c1_end), (sep_end, c2_end)));
@@ -36044,7 +36290,7 @@ fn exec_subst_two_class(
         unsafe {
             out.set_len(dst.offset_from(base_ptr) as usize);
         }
-        let buf = unsafe { String::from_utf8_unchecked(out) };
+        let buf = String::from_utf8(out).unwrap_or_default();
         last_captures.set_len(2);
         set_capture_in_place(last_captures, 0, Some(&text[last_c1.0..last_c1.1]));
         set_capture_in_place(last_captures, 1, Some(&text[last_c2.0..last_c2.1]));
@@ -36132,7 +36378,7 @@ fn exec_subst_two_class(
     if pos < text.len() {
         out.extend_from_slice(text[pos..].as_bytes());
     }
-    let buf = unsafe { String::from_utf8_unchecked(out) };
+    let buf = String::from_utf8(out).unwrap_or_default();
     let ((s, e), c1, c2) = cur;
     last_captures.set_len(2);
     set_capture_in_place(last_captures, 0, Some(&text[c1.0..c1.1]));
@@ -37079,7 +37325,7 @@ pub fn resolve_fast_pos_key(
     let sig = if let Some(id) = tv.as_heap() {
         ((heap.slot_gen(id) as u64) << 32) ^ (id.0 as u64) ^ ((text_len as u64) << 48)
     } else {
-        tv.0
+        tv.to_bits()
     };
     Some((pkey, sig))
 }
@@ -37353,13 +37599,13 @@ fn compile_top_level_alt_branches(rx: &CompiledRegex) -> Vec<CompiledRegex> {
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[inline]
-fn write_all_fd_unix(fd: i32, data: &[u8]) {
+fn write_all_fd_unix(sysops: &dyn SysOps, fd: i32, data: &[u8]) {
     let mut off = 0;
     while off < data.len() {
-        match crate::platform::os_write_fd(fd, &data[off..]) {
+        match sysops.write_fd(fd, &data[off..]) {
             Ok(0) => break,
             Ok(n) => off += n,
-            Err(4) => continue, // EINTR
+            Err(e) if e.errno == 4 => continue, // EINTR
             Err(_) => break,
         }
     }
@@ -38215,37 +38461,50 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    pub fn mark_re_eval_trusted(&self, id: GcId) {
+        self.mark_qr_re_eval_trusted_cold(id);
+    }
+
+    #[inline]
+    pub fn is_re_eval_trusted(&self, qr_id: Option<GcId>, pat_val: Option<Value>) -> bool {
+        self.is_qr_re_eval_trusted_cold(qr_id, pat_val)
+    }
+
+    #[inline]
+    fn is_active_re_eval_ptr(&self, ptr: usize) -> bool {
+        self.active_re_eval_ptrs.contains(&ptr)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn mark_qr_re_eval_trusted_cold(&self, id: GcId) {
         let gen = self.heap.slot_gen(id);
-        let key = (self.vm_key(), id, gen);
-        RE_EVAL_TRUSTED_QRS.with(|s| {
-            s.borrow_mut().insert(key);
-        });
-        HAS_RE_EVAL_TRUSTED_QRS.with(|c| c.set(true));
+        self.re_eval_trusted_qrs.borrow_mut().insert((id, gen));
+        self.has_re_eval_trusted_qrs.set(true);
     }
 
     #[inline]
     fn is_qr_re_eval_trusted_cold(&self, qr_id: Option<GcId>, pat_val: Option<Value>) -> bool {
-        if !HAS_RE_EVAL_TRUSTED_QRS.with(|c| c.get()) {
+        if !self.has_re_eval_trusted_qrs.get() {
             return false;
         }
-        let vk = self.vm_key();
+        let trusted = self.re_eval_trusted_qrs.borrow();
         if let Some(id) = qr_id {
             let gen = self.heap.slot_gen(id);
-            if RE_EVAL_TRUSTED_QRS.with(|s| s.borrow().contains(&(vk, id, gen))) {
+            if trusted.contains(&(id, gen)) {
                 return true;
             }
         }
         if let Some(pv) = pat_val {
             if let Some(id) = pv.as_blessable_or_target(&self.heap) {
                 let gen = self.heap.slot_gen(id);
-                if RE_EVAL_TRUSTED_QRS.with(|s| s.borrow().contains(&(vk, id, gen))) {
+                if trusted.contains(&(id, gen)) {
                     return true;
                 }
             }
             if let Some(id) = pv.as_heap() {
                 let gen = self.heap.slot_gen(id);
-                if RE_EVAL_TRUSTED_QRS.with(|s| s.borrow().contains(&(vk, id, gen))) {
+                if trusted.contains(&(id, gen)) {
                     return true;
                 }
             }
@@ -38897,7 +39156,6 @@ impl Vm {
                 matches!(self.heap.get(id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _)))
             })
         });
-        let _active_guard = ActiveReEvalGuard::push(Rc::as_ptr(rx) as usize);
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info, target_is_ref)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
@@ -39500,7 +39758,6 @@ impl Vm {
         } else {
             0
         };
-        let _active_guard = ActiveReEvalGuard::push(Rc::as_ptr(rx) as usize);
         let mut count = 0usize;
         let mut last_match_res: Option<crate::regex_engine::MatchResult> = None;
         let mut last_reg_val_id: Option<usize> = None;
@@ -39615,7 +39872,6 @@ impl Vm {
         } else {
             0
         };
-        let _active_guard = ActiveReEvalGuard::push(Rc::as_ptr(rx) as usize);
         let mut count = 0usize;
         let mut any_repl_tainted = false;
         let mut last_reg_val_id: Option<usize> = None;
@@ -39808,37 +40064,6 @@ struct ReEvalUndoEntry {
     prev_reg_r_stack_len: usize,
 }
 
-thread_local! {
-    static ACTIVE_RE_EVAL_PTRS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-struct ActiveReEvalGuard(usize);
-
-impl ActiveReEvalGuard {
-    #[inline]
-    fn push(ptr: usize) -> Self {
-        ACTIVE_RE_EVAL_PTRS.with(|v| v.borrow_mut().push(ptr));
-        Self(ptr)
-    }
-}
-
-impl Drop for ActiveReEvalGuard {
-    #[inline]
-    fn drop(&mut self) {
-        ACTIVE_RE_EVAL_PTRS.with(|v| {
-            let mut b = v.borrow_mut();
-            if let Some(pos) = b.iter().rposition(|&p| p == self.0) {
-                b.remove(pos);
-            }
-        });
-    }
-}
-
-#[inline]
-fn is_active_re_eval_ptr(ptr: usize) -> bool {
-    ACTIVE_RE_EVAL_PTRS.with(|v| v.borrow().contains(&ptr))
-}
-
 #[inline(never)]
 fn exec_mini_with_eval_gpos_vm(
     rx: &CompiledRegex,
@@ -39943,6 +40168,7 @@ struct VmReEvalHook<'a> {
     postponed_tokens: u64,
     recursion_depth: u32,
     finished: bool,
+    active_rx_ptr: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -40052,11 +40278,15 @@ impl<'a> VmReEvalHook<'a> {
             postponed_tokens: 0,
             recursion_depth: 0,
             finished: false,
+            active_rx_ptr: None,
         }
     }
 
     #[inline(never)]
     fn with_rx_meta(mut self, rx: &CompiledRegex) -> Self {
+        let rx_ptr = (rx as *const CompiledRegex) as usize;
+        self.vm.active_re_eval_ptrs.push(rx_ptr);
+        self.active_rx_ptr = Some(rx_ptr);
         let named_groups: Vec<(String, usize)> = match &rx.backend {
             crate::regex_engine::RegexBackend::Mini(prog)
             | crate::regex_engine::RegexBackend::AnchoredGMini(prog) => {
@@ -40482,12 +40712,12 @@ impl<'a> VmReEvalHook<'a> {
         };
         let c_fid = self.vm.frames[fidx].func_id as usize;
         let c_base = self.vm.frames[fidx].base_reg;
-        let mut seen: FxHashSet<(u8, String)> = FxHashSet::default();
+        let mut seen: HashSet<(u8, String)> = HashSet::new();
         if let Some(ref names) = self.vm.subs[c_fid].local_var_names {
             let ops = &self.vm.subs[c_fid].ops;
             let cur_pc = self.vm.frames[fidx].ip.saturating_sub(1).min(ops.len());
-            let mut reg_total: FxHashMap<u16, usize> = FxHashMap::default();
-            let mut reg_before: FxHashMap<u16, usize> = FxHashMap::default();
+            let mut reg_total: HashMap<u16, usize> = HashMap::new();
+            let mut reg_before: HashMap<u16, usize> = HashMap::new();
             for (pc, op) in ops.iter().enumerate() {
                 let d_opt = match *op {
                     Op::NewCell { dst, .. } | Op::NewArray { dst } | Op::NewHash { dst } => Some(dst),
@@ -40500,7 +40730,7 @@ impl<'a> VmReEvalHook<'a> {
                     }
                 }
             }
-            let mut reg_seen_rev: FxHashMap<u16, usize> = FxHashMap::default();
+            let mut reg_seen_rev: HashMap<u16, usize> = HashMap::new();
             for &(reg, ref vname) in names.iter().rev() {
                 let total = reg_total.get(&reg).copied().unwrap_or(0);
                 let before = reg_before.get(&reg).copied().unwrap_or(0);
@@ -40816,6 +41046,11 @@ impl<'a> VmReEvalHook<'a> {
 
 impl Drop for VmReEvalHook<'_> {
     fn drop(&mut self) {
+        if let Some(ptr) = self.active_rx_ptr.take() {
+            if let Some(pos) = self.vm.active_re_eval_ptrs.iter().rposition(|&p| p == ptr) {
+                self.vm.active_re_eval_ptrs.remove(pos);
+            }
+        }
         if !self.finished {
             self.restore_saved_match_vars();
         }
