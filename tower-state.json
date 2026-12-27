@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:47:34.803Z",
-  "seq": 256,
+  "updatedAt": "2026-12-27T14:47:45.844Z",
+  "seq": 257,
   "clearances": [
     {
       "id": "clr-63e61031a567",
@@ -49,26 +49,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:51:50.044Z",
       "expiresAtMs": 1798383110044,
-      "missionId": null
-    },
-    {
-      "id": "clr-2d1bfc9388b6",
-      "flightId": "land-platform-miri-fflush",
-      "flightName": "land-platform-miri-fflush",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/platform.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:47:34.803Z",
-      "initialAcquiredAtMs": 1798382854803,
-      "renewCount": 0,
-      "ownerPid": 1152,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:52:34.803Z",
-      "expiresAtMs": 1798383154803,
       "missionId": null
     }
   ],
@@ -472,6 +452,17 @@
         "src/parser.rs"
       ],
       "summary": "Flight sec-10 landed 53751263 touching zones [crates/perlrs-compiler/Cargo.toml, crates/perlrs-frontend/Cargo.toml, src/compiler.rs, src/lexer.rs, src/parser.rs]"
+    },
+    {
+      "id": "ntm-5571a8e9f2",
+      "ts": "2026-12-27T14:47:45.844Z",
+      "kind": "LANDED",
+      "flightId": "land-platform-miri-fflush",
+      "headSha": "a416575ef1a2536a78acd87cc15171e979dfd39e",
+      "zones": [
+        "src/platform.rs"
+      ],
+      "summary": "Flight land-platform-miri-fflush landed a416575e touching zones [src/platform.rs]"
     }
   ],
   "waiters": []
