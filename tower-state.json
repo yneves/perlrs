@@ -1,7 +1,7 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:57:11.816Z",
+  "updatedAt": "2026-12-27T17:57:27.506Z",
   "seq": 394,
   "clearances": [
     {
@@ -863,5 +863,18 @@
       "summary": "Flight land-repo-structure-tidy landed c8a8b0d4 touching zones [.gitignore, .spec, README.md, build.rs, docs/iso, docs/security/tasks.jsonl, fbw/repo.map.fbw, macos.order, scripts/macos.order, scripts/verify-wasm, scripts/verify-wasm.sh, tools, web/index.html]"
     }
   ],
-  "waiters": []
+  "waiters": [
+    {
+      "id": "wtr-ef1dfc70d7",
+      "flightId": "converge-builtins-fix",
+      "zones": [
+        "src/builtins.rs"
+      ],
+      "pid": 29476,
+      "host": "host-664a173f0b81",
+      "since": "2026-12-27T17:57:25.620Z",
+      "sinceMs": 1798394245620,
+      "expiresAtMs": 1798394292506
+    }
+  ]
 }
