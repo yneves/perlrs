@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:49:48.331Z",
-  "seq": 260,
+  "updatedAt": "2026-12-27T14:49:54.759Z",
+  "seq": 261,
   "clearances": [
     {
       "id": "clr-63e61031a567",
@@ -25,30 +25,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:53:49.263Z",
       "expiresAtMs": 1798383229263,
-      "missionId": null
-    },
-    {
-      "id": "clr-3c026ce57c13",
-      "flightId": "sec-13",
-      "flightName": "sec-13",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "6d61b6230a8cd05fdd015ab5157080022eeb54bc",
-      "zones": [
-        "proofs/kani/gc_hash_bounds.rs",
-        "proofs/kani/ipc_bounds.rs",
-        "proofs/kani/value_nanbox.rs",
-        "proofs/verus/gc_slot_invariants.rs",
-        "proofs/z3/jit_arm64_tv.py",
-        "scripts/verify-formal.sh"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:49:48.331Z",
-      "initialAcquiredAtMs": 1798382510044,
-      "renewCount": 1,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:54:48.331Z",
-      "expiresAtMs": 1798383288331,
       "missionId": null
     }
   ],
@@ -477,6 +453,22 @@
         "web/style.css"
       ],
       "summary": "Flight land-fix-cls landed 0c1c8aaa touching zones [scripts/verify-iso.sh, web/app.js, web/index.html, web/style.css]"
+    },
+    {
+      "id": "ntm-1cb7b2f60a",
+      "ts": "2026-12-27T14:49:54.759Z",
+      "kind": "LANDED",
+      "flightId": "sec-13",
+      "headSha": "e3524be065bf3368aef6c71776baca7618d9af23",
+      "zones": [
+        "proofs/kani/gc_hash_bounds.rs",
+        "proofs/kani/ipc_bounds.rs",
+        "proofs/kani/value_nanbox.rs",
+        "proofs/verus/gc_slot_invariants.rs",
+        "proofs/z3/jit_arm64_tv.py",
+        "scripts/verify-formal.sh"
+      ],
+      "summary": "Flight sec-13 landed e3524be0 touching zones [proofs/kani/gc_hash_bounds.rs, proofs/kani/ipc_bounds.rs, proofs/kani/value_nanbox.rs, proofs/verus/gc_slot_invariants.rs, proofs/z3/jit_arm64_tv.py, scripts/verify-formal.sh]"
     }
   ],
   "waiters": []
