@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:04:58.002Z",
-  "seq": 369,
-  "clearances": [],
+  "updatedAt": "2026-12-27T17:06:00.180Z",
+  "seq": 370,
+  "clearances": [
+    {
+      "id": "clr-c1daf80e45ad",
+      "flightId": "fix-linux-diff-tests",
+      "flightName": "fix-linux-diff-tests",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "tests/differential.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T17:06:00.180Z",
+      "initialAcquiredAtMs": 1798391160180,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T17:11:00.180Z",
+      "expiresAtMs": 1798391460180,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
