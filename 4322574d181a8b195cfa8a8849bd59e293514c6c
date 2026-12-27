@@ -1,0 +1,14 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r9-wasm",
+  "clearanceId": "clr-2e2f9a6898ff",
+  "zones": [
+    "web/pkg/perlrs.wasm"
+  ],
+  "mapHash": "35fadf23584c329e1ab96ce57c52b871ac28f8420c7cee588f8087e6aebb646f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T06:52:52.239Z"
+}
