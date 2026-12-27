@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T06:42:35.802Z",
-  "seq": 77,
-  "clearances": [
-    {
-      "id": "clr-ac4ad2380559",
-      "flightId": "land-r9-fix-wb",
-      "flightName": "land-r9-fix-wb",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/regex_engine.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T06:42:35.802Z",
-      "initialAcquiredAtMs": 1798353755802,
-      "renewCount": 0,
-      "ownerPid": 47681,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T06:47:35.802Z",
-      "expiresAtMs": 1798354055802,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T06:42:54.420Z",
+  "seq": 78,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -148,6 +127,17 @@
         "macos.order"
       ],
       "summary": "Flight land-r9-orderfile2 landed 31e40a19 touching zones [build.rs, macos.order]"
+    },
+    {
+      "id": "ntm-aaee2c9c2c",
+      "ts": "2026-12-27T06:42:54.420Z",
+      "kind": "LANDED",
+      "flightId": "land-r9-fix-wb",
+      "headSha": "946b3222fa275188a8a460cd915327b9d6896602",
+      "zones": [
+        "src/regex_engine.rs"
+      ],
+      "summary": "Flight land-r9-fix-wb landed 946b3222 touching zones [src/regex_engine.rs]"
     }
   ],
   "waiters": []
