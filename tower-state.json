@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T06:30:25.572Z",
-  "seq": 72,
-  "clearances": [
-    {
-      "id": "clr-89c2e6148c1c",
-      "flightId": "land-r9-orderfile2",
-      "flightName": "land-r9-orderfile2",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "build.rs",
-        "macos.order"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T06:30:25.572Z",
-      "initialAcquiredAtMs": 1798353025572,
-      "renewCount": 0,
-      "ownerPid": 24554,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T06:35:25.572Z",
-      "expiresAtMs": 1798353325572,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T06:30:44.670Z",
+  "seq": 73,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -137,6 +115,18 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-r9-cold-split landed 6bbc1792 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/perlfunc_ext.rs, src/platform.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-875444cf6c",
+      "ts": "2026-12-27T06:30:44.670Z",
+      "kind": "LANDED",
+      "flightId": "land-r9-orderfile2",
+      "headSha": "31e40a192150b34f7fe017bac87ee5de8b2a625f",
+      "zones": [
+        "build.rs",
+        "macos.order"
+      ],
+      "summary": "Flight land-r9-orderfile2 landed 31e40a19 touching zones [build.rs, macos.order]"
     }
   ],
   "waiters": []
